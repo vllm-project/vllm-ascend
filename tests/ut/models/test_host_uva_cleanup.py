@@ -43,7 +43,7 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
-    def construct(buffer_name="shared", checkpoint_layer_id=None):
+    def construct(buffer_name="shared", checkpoint_layer_id=None, *, module=None):
         try:
             owner = npu.SharedUvaBuffer(
                 (8, 32),
@@ -51,7 +51,7 @@ def shared_buffer_factory(monkeypatch):
                 "cpu",
                 group,
                 buffer_name,
-                torch.nn.Module(),
+                torch.nn.Module() if module is None else module,
                 checkpoint_layer_id=checkpoint_layer_id,
             )
         except npu.HostUvaBufferCleanupError as exc:
@@ -199,12 +199,40 @@ def test_failed_initialization_unlinks_shared_name(shared_buffer_factory, monkey
     assert lib.aclrtHostUnregister.call_count == int(failure != "register")
 
 
-def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):
+@pytest.mark.parametrize("collective", ["broadcast_object_list", "all_gather_object", "barrier"])
+def test_collective_failure_releases_shared_mapping(shared_buffer_factory, monkeypatch, collective):
     construct, lib, names, real_shm = shared_buffer_factory
-    lib.aclrtHostGetDevicePointer.side_effect = lambda *args: 1
+    failure = RuntimeError("peer disconnected")
+    module = torch.nn.Module()
+    monkeypatch.setattr(npu.dist, collective, Mock(side_effect=failure))
+
+    with pytest.raises(RuntimeError, match="peer disconnected") as caught:
+        construct(module=module)
+
+    assert caught.value is failure
+    assert "shared_ptrs" not in dict(module.named_buffers())
+    if collective == "broadcast_object_list":
+        lib.aclrtHostRegisterV2.assert_not_called()
+        lib.aclrtHostUnregister.assert_not_called()
+    else:
+        lib.aclrtHostUnregister.assert_called_once_with(lib.aclrtHostRegisterV2.call_args.args[0])
+    with pytest.raises(FileNotFoundError):
+        real_shm(name=names[0])
+
+
+@pytest.mark.parametrize("collective_failure", [False, True])
+def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory, monkeypatch, collective_failure):
+    construct, lib, names, real_shm = shared_buffer_factory
+    failure = RuntimeError("peer disconnected")
+    if collective_failure:
+        monkeypatch.setattr(npu.dist, "all_gather_object", Mock(side_effect=failure))
+    else:
+        lib.aclrtHostGetDevicePointer.side_effect = lambda *args: 1
     lib.aclrtHostUnregister.return_value = 1
     with pytest.raises(npu.HostUvaBufferCleanupError, match="cleanup failed") as caught:
         construct()
+    if collective_failure:
+        assert "peer disconnected" in str(caught.value)
     owner = caught.value.host_buffer
     reference = weakref.ref(owner)
     del caught
