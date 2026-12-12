@@ -276,6 +276,8 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
     group = kwargs["attn_groups"][0][0]
     group.layer_names = ["target"]
     speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    speculator.speculative_config = kwargs["vllm_config"].speculative_config
+    speculator.speculative_config.prefill_context_kv_only = False
     speculator.draft_attn_layer_names = {"draft"}
     speculator.enable_adaptive_verification = enabled
     cache_spec = SimpleNamespace(

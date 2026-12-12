@@ -17,7 +17,7 @@ class RopeGlobalState:
         self.full_rope_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self.flashmla_rope_cache: dict[str, torch.Tensor] = {}
         self.runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
-        self.spec_runtime_buffer: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.spec_runtime_buffer: dict[str, dict[str, tuple[list[torch.Tensor], list[torch.Tensor]]]] = {}
         self.layer_info: dict[str, tuple[str, list[str]]] = {}
         self.registry_summary: dict[str, set] = {}
 
@@ -312,35 +312,29 @@ class ComplexExpRotaryEmbedding(nn.Module):
                 ).float()
             self.register_buffer("flashmla_rope_table", tables[config_key], persistent=False)
 
-        use_eagle = (
-            vllm_config is not None
-            and vllm_config.speculative_config is not None
-            and speculator_uses_target_hidden_states(vllm_config.speculative_config)
+        spec = vllm_config.speculative_config
+        num_draft_steps = (
+            spec.speculator_config.num_scheduled_spec_tokens
+            if spec is not None and speculator_uses_target_hidden_states(spec)
+            else 0
         )
-        num_speculative_tokens = vllm_config.speculative_config.num_speculative_tokens if use_eagle else None
-
-        if config_key not in _ROPE_STATE.runtime_buffer:
-            _ROPE_STATE.runtime_buffer[config_key] = {}
-            if num_speculative_tokens is not None:
-                _ROPE_STATE.spec_runtime_buffer[config_key] = {}
+        target_buffers = _ROPE_STATE.runtime_buffer.setdefault(config_key, {})
+        draft_buffers = _ROPE_STATE.spec_runtime_buffer.setdefault(config_key, {}) if num_draft_steps else {}
 
         target_device = current_platform.device_type
         max_batch_size = vllm_config.scheduler_config.max_num_batched_tokens
         for grp in rope_groups:
-            if grp not in _ROPE_STATE.runtime_buffer[config_key]:
-                buf_cos = torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                buf_sin = torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                _ROPE_STATE.runtime_buffer[config_key][grp] = (buf_cos, buf_sin)
-                if num_speculative_tokens is not None:
-                    buf_cos = [
-                        torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                        for _ in range(num_speculative_tokens)
-                    ]
-                    buf_sin = [
-                        torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device)
-                        for _ in range(num_speculative_tokens)
-                    ]
-                    _ROPE_STATE.spec_runtime_buffer[config_key][grp] = (buf_cos, buf_sin)
+            if grp not in target_buffers:
+                target_buffers[grp] = (
+                    torch.ones(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device),
+                    torch.zeros(max_batch_size, 1, 1, rotary_dim, dtype=torch.float32, device=target_device),
+                )
+            if num_draft_steps and grp not in draft_buffers:
+                cos, sin = target_buffers[grp]
+                draft_buffers[grp] = (
+                    [torch.ones_like(cos) for _ in range(num_draft_steps)],
+                    [torch.zeros_like(sin) for _ in range(num_draft_steps)],
+                )
 
     @staticmethod
     def precompute_freqs_cis(

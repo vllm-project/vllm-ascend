@@ -130,12 +130,11 @@ def test_exact_counts_after_rejection_or_chunk(
     runner.use_pp = use_pp
     runner.is_last_pp_rank = False
     runner.model_state = SimpleNamespace(postprocess_state=lambda *args, **kwargs: None)
-    runner.num_speculative_steps = steps
     runner.model_config = SimpleNamespace(
         architecture=architecture, hf_config=SimpleNamespace(architectures=[architecture])
     )
     runner.speculative_config = None
-    runner.__init__(None, None)
+    runner.__init__(SimpleNamespace(num_scheduled_spec_tokens=steps), None)
     assert runner.sync_spec_pp_cpu_counts == (enabled and use_pp and steps > 0)
     runner.speculator = object() if owns_speculator else None
     runner.events = []

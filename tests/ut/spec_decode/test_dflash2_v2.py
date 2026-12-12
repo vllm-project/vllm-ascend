@@ -74,9 +74,12 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
 
     monkeypatch.setattr(AscendMLABackend, "get_impl_cls", staticmethod(lambda: object))
     groups = [
-        SimpleNamespace(
-            backend=AscendMLABackend,
-            get_metadata_builder=MagicMock(return_value=SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)),
+        AttentionGroup(
+            AscendMLABackend,
+            ["draft"],
+            MagicMock(),
+            0,
+            metadata_builders=[SimpleNamespace(flashmla_state=object(), use_a3_mla_sink=sink)],
         )
         for sink in a3_sinks
     ]
@@ -689,7 +692,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
     speculator.max_num_tokens = 8
     speculator.draft_kv_cache_group_ids = [0, 1]
     speculator.draft_attn_layer_names = active_layers
-    speculator.attn_groups = [[SimpleNamespace(backend=AscendAttentionBackend, layer_names=["draft.0", "draft.1"])]]
+    speculator.attn_groups = [[AttentionGroup(AscendAttentionBackend, ["draft.0", "draft.1"], MagicMock(), 0)]]
     speculator.model = SimpleNamespace()
     speculator.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
     backends = {name: object() for name in ("draft.0", "draft.1")}

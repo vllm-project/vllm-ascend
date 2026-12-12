@@ -56,7 +56,12 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
+from vllm.v1.worker.utils import (
+    AttentionGroup,
+    customize_attention_spec,
+    groups_with_metadata_builders,
+    select_common_block_size,
+)
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -423,6 +428,12 @@ def build_attn_metadata(
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
+    # Keep cache-group indices aligned with block_tables and slot_mappings.
+    attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
+    # An empty cache-group list still goes through DCP config validation.
+    if attn_groups and not any(attn_groups):
+        return {}
+
     if skip_ring_state_update is None:
         skip_ring_state_update = ring_state_update_skipped()
     if seq_lens_np is None:

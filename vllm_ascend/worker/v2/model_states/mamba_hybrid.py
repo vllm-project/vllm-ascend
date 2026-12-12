@@ -47,7 +47,7 @@ from vllm_ascend.utils import vllm_version_is
 if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.mamba_utils import get_mamba_group_ids, get_mamba_group_params
 
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
@@ -75,7 +75,7 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
     build_groups = []
     for group_id, groups in enumerate(attn_groups):
         retained = []
-        for group in groups:
+        for group in groups_with_metadata_builders(groups):
             builder = group.get_metadata_builder(0)
             # Hook owners must stay in the build loop so their hooks are collected.
             if (
@@ -555,12 +555,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        verification_width = (
-            self.vllm_config.num_speculative_tokens
-            if vllm_version_is("0.34.0")
-            else self.vllm_config.num_spec_tokens_for_verification
-        )
-        if not for_capture and verification_width > 0:
+        num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
+        if not for_capture and num_scheduled_spec_tokens > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
                 input_batch.idx_mapping[: input_batch.num_reqs]
@@ -574,13 +570,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # rows still need the previous accepted-state offset. Adaptive
             # verification also changes query lengths independently of drafts.
             scheduled_tokens = input_batch.num_scheduled_tokens[: input_batch.num_reqs]
-            spec_decode_mask = ~is_prefilling_np & (scheduled_tokens > 0) & (scheduled_tokens <= verification_width + 1)
+            spec_decode_mask = (
+                ~is_prefilling_np & (scheduled_tokens > 0) & (scheduled_tokens <= num_scheduled_spec_tokens + 1)
+            )
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
             )
             if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > input_batch.num_reqs and spec_decode_mask.all():
                 padded_query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[input_batch.num_reqs :]
-                expected_query_len = verification_width + 1
+                expected_query_len = num_scheduled_spec_tokens + 1
                 if np.all(padded_query_lens == expected_query_len):
                     num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
@@ -590,7 +588,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             aligned_builders = [
                 (group_idx, builder)
                 for group_idx, group_id in enumerate(mamba_group_ids)
-                for group in attn_groups[group_id]
+                for group in groups_with_metadata_builders(attn_groups[group_id])
                 if hasattr(builder := group.get_metadata_builder(0), "mamba_aligned_state_indices")
             ]
             if aligned_builders:

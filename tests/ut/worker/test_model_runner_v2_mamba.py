@@ -416,8 +416,10 @@ def test_prepare_attn_keeps_actual_counts_separate_from_padding(
     mock_build_attn_metadata.return_value = expected_metadata
     state = _MetadataState(
         vllm_config=SimpleNamespace(
-            num_speculative_tokens=num_spec,
-            num_spec_tokens_for_verification=num_spec,
+            # Context-KV-only can configure three drafts while scheduling none.
+            num_speculative_tokens=3,
+            num_spec_tokens_for_verification=3,
+            num_scheduled_spec_tokens=num_spec,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
         device_metadata=None,
@@ -488,7 +490,7 @@ def test_prepare_attn_classifies_one_token_prompt_tails(
     state = _MetadataState(
         vllm_config=SimpleNamespace(
             num_speculative_tokens=3,
-            num_spec_tokens_for_verification=3,
+            num_scheduled_spec_tokens=3,
             speculative_config=SimpleNamespace(enable_adaptive_verification=adaptive),
             parallel_config=SimpleNamespace(),
         ),
@@ -616,8 +618,8 @@ def test_pcp_builds_metadata_in_one_device_lifecycle(graph_mode, for_capture, is
         take_device_metadata_tasks=MagicMock(return_value=(task,)),
     )
     groups = [
-        [SimpleNamespace(kv_cache_spec=object(), get_metadata_builder=lambda _: provider)],
-        [SimpleNamespace(kv_cache_spec=_mamba_spec(), get_metadata_builder=lambda _: provider)],
+        [SimpleNamespace(kv_cache_spec=spec, metadata_builders=[provider], get_metadata_builder=lambda _: provider)]
+        for spec in (object(), _mamba_spec())
     ]
     local_batch = SimpleNamespace(is_dummy=is_dummy)
     use_global_mamba = not is_dummy or is_decode_sharded
@@ -684,7 +686,7 @@ def test_mamba_padding_is_independent_of_pcp_context(
 ):
     state = _MetadataState(
         vllm_config=SimpleNamespace(
-            num_speculative_tokens=0, num_spec_tokens_for_verification=0, parallel_config=SimpleNamespace()
+            num_speculative_tokens=0, num_scheduled_spec_tokens=0, parallel_config=SimpleNamespace()
         ),
         max_model_len=1024,
         recoverssm=None,
@@ -1481,7 +1483,7 @@ def test_prepare_attn_uses_promised_varlen_capture_bound(mock_build_attn_metadat
     """A 16x1 dummy capture must allow a real 9-token verification query."""
     state = _MetadataState(
         vllm_config=SimpleNamespace(
-            num_speculative_tokens=8, num_spec_tokens_for_verification=8, parallel_config=SimpleNamespace()
+            num_speculative_tokens=8, num_scheduled_spec_tokens=8, parallel_config=SimpleNamespace()
         ),
         max_model_len=32768,
         _align_mode=False,
@@ -1529,9 +1531,10 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
     indices = torch.arange(24 * 6 * 4, dtype=torch.int32).view(24, 6, 4)
     gather = MagicMock(return_value=indices)
     builders = [SimpleNamespace(mamba_aligned_state_indices=None) for _ in range(24)]
-    groups = [[SimpleNamespace(get_metadata_builder=lambda _, b=b: b)] for b in builders]
+    groups = [[SimpleNamespace(metadata_builders=[b], get_metadata_builder=lambda _, b=b: b)] for b in builders]
+    groups[0] = [SimpleNamespace(metadata_builders=[])]
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=3, num_spec_tokens_for_verification=3, parallel_config=None),
+        vllm_config=SimpleNamespace(num_speculative_tokens=3, num_scheduled_spec_tokens=3, parallel_config=None),
         num_accepted_tokens_gpu=torch.tensor([1, 4, 2, 3], dtype=torch.int32),
         max_model_len=1024,
         recoverssm=None,
@@ -1567,7 +1570,8 @@ def test_prepare_attn_zero_drafts_and_align_groups(monkeypatch, drafts, for_capt
         state, batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, MagicMock(), for_capture=for_capture
     )
     gather.assert_called_once_with(batch.seq_lens, 6)
-    for group_idx, builder in enumerate(builders):
+    assert builders[0].mamba_aligned_state_indices is None
+    for group_idx, builder in enumerate(builders[1:], start=1):
         torch.testing.assert_close(builder.mamba_aligned_state_indices, indices[group_idx])
     model_metadata = build.call_args.kwargs["model_specific_attn_metadata"]
     assert model_metadata.is_prefilling.tolist() == [False, True, False, False, False, False]
@@ -1586,20 +1590,26 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
         builder = object.__new__(cls)
         builder.supports_update_block_table = True
         builder.graph_state_updater = object()
-        return SimpleNamespace(layer_names=[name], kv_cache_spec=cache_spec, get_metadata_builder=lambda _: builder)
+        return SimpleNamespace(
+            layer_names=[name],
+            kv_cache_spec=cache_spec,
+            metadata_builders=[builder],
+            get_metadata_builder=lambda _: builder,
+        )
 
     owner = group("owner", AscendGDNAttentionMetadataBuilder, spec)
     follower = group("follower", AscendGDNAttentionMetadataBuilder, spec)
     other_spec = group("other_spec", AscendGDNAttentionMetadataBuilder, replace(spec, block_size=spec.block_size * 2))
     host = group("host", AscendGDNHostMetadataBuilder, spec)
-    groups = [[owner], [other_spec, follower], [host]]
+    empty = SimpleNamespace(metadata_builders=[])
+    groups = [[owner], [empty], [other_spec, follower], [host]]
     built, followers = mamba_hybrid_module._partition_gdn_groups(groups)
-    assert built == [[owner], [other_spec], [host]]
-    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
+    assert built == [[owner], [], [other_spec], [host]]
+    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(2, follower, "owner")]
 
     # A group with its own hook must still get a full build.
     follower.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
-    assert mamba_hybrid_module._partition_gdn_groups(groups) == (groups, [])
+    assert mamba_hybrid_module._partition_gdn_groups(groups) == ([[owner], [], [other_spec, follower], [host]], [])
 
 
 def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
@@ -1762,7 +1772,7 @@ def test_gdn_followers_are_materialized_before_qsa_step_hook(for_capture, update
     groups.append([make_group(3, "qsa", qsa)])
 
     state = _MetadataState(
-        vllm_config=SimpleNamespace(num_speculative_tokens=0, num_spec_tokens_for_verification=0, parallel_config=None),
+        vllm_config=SimpleNamespace(num_speculative_tokens=0, num_scheduled_spec_tokens=0, parallel_config=None),
         max_model_len=16,
         _align_mode=False,
         prefix_caching=False,

@@ -14,13 +14,14 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-"""Producer-coupled unit tests for DFlash2 grouped-conv query block width."""
+"""CPU tests for DFlash-family speculators and grouped-conv query block width."""
 
 from __future__ import annotations
 
 import importlib
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -29,8 +30,11 @@ import vllm.v1.worker.gpu.spec_decode.speculator as upstream_speculator_module
 from torch import nn
 from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashQwen3DecoderLayer
+from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
+from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
 _SPEC_PKG = "vllm.v1.worker.gpu.spec_decode"
 
@@ -130,6 +134,39 @@ def _make_cfg(
         engram_config=None,
     )
     return vllm_cfg, hf_cfg
+
+
+def test_lilicorr_context_only_skips_sampling_and_graph(monkeypatch):
+    config, _ = _make_cfg(3, arch="LiLiCorrDraftModel")
+    config.speculative_config.prefill_context_kv_only = True
+    monkeypatch.setattr(upstream_speculator_module, "_target_feeds_hc_residual", lambda _: False)
+    monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils.lmhead_tp_enable", lambda: True)
+    spec = AscendLiLiCorrSpeculator(config, torch.device("cpu"))
+    spec.attn_cg_support = SimpleNamespace(min_cg_support=AttentionCGSupport.ALWAYS)
+    spec.update_stream = None
+    manager = MagicMock()
+    monkeypatch.setattr("vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashCudaGraphManager", manager)
+    spec.init_cudagraph_manager(CUDAGraphMode.FULL)
+    assert manager.call_args.args[2] == CUDAGraphMode.NONE
+
+
+def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
+    config, _ = _make_cfg(3, method="dspark", arch="Qwen3DSparkForCausalLM")
+    config.speculative_config.prefill_context_kv_only = True
+    monkeypatch.setattr(upstream_speculator_module, "_target_feeds_hc_residual", lambda _: False)
+    spec = AscendDSparkSpeculator(config, torch.device("cpu"))
+    spec.draft_kv_cache_group_id, spec.draft_kv_cache_group_ids = 0, []
+    spec.use_dcp, spec.attn_architecture = True, "MLA"
+    spec._precompute_context_kv = MagicMock()
+    spec._prepare_draft_dcp_metadata_inputs = MagicMock()
+    lengths = torch.tensor([4], dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=1, num_tokens=4, is_prefilling_np=lengths.numpy() > 0, seq_lens_cpu_upper_bound=lengths
+    )
+    result = spec.propose(batch, {}, {}, torch.zeros(4, 8), None, *[torch.zeros_like(lengths)] * 6)
+    spec._precompute_context_kv.assert_called_once_with(0, 4, False)
+    spec._prepare_draft_dcp_metadata_inputs.assert_not_called()
+    assert result.shape == (1, 3)
 
 
 @pytest.mark.parametrize("num_query_tokens", [1, 7])

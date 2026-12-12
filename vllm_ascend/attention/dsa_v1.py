@@ -844,8 +844,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.slot_mapping_shape = (
             (max_num_batched_tokens, 2) if kv_plan.requires_block_offset_slots else (max_num_batched_tokens,)
         )
-        if self.speculative_config:
-            spec_token_num = self.speculative_config.num_speculative_tokens
+        spec = self.speculative_config
+        # Draft graphs can still run when the target skips verification.
+        spec_token_num = spec.speculator_config.num_scheduled_spec_tokens if spec is not None else 0
+        if spec_token_num:
             self.spec_slot_mapping = [
                 torch.zeros(self.slot_mapping_shape, dtype=torch.int32, device=self.device)
                 for _ in range(spec_token_num)
@@ -866,7 +868,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             max_dspark_rows = max(
                 scheduler_config.max_num_batched_tokens,
-                scheduler_config.max_num_seqs * (self.speculative_config.num_speculative_tokens + 1),
+                scheduler_config.max_num_seqs * (spec_token_num + 1),
             )
             self.dspark_swa_indices_buffer = torch.zeros(
                 (max_dspark_rows, 1, _dspark_index_width),

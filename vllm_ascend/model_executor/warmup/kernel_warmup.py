@@ -60,7 +60,9 @@ def _iter_dspark_draft_groups(runner: Any) -> Any:
             else:
                 yield item
 
-    for group in _flatten(groups):
+    from vllm.v1.worker.utils import groups_with_metadata_builders
+
+    for group in groups_with_metadata_builders(_flatten(groups)):
         yield adapter, group
 
 
@@ -73,7 +75,11 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     rather than from the metadata builder's ``__init__``.
     """
     runner = worker.model_runner
-    if not hasattr(runner, "jit_warmup_registry"):
+    speculative_config = worker.vllm_config.speculative_config
+    if (
+        not hasattr(runner, "jit_warmup_registry")
+        or getattr(speculative_config, "prefill_context_kv_only", False) is True
+    ):
         return 0
 
     from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder

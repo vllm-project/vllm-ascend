@@ -128,7 +128,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         (``max_num_reqs * num_speculative_steps``) into the LM-head
         collectives, then the logits are trimmed back to the real rows.
         """
-        if not lmhead_tp_enable():
+        if not lmhead_tp_enable() or getattr(self, "context_kv_only", False) is True:
             return
 
         original = model.compute_draft_logits
@@ -267,7 +267,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
             self.attn_backends = attn_backends
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
-                self.attn_groups, inspect_mla_builders=vllm_version_is("0.34.0") or not self.context_kv_only
+                self.attn_groups
             )
             install_ascend_dflash_input_preparation()
 
