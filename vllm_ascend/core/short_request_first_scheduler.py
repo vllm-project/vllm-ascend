@@ -52,11 +52,13 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         threshold: int,
         long_max_wait_ms: float,
         immediate_predicate: Callable[[Request], bool] | None = None,
+        prompt_tokens_fn: Callable[[Request], int] | None = None,
     ) -> None:
         self.policy = policy
         self.threshold = threshold
         self.long_max_wait_ms = long_max_wait_ms
         self.immediate_predicate = immediate_predicate
+        self.prompt_tokens_fn = prompt_tokens_fn
         self._immediate_queue = create_request_queue(policy)
         self._short_queue = create_request_queue(policy)
         self._long_queue = create_request_queue(policy)
@@ -149,6 +151,11 @@ class ShortRequestFirstRequestQueue(RequestQueue):
         if self.immediate_predicate is not None and self.immediate_predicate(request):
             return self._immediate_queue
         if request.num_prompt_tokens <= self.threshold:
+            return self._short_queue
+        effective_prompt_tokens = (
+            self.prompt_tokens_fn(request) if self.prompt_tokens_fn is not None else request.num_prompt_tokens
+        )
+        if effective_prompt_tokens <= self.threshold:
             return self._short_queue
         return self._long_queue
 
@@ -335,6 +342,51 @@ def is_recovery_request(request: Request) -> bool:
     )
 
 
+def _effective_uncached_prompt_tokens(scheduler: Scheduler, request: Request) -> int:
+    """Estimate remaining uncached prompt tokens without mutating KV cache state or events."""
+    prompt_tokens = int(request.num_prompt_tokens)
+    kv_cache_manager = getattr(scheduler, "kv_cache_manager", None)
+    if kv_cache_manager is None:
+        return prompt_tokens
+
+    try:
+        lookup_enabled = getattr(kv_cache_manager, "prefix_cache_lookup_enabled", None)
+        if not callable(lookup_enabled) or not lookup_enabled(request):
+            return prompt_tokens
+
+        coordinator = getattr(kv_cache_manager, "coordinator", None)
+        block_hashes = getattr(request, "block_hashes", None)
+        get_max_hit = getattr(request, "get_max_cache_hit_length", None)
+        if coordinator is not None and block_hashes is not None and callable(get_max_hit):
+            max_hit = get_max_hit()
+            num_tokens = int(getattr(request, "num_tokens", prompt_tokens))
+            try:
+                hit = coordinator.find_longest_cache_hit(
+                    block_hashes,
+                    max_hit,
+                    num_tokens,
+                )
+            except TypeError:
+                # vllm v0.34.0 / HybridKVCacheCoordinator accepts (block_hashes, max_cache_hit_length).
+                hit = coordinator.find_longest_cache_hit(
+                    block_hashes,
+                    max_hit,
+                )
+            return max(0, prompt_tokens - int(hit[1]))
+
+        get_num_cached = getattr(kv_cache_manager, "get_num_cached_tokens", None)
+        if callable(get_num_cached):
+            return max(0, prompt_tokens - int(get_num_cached(request)))
+    except Exception:
+        logger.debug(
+            "Failed to estimate cached prompt tokens for request %s; falling back to num_prompt_tokens.",
+            getattr(request, "request_id", "<unknown>"),
+            exc_info=True,
+        )
+
+    return prompt_tokens
+
+
 def install_short_request_first_waiting_queue(
     scheduler: Scheduler,
     *,
@@ -357,6 +409,7 @@ def install_short_request_first_waiting_queue(
         threshold=threshold,
         long_max_wait_ms=long_max_wait_ms,
         immediate_predicate=is_recovery_request,
+        prompt_tokens_fn=lambda request: _effective_uncached_prompt_tokens(scheduler, request),
     )
     scheduler.waiting = queue
     logger.info(
