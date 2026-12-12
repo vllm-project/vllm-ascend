@@ -296,6 +296,7 @@ variants:
     label: W4A8 (Ascend)
     supported_hardware: [ascend_910b, ascend_910c]
     supported_frontends: [python]
+    supported_features: [reasoning, tool_calling, spec_decoding]
     tp:
       ascend_910b: 2
       ascend_910c: 2
