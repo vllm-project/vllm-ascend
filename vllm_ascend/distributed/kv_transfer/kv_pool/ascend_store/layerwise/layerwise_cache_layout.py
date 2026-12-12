@@ -84,6 +84,7 @@ def apply_layerwise_kv_cache_plan(
         transfer_config,
         kv_connector_extra_config={**transfer_config.kv_connector_extra_config, _LAYERWISE_REUSE_LAYOUT: reuse_layout},
     )
+    get_cache_views(worker_config, get_layerwise_kv_cache_specs(worker_config), reuse_layout.cache_view_sizes)
     return worker_config
 
 

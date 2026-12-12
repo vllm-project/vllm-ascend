@@ -14,35 +14,68 @@ from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
 
 
 @pytest.mark.parametrize(
-    ("layout", "expected_shape"),
+    ("layout_name", "expected_shape"),
     [
-        ("NHD", (6, 128, 2, 256)),
-        ("HND", (6, 2, 128, 256)),
+        ("BLNHC", (6, 128, 2, 256)),
+        ("LBNHC", (6, 128, 2, 256)),
         ("LBHNC", (6, 2, 128, 256)),
         ("BLHNC", (6, 2, 128, 256)),
     ],
 )
-def test_make_qsa_kernel_page_cache_respects_kv_layout(layout: str, expected_shape: tuple[int, ...]) -> None:
+def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_shape: tuple[int, ...]) -> None:
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+
     dtype = torch.bfloat16
     dtype_size = 2
     kernel_size, heads, head_size, num_blocks, manager_block_size = 128, 2, 256, 3, 256
     page_bytes = kernel_size * heads * head_size * dtype_size
     block_stride = (manager_block_size // kernel_size) * 2 * page_bytes
     backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
-
-    key, value = cache_config.make_qsa_kernel_page_cache(
-        backing,
-        dtype=dtype,
-        num_blocks=num_blocks,
-        manager_block_size=manager_block_size,
-        kernel_block_size=kernel_size,
+    layer_name = "language_model.model.layers.3.self_attn.attn"
+    main_spec = FullAttentionSpec(
+        block_size=manager_block_size,
         num_kv_heads=heads,
         head_size=head_size,
         head_size_v=head_size,
-        storage_offset=0,
-        block_stride=block_stride,
-        kv_cache_layout=layout,
+        dtype=dtype,
     )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=backing.numel(),
+                layers=[layer_name],
+                layer_stride=backing.numel(),
+                block_stride=block_stride,
+                offset=0,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec([layer_name], main_spec)],
+    )
+    attn_groups = [
+        SimpleNamespace(
+            kernel_block_size=kernel_size,
+            kv_cache_group_id=0,
+            kv_cache_spec=main_spec,
+            layer_names=[layer_name],
+            backend=AscendQSABackend,
+        )
+    ]
+
+    caches = attn_utils_v2.create_kv_cache_runtime_views(
+        kv_cache_config,
+        backing,
+        attn_groups,
+        [kernel_size],
+        {},
+        getattr(KVCacheLayout, layout_name),
+    )
+    key, value = caches[layer_name]
 
     assert tuple(key.shape) == expected_shape
     assert tuple(value.shape) == expected_shape
@@ -163,12 +196,14 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
     assert launched["kwargs"]["WIDTH"] == 64
 
 
-def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
+def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     # Ensure no environment override requests HND.
@@ -200,11 +235,15 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
         shapes=((64, 4), (128, 128)),
         dtypes=(torch.bfloat16, torch.bfloat16),
     )
+    qsa_layer = "language_model.model.layers.3.self_attn.attn"
+    raw_layer = "language_model.model.layers.3.self_attn.indexer.raw_key_cache"
+    compressed_layer = "language_model.model.layers.3.self_attn.indexer.compressed_key_cache"
+    gdn_layer = "language_model.model.layers.0.linear_attn"
     kv_cache_groups = [
-        KVCacheGroupSpec(["language_model.model.layers.3.self_attn.attn"], main_spec),
-        KVCacheGroupSpec(["language_model.model.layers.3.self_attn.indexer.raw_key_cache"], raw_spec),
-        KVCacheGroupSpec(["language_model.model.layers.3.self_attn.indexer.compressed_key_cache"], compressed_spec),
-        KVCacheGroupSpec(["language_model.model.layers.0.linear_attn"], gdn_spec),
+        KVCacheGroupSpec([qsa_layer], main_spec),
+        KVCacheGroupSpec([raw_layer], raw_spec),
+        KVCacheGroupSpec([compressed_layer], compressed_spec),
+        KVCacheGroupSpec([gdn_layer], gdn_spec),
     ]
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -218,37 +257,35 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
     kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, available_memory=1 << 30)
     assert kv_cache_config is not None
     # Simulate connector-selected HND resolved onto KVCacheConfig without env override.
-    kv_cache_config.kv_cache_layout = KVCacheLayout.BLHNC
+    kv_cache_config.kv_cache_layout = KVCacheLayout.LBHNC
 
-    block_sizes = [
-        128 if any(name.endswith(".self_attn.attn") for name in group.layer_names) else group.kv_cache_spec.block_size
-        for group in kv_cache_config.kv_cache_groups
-    ]
-    backend = SimpleNamespace(
-        get_kv_cache_shape=lambda blocks, block, heads, size: (2, blocks, block, heads, size),
-    )
+    block_sizes = [128, raw_spec.block_size, 128, gdn_spec.block_size]
+    layers = {
+        qsa_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSABackend),
+        raw_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
+        compressed_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
+        gdn_layer: SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
+    }
     monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils_v2, "is_c8_mxfp_kv_quant", lambda *_: False)
-    monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: None)
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
 
-    raw = attn_utils_v2._allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"))
-    groups = [
-        SimpleNamespace(
-            kernel_block_size=None,
-            kv_cache_group_id=i,
-            kv_cache_spec=group.kv_cache_spec,
-            layer_names=group.layer_names,
-            backend=backend,
-        )
-        for i, group in enumerate(kv_cache_config.kv_cache_groups)
-    ]
-    caches = attn_utils_v2._reshape_kv_cache_v2(groups, raw, "auto", block_sizes, {}, kv_cache_config)
+    caches = attn_utils_v2.unified_allocate_kv_cache(
+        kv_cache_config,
+        torch.device("cpu"),
+        kv_cache_config.kv_cache_layout,
+        block_sizes,
+    )
 
-    qsa_layer = "language_model.model.layers.3.self_attn.attn"
     key_cache, value_cache = caches[qsa_layer]
+    (raw_cache,) = caches[raw_layer]
+    (compressed_cache,) = caches[compressed_layer]
     expected_pages = kv_cache_config.num_blocks * (main_spec.block_size // 128)
     assert tuple(key_cache.shape) == (expected_pages, 2, 128, main_spec.head_size)
     assert tuple(value_cache.shape) == (expected_pages, 2, 128, main_spec.head_size_v)
+    # Indexer caches remain [B, N, 1, D] even when main QSA uses HND.
+    assert tuple(raw_cache.shape) == (kv_cache_config.num_blocks, raw_spec.block_size, 1, raw_spec.head_size)
+    assert tuple(compressed_cache.shape) == (expected_pages, 32, 1, compressed_spec.head_size)
 
 
 def test_use_hnd_kv_cache_layout_reads_resolved_vllm_config_without_env(monkeypatch) -> None:
