@@ -43,6 +43,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.checkpoint_adapters import get_quant_prefix_candidates
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
@@ -773,6 +774,25 @@ class AscendModelSlimConfig(QuantizationConfig):
             )
         return False
 
+    def _resolve_quant_prefix(self, model_type: str, layer: torch.nn.Module, prefix: str) -> str:
+        candidates = get_quant_prefix_candidates(model_type, prefix, is_moe=is_fused_moe_layer(layer))
+        for candidate in candidates[:-1]:
+            proj_name = candidate.rpartition(".")[-1]
+            shard_prefixes = [
+                candidate.removesuffix(proj_name) + shard for shard in self.packed_modules_mapping.get(proj_name, [])
+            ]
+            if proj_name == "experts":
+                shard_prefixes.extend((f"{candidate}.gate_up_proj", f"{candidate}.down_proj"))
+
+            # Any metadata selects the namespace, including FLOAT and partial
+            # packs. The normal quantization lookup validates that selection.
+            if any(
+                _find_quant_description_key(self.quant_description, name) is not None
+                for name in [candidate, *shard_prefixes]
+            ):
+                return candidate
+        return candidates[-1]
+
     def quant_prefix_mapper(self, model_type: str, prefix: str) -> str:
         self.model_type = model_type
         # Some model paths, e.g. qwen3-vl and qwen3_5_moe MTP drafter,
@@ -896,24 +916,13 @@ class AscendModelSlimConfig(QuantizationConfig):
         vllm_config = get_current_vllm_config()
         model_type = vllm_config.model_config.hf_config.model_type
 
-        if model_type in ["minimax", "minimax_m2"]:
-            # Adapt to Minimax architecture: update layer names to MoE convention
-            prefix = prefix.replace("mlp", "block_sparse_moe")
-            # Normalize the prefix by stripping specific expert indices (e.g., 'experts.0' -> 'experts')
-            parts = prefix.split(".")
-            if "experts" in parts and len(parts) > 2:
-                exp_idx = parts.index("experts")
-                if exp_idx + 1 < len(parts) and parts[exp_idx + 1].isdigit():
-                    parts = parts[: exp_idx + 1]
-                    prefix = ".".join(parts)
-
         if model_type in ["bailing_hybrid"]:
             # Adapt to bailing_hybrid architecture: update layer names to MoE convention
             prefix = prefix.replace("linear_attn", "attention")
             prefix = prefix.replace("self_attn", "attention")
         self._update_packed_modules_mapping(model_type)
-        runtime_prefix = prefix
-        prefix = self.quant_prefix_mapper(model_type, prefix)
+        runtime_prefix = self._resolve_quant_prefix(model_type, layer, prefix)
+        prefix = self.quant_prefix_mapper(model_type, runtime_prefix)
 
         # Kimi K3's mixed-precision packed KDA projection is split by the model
         # adapter, so it must be resolved BEFORE get_quant_type_for_layer.
