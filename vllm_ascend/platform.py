@@ -538,6 +538,13 @@ class NPUPlatform(Platform):
                 raise NotImplementedError(f"Ascend MRV2 PCP does not support attention backend {backend_key}.")
             return pcp_backend
 
+        # B1 paged verify: the head_dim=512 MTP verify step cannot be captured
+        # by the default TND/PA paths on Model Runner V2, so give exactly that
+        # geometry a dedicated backend that captures it as a FIA-v2 BNSD paged
+        # op. Everything else keeps the default backend below.
+        if _want_b1_paged_verify(attn_selector_config):
+            return "vllm_ascend.attention.attention_v2_b1.AscendB1AttentionBackend"
+
         return backend_map[backend_key]
 
     @classmethod
@@ -913,6 +920,11 @@ class NPUPlatform(Platform):
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
+        # The attention-backend memo is keyed by geometry alone, so an opted-in
+        # engine must not inherit B1 from a sibling engine with a different
+        # speculative mode. See _reset_b1_attn_backend_cache.
+        _reset_b1_attn_backend_cache(ascend_config)
+        _validate_b1_kv_connector_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
@@ -2385,6 +2397,203 @@ def _validate_fa3_backend(key, _attn_selector_config):
         "In training-inference consistency scenario, FA3 will be enabled, which may cause performance degradation."
     )
     return True
+
+
+def _uses_dynamic_speculative_decoding(speculative_config) -> bool:
+    """True when the scheduler may pick a verify width narrower than k+1."""
+    if speculative_config is None:
+        return False
+    return bool(getattr(speculative_config, "uses_dynamic_speculative_decoding", lambda: False)())
+
+
+def _reset_b1_attn_backend_cache(ascend_config) -> None:
+    """Drop vLLM's memoized attention-backend selection for an opted-in run.
+
+    ``vllm.v1.attention.selector`` caches the selected backend class by
+    attention geometry, and the speculative mode is not part of that key. A
+    process that configures a static-MTP engine first and a dynamic-MTP engine
+    with the same geometry second would therefore reuse the cached B1 class and
+    bypass the dynamic-SD exclusion in ``_want_b1_paged_verify``. The cache only
+    memoizes a config-derived decision, so dropping it when an engine is
+    configured costs one re-selection and keeps the two modes apart.
+    """
+    from vllm.v1.attention import selector as attn_selector
+
+    if not ascend_config.b1_paged_verify_config.enabled:
+        return
+    cache_clear = getattr(getattr(attn_selector, "_cached_get_attn_backend", None), "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+
+
+def _b1_declared_verify_signatures(model_config) -> set[tuple[int, bool]]:
+    """Return the layer classes the model adapter declares safe for B1.
+
+    Backend selection and the KV-cache spec are computed before any request
+    metadata exists, so the declaration must come from the checkpoint config,
+    never from ``mm_prefix_range``. Only the Gemma4 adapter exposes this
+    contract today; every other architecture must keep the default backend.
+    """
+    if model_config is None:
+        return set()
+    architectures = tuple(getattr(model_config, "architectures", None) or ())
+    if not any(architecture.startswith("Gemma4") for architecture in architectures):
+        return set()
+
+    from vllm_ascend.models.gemma4_mm import b1_causal_only_verify_signatures
+
+    return b1_causal_only_verify_signatures(model_config)
+
+
+def _b1_capability_declared(model_config, attn_selector_config) -> bool:
+    signature = (attn_selector_config.head_size, bool(attn_selector_config.has_sliding_window))
+    return signature in _b1_declared_verify_signatures(model_config)
+
+
+def _b1_kv_heads_per_rank(vllm_config) -> int | None:
+    """Return the KV heads each rank owns, or None when the split is invalid."""
+    model_config = getattr(vllm_config, "model_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if model_config is None or parallel_config is None:
+        return None
+    tp_size = getattr(parallel_config, "tensor_parallel_size", 0)
+    if not isinstance(tp_size, int) or tp_size <= 0:
+        return None
+    total_kv_heads = model_config.get_total_num_kv_heads()
+    if total_kv_heads <= 0 or total_kv_heads % tp_size:
+        return None
+    return total_kv_heads // tp_size
+
+
+def _b1_kv_connector_supported(vllm_config) -> bool:
+    """Whether a KV-transfer deployment fits the narrow B1 P/D contract.
+
+    B1 paged verify is only defined for a decode consumer that pulls KV
+    through ``MooncakeConnectorV2`` with exactly one KV head per rank: that
+    connector slices the 512-dim cache one head at a time. Producer nodes
+    never run the verify step and keep the default backend.
+    """
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return False
+    if getattr(kv_transfer_config, "kv_role", None) != "kv_consumer":
+        return False
+    if getattr(kv_transfer_config, "kv_connector", None) != "MooncakeConnectorV2":
+        return False
+    return _b1_kv_heads_per_rank(vllm_config) == 1
+
+
+def _want_b1_paged_verify(attn_selector_config) -> bool:
+    """Select the B1 paged-verify backend for the exact geometry it serves.
+
+    The shared Ascend backend runs every other GQA layer, but the
+    Gemma4-style head_dim=512 MTP verify step cannot be captured by its
+    TND/PA paths. Keep this narrowly scoped: static MTP, decoder
+    self-attention, head_dim=512, no sliding window, no
+    MLA/sparse/compress/PCP/DCP/sinks, and not A5 (where the stock
+    PagedAttention capture works). A KV connector is allowed only for the
+    narrow Mooncake decode-consumer contract in
+    ``_b1_kv_connector_supported``. Dynamic speculative decoding is excluded
+    because it captures verify widths below k+1. Otherwise keep the default
+    backend.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
+
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+    from vllm_ascend.utils import is_950
+
+    try:
+        ascend_config = get_ascend_config()
+    except RuntimeError:
+        # Backend selection can run without Ascend config init; the switch is
+        # opt-in, so treat that as disabled.
+        return False
+    if not ascend_config.b1_paged_verify_config.enabled:
+        return False
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return False
+    if not _b1_capability_declared(getattr(vllm_config, "model_config", None), attn_selector_config):
+        return False
+    spec_cfg = vllm_config.speculative_config
+    if spec_cfg is None:
+        return False
+    # Dynamic speculative decoding captures uniform verify widths below the
+    # configured maximum (including one query when the schedule picks K=0).
+    # The B1 capture contract only serves the full k+1 width, so keep dynamic
+    # SD on the default backend until those narrower graphs are supported.
+    if _uses_dynamic_speculative_decoding(spec_cfg):
+        logger.warning_once(
+            "b1_paged_verify_config.enabled is ignored with dynamic speculative decoding "
+            "(num_speculative_tokens_per_batch_size): B1 capture only supports the uniform "
+            "k+1 verify width, so the default attention backend is used."
+        )
+        return False
+    if attn_selector_config.head_size != FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
+        return False
+    if attn_selector_config.has_sliding_window:
+        return False
+    if attn_selector_config.attn_type != AttentionType.DECODER:
+        return False
+    # use_mm_prefix is allowed only when the model adapter declares this layer
+    # class causal-only (see _b1_capability_declared); the B1 op only captures
+    # uniform k+1 decode verify steps. Adaptive verification, in contrast,
+    # makes the decode graphs varlen, which that contract cannot serve.
+    if (
+        attn_selector_config.use_mla
+        or attn_selector_config.use_sparse
+        or attn_selector_config.use_pcp
+        or attn_selector_config.use_dcp
+        or (attn_selector_config.use_kv_connector and not _b1_kv_connector_supported(vllm_config))
+        or attn_selector_config.has_sink
+        or attn_selector_config.use_non_causal
+        or attn_selector_config.use_per_head_quant_scales
+        or getattr(attn_selector_config, "use_adaptive_verification", False)
+        or getattr(attn_selector_config, "use_rswa", False)
+        or getattr(attn_selector_config, "use_hisparse", False)
+    ):
+        return False
+    return not is_950()
+
+
+def _validate_b1_kv_connector_config(vllm_config: VllmConfig, ascend_config) -> None:
+    """Reject B1 opt-ins whose KV-transfer layout the backend cannot serve.
+
+    The B1 paged-verify capture is defined only for a decode consumer that
+    pulls KV through ``MooncakeConnectorV2`` with one KV head per rank.
+    Falling back to the default backend would hide that mismatch until the
+    verify graph capture fails, so reject it while configuring. Producer
+    nodes are left alone: they never run the verify step.
+    """
+    if not ascend_config.b1_paged_verify_config.enabled:
+        return
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return
+    if getattr(kv_transfer_config, "kv_role", None) != "kv_consumer":
+        return
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return
+
+    from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+
+    if (FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE, False) not in _b1_declared_verify_signatures(model_config):
+        return
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is None or _uses_dynamic_speculative_decoding(spec_cfg):
+        return
+    if _b1_kv_connector_supported(vllm_config):
+        return
+    raise ValueError(
+        "b1_paged_verify_config.enabled with KV transfer is supported only on a decode "
+        "consumer (kv_role='kv_consumer') using kv_connector='MooncakeConnectorV2' with "
+        f"one KV head per rank; got kv_connector={getattr(kv_transfer_config, 'kv_connector', None)!r}, "
+        f"kv_role={getattr(kv_transfer_config, 'kv_role', None)!r}, "
+        f"kv_heads_per_rank={_b1_kv_heads_per_rank(vllm_config)}."
+    )
 
 
 def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
