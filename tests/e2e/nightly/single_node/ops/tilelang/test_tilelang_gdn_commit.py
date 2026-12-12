@@ -27,6 +27,7 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
     pytest.importorskip("tilelang.ascend.language")
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
+    from vllm_ascend.attention.gdn_recoverssm_backend import bind_commit as bind_context
     from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
     from vllm_ascend.device.device_config import get_ascend_device_type
     from vllm_ascend.device.hardware import AscendDeviceType
@@ -81,7 +82,6 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
         ctx = GDNRecoverSSMCommitContext.create(layers, spec_query_len=window, max_num_reqs=8)
 
         if backend == "tilelang":
-            from vllm_ascend.attention.gdn_recoverssm_backend import bind_commit as bind_context
             from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import bind_commit
 
             ctx._commit_step = bind_context(ctx, bind_commit)
@@ -123,14 +123,16 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
     pytest.importorskip("tilelang.ascend.language")
     from vllm_ascend.device.device_config import get_ascend_device_type
     from vllm_ascend.device.hardware import AscendDeviceType
+
+    if get_ascend_device_type() != AscendDeviceType.A5:
+        pytest.skip("requires an A5 NPU")
+
     from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
         StateCommitJitKernel,
         StateCommitKey,
         static_state_parts_per_task,
     )
 
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("requires an A5 NPU")
     torch.manual_seed(2255201)
     batch, layers, heads, window, capacity = 9, 2, 3, 4, 12
     pages = 2 * batch + 1

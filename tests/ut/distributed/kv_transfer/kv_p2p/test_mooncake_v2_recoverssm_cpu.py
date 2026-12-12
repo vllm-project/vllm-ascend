@@ -28,17 +28,29 @@ def _worker(monkeypatch, recover):
     backing = torch.zeros(3 * 1048576, dtype=torch.int8)
     views, offset = [], 0
     for shape, dtype in zip(descriptor.shapes, descriptor.dtypes):
-        views.append(make_slab_view(backing, dtype=dtype, num_blocks=3, item_shape=shape, storage_offset=offset, block_stride=1048576))
+        views.append(
+            make_slab_view(
+                backing, dtype=dtype, num_blocks=3, item_shape=shape, storage_offset=offset, block_stride=1048576
+            )
+        )
         offset += views[-1][0].numel() * views[-1].element_size()
     w = module.MooncakeBaseConnectorWorker.__new__(module.MooncakeBaseConnectorWorker)
     w.__dict__.update(
         kv_cache_config=NS(num_blocks=3, kv_cache_tensors=[NS(size=backing.numel(), layers=["gdn"])]),
         vllm_config=NS(parallel_config=NS(cp_kv_cache_interleave_size=1)),
         ascend_config=NS(kvpp_config=NS(size=1)),
-        tp_rank=0, tp_size=2, pcp_rank=0, pcp_size=1,
-        layer_name_to_group_index={"gdn": 0}, layer_name_to_spec_index={"gdn": 0},
-        kv_cache_specs=[descriptor], engine_id="on" if recover else "off",
-        te_rpc_port=1, block_size=1024, side_channel_host="127.0.0.1", handshake_port=2,
+        tp_rank=0,
+        tp_size=2,
+        pcp_rank=0,
+        pcp_size=1,
+        layer_name_to_group_index={"gdn": 0},
+        layer_name_to_spec_index={"gdn": 0},
+        kv_cache_specs=[descriptor],
+        engine_id="on" if recover else "off",
+        te_rpc_port=1,
+        block_size=1024,
+        side_channel_host="127.0.0.1",
+        handshake_port=2,
     )
     monkeypatch.setattr(w, "_build_kv_cache_spec_mappings", MagicMock())
     monkeypatch.setattr(module.global_te, "register_buffer", MagicMock())
@@ -56,11 +68,23 @@ def test_off_and_recovery_share_two_state_wire_and_replay_stays_local(monkeypatc
     if receiver_recover:
         bv[2].fill_(11)
     am, bm = a.transfer_metadata, b.transfer_metadata
-    wire_a = NS(tp_rank=0, tp_size=2, pcp_rank=0, pcp_size=1, layer_names=am.layer_names,
-                kv_caches_base_addr=am.kv_caches_base_addr, block_shapes=am.block_shapes,
-                block_strides=am.block_strides, block_lens=am.block_lens)
-    remote_b = NS(metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: bm})},
-                  block_shapes=bm.block_shapes, block_strides=bm.block_strides, block_lens=bm.block_lens)
+    wire_a = NS(
+        tp_rank=0,
+        tp_size=2,
+        pcp_rank=0,
+        pcp_size=1,
+        layer_names=am.layer_names,
+        kv_caches_base_addr=am.kv_caches_base_addr,
+        block_shapes=am.block_shapes,
+        block_strides=am.block_strides,
+        block_lens=am.block_lens,
+    )
+    remote_b = NS(
+        metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: bm})},
+        block_shapes=bm.block_shapes,
+        block_strides=bm.block_strides,
+        block_lens=bm.block_lens,
+    )
     src: list[int] = []
     dst: list[int] = []
     sizes: list[int] = []
@@ -84,4 +108,6 @@ def test_persistent_mamba_transfer_spec_projection_and_validation():
     ple = MambaSpec(block_size=1024, shapes=((16, 32),), dtypes=(torch.bfloat16,), tp_replicated=True)
     assert module._persistent_mamba_transfer_spec(ple) is ple
     with pytest.raises(ValueError, match="FP32 third state"):
-        module._persistent_mamba_transfer_spec(replace(recover, dtypes=(torch.bfloat16, torch.bfloat16, torch.bfloat16)))
+        module._persistent_mamba_transfer_spec(
+            replace(recover, dtypes=(torch.bfloat16, torch.bfloat16, torch.bfloat16))
+        )
