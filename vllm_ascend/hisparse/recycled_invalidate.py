@@ -10,10 +10,10 @@ from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups
+from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups, _invalidate_recycled_range
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-_BLOCK_BUCKET = 8
+_BLOCK_BUCKET = 32
 _TILE = 2048
 _INT32_MAX = 2**31 - 1
 _JIT_POINTER_ALIGNMENT = 16
@@ -75,16 +75,19 @@ class RecycledGroupInvalidator:
             return None
         owner._prewarm(dummy_states)
         logger.info(
-            "HiSparse recycled invalidation prewarmed: rank=%d groups=%d state_dtype=int64 bucket=8",
+            "HiSparse recycled invalidation prewarmed: rank=%d groups=%d state_dtype=int64 bucket=%d",
             owner._rank,
             len(tables),
+            _BLOCK_BUCKET,
         )
         return owner
 
     def _prewarm(self, dummy_states: torch.Tensor) -> None:
         self._tiles = triton.cdiv(self._hot, _TILE)
         constants = (self._states, self._hot, self._block_size, _TILE)
-        self._kernel = _invalidate_recycled_groups[(len(self._tables), 1, self._tiles)](
+        grid = (len(self._tables), 1, self._tiles)
+        self._range_kernel = _invalidate_recycled_range[grid](self._pointer_table, dummy_states, 0, 0, *constants)
+        self._kernel = _invalidate_recycled_groups[grid](
             self._pointer_table, dummy_states, *([0] * _BLOCK_BUCKET), *constants
         )
         # Triton versions differ in whether a compiled launcher takes constexpr arguments.
@@ -120,7 +123,12 @@ class RecycledGroupInvalidator:
         blocks = _normalize_blocks(block_ids, self._block_size)
         if blocks is None:
             return False
-        launch = self._kernel[(len(self._tables), indices.numel(), self._tiles)]
+        grid = (len(self._tables), indices.numel(), self._tiles)
+        # Sorted unique IDs span a single interval iff there are no gaps.
+        if blocks[-1] - blocks[0] + 1 == len(blocks):
+            self._range_kernel[grid](self._pointer_table, indices, blocks[0], blocks[-1], *self._constants)
+            return True
+        launch = self._kernel[grid]
         for start in range(0, len(blocks), _BLOCK_BUCKET):
             chunk = blocks[start : start + _BLOCK_BUCKET]
             # Repeating the last ID preserves membership without a sentinel.

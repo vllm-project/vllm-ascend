@@ -20,6 +20,10 @@ from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
     "hot,blocks,page_rows",
     [
         (14336, [3], 128),
+        (2049, [4, 2, 3, 2], 1792),
+        (14336, list(range(1, 1025)), 128),
+        (2049, list(range(64, -1, -2)), 128),
+        (2049, [2**24 - 1, 0], 128),
         (2049, [0, 2, 7], 1792),
         (14336, [2**24 - 1], 128),
         (2049, [0, 2, 4, 6, 8, 10, 12, 16], 128),

@@ -153,7 +153,7 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `SOURCE_STRIDE`, `DEST_STRIDE` | Attribute | Physical page strides in bytes | Integer | Scalar |
 | `ROW_BYTES`, `BLOCK_ROWS`, `BLOCK_BYTES` | Attribute | Payload bytes and launch tiles | Integer | Scalar |
 
-### `_invalidate_recycled_groups`
+### `_invalidate_recycled_range` and `_invalidate_recycled_groups`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -162,7 +162,8 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | Tables addressed by `tables` | Input/Output | Tags whose `tag // PAGE_ROWS` is recycled become `-1` | INT32 | Contiguous `[STATES, HOT]` |
 | `STATES`, `HOT`, `PAGE_ROWS` | Attribute | State count, Hot capacity and Host block rows | Integer | Scalar |
 | `TILE` | Attribute | Number of tags per program | Integer | Scalar |
-| `b0` through `b7` | Input | Eight recycled Host block IDs passed as runtime arguments | INT32 | Scalars |
+| `first`, `last` | Input | Inclusive Host block bounds for a consecutive range | INT32 | Scalars |
+| `b0` through `b31` | Input | 32 recycled Host block IDs for a sparse batch | INT32 | Scalars |
 
 ## Constraints
 
@@ -184,12 +185,13 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 - Recycled invalidation supports the bound tables and stream on A3 and 950PR&950DT Products. Its
   initialization launch uses state `-1`, so no payload/tag memory is modified.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
-  the upstream worker path. Recycled block lists are deduplicated and split into
-  eight-ID buckets before launch. The last bucket repeats its final ID to fill
-  unused arguments. Both architectures reuse the compiled warmup kernel with
-  the live state count and eight runtime IDs. No block-ID tensor is uploaded.
-  For power-of-two page sizes, a bit mask recovers the page start from each
-  tag. Other page sizes use inclusive integer slot bounds. Both comparisons
+  the upstream worker path. The worker sorts and deduplicates recycled IDs.
+  A single block or a consecutive run needs one scan using inclusive bounds.
+  For IDs with gaps, the worker passes 32 IDs per launch and repeats the last
+  ID to fill unused arguments. Both kernels are precompiled with a negative
+  state sentinel. Neither path uploads a block-ID tensor.
+  For sparse batches with power-of-two page sizes, a bit mask recovers
+  the page start from each tag. Other page sizes use inclusive integer slot bounds. Both comparisons
   stay exact at the largest supported slot.
   Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure

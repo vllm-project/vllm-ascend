@@ -45,13 +45,17 @@ def binding(monkeypatch, request):
     compiled.src.signature = {"TILE": "constexpr"}
     compiled.__getitem__.return_value = launch
     warmup = Mock(return_value=compiled)
+    range_warmup = MagicMock()
     monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: request.param)
     monkeypatch.setattr(recycled, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(recycled.torch.accelerator, "current_stream", lambda: stream)
     monkeypatch.setattr(recycled, "async_tensor_h2d", upload)
+    monkeypatch.setattr(recycled, "_invalidate_recycled_range", {(2, 1, 5): range_warmup})
     monkeypatch.setattr(recycled, "_invalidate_recycled_groups", {(2, 1, 5): warmup})
     return SimpleNamespace(
         warmup=warmup,
+        range_warmup=range_warmup,
+        range_launch=range_warmup.return_value.__getitem__.return_value,
         worker=worker,
         tables=tables,
         device=device,
@@ -71,7 +75,8 @@ def test_warmup_uses_negative_state_without_invalidating_live_rows(binding):
         torch.int64,
     )
     assert binding.upload.call_args_list[1].args == ([-1], binding.device, torch.int64)
-    binding.warmup.assert_called_once_with(binding.sentinel, binding.sentinel, *([0] * 8), 3, 10240, 128, 2048)
+    binding.range_warmup.assert_called_once_with(binding.sentinel, binding.sentinel, 0, 0, 3, 10240, 128, 2048)
+    binding.warmup.assert_called_once_with(binding.sentinel, binding.sentinel, *([0] * 32), 3, 10240, 128, 2048)
     assert binding.worker._pending_invalid_block_ids == [9, 1, 9]
 
 
@@ -97,22 +102,34 @@ def test_ineligible_warmup_keeps_upstream_path(binding, monkeypatch, reason):
     assert recycled.RecycledGroupInvalidator.bind(worker) is None
     binding.upload.assert_not_called()
     binding.launch.assert_not_called()
+    binding.range_launch.assert_not_called()
 
 
-@pytest.mark.parametrize("count", [1, 8, 9, 17])
-def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, count):
+@pytest.mark.parametrize("count", [1, 2, 33, 1024])
+def test_contiguous_blocks_use_one_range_launch(binding, count):
     owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
-    blocks = list(reversed(range(count))) + [0]
+    blocks = list(reversed(range(3, 3 + count))) + [3]
     binding.worker._pending_invalid_block_ids = blocks
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, blocks, states)
-    chunks = [list(call.args[2:10]) for call in binding.launch.call_args_list]
-    assert len(chunks) == (count + 7) // 8
-    assert all(len(chunk) == 8 for chunk in chunks)
-    assert sorted({block for chunk in chunks for block in chunk}) == list(range(count))
-    assert all(call.args[1] is states for call in binding.launch.call_args_list)
-    tail = list(range((count - 1) // 8 * 8, count))
-    assert chunks[-1] == tail + [count - 1] * (8 - len(tail))
+    binding.range_launch.assert_called_once_with(binding.sentinel, states, 3, count + 2, 3, 10240, 128, 2048)
+    binding.launch.assert_not_called()
+    assert binding.upload.call_count == 2
+
+
+@pytest.mark.parametrize("count", [2, 31, 32, 33, 65])
+def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, count):
+    owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
+    ids = list(range(0, 2 * count, 2))
+    blocks = ids[::-1] + [0]
+    binding.worker._pending_invalid_block_ids = blocks
+    states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
+    assert owner.try_call(binding.worker, blocks, states)
+    binding.range_launch.assert_not_called()
+    padded = ids + [ids[-1]] * (-count % 32)
+    assert binding.launch.call_count == len(padded) // 32
+    for i, call in enumerate(binding.launch.call_args_list):
+        assert call.args == (binding.sentinel, states, *padded[i * 32 : (i + 1) * 32], 3, 10240, 128, 2048)
 
 
 @pytest.mark.parametrize(
@@ -140,6 +157,7 @@ def test_runtime_changes_fall_back_without_launch(binding, monkeypatch, reason):
         blocks[:] = [1.5]
     assert not owner.try_call(binding.worker, blocks, states)
     binding.launch.assert_not_called()
+    binding.range_launch.assert_not_called()
 
 
 def test_recycled_ids_use_precompiled_kernel_without_per_bucket_upload(binding):
@@ -149,5 +167,5 @@ def test_recycled_ids_use_precompiled_kernel_without_per_bucket_upload(binding):
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, binding.worker._pending_invalid_block_ids, states)
     compiled.__getitem__.assert_called_once_with((2, 2, 5))
-    binding.launch.assert_called_once_with(binding.sentinel, states, 1, *([9] * 7))
+    binding.launch.assert_called_once_with(binding.sentinel, states, 1, *([9] * 31))
     assert binding.upload.call_count == 2

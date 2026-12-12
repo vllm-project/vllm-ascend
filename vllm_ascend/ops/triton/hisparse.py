@@ -374,12 +374,39 @@ def gather_resident_rows_kernel(
     tl.store(destination + dst_offset[:, None] + byte[None, :], payload, mask=mask)
 
 
-# Keep the eight block IDs dynamic across warmup and serving. Fixed comparisons
-# avoid the binary search that fails TritonToUnstructure on A3.
-@triton.jit(
-    do_not_specialize=["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"],
-    do_not_specialize_on_alignment=["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"],
-)
+@triton.jit
+def _load_recycled_tile(tables, state_indices, STATES: tl.constexpr, HOT: tl.constexpr, TILE: tl.constexpr):
+    table = tl.load(tables + tl.program_id(0)).to(tl.pointer_type(tl.int32))
+    state = tl.load(state_indices + tl.program_id(1))
+    slot = tl.program_id(2) * TILE + tl.arange(0, TILE)
+    mask = (state >= 0) & (state < STATES) & (slot < HOT)
+    ptr = table + state * HOT + slot
+    value = tl.load(ptr, mask=mask, other=_INVALID_INDEX)
+    return ptr, mask, value
+
+
+@triton.jit(do_not_specialize=["first", "last"], do_not_specialize_on_alignment=["first", "last"])
+def _invalidate_recycled_range(
+    tables,
+    state_indices,
+    first,
+    last,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    PAGE_ROWS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    hit = (value >= first * PAGE_ROWS) & (value <= last * PAGE_ROWS + (PAGE_ROWS - 1))
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+
+
+# Keep IDs dynamic across warmup and serving. Fixed comparisons avoid
+# the binary search that fails TritonToUnstructure on A3.
+_BLOCK_ARGS = [f"b{i}" for i in range(32)]
+
+
+@triton.jit(do_not_specialize=_BLOCK_ARGS, do_not_specialize_on_alignment=_BLOCK_ARGS)
 def _invalidate_recycled_groups(
     tables,
     state_indices,
@@ -391,26 +418,78 @@ def _invalidate_recycled_groups(
     b5,
     b6,
     b7,
+    b8,
+    b9,
+    b10,
+    b11,
+    b12,
+    b13,
+    b14,
+    b15,
+    b16,
+    b17,
+    b18,
+    b19,
+    b20,
+    b21,
+    b22,
+    b23,
+    b24,
+    b25,
+    b26,
+    b27,
+    b28,
+    b29,
+    b30,
+    b31,
     STATES: tl.constexpr,
     HOT: tl.constexpr,
     PAGE_ROWS: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    table = tl.load(tables + tl.program_id(0)).to(tl.pointer_type(tl.int32))
-    state = tl.load(state_indices + tl.program_id(1))
-    slot = tl.program_id(2) * TILE + tl.arange(0, TILE)
-    mask = (state >= 0) & (state < STATES) & (slot < HOT)
-    ptr = table + state * HOT + slot
-    value = tl.load(ptr, mask=mask, other=_INVALID_INDEX)
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
     # Integer page starts stay exact at INT32_MAX on A3, unlike division.
-    blocks = (b0, b1, b2, b3, b4, b5, b6, b7)
+    blocks = (
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+        b16,
+        b17,
+        b18,
+        b19,
+        b20,
+        b21,
+        b22,
+        b23,
+        b24,
+        b25,
+        b26,
+        b27,
+        b28,
+        b29,
+        b30,
+        b31,
+    )
     hit = tl.full((TILE,), False, tl.int1)
     if (PAGE_ROWS & (PAGE_ROWS - 1)) == 0:
         page_start = value & (-PAGE_ROWS)
-        for i in tl.static_range(8):
+        for i in tl.static_range(32):
             hit = hit | (page_start == blocks[i] * PAGE_ROWS)
     else:
-        for i in tl.static_range(8):
+        for i in tl.static_range(32):
             first = blocks[i] * PAGE_ROWS
             hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
