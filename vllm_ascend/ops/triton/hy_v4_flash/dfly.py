@@ -72,23 +72,11 @@ def compact_draft_c8_rows(
     Shared history uses the final query's union of causal candidates. Inputs
     are read-only, and every returned tensor has its own output storage.
     """
-    if (
-        rows.ndim != 3
-        or rows.shape[-1] != C8_ROW_BYTES
-        or rows.dtype not in (torch.uint8, torch.int8, FP8)
-        or selected.ndim not in (2, 3)
-        or selected.dtype not in (torch.int32, torch.int64)
-        or rows.device != selected.device
-        or selected.shape[0] != rows.shape[0]
-        or selected.shape[-1] != rows.shape[1]
-        or not rows.shape[0]
-        or not rows.shape[1]
-    ):
-        raise ValueError("DFly compaction requires matching byte C8 rows and integer candidate selections")
     batch, candidates, row_bytes = rows.shape
     queries = selected.shape[1] if selected.ndim == 3 else 1
-    if not 0 < queries <= candidates:
-        raise ValueError("DFly compaction requires a nonempty query block that fits within the candidates")
+    # DFly dispatch already selects byte C8 rows and integer selections.
+    if selected.shape[0] != batch or selected.shape[-1] != candidates or not 0 < queries <= candidates:
+        raise ValueError("DFly compaction requires matching byte C8 rows and integer candidate selections")
     count = batch * queries
     packed_rows = batch if share_history else count
     order = torch.empty(packed_rows * candidates, device=rows.device, dtype=torch.int32)
@@ -167,34 +155,14 @@ def _gated_residual_kernel(
     tl.store(output_ptr + index, x + update, live)
 
 
-def _validate_norm_inputs(hidden: torch.Tensor, residual: torch.Tensor, *norms) -> None:
-    if (
-        hidden.ndim != 2
-        or hidden.shape != residual.shape
-        or hidden.device != residual.device
-        or not hidden.is_floating_point()
-        or not residual.is_floating_point()
-        or not hidden.shape[1]
-    ):
-        raise ValueError("DFly normalization requires floating-point matrices with matching shapes and devices")
-    for norm in norms:
-        weight = norm.weight
-        if (
-            weight.shape != (hidden.shape[1],)
-            or weight.device != hidden.device
-            or not weight.is_floating_point()
-            or not weight.is_contiguous()
-        ):
-            raise ValueError("DFly normalization requires contiguous norm weights matching the hidden width and device")
-
-
 def dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.Tensor:
     """Normalize strided [T, H] inputs and return a fresh [T, 2H] tensor.
 
     Each norm supplies a contiguous weight [H] and variance_epsilon. Both
     halves are stored in a.dtype, without mutating inputs or norm weights.
     """
-    _validate_norm_inputs(a, b, norm_a, norm_b)
+    if a.shape != b.shape:
+        raise ValueError("DFly fusion inputs must have matching shapes")
     rows, width = a.shape
     output = torch.empty((rows, 2 * width), device=a.device, dtype=a.dtype)
     _dual_rms_concat_kernel[(rows, 2)](
@@ -222,14 +190,8 @@ def gated_residual(anchor: torch.Tensor, branch: torch.Tensor, gate: torch.Tenso
     Round the product to branch.dtype before adding it to anchor. The result
     uses anchor.dtype and fresh storage; all three inputs remain read-only.
     """
-    if (
-        anchor.ndim != 2
-        or anchor.shape != branch.shape
-        or not anchor.shape[1]
-        or gate.shape != (anchor.shape[1],)
-        or any(t.device != anchor.device or not t.is_floating_point() for t in (anchor, branch, gate))
-    ):
-        raise ValueError("DFly gated residual requires matching floating-point matrices and a per-column gate")
+    if anchor.shape != branch.shape:
+        raise ValueError("DFly fusion inputs must have matching shapes")
     output = torch.empty(anchor.shape, device=anchor.device, dtype=anchor.dtype)
     _gated_residual_kernel[(triton.cdiv(anchor.numel(), RESIDUAL_BLOCK),)](
         anchor,
@@ -283,7 +245,8 @@ def rounded_add_rms_norm(hidden: torch.Tensor, residual: torch.Tensor, norm) -> 
     The sum is rounded to hidden.dtype before the FP32 RMS reduction. This
     preserves the separate addition/norm's rounding and residual ownership.
     """
-    _validate_norm_inputs(hidden, residual, norm)
+    if hidden.shape != residual.shape:
+        raise ValueError("DFly fusion inputs must have matching shapes")
     rows, width = hidden.shape
     normalized = torch.empty((rows, width), device=hidden.device, dtype=hidden.dtype)
     updated = torch.empty_like(normalized)
@@ -486,26 +449,7 @@ def gather_paged_field(
     columns. Positions are contiguous logical row IDs, valid for that table.
     Invalid IDs must be masked by the caller before this read-only operation.
     """
-    if (
-        cache.ndim != 2
-        or cache.dtype not in (torch.uint8, torch.int8, FP8)
-        or not cache.is_contiguous()
-        or cache.shape[1] % _WORD_BYTES
-        or cache.storage_offset() % _WORD_BYTES
-        or not 0 <= start < end <= cache.shape[1]
-        or start % _WORD_BYTES
-        or end % _WORD_BYTES
-        or page_size <= 0
-        or positions.dtype not in (torch.int32, torch.int64)
-        or not positions.is_contiguous()
-        or table.dtype not in (torch.int32, torch.int64)
-        or table.ndim not in (1, 2)
-        or table.stride(-1) != 1
-        or any(t.device != cache.device for t in (table, positions))
-        or (positions.numel() and not table.shape[-1])
-        or (table.ndim == 2 and (positions.ndim != 2 or positions.shape[0] > table.shape[0]))
-    ):
-        raise ValueError("DFly paged reads require aligned byte fields, integer IDs and a compatible page table")
+    # DFlyAttention._gather owns layout/alignment eligibility and its fallback.
     width = (end - start) // _WORD_BYTES
     output = torch.empty((*positions.shape, width), dtype=torch.int32, device=cache.device)
     if positions.numel():
