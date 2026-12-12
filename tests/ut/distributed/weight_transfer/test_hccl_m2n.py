@@ -15,9 +15,9 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 from vllm.distributed.utils import StatelessProcessGroup
+from vllm.distributed.weight_transfer import m2n_common
 from vllm.distributed.weight_transfer.base import ParamMeta, Shard, WeightSource
 from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory, WeightTransferTrainerFactory
-from vllm.distributed.weight_transfer import m2n_common
 from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh, M2NParamMeta
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
@@ -29,7 +29,6 @@ from vllm_ascend.distributed.weight_transfer.hccl_m2n_packed import (
     transfer_packed_parameters,
 )
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import plan_rank_transfers, transfer_parameter
-
 
 HAS_M2N_ROUTES = hasattr(m2n_common, "build_m2n_transfer_routes")
 requires_m2n_routes = pytest.mark.skipif(not HAS_M2N_ROUTES, reason="requires vLLM M2N transfer routes")
@@ -852,7 +851,11 @@ def test_packed_transfer_with_staged_destinations_and_mark_loaded(monkeypatch):
         session=_TransferSession(cast(Any, _MemoryP2P(1, queues)), recv_pieces, batches, packed_buffer_size_bytes=1024),
     )
 
+    with pytest.raises(ValueError, match="contiguous manifest order"):
+        worker.receive_weights(M2NWeightTransferUpdateInfo(names=["fused.k", "fused.q"]))
+    assert worker._next_parameter_index == 0
     worker.receive_weights(M2NWeightTransferUpdateInfo(names=["fused.q", "fused.k"]))
+    assert worker._next_parameter_index == 2
     torch.testing.assert_close(fused_target[0:2, :], w_q)
     torch.testing.assert_close(fused_target[2:4, :], w_k)
     assert marked == ["fused.weight", "fused.weight"]

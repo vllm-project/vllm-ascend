@@ -8,13 +8,18 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+
 from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
-from vllm_ascend.distributed.weight_transfer.hccl_m2n_packed import plan_packed_batches, transfer_packed_parameters
+from vllm_ascend.distributed.weight_transfer.hccl_m2n_packed import (
+    _PackedSlot,
+    plan_packed_batches,
+    transfer_packed_parameters,
+)
 from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
     TransferPiece,
     plan_rank_transfers,
@@ -88,6 +93,7 @@ SUPPORTED_DTYPES: frozenset[torch.dtype] = frozenset(
     dtype for dtype in UPSTREAM_SUPPORTED_DTYPES if _is_hccl_dtype(dtype)
 )
 ACL_FORMAT_ND = 2
+_MAX_STAGING_BYTES = 512 * 1024 * 1024
 
 
 def _hccl_routes(
@@ -283,13 +289,36 @@ class _TransferSession:
     packed_buffer_size_bytes: int = 0
     comm_stream: torch.npu.Stream | None = None
     plan_agreed: bool = True
+    slots: tuple[_PackedSlot, _PackedSlot] | None = field(default=None, init=False)
+    _fallback_buffers: dict[int, torch.Tensor] = field(default_factory=dict, init=False)
+    _fallback_bytes: int = field(default=0, init=False)
+    _fallback_stream: torch.npu.Stream | None = field(default=None, init=False)
     # On a failed non-packed stream drain, keep tensors alive until process exit
     # because raw HCCL pointers are invisible to PyTorch's NPU allocator.
     _unsynchronized_tensors: ClassVar[list[torch.Tensor]] = []
 
     def close(self) -> None:
         self.comm_stream = None
+        self.slots = None
+        self._fallback_buffers.clear()
+        self._fallback_bytes = 0
+        self._fallback_stream = None
         self.group.close()
+
+    def fallback_buffer(self, index: int, meta: M2NParamMeta, stream: torch.npu.Stream) -> torch.Tensor:
+        # The loader may retain multiple weights. Never alias different indices
+        # and cap persistent storage even for a fully replicated checkpoint.
+        buffer = self._fallback_buffers.get(index)
+        if buffer is None:
+            buffer = torch.empty(meta.shape, dtype=meta.dtype, device=self.group.device)
+            if self._fallback_bytes + buffer.nbytes > _MAX_STAGING_BYTES:
+                return buffer
+            self._fallback_buffers[index] = buffer
+            self._fallback_bytes += buffer.nbytes
+        if self._fallback_stream is not None and self._fallback_stream != stream:
+            stream.wait_stream(self._fallback_stream)
+        self._fallback_stream = stream
+        return buffer
 
     def finalize_plan(
         self,
@@ -350,6 +379,8 @@ class _TransferSession:
         if selected_batches:
             if self.comm_stream is None:
                 self.comm_stream = torch.npu.Stream(device=self.group.device)
+            if self.slots is None:
+                self.slots = (_PackedSlot(), _PackedSlot())
             yield from transfer_packed_parameters(
                 self.group,
                 stream,
@@ -358,12 +389,12 @@ class _TransferSession:
                 selected_batches,
                 send=send,
                 comm_stream=self.comm_stream,
+                slots=self.slots,
                 needs_host_sync=needs_host_sync,
             )
             return
 
         # Bound in-flight staging/keepalive memory (e.g. large staged MoE weights).
-        max_keepalive_bytes = 512 * 1024 * 1024
         keepalive: list[torch.Tensor] = []
         keepalive_bytes = 0
         try:
@@ -377,7 +408,7 @@ class _TransferSession:
                 else:
                     keepalive_bytes += sum(t.numel() * t.element_size() for t in keepalive[before:])
                 yield tensor
-                if keepalive_bytes >= max_keepalive_bytes:
+                if keepalive_bytes >= _MAX_STAGING_BYTES:
                     self._drain_keepalive(stream, keepalive)
                     keepalive_bytes = 0
         finally:
@@ -724,6 +755,15 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
             start = self._next_parameter_index
             if requested_indices != list(range(start, start + len(requested_indices))):
                 raise ValueError("hccl_m2n requires contiguous manifest order")
+            # Sender batches are fixed by the full manifest. A partial receive
+            # must end on a batch boundary to preserve HCCL message sizes.
+            stop = start + len(requested_indices)
+            if session.packed_buffer_size_bytes and start < stop < len(self._metas):
+                batches = session.batches if session.plan_agreed else plan_packed_batches(
+                    self._metas, session.packed_buffer_size_bytes
+                )
+                if any(batch.start < stop < batch.stop for batch in batches):
+                    raise ValueError("hccl_m2n receive range splits a packed batch")
         except Exception as exc:
             if session.plan_agreed:
                 raise
@@ -755,7 +795,7 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
                 elif destination.kind == "staged":
                     yield torch.empty(destination.shape, dtype=meta.dtype, device=self.device)
                 else:
-                    yield torch.empty(meta.shape, dtype=meta.dtype, device=self.device)
+                    yield session.fallback_buffer(index, meta, stream)
 
         received = session.transfer(
             stream,
