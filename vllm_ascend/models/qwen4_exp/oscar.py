@@ -53,4 +53,5 @@ def rotate_oscar_qkv(
 def restore_oscar_output_(layer: nn.Module, output: torch.Tensor) -> None:
     """Restore the head channels in the caller's buffer before its sigmoid gate."""
     if getattr(layer, "o_rot", None) is not None:
-        output.copy_(_rotate(output, layer.o_rot))
+        # Cast as part of the write to the caller's buffer.
+        output.copy_(F.linear(output.float(), layer.o_rot))

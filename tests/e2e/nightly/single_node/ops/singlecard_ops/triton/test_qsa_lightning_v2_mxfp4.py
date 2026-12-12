@@ -11,11 +11,30 @@ from vllm_ascend.models.qwen4_exp.lightning_indexer import (
     qsa_select_paged_tokens_lightning_v2,
     store_quantized_indexer_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
 
 pytestmark = pytest.mark.skipif(
     not HAS_TRITON or get_ascend_device_type() != AscendDeviceType.A5,
     reason="Requires Ascend 950 QuantLightningIndexerV2",
 )
+
+
+@torch.inference_mode()
+def test_indexer_store_preserves_page_gaps_and_skips_invalid_slots():
+    stride = 32 * 96
+    storage = torch.full((2 + 2 * stride,), 255, dtype=torch.uint8, device="npu")
+    packet = storage.as_strided((2, 32, 1, 68), (stride, 68, 68, 1), storage_offset=2)
+    rows = torch.randn(4, 1, 256, dtype=torch.bfloat16, device="npu")[..., ::2]
+    slots = torch.tensor([1, 33, -1, 64], device="npu")
+    store_quantized_indexer_rows(packet, slots, rows)
+
+    keys, scales = quantize_qsa_mxfp4(rows[:2])
+    expected = torch.full(storage.shape, 255, dtype=torch.uint8)
+    for page in range(2):
+        base = 2 + page * stride
+        expected[base + 64 : base + 128] = keys[page, 0].cpu()
+        expected[base + 32 * 64 + 4 : base + 32 * 64 + 8] = scales.view(torch.uint8)[page].flatten().cpu()
+    torch.testing.assert_close(storage.cpu(), expected)
 
 
 @torch.inference_mode()

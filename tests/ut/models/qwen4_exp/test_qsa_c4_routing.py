@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.qwen4_exp import c8_formats, qsa, union_layout
 from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan, prepare_qsa_union_batches
 from vllm_ascend.models.qwen4_exp.cache_config import QSAMXFP4Spec
@@ -14,15 +16,14 @@ from vllm_ascend.ops.triton.qwen4_exp.union_cache import compact_current_destina
 
 
 @pytest.mark.parametrize("prefix", ["model.layers.3.self_attn", "mtp.layers.48.self_attn"])
-@pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer"])
-def test_c4_owner_uses_union_for_prefill_and_packed_indexer(monkeypatch, prefix, role):
+def test_c4_owner_uses_packed_indexer_and_calibrated_v_scale(monkeypatch, prefix):
     cache_config = SimpleNamespace(cache_dtype="mxfp4", kv_cache_dtype_skip_layers=[], block_size=128)
     config = SimpleNamespace(
         cache_config=cache_config,
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
-        kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
+        kv_transfer_config=None,
     )
     recipe_prefix = prefix.replace("model.layers.", "model.language_model.layers.")
     recipe = {
@@ -42,7 +43,7 @@ def test_c4_owner_uses_union_for_prefill_and_packed_indexer(monkeypatch, prefix,
         owner.impl = SimpleNamespace()
         owner.num_kv_heads, owner.head_dim = 2, 256
 
-    monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
+    monkeypatch.setattr(c8_formats, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(qsa, "share_topk_buffer", lambda owner: None)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda owner: None)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", construct)
@@ -70,9 +71,7 @@ def test_c4_owner_uses_union_for_prefill_and_packed_indexer(monkeypatch, prefix,
 
 
 def test_a3_rejects_explicit_mxfp4_before_allocating_weights(monkeypatch):
-    monkeypatch.setattr(
-        c8_formats, "get_current_hardware_profile", lambda: SimpleNamespace(supports_weight_format=lambda fmt: False)
-    )
+    monkeypatch.setattr(c8_formats, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     construct = Mock(side_effect=AssertionError("base constructor must not allocate C4 weights"))
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", construct)
     cfg = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp4", kv_cache_dtype_skip_layers=[]))

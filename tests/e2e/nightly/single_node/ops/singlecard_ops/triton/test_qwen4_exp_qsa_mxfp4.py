@@ -6,8 +6,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, quantize_qsa_mxfp4_value
-from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows, store_qsa_mxfp4_kv
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 
 pytestmark = pytest.mark.skipif(
@@ -28,7 +27,14 @@ def test_c4_fused_store_preserves_page_gaps_and_invalid_slots(dim, channel_strid
     axes = (heads, 128) if is_hnd else (128, heads)
     widths = (dim // 2, dim // 2, dim // 32)
     generator = torch.Generator().manual_seed(75)
-    rows = [torch.randint(1, 255, (4, heads, width), generator=generator, dtype=torch.uint8) for width in widths]
+    key = torch.randn(4, heads, dim * 2, generator=generator, dtype=torch.bfloat16).npu()[..., ::2]
+    inv = torch.exp2(torch.arange(heads * dim).reshape(heads, dim) % 5 - 2)
+    # Exercise independent source strides, per-head scales and exact E2M1 midpoint ties.
+    midpoint = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0])
+    value = (midpoint.repeat(dim // 8) / inv).bfloat16().npu().expand(4, -1, -1)
+    packed, scales = quantize_qsa_mxfp4(key)
+    expected_v = torch.tensor([0xA1, 0xC3, 0xE5, 0xF7], dtype=torch.uint8).repeat(4, heads, dim // 8)
+    rows = (packed.cpu(), expected_v, scales.view(torch.uint8).flatten(-2).cpu())
     backings = [
         torch.zeros((3, pitch, heads, width * channel_stride), dtype=torch.uint8, device="npu")
         for pitch, width in zip((129, 130, 131), widths)
@@ -39,7 +45,7 @@ def test_c4_fused_store_preserves_page_gaps_and_invalid_slots(dim, channel_strid
 
     caches = [cache_view(backing) for backing in backings]
     slots = torch.tensor([127, 0, -1, 0, 256, 0, 128, 0], device="npu")[::2]
-    store_qsa_mxfp4_kv(*(row.npu() for row in rows), *caches, slots, is_hnd=is_hnd)
+    store_qsa_mxfp4_kv(key, value, inv.npu(), *caches, slots, is_hnd=is_hnd)
     for backing, row in zip(backings, rows):
         expected = torch.zeros(backing.shape, dtype=torch.uint8)
         expected_cache = cache_view(expected)
@@ -51,16 +57,9 @@ def test_c4_fused_store_preserves_page_gaps_and_invalid_slots(dim, channel_strid
 @pytest.mark.parametrize("dim", [192, 256])
 @pytest.mark.parametrize("interleaved", [False, True], ids=["dense", "interleaved"])
 def test_c4_cache_and_union_history(dim, interleaved):
-    # Each case covers all midpoints (ties away from zero), saturation, alternating
-    # channel scales, and a non-contiguous projection view.
-    midpoint = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0])
-    codes = torch.tensor([0xA1, 0xC3, 0xE5, 0xF7], dtype=torch.uint8)
+    value = torch.tensor([0xA1, 0xC3, 0xE5, 0xF7], dtype=torch.uint8).repeat(dim // 8).npu()
     exponents = (torch.arange(dim) % 3 + 126).to(torch.uint8)
     scales = torch.exp2(exponents.float() - 127)
-    values = (midpoint.repeat(dim // 8) * scales).bfloat16()
-    source = torch.stack([values, -values], dim=-1).unsqueeze(0).unsqueeze(0).npu()
-    value = quantize_qsa_mxfp4_value(source[..., 0], scales.reciprocal().npu())
-    torch.testing.assert_close(value.cpu().flatten(), codes.repeat(dim // 8), rtol=0, atol=0)
 
     generator = torch.Generator().manual_seed(75)
     k = torch.randn(2, 128, 1, dim, dtype=torch.bfloat16, generator=generator)
@@ -110,11 +109,22 @@ def test_c4_decode_gbsa(dim):
     keys = torch.full((3, 128, 1, dim), -1, dtype=torch.bfloat16)
     keys[0].fill_(1)
     keys[2, 0].fill_(1)
-    k, ks = quantize_qsa_mxfp4(keys.npu())
+    k = torch.empty(3, 128, 1, dim // 2, dtype=torch.uint8, device="npu")
+    v = torch.empty_like(k)
+    ks_bytes = torch.empty(3, 128, 1, dim // 32, dtype=torch.uint8, device="npu")
+    ks = ks_bytes.view(torch.float8_e8m0fnu).unflatten(-1, (dim // 64, 2))
     target = torch.tensor([-2, 1], dtype=torch.bfloat16).repeat(dim // 2)
     values = (-target).expand_as(keys).clone()
     values[2, 0, 0] = target
-    v = quantize_qsa_mxfp4_value(values.flatten(0, 1).npu(), torch.ones(dim, device="npu")).view_as(k)
+    slots = torch.arange(3 * 128, device="npu")
+    keys = keys.flatten(0, 1).npu()
+    values = values.flatten(0, 1).npu()
+    inv = torch.ones(dim, device="npu")
+
+    def store(key_cache, value_cache):
+        store_qsa_mxfp4_kv(keys, values, inv, key_cache, value_cache, ks_bytes, slots, is_hnd=False)
+
+    store(k, v)
     vs = torch.full((3, 2, 1, dim, 2), 127, dtype=torch.uint8, device="npu").view(torch.float8_e8m0fnu)
     indices = torch.tensor([[0, -1, -1, -1]] * 2, dtype=torch.int32, device="npu")
     table = torch.tensor([[2], [0]], dtype=torch.int32, device="npu")
@@ -143,11 +153,9 @@ def test_c4_decode_gbsa(dim):
     dense = decode(k, v)
     expected = torch.stack((target, -target))[:, None].expand_as(dense)
     torch.testing.assert_close(dense, expected, rtol=0.18, atol=0)
-    slots = torch.arange(k.shape[0] * 128, device="npu")
     for padding_rows in (0, 2):
         # Start inside the backing, as for a layer after the first slab slot.
         backing = torch.zeros(4, 2 * 128 + padding_rows, 1, dim // 2, dtype=torch.uint8, device="npu")
         key_cache, value_cache = backing[1:, :128], backing[1:, 128:256]
-        for cache, payload in ((key_cache, k), (value_cache, v)):
-            qsa_store_cache_rows(cache, slots, payload.flatten(0, 1))
+        store(key_cache, value_cache)
         torch.testing.assert_close(decode(key_cache, value_cache), dense, rtol=0, atol=0)

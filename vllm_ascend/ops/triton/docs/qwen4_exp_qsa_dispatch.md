@@ -67,10 +67,12 @@ It computes one E8M0 exponent per 32 values using ModelSlim FA3's
 It writes contiguous E2M1 bytes and E8M0 scales shaped `[..., D/64, 2]`.
 The head width specializes the kernel, and the input row count sets the launch grid.
 
-`quantize_qsa_mxfp4_value` takes BF16 or FP16 values shaped `[T,H,D]` and one inverse scale per local head and
-channel. A Triton program reads one strided head row and writes contiguous packed bytes to a new
-`[T,H,D/2]` tensor. Like the Q/K quantizer, it chooses the nearest E2M1 level and rounds midpoint ties
-away from zero. Head count and head width specialize the kernel. The token count determines its launch grid.
+`store_qsa_mxfp4_kv` quantizes K and V directly into the cache in one launch. Each program handles one
+token and KV head, skips invalid slots, and writes packed K, packed V and E8M0 key scales using each
+destination's strides. V uses the checkpoint's per-channel inverse scale and rounds E2M1 midpoint ties
+away from zero. The original floating-point rows remain available to Union prefill.
+`store_mxfp4_indexer_keys` uses the same Q/K rounding to write compressed D128 keys and four E8M0
+scales per row in one launch. It writes to the original pages even when the reader combines page pairs.
 
 Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` uses the physical page ID and
 the K and V tensors' independent page strides to read either dense or interleaved C4 history.
@@ -84,7 +86,7 @@ They also compare CANN mode 4 decode on dense pages with interleaved cache write
 
 ## Constraints
 
-- `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. The explicit output width equals `GROUPS`.
+- `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. Mode 4 reserves one extra slot for an incomplete group up to a width of 512. At capacity the incomplete group replaces the last full group.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.

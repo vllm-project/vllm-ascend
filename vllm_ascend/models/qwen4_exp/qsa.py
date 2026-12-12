@@ -51,12 +51,11 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.triton.linearnorm import qsa_rmsnorm_mrope as _qsa_rmsnorm_mrope  # noqa: F401
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, quantize_qsa_mxfp4_value
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     can_fuse_qsa_compress_norm_store,
     qsa_compress_groups_with_ratio,
     qsa_store_cache_rows,
-    store_qsa_mxfp4_kv,
     store_qsa_mxfp8_kv,
 )
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
@@ -602,12 +601,10 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
         is_hnd = resolve_qsa_kv_layout(key_cache)[1] == "PA_BNBD"
         if kv_format is QSAKVCacheFormat.MXFP4_C4:
-            key, key_scale = quantize_qsa_mxfp4(key)
-            value = quantize_qsa_mxfp4_value(value, layer.v_cache_scale_reciprocal)
             store_qsa_mxfp4_kv(
                 key,
                 value,
-                key_scale.view(torch.uint8).flatten(-2),
+                layer.v_cache_scale_reciprocal,
                 key_cache,
                 value_cache,
                 kv_cache[2],

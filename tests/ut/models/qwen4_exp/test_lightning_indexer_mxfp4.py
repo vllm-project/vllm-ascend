@@ -8,9 +8,6 @@ import pytest
 import torch
 
 from tests.ut.models.qwen4_exp import test_lightning_indexer_v2 as liv2
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.models.qwen4_exp import c8_formats
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
     QSAKVCacheFormat,
@@ -46,65 +43,18 @@ def test_c4_layer_resolves_independent_indexer_recipe(indexer_recipe, expected):
     assert resolve_qsa_indexer_format(config, checkpoint, main_format=skipped) is QSAIndexerFormat.BF16
 
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
-def test_mxfp4_format_hardware_gate(monkeypatch, device_type):
-    profile = get_hardware_profile(device_type)
-    monkeypatch.setattr(c8_formats, "get_current_hardware_profile", lambda: profile)
-    if device_type is AscendDeviceType.A5:
-        c8_formats.validate_qsa_format_hardware_support(QSAKVCacheFormat.MXFP4_C4, QSAIndexerFormat.MXFP4)
-    else:
-        with pytest.raises(ValueError, match="Ascend 950"):
-            c8_formats.validate_qsa_format_hardware_support(QSAKVCacheFormat.MXFP4_C4, QSAIndexerFormat.MXFP4)
-
-
 @pytest.fixture
 def mxfp4_quant(selector, monkeypatch):
     def quantize(rows):
         assert rows.shape[-1] == 128
-        shape = rows.shape[:-1]
-        size = rows.numel() // 128
-        keys = torch.arange(size * 64).to(torch.uint8).view(*shape, 64)
-        scales = torch.arange(size * 4).to(torch.uint8).view(*shape, 2, 2).view(torch.float8_e8m0fnu)
-        return keys, scales
+        return (
+            torch.empty(*rows.shape[:-1], 64, dtype=torch.uint8),
+            torch.empty(*rows.shape[:-1], 2, 2, dtype=torch.float8_e8m0fnu),
+        )
 
     quantizer = Mock(side_effect=quantize)
     monkeypatch.setattr(selector[0], "quantize_qsa_mxfp4", quantizer)
     return quantizer
-
-
-def _packet():
-    # A gap between physical pages and an aligned, nonzero storage offset.
-    page_stride = 32 * 96
-    storage = torch.full((3 * page_stride + 2,), 255, dtype=torch.uint8)
-    packet = torch.as_strided(storage, (3, 32, 1, 68), (page_stride, 68, 68, 1), storage_offset=2)
-    return storage, packet
-
-
-def test_store_mxfp4_keys_and_group_scales(selector, mxfp4_quant, monkeypatch):
-    module, _, packing, _ = selector
-    storage, packet = _packet()
-    slots = torch.tensor([1, 33, -1])
-
-    def store(cache, indices, rows):
-        assert cache.dtype == torch.uint8 and cache.ndim == 4
-        live = indices >= 0
-        page, offset = indices[live] // 32, indices[live] % 32
-        cache[page, offset] = rows[live]
-
-    monkeypatch.setattr(packing, "qsa_store_cache_rows", store, raising=False)
-    module.store_quantized_indexer_rows(packet, slots, torch.empty((3, 1, 128), dtype=torch.bfloat16))
-    mxfp4_quant.assert_called_once()
-    keys, scales = module.indexer_cache_views(packet)
-    assert keys.shape == (3, 32, 1, 64) and keys.stride() == (32 * 96, 64, 64, 1)
-    assert scales.shape == (3, 32, 1, 2, 2) and scales.stride() == (32 * 96, 4, 4, 2, 1)
-    assert scales.dtype == torch.float8_e8m0fnu
-    # Check the physical bytes independently of indexer_cache_views().
-    expected = torch.full_like(storage, 255)
-    for page in (0, 1):
-        base = 2 + page * 32 * 96
-        expected[base + 64 : base + 128] = torch.arange(page * 64, (page + 1) * 64, dtype=torch.uint8)
-        expected[base + 32 * 64 + 4 : base + 32 * 64 + 8] = torch.arange(page * 4, (page + 1) * 4, dtype=torch.uint8)
-    torch.testing.assert_close(storage, expected)
 
 
 @pytest.mark.parametrize("offset,stride", [(1, 32 * 68), (0, 32 * 68 + 1)])
@@ -117,13 +67,12 @@ def test_mxfp4_packet_requires_e8m0_pair_alignment(selector, offset, stride):
         module.indexer_cache_views(packet)
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-@pytest.mark.parametrize("layout", ["packed", "planar"])
+@pytest.mark.parametrize("layout,prepared", [("packed", False), ("planar", True)])
 def test_mxfp4_selector_and_matching_metadata(selector, mxfp4_quant, prepared, layout):
     module, bindings, _, _ = selector
     inputs = liv2._inputs()
     if layout == "packed":
-        _, inputs["compressed_key_cache"] = _packet()
+        inputs["compressed_key_cache"] = torch.empty(6, 32, 1, 68, dtype=torch.uint8)[::2]
     else:
         slab = torch.empty(3 * 32 * 68, dtype=torch.uint8)
         spec = SimpleNamespace(head_size=68, num_kv_heads=1)

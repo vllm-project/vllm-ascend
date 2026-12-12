@@ -8,7 +8,6 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_explicit_residual import prepare_qsa_gbsa_inputs as prepare_explicit
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
@@ -133,8 +132,7 @@ def qsa_gbsa_attention(
         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
 
     explicit_residuals = quant_mode == GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
-    prepare_inputs = prepare_explicit if explicit_residuals else prepare_qsa_gbsa_inputs
-    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_inputs(
+    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
         compact_indices,
         logical_positions,
         seq_lens,
@@ -142,7 +140,8 @@ def qsa_gbsa_attention(
         block_table,
         num_kv_heads,
         query_start_loc,
-        **({"saved_row_lengths": True} if saved_row_lengths else {}),
+        saved_row_lengths=saved_row_lengths,
+        explicit_residuals=explicit_residuals,
     )
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.

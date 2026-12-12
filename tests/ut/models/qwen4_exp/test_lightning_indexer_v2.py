@@ -64,6 +64,7 @@ def selector(monkeypatch):
     preparation.__dict__.update(prepare_qsa_lightning_v2_inputs=Mock(side_effect=reference_prepare))
     quantization = ModuleType("vllm_ascend.ops.triton.qwen4_exp.mxfp4")
     quantization.quantize_qsa_mxfp4 = Mock()
+    quantization.store_mxfp4_indexer_keys = Mock()
     for module in (upstream, packing, utilities, preparation, quantization):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/lightning_indexer.py"

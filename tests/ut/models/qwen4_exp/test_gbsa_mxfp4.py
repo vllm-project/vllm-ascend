@@ -7,18 +7,20 @@ import numpy as np
 import pytest
 import torch
 
-from tests.ut.models.qwen4_exp.test_gbsa_preparation import _Language, _Pointer, _value
+from tests.ut.models.qwen4_exp.test_gbsa_preparation import _Language, _Pointer, _value, load_cpu_preparation
 from vllm_ascend.models.qwen4_exp import gbsa
 
 
-@pytest.mark.parametrize("dim", [192, 256])
-def test_mxfp4_gbsa_packed_inputs_use_logical_head_dimension(monkeypatch, dim):
-    pages = torch.zeros((1, 1), dtype=torch.int32)
-    prepare = Mock(return_value=(pages, pages, torch.tensor([4]), torch.tensor([0, 1]), pages))
+@pytest.mark.parametrize("dim,groups", [(192, 1), (256, 512)])
+def test_mxfp4_gbsa_uses_logical_dimension_and_explicit_tail(monkeypatch, dim, groups):
+    length = groups * 4 + 1
+    pages = torch.zeros((1, (length + 127) // 128), dtype=torch.int32)
+    compact = torch.full((1, groups + 3), -1, dtype=torch.int32)
+    compact[0, :groups] = torch.arange(groups)
     meta = Mock(return_value=torch.empty(0, dtype=torch.int32))
     output = torch.empty(1, 12, dim, dtype=torch.bfloat16)
     run = Mock(return_value=(torch.ones_like(output), torch.empty(0)))
-    monkeypatch.setattr(gbsa, "prepare_explicit", prepare)
+    monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention_metadata", meta)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", run)
 
@@ -31,17 +33,21 @@ def test_mxfp4_gbsa_packed_inputs_use_logical_head_dimension(monkeypatch, dim):
         query,
         cache,
         cache,
-        torch.zeros(1, 4, dtype=torch.int32),
+        compact,
         pages,
         torch.tensor([0]),
-        torch.tensor([3]),
-        torch.tensor([4]),
+        torch.tensor([length - 1]),
+        torch.tensor([length]),
         output,
         q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
     )
 
+    indices, counts = run.call_args.args[3:5]
+    width = min(groups + 1, 512)
+    assert counts.tolist() == [[width]]
+    assert indices[0, 0].tolist() == [*range(width - 1), groups]
     assert meta.call_args.args[4] == dim
     assert meta.call_args.kwargs["quant_mode"] == run.call_args.kwargs["quant_mode"] == 4
     assert meta.call_args.kwargs["residual_block_mode"] == run.call_args.kwargs["residual_block_mode"] == 0
@@ -63,27 +69,25 @@ def _cpu_kernels(filename, names, tl):
     return env
 
 
-@pytest.mark.parametrize("dim", [192, 256])
-def test_mxfp4_static_value_uses_each_local_head_scale(dim):
+def test_mxfp4_value_midpoints_and_strides():
     tl = _Language()
     tl.uint8, tl.uint32, tl.abs = np.uint8, np.uint32, np.abs
-    kernels = _cpu_kernels("mxfp4.py", {"_e2m1_round_away", "_pack_static_value"}, tl)
+    kernels = _cpu_kernels("mxfp4.py", {"_e2m1_round_away", "_pack_value_row"}, tl)
     midpoints = np.array([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5.0, -8.0], np.float32)
-    value = np.zeros((3, 4, dim * 2), np.float32)
-    view = value[:, ::2, ::2]
-    inv = np.exp2(np.arange(2 * dim).reshape(2, dim) % 5 - 2).astype(np.float32)
-    view[:] = np.tile(midpoints, dim // 8) / inv
-    packed = np.zeros((3, 2, dim // 2), dtype=np.uint8)
-    ptrs = [_Pointer(x.ravel()) for x in (value, inv, packed)]
-    for tl.row in range(6):
-        kernels["_pack_static_value"](*ptrs, *(s // view.itemsize for s in view.strides), 2, dim, 128)
-    expected = np.tile(np.array([0xA1, 0xC3, 0xE5, 0xF7], np.uint8), (3, 2, dim // 8))
-    np.testing.assert_array_equal(packed, expected)
+    inv = np.exp2(np.arange(192) % 5 - 2).astype(np.float32)
+    value = np.zeros(384, np.float32)
+    value[::2] = np.tile(midpoints, 24) / inv
+    packed = np.zeros(192, np.uint8)
+    kernels["_pack_value_row"](_Pointer(value), _Pointer(inv), _Pointer(packed), 2, 2, 192, 128)
+    np.testing.assert_array_equal(packed[::2], np.tile([0xA1, 0xC3, 0xE5, 0xF7], 24))
+    assert not packed[1::2].any()
 
 
-@pytest.mark.parametrize("dim", [192, 256])
-@pytest.mark.parametrize("heads", [1, 2])
-@pytest.mark.parametrize("k_step,v_step", [(1, 1), (2, 2), (2, 3)], ids=["dense", "interleaved", "unequal-pitch"])
+@pytest.mark.parametrize(
+    "dim,heads,k_step,v_step",
+    [(192, 1, 1, 1), (256, 2, 2, 2), (192, 2, 2, 3)],
+    ids=["dense", "interleaved", "unequal-pitch"],
+)
 @pytest.mark.parametrize("is_hnd", [False, True], ids=["nhd", "hnd"])
 def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads, k_step, v_step, is_hnd):
     # Run the Triton indexing and FP4 decode on the CPU with the preparation

@@ -20,7 +20,7 @@ from vllm_ascend.models.qwen4_exp.qsa_quantization import (
     indexer_quant_mode,
 )
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
-from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
+from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
 from .c8_formats import QSAIndexerFormat
@@ -103,16 +103,14 @@ def coalesce_mxfp4_indexer_read_pages(cache: QSAIndexerCache) -> tuple[torch.Ten
 def store_quantized_indexer_rows(packet: QSAIndexerCache, slots: torch.Tensor, rows: torch.Tensor) -> None:
     from vllm_ascend.ops.triton.qwen4_exp.qsa import qsa_store_cache_rows
 
-    mode = _cache_quant_mode(packet)
     keys, scales = indexer_cache_views(packet)
-    key_rows, scale_rows = quantize_indexer_rows(rows, mode)
-    # The Triton store takes one fixed-width row per token. Copy encoded bytes
-    # for sub-byte keys and for E8M0 scales, preserving gaps between pages.
+    if keys.dtype == torch.uint8:
+        store_mxfp4_indexer_keys(rows, keys, scales, slots)
+        return
+
+    key_rows, scale_rows = quantize_indexer_rows(rows)
     qsa_store_cache_rows(keys.view(torch.uint8), slots, key_rows.view(torch.uint8))
-    if mode == 5:
-        qsa_store_cache_rows(scales.view(torch.uint8).flatten(-2), slots, scale_rows.view(torch.uint8).flatten(-2))
-    else:
-        qsa_store_cache_rows(scales.unsqueeze(-1), slots, scale_rows)
+    qsa_store_cache_rows(scales.unsqueeze(-1), slots, scale_rows)
 
 
 class QSAIndexerMetadataProtocol(Protocol):
