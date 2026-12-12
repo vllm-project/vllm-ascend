@@ -1,0 +1,22 @@
+pr: 23681
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in L2 similarity cache for ECMemcacheConnector: when an
+      image or video misses the exact `mm_hash` match, a perceptually similar
+      cached encoder embedding (pHash recall + SSIM verification) can be reused
+      instead of re-running the vision encoder. Turn it on with
+      `ec_connector_extra_config.similarity_cache.enabled=true`; it is off by
+      default, and other modalities keep the exact-match behavior.
+  - category: config
+    text: >-
+      Added the `ec_connector_extra_config.similarity_cache` block. Matching is
+      tuned with `matcher` (only `phash_ssim`), `max_hamming` (default 3) and
+      `ssim_threshold` (default 0.99); similarity metadata is bounded by
+      `max_capacity` (default 1000000), `eviction_threshold` (default 0.95) and
+      `lower_watermark` (default 0.9); resized pixel tensors are loaded through
+      `resized_image_recv_buffer_size` (default 512 MiB of registered host
+      memory, allocated on first use). Setting `shared_index_endpoint` to the
+      same value on every scheduler (with `shared_index_namespace`,
+      `shared_index_mode` = `embedded` by default or `external`, and
+      `shared_index_timeout_ms` = 1000) shares one index across DP ranks.
