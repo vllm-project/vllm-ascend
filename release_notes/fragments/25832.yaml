@@ -1,0 +1,12 @@
+pr: 25832
+entries:
+  - category: bugfix
+    text: >-
+      Users can now transfer sliding-window KV cache through Mooncake V2 when
+      prefill and decode use different logical page sizes over matching physical
+      blocks, in both default pull and layerwise push modes.
+  - category: bugfix
+    text: >-
+      Kimi K3.1 GQA DSpark drafts no longer lose long-context cache capacity
+      solely because Mooncake P/D is enabled. BLHNC draft caches also use the
+      correct head-major shape and execution layout. No new options are required.
