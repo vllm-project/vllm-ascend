@@ -68,21 +68,55 @@ For a new initialization path, check that the caller encloses component construc
 
 Ordinary component registration does not require adding the operator to a central list or calling `registry.warmup()` from the component. The worker owns compilation timing.
 
-## Example: Q-RMS
+## Example: Register a Triton kernel
 
-The existing [rms_norm.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/rms_norm.py) shows the complete wrapper and runtime call:
-
-1. `TritonQRmsKernel.CompileKey` contains `dim`, `block_m` and `dtype`.
-2. `get_warmup_keys` enumerates reachable power-of-two `block_m` values up to the UB-derived bound.
-3. `warmup_inputs` supplies tensor metadata and all launcher arguments, including `num_vectorcore`.
-4. `triton_q_rms` calculates the runtime tile, allocates the output and calls `_TRITON_Q_RMS_KERNEL`.
-
-[dsa_v1.py](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/attention/dsa_v1.py) registers that instance during construction:
+The following pseudocode shows how to register a Triton kernel. In the operator module, bind the kernel to a warmup wrapper and create one instance for the component to import.
 
 ```python
-from vllm_ascend.ops.triton.rms_norm import _TRITON_Q_RMS_KERNEL
+# example_triton.py (operator module)
+@triton.jit
+def example_kernel(...): ...
 
-_TRITON_Q_RMS_KERNEL.register_warmup(vllm_config)
+
+class ExampleTritonKernel(AscendTritonJitKernel["ExampleTritonKernel.CompileKey"]):
+    kernel = example_kernel
+
+    @dataclass(frozen=True)
+    class CompileKey: ...
+
+    def dispatch(self, ...): ...
+    def get_warmup_keys(self, vllm_config): ...
+    def warmup_inputs(self, compile_key): ...
+
+    @kernel_launcher
+    def __call__(self, ...): ...
+
+
+# Use this same instance for registration and runtime calls.
+EXAMPLE_TRITON_KERNEL = ExampleTritonKernel()
+```
+
+`VllmConfig` holds the current engine's settings, including its model, parallelism, and cache configuration. The runner passes this object to the component's constructor as `vllm_config`.
+
+Pass that same object to `register_warmup`. The wrapper's `get_warmup_keys(vllm_config)` can then read the fields it needs, such as `vllm_config.model_config.dtype`, to determine which kernel variants to prepare for this engine.
+
+```python
+# example_component.py (component that uses the operator)
+from vllm.config import VllmConfig
+
+from .example_triton import EXAMPLE_TRITON_KERNEL
+
+
+class ExampleComponent:
+    def __init__(self, vllm_config: VllmConfig):
+        EXAMPLE_TRITON_KERNEL.register_warmup(vllm_config)
+```
+
+In the runner, construct the component inside the active registry window. Without an active registry, `register_warmup` silently skips registration.
+
+```python
+with runner.jit_warmup_registry.activate():
+    component = ExampleComponent(runner.vllm_config)
 ```
 
 ## Validation
