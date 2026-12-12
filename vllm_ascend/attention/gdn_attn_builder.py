@@ -293,6 +293,52 @@ def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
     return cu_kern, st_kern, keep
 
 
+def _gdn_head_dims(hf_text_config):
+    """Return (linear_key_head_dim, linear_value_head_dim), defaulting to 128."""
+    linear_attn_config = getattr(hf_text_config, "linear_attn_config", None)
+    if isinstance(linear_attn_config, dict):
+        return (
+            linear_attn_config.get("linear_key_head_dim", 128),
+            linear_attn_config.get("linear_value_head_dim", 128),
+        )
+    return (
+        getattr(hf_text_config, "linear_key_head_dim", 128),
+        getattr(hf_text_config, "linear_value_head_dim", 128),
+    )
+
+
+def _gdn_uses_forced_triton_prefill(hf_text_config) -> bool:
+    """True when the model's GDN head dim cannot use the AscendC prefill ops.
+
+    The AscendC GDN prefill ops require Dk == Dv == 128; any other head dim is
+    forced onto the Triton pipeline, which never consumes the prebuilt chunk
+    tensors produced by ``_build_non_spec_chunked_prefill_metadata``.
+    """
+    k_dim, v_dim = _gdn_head_dims(hf_text_config)
+    return k_dim != 128 or v_dim != 128
+
+
+def _empty_non_spec_chunked_prefill_metadata() -> GDNChunkedPrefillMetadata:
+    """All-None chunk metadata for forced-Triton-only GDN models.
+
+    Every field has a None/empty fallback in the Triton pipeline (
+    ``chunk_gated_delta_rule`` builds its own indices when a field is missing),
+    so no device tensor or host tuple is produced here.  This is what lets a
+    D != 128 model skip the per-step index construction and the device->host
+    syncs of ``_build_non_spec_chunked_prefill_metadata``.
+    """
+    return GDNChunkedPrefillMetadata(
+        cu_seqlens_host=(),
+        chunk_indices_chunk64_host=(),
+        chunk_indices_chunk64=None,
+        chunk_offsets_chunk64=None,
+        update_chunk_offsets_chunk64=None,
+        final_chunk_indices_chunk64=None,
+        chunk_indices_large_block=None,
+        block_indices_cumsum=None,
+    )
+
+
 def _build_non_spec_chunked_prefill_metadata(
     builder,
     cu_seqlens_cpu: torch.Tensor,
@@ -437,6 +483,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
+        # Dk/Dv != 128 GDN models run the forced-Triton pipeline, which never
+        # consumes the prebuilt chunk tensors; skip building them to avoid the
+        # per-step device->host syncs.
+        self._skip_chunk_metadata = _gdn_uses_forced_triton_prefill(hf_text_config)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
         self._ascend_gdn_checkpoints = (
             bool(layer_names)
@@ -1279,11 +1330,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
             if self._USE_COMMON_KERNEL_METADATA:
-                non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
-                    self,
+                non_spec_chunked_prefill_metadata = self._build_or_skip_chunked_prefill_metadata(
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
@@ -1603,6 +1652,20 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
             return result
         return self._finalize_updated_metadata(result)
+
+    def _build_or_skip_chunked_prefill_metadata(
+        self,
+        prefill_query_start_loc_cpu: torch.Tensor,
+        device: torch.device,
+    ) -> GDNChunkedPrefillMetadata:
+        if self._skip_chunk_metadata:
+            return _empty_non_spec_chunked_prefill_metadata()
+        return _build_non_spec_chunked_prefill_metadata(
+            self,
+            prefill_query_start_loc_cpu,
+            device,
+            build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+        )
 
     def _build_prefill_has_initial_state(
         self,
