@@ -20,6 +20,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
@@ -78,6 +79,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     get_block_hashes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
+from vllm_ascend.utils import is_deepseek_v41
 
 if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
@@ -515,6 +517,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _start_kv_transfer_threads(self) -> None:
         if self.use_layerwise_transfer:
+            if (
+                self.backend_name == "memcache"
+                and self.kv_role == "kv_producer"
+                and self.m_store.store is None
+                and is_deepseek_v41(self.hf_config)
+                and get_ascend_device_type() == AscendDeviceType.A3
+            ):
+                # On A3, binding the AICPU scheduler after Memcache imports remote
+                # BM mappings can stall the first prefill in halMemBindSibling.
+                from vllm_ascend.models.deepseek_v41.engram.common import warmup_shared_engram_aicpu
+
+                warmup_shared_engram_aicpu()
             self.m_store.ensure_initialized()
         elif self.use_block_key_layerwise:
             self.m_store.validate_layerwise_support()

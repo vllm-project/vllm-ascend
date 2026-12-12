@@ -64,6 +64,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker as layerwise_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerRecvingThread,
     KVCacheStoreLayerSendingThread,
@@ -2395,6 +2396,49 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.m_store.register_buffer.assert_called_once_with(
             [BufferDescriptor(address=cache.data_ptr(), size_bytes=cache.nbytes)]
         )
+
+    def test_layerwise_memcache_warms_aicpu_before_importing_remote_memory(self):
+        worker = self._make_worker(extra_config={"backend": "memcache"}, use_layerwise=True)
+        worker._transfer_threads_started = True
+        worker.m_store.store = None
+        calls = MagicMock()
+        worker.m_store.ensure_initialized = calls.initialize
+        common = SimpleNamespace(warmup_shared_engram_aicpu=calls.warmup)
+        with (
+            patch.dict("sys.modules", {"vllm_ascend.models.deepseek_v41.engram.common": common}),
+            patch.object(layerwise_worker, "get_ascend_device_type", return_value=layerwise_worker.AscendDeviceType.A3),
+            patch.object(layerwise_worker, "is_deepseek_v41", return_value=True),
+        ):
+            worker._start_kv_transfer_threads()
+            self.assertEqual(calls.mock_calls, [call.warmup(), call.initialize()])
+
+            calls.reset_mock()
+            calls.warmup.side_effect = RuntimeError("AICPU startup failed")
+            with self.assertRaisesRegex(RuntimeError, "AICPU startup failed"):
+                worker._start_kv_transfer_threads()
+            calls.initialize.assert_not_called()
+
+    def test_layerwise_memcache_skips_unrelated_aicpu_warmup(self):
+        device = layerwise_worker.AscendDeviceType
+        for role, family, ds41, store in (
+            ("kv_consumer", device.A3, True, None),
+            ("kv_producer", device.A2, True, None),
+            ("kv_producer", device.A3, False, None),
+            ("kv_producer", device.A3, True, object()),
+        ):
+            with self.subTest(role=role, family=family, ds41=ds41, store=store):
+                worker = self._make_worker(kv_role=role, extra_config={"backend": "memcache"}, use_layerwise=True)
+                worker._transfer_threads_started = True
+                worker.m_store.store = store
+                common = MagicMock()
+                with (
+                    patch.dict("sys.modules", {"vllm_ascend.models.deepseek_v41.engram.common": common}),
+                    patch.object(layerwise_worker, "get_ascend_device_type", return_value=family),
+                    patch.object(layerwise_worker, "is_deepseek_v41", return_value=ds41),
+                ):
+                    worker._start_kv_transfer_threads()
+                common.warmup_shared_engram_aicpu.assert_not_called()
+                worker.m_store.ensure_initialized.assert_called_once_with()
 
     def test_layerwise_shutdown_joins_threads_before_releasing_store(self):
         worker = self._make_worker(extra_config={"backend": "memcache"}, use_layerwise=True)
