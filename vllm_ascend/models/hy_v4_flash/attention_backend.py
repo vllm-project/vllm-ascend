@@ -785,9 +785,8 @@ def _attend_eager(
         )
         sparse_prefill = None
         if use_cann_sparse:
-            sparse_prefill = _SparsePrefillAttention(
-                layer, query[start:stop], cache, block_table, block_size, seq_len, all_prefill
-            )
+            prefill_cls = getattr(layer, "prefill_attention_cls", _SparsePrefillAttention)
+            sparse_prefill = prefill_cls(layer, query[start:stop], cache, block_table, block_size, seq_len, all_prefill)
             if early_fusion:
                 processed_until += sparse_prefill.collect_full_recall(loop_stop - start, chunk)
             if processed_until < loop_stop:
@@ -994,6 +993,11 @@ def _compact_c8_context(layer, query, cache, table, block_size, selected, prepar
     from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import attend_compact_c8
 
     batch, queries, width = selected.shape
+    attend_paged = getattr(layer, "attend_paged_c8", None)
+    if seq_lens is not None and attend_paged is not None:
+        context = attend_paged(query, cache, table, block_size, selected, seq_lens)
+        if context is not None:
+            return context
     contexts = []
     for requests in _request_tiles(batch):
         size = requests.stop - requests.start
@@ -1209,7 +1213,11 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
         return
 
-    score_groups = layer.indexer is not None and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
+    score_groups = (
+        layer.indexer is not None
+        and not getattr(layer, "_short_indexpool_capture", False)
+        and layer.max_model_len > (layer.indexer.budget + 1) * layer.indexer.ratio
+    )
     use_paged_pool = False
     page_scales = layer.decode_index_scales
     use_c8_pages = page_scales is not None and num_queries <= PAGED_C8_MAX_QUERIES
@@ -1428,6 +1436,20 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 selected = candidates[request]
         if snapshot is not None:
             snapshot[start:stop, : selected.shape[-1]].copy_(selected)
+        attend_paged = getattr(layer, "attend_paged_c8", None)
+        if not layer.use_pd_decode and attend_paged is not None:
+            context = attend_paged(
+                query[start:stop],
+                cache,
+                table.unsqueeze(0),
+                block_size,
+                selected.unsqueeze(0),
+                seq_lens[request : request + 1],
+            )
+            if context is not None:
+                value = _head_bmm(context, wv)
+                out[start:stop].copy_(value.reshape_as(out[start:stop]))
+                continue
         if (
             layer.use_pd_decode
             and layer.native_decode_attention

@@ -1054,6 +1054,7 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
                 if (
                     decode
                     and self.indexer is not None
+                    and not getattr(self, "_short_indexpool_capture", False)
                     and self.max_model_len > (self.indexer.budget + 1) * self.indexer.ratio
                 ):
                     q_c = torch_npu.npu_rms_norm(q_a, norm.weight, norm.variance_epsilon)[0]
