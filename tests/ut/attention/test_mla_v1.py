@@ -301,6 +301,8 @@ def test_mla_fused_preprocess_checks_weight_support(quant_method, device_type, e
         "vllm_ascend.attention.mla_v1.get_current_hardware_profile", return_value=get_hardware_profile(device_type)
     ):
         assert impl._fused_preprocess_type() == expected_type
+        impl.fused_qkv_a_proj = SimpleNamespace()
+        assert impl._fused_preprocess_type() is None
         impl.fused_qkv_a_proj = None
         assert impl._fused_preprocess_type() is None
 
@@ -2267,6 +2269,49 @@ class TestAscendMLAImpl(TestBase):
         self.assertTrue(hasattr(self.impl, "weight_dkv_kr"))
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dq"))
         self.assertTrue(hasattr(self.impl, "dequant_scale_w_dkv_kr"))
+
+    def test_mxfp8_mlapo_reload_preserves_graph_inputs(self):
+        self.impl.vllm_config.weight_transfer_config = object()
+        self._check_mxfp8_reload_graph_inputs()
+
+    def test_mxfp8_mlapo_disk_reload_preserves_graph_inputs(self):
+        # Disk reload can run without either RL or a weight transfer engine.
+        self.impl.vllm_config.weight_transfer_config = None
+        self.impl.vllm_config.additional_config = {"refresh": True, "rl_config": {"enabled": False}}
+        self.assertFalse(init_ascend_config(self.impl.vllm_config).rl_config.enabled)
+        self._check_mxfp8_reload_graph_inputs()
+
+    @patch("vllm_ascend.attention.mla_v1.get_current_hardware_profile")
+    @patch("torch_npu.npu_format_cast", side_effect=lambda weight, _: weight.clone())
+    def _check_mxfp8_reload_graph_inputs(self, _mock_format_cast, mock_profile):
+        mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
+        self.impl.enable_mlapo = True
+        self.impl.qkv_a_gate_fused = False
+        self.impl.q_lora_rank = 4
+        quant_method = AscendLinearMethod(object.__new__(AscendW8A8MXFP8DynamicLinearMethod))
+        self.impl.fused_qkv_a_proj = MagicMock(quant_method=quant_method)
+        self.impl.q_proj = MagicMock(quant_method=quant_method)
+        names = (
+            "weight_dq",
+            "weight_dkv_kr",
+            "weight_uq_qr",
+            "dequant_scale_w_dq",
+            "dequant_scale_w_dkv_kr",
+            "dequant_scale_w_uq_qr",
+        )
+        captured = {}
+        for value in (1, 2, 1):
+            self.impl.fused_qkv_a_proj.weight.data = torch.full((8, 8), float(value)).to(torch.float8_e4m3fn)
+            self.impl.q_proj.weight.data = torch.full((4, 6), float(value)).to(torch.float8_e4m3fn)
+            self.impl.fused_qkv_a_proj.weight_scale = torch.full((2, 8, 2), value, dtype=torch.uint8)
+            self.impl.q_proj.weight_scale.data = torch.full((1, 6, 2), value, dtype=torch.uint8)
+            self.impl._process_weights_for_fused(torch.bfloat16)
+            for name in names:
+                tensor = getattr(self.impl, name)
+                original, address = captured.setdefault(name, (tensor, tensor.data_ptr()))
+                self.assertIs(tensor, original, name)
+                self.assertEqual(tensor.data_ptr(), address, name)
+                self.assertTrue(original.float().eq(value).all(), name)
 
     @patch("vllm_ascend.attention.mla_v1.DeviceOperator")
     @patch("torch_npu.npu_fused_infer_attention_score")
