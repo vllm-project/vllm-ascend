@@ -197,29 +197,46 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
         sorted_indices = torch.where(sorted_indices == sentinel, -1, sorted_indices)
         if metadata.smla_sinks is None:
             raise RuntimeError("Sparse MLA requires persistent sinks owned by SparseMLAMetadataState.")
-        # MTP and shared indexers can reuse selections while positions advance.
-        # Count the actual left-aligned prefix on every call, including target
-        # FULL graphs whose query shape still matches the metadata capacity.
         topk_length = metadata.smla_topk_length[: query.shape[0]]
-        metadata.smla_topk_length.zero_()
-        # The builder refreshes this persistent mask outside graph capture.
-        # A Python token count used here would freeze at the captured batch size.
-        valid = metadata.smla_valid_mask[: query.shape[0]]
-        topk_length.copy_((sorted_indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
-        cu_seqlens_q = metadata.query_start_loc
-        if query.shape[0] != metadata.smla_topk_length.shape[0]:
-            # Eager and piecewise execution trim graph-padding query rows.
-            cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
-        plan = build_smla_metadata(
-            metadata,
-            metadata.smla_metadata,
-            query.shape[1],
-            query.shape[2],
-            sorted_indices.shape[-1],
-            cu_seqlens_q,
-            topk_length,
-            hif8=hif8,
-        )
+        # Every sparse layer of one forward receives the same query layout, the
+        # same sequence lengths and the same length-determined selected counts,
+        # so the core-split plan derived from them is layer-invariant (plan,
+        # counts and cu_seqlens verified byte-identical across layers on full
+        # decode traces). The first sparse layer of the forward builds the plan
+        # once; the remaining layers reuse the cached plan, lengths and
+        # cu_seqlens. The metadata object is rebuilt per forward (and per MTP
+        # draft/target build), which bounds the cache to exactly one forward.
+        # Layers whose shapes or quantization differ fall back to per-layer
+        # builds through the signature check below.
+        signature = (hif8, query.shape[0], query.shape[1], query.shape[2], sorted_indices.shape[-1])
+        cached = getattr(metadata, "smla_plan_cache", None)
+        if cached is not None and cached[0] == signature:
+            plan, cu_seqlens_q = cached[1], cached[2]
+        else:
+            # MTP and shared indexers can reuse selections while positions
+            # advance, and target FULL graphs keep the metadata capacity, so
+            # count the actual left-aligned prefix of this forward's selection
+            # here instead of trusting a stale buffer.
+            metadata.smla_topk_length.zero_()
+            # The builder refreshes this persistent mask outside graph capture.
+            # A Python token count used here would freeze at the captured batch size.
+            valid = metadata.smla_valid_mask[: query.shape[0]]
+            topk_length.copy_((sorted_indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
+            cu_seqlens_q = metadata.query_start_loc
+            if query.shape[0] != metadata.smla_topk_length.shape[0]:
+                # Eager and piecewise execution trim graph-padding query rows.
+                cu_seqlens_q = cu_seqlens_q.clamp(max=query.shape[0])
+            plan = build_smla_metadata(
+                metadata,
+                metadata.smla_metadata,
+                query.shape[1],
+                query.shape[2],
+                sorted_indices.shape[-1],
+                cu_seqlens_q,
+                topk_length,
+                hif8=hif8,
+            )
+            metadata.smla_plan_cache = (signature, plan, cu_seqlens_q)  # type: ignore[attr-defined]
         # SFA supplies its own sparse mask. The DSA adapter strips decode indices.
         attention_op, _ = _get_sparse_flash_mla_ops()
         quant_kwargs = {}
