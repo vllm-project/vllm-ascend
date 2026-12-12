@@ -474,7 +474,10 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         vllm_config=config,
         compress_ratio=4,
     )
-    raw_spec = raw_cache.get_kv_cache_config(config).spec
+    if hasattr(qsa.QSARawKeyCache, "get_kv_cache_config"):
+        raw_spec = raw_cache.get_kv_cache_config(config).spec
+    else:
+        raw_spec = raw_cache.get_kv_cache_spec(config)
     assert not raw_spec.dcp_sharded
     raw_builder = qsa.AscendPCPQSAIndexerMetadataBuilder(raw_spec, ["raw"], config, device)
     # Rank 0 reads the head and tail separately. Compression sees all four rows across the owner boundary.
