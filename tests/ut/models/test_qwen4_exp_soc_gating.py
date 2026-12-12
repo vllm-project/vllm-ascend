@@ -4,6 +4,7 @@
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 import torch
 
 from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
@@ -29,7 +30,8 @@ def _select_metadata() -> SimpleNamespace:
     )
 
 
-def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
+def test_select_always_uses_cann_lightning_v2(monkeypatch, hisparse_enabled) -> None:
     sentinel = torch.zeros(1, 2051, dtype=torch.int32)
     calls: list[tuple] = []
     metadata = _select_metadata()
@@ -37,11 +39,14 @@ def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:
     def lightning(*args, **kwargs):
         calls.append(args)
         assert args[2] is metadata
-        assert not kwargs
+        assert kwargs == {"indexer_format": None, "hisparse_enabled": hisparse_enabled}
         return sentinel
 
     monkeypatch.setattr(ascend_qsa, "qsa_select_paged_tokens_lightning_v2", lightning)
-    result = _make_indexer()._select(torch.zeros(1, 4, 128), metadata, None)
+    indexer = _make_indexer()
+    if hisparse_enabled:
+        indexer.hisparse_enabled = True
+    result = indexer._select(torch.zeros(1, 4, 128), metadata, None)
 
     assert result is sentinel
     assert len(calls) == 1

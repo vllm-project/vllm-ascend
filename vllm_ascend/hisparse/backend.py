@@ -140,7 +140,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         del tensor._hisparse_registration
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
-        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps, packed_cache_row_capacity
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
@@ -178,6 +178,10 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
+        elif getattr(runtime, "_ascend_compact_attention_rows", False):
+            view = runtime.hot.attention_cache
+            attention_block_stride = runtime.hot.attention_block_stride
+            attention_capacity = packed_cache_row_capacity(view)
         ops = HiSparseNPUOps(
             mapping,
             workspace,

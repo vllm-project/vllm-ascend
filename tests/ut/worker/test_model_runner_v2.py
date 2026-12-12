@@ -306,6 +306,21 @@ def test_flashmla_target_graph_gate_preserves_batch_semantics(group_specs, expec
         assert gathered is batch_state
 
 
+def test_resident_decode_graph_falls_back_when_pages_are_missing():
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+
+    runner = _make_runner()
+    runner.model_state.decode_graph_requires_resident_kv = True
+    batch = _make_batch_state([128], [1], [128])
+    resident = Mock(spec=HiSparseConnectorMetadata, all_context_pages_resident=True)
+    missing = Mock(spec=HiSparseConnectorMetadata, all_context_pages_resident=False)
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, 1)):
+        for metadata in (resident, missing, None, resident):
+            state, uniform = runner.gather_batch_req_state(SimpleNamespace(kv_connector_metadata=metadata), False)
+            assert state.decode_graph_eligible is (metadata is resident)
+            assert uniform == (1 if metadata is resident else None)
+
+
 @pytest.mark.parametrize("uses_flashmla", [False, True])
 @pytest.mark.parametrize("draft_tokens", [0, 3])
 def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla, draft_tokens):

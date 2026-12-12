@@ -1,0 +1,11 @@
+pr: 23997
+entries:
+  - category: performance
+    text: Qwen3.8-Flash-Next HiSparse can skip residency resolution for fully resident eager decode. Unpadded single-token decode builds QSA indexer metadata with one Triton launch per cache group.
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next BF16 HiSparse decode on Ascend A3 avoids copying the
+      whole strided indexer cache. Fully resident batches automatically benefit
+      from the faster decode graph when using FULL_DECODE_ONLY with DP, PP, PCP,
+      and DCP set to one and speculative decoding disabled.
+    hardware: [A3]

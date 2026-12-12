@@ -26,11 +26,14 @@ from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
@@ -64,6 +67,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        self._use_triton_indexer_metadata = (
+            is_qsa_hisparse_enabled(vllm_config)
+            and vllm_config.speculative_config is None
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs
@@ -119,24 +127,49 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
         if is_qsa_hisparse_enabled(self.vllm_config):
-            from .hisparse import bind_qsa_hisparse_kv_caches
+            from .hisparse import bind_qsa_hisparse_kv_caches, configure_qsa_resident_decode_graph
 
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
+            self.decode_graph_requires_resident_kv = configure_qsa_resident_decode_graph(self.vllm_config)
         super().initialize_kv_cache(kv_cache_config, block_tables)
 
-    def prepare_attn(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def prepare_attn(
+        self,
+        input_batch: AscendInputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
         from .qsa import qsa_metadata_build_scope
 
-        cudagraph_mode = kwargs.get("cudagraph_mode")
-        if cudagraph_mode is None and len(args) > 1:
-            cudagraph_mode = args[1]
-        for_capture = kwargs.get("for_capture")
-        if for_capture is None and len(args) > 6:
-            for_capture = args[6]
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph):
-            metadata = super().prepare_attn(*args, **kwargs)
+        # FULL padding inserts dummy query boundaries. The Torch builder
+        # uses the live CPU boundaries to keep those rows unmapped.
+        use_triton_indexer = (
+            self._use_triton_indexer_metadata
+            and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
+            and not input_batch.is_dummy
+            and not for_capture
+            and (cudagraph_mode != CUDAGraphMode.FULL or input_batch.num_tokens == input_batch.num_tokens_after_padding)
+        )
+        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
+            metadata = super().prepare_attn(
+                input_batch,
+                cudagraph_mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture=for_capture,
+                ubatch_idx=ubatch_idx,
+                model_specific_attn_metadata=model_specific_attn_metadata,
+            )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
         return metadata
 

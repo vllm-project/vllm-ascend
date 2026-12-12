@@ -10,13 +10,13 @@ from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.worker import cp_utils
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, qsa
+from vllm_ascend.models.qwen4_exp import gbsa, input_adapter, model, model_state, qsa
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -437,22 +437,43 @@ def cpu_token_to_req(monkeypatch):
     monkeypatch.setattr(upstream_metadata_ops, "compute_token_to_req_indices", token_to_req)
 
 
-def test_qwen_model_state_scopes_full_graph_to_parent_build(monkeypatch):
-    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch):
+    def init_parent(state, *args):
+        state.uses_ngram_embedding = False
+
+    monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", init_parent)
+    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {})
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=object()),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp"), enforce_eager=False),
+        speculative_config=None,
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
     adapter = Mock()
     state.qsa_prepared_input_adapter = adapter
     observed = []
 
     def build(*args, **kwargs):
-        observed.append(qsa._qsa_full_graph_replay.get())
+        observed.append((qsa._qsa_full_graph_replay.get(), qsa._use_triton_indexer_metadata.get()))
         return {}
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
-    state.prepare_attn(None, CUDAGraphMode.FULL)
+    batch = SimpleNamespace(is_dummy=False, num_tokens=2, num_tokens_after_padding=2)
+    padded_batch = SimpleNamespace(is_dummy=False, num_tokens=3, num_tokens_after_padding=4)
+    attn_args = ((), torch.empty(0, dtype=torch.int64), [], KVCacheConfig(0, [], []))
+    state.prepare_attn(batch, CUDAGraphMode.FULL, *attn_args)
+    state.prepare_attn(padded_batch, CUDAGraphMode.FULL, *attn_args)
+    state.prepare_attn(batch, CUDAGraphMode.FULL, *attn_args, for_capture=True)
+    state.prepare_attn(batch, CUDAGraphMode.FULL, *attn_args, True)
+    state.prepare_attn(SimpleNamespace(is_dummy=True), CUDAGraphMode.FULL, *attn_args)
+    state.prepare_attn(batch, CUDAGraphMode.NONE, *attn_args)
+    assert observed == [(True, True), (True, False), (True, False), (True, False), (True, False), (False, True)]
     assert not qsa._qsa_full_graph_replay.get()
-    state.prepare_attn(None, cudagraph_mode=CUDAGraphMode.NONE)
-    assert observed == [True, False]
-    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == observed
+    assert not qsa._use_triton_indexer_metadata.get()
+    assert [call.kwargs["full_graph"] for call in adapter.prepare_attention_metadata.call_args_list] == [
+        full_graph for full_graph, _ in observed
+    ]
 
 
 @pytest.mark.parametrize("full_graph", [True, False])

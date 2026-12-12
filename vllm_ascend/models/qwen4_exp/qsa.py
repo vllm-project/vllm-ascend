@@ -205,6 +205,8 @@ def apply_qsa_rope(
 class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
 
+    hisparse_enabled = False
+
     if TYPE_CHECKING:
         raw_key_cache: QSARawKeyCache
         compressed_key_cache: qsa_indexer.QSACompressedKeyCache
@@ -489,26 +491,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         keys = self.compressed_key_cache.kv_cache
-        indexer_format = getattr(self, "qsa_indexer_format", None)
-        if indexer_format is None:
-            selected = qsa_select_paged_tokens_lightning_v2(
-                query,
-                keys,
-                metadata,
-                self.token_topk,
-                self.compress_ratio,
-                out,
-            )
-        else:
-            selected = qsa_select_paged_tokens_lightning_v2(
-                query,
-                keys,
-                metadata,
-                self.token_topk,
-                self.compress_ratio,
-                out,
-                indexer_format=indexer_format,
-            )
+        selected = qsa_select_paged_tokens_lightning_v2(
+            query,
+            keys,
+            metadata,
+            self.token_topk,
+            self.compress_ratio,
+            out,
+            indexer_format=getattr(self, "qsa_indexer_format", None),
+            hisparse_enabled=self.hisparse_enabled,
+        )
         if isinstance(keys, tuple) or keys.dtype == torch.uint8:
             logger.info_once("QSA QuantLightningIndexerV2 executed: FP8 E4M3, per-token FP32 scale, mode 1.")
         return selected
@@ -758,16 +750,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
 
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
+_use_triton_indexer_metadata = ContextVar("qwen4_use_triton_indexer_metadata", default=False)
 
 
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
-    """Expose the Qwen model state's replay mode during the parent metadata build."""
-    token = _qsa_full_graph_replay.set(full_graph)
+def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = False) -> Iterator[None]:
+    """Expose the Qwen model state's replay mode and Indexer builder choice."""
+    graph_token = _qsa_full_graph_replay.set(full_graph)
+    indexer_token = _use_triton_indexer_metadata.set(use_triton_indexer)
     try:
         yield
     finally:
-        _qsa_full_graph_replay.reset(token)
+        _use_triton_indexer_metadata.reset(indexer_token)
+        _qsa_full_graph_replay.reset(graph_token)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1057,7 +1052,26 @@ upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
 
 QSAIndexerBackend.uses_descriptor_cache_view = True
-qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
+
+
+# The upstream builder resolves the metadata function from its module globals.
+# Scope the Triton path to the active model's attention preparation.
+def _build_qsa_indexer_metadata(common: CommonAttentionMetadata, *buffers, **kwargs):
+    if (
+        _use_triton_indexer_metadata.get()
+        and common.max_query_len == 1
+        and 0 < common.num_actual_tokens == common.num_reqs
+        and common.query_start_loc.device.type == "npu"
+        and common.is_prefilling is not None
+        and not common.is_prefilling.any()
+    ):
+        # Core disables CUDA PDL on Ascend. One launch fills positions, slots
+        # and compression work for this indexer cache group.
+        return qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
+    return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
+
+
+qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
 
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
@@ -1228,6 +1242,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             from .hisparse import init_qsa_hisparse
 
             init_qsa_hisparse(self, vllm_config)
+            self.indexer.hisparse_enabled = True
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

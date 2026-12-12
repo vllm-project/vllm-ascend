@@ -33,6 +33,12 @@ _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
 
 
+def packed_cache_row_capacity(cache: torch.Tensor) -> int:
+    """Return the physical row span of a packed cache, including inter-block gaps."""
+    block_stride = cache.stride(0) // cache.stride(1)
+    return (cache.size(0) - 1) * block_stride + cache.size(1)
+
+
 def _load_resolver():
     namespace = torch.ops._C_ascend
     if not all(

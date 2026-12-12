@@ -19,6 +19,7 @@ class _MetadataCalls(TypedDict):
 
 
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
+    from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
     from vllm_ascend.models.qwen4_exp.gbsa import resolve_qsa_kv_layout
     from vllm_ascend.ops.gbsa import GBSAQuantMode
@@ -51,6 +52,8 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "Any": object,
         "QSAIndexerFormat": QSAIndexerFormat,
         "QSAKVCacheFormat": QSAKVCacheFormat,
+        "AscendDeviceType": AscendDeviceType,
+        "get_ascend_device_type": lambda: AscendDeviceType.A3,
         "layer_kv_format": layer_kv_format,
         "GBSAQuantMode": GBSAQuantMode,
         "GBSA_COMPRESS_RATIO": 4,
@@ -295,6 +298,39 @@ def test_compatible_layers_share_one_schedule_per_step(monkeypatch):
     assert calls == {"li": 1, "gbsa": ["PA_BBND"]}
     assert main1.qsa_gbsa_metadata.data_ptr() == main2.qsa_gbsa_metadata.data_ptr()
     assert first._qsa_prepared_cos_sin.data_ptr() == second._qsa_prepared_cos_sin.data_ptr()
+
+
+def test_hisparse_indexers_share_remapped_page_tables_for_one_forward(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    first, second = AscendQwen4ExpQSAAttention(), AscendQwen4ExpQSAAttention()
+    second.layer_name = "second"
+    second.indexer.compressed_key_cache.prefix = "second_compressed"
+    for layer in (first, second):
+        layer.hisparse_cache = object()
+        layer.indexer.hisparse_enabled = True
+    adapter = adapter_cls([first, second])
+    compressed = SimpleNamespace(
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        num_actual_tokens=1,
+        block_table=torch.zeros((1, 2), dtype=torch.int32),
+    )
+    second_compressed = SimpleNamespace(**vars(compressed))
+    metadata = {
+        first.layer_name: object(),
+        second.layer_name: object(),
+        "raw": object(),
+        "compressed": compressed,
+        "second_compressed": second_compressed,
+    }
+    adapter.prepare_attention_metadata(metadata, full_graph=True)
+    first_step = compressed.qsa_bf16_remapped_page_tables
+    assert second_compressed.qsa_bf16_remapped_page_tables is first_step
+
+    second_compressed.block_table = compressed.block_table.clone()
+    adapter.prepare_attention_metadata(metadata, full_graph=True)
+    assert compressed.qsa_bf16_remapped_page_tables is not first_step
+    assert second_compressed.qsa_bf16_remapped_page_tables is not compressed.qsa_bf16_remapped_page_tables
 
 
 def test_same_geometry_with_different_dynamic_tensors_does_not_share(monkeypatch):

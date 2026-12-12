@@ -9,7 +9,8 @@
 | Direct attention, including decode-only graph replay | Standard GBSA with BF16 or [A5 MXFP8](qsa.md) inputs |
 
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
-- **Standard GBSA preparation** uses `prepare_qsa_gbsa_inputs` to compact valid complete-group IDs in selection order and replicate them per KV head. GBSA metadata generation and attention execution use `residual_block_mode=1` to include the residual tail implicitly.
+- **HiSparse decode expansion** expands each valid group ID into consecutive logical token IDs, fills invalid groups with `-1`, and copies the residual slots. `run_qsa_hisparse` invokes `expand_qsa_decode_indices` to write directly into the resolver buffer before signaling it is ready.
+- **Standard GBSA preparation**: `prepare_qsa_gbsa_inputs` launches `_prepare_qsa_gbsa_rows_kernel` to compact valid complete-group IDs in selection order, replicate them per KV head, and gather the request block-table row. Sparse indices and counts describe complete groups only. GBSA metadata generation and attention execution use `residual_block_mode=1` to include the residual tail implicitly.
 - **MTP selection reuse**: when `skip_topk=True`, the compact buffer supplies the complete-group IDs and residual-token positions saved at draft step 0. Standard GBSA preparation derives the effective visible length from these saved tail slots. The caller reuses the same compact buffer while query positions and sequence lengths advance.
 - **Shared Union preparation.** After the worker builds the cache metadata, `AscendQSAMetadataBuilder.prepare_step_metadata()` prepares the query boundaries, KV lengths, block tables, and candidate scan counts once per Union batch. QSA layers reuse these values for the current step.
 - **Multi-request batching.** Prefill requests with contiguous query rows can share one GBSA call. Groups contain up to eight query rows and stay within a single request.
@@ -24,6 +25,7 @@ default per-query outputs. The optional packed layout reuses request metadata.
 | Tensor | Direction | Shape | Dtype/layout |
 | --- | --- | --- | --- |
 | compact group indices | input | `[query_rows, groups + 3]` | int32, strided 2-D |
+| HiSparse resolver indices | output | `[query_rows, groups * compress_ratio + 3]` | int32, contiguous columns |
 | query positions | input | `[query_rows]` | int64 |
 | sequence lengths | input | `[requests]` | int32/int64; packing honors the element stride |
 | token-to-request map | input | `[query_rows]` | int32 |
@@ -53,6 +55,8 @@ Only the first `sparse_count[head, row]` output indices may be consumed. Entries
 ## Constraints
 
 - `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. The explicit output width equals `GROUPS`.
+- The HiSparse expansion uses one program per query row. Both buffers are 2-D INT32 tensors on the same device with unit column stride. The input must contain at least one group before the residual slots. Both row strides are runtime scalars that retain Triton's default specialization.
+- For the 2,048-token Qwen selection, serving reads 515 columns from a 2,051-element row and writes a 2,051-element resolver row. The model fixes the 512 groups, compression ratio of 4, three residual slots, and tile width of 4,096. Both row strides stay at 2,051 during graph capture and serving. Changing only the number of decode rows changes the launch grid. For each target and compiler setting, the expected expansion signature is shared across batch sizes with the same buffer alignment. To measure compilation counts, start with an empty Triton cache and count expansion compilations during capture and subsequent serving separately.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.
@@ -74,6 +78,8 @@ Run the native kernel and integration tests on A3 or A5 with:
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
+
+The HiSparse expansion test compares against the Torch expansion exactly after replaying a captured graph with changed group IDs, padding, and residual slots.
 
 The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. The packing-width and ragged-table tests are explicitly marked `Requires Ascend A3` and skip on A5; the remaining applicable tests exercise the production path on either device. Integer indices, counts, and effective visible lengths require exact equality.
 

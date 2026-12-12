@@ -7,11 +7,14 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Protocol
 
 import torch
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
 
@@ -61,6 +64,38 @@ class QSAIndexerMetadataProtocol(Protocol):
     seq_lens: torch.Tensor
 
 
+def _remap_bf16_indexer_pages(
+    cache: torch.Tensor,
+    block_table: torch.Tensor,
+    remapped_tables: dict[tuple[int, int, int, int], torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose dense kernel pages in the BF16 slab without moving cache data."""
+    if cache.shape[2:] != (1, _HEAD_DIM) or cache.stride(1) != _HEAD_DIM or cache.stride(3) != 1:
+        return cache, block_table
+    num_pages, page_rows, _, width = cache.shape
+    row_stride, misalignment = divmod(cache.stride(0), width)
+    kernel_rows = math.gcd(page_rows, row_stride)
+    if misalignment or row_stride < page_rows or kernel_rows < 16 or kernel_rows % 16:
+        return cache, block_table
+    subpages_per_page = page_rows // kernel_rows
+    kernel_page_stride = row_stride // kernel_rows
+    dense_pages = (num_pages - 1) * kernel_page_stride + subpages_per_page
+    if dense_pages >= 2**31:
+        return cache, block_table
+    dense = cache.as_strided((dense_pages, kernel_rows, 1, width), (kernel_rows * width, width, width, 1))
+    # Each layer has its own K storage. Only the remapped table is shared.
+    layout = (num_pages, subpages_per_page, kernel_page_stride, block_table.size(0))
+    if remapped_tables is not None and layout in remapped_tables:
+        return dense, remapped_tables[layout]
+    offsets = torch.arange(subpages_per_page, dtype=block_table.dtype, device=cache.device)
+    local_pages = block_table[..., None] * kernel_page_stride + offsets
+    valid = (block_table >= 0) & (block_table < num_pages)
+    remapped = local_pages.masked_fill_(~valid[..., None], -1).flatten(1)
+    if remapped_tables is not None:
+        remapped_tables[layout] = remapped
+    return dense, remapped
+
+
 def qsa_select_paged_tokens_lightning_v2(
     query: torch.Tensor,
     compressed_key_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -70,6 +105,7 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    hisparse_enabled: bool = False,
 ) -> torch.Tensor:
     """Select QSA groups with BF16 LightningIndexerV2 or FP8 QuantLightningIndexerV2."""
     # CANN checks even singleton-axis strides strictly. Cache views may have
@@ -111,6 +147,7 @@ def qsa_select_paged_tokens_lightning_v2(
     quant_args: tuple[torch.Tensor, ...] = ()
     quant_kwargs: dict[str, Any] = {}
     ops = torch.ops.cann_ops_transformer
+    block_table = attn_metadata.block_table[:requests]
     if fp8_quantized:
         compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
         query, query_scale = quantize_indexer_rows(query)
@@ -121,6 +158,18 @@ def qsa_select_paged_tokens_lightning_v2(
     else:
         metadata_op = ops.lightning_indexer_metadata
         indexer_op = ops.lightning_indexer
+        if (
+            hisparse_enabled
+            and compressed_key_cache.dtype == torch.bfloat16
+            and compressed_key_cache.device.type == "npu"
+            and not compressed_key_cache.is_contiguous()
+            and block_table.dtype == torch.int32
+            and block_table.numel() > 0
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            compressed_key_cache, block_table = _remap_bf16_indexer_pages(
+                compressed_key_cache, block_table, getattr(attn_metadata, "qsa_bf16_remapped_page_tables", None)
+            )
 
     field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
     metadata = getattr(attn_metadata, field, None)
@@ -134,7 +183,7 @@ def qsa_select_paged_tokens_lightning_v2(
         *quant_args,
         block_topk,
         **quant_kwargs,
-        block_table=attn_metadata.block_table[:requests],
+        block_table=block_table,
         metadata=metadata,
         return_value=0,
         **common,

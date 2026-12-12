@@ -3,12 +3,88 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import hisparse
+from vllm_ascend.models.qwen4_exp import hisparse, qsa
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
+from vllm_ascend.ops.triton.qwen4_exp import qsa as qsa_ops
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"max_query_len": 2},
+        {"num_actual_tokens": 3},
+        {"is_prefilling": torch.tensor([True, False])},
+        {"is_prefilling": None},
+        {"query_start_loc": torch.tensor([0, 1, 2])},
+    ],
+)
+def test_triton_indexer_metadata_only_used_for_scoped_single_token_decode(monkeypatch, overrides):
+    triton_builder = Mock(return_value="triton")
+    torch_builder = Mock(return_value="torch")
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", triton_builder)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", torch_builder)
+    common = SimpleNamespace(
+        max_query_len=1,
+        num_actual_tokens=2,
+        num_reqs=2,
+        query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        is_prefilling=torch.tensor([False, False]),
+    )
+    vars(common).update(overrides)
+
+    with qsa.qsa_metadata_build_scope(full_graph=False, use_triton_indexer=True):
+        assert qsa.qsa_indexer.build_qsa_metadata(common) == ("torch" if overrides else "triton")
+    if not overrides:
+        assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
+
+
+@pytest.mark.parametrize("arg", ["packed", "compact", "block_table", "request_state_indices", "query_request_indices"])
+def test_resident_gather_rejects_non_unit_inner_stride(arg):
+    inputs = dict(
+        packed=torch.empty((3, 128, 8), dtype=torch.bfloat16),
+        compact=torch.empty((2, 4), dtype=torch.int32),
+        block_table=torch.empty((2, 2), dtype=torch.int32),
+        request_state_indices=torch.arange(2, dtype=torch.int32),
+        query_request_indices=torch.arange(2, dtype=torch.int32),
+    )
+    inputs[arg] = inputs[arg].repeat_interleave(2, dim=-1)[..., ::2]
+    with pytest.raises(ValueError, match="unit.*stride"):
+        hisparse.gather_resident_qsa(**inputs, query_end=torch.tensor([2]), head_dim=4, ratio=GBSA_COMPRESS_RATIO)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"compact": torch.empty(4, dtype=torch.int32)}, "2-D int32"),
+        ({"out": torch.empty((2, 7), dtype=torch.int64)}, "2-D int32"),
+        ({"out": torch.empty((2, 6), dtype=torch.int32)}, "output shape"),
+        ({"out": torch.empty((1, 7), dtype=torch.int32)}, "output shape"),
+        ({"compact": torch.empty_strided((2, 4), (8, 2), dtype=torch.int32)}, "column stride"),
+        ({"out": torch.empty_strided((2, 7), (14, 2), dtype=torch.int32)}, "column stride"),
+        ({"out": torch.empty((2, 7), dtype=torch.int32, device="meta")}, "same device"),
+        ({"compress_ratio": 0}, "positive compression ratio"),
+        (
+            {"compact": torch.empty((2, 3), dtype=torch.int32), "out": torch.empty((2, 3), dtype=torch.int32)},
+            "at least one group",
+        ),
+    ],
+)
+def test_expand_decode_indices_rejects_invalid_inputs(monkeypatch, overrides, error):
+    monkeypatch.setattr(qsa_ops, "_expand_qsa_decode_indices_kernel", None)
+    inputs = {
+        "compact": torch.empty((2, 4), dtype=torch.int32),
+        "out": torch.empty((2, 7), dtype=torch.int32),
+        "compress_ratio": GBSA_COMPRESS_RATIO,
+    }
+
+    with pytest.raises(ValueError, match=error):
+        qsa_ops.expand_qsa_decode_indices(**(inputs | overrides))
 
 
 def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):
@@ -23,7 +99,10 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
     state.vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config={}),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
-        compilation_config=SimpleNamespace(static_forward_context={"draft": owner}),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=hisparse.CUDAGraphMode.NONE, static_forward_context={"draft": owner}
+        ),
+        parallel_config=SimpleNamespace(),
     )
     cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft"])])
 
@@ -126,23 +205,28 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch)
     unbound.bind_kv_cache.assert_not_called()
 
 
-def test_decode_packs_rows_across_cache_gaps_and_preserves_tail(monkeypatch):
+@pytest.mark.parametrize("resolved", [False, True], ids=["resident-lookup", "resolver"])
+def test_decode_pack_preserves_rows_and_tail(monkeypatch, resolved):
     storage = torch.arange(2 * 5 * 16, dtype=torch.bfloat16).view(2, 5, 16)
     packed = storage[:, :4]
-    physical = torch.tensor([[5, 7, 6, 3, 9, -1, -1, -1, 8, -1, -1]], dtype=torch.int32)
-    query = torch.empty(1, 2, 8, dtype=packed.dtype)
-
-    attend = Mock()
+    # Physical rows 5-8 are on the second page, with row 4 in the gap.
+    selected = [5, 7, 6, 3, 8, -1, -1] if resolved else [5, 7, 6, 3, 9, -1, -1, -1, 8, -1, -1]
+    physical = torch.tensor([selected, [-1] * len(selected)], dtype=torch.int32)
+    query = torch.empty(2, 2, 8, dtype=packed.dtype)
+    output = torch.empty_like(query)
+    attend = Mock(side_effect=lambda *args: args[-1].fill_(1))
     monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
-    hisparse._attend_resolved_rows(query, packed, physical, 1, torch.empty_like(query))
 
-    attend.assert_called_once()
-    _, key, value, compact, _, _, positions, lengths, _ = attend.call_args.args
-    assert lengths.tolist() == [5]
-    assert positions.tolist() == [4]
-    assert compact.tolist() == [[0, 1, 4, -1, -1]]
+    hisparse._attend_resolved_rows(query, packed, physical, 1, output, compact_rows=resolved)
+
+    _, key, value, compact, _, _, positions, actual_lengths, _ = attend.call_args.args
+    assert actual_lengths.tolist() == [5, 0]
+    assert positions.tolist() == [4, -1]
+    group_ids = list(range(len(selected) // GBSA_COMPRESS_RATIO))
+    assert compact.tolist() == [group_ids + [4, -1, -1], group_ids + [-1] * GBSA_RESIDUAL_TOKENS]
     actual = torch.cat((key, value), dim=-1)[0, :5, 0]
     torch.testing.assert_close(actual, packed[[1, 1, 1, 0, 1], [0, 2, 1, 3, 3]])
+    torch.testing.assert_close(output[1], torch.zeros_like(output[1]))
 
 
 def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
@@ -206,8 +290,9 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
 def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     query = torch.zeros(1, 1, 8)
     slots = torch.arange(1)
-    cache = Mock()
+    cache = Mock(all_context_pages_resident=False)
     cache.write_target.return_value = torch.empty(1, 128, 16), slots[:0], 0
+    cache.swap_in.return_value = slots[None]
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     layer = SimpleNamespace(
         index_group=group, hisparse_cache=cache, num_kv_heads=1, head_dim=8, indexer=SimpleNamespace(token_topk=4)
@@ -215,6 +300,7 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     metadata = SimpleNamespace(
         num_actual_tokens=1,
         num_decode_tokens=1,
+        hisparse_for_capture=False,
         slot_mapping=slots,
         block_size=128,
         req_id_per_token=torch.zeros(1, dtype=torch.int32),
@@ -228,3 +314,64 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
 
     store.assert_not_called()
     cache.swap_in.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("for_capture", "page_size"),
+    [(False, 128), (False, 64), (True, 128)],
+    ids=["eager", "eager-smaller-resident-page", "capture"],
+)
+def test_resident_decode_dispatch(monkeypatch, for_capture, page_size):
+    query = torch.zeros(2, 1, 8)
+    # Keep a padding row between pages and distinguish the hot and resident rows.
+    backing = torch.arange(4 * (page_size + 1) * 16, dtype=torch.float32).reshape(4, page_size + 1, 16)
+    resident = backing[:, :page_size]
+    hot = (backing + backing.numel())[:, :page_size]
+    slots = torch.empty(0, dtype=torch.int64)
+    cache = Mock(
+        all_context_pages_resident=True,
+        block_table=torch.tensor([[2, 1], [0, 0], [3, 2]], dtype=torch.int32),
+        runtime=SimpleNamespace(request_state_indices=torch.tensor([2, 0], dtype=torch.int32)),
+    )
+    cache.write_target.return_value = resident, slots, 0
+    cache.swap_in.return_value = torch.tensor(
+        [[511, 512, 513, 514, 258, 259, -1, -1, -1, -1, -1], [258, 259, 260, 261, 262, -1, -1, -1, -1, -1, -1]],
+        dtype=torch.int32,
+    )
+    group = Mock(logical_topk_indices=torch.empty(2, 11, dtype=torch.int32))
+    group.physical_kv_cache.return_value = hot
+    layer = SimpleNamespace(
+        index_group=group, hisparse_cache=cache, num_kv_heads=1, indexer=SimpleNamespace(token_topk=8)
+    )
+    metadata = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        slot_mapping=slots,
+        block_size=128,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        hisparse_for_capture=for_capture,
+    )
+    attend = Mock()
+    monkeypatch.setattr(hisparse, "qsa_gbsa_attention", attend)
+    selected = torch.tensor(
+        [[page_size // GBSA_COMPRESS_RATIO - 1, -1, page_size, page_size + 1, -1], [0, -1, 4, -1, -1]],
+        dtype=torch.int32,
+    )
+    hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, torch.empty_like(query))
+
+    if for_capture:
+        cache.swap_in.assert_called_once()
+        expected_cache = hot
+    else:
+        cache.swap_in.assert_not_called()
+        expected_cache = resident
+    attend.assert_called_once()
+    _, keys, values, _, _, _, _, lengths, _ = attend.call_args.args
+    assert lengths.tolist() == [6, 5]
+    packed = torch.cat((keys, values), dim=-1)[:, :, 0]
+    torch.testing.assert_close(
+        packed[0, :6], torch.cat((expected_cache[3, -GBSA_COMPRESS_RATIO:], expected_cache[2, :2]))
+    )
+    torch.testing.assert_close(packed[1, :5], expected_cache[2, :5])

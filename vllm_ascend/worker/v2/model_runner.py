@@ -1131,6 +1131,21 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
+
+        if (
+            not dummy_run
+            and batch_state is not None
+            and getattr(self.model_state, "decode_graph_requires_resident_kv", False)
+        ):
+            from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+
+            connector_meta = scheduler_output.kv_connector_metadata
+            if (
+                not isinstance(connector_meta, HiSparseConnectorMetadata)
+                or not connector_meta.all_context_pages_resident
+            ):
+                # An eager step can fetch missing pages before attention.
+                return batch_state._replace(decode_graph_eligible=False), None
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
