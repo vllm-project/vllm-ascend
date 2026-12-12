@@ -142,7 +142,7 @@ class DeepGemmExperts:
         moe_runtime = deep_gemm
         if self.use_pod_a4:
             try:
-                import deep_gemm_pod
+                import deep_gemm_pod  # type: ignore[import-not-found]
             except ModuleNotFoundError as exc:
                 if exc.name != "deep_gemm_pod":
                     raise
