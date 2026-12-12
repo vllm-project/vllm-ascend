@@ -39,6 +39,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
     gather_paged_field,
     mla_attention_probs,
 )
+from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import draft_paged_c8_attention
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
@@ -59,6 +60,15 @@ class DFlyTargetAttention(Protocol):
     kv_storage_width: int
     indexer: object | None
     topk_snapshot: torch.Tensor | None
+
+
+class PagedC8TargetAttention(DFlyTargetAttention, Protocol):
+    """Optional compact mirror maintained by the native target cache writer."""
+
+    dfly_c8_scratch_pages: int
+    dfly_c8_cache: torch.Tensor | None
+
+    def write_dfly_c8_cache(self, slots, payload, rope, scales) -> None: ...
 
 
 def target_attention_layers(target_model, config):
@@ -284,6 +294,33 @@ class DFlyAttention(nn.Module):
         cache = cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
         query, wv = self._absorb_query(q_nope, q_pe)
+        draft_cache = getattr(source, "dfly_c8_cache", None)
+        if draft_cache is not None and 1 < width <= block_size and width < indices.shape[-1]:
+            paged_source = cast(PagedC8TargetAttention, source)
+            if min(batch, ATTENTION_BATCH_CHUNK) > paged_source.dfly_c8_scratch_pages:
+                raise ValueError("HY4 DFly draft batch exceeds the reserved C8 scratch pages")
+            payload, scales = self._quantize_c8(kv_c)
+            scratch_first_page = cache.shape[0] // block_size
+            for first in range(0, batch, ATTENTION_BATCH_CHUNK):
+                last = min(first + ATTENTION_BATCH_CHUNK, batch)
+                tokens = slice(first * width, last * width)
+                context = draft_paged_c8_attention(
+                    query[tokens],
+                    draft_cache,
+                    block_table[first:last],
+                    block_size,
+                    scratch_first_page,
+                    payload[tokens],
+                    k_pe[tokens],
+                    scales[tokens],
+                    query_positions[first:last],
+                    indices[first:last],
+                    self.learnable_sink_param,
+                    self.scale,
+                    write_cache=paged_source.write_dfly_c8_cache,
+                )
+                out[tokens].copy_(_head_bmm(context, wv).reshape_as(out[tokens]))
+            return out
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (

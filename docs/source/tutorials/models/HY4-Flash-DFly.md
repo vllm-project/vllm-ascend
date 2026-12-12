@@ -41,6 +41,29 @@ Only 512 latent and 64 rotary dimensions are accepted. The practical context
 length and batch capacity must be established with the target model and real
 weights; upstream configuration limits are not a hardware capacity result.
 
+### Optional direct reads from packed C8 pages
+
+With the native target adapter in
+[#25730](https://github.com/vllm-project/vllm-ascend/pull/25730) and its compact
+mirror allocator/writer, Ascend 950 can avoid gathering draft history from
+locally produced FP8 KV. This ports the paged C8 optimization from
+[#53](https://github.com/LostFox11/vllm-ascend/pull/53) at `e23f9723`.
+No new configuration switch is required. Memory planning reserves a compact
+mirror for each reused target layer plus at most eight scratch pages per layer.
+Draft batches larger than eight are tiled instead of switching algorithms.
+
+The target maintains the mirror with its existing C8 packer. Draft queries
+write only reserved scratch pages; one batched QSFA reads the historical and
+temporary partitions, whose max/sum statistics are merged with the sink once.
+Rebuild the Ascend extension to include the paired QSFA statistics DMA event
+fix. The new operator numerical tests and real-weight performance validation
+remain pending for this port; source-PR measurements do not qualify this split.
+
+**PD uses the existing gathered path:** remote KV writes bypass the target
+writer that maintains this mirror. KV transfer, HiSparse, KVPP, incompatible
+layouts, missing target capability and insufficient cache memory leave the
+existing path in use. The minimal BF16 target adapter does not allocate a mirror.
+
 ## Environment and deployment
 
 Use the vLLM revision in `vllm_ascend/vllm_version.py` and the installation steps

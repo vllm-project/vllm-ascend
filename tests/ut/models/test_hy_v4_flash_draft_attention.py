@@ -7,8 +7,46 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_ascend.models.hy_v4_flash import dfly
 from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention, target_attention_layers
 from vllm_ascend.ops.triton.hy_v4_flash.dfly import dequantize_c8_rows
+
+
+@pytest.mark.parametrize("batch", [1, 10, 16, 32])
+def test_paged_c8_tiles_requests_without_gathering_history(monkeypatch, batch):
+    width, block_size = 6, 64
+    layer = DFlyAttention.__new__(DFlyAttention)
+    torch.nn.Module.__init__(layer)
+    positions = torch.arange(batch * width).view(batch, width)
+    selected = torch.zeros(batch, width, 128 + width, dtype=torch.int32)
+    layer.context = (block_size, torch.zeros(batch, 4, dtype=torch.int32), selected, positions)
+    target = torch.nn.Module()
+    target.kv_cache = torch.zeros(4, 1, block_size, 688, dtype=torch.uint8)
+    target.cache_width = 688
+    target.dfly_c8_cache = torch.zeros((4 + 8) * block_size, 656, dtype=torch.uint8)
+    target.dfly_c8_scratch_pages = 8
+    target.write_dfly_c8_cache = lambda *args: None
+    layer.bind_target(target)
+    query = torch.arange(batch * width).float().view(-1, 1, 1)
+    monkeypatch.setattr(layer, "_absorb_query", lambda *_: (query, torch.ones(1, 1, 1)))
+    monkeypatch.setattr(layer, "_quantize_c8", lambda x: (x, x))
+    layer.learnable_sink_param = torch.zeros(1)
+    layer.scale = 1.0
+    seen = []
+
+    def attend(q, cache, table, block, first_page, *args, **kwargs):
+        assert cache is target.dfly_c8_cache
+        assert block == block_size and first_page == 4
+        assert kwargs["write_cache"] is target.write_dfly_c8_cache
+        assert table.shape[0] <= 8
+        seen.append(q.shape[0] // width)
+        return q
+
+    monkeypatch.setattr(dfly, "draft_paged_c8_attention", attend)
+    out = torch.empty(batch * width, 1)
+    layer._forward_paged(None, None, None, None, query, query, positions, out)
+    torch.testing.assert_close(out, query.flatten(1))
+    assert seen == [min(8, batch - first) for first in range(0, batch, 8)]
 
 
 @pytest.mark.parametrize("batch", [1, 10])

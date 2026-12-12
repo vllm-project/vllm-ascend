@@ -37,6 +37,22 @@ def _config():
     )
 
 
+@pytest.mark.parametrize("has_speculator", [False, True])
+def test_auxiliary_kv_budget_hook_is_optional(monkeypatch, has_speculator):
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    seen = []
+
+    class Speculator:
+        def reserve_kv_cache_memory(self, available, groups):
+            seen.append((available, groups))
+            return available - 16
+
+    worker.model_runner = SimpleNamespace(speculator=Speculator() if has_speculator else None)
+    monkeypatch.setattr(worker, "_get_kv_cache_groups_for_memory_planning", lambda: ["group"])
+    assert worker._reserve_kv_cache_memory(128) == (112 if has_speculator else 128)
+    assert seen == ([(128, ["group"])] if has_speculator else [])
+
+
 def _cache_config(sliding_groups=5, dtype=torch.bfloat16):
     # Different head dimensions and block sizes, but equal physical pages.
     full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=dtype)
