@@ -805,6 +805,23 @@ def test_build_fia_params_decode():
     assert result[1]["actual_seq_lengths_kv"] == [12, 30, 0]
 
 
+def test_build_fia_params_decode_binds_per_layer_block_tables():
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.use_dcp = False
+    draft_attn_metadata = {
+        "draft.0": SimpleNamespace(block_tables=torch.tensor([[1]], dtype=torch.int32)),
+        "draft.1": SimpleNamespace(block_tables=torch.tensor([[2, 3]], dtype=torch.int32)),
+    }
+    speculator.draft_attn_layer_names = {"draft.0", "draft.1"}
+    speculator.input_batch = SimpleNamespace(num_reqs=1, seq_lens_np=np.array([10]))
+    speculator.num_speculative_steps = 3
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
+    result = speculator.build_fia_params(1, draft_attn_metadata, False)
+    assert len(result) == 4
+    for entry in result:
+        assert entry["block_table"] is draft_attn_metadata[entry["layer_name"]].block_tables
+
+
 def test_build_fia_params_mla_dcp_decode_uses_local_lengths():
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.use_dcp = True

@@ -800,7 +800,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Build all draft steps' FIA parameters for a single graph update."""
         if self.use_dcp and self.attn_architecture == "MLA":
             return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
-        block_table = next(iter(draft_attn_metadata.values())).block_tables
         if is_draft_model_prefill:
             prefill_fia_params: list[dict[str, Any]] = []
             for layer_name, metadata in draft_attn_metadata.items():
@@ -836,7 +835,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                         "actual_seq_lengths_kv": seq_lens,
                         "actual_seq_qlen": query_start_loc,
                         "actual_seq_kvlen": seq_lens,
-                        "block_table": block_table,
+                        "block_table": draft_attn_metadata[layer_name].block_tables,
                     }
                 )
         return fia_params

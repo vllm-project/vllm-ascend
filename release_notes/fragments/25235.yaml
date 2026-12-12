@@ -1,0 +1,8 @@
+pr: 25235
+entries:
+  - category: bugfix
+    text: >-
+      Fixed corrupted draft outputs and degraded speculative acceptance when
+      serving multi-KV-cache-group draft models (such as Gemma 4 MTP) with
+      multi-step FULL ACLGraph decode replay (`num_speculative_tokens >= 2`)
+      on Model Runner V2.
