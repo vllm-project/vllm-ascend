@@ -541,7 +541,8 @@ class TestCaMem(PytestBase):
     def test_cpu_backup_npu_pageable_fallback_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
         unregister = Mock()
         fake_ops = SimpleNamespace(
-            register_pinned_host_mmap=Mock(side_effect=RuntimeError("forced pinning failure")),
+            # An exception instance retains its traceback and the live NPU tensor past pool teardown.
+            register_pinned_host_mmap=Mock(side_effect=RuntimeError),
             unregister_pinned_host_mmap=unregister,
         )
         monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=fake_ops))
