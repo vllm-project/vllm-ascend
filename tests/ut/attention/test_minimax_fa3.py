@@ -262,7 +262,7 @@ def test_unsupported_configurations_fall_back(selection, fault):
 
 
 @pytest.fixture
-def fa3(monkeypatch):
+def fa3(monkeypatch, profiles):
     # Contract tests must stay on CPU even when torch_npu is installed.
     if hasattr(torch, "npu"):
         monkeypatch.setattr(torch.npu, "is_available", lambda: False)
@@ -288,6 +288,8 @@ def fa3(monkeypatch):
         "CUDAGraphMode": NS(FULL_DECODE_ONLY="full_decode_only"),
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
+        "FlashAttentionNpu3Model": profiles.FlashAttentionNpu3Model,
+        "get_current_hardware_profile": lambda: profiles.get_hardware_profile(profiles.AscendDeviceType.A3),
         "get_current_vllm_config_or_none": lambda: None,
         "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
@@ -779,6 +781,26 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.scheduler_metadata[spec].tolist() == [1]
     assert metadata.query_start_loc.numel() == (2 if padded else 3)
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
+
+
+def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.block_size = 128
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    captured = torch.zeros(1, dtype=torch.int32)
+    metadata = NS(
+        scheduler_metadata={spec: captured.view_as(captured)},
+        seq_lens=torch.tensor([127], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        block_tables=torch.zeros((1, 2), dtype=torch.int32),
+        max_query_len=1,
+        causal=True,
+    )
+    fa3.get_scheduler_metadata.side_effect = lambda **kwargs: kwargs["cache_seqlens"].clone()
+    for length in (128, 129):
+        metadata.seq_lens.fill_(length)
+        builder.update_draft_decode_metadata(metadata)
+        assert captured.item() == length
 
 
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
