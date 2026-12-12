@@ -117,6 +117,34 @@ class AscendPCPAttentionContext:
         )
 
 
+def _validate_hidden_state_extraction(config: VllmConfig, supports_mm_inputs: bool) -> None:
+    model = config.model_config
+    parallel = config.parallel_config
+    transfer = config.kv_transfer_config
+
+    requirements = (
+        ("supports_mm_inputs", supports_mm_inputs, False),
+        ("model_type", model.hf_text_config.model_type, "qwen3"),
+        ("dtype", model.dtype, torch.bfloat16),
+        ("quantization", model.quantization, None),
+        ("prefill_context_parallel_size", parallel.prefill_context_parallel_size, 2),
+        ("tensor_parallel_size", parallel.tensor_parallel_size, 1),
+        ("pipeline_parallel_size", parallel.pipeline_parallel_size, 1),
+        ("data_parallel_size", parallel.data_parallel_size, 1),
+        ("decode_context_parallel_size", parallel.decode_context_parallel_size, 1),
+        ("cudagraph_mode", config.compilation_config.cudagraph_mode, CUDAGraphMode.NONE),
+        ("enable_prefix_caching", config.cache_config.enable_prefix_caching, False),
+        ("kv_connector", getattr(transfer, "kv_connector", None), "ExampleHiddenStatesConnector"),
+        ("kv_connector_module_path", getattr(transfer, "kv_connector_module_path", None), None),
+        ("kv_role", getattr(transfer, "kv_role", None), "kv_producer"),
+    )
+    mismatches = [
+        f"{name}={actual!s} (expected {expected!s})" for name, actual, expected in requirements if actual != expected
+    ]
+    if mismatches:
+        raise NotImplementedError("Unsupported PCP hidden-state extraction configuration: " + "; ".join(mismatches))
+
+
 class AscendPCPManager(PCPManager):
     """PCP manager that refreshes Ascend-only local-batch metadata."""
 
@@ -375,11 +403,13 @@ class AscendPCPManager(PCPManager):
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
 
         speculative_config = vllm_config.speculative_config
-        if speculative_config is not None:
-            if speculative_config.method not in ("mtp", "eagle3", "dspark", "dflash"):
-                raise NotImplementedError(
-                    "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, DSpark and DFlash."
-                )
+        method = speculative_config.method if speculative_config is not None else None
+        if method == "extract_hidden_states":
+            _validate_hidden_state_extraction(vllm_config, supports_mm_inputs)
+        elif method not in (None, "mtp", "eagle3", "dspark", "dflash"):
+            raise NotImplementedError(
+                "Ascend MRV2 PCP supports speculative decoding only with MTP, Eagle3, DSpark and DFlash."
+            )
 
         cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
         if cudagraph_mode == CUDAGraphMode.FULL:
@@ -764,6 +794,13 @@ class AscendPCPManager(PCPManager):
             for group in groups
             for layer_name in group.layer_names
         )
+
+    def hidden_state_slots(self, input_batch: InputBatch) -> torch.Tensor | None:
+        """Return canonical cache slots for the batch restored for sampling."""
+        if input_batch is not self._sampling_global_batch:
+            return None
+        assert self._global_batch_slot_mappings is not None
+        return self._global_batch_slot_mappings[:, : input_batch.num_tokens_after_padding]
 
     def refresh_gathered_slot_mappings(self, slot_mappings: torch.Tensor) -> None:
         """Publish updated global slots in the original rank-major PCP layout."""
