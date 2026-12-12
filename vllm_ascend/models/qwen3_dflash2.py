@@ -164,9 +164,6 @@ def _score_edges(
     return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
 
 
-# Context-free calls bypass any internal ACLGraphWrapper's capture/replay.
-# Compiled device operations still participate in an active outer draft capture.
-@support_torch_compile
 class CandidateSelector(nn.Module):
     def __init__(
         self,
