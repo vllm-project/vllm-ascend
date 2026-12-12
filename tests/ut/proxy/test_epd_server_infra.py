@@ -431,6 +431,31 @@ def test_failed_readiness_wait_terminates_started_instances(monkeypatch):
     assert terminated == [True], "instances started before the failed wait must be terminated"
 
 
+@pytest.mark.parametrize("server_class", [RemoteEPDServer, DisaggEpdProxy])
+@pytest.mark.parametrize("failed_reader", [0, 1])
+def test_reader_start_failure_reaps_service_and_closes_pipes(monkeypatch, server_class, failed_reader):
+    proc = _FakeProcess()
+    _install_fake_popen(monkeypatch, lambda *args, **kwargs: proc)
+    terminated = []
+    monkeypatch.setattr(RemoteOpenAIServer, "_terminate_process_tree", lambda self, child: terminated.append(child))
+    readers = []
+    start = threading.Thread.start
+
+    def start_reader(thread):
+        if len(readers) == failed_reader:
+            raise RuntimeError("cannot start reader")
+        readers.append(thread)
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start_reader)
+    with pytest.raises(RuntimeError, match="cannot start reader"):
+        server_class(["--port", ENCODE_PORT])
+    assert terminated == [proc]
+    assert proc.poll() == 0
+    assert proc.stdout.closed and proc.stderr.closed
+    assert not any(thread.is_alive() for thread in readers)
+
+
 def test_late_invalid_instance_terminates_started_instances(monkeypatch):
     terminated: list[bool] = []
 
@@ -670,6 +695,37 @@ def test_no_forced_shutdown_rejects_unfinished_output_readers(monkeypatch):
     waiting_reader = types.SimpleNamespace(join=lambda timeout: None, is_alive=lambda: True)
     server._output_threads[server.instance_pids()[0]] = (waiting_reader,)
     with pytest.raises(AssertionError, match="output readers did not finish"):
+        server.assert_no_forced_shutdown()
+
+
+def test_non_utf8_output_does_not_hide_forced_shutdown(monkeypatch):
+    def launch(*args, **kwargs):
+        proc = _FakeProcess()
+        data = b"invalid byte: \xff\nProcess manager: force killing remaining process EngineCore pid 2000\n"
+        proc.stderr = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors=kwargs.get("errors"))
+        return proc
+
+    _install_fake_popen(monkeypatch, launch)
+    with (
+        pytest.raises(AssertionError, match="internally forced process shutdown"),
+        RemoteEPDServer(["--port", ENCODE_PORT]),
+    ):
+        pass
+
+
+@pytest.mark.parametrize("server_class", [RemoteEPDServer, DisaggEpdProxy])
+def test_failed_output_reader_invalidates_shutdown_evidence(monkeypatch, server_class):
+    class BrokenOutput(io.StringIO):
+        def readline(self, *args):
+            raise OSError("lost diagnostic pipe")
+
+    proc = _FakeProcess()
+    proc.stdout = BrokenOutput()
+    _install_fake_popen(monkeypatch, lambda *args, **kwargs: proc)
+    with server_class(["--port", ENCODE_PORT], assert_clean_exit=False) as server:
+        pass
+    assert proc.stdout.closed and proc.stderr.closed
+    with pytest.raises(AssertionError, match="lost diagnostic pipe"):
         server.assert_no_forced_shutdown()
 
 

@@ -65,7 +65,8 @@ class RemoteEPDServer(RemoteOpenAIServer):
         self.exit_codes: list[int | None] = []
         self.shutdown_results: dict[int, ProcessTreeTermination] = {}
         self._session_children: dict[int, dict[int, psutil.Process]] = {}
-        self._output_threads: dict[int, tuple[threading.Thread, threading.Thread]] = {}
+        self._output_threads: dict[int, list[threading.Thread]] = {}
+        self._output_reader_errors: list[str] = []
         self._forced_shutdown_messages: dict[str, deque[str]] = {}
         self._terminated_instances: dict[int, int | None] = {}
         self._terminated = False
@@ -130,8 +131,7 @@ class RemoteEPDServer(RemoteOpenAIServer):
                     ) from exc
 
                 self.health_url_list.append(super().url_for("health"))
-                proc = self._start_server_with_prefix([*serve_arg_cmd, *vllm_serve_arg], instance_env, f"[VLLM_{i}] ")
-                self._proc_list.append(proc)
+                self._start_server_with_prefix([*serve_arg_cmd, *vllm_serve_arg], instance_env, f"[VLLM_{i}] ")
 
                 # Launch the next stage only when all its predecessors are
                 # ready. Share the startup budget across the whole topology.
@@ -167,18 +167,22 @@ class RemoteEPDServer(RemoteOpenAIServer):
             messages.append(line.strip()[:_MAX_DIAGNOSTIC_LENGTH])
 
     def _read_output(self, pipe, prefix):
-        try:
-            with pipe:
-                for line in iter(pipe.readline, ""):
-                    if line:
-                        self._observe_output_line(line, prefix)
-                        print(f"{prefix}: {line}", end="")
+        with pipe:
+            for line in iter(pipe.readline, ""):
+                self._observe_output_line(line, prefix)
+                print(f"{prefix}: {line}", end="")
 
-        except Exception as e:
-            print(f"error: {e}")
+    def _run_output_reader(self, pipe, prefix: str) -> None:
+        try:
+            self._read_output(pipe, prefix)
+        except Exception as exc:
+            # A reader that failed before EOF cannot rule out a forced shutdown.
+            self._output_reader_errors.append(f"{prefix}{exc!r}"[:_MAX_DIAGNOSTIC_LENGTH])
             traceback.print_exc()
 
-    def _start_server_with_prefix(self, server_cmd: list[str], env_dict: dict[str, str] | None, log_prefix: str):
+    def _start_server_with_prefix(
+        self, server_cmd: list[str], env_dict: dict[str, str] | None, log_prefix: str
+    ) -> None:
         env = os.environ.copy()
         if env_dict is not None:
             env.update(env_dict)
@@ -188,17 +192,28 @@ class RemoteEPDServer(RemoteOpenAIServer):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
+            errors="replace",
             bufsize=1,
             start_new_session=True,
         )
+        # Register the child before setting up readers so constructor failure
+        # always tears down this process as well as earlier stages.
+        self._proc_list.append(proc)
         self._session_children[proc.pid] = {}
-        stdout_thread = threading.Thread(target=self._read_output, args=(proc.stdout, log_prefix), daemon=True)
-        stderr_thread = threading.Thread(target=self._read_output, args=(proc.stderr, log_prefix), daemon=True)
-        self._output_threads[proc.pid] = (stdout_thread, stderr_thread)
-
-        stdout_thread.start()
-        stderr_thread.start()
-        return proc
+        readers: list[threading.Thread] = []
+        self._output_threads[proc.pid] = readers
+        pipes = (proc.stdout, proc.stderr)
+        try:
+            for pipe in pipes:
+                reader = threading.Thread(target=self._run_output_reader, args=(pipe, log_prefix), daemon=True)
+                reader.start()
+                readers.append(reader)
+        except BaseException:
+            # Started readers own their pipes and are joined during teardown.
+            for pipe in pipes[len(readers) :]:
+                if pipe is not None:
+                    pipe.close()
+            raise
 
     def _join_output_readers(self, proc) -> None:
         """Drain shutdown diagnostics before a caller inspects the termination evidence."""
@@ -326,6 +341,8 @@ class RemoteEPDServer(RemoteOpenAIServer):
         ]
         if pending_readers:
             raise AssertionError(f"server output readers did not finish after shutdown (pids): {pending_readers}")
+        if getattr(self, "_output_reader_errors", None):
+            raise AssertionError(f"server output readers failed: {self._output_reader_errors}")
         diagnostics = [
             f"{prefix}{line}"
             for prefix, lines in getattr(self, "_forced_shutdown_messages", {}).items()
@@ -389,7 +406,8 @@ class DisaggEpdProxy(RemoteEPDServer):
         self.exit_codes: list[int | None] = []
         self.shutdown_results: dict[int, ProcessTreeTermination] = {}
         self._session_children: dict[int, dict[int, psutil.Process]] = {}
-        self._output_threads: dict[int, tuple[threading.Thread, threading.Thread]] = {}
+        self._output_threads: dict[int, list[threading.Thread]] = {}
+        self._output_reader_errors: list[str] = []
         self._forced_shutdown_messages: dict[str, deque[str]] = {}
         self._terminated = False
         self.assert_clean_exit = assert_clean_exit
@@ -409,11 +427,9 @@ class DisaggEpdProxy(RemoteEPDServer):
 
         print(f"proxy param is: {self.proxy_args}")
         proxy_cmd = [sys.executable, str(self.script), *self.proxy_args]
-        proc = self._start_server_with_prefix(proxy_cmd, self.env_dict, "[PROXY] ")
-        self._proc_list.append(proc)
-
         timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
         try:
+            self._start_server_with_prefix(proxy_cmd, self.env_dict, "[PROXY] ")
             super()._wait_for_multiple_servers([(self.host, self.url_for(self.health_endpoint))], timeout=timeout_value)
         except BaseException:
             self._terminate_server()
