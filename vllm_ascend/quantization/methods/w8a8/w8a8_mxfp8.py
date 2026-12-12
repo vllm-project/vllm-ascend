@@ -284,10 +284,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         - weight: (output_size, input_size) -> (input_size, output_size)
         - weight_scale: (n_dim, k_dim) -> (k_dim//2, n_dim, 2)
 
-        For RL training scenarios where weights need to be reloaded multiple times,
-        this method stores original shapes and can be called multiple times safely.
-        Use restore_weights_for_rl_loading() before weight reload, then call this
-        method again after loading.
+        vLLM reload restores checkpoint-layout parameters and clears the
+        post-loading guard before calling this method again. Callers managing
+        loading themselves must call restore_weights_for_rl_loading() first.
 
         Address stability for ACL graph:
         The transformed buffer is what the ACL graph captures and replays. It is
@@ -296,8 +295,8 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         data_ptr never changes across RL weight reloads.
         """
 
-        # Check if already transformed to avoid double transformation
-        if getattr(layer, "_mxfp8_transformed", False):
+        # vLLM clears this guard before processing freshly reloaded weights.
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
         # Store the unpadded shapes expected by the checkpoint loader.
@@ -369,15 +368,15 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
 
-        # Mark as transformed
-        layer._mxfp8_transformed = True
+        # Mark post-load processing complete
+        layer._already_called_process_weights_after_loading = True
 
     def restore_weights_for_rl_loading(self, layer):
         """Restore weights to original shapes for RL weight reloading.
 
-        This method must be called BEFORE model.load_weights() in RL training
-        loops to restore the tensors to their original shapes that the weight
-        loader expects.
+        Call this before model.load_weights() when managing reloads manually.
+        vLLM's reload lifecycle restores the checkpoint layout itself and does
+        not need this method.
 
         After weight loading, call process_weights_after_loading() again to
         re-apply the MXFP8 transformations.
@@ -387,7 +386,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         - weight_scale: (k_dim//2, n_dim, 2) -> (n_dim, k_dim)
         """
 
-        if not getattr(layer, "_mxfp8_transformed", False):
+        if not getattr(layer, "_already_called_process_weights_after_loading", False):
             # Not transformed, nothing to restore
             return
 
@@ -421,8 +420,8 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape)
             layer.weight_scale.data.copy_(target_scale)
 
-        # Mark as not transformed (ready for weight loading)
-        layer._mxfp8_transformed = False
+        # Allow post-load processing after the next weight load
+        layer._already_called_process_weights_after_loading = False
 
 
 @register_scheme("W8A8_MXFP8", "moe")
