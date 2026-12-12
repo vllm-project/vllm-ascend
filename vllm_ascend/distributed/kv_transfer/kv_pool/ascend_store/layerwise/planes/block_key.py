@@ -15,6 +15,7 @@ Two session protocols live here, both ending in the same worker store I/O:
 
 from __future__ import annotations
 
+from collections import Counter
 from copy import copy
 from typing import TYPE_CHECKING
 
@@ -153,7 +154,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         started = set(previously_started)
         if new_keys:
             try:
-                results = worker._start_layerwise_put_keys(new_keys, worker._layerwise_object_size_bytes())
+                sizes = [worker._layerwise_object_size_bytes()] * len(new_keys)
+                results = worker._start_layerwise_put_keys(new_keys, sizes)
             except Exception as exc:
                 logger.error("Layerwise batch_put_start failed keys=%s error=%s", new_keys, exc)
                 with worker._put_started_keys_lock:
@@ -236,8 +238,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         try:
             return self._prepare_group_sessions(requests)
         except Exception:
-            # Preparation has not submitted payload transfers yet. Roll back other
-            # groups too if a later group's session allocation fails.
+            # Preparation has not submitted payload transfers yet. Roll back
+            # any sessions opened during this step.
             worker._layer_load_aborted.set()
             with worker._put_started_keys_lock:
                 keys = list(worker._put_started_keys - previously_started)
@@ -255,6 +257,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
+        put_plans: list[tuple[ReqMeta, int, list[tuple[str, int]]]] = []
         tracker = worker._layerwise_session_tracker
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
@@ -325,62 +328,56 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
                 key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
-                names = [name for name, _ in key_indices]
-                with worker._put_started_keys_lock:
-                    started = set(names) & worker._put_started_keys
-                new = [name for name in names if name not in started]
-                # A block that is already readable in the pool must never be re-put.
-                # Mooncake refuses to write into a committed object
-                # (MMC_UNMATCHED_KEY) and the aborted session leaves that object
-                # unusable for every reader. `_put_started_keys` only covers writers
-                # still in flight, and it is cleared once a session commits, so
-                # every later request sharing the prefix — and every concurrent
-                # prefill rank, whose keys carry no DP component — would otherwise
-                # re-open a session over the same committed blocks forever.
-                # The non-layerwise path filters through
-                # Backend.requires_exists_before_put; the hybrid path must too.
-                if new:
-                    missing = worker._filter_pool_existing_keys(new)
-                    if len(missing) != len(new):
-                        logger.debug(
-                            "Mooncake hybrid: req=%s group=%d skipping %d/%d blocks already pooled",
-                            request.req_id,
-                            group,
-                            len(new) - len(missing),
-                            len(new),
-                        )
-                    new = missing
-                if new:
-                    try:
-                        codes = worker._start_layerwise_put_keys(new, sum(worker.group_block_len[group]))
-                    except Exception:
-                        worker._queue_layerwise_revoke_keys(new)
-                        raise
-                    started_now = {name for name, code in zip(new, codes, strict=True) if code == 0}
-                    rejected = [name for name, code in zip(new, codes, strict=True) if code != 0]
-                    if rejected:
-                        # Non-zero means the session was never opened, so this rank
-                        # owns nothing to revoke — and revoking a key another rank
-                        # committed would discard its object. Report instead of
-                        # acting: this used to be dropped in silence, which is how a
-                        # permanently unhittable pool went unnoticed.
-                        logger.warning(
-                            "Mooncake hybrid put_start rejected %d/%d keys for group %d (codes=%s); "
-                            "those blocks stay unsaved this step.",
-                            len(rejected),
-                            len(new),
-                            group,
-                            [code for code in codes if code != 0][:4],
-                        )
-                    started.update(started_now)
-                    if started_now:
-                        with worker._put_started_keys_lock:
-                            worker._put_started_keys.update(started_now)
-                for name, index in key_indices:
-                    if name in started:
-                        view.transfer.save_block_keys[index - start] = name
-                tracker.register_put_keys(
-                    request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
-                )
+                if key_indices:
+                    put_plans.append((view, group, key_indices))
+        self._open_hybrid_put_sessions(put_plans)
         worker._open_layerwise_get_sessions(get_slots)
         return result
+
+    def _open_hybrid_put_sessions(self, put_plans: list[tuple[ReqMeta, int, list[tuple[str, int]]]]) -> None:
+        if not put_plans:
+            return
+
+        worker = self._worker
+        # Hybrid keys encode the group, which determines the size of the object.
+        group_by_key = {key: group for _, group, entries in put_plans for key, _ in entries}
+
+        with worker._put_started_keys_lock:
+            candidates = [key for key in group_by_key if key not in worker._put_started_keys]
+        # The in-flight set cannot tell whether a previous session already committed.
+        # Probe once so completed objects are excluded before opening new sessions.
+        missing = worker._filter_pool_existing_keys(candidates)
+        started_now: set[str] = set()
+        if missing:
+            groups = {group_by_key[key] for key in missing}
+            group_sizes = {group: sum(worker.group_block_len[group]) for group in groups}
+            try:
+                codes = worker._start_layerwise_put_keys(missing, [group_sizes[group_by_key[key]] for key in missing])
+            except Exception:
+                worker._queue_layerwise_revoke_keys(missing)
+                raise
+            rejected_by_group: dict[int, list[int]] = {}
+            for key, code in zip(missing, codes, strict=True):
+                if code == 0:
+                    started_now.add(key)
+                else:
+                    rejected_by_group.setdefault(group_by_key[key], []).append(code)
+            if rejected_by_group:
+                attempted_by_group = Counter(group_by_key[key] for key in missing)
+                for group, rejected_codes in rejected_by_group.items():
+                    logger.warning(
+                        "Mooncake hybrid put_start rejected %d/%d keys for group=%d (codes=%s)",
+                        len(rejected_codes),
+                        attempted_by_group[group],
+                        group,
+                        rejected_codes[:4],
+                    )
+
+        with worker._put_started_keys_lock:
+            worker._put_started_keys.update(started_now)
+            started = worker._put_started_keys.intersection(group_by_key)
+        for view, group, key_indices in put_plans:
+            entries = [(key, index) for key, index in key_indices if key in started]
+            for key, index in entries:
+                view.transfer.save_block_keys[index - view.transfer.save_key_block_offset] = key
+            worker._layerwise_session_tracker.register_put_keys(view.req_id, entries, group_id=group)

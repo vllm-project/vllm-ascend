@@ -1,0 +1,6 @@
+pr: 24951
+entries:
+  - category: performance
+    text: >-
+      Reduced Mooncake Store preparation calls for multi-group layerwise KV
+      writes by batching session allocation across requests in each execution step.
