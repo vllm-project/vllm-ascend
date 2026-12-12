@@ -1125,6 +1125,16 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
+        if batch_state is not None and batch_state.has_prefill:
+            prepare_prefill = getattr(self.model_state, "prepare_prefill_dispatch", None)
+            if prepare_prefill is not None:
+                batch_state, uniform_token_count = prepare_prefill(
+                    batch_state,
+                    uniform_token_count,
+                    scheduler_output,
+                    self.decode_query_len,
+                    self.pcp_manager is not None,
+                )
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)

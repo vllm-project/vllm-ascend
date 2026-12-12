@@ -639,19 +639,25 @@ class AscendModelSlimConfig(QuantizationConfig):
         """Upstream use staticmethod, but we need to use instance attribute"""
         suffix_map: dict[str, str | None] = {}
         regex_map: dict[re.Pattern[str], str | None] = {}
+        config = get_current_vllm_config_or_none()
+        text_config = getattr(getattr(config, "model_config", None), "hf_text_config", None)
+        qsa_mxfp4 = getattr(text_config, "model_type", None) == "qwen4_exp_text" and (
+            getattr(getattr(config, "cache_config", None), "cache_dtype", None) == "mxfp4"
+        )
+        static_mxfp_v = self.enable_mxfp_c8_quant or qsa_mxfp4
         if self._has_mxfp_c8_recipe and not self.enable_mxfp_c8_quant:
             logger.warning_once(
                 "[quantization] The checkpoint carries an MXFP8 KV recipe, but "
                 "--kv-cache-dtype is not 'mxfp8'; the recipe is not enabled. "
                 "Pass --kv-cache-dtype mxfp8 to serve with C8-MXFP."
             )
-        if self.enable_mxfp_c8_quant and self.enable_fa_quant:
-            # A checkpoint can carry fa_quant_type alongside an MXFP8 KV
+        if static_mxfp_v and self.enable_fa_quant:
+            # A checkpoint can carry fa_quant_type alongside an MXFP KV
             # recipe; FAKQuant would win every shared dispatch and rename
             # fa_v.scale into an MLA submodule this dense model does not
             # have, silently dropping the scale. Stand FAKQuant down.
             logger.warning_once(
-                "[quantization] fa_quant_type=%s is declared alongside an MXFP8 KV cache; ignoring FAKQuant.",
+                "[quantization] fa_quant_type=%s is declared alongside an MXFP KV cache; ignoring FAKQuant.",
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
@@ -675,12 +681,12 @@ class AscendModelSlimConfig(QuantizationConfig):
                     ".v_proj.kv_cache_offset": ".attn.v_cache_offset",
                 }
             )
-        if self.enable_mxfp_c8_quant:
-            # MXFP C8 quantizes K dynamically, but V uses the static E8M0
+        if static_mxfp_v:
+            # QSA C4 and MXFP C8 quantize K dynamically. V uses the static E8M0
             # per-channel scale stored in the ModelSlim checkpoint
             # (fa_v.scale, reusing FAKQuant's key for a different recipe).
             suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
-            # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
+            # The remaining FAKQuant legacy tensors have no MXFP consumer.
             suffix_map[".fa_v.offset"] = None
             suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
         if self.enable_qfa_int8_quant:

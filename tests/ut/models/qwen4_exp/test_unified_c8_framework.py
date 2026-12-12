@@ -16,6 +16,7 @@ from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache,
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import collect_configured_register_regions
 from vllm_ascend.models.qwen4_exp import qsa, union_layout
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
@@ -51,10 +52,11 @@ def test_int8_recipe_is_recognized_but_rejected_before_allocation():
 
 def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1):
     prefix = "model.mtp.layers.48.self_attn" if draft else "model.layers.0.self_attn"
+    mxfp = "MXFP4" if cache_dtype == "mxfp4" else "MXFP8"
     quant = SimpleNamespace(
         quant_description={
-            f"{prefix}.quant_type": "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL",
-            f"{prefix}.indexer.quant_type": "QK_FP8_DYNAMIC",
+            f"{prefix}.quant_type": f"QK_{mxfp}_DYNAMIC_V_{mxfp}_PER_CHANNEL",
+            f"{prefix}.indexer.quant_type": "QK_MXFP4_DYNAMIC" if cache_dtype == "mxfp4" else "QK_FP8_DYNAMIC",
         }
     )
     config = SimpleNamespace(
@@ -129,21 +131,34 @@ def _three_block_config(groups):
     return config
 
 
-def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "cache_dtype,payload_dtype,storage_width", [("mxfp8", torch.float8_e4m3fn, 256), ("mxfp4", torch.uint8, 128)]
+)
+def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, payload_dtype, storage_width):
     groups = _groups()
-    layer, config = _make_qsa(monkeypatch)
+    layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
     groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
     groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
     config = _three_block_config(groups)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     for name in groups[0].layer_names:
         k, v, ks, vs = caches[name]
-        assert k.dtype == v.dtype == torch.float8_e4m3fn
+        assert k.dtype == v.dtype == payload_dtype
+        assert k.shape == v.shape == (6, 128, 1, storage_width)
+        assert not k.is_contiguous() and not v.is_contiguous()
+        assert k.stride(0) == v.stride(0) >= 2 * k[0].numel()
+        assert v.data_ptr() == k.data_ptr() + k[0].numel()
+        assert k[2].data_ptr() - k.data_ptr() == layout.region("r0").block_stride
         assert ks.shape == (6, 128, 1, 8)
         assert vs.shape == (6, 2, 1, 512)
         assert ks.is_contiguous() and vs.is_contiguous()
     name = groups[0].layer_names[0]
     _, receiver, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    # Block 0 on the receiver belongs to GDN while the target QSA pages 4/5
+    # map to manager block 2. The transfer must not overwrite block 0.
+    conv, ssm = receiver[groups[3].layer_names[0]]
+    conv[0].fill_(7)
+    ssm[0].fill_(9)
     for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
         shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
         page_bytes = src[0].numel() * src.element_size()
@@ -169,36 +184,132 @@ def test_a5_mxfp8_scale_regions_and_mooncake_views(monkeypatch) -> None:
                 ctypes.memmove(int(dst_addr), int(src_addr), int(length))
         assert torch.all(dst[4:6].view(torch.uint8) == tag)
     assert layout.region("qsa_k_scale").page_size_bytes == 256 * 8
+    assert torch.all(conv[0] == 7) and torch.all(ssm[0] == 9)
 
 
-def test_mixed_qsa_cache_keeps_c8_stride_and_private_bf16_pages(monkeypatch) -> None:
+def test_mxfp4_thirteen_subpages_share_one_gdn_block(monkeypatch):
+    # TP4/MTP3 on 950: 13 packed kernel pages share the physical stride of
+    # one 30 KiB conv + 768 KiB SSM manager block.
     groups = _groups()
-    layer, config = _make_qsa(monkeypatch, heads=2)
+    layer, config = _make_qsa(monkeypatch, cache_dtype="mxfp4")
+    groups[0].kv_cache_spec = replace(layer.get_kv_cache_spec(config), block_size=1664)
+    groups[2].kv_cache_spec = replace(groups[2].kv_cache_spec, block_size=1664)
+    groups[3].kv_cache_spec = replace(
+        groups[3].kv_cache_spec, shapes=((6, 2560), (12, 128, 128)), dtypes=(torch.bfloat16, torch.float32)
+    )
+    layout = build_qwen4_kv_cache_layout(groups, num_blocks=2)
+    assert layout is not None
+    backing = torch.full((layout.backing_size,), 0x35, dtype=torch.uint8)
+    name = groups[0].layer_names[0]
+    key, value, k_scale, v_scale = layout.bind_owner_views(
+        name, backing, 128, 128, layerwise_reuse=False, kv_cache_layout="NHD"
+    )
+    assert key.shape == value.shape == (26, 128, 1, 128)
+    assert key.stride(0) == value.stride(0) == 62976
+    assert key[13].data_ptr() - key[0].data_ptr() == layout.region("r0").block_stride == 818688
+    assert value.data_ptr() - key.data_ptr() == 16384
+    assert k_scale.is_contiguous() and v_scale.is_contiguous()
+    expected = torch.full_like(backing, 0x35)
+    for page in (0, 12, 13, 25):
+        key[page].fill_(0x12)
+        value[page].fill_(0x34)
+        start = page * 62976
+        expected[start : start + 16384] = 0x12
+        expected[start + 16384 : start + 32768] = 0x34
+    assert torch.equal(backing, expected)
+
+
+@pytest.mark.parametrize("cache_dtype,heads,kv_cache_layout", [("mxfp8", 2, "HND"), ("mxfp4", 1, "NHD")])
+def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, cache_dtype, heads, kv_cache_layout):
+    groups = _groups()
+    layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, heads=heads)
     main = groups[0]
     bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
     specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
-    all_c8 = build_qwen4_kv_cache_layout(groups, num_blocks=3)
-    assert all_c8 is not None
+    all_mxfp = build_qwen4_kv_cache_layout(groups, num_blocks=3)
+    assert all_mxfp is not None
     for name in main.layer_names[1:]:
         specs[name] = bf16
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
     config = _three_block_config(groups)
-    monkeypatch.setattr(config, "kv_cache_layout", "HND", raising=False)
+    monkeypatch.setattr(config, "kv_cache_layout", kv_cache_layout, raising=False)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     k, v, ks, vs = caches[main.layer_names[0]]
-    assert k.shape == v.shape == (6, 2, 128, 256)
-    assert ks.shape == (6, 2, 128, 8)
-    assert vs.shape == (6, 2, 2, 512)
-    assert layout.slot_backing_size == all_c8.slot_backing_size
+    page = (heads, 128) if kv_cache_layout == "HND" else (128, heads)
+    scale = (heads, 2) if kv_cache_layout == "HND" else (2, heads)
+    assert k.shape == v.shape == (6, *page, 128 if cache_dtype == "mxfp4" else 256)
+    assert ks.shape == (6, *page, 8)
+    assert vs.shape == (6, *scale, 512)
+    assert layout.slot_backing_size == all_mxfp.slot_backing_size
+    token_axis = 2 if kv_cache_layout == "HND" else 1
     for name in main.layer_names[1:]:
         key, value = caches[name]
-        assert key.shape[2] == value.shape[2] == 128
+        assert key.shape[token_axis] == value.shape[token_axis] == 128
         assert key.dtype == value.dtype == torch.bfloat16
 
     monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())
     with pytest.raises(ValueError, match="layerwise cache reuse"):
         _allocate_mrv2_kv_cache(config, monkeypatch)
+
+
+def test_c4_skipped_draft_uses_dense_indexer_banks_without_an_unused_shared_slot(monkeypatch):
+    groups = _groups()
+    block_size = 1792
+    target_sources = [f"model.layers.{layer}.self_attn" for layer in range(3, 48, 4)]
+    draft_source = "model.mtp.layers.48.self_attn"
+    sources = [*target_sources, draft_source]
+    layer, config = _make_qsa(monkeypatch, cache_dtype="mxfp4")
+    target_main = replace(layer.get_kv_cache_spec(config), block_size=block_size)
+    draft_main = replace(groups[0].kv_cache_spec, block_size=block_size, head_size=256, head_size_v=256)
+    raw = replace(groups[1].kv_cache_spec, head_size=140)
+    draft_indexer = replace(groups[2].kv_cache_spec, block_size=block_size, head_size=128)
+    target_indexer = replace(draft_indexer, head_size=68, dtype=torch.uint8)
+    specs = {f"{source}.attn": target_main for source in target_sources}
+    specs[f"{draft_source}.attn"] = draft_main
+    specs.update({f"{source}.indexer.compressed_key_cache": target_indexer for source in target_sources})
+    specs[f"{draft_source}.indexer.compressed_key_cache"] = draft_indexer
+    composite = UniformTypeKVCacheSpecs.from_specs(specs)
+    assert composite is not None
+    gdn = replace(
+        groups[3].kv_cache_spec,
+        block_size=141312,
+        shapes=((6, 5120), (24, 128, 128)),
+    )
+    gdn_layers = [f"model.layers.{i}.linear_attn" for i in range(48) if i % 4 != 3]
+    groups = [
+        replace(groups[0], layer_names=list(specs), kv_cache_spec=composite),
+        replace(groups[1], layer_names=[f"{source}.indexer.raw_key_cache" for source in sources], kv_cache_spec=raw),
+        *(replace(groups[3], layer_names=gdn_layers[i::3], kv_cache_spec=gdn) for i in range(3)),
+        replace(groups[4], kv_cache_spec=replace(groups[4].kv_cache_spec, shapes=((122880,),))),
+    ]
+
+    # Match a 48-layer, D256, 1792-token pool with one BF16 MTP QSA layer.
+    # Only the compact BF16 banks are added; the target and GDN share 12 slots.
+    per_block = get_qwen4_exp_pool_bytes_per_block(groups)
+    assert per_block == 13_127_104
+    cache = SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
+    plan = get_qwen4_exp_kv_cache_config(SimpleNamespace(cache_config=cache), groups, 2 * per_block)
+    assert plan is not None and plan.num_blocks == 2
+    layout = build_qwen4_kv_cache_layout(groups, plan.num_blocks)
+    assert layout is not None and layout.slot_count == 12
+    assert layout.region("r0").block_stride == 849_408
+    assert layout.region("r5").page_size_bytes == 30_464
+
+    backings = layout.allocate_backing(lambda size: torch.empty(size, dtype=torch.uint8))
+    caches = {
+        name: layout.bind_owner_views(name, backing, 128, 128, layerwise_reuse=False, kv_cache_layout="NHD")
+        for name, backing in backings.items()
+    }
+    target_key, target_scales = caches[f"{target_sources[-1]}.indexer.compressed_key_cache"]
+    draft_key = caches[f"{draft_source}.indexer.compressed_key_cache"]
+    assert target_key.shape == (28, 32, 1, 64) and target_key.is_contiguous()
+    assert target_scales.shape == (28, 32, 1, 2, 2) and target_scales.is_contiguous()
+    assert draft_key.shape == (28, 32, 1, 128) and draft_key.is_contiguous()
+    assert target_scales.data_ptr() + target_scales.numel() <= draft_key.data_ptr()
+    registered = collect_configured_register_regions(plan, caches)
+    assert len(registered.ptrs) == 2
+    assert registered.logical_total_bytes == 2 * per_block
 
 
 @pytest.mark.parametrize("hnd", [False, True])

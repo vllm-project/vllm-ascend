@@ -6,7 +6,8 @@
 | --- | --- |
 | BF16 prefill with a request plan | Union GBSA |
 | MXFP8 prefill on a KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
-| Direct attention, including decode-only graph replay | Standard GBSA with BF16 or [A5 MXFP8](qsa.md) inputs |
+| MXFP4 Union prefill on Ascend 950 | Restore selected historical K/V pages, overlay the current BF16 rows, then run Union GBSA |
+| Direct attention, including decode-only graph replay | Standard GBSA with BF16, [A5 MXFP8](qsa.md), or Ascend 950 MXFP4 inputs |
 
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
 - **Standard GBSA preparation** uses `prepare_qsa_gbsa_inputs` to compact valid complete-group IDs in selection order and replicate them per KV head. GBSA metadata generation and attention execution use `residual_block_mode=1` to include the residual tail implicitly.
@@ -50,9 +51,42 @@ The first `groups` entries in each compact row are group IDs; the final three en
 
 Only the first `sparse_count[head, row]` output indices may be consumed. Entries after that prefix are unspecified. Full-group IDs can be noncontiguous. The effective visible length defines the boundary used for group validity and implicit residual selection; sparse counts give the number of selected complete groups.
 
+### Ascend 950 QSA MXFP4 pages
+
+The QSA cache stores two E2M1 values per byte, with the even channel in the low nibble.
+Each 128-token K page occupies consecutive bytes, followed by the corresponding V page.
+Consecutive K pages (or V pages) can be farther apart when a shared GDN state needs extra space.
+The block table continues to index the 128-token pages. K and V scales use separate contiguous storage.
+GBSA decode uses logical head dimension 192 or 256 for metadata, attention scaling and output.
+Its mode 4 takes E8M0 scales for every group of 32 Q/K channels and a calibrated scale for each V channel.
+The V scale is constant across tokens and repeated in each page's scale storage.
+
+`quantize_qsa_mxfp4` packs Q/K for GBSA and LightningIndexerV2 at head widths 128, 192, and 256.
+It computes one E8M0 exponent per 32 values using ModelSlim FA3's
+`floor(log2(amax * 8/7 + 9.6e-7)) - 2`, including rounding intermediate results to the input dtype.
+It writes contiguous E2M1 bytes and E8M0 scales shaped `[..., D/64, 2]`.
+The head width specializes the kernel, and the input row count sets the launch grid.
+
+`store_qsa_mxfp4_kv` quantizes K and V directly into the cache in one launch. Each program handles one
+token and KV head, skips invalid slots, and writes packed K, packed V and E8M0 key scales using each
+destination's strides. V uses the checkpoint's per-channel inverse scale and rounds E2M1 midpoint ties
+away from zero. The original floating-point rows remain available to Union prefill.
+`store_mxfp4_indexer_keys` uses the same Q/K rounding to write compressed D128 keys and four E8M0
+scales per row in one launch. It writes to the original pages even when the reader combines page pairs.
+
+Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` uses the physical page ID and
+the K and V tensors' independent page strides to read either dense or interleaved C4 history.
+It applies each local KV head's K group scales and V channel scales. The scatter reads the
+token, head and channel strides of the original K and V projections independently.
+The CPU tests in `tests/ut/models/qwen4_exp/test_gbsa_mxfp4.py` run the packing, restoration and scatter
+kernel bodies against NumPy references for one and two local heads.
+The 950 tests in `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa_mxfp4.py`
+cover packed bytes, selected-page restoration and current tokens at both head dimensions.
+They also compare CANN mode 4 decode on dense pages with interleaved cache writes and reads, including page padding.
+
 ## Constraints
 
-- `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. The explicit output width equals `GROUPS`.
+- `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, and QSA packing widths affect vector/tile shape and are `tl.constexpr`. Their serving variant sets are model-static or bounded powers of two. Mode 4 reserves one extra slot for an incomplete group up to a width of 512. At capacity the incomplete group replaces the last full group.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
 - `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.

@@ -86,6 +86,11 @@ def _history_lengths(table, lengths, plan):
     return lengths - host.to(device=lengths.device, non_blocking=True)
 
 
+def _prefill_rows(tensor: torch.Tensor, plan: QSARequestPlan) -> torch.Tensor:
+    spans = [tensor[batch.query_start : batch.query_end] for batch in plan.union_batches]
+    return spans[0] if len(spans) == 1 else torch.cat(spans)
+
+
 def prepare_union_layout(
     num_pages: int,
     slots: torch.Tensor,
@@ -102,6 +107,7 @@ def prepare_union_layout(
     superset_page_budget_ok: bool = False,
     packed_prefill: bool = False,
     single_seq_len_bound: int | None = None,
+    prefill_only: bool = False,
 ) -> UnionPageLayout:
     """Share request-level page mappings within one attention group's step.
 
@@ -110,17 +116,20 @@ def prepare_union_layout(
     """
     signature: tuple[int, int, tuple[int, ...]] | None = None
     step_signature: tuple[int, int, tuple[int, ...], int, int] | None = None
+    prefill_rows = plan.prefill_query_rows if prefill_only else None
+    superset_pages = uses_request_superset_pages(
+        indices,
+        table,
+        table.shape[1] if dense_layouts is not None else 0,
+        superset_page_budget_ok=superset_page_budget_ok,
+        num_query_rows=prefill_rows,
+    )
     if dense_layouts is not None:
         signature = (num_pages, lengths.data_ptr(), lengths.stride())
         cached = dense_layouts.get(signature)
         if cached is not None:
             return cached
-    elif step_layouts is not None and uses_request_superset_pages(
-        indices,
-        table,
-        0,
-        superset_page_budget_ok=superset_page_budget_ok,
-    ):
+    elif step_layouts is not None and superset_pages:
         step_signature = (num_pages, lengths.data_ptr(), lengths.stride(), slots.data_ptr(), slots.shape[0])
         cached = step_layouts.get(step_signature)
         if cached is not None:
@@ -141,6 +150,22 @@ def prepare_union_layout(
             num_pages, slots, table, lengths, single_seq_len_bound, query_len
         )
     else:
+        if prefill_only:
+            if superset_pages:
+                # Keep the original request IDs and page table. A zero length
+                # prevents a Decode-only history from marking any physical pages.
+                mask = [False] * lengths.shape[0]
+                for batch in plan.union_batches:
+                    for request in batch.request_indices:
+                        mask[request] = True
+                host = torch.tensor(mask, device="cpu", pin_memory=lengths.device.type == "npu")
+                lengths = lengths.masked_fill(~host.to(lengths.device, non_blocking=True), 0)
+            else:
+                indices = _prefill_rows(indices, plan)
+                positions = _prefill_rows(positions, plan)
+                requests = _prefill_rows(requests, plan)
+            # The slot vector follows the cache writes, which can be global
+            # under PCP. Its destinations are filtered by the physical page map.
         pages, current_destinations, page_map, restore_indices = prepare_union_pages(
             num_pages,
             slots,

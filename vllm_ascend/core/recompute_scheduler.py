@@ -95,6 +95,7 @@ class RecomputeScheduler(Scheduler):
     prefill, or is aborted under o_proj TP.
     """
 
+    output_cls = RecomputeSchedulerOutput
     prefill_capacity_bound: bool
 
     def _apply_load_balance_modifications(self) -> None:
@@ -1101,7 +1102,7 @@ class RecomputeScheduler(Scheduler):
                 scheduled_encoder_input_stats = self._make_scheduled_encoder_input_stats(scheduled_encoder_inputs)
             schedule_metadata["scheduled_encoder_input_stats"] = scheduled_encoder_input_stats
 
-        scheduler_output = RecomputeSchedulerOutput(
+        scheduler_output = self.output_cls(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,

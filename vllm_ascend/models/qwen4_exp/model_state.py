@@ -36,6 +36,20 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
 )
 
 
+def prepare_c4_prefill_dispatch(batch, width, output, decode_query_len: int, use_pcp: bool):
+    """Only a confirmed single-token PD extension can share the decode graph."""
+    tails = getattr(output, "pd_remote_prompt_tail_req_ids", None)
+    if (
+        tails
+        and not use_pcp
+        and batch.decode_graph_eligible
+        and width == decode_query_len
+        and all(req in tails for req, prefill in zip(batch.req_ids, batch.is_prefilling_np) if prefill)
+    ):
+        return batch, width
+    return batch._replace(prefill_runs_as_decode_np=None, decode_graph_eligible=False), None
+
+
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     """Qwen4Exp state with Ascend attention metadata construction.
 
@@ -64,6 +78,9 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
         layers = get_layers_from_vllm_config(vllm_config, AscendQwen4ExpQSAAttention)
         self.qsa_prepared_input_adapter = Qwen4ExpPreparedInputAdapter(layers.values())
+        # A one-token prompt extension still needs Union attention on the original BF16 K/V.
+        if vllm_config.cache_config.cache_dtype == "mxfp4":
+            self.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
         if self.uses_ngram_embedding and vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # DualChunkSwap can put two segments of each request on one rank.
             capacity = 2 * self.max_num_reqs

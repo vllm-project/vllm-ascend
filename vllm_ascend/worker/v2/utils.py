@@ -50,7 +50,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = excluded_cache_components or set()
         groups = list(attn_groups_iter)
-        # The 4th component of an mxfp8 tuple is the static checkpoint V
+        # The 4th component of an MXFP8 or MXFP4 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}
         for group in groups:
@@ -60,7 +60,10 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 layer_obj = static_forward_context[layer_name]
                 kv_cache = layer_obj.kv_cache
                 layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
-                if layer_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
+                has_static_v_scale = layer_dtype == "mxfp8" or (
+                    layer_dtype == "mxfp4" and callable(getattr(layer_obj, "get_mxfp_v_scale_cache_entry", None))
+                )
+                if has_static_v_scale and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
                 layer_caches[layer_name] = kv_cache
         component_count = 1

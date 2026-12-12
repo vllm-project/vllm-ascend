@@ -306,6 +306,45 @@ def test_flashmla_target_graph_gate_preserves_batch_semantics(group_specs, expec
         assert gathered is batch_state
 
 
+@pytest.mark.parametrize(
+    "computed,widths,marked,pcp,expected_width",
+    [
+        ([128, 128], [1, 1], False, False, 1),  # Pure decode.
+        ([127, 128], [1, 1], False, False, None),  # Local prefix hit.
+        ([127, 128], [4, 4], True, False, 4),  # Remote tail and three draft slots.
+        ([127, 128], [4, 4], True, True, None),  # PCP partitions prefill.
+        ([127, 128], [4, 4], False, False, None),
+        ([127, 127], [4, 4], True, False, None),  # One local tail.
+        ([127, 128], [4, 1], True, False, None),  # Non-uniform batch.
+    ],
+)
+def test_c4_prefill_dispatch(computed, widths, marked, pcp, expected_width):
+    from vllm_ascend.models.qwen4_exp.model_state import prepare_c4_prefill_dispatch
+
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
+    runner.model_state.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
+    runner.decode_query_len = widths[0]
+    state = _make_batch_state(computed, widths, [128, 128], draft_tokens=widths[0] - 1)
+    uniform = widths[0] if widths[0] == widths[1] else None
+    runner.pcp_manager = Mock() if pcp else None
+    if pcp:
+        runner.pcp_manager.prepare_pcp_batch_req_state.return_value = state
+    output = SimpleNamespace(pd_remote_prompt_tail_req_ids={state.req_ids[0]} if marked else None)
+
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, uniform)):
+        gathered, width = runner.gather_batch_req_state(output, False)
+    assert width == expected_width
+    assert gathered.decode_graph_eligible is (width is not None)
+    np.testing.assert_array_equal(gathered.is_prefilling_np, state.is_prefilling_np)
+    if width is None:
+        assert gathered.prefill_runs_as_decode_np is None
+    else:
+        assert gathered is state
+    if pcp:
+        runner.pcp_manager.set_dispatch_batch_req_state.assert_called_once_with(gathered)
+
+
 @pytest.mark.parametrize("uses_flashmla", [False, True])
 @pytest.mark.parametrize("draft_tokens", [0, 3])
 def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla, draft_tokens):
