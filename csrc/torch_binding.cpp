@@ -28,9 +28,7 @@
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include <torch_npu/csrc/npu/Module.h>
 #include "ops.h"
-#if !defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) && !defined(ASCEND_PLATFORM_310P)
 #include "attention/kimi_mm_reducescatter/kimi_mm_reducescatter_torch_adpt.h"
-#endif
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
