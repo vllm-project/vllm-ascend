@@ -369,10 +369,6 @@ class SparseMLAMetadataState:
         return metadata
 
 
-# npu_transpose_batchmatmul rejects operand dimensions >= 65536
-TRANSPOSE_BMM_MAX_SUPPORTED_DIM = 65536
-
-
 def _get_indexer_types(configs: tuple[Any, ...]) -> Any | None:
     for config in configs:
         if config is None:
@@ -1561,11 +1557,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
         )
 
-        if (
-            q_nope.dtype in [torch.float16, torch.bfloat16]
-            and hasattr(torch_npu, "npu_transpose_batchmatmul")
-            and q_nope.shape[0] < TRANSPOSE_BMM_MAX_SUPPORTED_DIM
-        ):
+        if q_nope.dtype in (torch.float16, torch.bfloat16) and hasattr(torch_npu, "npu_transpose_batchmatmul"):
+            if q_nope.shape[0] == 0:
+                return q_nope.new_empty(0, self.local_num_heads, self.W_UK_T.shape[-1]), q_pe
             # Convert from (B, N, P) to (N, B, P) and multiply
             # (N, B, P) x (N, P, L) -> (B, N, L)
             ql_nope = torch_npu.npu_transpose_batchmatmul(
@@ -1576,8 +1570,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                 perm_y=(1, 0, 2),
             )
         else:
-            # Fallback for torch_npu builds without the fused op, unsupported
-            # dtypes, or a token dim beyond the operand limit.
+            # Fall back to torch.bmm if torch_npu lacks the fused op
+            # or the input dtype is neither FP16 nor BF16.
             # Convert from (B, N, P) to (N, B, P)
             q_nope = q_nope.transpose(0, 1)
             # Multiply (N, B, P) x (N, P, L) -> (N, B, L)
