@@ -1,0 +1,10 @@
+pr: 24793
+entries:
+  - category: documentation
+    text: >-
+      Added a work-in-progress adaptation plan and tutorial for
+      MiniCPM5-15B-A2.5B on Ascend. The model is not yet runnable on NPU: it is
+      blocked on the pinned vLLM including upstream MiniCPM5 support and on the
+      Ascend model implementation.
+    model: MiniCPM5-15B-A2.5B
+    hardware: [A2]
