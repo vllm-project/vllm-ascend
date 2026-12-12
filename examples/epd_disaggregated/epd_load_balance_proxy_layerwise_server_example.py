@@ -128,6 +128,7 @@ except ImportError:
 # These failures occur before HTTPX can send the POST to the model server.
 _BEFORE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _DEFAULT_PREFILL_TIMEOUT_SECONDS = 300.0
+_DEFAULT_UPSTREAM_TIMEOUT_SECONDS = 600.0
 
 
 @dataclass
@@ -221,7 +222,7 @@ async def _watch_prefill_failure(chunks, pending: PendingPrefill | None):
 
 
 class ServerState:
-    def __init__(self, host, port):
+    def __init__(self, host, port, timeout):
         self.host = host
         self.port = port
         self.url = f"http://{host}:{port}/v1"
@@ -232,7 +233,7 @@ class ServerState:
         except Exception:
             pass
         self.client = httpx.AsyncClient(
-            timeout=None,
+            timeout=timeout,
             base_url=self.url,
             limits=httpx.Limits(max_connections=100000, max_keepalive_connections=100000),
         )
@@ -243,11 +244,18 @@ class ServerState:
 
 
 class ProxyState:
-    def __init__(self, prefiller_instances, decoder_instances, encoder_instances=None, pd_instances=None):
-        self.prefillers: list[ServerState] = [ServerState(h, p) for h, p in prefiller_instances]
-        self.decoders: list[ServerState] = [ServerState(h, p) for h, p in decoder_instances]
-        self.encoders: list[ServerState] = [ServerState(h, p) for h, p in (encoder_instances or [])]
-        self.pds: list[ServerState] = [ServerState(h, p) for h, p in (pd_instances or [])]
+    def __init__(
+        self,
+        prefiller_instances,
+        decoder_instances,
+        encoder_instances=None,
+        pd_instances=None,
+        upstream_timeout: float = _DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+    ):
+        self.prefillers = [ServerState(h, p, upstream_timeout) for h, p in prefiller_instances]
+        self.decoders = [ServerState(h, p, upstream_timeout) for h, p in decoder_instances]
+        self.encoders = [ServerState(h, p, upstream_timeout) for h, p in (encoder_instances or [])]
+        self.pds = [ServerState(h, p, upstream_timeout) for h, p in (pd_instances or [])]
 
         self.req_to_prefiller = {}
         self.req_id_lock = asyncio.Lock()
@@ -399,11 +407,21 @@ def parse_args():
         default=_DEFAULT_PREFILL_TIMEOUT_SECONDS,
         help="Positive total timeout for a prefill dispatch, including retries (seconds)",
     )
+    parser.add_argument(
+        "--upstream-timeout-seconds",
+        type=float,
+        default=_DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+        help="Maximum inactivity per backend HTTP operation, including reads between stream chunks (seconds)",
+    )
     args = parser.parse_args()
     if args.max_retries < 1:
         parser.error("--max-retries must be at least 1")
     if not math.isfinite(args.prefill_timeout_seconds) or args.prefill_timeout_seconds <= 0:
         parser.error("--prefill-timeout-seconds must be finite and greater than 0")
+    if not math.isfinite(args.upstream_timeout_seconds) or args.upstream_timeout_seconds <= 0:
+        parser.error("--upstream-timeout-seconds must be finite and greater than 0")
+    if not math.isfinite(args.retry_delay) or args.retry_delay < 0:
+        parser.error("--retry-delay must be finite and non-negative")
     if len(args.pd_hosts) != len(args.pd_ports):
         raise ValueError("Number of pd hosts must match number of pd ports")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
@@ -427,6 +445,7 @@ async def lifespan(app: FastAPI):
         global_args.decoder_instances,
         global_args.encoder_instances,
         global_args.pd_instances,
+        upstream_timeout=global_args.upstream_timeout_seconds,
     )
     logger.info(
         "Initialized %d encoders, %d prefillers, %d decoders and %d PD clients",
@@ -499,14 +518,11 @@ async def send_request_to_encode_service(
             response = await client.post(endpoint, json=encoder_req, headers=headers)
             response.raise_for_status()
             return response
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, e)
-            last_exc = e
-            if attempt < max_retries:
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
-                raise last_exc
+        except _BEFORE_DISPATCH_ERRORS as exc:
+            if attempt == max_retries:
+                raise
+            logger.warning("Attempt %s could not connect to %s: %s", attempt, endpoint, exc)
+            await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
 async def stream_service_response_with_retry(
@@ -643,10 +659,17 @@ def calculate_messages_size(ori_req_data, ori_req_body):
 
             elif content_type == "image_url":
                 img_url = content_item.get("image_url", {}).get("url", "")
-                if img_url.startswith("data:image"):
-                    h, w = fast_get_hw(img_url)
-                else:
-                    h, w = get_hw_from_local(img_url)
+                if img_url.startswith(("http://", "https://")):
+                    # Let the backend fetch remote images. A nonzero estimate routes them through E.
+                    stats["mul_token"] += 1
+                    continue
+                try:
+                    if img_url.startswith("data:image"):
+                        h, w = fast_get_hw(img_url)
+                    else:
+                        h, w = get_hw_from_local(img_url)
+                except (OSError, ValueError, IndexError) as exc:
+                    raise HTTPException(status_code=400, detail="Invalid image input") from exc
                 stats["mul_token"] += math.ceil(h / 32) * math.ceil(w / 32)
             elif content_type == "video_url":
                 stats["mul_token"] += len(ori_req_body) * 32
@@ -686,8 +709,23 @@ async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float
     raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
 
 
+def _validate_single_handoff(api: str, payload: dict) -> None:
+    # One pending prefill allocation is keyed by the parent request ID. Beam search,
+    # parallel sampling and prompt batches produce distinct child callback IDs.
+    if payload.get("n") not in (None, 1) or payload.get("use_beam_search"):
+        raise HTTPException(status_code=400, detail="Separate P and D require n=1 and no beam search")
+    if api == "/completions":
+        prompt = payload.get("prompt")
+        embeds = payload.get("prompt_embeds")
+        batched = isinstance(prompt, list) and len(prompt) > 1 and not all(isinstance(t, int) for t in prompt)
+        if batched or (isinstance(embeds, list) and len(embeds) > 1) or (prompt and embeds):
+            raise HTTPException(status_code=400, detail="Separate P and D require a single prompt")
+
+
 async def _handle_completions(api: str, request: Request):
     req_data = await request.json()
+    if not proxy_state.pds:
+        _validate_single_handoff(api, req_data)
     req_body = await request.body()
     request_id = await proxy_state.next_req_id()
     stats = calculate_messages_size(req_data, req_body)
@@ -983,4 +1021,4 @@ if __name__ == "__main__":
     global_args = parse_args()
     import uvicorn
 
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    uvicorn.run(app, host=global_args.host, port=global_args.port, timeout_graceful_shutdown=30)

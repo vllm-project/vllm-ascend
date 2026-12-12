@@ -24,9 +24,25 @@ def test_zero_attempts_rejected(monkeypatch):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("url", ["http://example.org/image.jpg", "https://example.org/image.png"])
+def test_remote_image_is_routed_without_local_open(monkeypatch, url):
+    monkeypatch.setattr(proxy, "get_hw_from_local", Mock(side_effect=AssertionError("not a local file")))
+    message = {"content": [{"type": "image_url", "image_url": {"url": url}}]}
+    assert proxy.calculate_messages_size({"messages": [message]}, b"")["mul_token"] > 0
+
+
+@pytest.mark.parametrize("url", ["", "data:image/png;base64,invalid", "data:image/png"])
+def test_invalid_image_returns_client_error(url):
+    message = {"content": [{"type": "image_url", "image_url": {"url": url}}]}
+    with pytest.raises(HTTPException) as error:
+        proxy.calculate_messages_size({"messages": [message]}, b"")
+    assert error.value.status_code == 400
+
+
+@pytest.mark.parametrize("option", ["--prefill-timeout-seconds", "--upstream-timeout-seconds"])
 @pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf"])
-def test_invalid_prefill_timeout_rejected(monkeypatch, timeout):
-    monkeypatch.setattr(sys, "argv", ["proxy", "--prefill-timeout-seconds", timeout])
+def test_invalid_timeout_rejected(monkeypatch, option, timeout):
+    monkeypatch.setattr(sys, "argv", ["proxy", option, timeout])
     with pytest.raises(SystemExit) as error:
         proxy.parse_args()
     assert error.value.code == 2
@@ -156,7 +172,7 @@ def test_decode_disconnect_cancels_outstanding_prefill(monkeypatch, state):
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("stage", ["prefill", "decode"])
+@pytest.mark.parametrize("stage", ["encode", "prefill", "decode"])
 @pytest.mark.parametrize("first_error", [httpx.ConnectError, httpx.PoolTimeout, httpx.ReadTimeout, httpx.WriteError])
 def test_layerwise_handoff_retries_only_before_dispatch(monkeypatch, stage, first_error):
     async def check():
@@ -165,7 +181,9 @@ def test_layerwise_handoff_retries_only_before_dispatch(monkeypatch, stage, firs
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://stage") as client:
 
             async def forward():
-                if stage == "prefill":
+                if stage == "encode":
+                    await proxy.send_request_to_encode_service(client, 0, "/completions", {}, "req", base_delay=0)
+                elif stage == "prefill":
                     await proxy.send_request_to_service(client, 0, "/completions", {}, "req", base_delay=0)
                 else:
                     payload = {"kv_transfer_params": {"do_remote_prefill": True}}
@@ -251,8 +269,98 @@ def http_routing(monkeypatch):
 
 def assert_routing_released(routing):
     assert routing.req_data_dict == {}
-    for peer in routing.prefillers + routing.decoders + routing.pds:
+    for peer in routing.encoders + routing.prefillers + routing.decoders + routing.pds:
         assert peer.active_tokens == peer.active_kv_cache == 0
+
+
+@pytest.mark.parametrize("stage", ["encode", "decode"])
+def test_unresponsive_upstream_times_out_without_replay(monkeypatch, stage):
+    async def check():
+        calls = []
+
+        async def stall(reader, writer):
+            try:
+                calls.append(await reader.readuntil(b"\r\n\r\n"))
+                await reader.read()
+            finally:
+                writer.close()
+
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setenv("no_proxy", "127.0.0.1")
+        async with await asyncio.start_server(stall, "127.0.0.1", 0) as server:
+            backend = [server.sockets[0].getsockname()]
+            args = SimpleNamespace(
+                encoder_instances=backend if stage == "encode" else [],
+                prefiller_instances=[],
+                decoder_instances=backend,
+                pd_instances=[],
+                host="proxy",
+                port=1,
+                max_retries=3,
+                retry_delay=0,
+                upstream_timeout_seconds=0.2,
+            )
+            monkeypatch.setattr(proxy, "global_args", args, raising=False)
+            monkeypatch.setattr(proxy, "proxy_state", None)
+            content = [{"type": "image_url", "image_url": {"url": "https://example.org/test.png"}}]
+            async with (
+                proxy.lifespan(proxy.app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+            ):
+                response = await asyncio.wait_for(
+                    client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": content}]}),
+                    timeout=5,
+                )
+                assert response.status_code == 504
+                assert stage in response.json()["detail"]
+                assert len(calls) == 1
+                assert_routing_released(proxy.proxy_state)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("api", "payload"),
+    [
+        ("chat/completions", {"messages": [{"role": "user", "content": "hello"}], "n": 2}),
+        ("completions", {"prompt": "hello", "n": 2}),
+        ("chat/completions", {"messages": [], "use_beam_search": True}),
+        ("completions", {"prompt": ["a", "b"]}),
+        ("completions", {"prompt": [[1], [2]]}),
+        ("completions", {"prompt_embeds": ["a", "b"]}),
+        ("completions", {"prompt": "a", "prompt_embeds": "b"}),
+    ],
+)
+def test_multiple_handoffs_rejected_before_dispatch(http_routing, api, payload):
+    async def check():
+        handler = Mock(side_effect=AssertionError("unexpected dispatch"))
+        async with (
+            http_routing(handler) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await client.post(f"/v1/{api}", json=payload)
+            assert response.status_code == 400
+            handler.assert_not_called()
+            assert_routing_released(routing)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("combined", "payload"),
+    [(False, {"prompt": [1, 2]}), (False, {"prompt": [[1, 2]]}), (True, {"prompt": ["a", "b"], "n": 2})],
+)
+def test_single_token_prompt_and_combined_batches_are_forwarded(http_routing, combined, payload):
+    async def check():
+        async with (
+            http_routing(lambda request: httpx.Response(200, json={"choices": []}), combined=combined) as routing,
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client,
+        ):
+            response = await client.post("/v1/completions", json=payload)
+            assert response.status_code == 200
+            assert_routing_released(routing)
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize("combined", [False, True])

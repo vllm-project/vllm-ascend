@@ -372,6 +372,9 @@ class RemoteEPDServer(RemoteOpenAIServer):
 
 
 class DisaggEpdProxy(RemoteEPDServer):
+    script = DISAGG_EPD_PROXY_SCRIPT
+    health_endpoint = "health"
+
     def __init__(
         self,
         proxy_args: list[str] | str | None = None,
@@ -413,13 +416,13 @@ class DisaggEpdProxy(RemoteEPDServer):
             raise ValueError(f"proxy --port value is not an integer: {self.proxy_args[port_index]!r}") from exc
 
         print(f"proxy param is: {self.proxy_args}")
-        proxy_cmd = [sys.executable, str(DISAGG_EPD_PROXY_SCRIPT), *self.proxy_args]
+        proxy_cmd = [sys.executable, str(self.script), *self.proxy_args]
         proc = self._start_server_with_prefix(proxy_cmd, self.env_dict, "[PROXY] ")
         self._proc_list.append(proc)
 
         timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
         try:
-            super()._wait_for_multiple_servers([(self.host, super().url_for("health"))], timeout=timeout_value)
+            super()._wait_for_multiple_servers([(self.host, self.url_for(self.health_endpoint))], timeout=timeout_value)
         except BaseException:
             self._terminate_server()
             raise
@@ -431,3 +434,12 @@ class DisaggEpdProxy(RemoteEPDServer):
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit point - reuse the base teardown and verification."""
         super().__exit__(exc_type, exc_val, exc_tb)
+
+
+class LayerwiseEpdProxy(DisaggEpdProxy):
+    """Apply the same readiness, teardown and exit checks to the layerwise proxy."""
+
+    script = (
+        DISAGG_EPD_PROXY_SCRIPT.parents[1] / "epd_disaggregated" / "epd_load_balance_proxy_layerwise_server_example.py"
+    )
+    health_endpoint = "healthcheck"

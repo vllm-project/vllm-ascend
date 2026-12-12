@@ -6,20 +6,15 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import os
-import subprocess
-import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 from vllm.utils.network_utils import get_open_port
 
+from tests.e2e.common.epd.epd_servers import LayerwiseEpdProxy
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import create_single_node_kv_pool_manager
 from tests.e2e.conftest import RemoteEPDServer, wait_until_npu_memory_free
@@ -33,6 +28,7 @@ from tests.e2e.pull_request.two_card.epd.epd_utils import (
     image_payload,
     image_urls,
     post_chat,
+    post_chat_request,
     snapshot_ec_files,
     unique_ec_path,
     wait_until,
@@ -41,9 +37,6 @@ from tests.e2e.pull_request.two_card.epd.epd_utils import (
 MODEL = "Qwen/Qwen3-VL-8B-Instruct"
 MAX_MODEL_LEN = 10000
 MOONCAKE_SEGMENT_SIZE = "1GB"
-LAYERWISE_PROXY_SCRIPT = (
-    Path(__file__).parents[5] / "examples" / "epd_disaggregated" / "epd_load_balance_proxy_layerwise_server_example.py"
-)
 
 
 def _kv_transfer_config(role: str, kv_port: int) -> str:
@@ -122,27 +115,9 @@ def _decode_args(decode_port: int, kv_port: int) -> list[str]:
     ]
 
 
-def _proxy_healthcheck(port: int) -> bool:
-    try:
-        return requests.get(f"http://127.0.0.1:{port}/healthcheck", timeout=2).status_code == 200
-    except requests.RequestException:
-        return False
-
-
-@contextmanager
-def _layerwise_proxy(
-    encode_port: int,
-    prefill_port: int,
-    decode_port: int,
-    env: dict[str, str],
-) -> Iterator[int]:
-    """Start the official MooncakeLayerwise proxy and always stop it."""
-    if not LAYERWISE_PROXY_SCRIPT.exists():
-        pytest.fail(f"layerwise proxy script not found: {LAYERWISE_PROXY_SCRIPT}")
+def _layerwise_proxy(encode_port: int, prefill_port: int, decode_port: int, env: dict[str, str]) -> LayerwiseEpdProxy:
     proxy_port = get_open_port()
-    cmd = [
-        sys.executable,
-        str(LAYERWISE_PROXY_SCRIPT),
+    args = [
         "--host",
         "127.0.0.1",
         "--port",
@@ -160,22 +135,7 @@ def _layerwise_proxy(
         "--decoder-ports",
         str(decode_port),
     ]
-    proc = subprocess.Popen(cmd, env={**os.environ, **env})
-    try:
-        wait_until(
-            lambda: _proxy_healthcheck(proxy_port),
-            timeout=120.0,
-            description=f"layerwise proxy /healthcheck on port {proxy_port}",
-        )
-        yield proxy_port
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=30)
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
+    return LayerwiseEpdProxy(args, env_dict=env, server_host="127.0.0.1", max_wait_seconds=120)
 
 
 def _mooncake_manager():
@@ -219,9 +179,13 @@ def _remote_kv_hits(port: int) -> float:
 )
 @wait_until_npu_memory_free()
 def test_1e1p1d_matches_baseline() -> None:
-    payload = image_payload([image_urls()[0]], "Describe this image briefly.", max_tokens=16)
-    payload["model"] = MODEL
-    baseline = collect_baseline([payload], model=MODEL)[0]
+    # Different images with the same instruction expose swapped handoffs.
+    payloads = [
+        {**image_payload([url], "Describe this image briefly.", max_tokens=16), "model": MODEL}
+        for url in image_urls()[::2]
+    ]
+    baseline = collect_baseline(payloads, model=MODEL)
+    assert len(set(baseline)) == len(payloads), "baseline captions must distinguish the inputs"
 
     shared_storage_path = unique_ec_path("1e1p1d")
     clean_shared_storage(shared_storage_path)
@@ -243,15 +207,21 @@ def test_1e1p1d_matches_baseline() -> None:
         ]
         with (
             RemoteEPDServer(vllm_serve_args=server_args, env_dict=env),
-            _layerwise_proxy(encode_port, prefill_port, decode_port, env) as proxy_port,
+            _layerwise_proxy(encode_port, prefill_port, decode_port, env) as proxy,
         ):
+            url = chat_completions_url(proxy.port)
+            rejected = post_chat_request(url, {**payloads[0], "n": 2, "temperature": 1.0})
+            assert rejected.status_code == 400, rejected.text
+            assert not snapshot_ec_files(shared_storage_path), "unsupported fan-out reached the encoder"
             before = _remote_kv_hits(decode_port)
-            output = post_chat(chat_completions_url(proxy_port), payload)
-            assert snapshot_ec_files(shared_storage_path), "E did not publish an encoder cache file"
+            with ThreadPoolExecutor(max_workers=len(payloads)) as pool:
+                outputs = list(pool.map(lambda payload: post_chat(url, payload), payloads))
+            assert len(snapshot_ec_files(shared_storage_path)) == len(payloads), "expected one EC file per image"
             wait_until(
                 lambda: _remote_kv_hits(decode_port) > before,
                 timeout=30,
                 description="decode consuming remote prefill KV tokens",
             )
 
-    assert_outputs_equal(output, baseline, context="E+P+D 1E1P1D")
+    for index, (output, expected) in enumerate(zip(outputs, baseline, strict=True)):
+        assert_outputs_equal(output, expected, context=f"E+P+D concurrent image {index}")

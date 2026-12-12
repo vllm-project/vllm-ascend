@@ -322,7 +322,10 @@ async def _post_stage(
     stats = _get_stats()
     started = time.perf_counter()
     try:
-        async with session.post(url, json=payload, headers=headers, **_stage_timeout_kwargs(stage)) as resp:
+        # Following a 307/308 can replay a cache-consuming POST outside the retry policy.
+        async with session.post(
+            url, json=payload, headers=headers, allow_redirects=False, **_stage_timeout_kwargs(stage)
+        ) as resp:
             status = resp.status
             body = await resp.read()
     except HTTPException:
@@ -804,7 +807,7 @@ async def forward_stream(req_data: dict, req_id: str, p_url: str | None, d_url: 
             status = "cancelled"
             try:
                 async with decode_session.post(
-                    url, json=req_data, headers=headers, **_stage_timeout_kwargs("decode")
+                    url, json=req_data, headers=headers, allow_redirects=False, **_stage_timeout_kwargs("decode")
                 ) as resp:
                     if not 200 <= resp.status < 300:
                         body = await resp.read()

@@ -16,25 +16,77 @@ if [[ ! -f "${MM_IMAGE_PATH:-}" || ! -r "${MM_IMAGE_PATH:-}" ]]; then
     exit 2
 fi
 
+for tool in setsid ps pkill; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Service cleanup requires $tool." >&2
+        exit 127
+    fi
+done
+
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p -- "$LOG_PATH"
 run_dir=$(mktemp -d)
 cache_dir=${EC_SHARED_STORAGE_PATH:-$run_dir/ec}
 pids=()
+readonly shutdown_timeout=30
+# Allow each service extra time for resource cleanup after request draining.
+readonly service_exit_timeout=$((shutdown_timeout + 15))
+
+wait_for_session_exit() {
+    local pid=$1 deadline=$2
+    # Each setsid launch owns a session. Ignore zombies awaiting reaping by init.
+    while ps -s "$pid" -o stat= | grep '^[^Z]' >/dev/null; do
+        (( SECONDS < deadline )) || return 1
+        sleep 0.2
+    done
+}
+
+stop_service() {
+    local pid=$1 log=$2 deadline=$((SECONDS + service_exit_timeout))
+    local status=0 failed=0
+    # Let the API server manage worker shutdown before signalling any remaining helpers.
+    kill -TERM "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.2; done
+    if ! kill -0 "$pid" 2>/dev/null; then
+        pkill -TERM -s "$pid" || true
+    fi
+    if ! wait_for_session_exit "$pid" "$deadline"; then
+        echo "Service $pid did not stop in ${service_exit_timeout}s, forcing shutdown. See $log." >&2
+        failed=1
+        pkill -KILL -s "$pid" || true
+        if ! wait_for_session_exit "$pid" "$((SECONDS + 5))"; then
+            echo "Service session $pid still has live processes after SIGKILL." >&2
+            return 1
+        fi
+    fi
+    wait "$pid" 2>/dev/null || status=$?
+    # Uvicorn can re-raise SIGTERM after completing graceful shutdown.
+    if (( status != 0 && status != 143 )); then
+        echo "Service $pid exited with status $status. See $log." >&2
+        failed=1
+    fi
+    if grep -Eq -e '(Process|Subprocess) manager: force killing remaining process' \
+        -e 'DP server .* did not exit within .*; force killing' "$log"; then
+        echo "Service $pid forced worker shutdown. See $log." >&2
+        failed=1
+    fi
+    return "$failed"
+}
 
 cleanup() {
-    local pid
+    local status=$? failed=0 i
     trap - EXIT
-    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
-    local deadline=$((SECONDS + 15))
-    for pid in "${pids[@]}"; do
-        while kill -0 -- "-$pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.2; done
-        kill -KILL -- "-$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
+    trap '' INT TERM USR1 HUP
+    # Drain the proxy first, then stop PD before the encoder, even on partial startup.
+    for ((i=${#pids[@]} - 1; i >= 0; --i)); do
+        stop_service "${pids[i]}" "${logs[i]}" || failed=1
     done
-    rm -rf -- "$run_dir"
+    rm -rf -- "$run_dir" || failed=1
+    if (( status != 0 )); then exit "$status"; fi
+    exit "$failed"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 138' USR1
@@ -68,22 +120,24 @@ with ExitStack() as stack:
 PY
 
 stamp=$(date +%Y%m%d_%H%M%S)
-common=(--host 127.0.0.1 --enforce-eager --shutdown-timeout 30 --enable-request-id-headers --max-model-len 8192
-        --max-num-batched-tokens 8192 --max-num-seqs 4 --limit-mm-per-prompt '{"image":2,"video":0}')
+logs=("$LOG_PATH/encoder_$stamp.log" "$LOG_PATH/pd_$stamp.log" "$LOG_PATH/proxy_$stamp.log")
+common=(--host 127.0.0.1 --enforce-eager --shutdown-timeout "$shutdown_timeout" --enable-request-id-headers
+        --max-model-len 8192 --max-num-batched-tokens 8192 --max-num-seqs 4 --limit-mm-per-prompt '{"image":2,"video":0}')
 ASCEND_RT_VISIBLE_DEVICES="$CARD_E" setsid vllm serve "$MODEL" "${common[@]}" \
     --port "$ENCODE_PORT" --mm-encoder-only --gpu-memory-utilization 0.35 --no-enable-prefix-caching \
-    --ec-transfer-config "$(ec_config ec_producer)" >"$LOG_PATH/encoder_$stamp.log" 2>&1 &
+    --ec-transfer-config "$(ec_config ec_producer)" >"${logs[0]}" 2>&1 &
 pids+=($!)
 ASCEND_RT_VISIBLE_DEVICES="$CARD_PD" setsid vllm serve "$MODEL" "${common[@]}" \
     --port "$PREFILL_DECODE_PORT" --gpu-memory-utilization 0.75 \
-    --ec-transfer-config "$(ec_config ec_consumer)" >"$LOG_PATH/pd_$stamp.log" 2>&1 &
+    --ec-transfer-config "$(ec_config ec_consumer)" >"${logs[1]}" 2>&1 &
 pids+=($!)
 wait_for_server "$ENCODE_PORT" "${pids[0]}"
 wait_for_server "$PREFILL_DECODE_PORT" "${pids[1]}"
 
 setsid python "$script_dir/disagg_epd_proxy.py" --host 127.0.0.1 --port "$PROXY_PORT" \
     --encode-servers-urls "http://127.0.0.1:$ENCODE_PORT" --prefill-servers-urls disable \
-    --decode-servers-urls "http://127.0.0.1:$PREFILL_DECODE_PORT" >"$LOG_PATH/proxy_$stamp.log" 2>&1 &
+    --decode-servers-urls "http://127.0.0.1:$PREFILL_DECODE_PORT" --shutdown-drain-seconds "$shutdown_timeout" \
+    >"${logs[2]}" 2>&1 &
 pids+=($!)
 wait_for_server "$PROXY_PORT" "${pids[2]}"
 

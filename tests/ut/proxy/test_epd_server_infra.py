@@ -270,6 +270,22 @@ def test_exit_does_not_mask_exception(monkeypatch):
     assert server.exit_codes == [1]
 
 
+def test_layerwise_proxy_uses_healthcheck_and_rejects_forced_exit(monkeypatch):
+    factory = _FakePopenFactory(exit_codes=[-signal.SIGKILL])
+    _install_fake_popen(monkeypatch, factory)
+    targets = []
+    monkeypatch.setattr(
+        RemoteOpenAIServer, "_wait_for_multiple_servers", lambda self, urls, timeout: targets.extend(urls)
+    )
+    with (
+        pytest.raises(AssertionError, match="SIGKILL"),
+        epd_servers.LayerwiseEpdProxy(["--port", PROXY_PORT], server_host="127.0.0.1") as proxy,
+    ):
+        assert proxy.script.exists()
+        assert factory.calls[0][0][:2] == [sys.executable, str(proxy.script)]
+        assert targets == [("127.0.0.1", f"http://127.0.0.1:{PROXY_PORT}/healthcheck")]
+
+
 def test_disagg_epd_proxy_uses_sys_executable(monkeypatch):
     factory = _FakePopenFactory(exit_codes=[0])
     _install_fake_popen(monkeypatch, factory)

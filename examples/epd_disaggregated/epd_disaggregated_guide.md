@@ -1,10 +1,13 @@
 # EPD disaggregated deployment Guide
 
-## run
+## Prerequisites
 
 The EPD disaggregated technology accelerates model inference by decoupling the visual encoding computation and LLM computation stages. The EPD separation feature transfers encoder cache (EC) entries between E and P/PD nodes through the connector configured in `--ec-transfer-config`; vllm-ascend supports `ECExampleConnector`, `ECMooncakeConnector`, `ECCPUConnector`, and `ECMemcacheConnector`. For the connector matrix and the deployment overview, see the [Disaggregated Encoder user guide](../../docs/source/user_guide/feature_guide/epd_disaggregation.md).
 
-Before running the commands below, export the paths used by every instance and run the commands from this directory:
+Run the commands from this directory in a separate terminal per service.
+Choose one topology and export the same paths in every terminal. Use an empty,
+dedicated EC directory for each deployment. Wait for each service's health
+check before starting the next stage.
 
 - `MODEL_PATH`: local Qwen3-VL-8B-Instruct directory, identical on every E/P/D node.
 - `EC_SHARED_STORAGE_PATH`: directory that the E node and the P/PD nodes can read and write; with `ECExampleConnector` it must be the same absolute path on all nodes.
@@ -27,19 +30,11 @@ Using the Qwen3-VL-8B model inference as an example.
 ##### 1.1 run e node
 
 ```shell
-bash run_e.sh
-```
-
-Content of the run_e.sh script
-
-```shell
 unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/data/ec_cache}"
-rm -rf "${EC_SHARED_STORAGE_PATH}"
-mkdir -p "${EC_SHARED_STORAGE_PATH}"
+mkdir -p -- "${EC_SHARED_STORAGE_PATH:?set EC_SHARED_STORAGE_PATH}"
 
 export ASCEND_RT_VISIBLE_DEVICES=0
 
@@ -51,10 +46,11 @@ vllm serve "${MODEL_PATH}" \
     --enforce-eager \
     --enable-request-id-headers \
     --served-model-name qwenvl \
-    --max-model-len 32768  \
+    --max-model-len 10000 \
+    --max-num-batched-tokens 10000 \
+    --limit-mm-per-prompt '{"image":2,"video":0}' \
     --no-enable-prefix-caching \
-    --max-num-batched-tokens 114688 \
-    --max-num-seqs 128 \
+    --max-num-seqs 1 \
     --ec-transfer-config '{
         "ec_connector": "ECExampleConnector",
         "ec_role": "ec_producer",
@@ -70,17 +66,10 @@ The encoder-only worker loads the vision tower and has no decoder KV cache. Allo
 ##### 1.2 run pd node
 
 ```shell
-bash run_pd.sh
-```
-
-Content of the run_pd.sh script
-
-```shell
 unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/data/ec_cache}"
 
 export ASCEND_RT_VISIBLE_DEVICES=1
 
@@ -91,7 +80,9 @@ vllm serve "${MODEL_PATH}" \
     --enforce-eager \
     --enable-request-id-headers \
     --served-model-name qwenvl \
-    --max-model-len 32768  \
+    --max-model-len 10000 \
+    --max-num-batched-tokens 10000 \
+    --limit-mm-per-prompt '{"image":2,"video":0}' \
     --max-num-seqs 128 \
     --ec-transfer-config '{
         "ec_connector": "ECExampleConnector",
@@ -105,12 +96,6 @@ vllm serve "${MODEL_PATH}" \
 `--ec-transfer-config`:Same as e node,but ec_role is set to 'ec_consumer'.<br>
 
 ##### 1.3 run proxy node
-
-```shell
-bash run_proxy.sh
-```
-
-Content of the run_proxy.sh script
 
 ```bash
 python3 epd_load_balance_proxy_layerwise_server_example.py \
@@ -132,39 +117,35 @@ The parameters are explained as follows:<br>
 
 ##### 1.4 run inference
 
+Use the repository's deployment diagram as input. The request embeds the
+image so that the services can run offline.
+
 ```bash
-curl http://localhost:8001/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-    "model": "qwenvl",
-    "messages": [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "https://modelscope.oss-cn-beijing.aliyuncs.com/resource/qwen.png"}},
-        {"type": "text", "text": "What is the text in the illustration?"}
-    ]}
-    ]
-    }'
+image=$(base64 -w 0 ../../docs/source/assets/deployment.png)
+curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+    -H "Content-Type: application/json" --data-binary @- <<JSON
+{
+  "model": "qwenvl",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,${image}"}},
+    {"type": "text", "text": "Describe this diagram briefly."}
+  ]}],
+  "max_tokens": 32,
+  "temperature": 0
+}
+JSON
 ```
 
-#### 2.run 1e1p1d case
+#### 2. run 1e1p1d case
 
 ##### 2.1 run e node
-
-```shell
-bash run_e.sh
-```
-
-Content of the run_e.sh script
 
 ```shell
 unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/data/ec_cache}"
-rm -rf "${EC_SHARED_STORAGE_PATH}"
-mkdir -p "${EC_SHARED_STORAGE_PATH}"
+mkdir -p -- "${EC_SHARED_STORAGE_PATH:?set EC_SHARED_STORAGE_PATH}"
 
 export ASCEND_RT_VISIBLE_DEVICES=0
 
@@ -176,10 +157,11 @@ vllm serve "${MODEL_PATH}" \
     --enforce-eager \
     --enable-request-id-headers \
     --served-model-name qwenvl \
-    --max-model-len 32768  \
+    --max-model-len 10000 \
+    --max-num-batched-tokens 10000 \
+    --limit-mm-per-prompt '{"image":2,"video":0}' \
     --no-enable-prefix-caching \
-    --max-num-batched-tokens 114688 \
-    --max-num-seqs 128 \
+    --max-num-seqs 1 \
     --ec-transfer-config '{
         "ec_connector": "ECExampleConnector",
         "ec_role": "ec_producer",
@@ -192,17 +174,10 @@ vllm serve "${MODEL_PATH}" \
 ##### 2.2 run p node
 
 ```shell
-bash run_p.sh
-```
-
-Content of the run_p.sh script
-
-```shell
 unset ftp_proxy
 unset https_proxy
 unset http_proxy
 
-EC_SHARED_STORAGE_PATH="${EC_SHARED_STORAGE_PATH:-/data/ec_cache}"
 
 export ASCEND_RT_VISIBLE_DEVICES=1
 
@@ -213,7 +188,9 @@ vllm serve "${MODEL_PATH}" \
     --enforce-eager \
     --enable-request-id-headers \
     --served-model-name qwenvl \
-    --max-model-len 32768  \
+    --max-model-len 10000 \
+    --max-num-batched-tokens 10000 \
+    --limit-mm-per-prompt '{"image":2,"video":0}' \
     --max-num-seqs 128 \
     --ec-transfer-config '{
         "ec_connector": "ECExampleConnector",
@@ -243,12 +220,6 @@ vllm serve "${MODEL_PATH}" \
 ##### 2.3 run d node
 
 ```shell
-bash run_d.sh
-```
-
-Content of the run_d.sh script
-
-```shell
 unset ftp_proxy
 unset https_proxy
 unset http_proxy
@@ -262,7 +233,9 @@ vllm serve "${MODEL_PATH}" \
     --enforce-eager \
     --enable-request-id-headers \
     --served-model-name qwenvl \
-    --max-model-len 32768  \
+    --max-model-len 10000 \
+    --max-num-batched-tokens 10000 \
+    --limit-mm-per-prompt '{"image":2,"video":0}' \
     --max-num-seqs 128 \
     --kv-transfer-config  \
       '{"kv_connector": "MooncakeLayerwiseConnector",
@@ -285,12 +258,6 @@ vllm serve "${MODEL_PATH}" \
 ##### 2.4 run proxy node
 
 ```shell
-bash run_proxy.sh
-```
-
-Content of the run_proxy.sh script
-
-```shell
 python3 epd_load_balance_proxy_layerwise_server_example.py \
     --encoder-hosts 127.0.0.1 \
     --encoder-ports 23001 \
@@ -309,19 +276,24 @@ python3 epd_load_balance_proxy_layerwise_server_example.py \
 
 ##### 2.5 run inference
 
+Send one prompt per request with `n=1` and beam search disabled. Separate P
+and D support concurrent requests. The proxy rejects multiple prompts or
+parallel samples in one request with HTTP 400 before allocating any KV blocks.
+
 ```bash
-curl http://localhost:8001/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-    "model": "qwenvl",
-    "messages": [
-    {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "https://modelscope.oss-cn-beijing.aliyuncs.com/resource/qwen.png"}},
-        {"type": "text", "text": "What is the text in the illustration?"}
-    ]}
-    ]
-    }'
+image=$(base64 -w 0 ../../docs/source/assets/deployment.png)
+curl -fsS http://127.0.0.1:8001/v1/chat/completions \
+    -H "Content-Type: application/json" --data-binary @- <<JSON
+{
+  "model": "qwenvl",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,${image}"}},
+    {"type": "text", "text": "Describe this diagram briefly."}
+  ]}],
+  "max_tokens": 32,
+  "temperature": 0
+}
+JSON
 ```
 
 ## Health checks and graceful shutdown
@@ -350,7 +322,9 @@ callbacks receive HTTP 404. For cache handoffs, the proxy retries connections
 that fail before sending the POST. A lost reply after dispatch leaves the
 operation's outcome uncertain.
 
-The layerwise proxy bounds each prefill dispatch with
+The layerwise proxy uses `--upstream-timeout-seconds` (default `600`) for
+HTTP inactivity, including waits for E, D and gaps between streamed chunks.
+It also bounds each prefill dispatch with
 `--prefill-timeout-seconds` (default `300`, positive finite seconds). A prefill
 failure also interrupts the original decode HTTP request. Errors detected
 before the first response byte retain their HTTP status; a later error closes
@@ -366,17 +340,13 @@ Use a D deadline above the proxy prefill deadline and allow for queueing and
 the longest supported prompt. This is bounded failure with instance recovery,
 not transparent per-request recovery from an ambiguous remote write.
 
-To stop the deployment, stop the proxy first so that no new request is
-admitted, then stop the D and P instances, and stop the E instance last. Send
-SIGTERM to each process (Ctrl+C in its terminal, or `kill <pid>`) and wait for
-it to exit. The server commands use `--shutdown-timeout 30` so the API process
-waits for engine cleanup before escalating to a kill. Check the logs for
-forced termination as well as the API exit code. The `ECExampleConnector` cache is not removed automatically; remove
-it when it should not be reused:
-
-```bash
-rm -rf "${EC_SHARED_STORAGE_PATH}"
-```
+Stop the proxy first with `kill -TERM <proxy-pid>`. It allows up to 30 seconds
+for active requests to drain. Wait for it to exit, then send SIGTERM to D,
+P and E in that order, waiting for each to exit. For E+PD, stop PD before E.
+The server commands use `--shutdown-timeout 30` to allow engine cleanup.
+Check the logs for forced termination as well as the API exit code.
+`ECExampleConnector` retains cache files after shutdown. Remove the dedicated
+cache directory only after all its users have stopped.
 
 ## Relationship to the E+PD quick start
 

@@ -1,20 +1,16 @@
 pr: 22877
 entries:
   - category: documentation
-    text: Added an expanded Ascend Disaggregated Encoder (EPD) guide covering the E/P/D role and topology matrix, the encoder-cache connector matrix, and the reference proxy health, metrics, shutdown and retry semantics. EPD runs on Model Runner V2 only because Model Runner V1 has been removed, so setting VLLM_USE_V2_MODEL_RUNNER=0 is rejected at startup.
-  - category: bugfix
-    text: The EPD reference proxy now returns the originating stage error before streaming starts, records streaming decode metrics, and bounds readiness probes and configured shutdown draining.
+    text: Added MRV2 encoder-only and EPD deployment instructions, a topology and connector support matrix, and steps for health checks, shutdown and benchmarking.
   - category: bugfix
     text: Fixed empty or incorrect completions with Mooncake layerwise prefill/decode on interleaved K/V layouts, including Qwen3-VL-8B on Ascend 910B3.
   - category: bugfix
     text: Fixed incorrect first-request image captions on Atlas A2 when BF16 batch-invariant serving loads an external encoder cache, including Qwen2.5-VL-7B.
   - category: bugfix
-    text: The EPD proxies now avoid replaying cache handoffs after ambiguous transport failures. Repeated layerwise callbacks for the same active decode allocation share one prefill dispatch.
+    text: EPD proxies preserve backend errors before streaming starts and avoid replaying ambiguous cache handoffs. The layerwise proxy rejects multiple prompts, parallel samples and beam search with HTTP 400 when prefill and decode run separately. Send one prompt per request with n=1.
   - category: bugfix
-    text: The EPD reference proxy preserves backend HTTP error statuses, including 503 Service Unavailable, before streaming starts so clients can apply their existing backoff policies.
+    text: Layerwise EPD now bounds stalled requests with --upstream-timeout-seconds (600 seconds of inactivity) and --prefill-timeout-seconds (300 seconds per prefill dispatch). Set kv_transfer_timeout_seconds in --additional-config to adjust the 360-second KV receive deadline. A failed callback, producer failure or expired receive interrupts requests on that decode instance. Restart the instance before retrying.
   - category: bugfix
-    text: Layerwise EPD now propagates prefill failures to the original client and bounds pending KV receives. Failed callbacks, producer failure notifications or receive deadlines stop the decode engine to prevent unsafe block reuse; the instance must be restarted before retrying.
+    text: EPD benchmark stage latencies now exclude observations before the measurement window. Single-dispatch encoder metrics count every media item.
   - category: bugfix
-    text: EPD benchmark stage latencies use before/after histogram deltas, single encoder dispatch counts multimodal items, and graceful shutdown tests reject forced worker termination.
-  - category: bugfix
-    text: Mooncake layerwise shutdown stops transfer threads and unregisters KV memory after KV and EC services stop, before releasing NPU model memory. EPD examples configure an engine shutdown wait, and tests detect forced termination inside the API process.
+    text: EPD examples now allow engine cleanup during shutdown. Mooncake layerwise serving releases registered KV buffers before freeing NPU model memory.

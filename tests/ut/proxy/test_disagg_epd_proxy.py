@@ -246,7 +246,8 @@ def test_fanout_preserves_backend_service_unavailable(monkeypatch):
 
 
 def test_encode_downstream_redirect_maps_to_502(monkeypatch):
-    error, _ = _run_single_encode(monkeypatch, FakeResponse(307, b"redirect"))
+    error, session = _run_single_encode(monkeypatch, FakeResponse(307, b"redirect"))
+    assert session.calls[0]["kwargs"]["allow_redirects"] is False
     assert error.status_code == 502
     assert error.detail["stage"] == "encode"
     assert error.detail["status"] == 307
@@ -418,6 +419,8 @@ def test_maybe_prefill_forwards_kv_transfer_params(monkeypatch):
             ),
             502,
         ),
+        (lambda: FakeResponse(status=307), 502),
+        (lambda: FakeResponse(status=308), 502),
         (lambda: FakeResponse(status=503), 503),
     ],
 )
@@ -428,10 +431,11 @@ def test_cache_consuming_requests_retry_only_before_dispatch(
 
     prefill_responses = [FakeResponse(body=b'{"kv_transfer_params":{"do_remote_prefill":true}}')]
     decode_responses = [FakeResponse(body=b'{"ok":true}', chunks=[b"data: ok\n\n"])]
+    failure = first_response()
     if stage == "prefill":
-        prefill_responses.insert(0, first_response())
+        prefill_responses.insert(0, failure)
     else:
-        decode_responses.insert(0, first_response())
+        decode_responses.insert(0, failure)
     prefill, decode = FakeSession(prefill_responses), FakeSession(decode_responses)
     monkeypatch.setattr(proxy, "encode_session", FakeSession([FakeResponse()]))
     monkeypatch.setattr(proxy, "prefill_session", prefill)
@@ -443,6 +447,9 @@ def test_cache_consuming_requests_retry_only_before_dispatch(
     assert response.status_code == expected_status
     target = prefill if stage == "prefill" else decode
     assert len(target.calls) == (2 if expected_status == 200 else 1)
+    if failure.status >= 300:
+        assert response.json()["detail"]["status"] == failure.status
+        assert target.calls[0]["kwargs"]["allow_redirects"] is False
     if stage == "prefill" and expected_status != 200:
         assert not decode.calls
 

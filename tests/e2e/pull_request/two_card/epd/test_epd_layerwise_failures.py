@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -33,8 +31,7 @@ from prometheus_client.parser import text_string_to_metric_families
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
-from tests.e2e.common.epd.epd_servers import RemoteEPDServer
-from tests.e2e.common.serving.remote_openai_server import RemoteOpenAIServer
+from tests.e2e.common.epd.epd_servers import LayerwiseEpdProxy, RemoteEPDServer
 from tests.e2e.conftest import wait_until_npu_memory_free
 from tests.e2e.pull_request.two_card.epd.epd_utils import wait_until
 
@@ -47,9 +44,6 @@ TREE_EXIT_TIMEOUT_SECONDS = 15
 SHUTDOWN_TIMEOUT_SECONDS = 30
 DIAGNOSTIC_TIMEOUT_SECONDS = 5
 CONTROL_TIMEOUT_MILLISECONDS = 5000
-PROXY_SCRIPT = (
-    Path(__file__).parents[5] / "examples" / "epd_disaggregated" / "epd_load_balance_proxy_layerwise_server_example.py"
-)
 
 pytestmark = [
     pytest.mark.e2e_model(MODEL),
@@ -188,12 +182,9 @@ def _server_args(port: int, role: str, kv_port: int) -> list[str]:
     ]
 
 
-@contextmanager
-def _layerwise_proxy(prefill_port: int, decode_port: int) -> Iterator[int]:
+def _layerwise_proxy(prefill_port: int, decode_port: int) -> LayerwiseEpdProxy:
     port = get_open_port()
-    command = [
-        sys.executable,
-        str(PROXY_SCRIPT),
+    args = [
         "--host",
         "127.0.0.1",
         "--port",
@@ -211,15 +202,7 @@ def _layerwise_proxy(prefill_port: int, decode_port: int) -> Iterator[int]:
         "--max-retries",
         "1",
     ]
-    helper = RemoteOpenAIServer.__new__(RemoteOpenAIServer)
-    helper.proc = subprocess.Popen(command)
-    try:
-        helper._wait_for_multiple_servers([("127.0.0.1", f"http://127.0.0.1:{port}/healthcheck")], timeout=60)
-        yield port
-    finally:
-        result = helper._terminate_process_tree(helper.proc)
-        assert not result.alive_pids, f"proxy process tree still alive: {result}"
-        assert not result.killed_pids, f"proxy required SIGKILL: {result}"
+    return LayerwiseEpdProxy(args, server_host="127.0.0.1", max_wait_seconds=60)
 
 
 def _is_alive(process: psutil.Process) -> bool:
@@ -272,8 +255,8 @@ def _assert_restarted_pd_recovers() -> None:
         server_host="127.0.0.1",
     ) as servers:
         processes = _process_tree(servers)
-        with _layerwise_proxy(prefill_port, decode_port) as proxy_port:
-            response = _chat(proxy_port)
+        with _layerwise_proxy(prefill_port, decode_port) as proxy:
+            response = _chat(proxy.port)
             assert response.status_code == 200, response.text
             assert response.json()["choices"][0]["message"]["content"], response.text
             metrics = requests.get(f"http://127.0.0.1:{decode_port}/metrics", timeout=5)
@@ -289,7 +272,7 @@ def _assert_restarted_pd_recovers() -> None:
             # callback must not bring down an engine with completed KV receive.
             time.sleep(PREFILL_TIMEOUT_SECONDS + 1)
             assert servers._poll() is None, "the successful handoff stopped a restarted server"
-            repeated = _chat(proxy_port)
+            repeated = _chat(proxy.port)
             assert repeated.status_code == 200, repeated.text
             assert repeated.json()["choices"][0]["message"]["content"], repeated.text
             print(f"layerwise restart recovered: output={response.text}, remote_kv_hits={hits}")
@@ -323,10 +306,10 @@ def test_layerwise_prefill_failure_stops_decode(
             processes = _process_tree(servers)
             engines = [process for process in processes if "EngineCore" in process.name() + " ".join(process.cmdline())]
             assert engines, "could not identify the real decode EngineCore process"
-            with _layerwise_proxy(prefill_port, decode_port) as proxy_port:
+            with _layerwise_proxy(prefill_port, decode_port) as proxy:
                 client_deadline = ENGINE_EXIT_TIMEOUT_SECONDS if mode == "missing_done" else CLIENT_TIMEOUT_SECONDS
                 started = time.monotonic()
-                response = _chat(proxy_port, timeout=client_deadline)
+                response = _chat(proxy.port, timeout=client_deadline)
                 elapsed = time.monotonic() - started
                 assert fault.received.is_set(), "real D did not trigger the prefill callback"
                 assert response.status_code in expected_statuses, response.text

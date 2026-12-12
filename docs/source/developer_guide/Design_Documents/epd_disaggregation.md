@@ -336,6 +336,19 @@ unknown, rather than treated as proof of a graceful exit.
 
 ### Layerwise failure containment
 
+With separate P and D, one HTTP request maps to one KV allocation. Send
+one prompt with `n=1` and beam search disabled. Send independent prompts
+as concurrent requests. The proxy rejects batches or parallel sampling
+with HTTP 400 before contacting E or D because child requests use different
+callback IDs. A list of token IDs still represents one prompt. This limit
+does not apply to a combined PD server.
+
+Layerwise E, P and D handoffs retry only connection establishment failures.
+`--upstream-timeout-seconds` limits inactivity during each HTTP operation
+(default 600 seconds), including the wait for the next stream chunk. A
+timeout before the first byte returns HTTP 504. The layerwise proxy gives
+in-flight requests 30 seconds to drain on shutdown.
+
 The layerwise proxy has a separate `--prefill-timeout-seconds` option with a
 positive finite default of 300 seconds. Its original D response watches the P
 dispatch, so a failed or timed-out callback terminates the client request and

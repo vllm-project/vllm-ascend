@@ -14,6 +14,7 @@ from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.conftest import RemoteEPDServer, wait_until_npu_memory_free
 from tests.e2e.pull_request.two_card.epd.epd_utils import (
+    MAX_MODEL_LEN,
     MODEL,
     REQUEST_TIMEOUT_SECONDS,
     assert_ec_files,
@@ -65,6 +66,15 @@ def test_mm_encoder_only_serves_independently() -> None:
         )
 
         before = snapshot_ec_files(shared_storage_path)
+        for description, invalid in (
+            ("empty image", image_payload([""], "Describe this image.", max_tokens=1)),
+            ("overlong prompt", text_payload(" hello" * (MAX_MODEL_LEN + 1), max_tokens=1)),
+        ):
+            rejected = _post(encode_port, invalid)
+            assert 400 <= rejected.status_code < 500, f"{description}: {rejected.status_code} {rejected.text}"
+            assert snapshot_ec_files(shared_storage_path) == before
+            _assert_health(encode_port)
+
         image_response = _post(
             encode_port,
             image_payload([image_urls()[0]], "Describe this image.", max_tokens=1),
