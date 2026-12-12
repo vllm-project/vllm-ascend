@@ -943,6 +943,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
+        self._store_transfers_disabled = False
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
         )
@@ -955,8 +956,17 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                     self._failed_external_load_req_ids.add(request_id)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
-        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
-            self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
+        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata):
+            if meta.transfers_disabled and not self._store_transfers_disabled:
+                self._store_transfers_disabled = True
+                logger.warning("Disabling HiSparse AscendStore transfers because a worker's Store is unavailable.")
+                # These saves hold source refs but have never reached a worker.
+                for req_meta in self._finished_partial_tail_metas.values():
+                    assert req_meta.event_id is not None and self._block_pool is not None
+                    self._in_flight_save_blocks.cancel_unsubmitted(req_meta.event_id, self._block_pool)
+                self._finished_partial_tail_metas.clear()
+            if self._block_pool is not None:
+                self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
 
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
@@ -980,6 +990,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
 
     def retain_blocks_for_save(self, req_meta: ReqMeta) -> None:
         """Retain checkpoint sources and live SWA blocks for the bulk save."""
+        if self._store_transfers_disabled:
+            req_meta.can_save = False
+            return
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
@@ -1068,7 +1081,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         partial_tail_offloads: list[tuple[int, int, int]],
     ) -> bool:
         """Queue and pin a finish-time tail for the next connector step."""
-        if not self.can_put or not partial_tail_offloads:
+        if self._store_transfers_disabled or not self.can_put or not partial_tail_offloads:
             return False
         tracker = self._request_trackers.get(request.request_id)
         if tracker is None or not any(block_ids):
@@ -1112,7 +1125,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         # Core may reschedule the request with zero computed tokens after an
         # import failure. A key can still be visible to lookup while GET fails.
-        if request.request_id in self._failed_external_load_req_ids:
+        if self._store_transfers_disabled or request.request_id in self._failed_external_load_req_ids:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
         if self.enable_partial_hash_hits:

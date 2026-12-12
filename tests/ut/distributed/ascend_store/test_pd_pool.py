@@ -113,6 +113,7 @@ def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import BoundaryPut, ReqMeta
 
+    scheduler._store_transfers_disabled = False
     scheduler.cache_coordinator = None
     scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(8)
     blocks = [SimpleNamespace(ref_cnt=1) for _ in range(3)]

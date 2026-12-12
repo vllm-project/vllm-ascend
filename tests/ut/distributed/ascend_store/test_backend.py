@@ -493,6 +493,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         contribute_memory: bool = True,
     ) -> MooncakeBackend:
         backend = MooncakeBackend.__new__(MooncakeBackend)
+        backend._host_staging = None
         backend._store_init_lock = threading.Lock()
         backend.device_id = 0
         backend.parallel_config = MagicMock()
@@ -986,6 +987,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend._use_fabric_mem = False
             backend._use_store_independent_te = False
             backend._prefetch_conf = SsdPrefetchConf.disabled()
+            backend._host_staging = None
             backend._store_init_lock = MagicMock()
             backend._device_regions = {}
             backend._released_regions = set()
