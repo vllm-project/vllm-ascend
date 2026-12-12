@@ -620,7 +620,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and isinstance(moe_comm_method, AllGatherCommImpl)
             and isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
             and not self.moe_config.is_sequence_parallel
-            and moe_comm_method.prepare_finalize.can_use_flat_ep()
+            and moe_comm_method.prepare_finalize.can_use_owner_routes()
             and type(self.router) is AscendFusedTopKRouter
             and self.router.eplb_state is None
             and self.router.capture_fn is None
