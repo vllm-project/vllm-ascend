@@ -182,14 +182,19 @@ presets:
           - '--enforce-eager'
           - '--speculative-config'
           - '{"num_speculative_tokens": 1, "method": "mtp"}'
-        remove_args:
-          # The tutorial prefill lane runs neither a compilation config nor
-          # an additional-config; the variant's two flags are dropped in
-          # this role only (the decode role overrides theirs via its own
-          # args). Serving values differ per role and travel in role args —
-          # the last-wins dedupe keeps the role value over the variant's.
-          - '--compilation-config'
+          # FlashComm on the prefill lane travels in role args (the legacy
+          # VLLM_ASCEND_ENABLE_FLASHCOMM1 env var is gone). This role value
+          # replaces the variant's additional-config dropped below.
           - '--additional-config'
+          - '{"enable_flashcomm1":true}'
+        remove_args:
+          # The tutorial prefill lane runs no compilation config; the
+          # variant's flag is dropped in this role only. The variant's
+          # --additional-config (balance scheduling) is NOT removed here:
+          # this role provides its own value above, and the last-wins
+          # dedupe keeps the role value over the variant's. A flag may not
+          # be both added and removed within the same role.
+          - '--compilation-config'
         env:
           VLLM_RPC_TIMEOUT: '3600000'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
@@ -199,7 +204,6 @@ presets:
           TASK_QUEUE_ENABLE: '1'
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
-          VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
           VLLM_USE_V1: '1'
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1

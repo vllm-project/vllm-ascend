@@ -1019,7 +1019,7 @@ class AscendConfig:
         effective_flashcomm = validate_additional_config_bool(
             (vc.additional_config or {}).get("enable_flashcomm1", False),
             "additional_config.enable_flashcomm1",
-        ) or os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
+        )
 
         # Dense Qwen3.5-family sequence parallelism: the same FlashComm switch
         # also drives SP for dense checkpoints (no MoE to shard).

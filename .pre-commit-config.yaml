@@ -141,6 +141,11 @@ repos:
     entry: VLLM_ASCEND_ENABLE_FUSED_MC2
     language: pygrep
     files: ^(vllm_ascend|tests|examples|benchmarks)/
+  - id: forbid-removed-flashcomm1-env
+    name: Forbid the removed VLLM_ASCEND_ENABLE_FLASHCOMM1 env var (use additional_config.enable_flashcomm1)
+    entry: VLLM_ASCEND_ENABLE_FLASHCOMM1
+    language: pygrep
+    files: ^(vllm_ascend|tests|examples|benchmarks)/
   # Keep `suggestion` last
   - id: suggestion
     name: Suggestion

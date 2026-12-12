@@ -64,7 +64,6 @@ variants:
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '100'
           TASK_QUEUE_ENABLE: '1'
-          VLLM_ASCEND_ENABLE_PREFETCH_MLP: '1'
           HCCL_INTRA_PCIE_ENABLE: '1'
           HCCL_INTRA_ROCE_ENABLE: '0'
       ascend_910c:
@@ -195,7 +194,6 @@ variants:
       OMP_PROC_BIND: 'false'
       OMP_NUM_THREADS: '100'
       TASK_QUEUE_ENABLE: '1'
-      VLLM_ASCEND_ENABLE_PREFETCH_MLP: '1'
       HCCL_INTRA_PCIE_ENABLE: '1'
       HCCL_INTRA_ROCE_ENABLE: '0'
     hardware_overrides:
