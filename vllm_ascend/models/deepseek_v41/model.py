@@ -81,6 +81,8 @@ from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_meth
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
+    dsa_v41_forward,
+    dsa_v41_write_kv,
     scatter_cache_sk,
 )
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
@@ -1113,14 +1115,14 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         else:
             output = torch.empty_like(hidden_states)
         if packed_qkv is None:
-            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name)
+            dsa_v41_forward(hidden_states, output, self.v41_layer_name)
         else:
-            torch.ops.vllm.dsa_v41_forward(hidden_states, output, self.v41_layer_name, *packed_qkv)
+            dsa_v41_forward(hidden_states, output, self.v41_layer_name, *packed_qkv)
         return output
 
     def write_kv(self, hidden_states):
         output = torch.empty(0, dtype=hidden_states.dtype, device=hidden_states.device)
-        torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
+        dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
 
 
 class MHCMixes(NamedTuple):

@@ -20,7 +20,6 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -91,25 +90,6 @@ def dsa_v41_forward(
         attn.v41_impl.forward(attn, None, hidden_states, output, packed_input=(activation, gemm_scale))
 
 
-def dsa_v41_forward_fake(
-    hidden_states: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-    activation: torch.Tensor | None = None,
-    gemm_scale: torch.Tensor | None = None,
-) -> None:
-    return None
-
-
-direct_register_custom_op(
-    op_name="dsa_v41_forward",
-    op_func=dsa_v41_forward,
-    mutates_args=["output"],
-    fake_impl=dsa_v41_forward_fake,
-    dispatch_key="PrivateUse1",
-)
-
-
 @eager_break_during_capture
 def dsa_v41_write_kv(
     hidden_states: torch.Tensor,
@@ -125,23 +105,6 @@ def dsa_v41_write_kv(
     attn.v41_impl._update_caches(attn, hidden_states, metadata)
     # The following cut-layer forward writes retained rows again. Its normal
     # save hook records the final-write event without advancing twice here.
-
-
-def dsa_v41_write_kv_fake(
-    hidden_states: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: str,
-) -> None:
-    return None
-
-
-direct_register_custom_op(
-    op_name="dsa_v41_write_kv",
-    op_func=dsa_v41_write_kv,
-    mutates_args=["output"],
-    fake_impl=dsa_v41_write_kv_fake,
-    dispatch_key="PrivateUse1",
-)
 
 
 def build_replay_swa_visible_lens(
