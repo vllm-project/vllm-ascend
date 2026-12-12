@@ -1,0 +1,11 @@
+pr: 23855
+entries:
+  - category: feature
+    text: >-
+      Added Ascend A5 HiSparse selective KV offload support for DeepSeek-V4.1.
+      Enable it via HiSparse attention and KV-transfer configuration (offloading
+      shared KV source layer 20 by default, customizable via `dsv41_sources`) to
+      nearly double 262K KV capacity and improve high-concurrency long-context
+      output throughput by 20.99%-36.40% with lower mean TPOT on 8x Ascend 950DT.
+    model: DeepSeek-V4.1
+    hardware: [A5]

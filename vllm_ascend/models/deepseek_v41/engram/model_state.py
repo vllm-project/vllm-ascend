@@ -152,13 +152,29 @@ class EngramModelState(AscendModelState):
         if self._replay_groups is None:
             from vllm_ascend.core.kv_cache_compat import get_group_layout
             from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+            from vllm_ascend.utils import vllm_version_is
+
+            if vllm_version_is("0.34.0"):
+                from vllm.v1.kv_cache_interface import HiSparseResidentSpec
+
+                def _is_hisparse_resident(group, spec) -> bool:
+                    return isinstance(spec, HiSparseResidentSpec)
+            else:
+                from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager
+
+                def _is_hisparse_resident(group, spec) -> bool:
+                    return getattr(group, "manager_cls", None) is HiSparseResidentManager
 
             specs = [get_group_layout(group) for group in kv_cache_config.kv_cache_groups]
             windows = [int(getattr(spec, "prefix_replay_tokens", getattr(spec, "sliding_window", 0))) for spec in specs]
             self._replay_groups = (
                 max(windows, default=0),
                 torch.tensor(
-                    [i for i, spec in enumerate(specs) if is_prefix_cacheable(spec)],
+                    [
+                        i
+                        for i, (group, spec) in enumerate(zip(kv_cache_config.kv_cache_groups, specs, strict=True))
+                        if is_prefix_cacheable(spec) or _is_hisparse_resident(group, spec)
+                    ],
                     dtype=torch.int32,
                     device=self.device,
                 ),
