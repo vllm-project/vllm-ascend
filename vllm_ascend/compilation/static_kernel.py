@@ -25,6 +25,7 @@ STATIC_KERNEL_BLACKLIST = (
     "TransposeQuantBatchMatMul",  # dsv4 950
     "QuantLightningIndexer",  # glm5.2 950
     "PoolKeyIndexer",  # glm5.3-flash
+    "MatMulV2",  # 910B4-1 CANN 9.3.0.P257 Fixpipe AIC_ERR_4
 )
 
 
