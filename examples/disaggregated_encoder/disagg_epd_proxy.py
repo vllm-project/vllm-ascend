@@ -26,7 +26,6 @@ import logging
 import os
 import random
 import uuid
-from collections.abc import AsyncIterator
 from enum import Enum
 
 import aiohttp
@@ -34,6 +33,7 @@ import uvicorn
 from aiohttp import ClientResponse
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 ###############################################################################
 # FastAPI app & global state
@@ -436,31 +436,6 @@ async def forward_non_stream(req_data: dict, req_id: str, p_url: str, d_url: str
         raise HTTPException(status_code=500, detail=f"Proxy error: {str(e)}") from e
 
 
-async def stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001):
-    last_exc = None
-    first_chunk_sent = False
-    for attempt in range(max_retries):
-        try:
-            async for chunk in forward_func():
-                first_chunk_sent = True
-                yield chunk
-            return
-        except Exception as e:
-            if first_chunk_sent:
-                raise
-            if isinstance(e, HTTPException) and e.status_code < 500:
-                raise
-            last_exc = e
-            logger.warning(
-                "attempt %s / %s failed retrying... ",
-                attempt + 1,
-                max_retries,
-            )
-            await asyncio.sleep(delay * (attempt + 1))
-
-    raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
-
-
 async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001):
     last_exc = None
     for attempt in range(max_retries):
@@ -480,44 +455,53 @@ async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float
     raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
 
 
-async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> AsyncIterator[str]:
-    try:
-        # Step 1: Process through Encoder instance (if has MM input)
-        async def run_encoder():
-            await fanout_encoder_primer(req_data, req_id)
+class DecodeStreamingResponse(StreamingResponse):
+    """Own the decoder connection until the response completes or the client disconnects."""
 
+    def __init__(self, upstream: ClientResponse):
+        super().__init__(upstream.content.iter_chunked(1024), media_type="text/event-stream")
+        self.upstream = upstream
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.upstream.release()
+
+
+async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> StreamingResponse:
+    try:
         if has_mm_input(req_data):
+
+            async def run_encoder():
+                await fanout_encoder_primer(req_data, req_id)
+
             await non_stream_retry_wrap(run_encoder)
 
-        # Step 2: Process through Prefill instance
         async def run_prefill():
             return await maybe_prefill(req_data, p_url, req_id)
 
         req_data = await non_stream_retry_wrap(run_prefill)
+        if decode_session is None:
+            raise HTTPException(status_code=500, detail="Decode session not initialized")
 
-        async def run_decode_stream():
-            # Step 3: Process through Decode instance
-            logger.info("[%s] Starting streaming from decode: %s", req_id, d_url)
-            headers = {"x-request-id": req_id}
+        async def open_decode():
+            upstream = await decode_session.post(
+                f"{d_url}/v1/chat/completions", json=req_data, headers={"x-request-id": req_id}
+            )
+            if upstream.status >= 400:
+                try:
+                    if upstream.status < 500:
+                        raise HTTPException(status_code=upstream.status, detail=await upstream.text())
+                    upstream.raise_for_status()
+                finally:
+                    upstream.release()
+            return upstream
 
-            # Streaming response
-            if decode_session is None:
-                raise HTTPException(status_code=500, detail="Decode session not initialized")
-
-            async with decode_session.post(
-                f"{d_url}/v1/chat/completions",
-                json=req_data,
-                headers=headers,
-            ) as resp:
-                resp.raise_for_status()
-                async for chunk in resp.content.iter_chunked(1024):
-                    if chunk:
-                        yield chunk.decode("utf-8", errors="ignore")
-
-            logger.info("[%s] Streaming completed", req_id)
-
-        async for chunk in stream_retry_wrap(run_decode_stream):
-            yield chunk
+        # Resolve upstream status before Starlette sends the SSE headers.
+        # Once a decoder accepts, its body belongs to this single request.
+        upstream = await non_stream_retry_wrap(open_decode)
+        return DecodeStreamingResponse(upstream)
 
     except HTTPException:
         logger.exception("[%s] HTTPException in forward_stream", req_id)
@@ -544,10 +528,7 @@ async def chat_completions(request: Request):
         is_streaming = req_data.get("stream", False)
 
         if is_streaming:
-            return StreamingResponse(
-                forward_stream(req_data, req_id, p_url, d_url),
-                media_type="text/event-stream",
-            )
+            return await forward_stream(req_data, req_id, p_url, d_url)
         result = await forward_non_stream(req_data, req_id, p_url, d_url)
         return JSONResponse(content=result)
 
