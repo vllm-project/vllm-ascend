@@ -165,12 +165,14 @@ def transfer_packed_parameters(
     *,
     send: bool,
     comm_stream: torch.npu.Stream | None = None,
+    slots: tuple[_PackedSlot, _PackedSlot] | None = None,
     needs_host_sync: Sequence[bool] | None = None,
 ) -> Generator[torch.Tensor, None, None]:
     """Alternate two staging slots while preserving loader parameter order."""
     if comm_stream is None:
         comm_stream = torch.npu.Stream(device=group.device)
-    slots = (_PackedSlot(), _PackedSlot())
+    if slots is None:
+        slots = (_PackedSlot(), _PackedSlot())
     keepalive: list[torch.Tensor] = []
     single_ready: torch.npu.Event | None = None
     next_slot = 0
@@ -200,9 +202,11 @@ def transfer_packed_parameters(
                     pieces[batch.start],
                     send=send,
                     sync=batch_needs_sync,
-                    keepalive=None if batch_needs_sync else keepalive,
+                    keepalive=keepalive,
                 )
-                if not batch_needs_sync:
+                if batch_needs_sync:
+                    keepalive.clear()
+                else:
                     single_ready = comm_stream.record_event()
                     if not send:
                         # Ensure caller-side staged/direct ops on stream wait for comm_stream.
@@ -234,3 +238,6 @@ def transfer_packed_parameters(
             raise RuntimeError("hccl_m2n packed update exceeded the negotiated parameter list")
     finally:
         _drain_streams(comm_stream, stream, slots, keepalive)
+        for slot in slots:
+            # A cancelled iterator may still have a pending batch.
+            slot.tensors = []
