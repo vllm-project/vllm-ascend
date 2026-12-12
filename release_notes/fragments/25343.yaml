@@ -9,3 +9,7 @@ entries:
       defaults it to local TP; an explicit consumer value still selects its
       ordinary pool lookup layout. Producer TP must remain a positive multiple
       of consumer TP, with PP, PCP and DCP equal to 1.
+  - category: bugfix
+    text: >-
+      Fixed worker crashes when LayerwisePoolConnector reuses a shared-pool
+      prefix with layerwise loading enabled.
