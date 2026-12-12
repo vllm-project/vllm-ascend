@@ -96,6 +96,50 @@ def _make_int8_block_view(
     )
 
 
+def _packed_attention_block_view(
+    layer_cache: torch.Tensor,
+    num_blocks: int,
+    unpadded_page_size_bytes: int,
+) -> tuple[torch.Tensor, int]:
+    """Zero-copy ``[num_blocks, unpadded_page]`` view over a packed attention cache.
+
+    Two properties of the Qwen4 QSA hybrid pool make the naive view wrong:
+
+    * dim 0 counts *kernel* pages, not manager blocks, so ``stride(0)`` is the
+      kernel-page stride. One manager block spans ``kernel_pages`` adjacent
+      kernel pages, and its real distance is ``stride(0) * kernel_pages``.
+    * the spec's ``page_size_bytes`` is padded up to the shared hybrid page,
+      while the tensor only holds ``unpadded_page_size_bytes`` per block.
+
+    Using the padded page as the row width, or ``stride(0)`` as the manager
+    stride, makes every block past the first address the wrong bytes and overlap
+    its neighbours, silently corrupting every D2H store and H2D load.
+    """
+    element_size = layer_cache.element_size()
+    kernel_stride_bytes = layer_cache.stride(0) * element_size
+    if num_blocks <= 0 or layer_cache.shape[0] < num_blocks or layer_cache.shape[0] % num_blocks:
+        raise ValueError(
+            "Ascend KV cache block dimension does not tile manager blocks: "
+            f"shape={tuple(layer_cache.shape)}, num_blocks={num_blocks}"
+        )
+    kernel_pages = layer_cache.shape[0] // num_blocks
+    manager_stride_bytes = kernel_stride_bytes * kernel_pages
+    if manager_stride_bytes < unpadded_page_size_bytes:
+        raise ValueError(
+            "Ascend KV cache manager blocks overlap in storage: "
+            f"stride_bytes={manager_stride_bytes}, "
+            f"unpadded_page_size_bytes={unpadded_page_size_bytes}"
+        )
+    raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(layer_cache.untyped_storage())
+    view = torch.as_strided(
+        raw,
+        (num_blocks, unpadded_page_size_bytes),
+        (manager_stride_bytes, 1),
+        layer_cache.storage_offset() * element_size,
+    )
+    return view, manager_stride_bytes
+
+
 def _canonicalize_split_cache(
     cache_parts: Sequence[torch.Tensor],
     num_blocks: int,
@@ -250,26 +294,27 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
 
                 if isinstance(layer_spec, AttentionSpec):
                     if isinstance(layer_cache, torch.Tensor):
-                        page_size_bytes = layer_spec.page_size_bytes
-                        element_size = layer_cache.element_size()
-                        block_stride_bytes = (
-                            layer_cache.stride(0) * element_size
-                            if layer_is_packed.get(layer_name, False)
-                            else page_size_bytes
-                        )
-                        raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(
-                            layer_cache.untyped_storage()
-                        )
-                        view = torch.as_strided(
-                            raw,
-                            (num_blocks, page_size_bytes),
-                            (block_stride_bytes, 1),
-                            layer_cache.storage_offset() * element_size,
-                        )
+                        unpadded_page_size_bytes = layer_spec.unpadded_page_size_bytes
+                        if layer_is_packed.get(layer_name, False):
+                            view, _ = _packed_attention_block_view(
+                                layer_cache,
+                                num_blocks,
+                                unpadded_page_size_bytes,
+                            )
+                        else:
+                            raw = torch.empty(0, dtype=torch.int8, device=layer_cache.device).set_(
+                                layer_cache.untyped_storage()
+                            )
+                            view = torch.as_strided(
+                                raw,
+                                (num_blocks, unpadded_page_size_bytes),
+                                (unpadded_page_size_bytes, 1),
+                                layer_cache.storage_offset() * layer_cache.element_size(),
+                            )
                         add_view(
                             layer_name,
                             view,
-                            layer_spec.unpadded_page_size_bytes,
+                            unpadded_page_size_bytes,
                             mappings.get(layer_name),
                         )
                     elif isinstance(layer_cache, (tuple, list)):
