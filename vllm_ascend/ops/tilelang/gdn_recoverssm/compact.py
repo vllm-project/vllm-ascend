@@ -77,10 +77,10 @@ def _make_compact_jit() -> Any:
         chunks = (channels + channel_tile - 1) // channel_tile
         ni = T.dynamic("ni")
 
-        ST: T.Tensor((4 * layers,), "int64")
-        CT: T.Tensor((4 * layers,), "int64")
-        PageIds: T.Tensor((ni,), key.index_dtype)
-        P: T.Tensor((6 * capacity,), "int32")
+        ST: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        CT: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        PageIds: T.Tensor((ni,), key.index_dtype)  # type: ignore[no-redef]
+        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
 
         tasks = batch * (layers * chunks)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - TileLang scopes

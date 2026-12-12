@@ -125,13 +125,13 @@ def _make_plan_jit() -> Any:
         grid_blocks = key.grid_blocks
         na, ni, no, nm, nt, nc = T.dynamic("na ni no nm nt nc")
 
-        A: T.Tensor((na,), types[0])
-        PageIds: T.Tensor((ni,), types[1])
-        Offsets: T.Tensor((no,), types[2])
-        M: T.Tensor((nm,), types[3])
-        Table: T.Tensor((nt,), types[4])
-        N: T.Tensor((nc,), types[5])
-        P: T.Tensor((6 * capacity,), "int32")
+        A: T.Tensor((na,), types[0])  # type: ignore[no-redef]
+        PageIds: T.Tensor((ni,), types[1])  # type: ignore[no-redef]
+        Offsets: T.Tensor((no,), types[2])  # type: ignore[no-redef]
+        M: T.Tensor((nm,), types[3])  # type: ignore[no-redef]
+        Table: T.Tensor((nt,), types[4])  # type: ignore[no-redef]
+        N: T.Tensor((nc,), types[5])  # type: ignore[no-redef]
+        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
 
         with T.Kernel(grid_blocks) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
             with T.SimtVF(threads=32):
@@ -255,10 +255,10 @@ def _make_state_commit_jit() -> Any:
         part_groups = parts // parts_per_task
         ni = T.dynamic("ni")
 
-        ST: T.Tensor((4 * layers,), "int64")
-        CT: T.Tensor((4 * layers,), "int64")
-        PageIds: T.Tensor((ni,), key.index_dtype)
-        P: T.Tensor((6 * capacity,), "int32")
+        ST: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        CT: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        PageIds: T.Tensor((ni,), key.index_dtype)  # type: ignore[no-redef]
+        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
         tasks = batch * (layers * part_groups)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve TileLang scopes
             state_ub = T.alloc_shared((2, value_tile, 128), state_dtype)
@@ -380,10 +380,10 @@ def _make_generic_commit_jit() -> Any:
         per_layer = state_tasks + conv_tasks
         ni = T.dynamic("ni")
 
-        ST: T.Tensor((4 * layers,), "int64")
-        CT: T.Tensor((4 * layers,), "int64")
-        PageIds: T.Tensor((ni,), key.index_dtype)
-        P: T.Tensor((6 * capacity,), "int32")
+        ST: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        CT: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        PageIds: T.Tensor((ni,), key.index_dtype)  # type: ignore[no-redef]
+        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
         tasks = batch * (layers * per_layer)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
             with T.SimtVF(threads=threads):

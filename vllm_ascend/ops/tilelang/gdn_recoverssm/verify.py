@@ -100,18 +100,18 @@ def _make_fused_verify_jit() -> Any:
         height = ratio * 128
 
         na, ng, nb, nbi, nt, nv, ns, nr, noff, nids, nout = T.dynamic("na ng nb nbi nt nv ns nr noff nids nout")
-        A: T.Tensor((na,), key.al_dtype)
-        G: T.Tensor((ng,), "bfloat16")
-        B: T.Tensor((nb,), "bfloat16")
-        Bias: T.Tensor((nbi,), key.bias_dtype)
-        Q: T.StridedTensor((nt, hk, 128), key.qs_strides, "bfloat16")
-        K: T.StridedTensor((nt, hk, 128), key.ks_strides, "bfloat16")
-        V: T.Tensor((nv,), "bfloat16")
-        S: T.Tensor((ns, 128), "bfloat16")
-        R: T.Tensor((nr,), "float32")
-        Off: T.Tensor((noff,), key.off_dtype)
-        PageIds: T.Tensor((nids,), key.ids_dtype)
-        Out: T.Tensor((nout,), "bfloat16")
+        A: T.Tensor((na,), key.al_dtype)  # type: ignore[no-redef]
+        G: T.Tensor((ng,), "bfloat16")  # type: ignore[no-redef]
+        B: T.Tensor((nb,), "bfloat16")  # type: ignore[no-redef]
+        Bias: T.Tensor((nbi,), key.bias_dtype)  # type: ignore[no-redef]
+        Q: T.StridedTensor((nt, hk, 128), key.qs_strides, "bfloat16")  # type: ignore[no-redef]
+        K: T.StridedTensor((nt, hk, 128), key.ks_strides, "bfloat16")  # type: ignore[no-redef]
+        V: T.Tensor((nv,), "bfloat16")  # type: ignore[no-redef]
+        S: T.Tensor((ns, 128), "bfloat16")  # type: ignore[no-redef]
+        R: T.Tensor((nr,), "float32")  # type: ignore[no-redef]
+        Off: T.Tensor((noff,), key.off_dtype)  # type: ignore[no-redef]
+        PageIds: T.Tensor((nids,), key.ids_dtype)  # type: ignore[no-redef]
+        Out: T.Tensor((nout,), "bfloat16")  # type: ignore[no-redef]
         total_tasks = rows * hk
         waves = (total_tasks + blocks - 1) // blocks
         with T.MixedKernel(blocks, sids=2) as (block, sid):
@@ -291,18 +291,18 @@ def _make_simt_verify_jit() -> Any:
         value_tiles = 128 // tile_v
 
         n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11 = T.dynamic("n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11")
-        A: T.Tensor((n0,), dtypes[0])
-        G: T.Tensor((n1,), dtypes[1])
-        B: T.Tensor((n2,), dtypes[2])
-        Bias: T.Tensor((n3,), dtypes[3])
-        Q: T.Tensor((n4,), dtypes[4])
-        K: T.Tensor((n5,), dtypes[5])
-        V: T.Tensor((n6,), dtypes[6])
-        S: T.Tensor((n7,), dtypes[7])
-        R: T.Tensor((n8,), dtypes[8])
-        Off: T.Tensor((n9,), dtypes[9])
-        Id: T.Tensor((n10,), dtypes[10])
-        Out: T.Tensor((n11,), dtypes[11])
+        A: T.Tensor((n0,), dtypes[0])  # type: ignore[no-redef]
+        G: T.Tensor((n1,), dtypes[1])  # type: ignore[no-redef]
+        B: T.Tensor((n2,), dtypes[2])  # type: ignore[no-redef]
+        Bias: T.Tensor((n3,), dtypes[3])  # type: ignore[no-redef]
+        Q: T.Tensor((n4,), dtypes[4])  # type: ignore[no-redef]
+        K: T.Tensor((n5,), dtypes[5])  # type: ignore[no-redef]
+        V: T.Tensor((n6,), dtypes[6])  # type: ignore[no-redef]
+        S: T.Tensor((n7,), dtypes[7])  # type: ignore[no-redef]
+        R: T.Tensor((n8,), dtypes[8])  # type: ignore[no-redef]
+        Off: T.Tensor((n9,), dtypes[9])  # type: ignore[no-redef]
+        Id: T.Tensor((n10,), dtypes[10])  # type: ignore[no-redef]
+        Out: T.Tensor((n11,), dtypes[11])  # type: ignore[no-redef]
         tasks = rows * (hv * value_tiles)
         with T.Kernel(block_cap) as core:  # noqa: SIM117 - preserve nested TileLang IR scopes
             with T.SimtVF(threads=lanes * tile_v):
