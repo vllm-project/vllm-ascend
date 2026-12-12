@@ -18,6 +18,7 @@ build:
   os: ubuntu-22.04
   tools:
     python: "3.12"
+    nodejs: "24"
   jobs:
     post_checkout:
       # Revision dates only read commits and trees. Fetch complete history for
@@ -42,6 +43,7 @@ build:
     build:
       html:
         - bash tools/rtd_build.sh
+        - bash docs/rtd_blog_build.sh
 
 python:
   # Retain RTD's native uv bootstrap and virtualenv creation. Dependencies
