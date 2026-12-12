@@ -595,7 +595,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             or router.capture_fn is not None
             or router.custom_routing_function is not None
             or router._expert_pool_binding is not None
-            or not router.is_fused_supported(hidden_states)
+            or not router.is_fused_supported(router_logits)
         ):
             weights, ids = self._select_experts(hidden_states, router_logits, enable_force_load_balance)
             return weights, ids, main.record_event()
