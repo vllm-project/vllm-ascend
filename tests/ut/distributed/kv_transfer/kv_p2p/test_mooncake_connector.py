@@ -1149,6 +1149,71 @@ class TestCoreFunctionality(unittest.TestCase):
         self.thread.remote_te_port = {"remote_engine": {6666: 7777}}
         self.thread.remote_block_stride_per_addr["remote_engine"][6666] = [[1024]]
 
+    def _check_attention_splits(self, strides, group_ids, local_ids, remote_ids, expected_splits):
+        """Check emitted byte ranges as well as the amount of split work."""
+        layers = len(strides)
+        thread = self.thread
+        thread.pp_layer_indices = [(0, layers)]
+        thread.kv_group2layeridx = {
+            group: (
+                {"kv_cache_spec_type": "FullAttentionSpec", "kv_cache_group_id": group},
+                [i for i, g in enumerate(group_ids) if g == group],
+            )
+            for group in sorted(set(group_ids))
+        }
+        local = [[0x10000 * (i + 1) + j * 4096 for j in range(len(row))] for i, row in enumerate(strides)]
+        remote = [[addr + 0x100000 for addr in row] for row in local]
+        thread.kv_caches_base_addr["local_engine"][5555] = local
+        thread.kv_caches_base_addr["remote_engine"] = {6666: remote}
+        thread.block_size_scale = [[1] * len(row) for row in strides]
+        thread.block_len_per_addr = [[16] * len(row) for row in strides]
+        thread.block_stride_per_addr = strides
+        thread.remote_block_stride_per_addr["remote_engine"][6666] = strides
+        req = dict(
+            self.test_req,
+            local_block_ids=local_ids,
+            remote_block_ids=remote_ids,
+            group_pulls=[
+                GroupPull(group_id=g, remote_tp_offset=0, num_group_pulls=1, is_group_transfer_end=False)
+                for g in thread.kv_group2layeridx
+            ],
+        )
+        src, dst, lengths = [], [], []
+        for group, (_, indices) in thread.kv_group2layeridx.items():
+            for i in indices:
+                for j, stride in enumerate(strides[i]):
+                    for a, b in zip(local_ids[group], remote_ids[group]):
+                        src.append(local[i][j] + a * stride)
+                        dst.append(remote[i][j] + b * stride)
+                        lengths.append(16)
+        self.engine.batch_transfer_sync_read.reset_mock()
+        with patch(
+            f"{KVCacheRecvingThread.__module__}.split_if_not_byte_contiguous", wraps=split_if_not_byte_contiguous
+        ) as split:
+            thread._transfer_kv_cache_all_groups(req)
+        self.assertEqual(split.call_count, expected_splits)
+        if lengths:
+            self.engine.batch_transfer_sync_read.assert_called_once_with("localhost:7777", src, dst, lengths)
+        else:
+            self.engine.batch_transfer_sync_read.assert_not_called()
+
+    def test_reuse_split_across_attention_planes(self):
+        self._check_attention_splits([[32, 32]] * 4, [0] * 4, [[1, 2]], [[3, 4]], 1)
+
+    def test_split_mixed_plane_layouts(self):
+        self._check_attention_splits([[32, 64], [64, 32]], [0, 0], [[1, 2]], [[3, 4]], 2)
+
+    def test_reuse_split_across_compact_planes(self):
+        self._check_attention_splits([[16, 16]], [0], [[1, 5]], [[3, 8]], 1)
+
+    def test_split_is_scoped_to_group_pull(self):
+        self._check_attention_splits([[32], [32]], [0, 1], [[1], [2]], [[3], [4]], 2)
+
+    def test_split_is_scoped_to_request(self):
+        for local, remote in (([1], [3]), ([2], [4]), ([], [])):
+            with self.subTest(local=local):
+                self._check_attention_splits([[32, 32]], [0], [local], [remote], int(bool(local)))
+
     def _configure_mock_mamba_transfer(self):
         self.thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MambaSpec"}, [0])}
         self.thread.kv_caches_base_addr["local_engine"][5555] = [[0x1000, 0x2000]]
