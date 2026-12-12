@@ -253,6 +253,14 @@ configuration.
 - `true`: Layer-by-layer transfer (suitable for single-node memory
   constraints).
 
+With bulk transfer, `load_async: true`, and pool lookup enabled, set
+`--max-num-inflight-kv-loads N` to let cache hits start loading while the
+running batch is full. The limit counts requests holding KV blocks for a load,
+including completed loads waiting for a running slot. Eligibility is checked
+before the pool lookup, so a miss at the head of the async queue can delay
+later hits until a slot opens. This option requires a vLLM build containing
+[vllm-project/vllm#65319](https://github.com/vllm-project/vllm/pull/65319).
+
 ## Benchmark
 
 This example uses AISBench 3.1.0 to measure time to first token (TTFT).

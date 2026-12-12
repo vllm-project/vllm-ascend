@@ -573,6 +573,22 @@ class TestKVPoolScheduler(unittest.TestCase):
                 request = MagicMock(prompt_token_ids=list(range(token_count)))
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
 
+    def test_may_load_async_requires_async_load_and_lookup(self):
+        cases = (
+            ("kv_both", {}, False),
+            ("kv_both", {"load_async": True}, True),
+            ("kv_consumer", {"load_async": True}, False),
+            ("kv_consumer", {"load_async": True, "enable_lookup": True}, True),
+            ("kv_producer", {"load_async": True, "enable_lookup": False}, False),
+        )
+        for role, extra_config, expected in cases:
+            with self.subTest(role=role, extra_config=extra_config):
+                config = self._make_config(role, extra_config)
+                scheduler = KVPoolScheduler(
+                    config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config)
+                )
+                self.assertEqual(scheduler.may_load_async(MagicMock()), expected)
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_retain_mamba_blocks_for_save_excludes_speculative_tail(self, mock_client_cls):
         """Pin only explicit Mamba checkpoints, never positional scratch slots."""

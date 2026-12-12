@@ -590,28 +590,8 @@ _ascend_store_pkg = _make_pkg(
 )
 sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"] = _ascend_store_pkg
 
-_backend_pkg = _make_pkg(
-    "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend",
-    os.path.join(os.path.abspath(_ascend_store_real_path), "backend"),
-)
-sys.modules["vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend"] = _backend_pkg
-
-# Execute the real backend/__init__.py inside the stub package so that
-# backend_map always stays in sync with the source of truth. The stub
-# package shadows the real package for these tests; without this, any
-# ``from ...backend import backend_map`` in the real modules would fail
-# with ImportError under the stub. (Submodules such as
-# backend.memcache_backend resolve through the stub package's __path__ and
-# need no special casing.)
-# Scheduler tests mock create_scheduler_client on real backend classes;
-# worker tests patch pool_worker.importlib locally. Do NOT install fake
-# backend modules in sys.modules or globally wrap import_module here:
-# test_backend.py imports the real backend classes and also relies on
-# ``mock.patch`` (which itself calls importlib.import_module) resolving
-# those real modules.
-_backend_init_path = os.path.join(_backend_pkg.__path__[0], "__init__.py")  # type: ignore[attr-defined]
-with open(_backend_init_path, encoding="utf-8") as _backend_init_file:
-    exec(compile(_backend_init_file.read(), _backend_init_path, "exec"), vars(_backend_pkg))  # type: ignore[arg-type]
+# Use the real backend package on the path above so the scheduler and lifecycle
+# fixtures share one backend_map regardless of test collection order.
 
 if "vllm_ascend.utils" not in sys.modules or not hasattr(sys.modules["vllm_ascend.utils"], "AscendDeviceType"):
     _ascend_utils = MagicMock()

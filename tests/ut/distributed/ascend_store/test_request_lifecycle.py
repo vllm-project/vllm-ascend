@@ -24,7 +24,12 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
+from tests.ut.kv_offload.utils import (
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_request,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -40,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -573,3 +579,60 @@ def test_raw_sequence_lifecycle(
             client.ctx.term()
         server.close()
         server.ctx.term()
+
+
+def test_capped_async_loads_with_full_batch(devices_and_store, monkeypatch):
+    config = create_vllm_config(
+        max_num_seqs=1,
+        block_size=16,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="AscendStoreConnector",
+            kv_role="kv_consumer",
+            kv_connector_module_path="vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector",
+            kv_connector_extra_config={"backend": "cpu", "load_async": True, "enable_lookup": True},
+        ),
+    )
+    config.scheduler_config.max_num_inflight_kv_loads = 1
+    config.cache_config.num_gpu_blocks = 32
+    block_size = config.cache_config.block_size
+    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    plan = make_resolved_cache_config(
+        config,
+        KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)]),
+    )
+    scheduler = Scheduler(
+        config, plan, StructuredOutputManager(config), block_size=block_size, hash_block_size=plan.hash_block_size
+    )
+    running, first, second, miss = [create_request(i, num_tokens=33, block_size=block_size) for i in range(1, 5)]
+    hits = {first.request_id, second.request_id}
+    monkeypatch.setattr(
+        scheduler.connector.connector_scheduler,
+        "_lookup_external_hit_tokens",
+        lambda req, _: StoreLookupResult(block_size if req.request_id in hits else 0),
+    )
+
+    def step(expected_running, *, finished_recving=None, finish=False):
+        output = scheduler.schedule()
+        assert set(output.num_scheduled_tokens) == {expected_running.request_id}
+        result = create_model_runner_output([expected_running], finished_recving=finished_recving, use_eos=finish)
+        scheduler.update_from_output(output, result)
+        return {
+            meta.req_id for meta in output.kv_connector_metadata.requests if meta.load_spec and meta.load_spec.can_load
+        }
+
+    try:
+        scheduler.add_request(running)
+        assert step(running) == set()
+        for req in (first, second, miss):
+            scheduler.add_request(req)
+
+        assert step(running, finished_recving={first.request_id}) == {first.request_id}
+        # The completed load still holds its blocks until the first request runs.
+        assert step(running, finish=True) == set()
+        assert second.status == RequestStatus.WAITING
+        assert step(first, finish=True) == {second.request_id}
+        # With the second transfer outstanding, the miss takes the freed slot.
+        assert step(miss) == set()
+        assert second.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    finally:
+        scheduler.shutdown()

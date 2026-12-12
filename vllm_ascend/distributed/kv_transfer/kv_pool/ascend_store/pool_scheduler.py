@@ -878,6 +878,10 @@ class BaseKVPoolScheduler(ABC):
         if connector_output.finished_recving:
             self._async_loading_req_ids.difference_update(connector_output.finished_recving)
 
+    def may_load_async(self, request: "Request") -> bool:
+        """Report eligibility at enqueue time, before the scheduler probes the pool."""
+        return self.load_async and self.enable_lookup
+
     def request_finished(
         self,
         request: "Request",

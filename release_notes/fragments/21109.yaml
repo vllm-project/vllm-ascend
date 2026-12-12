@@ -1,0 +1,8 @@
+pr: 21109
+entries:
+  - category: feature
+    text: >-
+      With AscendStore bulk asynchronous loading and pool lookup enabled,
+      set `--max-num-inflight-kv-loads N` to start loading cached prefixes
+      while the running batch is full. At most N requests can hold KV blocks
+      for these loads before entering the running batch.
