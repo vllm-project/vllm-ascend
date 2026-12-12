@@ -24,9 +24,14 @@ from vllm.model_executor.models.qwen3_dflash2 import (
     DFlashGroupedConv as UpstreamDFlashGroupedConv,
 )
 from vllm.model_executor.models.qwen3_dflash2 import (
+    _score_edges_reference as upstream_score_edges_reference,
+)
+from vllm.model_executor.models.qwen3_dflash2 import (
     dflash2_grouped_conv,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.triton_utils import HAS_TRITON
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
@@ -35,6 +40,7 @@ from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.triton.spec_decode import dflash2_score_edges  # noqa: F401
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
@@ -43,11 +49,54 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
 from vllm_ascend.utils import get_rotation_path
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
+_MAX_FUSED_SELECTOR_TOP_K = 32
+_MAX_FUSED_SELECTOR_RANK = 256
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
         return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+
+
+def _compact_dflash_context_inputs(
+    context_states: torch.Tensor,
+    context_positions: torch.Tensor,
+    context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | tuple[torch.Tensor | None, ...] | None,
+    layers,
+):
+    """Drop rows evicted from every sliding-window draft before context projection."""
+    sliding_windows = []
+    for layer in layers:
+        attn = layer.self_attn
+        window = getattr(attn, "sliding_window", None)
+        if window is None:
+            window = getattr(getattr(attn, "_attention_layer", None), "sliding_window", None)
+        sliding_windows.append(window)
+    num_ctx = context_states.shape[0]
+    if (
+        context_slot_mapping is None
+        or not sliding_windows
+        or not all(isinstance(window, int) and window > 0 for window in sliding_windows)
+        or num_ctx <= max(sliding_windows)
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return context_states, context_positions, context_slot_mapping
+
+    per_layer = isinstance(context_slot_mapping, (list, tuple))
+    slot_mappings = list(context_slot_mapping) if per_layer else [context_slot_mapping]
+    if not slot_mappings or not all(slot_mapping is not None for slot_mapping in slot_mappings):
+        return context_states, context_positions, context_slot_mapping
+
+    valid_rows = slot_mappings[0] != PAD_SLOT_ID
+    for slot_mapping in slot_mappings[1:]:
+        valid_rows |= slot_mapping != PAD_SLOT_ID
+    context_states = context_states[valid_rows]
+    context_positions = context_positions[valid_rows]
+    if per_layer:
+        context_slot_mapping = [slot_mapping[valid_rows] for slot_mapping in slot_mappings]
+    else:
+        context_slot_mapping = slot_mappings[0][valid_rows]
+    return context_states, context_positions, context_slot_mapping
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -152,16 +201,39 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
-    successors = successor_table[candidate_ids]
-    predecessor_ids = torch.cat(
-        (
-            anchor_token_ids[:, None, None].expand(-1, 1, top_k),
-            candidate_ids[:, :-1],
-        ),
-        dim=1,
+    # Bound the fused tile workspace; unusual checkpoints retain the reference.
+    if (
+        HAS_TRITON
+        and candidate_ids.device.type == "npu"
+        and predecessor_table.dtype in (torch.float16, torch.bfloat16)
+        and successor_table.dtype == predecessor_table.dtype == hidden.dtype
+        and predecessor_table.is_contiguous()
+        and successor_table.is_contiguous()
+        and 0 < top_k <= _MAX_FUSED_SELECTOR_TOP_K
+        and 0 < predecessor_table.shape[1] <= _MAX_FUSED_SELECTOR_RANK
+    ):
+        return torch.ops.vllm.ascend_dflash2_score_edges(
+            predecessor_table, successor_table, candidate_ids, unary_logits, hidden, anchor_token_ids
+        )
+    return _score_edges_reference(
+        predecessor_table, successor_table, candidate_ids, unary_logits, hidden, anchor_token_ids, top_k
     )
-    predecessors = predecessor_table[predecessor_ids]
-    return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
+
+
+def _score_edges_reference(
+    predecessor_table: torch.Tensor,
+    successor_table: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    hidden: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    top_k: int,
+) -> torch.Tensor:
+    if candidate_ids.numel() == 0:
+        return candidate_ids.new_empty((*candidate_ids.shape, top_k), dtype=torch.float32)
+    return upstream_score_edges_reference(
+        predecessor_table, successor_table, candidate_ids, unary_logits, hidden, anchor_token_ids, top_k
+    )
 
 
 # Context-free calls bypass any internal ACLGraphWrapper's capture/replay.
@@ -403,6 +475,9 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         context_positions: torch.Tensor,
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
+        context_states, context_positions, context_slot_mapping = _compact_dflash_context_inputs(
+            context_states, context_positions, context_slot_mapping, self.layers
+        )
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
@@ -415,7 +490,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     speculator_config_class = DFlash2SpeculatorConfig
 
-    # Share the target LM head so compute_candidates can top-k the full vocab.
+    # Share the target LM head for candidate TopK.
     has_own_lm_head = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -460,11 +535,16 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             hidden_states, self.lm_head, self.lmhead_tp_candidate_capacity
         )
         logits = self.lm_head.quant_method.apply(self.lm_head, hidden_states, bias=None)
-        num_pad = self.lm_head.shard_indices.num_org_vocab_padding
+        shard_indices = self.lm_head.shard_indices
+        num_pad = shard_indices.num_org_vocab_padding
         if num_pad > 0:
             logits[..., -num_pad:] = -float("inf")
+        # Candidates index the selector codebooks, which can be smaller than the target head.
+        cutoff = self.config.vocab_size - shard_indices.org_vocab_start_index
+        if cutoff < logits.shape[-1]:
+            logits[..., max(cutoff, 0) :] = -float("inf")
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
-        ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
+        ids = ids.to(torch.int64) + shard_indices.org_vocab_start_index
 
         values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)
 

@@ -3,9 +3,11 @@
 # ruff: noqa: E402
 """Check the Ascend DFlash2 MLA draft's attention settings and context KV path."""
 
+import runpy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -14,11 +16,154 @@ from torch import nn
 upstream_dflash = pytest.importorskip("vllm.model_executor.models.qwen3_dflash")
 
 from vllm.models.kimi_k3.amd import linear as upstream_kimi
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
+from vllm_ascend.ops.triton.spec_decode import dflash2_score_edges as score_edges_ops
+
+
+@pytest.mark.parametrize("per_layer", [False, True])
+def test_context_compaction_drops_only_fully_evicted_rows(per_layer):
+    layers = [SimpleNamespace(self_attn=SimpleNamespace(sliding_window=2)) for _ in range(2)]
+    states = torch.arange(12).reshape(4, 3)
+    positions = torch.arange(4)
+    first = torch.tensor([0, PAD_SLOT_ID, 1, PAD_SLOT_ID])
+    second = torch.tensor([0, PAD_SLOT_ID, PAD_SLOT_ID, PAD_SLOT_ID])
+    mapping = [first, second] if per_layer else first
+    with patch.object(dflash2.torch.npu, "is_current_stream_capturing", return_value=False):
+        actual_states, actual_positions, actual_mapping = dflash2._compact_dflash_context_inputs(
+            states, positions, mapping, layers
+        )
+    torch.testing.assert_close(actual_states, states[torch.tensor([0, 2])])
+    torch.testing.assert_close(actual_positions, positions[torch.tensor([0, 2])])
+    if per_layer:
+        torch.testing.assert_close(actual_mapping[0], torch.tensor([0, 1]))
+        torch.testing.assert_close(actual_mapping[1], torch.tensor([0, PAD_SLOT_ID]))
+    else:
+        torch.testing.assert_close(actual_mapping, torch.tensor([0, 1]))
+
+
+def test_context_compaction_handles_all_evicted_rows():
+    layers = [SimpleNamespace(self_attn=SimpleNamespace(sliding_window=2))]
+    mapping = torch.full((3,), PAD_SLOT_ID)
+    with patch.object(dflash2.torch.npu, "is_current_stream_capturing", return_value=False):
+        states, positions, actual_mapping = dflash2._compact_dflash_context_inputs(
+            torch.ones(3, 2), torch.arange(3), mapping, layers
+        )
+    assert states.shape == (0, 2)
+    assert positions.shape == (0,)
+    assert actual_mapping.shape == (0,)
+
+
+@pytest.mark.parametrize("reason", ["mixed_attention", "short_context", "graph_capture", "missing_mapping"])
+def test_context_compaction_preserves_unsupported_paths(reason):
+    if reason == "mixed_attention":
+        layers = [
+            SimpleNamespace(self_attn=SimpleNamespace(sliding_window=1)),
+            SimpleNamespace(self_attn=SimpleNamespace(sliding_window=None)),
+        ]
+    else:
+        window = 1 if reason == "graph_capture" else 4
+        layers = [SimpleNamespace(self_attn=SimpleNamespace(sliding_window=window))]
+    states = torch.ones(2, 3)
+    positions = torch.arange(2)
+    mapping = None if reason == "missing_mapping" else torch.tensor([PAD_SLOT_ID, 0])
+    with patch.object(dflash2.torch.npu, "is_current_stream_capturing", return_value=reason == "graph_capture"):
+        actual_states, actual_positions, actual_mapping = dflash2._compact_dflash_context_inputs(
+            states, positions, mapping, layers
+        )
+    assert actual_states is states
+    assert actual_positions is positions
+    assert actual_mapping is mapping
+
+
+def test_selector_edges_match_sequential_reference():
+    torch.manual_seed(1)
+    batch, steps, top_k, rank = 2, 4, 3, 5
+    vocab = 17
+    predecessors = torch.randn(vocab, rank)
+    successors = torch.randn(vocab, rank)
+    candidate_ids = torch.randint(vocab, (batch, steps, top_k))
+    unary = torch.randn(batch, steps, top_k)
+    hidden = torch.randn(batch, steps, rank)
+    anchors = torch.randint(vocab, (batch,))
+
+    actual = dflash2._score_edges(predecessors, successors, candidate_ids, unary, hidden, anchors, top_k)
+    expected = torch.empty_like(actual)
+    for step in range(steps):
+        pred = anchors[:, None].expand(-1, top_k) if step == 0 else candidate_ids[:, step - 1]
+        expected[:, step] = unary[:, step, None] + torch.einsum(
+            "bpr,bcr->bpc",
+            predecessors[pred] * hidden[:, step, None],
+            successors[candidate_ids[:, step]],
+        )
+
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_selector_edges_clamp_prefill_anchor(dtype):
+    table = torch.ones(4, 3, dtype=dtype)
+    hidden = torch.tensor([[[1.0, 0.00390625, 0.0009765625]]], dtype=dtype).expand(2, -1, -1)
+    candidates = torch.tensor([[[1, 2]], [[2, 3]]])
+    unary = torch.zeros(2, 1, 2, dtype=dtype)
+    args = (table, table, candidates, unary, hidden)
+    actual = dflash2._score_edges(*args, torch.tensor([-1, 99]), 2)
+    expected = dflash2._score_edges(*args, torch.tensor([0, 3]), 2)
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(0, 3, 2), (2, 0, 2), (2, 3, 0)])
+def test_selector_edges_empty_output(shape):
+    table = torch.ones(4, 3)
+    actual = dflash2._score_edges_reference(
+        table,
+        table,
+        torch.empty(shape, dtype=torch.int64),
+        torch.empty(shape),
+        torch.empty(*shape[:2], 3),
+        torch.zeros(shape[0], dtype=torch.int64),
+        shape[-1],
+    )
+    assert actual.shape == (*shape, shape[-1])
+    assert actual.dtype == torch.float32
+
+
+def test_selector_edges_dispatches_supported_npu_inputs():
+    predecessor = torch.ones(4, 3, dtype=torch.bfloat16)
+    candidates = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    unary = torch.zeros(2, 1, 2)
+    hidden = torch.ones(2, 1, 3, dtype=torch.bfloat16)
+    anchors = torch.zeros(2, dtype=torch.int64)
+    expected = object()
+    with (
+        patch.object(dflash2, "HAS_TRITON", True),
+        patch(
+            "vllm_ascend.models.qwen3_dflash2.torch.ops.vllm.ascend_dflash2_score_edges", return_value=expected
+        ) as fused,
+    ):
+        actual = dflash2._score_edges(predecessor, predecessor, candidates, unary, hidden, anchors, 2)
+    assert actual is expected
+    fused.assert_called_once_with(predecessor, predecessor, candidates, unary, hidden, anchors)
+
+
+def test_selector_edges_fake_preserves_output_metadata():
+    candidates = torch.empty(2, 3, 4, dtype=torch.int64)
+    output = score_edges_ops.dflash2_score_edges_fake(
+        torch.empty(8, 16),
+        torch.empty(8, 16),
+        candidates,
+        torch.empty(2, 3, 4),
+        torch.empty(2, 3, 16),
+        torch.zeros(2, dtype=torch.int64),
+    )
+    assert output.shape == (2, 3, 4, 4)
+    assert output.dtype == torch.float32
+    assert output.device == candidates.device
 
 
 @pytest.fixture
@@ -130,6 +275,57 @@ def mla_context_model(monkeypatch):
     attn.impl = SimpleNamespace(kv_lora_rank=2)
     monkeypatch.setattr(dflash2, "get_cos_and_sin_mla", lambda _: (None, None))
     return model
+
+
+def test_gqa_context_compaction_skips_evicted_projection():
+    module = runpy.run_path(str(Path(__file__).resolve().parents[3] / "vllm_ascend/patch/worker/patch_qwen3_dflash.py"))
+    precompute_and_store_context_kv = module["precompute_and_store_context_kv"]
+
+    states = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    positions = torch.arange(4)
+    mapping = torch.tensor([0, PAD_SLOT_ID, 1, PAD_SLOT_ID])
+    model = SimpleNamespace(
+        _num_attn_layers=1,
+        _kv_size=2,
+        _head_dim=2,
+        _num_kv_heads=1,
+        hidden_norm=nn.Identity(),
+        layers=[
+            SimpleNamespace(
+                self_attn=SimpleNamespace(
+                    sliding_window=2,
+                    k_norm=nn.Identity(),
+                    rotary_emb=lambda positions, query, _: (query, None),
+                    v_scale=None,
+                )
+            )
+        ],
+        _attn_layers=[SimpleNamespace(kv_cache=object(), impl=SimpleNamespace(do_kv_cache_update=MagicMock()))],
+    )
+    model._project_context_kv = MagicMock(return_value=(torch.zeros(1, 2, 1, 2), torch.zeros(1, 2, 1, 2)))
+    with patch.object(dflash2.torch.npu, "is_current_stream_capturing", return_value=False):
+        precompute_and_store_context_kv(model, states, positions, mapping)
+    args = model._project_context_kv.call_args.args
+    torch.testing.assert_close(args[0], states[torch.tensor([0, 2])])
+    assert args[1] == 2
+
+
+def test_mla_context_compaction_skips_evicted_rows(mla_context_model):
+    model = mla_context_model
+    model.hidden_norm = nn.Identity()
+    model.layers[0].self_attn._attention_layer.sliding_window = 2
+    states = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    positions = torch.arange(4)
+    mapping = torch.tensor([0, PAD_SLOT_ID, 1, PAD_SLOT_ID])
+    with (
+        patch.object(dflash2.torch.npu, "is_current_stream_capturing", return_value=False),
+        patch.object(dflash2, "store_mla_draft_context_kv") as store,
+    ):
+        model.precompute_and_store_context_kv(states, positions, mapping)
+    store.assert_called_once()
+    args = store.call_args.args
+    torch.testing.assert_close(args[1], states[torch.tensor([0, 2])])
+    torch.testing.assert_close(args[4], torch.tensor([0, 1]))
 
 
 @pytest.mark.skipif(

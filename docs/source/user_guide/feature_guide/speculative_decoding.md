@@ -378,6 +378,22 @@ vllm serve Qwen/Qwen3.8-27B \
 Full draft ACLGraph capture requires full decode ACLGraphs on the target and a
 draft attention backend that supports full graph capture for uniform decode batches.
 
+When every draft layer uses sliding-window attention and the context exceeds
+its largest window, rows evicted from every draft KV group are skipped before
+context K/V projection, normalization, RoPE, and cache writes. This compaction
+runs only outside graph capture; short contexts, mixed-attention drafts, and
+missing slot mappings retain the original path.
+
+**Fused candidate scoring**: With Triton available, FP16/BF16 selectors with
+contiguous codebooks, `selector_top_k <= 32`, and `selector_rank <= 256` use an
+Ascend Triton kernel to gather codebook rows, score candidate pairs, and add
+unary logits. Scores accumulate and are returned in FP32, following upstream
+vLLM #64916. Other layouts, dtypes, and larger tiles use the PyTorch reference.
+Candidate TopK is restricted to the draft codebook vocabulary when the shared
+target LM head is larger. No extra configuration is required. Near-tied
+candidate paths may change because edge sums are no longer rounded to the
+input dtype.
+
 ##### LiLiCorr
 
 Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
