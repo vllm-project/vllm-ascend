@@ -3,12 +3,14 @@
 """Unit tests for 310P model-state classes."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
+from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
+from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
 from vllm_ascend._310p.worker.v2.model_state import (
     Ascend310PMambaHybridModelState,
     Ascend310PModelState,
@@ -118,3 +120,78 @@ def test_model_state_only_refreshes_seq_lens_for_full_runtime() -> None:
 
         model_state.prepare_attn(input_batch, CUDAGraphMode.FULL, (), object(), [], object())
         torch.testing.assert_close(capture_seq_lens, input_batch.seq_lens)
+
+
+def test_qwen4_long_graph_uses_context_resolved_after_model_load():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32768))
+    state._graph_arange = torch.arange(2048)
+    state._graph_qsa = (torch.zeros(1, dtype=torch.long),)
+    state._graph_long_qsa = None
+    state._qsa_compress_ratio = 4
+
+    # KV cache sizing can reduce the configured context before graph capture.
+    state.vllm_config.model_config.max_model_len = 9473
+    state._init_long_qsa_graph_inputs()
+
+    assert state._graph_long_qsa is not None
+    assert state._graph_long_qsa[3].shape == (9473,)
+    assert state._graph_long_qsa[4].shape == (2368,)
+    assert state._graph_group_columns[-1].item() == 2367
+
+
+def test_qwen4_commits_only_gdn_state_when_a_verified_request_returns_to_plain_decode(monkeypatch):
+    monkeypatch.setattr(Ascend310PMambaHybridModelState, "preprocess_state", lambda *args: None)
+    monkeypatch.setattr(Ascend310PMambaHybridModelState, "mamba_prefix_caching", property(lambda _: False))
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    gdn = Mock(spec=AscendGatedDeltaNetAttention310)
+    gdn.conv_kernel_size = 4
+    conv = torch.arange(88).reshape(11, 4, 2)
+    ssm = torch.arange(11).reshape(11, 1)
+    gdn.kv_cache = (conv, ssm)
+    state.vllm_config = SimpleNamespace(
+        num_speculative_tokens=1,
+        compilation_config=SimpleNamespace(static_forward_context={"gdn": gdn, "ple": object()}),
+    )
+    state._num_accepted_tokens_cpu = np.array([2, 1, 2, 2, 2])
+    blocks = np.array([[4, 2], [5, 8], [6, 1], [3, 7], [9, 10]])
+    batch = SimpleNamespace(
+        idx_mapping_np=np.array([2, 0, 3, 1, 4]),
+        num_scheduled_tokens=np.array([1, 2, 1, 1, 1]),
+        is_prefilling_np=np.array([False, False, True, False, False]),
+        block_tables_np=(blocks,),
+    )
+    config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["gdn", "ple"])])
+    expected_conv = conv.clone()
+    expected_conv[4, :3] = conv[4, 1:]
+    expected_conv[9, :3] = conv[9, 1:]
+    expected_ssm = ssm.clone()
+    expected_ssm[4] = ssm[2]
+    expected_ssm[9] = ssm[10]
+    state.preprocess_state(batch, (), config, torch.empty(0))
+    torch.testing.assert_close(conv, expected_conv)
+    torch.testing.assert_close(ssm, expected_ssm)
+    np.testing.assert_array_equal(state._num_accepted_tokens_cpu, [2, 1, 2, 2, 2])
+
+
+def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.ngram_context_len = 2
+    state.ngram_eos_token_id = 99
+    state.ngram_context = torch.full((4, 2), -1, dtype=torch.int32)
+    batch = SimpleNamespace(
+        pcp=None,
+        num_reqs=3,
+        idx_mapping_np=np.array([2, 0, 1], dtype=np.int32),
+        num_computed_tokens_np=np.array([3, 1, 0], dtype=np.int32),
+    )
+    req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(
+            cpu=torch.tensor([[10, 11, 12, 13], [20, 21, 22, 23], [30, 31, 32, 33]], dtype=torch.int32)
+        )
+    )
+
+    context = state._prepare_ngram_context(batch, req_states)
+
+    assert context is state.ngram_context
+    assert context.tolist() == [[31, 32], [99, 10], [99, 99], [99, 99]]

@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.device.device_config import is_310p
 from vllm_ascend.ops.gbsa import GBSAQuantMode, generic_block_sparse_attention_metadata
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
@@ -141,6 +142,20 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         key: torch.Tensor | None = None,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if is_310p():
+            from .qsa import apply_qsa_rope
+
+            if offsets is not None:
+                positions = positions + offsets
+            if positions.ndim == 2 and not getattr(self.delegate, "mrope_section", None):
+                # Text-only RoPE may be constructed without an MRoPE section.
+                positions = positions[0]
+            head_size = self.delegate.head_size
+            q = apply_qsa_rope(self.delegate, positions, query.unflatten(-1, (-1, head_size))).reshape_as(query)
+            k = None
+            if key is not None:
+                k = apply_qsa_rope(self.delegate, positions, key.unflatten(-1, (-1, head_size))).reshape_as(key)
+            return q, k
         if self._can_use_prepared(positions, query, key, offsets):
             if key is None:
                 raise RuntimeError("Qwen4Exp prepared RoPE requires a key tensor")

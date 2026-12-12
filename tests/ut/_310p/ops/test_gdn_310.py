@@ -16,11 +16,14 @@
 #
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+import vllm_ascend._310p.attention.gdn_310 as gdn
 from vllm_ascend._310p.attention.gdn_310 import (
     AscendGatedDeltaNetAttention310,
     _zero_padded_tokens,
@@ -28,6 +31,7 @@ from vllm_ascend._310p.attention.gdn_310 import (
 from vllm_ascend._310p.attention.gdn_attn_builder_310 import (
     AscendGDNAttentionBackend310,
     AscendGDNAttentionMetadataBuilder310,
+    _mixed_decode_layout,
 )
 from vllm_ascend._310p.ops.fla.gdn_310 import _mask_padded_recurrent_accepted_tokens
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
@@ -36,6 +40,124 @@ from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBui
 def test_ascend_gdn_attention_310_uses_310p_backend():
     assert AscendGatedDeltaNetAttention310.get_attn_backend(object()) is AscendGDNAttentionBackend310
     assert AscendGDNAttentionBackend310.get_builder_cls() is AscendGDNAttentionMetadataBuilder310
+
+
+@pytest.mark.parametrize("dim_first", [False, True])
+def test_310p_gdn_requires_sequence_first_conv_state(monkeypatch, dim_first):
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: dim_first)
+    monkeypatch.setattr(gdn, "_original_get_state_dtype", lambda _: (torch.float16, torch.float32))
+
+    if dim_first:
+        with pytest.raises(NotImplementedError, match="VLLM_SSM_CONV_STATE_LAYOUT=SD"):
+            AscendGatedDeltaNetAttention310.get_state_dtype(object())
+    else:
+        assert AscendGatedDeltaNetAttention310.get_state_dtype(object()) == (torch.float16, torch.float16)
+
+
+@pytest.mark.parametrize("with_spec", [False, True])
+def test_mixed_prefill_does_not_change_decode_kernel_or_state(monkeypatch, with_spec):
+    tensor = torch.tensor
+    slots = tensor([2, 4])
+    start_loc = tensor([0, 1, 3])
+    metadata = Mock(spec=GDNAttentionMetadata)
+    metadata.configure_mock(
+        num_prefills=1,
+        num_decodes=1,
+        num_decode_tokens=1,
+        num_actual_tokens=3,
+        has_initial_state=tensor([True, False]),
+        non_spec_query_start_loc=start_loc,
+        non_spec_state_indices_tensor=slots,
+        spec_query_start_loc=None,
+        spec_sequence_masks=None,
+        spec_token_indx=None,
+        non_spec_token_indx=None,
+        spec_state_indices_tensor=None,
+    )
+    if with_spec:
+        # Verify, prefill, then ordinary decode. The combined output must
+        # retain this order even though non-spec kernels run decode first.
+        metadata.configure_mock(
+            num_actual_tokens=5,
+            num_spec_decodes=1,
+            num_prefills=2,
+            num_decodes=0,
+            num_decode_tokens=0,
+            has_initial_state=tensor([False, True]),
+            non_spec_state_indices_tensor=tensor([4, 2]),
+            spec_query_start_loc=tensor([0, 2]),
+            spec_token_indx=tensor([0, 1]),
+            spec_sequence_masks=tensor([True, False, False]),
+            spec_state_indices_tensor=tensor([[1, 3]]),
+            spec_decode_metadata=SimpleNamespace(
+                spec_causal_conv1d=SimpleNamespace(
+                    query_start_loc=tensor([0, 2]),
+                    cache_indices=tensor([[1, 3]]),
+                    num_accepted_tokens=tensor([1]),
+                ),
+            ),
+            mixed_decode_metadata_310=_mixed_decode_layout(
+                tensor([0, 2, 4, 5]), [False, True, False], [True, False, False], "cpu"
+            ),
+        )
+    conv_state = torch.zeros(6, 1)
+    ssm_state = torch.full((6, 1, 1, 1), 3.0)
+    layer = SimpleNamespace(
+        prefix="layer",
+        kv_cache=(conv_state, ssm_state),
+        conv1d=SimpleNamespace(weight=torch.zeros(1, 1, 1), bias=None),
+        activation=True,
+        A_log=None,
+        dt_bias=None,
+        rearrange_mixed_qkv=lambda values: (values.unsqueeze(0),) * 3 if values is not None else (None,) * 3,
+    )
+
+    def conv(values, weights, *, conv_states, query_start_loc, cache_indices, run_mode, **kwargs):
+        conv_states[cache_indices] = 1 + run_mode
+        if run_mode == 1:
+            if kwargs["num_accepted_tokens"] is not None:
+                assert query_start_loc.tolist() == [0, 2]
+                return values + 30
+            assert query_start_loc is None
+            return values + 10
+        assert query_start_loc.tolist() == [0, 2]
+        return values + 20
+
+    def recurrent(*, q, state, cu_seqlens, ssm_state_indices, **kwargs):
+        if kwargs.get("num_accepted_tokens") is not None:
+            assert cu_seqlens.tolist() == [0, 2]
+            state[ssm_state_indices] += 2
+            return q + 300
+        assert cu_seqlens.tolist() == [0, 1]
+        state[ssm_state_indices] += 1
+        return q + 100
+
+    def chunk(*, q, initial_state, cu_seqlens, **kwargs):
+        assert cu_seqlens.tolist() == [0, 2]
+        assert torch.count_nonzero(initial_state) == 0
+        return q + 200, initial_state + 8
+
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata}))
+    monkeypatch.setattr(gdn, "enable_sp", lambda: False)
+    monkeypatch.setattr(gdn, "maybe_save_kv_layer_to_connector", lambda *args: None)
+    token_count = metadata.num_actual_tokens
+    monkeypatch.setattr(gdn, "fused_gdn_gating_pytorch", lambda *args: (torch.zeros(1, token_count, 1),) * 2)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_causal_conv1d_310", conv, raising=False)
+    monkeypatch.setattr(gdn, "npu_recurrent_gated_delta_rule_310", recurrent)
+    monkeypatch.setattr(gdn, "chunk_gated_delta_rule_310", chunk)
+
+    output = torch.empty(token_count, 1)
+    a = b = torch.zeros_like(output)
+    qkv = tensor([[4.0], [5.0], [2.0], [3.0], [1.0]]) if with_spec else tensor([[1.0], [2.0], [3.0]])
+    AscendGatedDeltaNetAttention310._forward_core(layer, qkv, b, a, output)
+    expected = (
+        tensor([[334.0], [335.0], [222.0], [223.0], [111.0]]) if with_spec else tensor([[111.0], [222.0], [223.0]])
+    )
+    torch.testing.assert_close(output, expected)
+    spec_conv_state = 2 if with_spec else 0
+    spec_ssm_state = 5 if with_spec else 3
+    assert conv_state.flatten().tolist() == [0, spec_conv_state, 2, spec_conv_state, 1, 0]
+    assert ssm_state.flatten().tolist() == [3, spec_ssm_state, 4, spec_ssm_state, 8, 3]
 
 
 def test_zero_padded_tokens_masks_only_padded_token_positions():

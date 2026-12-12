@@ -542,8 +542,8 @@ def test_postprocess_sampled_keeps_last_token_on_device() -> None:
 
 
 @pytest.mark.parametrize("has_rejection_sampler", [False, True])
-@pytest.mark.parametrize("needs_cpu_history", [False, True])
-def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history):
+@pytest.mark.parametrize("needs_cpu_history,uses_ple", [(False, False), (True, False), (False, True)])
+def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_cpu_history, uses_ple):
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
     runner.masked_token_ids = None
@@ -577,6 +577,7 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         num_computed_tokens=Ascend310PStagedWriteTensor(2, torch.int32, runner.device),
     )
     runner.model_state = MagicMock()
+    runner.model_state.uses_ngram_embedding = uses_ple
     batch = SimpleNamespace(
         num_reqs=2,
         num_draft_tokens=0,
@@ -586,18 +587,19 @@ def test_sample_without_drafts_updates_cpu_history(has_rejection_sampler, needs_
         idx_mapping_np=runner._postprocess_idx_mapping_np,
     )
     output, num_sampled, num_rejected = runner.sample(torch.zeros(2, 3), batch, grammar_output=None)
-    if needs_cpu_history:
+    stages_history = needs_cpu_history or uses_ple
+    if stages_history:
         assert runner._sampled_tokens_cpu.device.type == "cpu"
     else:
         assert runner._sampled_tokens_cpu is None
     runner.postprocess_sampled(torch.tensor([1, 0]), output.sampled_token_ids, num_sampled, num_rejected)
     # Only the first batch row has completed prefill, and it belongs to slot 1.
-    assert runner.req_states.all_token_ids.cpu[1, 2].item() == (11 if needs_cpu_history else 0)
+    assert runner.req_states.all_token_ids.cpu[1, 2].item() == (11 if stages_history else 0)
     assert runner.req_states.all_token_ids.cpu[0, 2].item() == 0
-    assert runner.req_states.total_len.np.tolist() == [2, 3 if needs_cpu_history else 2]
-    assert runner.req_states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 11 if needs_cpu_history else 0]
+    assert runner.req_states.total_len.np.tolist() == [2, 3 if stages_history else 2]
+    assert runner.req_states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 11 if stages_history else 0]
     assert runner.req_states.last_sampled_tokens[:, 0].tolist() == [0, 11]
-    if has_rejection_sampler and needs_cpu_history:
+    if has_rejection_sampler and stages_history:
         assert runner.rejection_sampler is not None
         runner.rejection_sampler.synchronize_cpu.assert_called_once()
 

@@ -1,0 +1,7 @@
+pr: 25587
+entries:
+  - category: feature
+    text: >-
+      Added experimental Qwen4 Decode ACLGraph on Ascend 310P.
+      Short-context serving supports up to four requests without MTP or
+      two requests with one MTP draft token. Long-context serving supports one request.

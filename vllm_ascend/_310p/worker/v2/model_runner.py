@@ -929,6 +929,14 @@ class NPUModelRunner310V2(NPUModelRunner):
             # Hybrid groups may be pure MambaSpec; skip kernel-block sizing.
             if not attention_specs:
                 continue
+            group_backends = [group.backend for group in self.attn_groups[group_id]]
+            if group_backends and all(backend.get_name().startswith("QWEN4_EXP_QSA") for backend in group_backends):
+                # Eager QSA uses logical manager pages, without the NZ paged-attention block limit.
+                sizes = {spec.block_size for spec in attention_specs}
+                if len(sizes) != 1:
+                    raise ValueError("310P QSA cache group requires a common manager page size")
+                self.kernel_block_sizes[group_id] = sizes.pop()
+                continue
             max_head_size = max(spec.head_size for spec in attention_specs)
             if max_head_size > 256:
                 raise NotImplementedError(f"310P paged attention requires head_size <= 256, got {max_head_size}.")
@@ -1022,6 +1030,23 @@ class NPUModelRunner310V2(NPUModelRunner):
                 if isinstance(kv_cache_spec, AttentionSpec):
                     backend = cache_key[1]
                     kernel_block_size = cache_key[2]
+                    if getattr(backend, "uses_qsa_page_major_kv_view", False):
+                        shape = (
+                            num_blocks,
+                            kv_cache_spec.block_size,
+                            kv_cache_spec.num_kv_heads,
+                            kv_cache_spec.head_size,
+                        )
+                        for name in cache_layer_names:
+                            kv_caches[name] = tuple(
+                                torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device) for _ in range(2)
+                            )
+                        continue
+                    if backend.get_name().startswith("QWEN4_EXP_QSA"):
+                        shape = (num_blocks, 1, kv_cache_spec.num_states, kv_cache_spec.head_size)
+                        for name in cache_layer_names:
+                            kv_caches[name] = torch.empty(shape, dtype=kv_cache_spec.dtype, device=self.device)
+                        continue
                     if not issubclass(backend, AscendAttentionBackend310):
                         raise TypeError(f"310P selected unexpected attention backend {backend}.")
                     blocks_per_kv_block = kv_cache_spec.block_size // kernel_block_size
@@ -1398,9 +1423,13 @@ class NPUModelRunner310V2(NPUModelRunner):
             sampler_output = self.sampler(logits, input_batch)
             can_sample_np = input_batch.seq_lens_np[: input_batch.num_reqs] >= input_batch.prefill_len_np
             self._sampled_tokens_cpu = None
-            # Penalties and bad words read host history. MTP also uses it
-            # to prepare the next draft, including steps with no drafts.
-            if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
+            # PLE and MTP consume accepted host tokens even on steps that
+            # do not carry drafts or use history-dependent sampling.
+            if (
+                self.speculator is not None
+                or getattr(self.model_state, "uses_ngram_embedding", False) is True
+                or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)
+            ):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
             np.copyto(
