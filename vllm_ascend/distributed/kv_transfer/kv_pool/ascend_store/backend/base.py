@@ -121,6 +121,10 @@ class Backend(ABC):
         """Release backend resources after all store operations have stopped."""
         return None
 
+    def release_for_recovery(self) -> None:
+        """Release backend resources before an in-place worker recovery."""
+        self.close()
+
     def ensure_initialized(self) -> None:
         """Initialize the store if this backend supports lazy initialization."""
         return None
