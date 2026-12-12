@@ -8,10 +8,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from vllm.triton_utils import triton
 from vllm.v1.hisparse.runtime import HiSparseRuntime, PagedCacheView
 
 from vllm_ascend.attention import sfa_hisparse
 from vllm_ascend.attention.sfa_hisparse import build_hisparse_prefill_staging_plan
+from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 from vllm_ascend.hisparse.cache_ops import (
     HiSparseNPUOps,
@@ -97,6 +99,41 @@ def test_resident_prefill_plan_shared_layers(resident_block_size, host_pages, mo
     finally:
         torch.npu.synchronize()
         host._hisparse_registration.close()
+
+
+def test_prefill_gather_reuses_one_compiled_variant(monkeypatch):
+    if not torch.npu.is_available() or not torch.npu.get_device_name(0).startswith("Ascend950"):
+        pytest.skip("HiSparse mapped-host staging currently targets Ascend 950")
+    torch.npu.set_device(0)
+    device = "npu:0"
+
+    # Use an independent JIT cache while exercising the production launcher.
+    original = cache_ops.gather_rows_kernel
+    kernel = triton.jit(original.fn, do_not_specialize=original.do_not_specialize)
+    monkeypatch.setattr(cache_ops, "gather_rows_kernel", kernel)
+
+    block_size, row_width = 128, 576
+    host = allocate_mapped_host((block_size, row_width), torch.bfloat16)
+    registration = host._hisparse_registration
+    try:
+        host.copy_(torch.arange(block_size, dtype=torch.bfloat16)[:, None].expand_as(host))
+        ops = HiSparseNPUOps(registration)
+        # Change width across an alignment boundary, then change capacity alone.
+        for plan_width, blocks in ((16, 1), (17, 1), (17, 2)):
+            hot = torch.empty((blocks, block_size, row_width), dtype=host.dtype, device=device)
+            rows = 2 * plan_width
+            source = torch.arange(rows - 1, -1, -1, dtype=torch.int32, device=device).view(2, plan_width)
+            start = blocks * block_size - rows
+            destination = torch.arange(start, start + rows, dtype=torch.int32, device=device).view(2, plan_width)
+            mask = torch.ones_like(source)
+            ops.hisparse_gather_plan(host, hot, source, destination, mask)
+
+            expected = host[:rows].flip(0)
+            torch.testing.assert_close(hot.flatten(0, 1)[start:].cpu(), expected, rtol=0, atol=0)
+            assert sum(len(entry[0]) for entry in kernel.device_caches.values()) == 1
+    finally:
+        torch.npu.synchronize()
+        registration.close()
 
 
 def test_prefill_singleton_column_mapping_tracks_current_residency():
