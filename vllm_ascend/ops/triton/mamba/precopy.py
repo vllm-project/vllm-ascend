@@ -5,6 +5,99 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
+def _copy_ds_conv_state(
+    src_block_addr,
+    dst_addr,
+    dim_rows,
+    row_stride,
+    bias_bytes,
+    per_row_bytes,
+    COPY_BLOCK_SIZE: tl.constexpr,
+):
+    """Vectorized DS-layout conv state copy ([dim_rows, conv_width]).
+
+    Fast paths coalesce 12K+ row copies into 8 KiB contiguous MTE bursts:
+    1) Zero-bias full block copy (bias_bytes == 0 and per_row_bytes == row_stride).
+    2) Contiguous 4xBF16/FP16 DS shift (row_stride == 8, 2-byte aligned bias/len),
+       matching GLM-5.3-Flash / KDA / Mamba2 d_conv=4 with bitwise lane masking.
+    3) General 2D [64, 16] tiled byte copy for arbitrary strides/widths.
+    """
+    dim_rows_i32 = dim_rows.to(tl.int32)
+    row_stride_i32 = row_stride.to(tl.int32)
+    per_row_i32 = per_row_bytes.to(tl.int32)
+    bias_i32 = bias_bytes.to(tl.int32)
+
+    is_fast_full = (bias_i32 == 0) & (per_row_i32 == row_stride_i32)
+    is_fast_u16_4 = (
+        (row_stride_i32 == 8)
+        & (bias_i32 >= 0)
+        & ((bias_i32 & 1) == 0)
+        & ((per_row_i32 & 1) == 0)
+        & (per_row_i32 > 0)
+        & (bias_i32 + per_row_i32 <= 8)
+        & (((src_block_addr | dst_addr) & 1) == 0)
+    )
+
+    if is_fast_full:
+        total_bytes = dim_rows.to(tl.int64) * row_stride.to(tl.int64)
+        offsets = tl.arange(0, COPY_BLOCK_SIZE)
+        if ((src_block_addr | dst_addr) & 7) == 0:
+            total_u64 = total_bytes // 8
+            src_u64 = src_block_addr.to(tl.pointer_type(tl.uint64))
+            dst_u64 = dst_addr.to(tl.pointer_type(tl.uint64))
+            for off in range(0, total_u64, COPY_BLOCK_SIZE):
+                mask = (off + offsets) < total_u64
+                tl.store(dst_u64 + off + offsets, tl.load(src_u64 + off + offsets, mask=mask), mask=mask)
+            tail_start = total_u64 * 8
+            tail_offs = tl.arange(0, 8)
+            tail_mask = tail_offs < (total_bytes - tail_start)
+            src_tail = (src_block_addr + tail_start).to(tl.pointer_type(tl.uint8))
+            dst_tail = (dst_addr + tail_start).to(tl.pointer_type(tl.uint8))
+            tl.store(dst_tail + tail_offs, tl.load(src_tail + tail_offs, mask=tail_mask), mask=tail_mask)
+        else:
+            src_u8 = src_block_addr.to(tl.pointer_type(tl.uint8))
+            dst_u8 = dst_addr.to(tl.pointer_type(tl.uint8))
+            for off in range(0, total_bytes, COPY_BLOCK_SIZE):
+                mask = (off + offsets) < total_bytes
+                tl.store(dst_u8 + off + offsets, tl.load(src_u8 + off + offsets, mask=mask), mask=mask)
+    elif is_fast_u16_4:
+        TILE_U16: tl.constexpr = 4096
+        total_u16 = dim_rows_i32 * 4
+        bias_u16 = bias_i32 >> 1
+        keep_u16 = per_row_i32 >> 1
+        src_u16 = src_block_addr.to(tl.pointer_type(tl.uint16))
+        dst_u16 = dst_addr.to(tl.pointer_type(tl.uint16))
+        lane = tl.arange(0, TILE_U16)
+        keep_mask = (lane & 3) < keep_u16
+        # Blend unchanged tail lanes in registers so both load and store keep
+        # a contiguous prefix mask (in_dst) for 8 KiB MTE bursts on Ascend.
+        for base in range(0, total_u16, TILE_U16):
+            idx = base + lane
+            in_dst = idx < total_u16
+            src_idx = idx + bias_u16
+            s_val = tl.load(src_u16 + src_idx, mask=src_idx < total_u16, other=0)
+            d_val = tl.load(dst_u16 + idx, mask=in_dst, other=0)
+            tl.store(dst_u16 + idx, tl.where(keep_mask, s_val, d_val), mask=in_dst)
+    else:
+        DS_ROW_TILE: tl.constexpr = 64
+        DS_COL_TILE: tl.constexpr = 16
+        src_u8 = (src_block_addr + bias_bytes).to(tl.pointer_type(tl.uint8))
+        dst_u8 = dst_addr.to(tl.pointer_type(tl.uint8))
+        row_offs = tl.arange(0, DS_ROW_TILE)
+        col_offs = tl.arange(0, DS_COL_TILE)
+        for row_base in range(0, dim_rows_i32, DS_ROW_TILE):
+            r = row_base + row_offs
+            r_mask = r < dim_rows_i32
+            r_byte_base = r[:, None] * row_stride_i32
+            for col_base in range(0, per_row_i32, DS_COL_TILE):
+                c = col_base + col_offs
+                mask_2d = r_mask[:, None] & (c[None, :] < per_row_i32)
+                off_2d = r_byte_base + c[None, :]
+                data = tl.load(src_u8 + off_2d, mask=mask_2d)
+                tl.store(dst_u8 + off_2d, data, mask=mask_2d)
+
+
+@triton.jit
 def _copy_mamba_state_block(
     state_idx,
     bt_row_idx,
@@ -56,15 +149,15 @@ def _copy_mamba_state_block(
         per_row_bytes = (conv_width - token_bias).to(tl.int64) * state_elem_size
         bias_bytes = token_bias.to(tl.int64) * state_elem_size
         src_block_addr = state_base_addr + src_block_id * state_block_stride
-        offsets = tl.arange(0, COPY_BLOCK_SIZE)
-
-        for row in range(0, dim_rows):
-            row_src = (src_block_addr + row * row_stride + bias_bytes).to(tl.pointer_type(tl.uint8))
-            row_dst = (dst_addr + row * row_stride).to(tl.pointer_type(tl.uint8))
-            for offset in range(0, per_row_bytes, COPY_BLOCK_SIZE):
-                mask = offset + offsets < per_row_bytes
-                data = tl.load(row_src + offset + offsets, mask=mask)
-                tl.store(row_dst + offset + offsets, data, mask=mask)
+        _copy_ds_conv_state(
+            src_block_addr,
+            dst_addr,
+            dim_rows,
+            row_stride,
+            bias_bytes,
+            per_row_bytes,
+            COPY_BLOCK_SIZE,
+        )
         return
 
     if is_conv_state:

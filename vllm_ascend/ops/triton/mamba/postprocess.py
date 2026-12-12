@@ -4,6 +4,8 @@
 
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.mamba.precopy import _copy_ds_conv_state
+
 
 @triton.jit
 def _copy_temporal_state(
@@ -231,17 +233,20 @@ def postprocess_mamba_fused_kernel(
 
     offsets = tl.arange(0, COPY_BLOCK_SIZE)
     if CONV_STATE_DIM_FIRST and is_conv_state:
-        if tile_idx > 0:
-            return
-        dim_row_count = tl.load(state_dim_row_count_ptr + state_idx)
-        dim_row_stride = tl.load(state_dim_row_stride_ptr + state_idx)
-        for row in range(dim_row_count):
-            row_src = (src_addr + row * dim_row_stride).to(tl.pointer_type(tl.uint8))
-            row_dst = (dst_addr + row * dim_row_stride).to(tl.pointer_type(tl.uint8))
-            for i in range(0, copy_size, COPY_BLOCK_SIZE):
-                mask = (i + offsets) < copy_size
-                data = tl.load(row_src + i + offsets, mask=mask)
-                tl.store(row_dst + i + offsets, data, mask=mask)
+        if tile_idx == 0:
+            dim_row_count = tl.load(state_dim_row_count_ptr + state_idx)
+            dim_row_stride = tl.load(state_dim_row_stride_ptr + state_idx)
+            src_block_addr = state_base_addr + src_block_id * state_block_stride
+            bias_bytes = accept_token_bias.to(tl.int64) * state_elem_size
+            _copy_ds_conv_state(
+                src_block_addr,
+                dst_addr,
+                dim_row_count,
+                dim_row_stride,
+                bias_bytes,
+                copy_size,
+                COPY_BLOCK_SIZE,
+            )
     else:
         # SD conv (single CTA) / temporal (tiled across TEMPORAL_TILES).
         src_ptr = src_addr.to(tl.pointer_type(tl.uint8))
