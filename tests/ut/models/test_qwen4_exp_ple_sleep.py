@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm import envs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
@@ -59,6 +60,7 @@ def _make_textgr_down_projection(use_combine):
 
 @pytest.mark.parametrize("use_combine", [True, False])
 def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch, use_combine):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     seen: dict[str, Any] = {}
 
     def fake_op(hidden, w_down, w_up, *, w_gate, gamma, **_kwargs):
@@ -122,13 +124,15 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-def test_textgr_disabled_preserves_nz_conversion():
+@pytest.mark.parametrize(("per_branch_norm", "batch_invariant"), [(False, False), (True, True)])
+def test_textgr_disabled_preserves_nz_conversion(monkeypatch, per_branch_norm, batch_invariant):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_invariant)
     down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
-        self.config = SimpleNamespace(hc_per_branch_norm=False, hc_lowrank=4, rms_norm_eps=1e-6)
+        self.config = SimpleNamespace(hc_per_branch_norm=per_branch_norm, hc_lowrank=4, rms_norm_eps=1e-6)
         self.use_combine = True
         self.pad_size = 10
         self.input_mix_weight_down_block_inject = down

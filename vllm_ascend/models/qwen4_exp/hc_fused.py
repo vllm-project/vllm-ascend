@@ -4,12 +4,13 @@
 
 Requires the matching CANN TextGatedResidual package and Torch extension. Keep
 checkpoint names/layouts inherited from upstream; only replace HC execution.
-Injection tensors in this class are final weights, unlike upstream logits.
+The fused path returns final injection weights. The upstream path returns logits.
 """
 
 from functools import wraps
 
 import torch
+from vllm import envs
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
@@ -48,7 +49,8 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        # Regrouping prefill requests can change rounding in the fused kernel.
+        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True)) and not envs.VLLM_BATCH_INVARIANT
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
