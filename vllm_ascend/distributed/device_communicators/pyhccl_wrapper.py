@@ -59,6 +59,9 @@ class hcclDataTypeEnum:
     hcclFloat64 = 10
     hcclBfloat16 = 11
     hcclInt128 = 12
+    hcclFloat8E4M3 = 15
+    hcclFloat8E5M2 = 16
+    hcclFloat8E8M0 = 17
 
     @classmethod
     def from_torch(cls, dtype: torch.dtype) -> int:
@@ -78,6 +81,12 @@ class hcclDataTypeEnum:
             return cls.hcclFloat64
         if dtype == torch.bfloat16:
             return cls.hcclBfloat16
+        if dtype == torch.float8_e4m3fn:
+            return cls.hcclFloat8E4M3
+        if dtype == torch.float8_e5m2:
+            return cls.hcclFloat8E5M2
+        if dtype == torch.float8_e8m0fnu:
+            return cls.hcclFloat8E8M0
         raise ValueError(f"Unsupported dtype: {dtype}")
 
 
