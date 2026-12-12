@@ -2227,24 +2227,13 @@ For common environment, installation, and general parameter issues, please refer
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
 
-- **Q: How should I set `--gpu-memory-utilization`?**
+- **Q: What should I do if I get an out-of-memory (OOM) error during prefill?**
 
-  A: When the attention backend's workspace requirement is unknown, use 15% of
-  total device memory as an initial trial margin on both GPUs and NPUs. This
-  percentage helps choose a starting point; determine the final margin from the
-  actual backend's peak memory usage under the heaviest requests.
-
-  **First trial:** On an exclusive device with nearly all memory free before
-  startup, start with `--gpu-memory-utilization 0.85`. If memory is already in
-  use, start with `free memory before startup / total memory - 0.15`; for
-  multiple devices, use the lowest result. For example, with 10% already used,
-  start at `0.75`.
-
-  **Then tune:** From a cold start, run the heaviest real attention batch at the
-  intended sequence lengths and concurrency, and measure peak memory usage.
-  Increase the setting gradually only if the measured peak leaves headroom
-  and the workload needs more KV cache capacity. Repeat the cold-start test
-  after each adjustment.
+  A: Start by reserving about 15% of device memory. On an otherwise idle
+  device, try `--gpu-memory-utilization 0.85`. If the error persists, reduce
+  `--max-num-batched-tokens`. Once the workload runs reliably, gradually
+  increase `--gpu-memory-utilization` only if you need more KV cache.
+  Retest with your heaviest workload after each change.
 
 ### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
 
