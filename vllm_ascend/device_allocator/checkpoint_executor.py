@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Single-node TP sleep for drivers that cannot checkpoint a live NPU context."""
+"""Single-node DP/TP sleep for drivers that cannot checkpoint a live NPU context."""
 
 import ctypes
 import hashlib
@@ -12,6 +12,7 @@ from copy import copy
 from pathlib import Path
 
 import torch
+from vllm.distributed.utils import create_tcp_store, get_cached_tcp_store_client
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.executor.abstract import SLEEP_TAGS, Executor
@@ -35,20 +36,18 @@ class _HBMInfo(ctypes.Structure):
 class _HBMMonitor:
     """Read DCMI from the engine without opening an NPU runtime context."""
 
-    def __init__(self, world_size: int):
+    def __init__(self, device_ids: list[int]):
         self.lib = ctypes.CDLL("libdcmi.so")
         if self.lib.dcmi_init():
             raise RuntimeError("Cannot initialize DCMI for NPU checkpoint")
         self.devices = []
-        for rank in range(world_size):
-            # DCMI logic IDs are container-local, before runtime visibility remapping.
-            logical = current_platform.device_id_to_physical_device_id(rank)
+        for logical in device_ids:
             card, chip = ctypes.c_int(), ctypes.c_int()
             if self.lib.dcmi_get_card_id_device_id_from_logicid(ctypes.byref(card), ctypes.byref(chip), logical):
                 raise RuntimeError(f"Cannot resolve DCMI device {logical}")
             self.devices.append((card.value, chip.value))
         self.idle = self.read()
-        logger.info("Pre-worker HBM usage (MiB): %s", self.idle)
+        logger.info("Pre-worker HBM usage (MiB) for devices %s: %s", device_ids, self.idle)
 
     def read(self):
         result = []
@@ -170,11 +169,19 @@ class NPUCheckpointExecutor(Executor):
             raise ValueError("NPU checkpoint requires sleep mode, rl_config.enabled and sleep_mode_extra_cleanup")
         if (
             pc.nnodes != 1
-            or pc.data_parallel_size != 1
+            or pc.data_parallel_size_local != pc.data_parallel_size
+            or pc.data_parallel_backend != "mp"
+            or pc.data_parallel_external_lb
+            or pc.data_parallel_hybrid_lb
             or pc.world_size != pc.tensor_parallel_size
-            or pc.enable_expert_parallel
+            or pc.enable_eplb
+            or (pc.data_parallel_size == 1 and pc.enable_expert_parallel)
         ):
-            raise ValueError("NPU checkpoint requires single-node tensor parallelism")
+            raise ValueError(
+                "NPU checkpoint requires single-node TP or local multiprocessing DP with internal load balancing"
+            )
+        if pc.data_parallel_size > 1 and self.model_config.is_moe and not pc.enable_expert_parallel:
+            raise ValueError("NPU checkpoint with MoE data parallelism requires --enable-expert-parallel")
         config = self.vllm_config
         if (
             self.lora_config
@@ -190,11 +197,53 @@ class NPUCheckpointExecutor(Executor):
         self._kv_configs = None
         self._callback = None
         self._rebuilding = False
-        self._hbm = _HBMMonitor(pc.world_size)
+        # Match NPUWorker.init_device. EngineCore receives the device shard
+        # before the worker installs its process-local platform mapping.
+        devices = pc.assigned_physical_gpu_ids
+        if devices is None:
+            local_dp = pc.data_parallel_rank_local
+            if local_dp is None:
+                local_dp = pc.data_parallel_index
+            start = local_dp * pc.world_size
+            devices = [current_platform.device_id_to_physical_device_id(start + i) for i in range(pc.world_size)]
+        self._hbm = _HBMMonitor(devices)
+        self._dp_store = None
+        self._worker_store = None
+        self._generation = 0
+        if pc.data_parallel_size > 1 and pc._coord_store_port:
+            # The launcher's coordination store only lives through startup.
+            # Use it once to bootstrap an engine-owned store across DP ranks.
+            host = pc.data_parallel_master_ip
+            startup = get_cached_tcp_store_client(host, pc._coord_store_port)
+            if pc.data_parallel_rank == 0:
+                self._dp_store = create_tcp_store(host, 0, is_master=True, wait_for_workers=False)
+                startup.set("ascend_sleep_port", str(self._dp_store.port).encode())
+            else:
+                port = int(startup.get("ascend_sleep_port"))
+                self._dp_store = create_tcp_store(host, port, is_master=False, wait_for_workers=False)
         self._pool = self._start_pool()
 
-    def _start_pool(self):
+    def _worker_config(self):
         config = self.vllm_config
+        if self._dp_store is None:
+            return config
+        # Each worker world publishes its own world_pg_port. A fresh store
+        # prevents a fast follower from reading the previous world's port.
+        config = copy(config)
+        pc = config.parallel_config = copy(config.parallel_config)
+        self._generation += 1
+        key = f"workers/{self._generation}"
+        if pc.data_parallel_rank == 0:
+            self._worker_store = create_tcp_store(pc.data_parallel_master_ip, 0, is_master=True, wait_for_workers=False)
+            pc._coord_store_port = self._worker_store.port
+            self._dp_store.set(key, str(pc._coord_store_port).encode())
+        else:
+            pc._coord_store_port = int(self._dp_store.get(key))
+        logger.info("DP worker generation %d rendezvous on port %d", self._generation, pc._coord_store_port)
+        return config
+
+    def _start_pool(self):
+        config = self._worker_config()
         if self._snapshot is not None:
             # Build the destination layout without rereading the checkpoint.
             # Keep the original loader for initial startup and level 2.
@@ -251,6 +300,7 @@ class NPUCheckpointExecutor(Executor):
         self._pool.collective_rpc(_release_resources)
         self._stop_pool(self._pool)
         self._pool = None
+        self._worker_store = None
         self.sleeping_tags.update(SLEEP_TAGS)
         self._hbm.wait_for_release()
         logger.info("Released NPU workers in %.3f seconds (level %d)", time.monotonic() - start, level)
@@ -325,3 +375,5 @@ class NPUCheckpointExecutor(Executor):
             self._stop_pool(self._pool)
             self._pool = None
         self._clear_snapshot()
+        self._worker_store = None
+        self._dp_store = None
