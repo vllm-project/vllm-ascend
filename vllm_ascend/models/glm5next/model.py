@@ -418,6 +418,7 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        post_norm: RMSNorm | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -448,6 +449,14 @@ class Glm5NextDecoderLayer(nn.Module):
                 hidden_states = self.mlp(hidden_states)
             if self.is_mtp_layer:
                 if mtp_sequence_parallel:
+                    if post_norm is not None:
+                        # RMSNorm is token-wise and commutes with SP all-gather:
+                        # fuse residual add + norm on the local shard to halve
+                        # all-gather volume ([S, 2H] -> [S, H]) and cut norm
+                        # compute by TP.
+                        hidden_states, _ = post_norm(hidden_states, residual=residual)
+                        hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
+                        return hidden_states, None, None, None
                     # Restore MTP's full-token output contract, gathering both
                     # inputs to shared_head's fused add + RMSNorm together.
                     combined_states = torch.cat([hidden_states, residual], dim=-1)
