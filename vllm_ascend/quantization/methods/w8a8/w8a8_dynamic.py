@@ -28,6 +28,7 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -528,17 +529,30 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
                     bias=mlp_compute_input.swiglu_beta,
                 )
                 hidden_states, swiglu_out_scale = self.apply_act_quant(mlp_compute_input, hidden_states)
-            elif HAS_TRITON:
-                from vllm_ascend.ops.triton.activation.swiglu_quant import swiglu_quant
-
-                hidden_states, swiglu_out_scale = swiglu_quant(
-                    hidden_states,
-                    group_list=mlp_compute_input.group_list,
-                    group_list_type=mlp_compute_input.group_list_type,
-                )
             else:
-                hidden_states = torch_npu.npu_swiglu(hidden_states)
-                hidden_states, swiglu_out_scale = torch_npu.npu_dynamic_quant(hidden_states)
+                swiglu_limit = float(mlp_compute_input.swiglu_limit or 0.0)
+                swiglu_alpha = 1.0 if mlp_compute_input.swiglu_alpha is None else float(mlp_compute_input.swiglu_alpha)
+                swiglu_beta = 0.0 if mlp_compute_input.swiglu_beta is None else float(mlp_compute_input.swiglu_beta)
+                if HAS_TRITON and swiglu_alpha == 1.0 and swiglu_beta == 0.0:
+                    from vllm_ascend.ops.triton.activation.swiglu_quant import swiglu_quant
+
+                    hidden_states, swiglu_out_scale = swiglu_quant(
+                        hidden_states,
+                        group_list=mlp_compute_input.group_list,
+                        group_list_type=mlp_compute_input.group_list_type,
+                        swiglu_limit=swiglu_limit,
+                    )
+                else:
+                    if swiglu_limit > 0.0:
+                        hidden_states = DeviceOperator.clipped_swiglu(
+                            hidden_states,
+                            swiglu_limit=swiglu_limit,
+                            swiglu_alpha=swiglu_alpha,
+                            swiglu_beta=swiglu_beta,
+                        )
+                    else:
+                        hidden_states = torch_npu.npu_swiglu(hidden_states)
+                    hidden_states, swiglu_out_scale = torch_npu.npu_dynamic_quant(hidden_states)
 
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states, swiglu_out_scale
