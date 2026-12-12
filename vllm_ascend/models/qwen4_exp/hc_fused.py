@@ -11,6 +11,7 @@ from functools import wraps
 
 import torch
 from vllm.logger import logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
@@ -41,6 +42,33 @@ def _adapt_hc_output_padding(projection: MergedColumnParallelLinear, padding_siz
     weight.weight_loader = load_with_output_padding
 
 
+_HC_PROJECTION_ATTRS = frozenset(
+    {
+        "input_mix_weight_down_block_inject",
+        "input_mix_weight_down",
+        "input_mix_weight_up",
+    }
+)
+
+
+class _TextGRChainState:
+    """Keep all AscendTextGatedResidual stages in one model on a single injection ABI.
+
+    TextGatedResidual emits post-sigmoid final weights consumed by ``combine_final``,
+    whereas ``super()`` emits raw logits consumed by ``hc_combine`` / ``hc_combine_norm``.
+    If any HC projection in the model is wrapped by LoRA, every stage in the chain
+    must disable TextGatedResidual together to avoid double- or missing-sigmoid drift.
+    """
+
+    def __init__(self, modules: tuple["AscendTextGatedResidual", ...]) -> None:
+        self.modules = modules
+
+    def sync(self) -> None:
+        enabled = all(module._is_local_textgr_eligible() for module in self.modules)
+        for module in self.modules:
+            module._textgr_enabled = enabled
+
+
 class AscendTextGatedResidual(GatedResidual):
     """Preserve upstream weight loading, execute read/mix/inject via ACLNN."""
 
@@ -48,7 +76,9 @@ class AscendTextGatedResidual(GatedResidual):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._textgr_local_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._textgr_enabled = self._textgr_local_enabled
+        self._textgr_chain_state = _TextGRChainState((self,))
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
@@ -57,14 +87,34 @@ class AscendTextGatedResidual(GatedResidual):
             _adapt_hc_output_padding(self.input_mix_weight_down_block_inject, self.pad_size)
         # Must be set before Linear post-load processing; the vendor ABI
         # consumes ND weights, not linear-layer NZ storage.
-        if self._textgr_enabled:
+        if self._textgr_local_enabled:
             down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
             down.skip_weight_nz_conversion = True
             self.input_mix_weight_up.skip_weight_nz_conversion = True
+        self._textgr_chain_state.sync()
+
+    def _has_unwrapped_projections(self) -> bool:
+        down = getattr(
+            self,
+            "input_mix_weight_down_block_inject" if self.use_combine else "input_mix_weight_down",
+            None,
+        )
+        up = getattr(self, "input_mix_weight_up", None)
+        return not isinstance(down, BaseLayerWithLoRA) and not isinstance(up, BaseLayerWithLoRA)
+
+    def _is_local_textgr_eligible(self) -> bool:
+        return getattr(self, "_textgr_local_enabled", True) and self._has_unwrapped_projections()
+
+    def __setattr__(self, name: str, value) -> None:
+        super().__setattr__(name, value)
+        if name in _HC_PROJECTION_ATTRS:
+            chain = self.__dict__.get("_textgr_chain_state")
+            if chain is not None:
+                chain.sync()
 
     def prepare_textgr_weights(self) -> None:
         """Refresh the derived FP32 norm affine after checkpoint loading or reload."""
-        if not getattr(self, "_textgr_enabled", True):
+        if not getattr(self, "_textgr_local_enabled", True):
             return
 
         # Keep the upstream implementation available when the optional CANN
@@ -77,7 +127,8 @@ class AscendTextGatedResidual(GatedResidual):
             registered_op = torch.ops.cann_ops_transformer.text_gated_residual
             del registered_op
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
-            self._textgr_enabled = False
+            self._textgr_local_enabled = False
+            self._textgr_chain_state.sync()
             logger.warning_once(
                 "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
                 exc,
@@ -86,6 +137,7 @@ class AscendTextGatedResidual(GatedResidual):
 
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
+        self._textgr_chain_state.sync()
 
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
@@ -129,7 +181,19 @@ class AscendTextGatedResidual(GatedResidual):
         return combine_final(hidden_states, block_output, injection, self.hc_count)
 
 
+def bind_model_textgr_chain(model: torch.nn.Module) -> None:
+    """Link every AscendTextGatedResidual in ``model`` to a shared ABI state."""
+    modules = tuple(module for module in model.modules() if isinstance(module, AscendTextGatedResidual))
+    if not modules:
+        return
+    chain = _TextGRChainState(modules)
+    for module in modules:
+        module._textgr_chain_state = chain
+    chain.sync()
+
+
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
+    bind_model_textgr_chain(model)
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()

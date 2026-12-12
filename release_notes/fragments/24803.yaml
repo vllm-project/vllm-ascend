@@ -1,0 +1,11 @@
+pr: 24803
+entries:
+  - category: feature
+    text: >-
+      Added Qwen4Exp HyperConnection and model-level LoRA support for text and
+      multimodal checkpoints on Ascend when `--enable-lora` is enabled (off by
+      default): `AscendTextGatedResidual` links layers across the model so
+      wrapping any HC projection with LoRA cleanly falls back to the upstream
+      HyperConnection path, and `lora_skip_prefixes = ["mtp."]` keeps MTP
+      speculative layers unwrapped.
+    model: qwen4-exp
