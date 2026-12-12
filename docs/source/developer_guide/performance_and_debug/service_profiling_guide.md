@@ -29,13 +29,15 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 !!! note
 
-    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer MSProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to the running process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
+    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer MSProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to an NPU worker process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
 
     ```bash
     # Set this before starting the service, so that the process can be attached later.
     export PROFILING_MODE=dynamic
-    # After the service is up, attach msprof to the service process.
-    msprof --dynamic=on --pid=<service_pid> --output=./msprof_profile
+    # After the service is up, attach msprof to an NPU worker process. The PID is the process
+    # that owns the NPU, as listed by npu-smi info; the API server process does not own one,
+    # and a tensor-parallel deployment needs one attach per rank.
+    msprof --dynamic=on --pid=<npu_worker_pid> --output=./msprof_profile
     ```
 
     Then control the collection from the interactive prompt:
@@ -50,7 +52,7 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
     Attach mode collects CANN and NPU layer data. It does not produce the PyTorch operator data or the `*_ascend_pt` output described in [4. Analyze Data](#4-analyze-data) and [5. View Results](#5-view-results); parse the generated `PROF_*` directory with `msprof` instead.
 
-    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, bind the profiling collection threads to CPU cores that the inference threads do not use, for example with `taskset`, so that they no longer compete for the same cores. Automatic binding of the profiling threads is planned for a later release.
+    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, bind the collection threads to CPUs outside the worker CPU pool that `enable_cpu_binding` allocates. Start collection, list the threads of the NPU worker with `ps -T -p <npu_worker_pid>`, and set the affinity of the collection threads with `taskset -pc <cpu_list> <tid>`. Do not use a process-wide `taskset -c` or `taskset -acp`, which move the inference threads as well. Automatic binding of the profiling threads is planned for a later release.
 
 ### 0. Installation and Configuration
 
