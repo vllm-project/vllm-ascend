@@ -7,7 +7,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.spec_decode.adaptive_verification import AdaptiveVerificationManager
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -280,34 +279,6 @@ def initialize_kv_cache(
                 )
             self.aux_output_connector.initialize_output_storage(kv_cache_config)
 
-
-def refill_draft_budget(self, batch_desc, dp_sync_state, num_tokens, *, decode_graph_eligible):
-    # vLLM #72602 stores batch arrays, but its DP refill still calls dict.values().
-    batch_budget = self._batch_budget
-    if (
-        batch_budget is None
-        or dp_sync_state is None
-        or not decode_graph_eligible
-        or batch_desc.cg_mode != CUDAGraphMode.FULL
-        or batch_desc.max_query_len is None
-        or num_tokens >= batch_desc.num_tokens
-    ):
-        return num_tokens
-    drafts, non_drafts, budget = batch_budget
-    num_non_draft_tokens = int(non_drafts.sum())
-    budget_limit = min(
-        int(drafts.sum()),
-        self._max_total_logits - len(drafts) * self.num_bonus_tokens,
-        batch_desc.num_tokens - num_non_draft_tokens,
-    )
-    if budget_limit > budget:
-        self._batch_budget = (drafts, non_drafts, budget_limit)
-        budget = budget_limit
-    return num_non_draft_tokens + budget
-
-
-if not vllm_version_is("0.34.0"):
-    AdaptiveVerificationManager.refill_draft_budget = refill_draft_budget
 
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 
