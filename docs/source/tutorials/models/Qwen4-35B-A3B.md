@@ -926,3 +926,30 @@ For common environment, installation, and parameter issues, refer to the [Public
 ### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### Minimal LoRA Hot-Update Smoke (Language-Model-Only) {: #qwen4-minimal-lora-smoke }
+
+This records only a minimal smoke on the dedicated A2 image (`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`, Atlas A2 910B3, 2 NPUs). It does not mean full Qwen4 LoRA support is ready; see the LoRA RFC #24816 for the remaining blockers (HyperConnection / TextGatedResidual, MTP, EP + LoRA, ACLGraph FULL).
+
+1. Train a short PEFT LoRA adapter (rank 8, `lora_alpha` 16) with `target_modules = [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]`. The smoke finished with loss 5.76762 and 320 LoRA parameter tensors.
+2. Serve the base checkpoint with the adapter registered:
+
+```bash
+vllm serve <Qwen4-35B-A3B> \
+  --served-model-name qwen4-35b-a3b \
+  --tensor-parallel-size 2 --dtype bfloat16 \
+  --max-model-len 4096 --language-model-only --trust-remote-code \
+  --enable-lora --max-loras 1 --max-lora-rank 8 \
+  --lora-modules qwen4-smoke-lora=<adapter_dir>
+```
+
+3. Check `/v1/models`: it lists both `qwen4-35b-a3b` and `qwen4-smoke-lora`. A completion request with `"model": "qwen4-smoke-lora"` returned normally (`finish_reason=stop`).
+
+**Coverage caveat:** Qwen4-35B-A3B interleaves Gated DeltaNet (GDN) layers (`layers.i.linear_attn`) with full-attention layers (`layers.i.self_attn`); in this checkpoint 30 of 40 decoder layers are GDN. The common `target_modules` suffixes above only match `self_attn.{q,k,v,o}_proj` and `mlp.shared_expert.{gate,up,down}_proj`. In the smoke, 0 of the 240 `linear_attn` modules received a LoRA tensor, because the GDN projections are named `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b` and `out_proj`. If you intend to adapt the GDN layers, inspect `named_modules()` and add those names explicitly. A GDN-inclusive adapter has not been validated on Ascend here, and narrow GDN projections can hit LoRA kernel alignment limits (see #24816).
+
+The two configurations can be read as tiers:
+
+| Tier | `target_modules` | What it adapts |
+| --- | --- | --- |
+| 1 (low memory) | `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj` | full-attention and shared-expert projections only; this is the smoke above (320 tensors, 0 of 240 `linear_attn`) |
+| 2 (GDN included) | tier 1 plus `in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj` | also the GDN / linear-attention projections; not validated on Ascend here |
