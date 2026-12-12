@@ -29,6 +29,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.logger import logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+    from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
     from vllm_ascend.worker.v2.kvpp import KVPPRuntime
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
 
@@ -87,6 +89,7 @@ class AscendModelState(DefaultModelState):
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
+    center_expert_pool: "CenterExpertPool | None" = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
     attn_metadata: dict[str, Any]
@@ -114,7 +117,8 @@ class AscendModelState(DefaultModelState):
         self._offload_live_req_ids: Collection[str] = ()
         self._offload_draft_attn_groups: list[list[AttentionGroup]] = []
         self._offload_draft_layer_names: set[str] = set()
-        sparse_cfg = get_ascend_config().sparse_kv_offload_config
+        ascend_config = get_ascend_config()
+        sparse_cfg = ascend_config.sparse_kv_offload_config
         if sparse_cfg.enabled:
             self._offload_request_identity = RequestIdentityRegistry(
                 on_wrap=lambda: reset_sparse_kv_offload_request_owners(self.vllm_config)
@@ -148,6 +152,33 @@ class AscendModelState(DefaultModelState):
                 )
                 self._offload_request_states = CopySfaRequestStates()
         self._initialize_decoder_replay()
+        if ascend_config.expert_pool_config.enabled:
+            from vllm_ascend.worker.v2.center_expert_pool import CenterExpertPool
+
+            parallel = vllm_config.parallel_config
+            spec = vllm_config.speculative_config
+            if (
+                self.num_new_sampled_tokens_per_step != 1
+                or getattr(spec, "prefill_context_kv_only", False)
+                or parallel.prefill_context_parallel_size > 1
+                or parallel.decode_context_parallel_size > 1
+                or parallel.enable_dbo
+                or ascend_config.expert_offload_config.enabled
+                or ascend_config.enable_force_eplb
+            ):
+                logger.info("Expert pooling is inactive for this verification or expert-placement configuration")
+            else:
+                pool = CenterExpertPool(
+                    ascend_config.expert_pool_config,
+                    device,
+                    self.max_num_tokens,
+                    vllm_config.num_speculative_tokens + self.num_new_sampled_tokens_per_step,
+                    parallel.tensor_parallel_size,
+                )
+                count = pool.bind(model)
+                if count:
+                    self.center_expert_pool = pool
+                logger.info("Expert pooling attached to %d compatible target routers", count)
 
     def _initialize_decoder_replay(self) -> None:
         self.decoder_replay: AscendDecoderReplayLayers | None = getattr(self.model, "decoder_replay_layers", None)
@@ -476,6 +507,12 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+        pool = self.center_expert_pool
+        if pool is not None:
+            if self.kvpp_is_dummy_run or input_batch.is_dummy:
+                pool.clear()
+            else:
+                pool.prepare(input_batch)
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:

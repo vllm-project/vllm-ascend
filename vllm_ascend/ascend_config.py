@@ -34,7 +34,11 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
@@ -647,6 +651,21 @@ class ExpertOffloadConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class ExpertPoolConfig:
+    """Opt-in expert pooling for resident speculative target routing."""
+
+    enabled: bool = False
+    protected_positions: int = Field(default=1, ge=1)
+    suffix_experts: int = Field(default=1, ge=0)
+
+    def validate_runtime(self, vc: VllmConfig) -> None:
+        if vc.model_config is None or not vc.model_config.is_moe:
+            raise ValueError("expert_pool_config requires a MoE target model")
+        if not vc.num_speculative_tokens:
+            raise ValueError("expert_pool_config requires speculative decoding")
+
+
 @config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
@@ -893,6 +912,7 @@ class AscendConfig:
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
+    expert_pool_config: ExpertPoolConfig = dataclasses.field(default_factory=ExpertPoolConfig)
 
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
@@ -1241,6 +1261,8 @@ class AscendConfig:
 
         # mix_placement mutex
         self._check_mix_placement()
+        if self.expert_pool_config.enabled:
+            self.expert_pool_config.validate_runtime(vc)
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
