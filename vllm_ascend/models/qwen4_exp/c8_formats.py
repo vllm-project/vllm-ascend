@@ -14,6 +14,7 @@ from typing import Any, Final
 import torch
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.core.kv_cache_interface import KVCacheComponentLayout, KVCacheComponentLayoutProvider
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 
 INT8_C8_QSA_QUANT_TYPE: Final = "QK_INT8_DYNAMIC_V_INT8_PER_CHANNEL"
@@ -38,11 +39,30 @@ class QSAIndexerFormat(str, Enum):
 
 
 @dataclass(frozen=True)
-class QSAMXFP8Spec(FullAttentionSpec):
+class QSAMXFP8Spec(FullAttentionSpec, KVCacheComponentLayoutProvider):
     """QSA FP8 E4M3 payload with separately budgeted contiguous E8M0 scales (A5)."""
 
     # The layerwise allocator exposes one window and cannot address the separate scale banks.
     supports_layerwise_reuse = False
+
+    def get_kv_cache_component_layouts(self, kv_cache_layout: Any) -> tuple[KVCacheComponentLayout, ...]:
+        # Import lazily because the allocator imports this spec.
+        from vllm_ascend.models.qwen4_exp.cache_config import use_hnd_kv_cache_layout
+        from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP8_GROUP_SIZE
+
+        hnd = use_hnd_kv_cache_layout(kv_cache_layout)
+
+        def component(rows: int, width: int, dtype: torch.dtype) -> KVCacheComponentLayout:
+            axes = (self.num_kv_heads, rows) if hnd else (rows, self.num_kv_heads)
+            return KVCacheComponentLayout((*axes, width), dtype, 0 if hnd else 1)
+
+        # V scales store two groups per page and paired E8M0 slots per channel.
+        return (
+            component(GBSA_PAGE_SIZE, self.head_size, self.dtype),
+            component(GBSA_PAGE_SIZE, self.head_size, self.dtype),
+            component(GBSA_PAGE_SIZE, self.head_size // MXFP8_GROUP_SIZE, torch.uint8),
+            component(2, self.head_size * 2, torch.uint8),
+        )
 
 
 def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheFormat:

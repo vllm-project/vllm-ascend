@@ -362,6 +362,23 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         return cdiv(max_model_len, self.block_size) * self.page_size_bytes
 
 
+@dataclass(frozen=True)
+class KVCacheComponentLayout:
+    """Physical layout within one kernel page, excluding the page axis."""
+
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    head_axis: int
+
+
+class KVCacheComponentLayoutProvider(ABC):
+    """Opt-in contract for specs with independently addressed cache components."""
+
+    @abstractmethod
+    def get_kv_cache_component_layouts(self, kv_cache_layout: Any) -> tuple[KVCacheComponentLayout, ...]:
+        """Describe components in the same order as the bound cache views."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""

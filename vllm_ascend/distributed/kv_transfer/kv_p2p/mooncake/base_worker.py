@@ -37,7 +37,12 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendSFAIndexerCacheSpec,
+    KVCacheComponentLayout,
+    KVCacheComponentLayoutProvider,
+    is_circular_kv_cache_spec,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -490,7 +495,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
 
     @staticmethod
-    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
+    def _get_transfer_block_shape(
+        spec: KVCacheSpec, cache: torch.Tensor, layout: KVCacheComponentLayout | None = None
+    ) -> tuple[int, ...]:
         """Describe single-head NHD as byte-equivalent HND without changing the cache."""
         shape = tuple(cache.shape[1:])
         if (
@@ -501,6 +508,20 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape
 
         heads = spec.num_kv_heads
+        if layout is not None:
+            if shape != layout.shape or cache.dtype != layout.dtype:
+                raise ValueError(f"MooncakeConnector expected {layout}, got {shape} with dtype {cache.dtype}.")
+            if layout.head_axis not in (0, 1) or len(shape) < 2 or shape[layout.head_axis] != heads:
+                raise ValueError(f"Invalid KV head axis for {layout} with {heads} KV heads.")
+            # Pages may be separated by padding or interleaved K/V storage.
+            if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):
+                raise ValueError("MooncakeConnector requires contiguous, non-overlapping KV pages.")
+            if layout.head_axis == 0:
+                return shape
+            if heads != 1:
+                raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
+            return (1, shape[0], *shape[2:])
+
         if len(shape) > 3:
             # Packed/blocked HND caches (for example C8-MXFP PA_NZ K/V and
             # E8M0 scale caches) keep the KV-head axis first while splitting
@@ -663,10 +684,25 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     block_shapes.append(block_shape)
                     block_size_scales.append(block_size_scale)
                 else:
-                    for cache in caches:
+                    layouts = None
+                    if isinstance(spec, KVCacheComponentLayoutProvider):
+                        layouts = spec.get_kv_cache_component_layouts(
+                            getattr(self.kv_cache_config, "kv_cache_layout", None)
+                        )
+                        if len(layouts) != len(caches):
+                            raise ValueError(f"{layer_name}: expected {len(layouts)} KV components, got {len(caches)}.")
+                        # The pull worker computes one set of page IDs for all components.
+                        pages = caches[0].shape[0]
+                        if not pages or pages % self.num_blocks or any(cache.shape[0] != pages for cache in caches):
+                            raise ValueError(
+                                f"{layer_name}: KV components must have the same positive page count "
+                                f"divisible by {self.num_blocks} manager blocks."
+                            )
+                    for index, cache in enumerate(caches):
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache)
+                        layout = layouts[index] if layouts is not None else None
+                        block_shape = self._get_transfer_block_shape(spec, cache, layout)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
