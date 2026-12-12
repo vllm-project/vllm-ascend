@@ -21,6 +21,7 @@ import torch
 import zmq
 from vllm import envs
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_socket
 
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -36,6 +37,43 @@ if TYPE_CHECKING:
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 # Count remote DP engine identities, not their individual ranks or layers.
 REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
+
+
+def align_swa_blocks(
+    local_blocks: list[int] | tuple[int, ...],
+    remote_blocks: list[int] | tuple[int, ...],
+    local_origin: int,
+    remote_origin: int,
+    local_page_size: int,
+    remote_page_size: int,
+    local_scale: int,
+    remote_scale: int,
+    start_token: int,
+    end_token: int,
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """Map the shared sliding-window interval to physical blocks on both workers."""
+    block_size, remainder = divmod(local_page_size, local_scale)
+    if remainder or remote_page_size != remote_scale * block_size:
+        raise ValueError("Mooncake SWA requires the same P/D kernel block size")
+    first = max(local_origin * local_scale, remote_origin * remote_scale, start_token // block_size)
+    stop = min(
+        (local_origin + len(local_blocks)) * local_scale,
+        (remote_origin + len(remote_blocks)) * remote_scale,
+        cdiv(end_token, block_size),
+    )
+    count = max(0, stop - first) if start_token < end_token else 0
+
+    def expand(blocks, origin, scale):
+        page, offset = divmod(first, scale)
+        begin = page - origin
+        pages = np.asarray(blocks[begin : begin + cdiv(offset + count, scale)], dtype=np.uint64)
+        return (pages[:, None] * scale + np.arange(scale, dtype=np.uint64)).ravel()[offset : offset + count]
+
+    local = expand(local_blocks, local_origin, local_scale)
+    remote = expand(remote_blocks, remote_origin, remote_scale)
+    # All offsets of logical page zero are padding.
+    resident = (local >= local_scale) & (remote >= remote_scale)
+    return local[resident], remote[resident]
 
 
 def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:

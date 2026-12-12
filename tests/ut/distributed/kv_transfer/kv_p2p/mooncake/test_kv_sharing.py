@@ -18,9 +18,9 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
-from tests.ut.kv_offload.mooncake_v2.helpers import make_kv_cache_tensor
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -76,18 +76,35 @@ def make_gqa_caches(owners: list[str], num_blocks: int, *, fill: bool) -> dict[s
     return {name: [tensor(), tensor()] for name in owners}
 
 
-def make_kv_cache_config(num_blocks: int, spec, caches: Mapping[str, object]) -> KVCacheConfig:
-    """The scheduler's view: owners only, KV-sharing layers appear nowhere."""
+def make_kv_cache_config(
+    num_blocks: int,
+    group_specs: list[KVCacheGroupSpec],
+    caches: Mapping[str, object],
+    *,
+    host_num_blocks: int | None = None,
+) -> KVCacheConfig:
+    """Describe each owner's allocation with the block count for its memory pool."""
+    host_layers = {name for group in group_specs if group.host_resident for name in group.layer_names}
     tensors = []
     for name, cache in caches.items():
         size = sum(view.nbytes for view in as_kv_cache_tensors(cache))
+        host = name in host_layers
+        blocks = host_num_blocks if host else num_blocks
+        assert blocks is not None
         tensors.append(
-            make_kv_cache_tensor(size=size, layers=[name], layer_stride=size, block_stride=size // num_blocks)
+            KVCacheTensor(
+                size=size,
+                layers=[name],
+                layer_stride=size,
+                block_stride=size // blocks,
+                host_resident=host,
+            )
         )
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(caches), kv_cache_spec=spec)],
+        kv_cache_groups=group_specs,
+        hisparse_host_num_blocks=host_num_blocks,
     )
 
 
@@ -127,7 +144,7 @@ def make_worker(
     worker.vllm_config = make_vllm_config(sharing_targets)
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.kv_cache_config = make_kv_cache_config(num_blocks, spec, caches)
+    worker.kv_cache_config = make_kv_cache_config(num_blocks, [KVCacheGroupSpec(list(caches), spec)], caches)
     worker.engine_id, worker.te_rpc_port = engine_id, 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = BLOCK_SIZE, "127.0.0.1", 5000
     worker.xfer_handshake_metadata = None
@@ -197,17 +214,19 @@ def make_consumer_thread(worker: MooncakeBaseConnectorWorker, engine: object) ->
     )
 
 
-def serve_producer_metadata(monkeypatch: pytest.MonkeyPatch, producer: MooncakeBaseConnectorWorker) -> None:
+def serve_producer_metadata(
+    monkeypatch: pytest.MonkeyPatch, *producers: MooncakeBaseConnectorWorker, dcp_size: int = 1
+) -> None:
     """Answer the consumer's metadata request with what the producer publishes."""
     sending = MooncakeSchedulerSendingThread(
         host="127.0.0.1",
         port=6000,
         engine_id="engine-p",
-        metadata={0: producer.xfer_handshake_metadata},
-        tp_size=1,
+        metadata={rank: producer.xfer_handshake_metadata for rank, producer in enumerate(producers)},
+        tp_size=len(producers),
         pp_size=1,
         pcp_size=1,
-        dcp_size=1,
+        dcp_size=dcp_size,
         use_kv_pp=False,
         ready_event=threading.Event(),
     )
@@ -220,6 +239,13 @@ def serve_producer_metadata(monkeypatch: pytest.MonkeyPatch, producer: MooncakeB
 
 PRODUCER_BLOCKS = [5, 2, 6]
 CONSUMER_BLOCKS = [1, 4, 3]
+
+
+def run_pull_request(thread: MooncakePullRecvingThread, request: ReqMeta) -> KVConnectorTransferResults:
+    with thread.executor:
+        thread.add_requests(request.remote_engine_id, {"request-d": request})
+        thread._process_next()
+    return thread.get_and_clear_finished_requests()
 
 
 def pull_one_request(
@@ -243,12 +269,7 @@ def pull_one_request(
         remote_num_prompt_tokens=PROMPT_TOKENS,
         local_full_block_ids=(CONSUMER_BLOCKS,),
     )
-    try:
-        thread.add_requests("engine-p", {"request-d": request})
-        thread._process_next()
-    finally:
-        thread.executor.shutdown(wait=True)
-    results = thread.get_and_clear_finished_requests()
+    results = run_pull_request(thread, request)
     assert results.finished_recving == {"request-d"}
     assert not results.failed_recving
     return engine

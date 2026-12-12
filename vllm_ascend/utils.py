@@ -1595,10 +1595,20 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
-def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_model: bool = False) -> bool:
+def should_skip_allreduce_across_dp_group(
+    vllm_config: VllmConfig, is_draft_model: bool = False, *, includes_draft_vote: bool = False
+) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
-    Skipping is applicable for all dense models and for moe models only on ranks
+    ``is_draft_model`` selects the model whose MoE communication policy is
+    queried: False for the target, True for the drafter. ``includes_draft_vote``
+    indicates whether the DP metadata being reduced carries the upstream
+    ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
+    respectively: the target step decides whether all ranks can skip the
+    subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
+    MC2 capacity selection and decoder replay do not carry it.
+
+    Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
     that act as KV consumers. We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
@@ -1614,6 +1624,18 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
+    # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
+    # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
+    if (
+        includes_draft_vote
+        and vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.draft_model_config is not None
+        and vllm_config.parallel_config.data_parallel_size > 1
+        and vllm_config.parallel_config.enable_expert_parallel
+        and is_drafter_moe_model(vllm_config)
+    ):
+        return False
+
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
         return False
