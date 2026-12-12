@@ -192,6 +192,9 @@ def kimi_context_draft(mla_context_model, monkeypatch):
         3, [1, 3], bias=False, disable_tp=True, params_dtype=torch.bfloat16
     )
     attn.kv_cache = torch.zeros(4, 3, dtype=torch.bfloat16)
+    attn.impl.use_mla_rope = True
+    attn.impl.use_flashmla = False
+    attn.impl._uses_strided_kv_adapter = lambda: False
     attn.impl._cache_requires_prolog_v3_writer = lambda _: False
 
     def write(kv, cos, sin, cache, slots, *, return_bf16_kv):
@@ -273,3 +276,14 @@ def test_kimi_context_preserves_prolog_and_skipped_layers(kimi_context_draft):
     prolog.assert_called_once()
     assert prolog.call_args.args[0] is states
     assert prolog.call_args.args[-1] is slots
+
+
+@pytest.mark.parametrize("route", ["direct", "flashmla", "adapter", "other_target"])
+def test_kimi_only_uses_int64_context_slots_for_direct_writes(kimi_context_draft, route):
+    draft, config, attn = kimi_context_draft
+    attn.impl.use_flashmla = route == "flashmla"
+    attn.impl._uses_strided_kv_adapter = lambda: route == "adapter"
+    if route == "other_target":
+        config.model_config.hf_config.model_type = "other"
+    draft.post_process(config)
+    assert draft.context_slot_dtype == (torch.int64 if route == "direct" else torch.int32)

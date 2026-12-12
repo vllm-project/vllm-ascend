@@ -273,12 +273,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             target_attn_groups,
             **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": kernel_block_sizes}),
         )
-        self._context_slot_mappings = torch.zeros(
-            len(self.draft_kv_cache_group_ids),
-            self.max_num_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
+        # Upstream already provides aligned int64 rows. Keep them for MLA
+        # writers that would otherwise cast the same slots in every layer.
+        if getattr(self.model, "context_slot_dtype", None) is not torch.int64:
+            self._context_slot_mappings = torch.zeros(
+                len(self.draft_kv_cache_group_ids),
+                self.max_num_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            )
         # npu needs attn_backends to update full graph params in run_fullgraph.
         attn_backends: dict[str, type[AttentionBackend]] = {}
         get_layer_names = getattr(self.model, "get_draft_kv_cache_layer_names", None)

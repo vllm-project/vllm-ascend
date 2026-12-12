@@ -485,8 +485,9 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
             align_draft_weights(self, self.model.fc, vllm_config)
         if isinstance(self.model, DFlash2Qwen3MLAModel):
+            is_kimi = vllm_config.model_config.hf_config.model_type == "kimi_k31"
             self.model._project_kv_only = (
-                vllm_config.model_config.hf_config.model_type == "kimi_k31"
+                is_kimi
                 and self.model.quant_config is None
                 and vllm_config.lora_config is None
                 and isinstance(get_offloader(), NoopOffloader)
@@ -494,6 +495,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
                 and not nn.modules.module._global_forward_pre_hooks
                 and all(_can_project_context_kv_only(layer.self_attn) for layer in self.model.layers)
             )
+            # Both the dense RoPE writer and direct PROLOG_V3 take int64
+            # indices. Keep int32 for paths that may scatter from a workspace.
+            direct_writes = is_kimi and all(
+                attn.impl.use_mla_rope and not attn.impl.use_flashmla and not attn.impl._uses_strided_kv_adapter()
+                for attn in (layer.self_attn for layer in self.model.layers)
+            )
+            self.context_slot_dtype = torch.int64 if direct_writes else torch.int32
 
     def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
