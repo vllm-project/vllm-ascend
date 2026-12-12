@@ -3,8 +3,8 @@ import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.sample.min_p import apply_min_p
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.worker.v2.sample.min_p import apply_min_p
 
 
 def torch_min_p_torch(

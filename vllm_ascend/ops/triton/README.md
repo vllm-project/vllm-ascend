@@ -41,9 +41,13 @@ examples and links together.
 | [mamba/precopy.py](mamba/precopy.py) | `triton_kernel_overrides.py` | [mamba_precopy.md](docs/mamba_precopy.md) |
 | [mamba/postprocess.py](mamba/postprocess.py) | `patch/worker/patch_mamba_utils.py` | [mamba_postprocess.md](docs/mamba_postprocess.md) |
 | [metrics/num_nans.py](metrics/num_nans.py) | `triton_kernel_overrides.py` | [num_nans.md](docs/num_nans.md) |
+| [sample/bad_words.py](sample/bad_words.py) | `triton_kernel_overrides.py` | [bad_words.md](docs/bad_words.md) |
 | [sample/categorical_sample.py](sample/categorical_sample.py) | `triton_kernel_overrides.py` | [categorical_sample.md](docs/categorical_sample.md) |
 | [sample/fill_logprob_token_idx.py](sample/fill_logprob_token_idx.py) | `triton_kernel_overrides.py` | [fill_logprob_token_ids.md](docs/fill_logprob_token_ids.md) |
+| [sample/min_p.py](sample/min_p.py) | `triton_kernel_overrides.py` | [min_p.md](docs/min_p.md) |
+| [sample/penalties.py](sample/penalties.py) | `triton_kernel_overrides.py` | [penalties.md](docs/penalties.md), [bincount.md](docs/bincount.md) |
 | [sample/sampling_mask.py](sample/sampling_mask.py) | `triton_kernel_overrides.py` | [sampling_mask.md](docs/sampling_mask.md) |
+| [sample/temperature.py](sample/temperature.py) | `triton_kernel_overrides.py` | [temperature.md](docs/temperature.md) |
 | [sample/thinking_budget.py](sample/thinking_budget.py) | `triton_kernel_overrides.py` | [thinking_budget.md](docs/thinking_budget.md) |
 | [spec_decode/prepare_dflash_inputs.py](spec_decode/prepare_dflash_inputs.py) | `worker/v2/spec_decode/dflash/speculator.py` | [prepare_dflash_inputs.md](docs/prepare_dflash_inputs.md) |
 | [spec_decode/resample.py](spec_decode/resample.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [resample.md](docs/resample.md) |
