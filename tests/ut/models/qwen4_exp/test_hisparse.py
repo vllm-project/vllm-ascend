@@ -44,10 +44,7 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
 
 
 def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse():
-    config = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config={}),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-    )
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config={}))
     builder = AscendQSAMetadataBuilder(SimpleNamespace(block_size=128), ["draft"], config, torch.device("cpu"))
     common = SimpleNamespace(
         num_actual_tokens=8,

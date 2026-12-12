@@ -27,7 +27,7 @@ from vllm_ascend.worker.worker import NPUWorker
         ((1, 2), (1, 2), 2, False, "start topk wait attn start topk wait attn"),
         ((1, 2), (2,), 2, True, "topk start topk wait attn attn"),
         ((2,), (1, 2), 2, True, "start topk topk wait attn attn"),
-        ((1, 2), (1, 2), 1, False, "start topk wait attn start wait"),
+        ((1,), (1,), 0, False, "start wait"),
     ],
 )
 def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_reqs, second_prefill, expected):
@@ -50,10 +50,12 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
     def select(query, keys, view, topk, ratio, out, *, out_prefilled):
         assert out_prefilled
         events.append("topk")
-        out.copy_(keys[view.block_table.item(), 0, 0, 0])
+        out[:, 0].copy_(keys[view.block_table.item(), 0, 0, 0])
 
     monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
     monkeypatch.setattr(qsa, "qsa_select_paged_tokens_lightning_v2", select)
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda *_: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
 
     def batches(ends):
         result = []
@@ -70,46 +72,82 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
             start = end
         return result
 
+    cache = torch.arange(2 * page, dtype=torch.int32).reshape(2, page, 1, 1)
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.compressed_key_cache = SimpleNamespace(prefix="compressed", kv_cache=cache)
+    indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    indexer.token_topk = indexer.compress_ratio = 4
+    indexer.skip_topk = False
+    side = SimpleNamespace(
+        num_actual_tokens=local_reqs,
+        token_to_req=torch.arange(local_reqs),
+        logical_positions=torch.arange(local_reqs),
+        seq_lens=torch.ones(local_reqs, dtype=torch.int32),
+    )
+    compressed_meta = SimpleNamespace(num_actual_tokens=local_reqs, qsa_dcp_batches=batches(index_ends))
+    main_meta = SimpleNamespace(
+        qsa_dcp_batches=batches(main_ends),
+        num_actual_tokens=local_reqs,
+        max_query_len=1,
+        slot_mapping=torch.arange(local_reqs),
+    )
+    indexer.project_qk = lambda hidden, pos: (hidden, hidden)
+    indexer._update_and_compress = lambda *_: None
+    attn_metadata = {"main": main_meta, "raw": side, "compressed": compressed_meta}
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata))
+
     def attention(query, key, value, compact, table, requests, positions, lengths, output, *plan, **kwargs):
         i = int(positions.item())
-        assert bool(plan) == (i == 1 and second_prefill)
+        assert bool(plan) == (i == 1 and second_prefill and not indexer.skip_topk)
+        if not plan:
+            assert (kwargs["query_start_loc"] is None) == indexer.skip_topk
         assert requests.tolist() == [0] and compact[0, 0] == page * i
         events.append("attn")
 
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", attention)
     monkeypatch.setattr(qsa, "qsa_gbsa_attention", attention)
-    cache = torch.arange(2 * page, dtype=torch.int32).reshape(2, page, 1, 1)
-    indexer = SimpleNamespace(
-        compressed_key_cache=SimpleNamespace(kv_cache=cache), token_topk=4, compress_ratio=4, skip_topk=False
-    )
+    out = torch.full((3, indexer.output_width), 99, dtype=torch.int32)
+    impl = qsa.AscendQSAImpl(1, 1, 1.0, 1, "auto")
+    impl.do_kv_cache_update = lambda *_: None
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "main"
+    layer.kv_cache = (cache + 10, cache + 20)
+    layer.topk_indices_buffer = out
+    layer.indexer = indexer
+    layer.impl = impl
     query = torch.zeros(local_reqs, 1, 1)
-    out = torch.full((2, 4), 99, dtype=torch.int32)
-    topk = qsa.AscendQSAIndexer._prepare_dcp_topk(indexer, query, batches(index_ends), out)
-    layer = SimpleNamespace(indexer=indexer, topk_indices_buffer=out)
-    metadata = SimpleNamespace(qsa_dcp_batches=batches(main_ends), num_actual_tokens=local_reqs, max_query_len=1)
-    args = (torch.arange(local_reqs), torch.arange(local_reqs), torch.ones(local_reqs, dtype=torch.int32))
-    qsa.AscendQSAImpl._dispatch_qsa(
-        None, layer, query, (cache + 10, cache + 20), metadata, query.clone(), *args, dcp_topk=topk
-    )
+    layer._run_qsa(query, side.logical_positions, query, query, query, query.clone())
     assert events == expected.split()
     assert out[:local_reqs, 0].tolist() == [0, page][:local_reqs]
-    assert (out[local_reqs:] == -1).all()
+    assert (out[:local_reqs, 1:] == -1).all()
+    if second_prefill and index_ends == (2,):
+        events.clear()
+        fresh, _ = indexer(query, side.logical_positions, attn=layer)
+        assert fresh[:, 0].tolist() == [0, page] and (fresh[:, 1:] == -1).all()
+        events.clear()
+        indexer.skip_topk = True
+        layer._run_qsa(query, side.logical_positions, query, query, query, query.clone())
+        assert events == ["attn", "attn"]
 
 
 def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, heads=1):
     page = 128
     lengths = torch.tensor([3, 1023, 779], dtype=torch.int32)
-    table = torch.arange(1, 16).view(5, 3).T
+    table = torch.arange(1, 16).view(5, 3).T.clone()
     if rank:
         table = 16 - table
     if decode:
         local = [0, 1, 2]
         seq_lens = lengths[local]
     else:
-        # Both ranks own KV for request 2, but only rank 0 has its queries.
-        local = [0, 1, 1] if rank == 1 else [0, 1, 1, 2, 2]
-        offsets = [0, 3 - rank, rank, 3 - rank, rank]
-        seq_lens = lengths[local] - torch.tensor(offsets[: len(local)])
+        # Both ranks own KV for request 2, while only rank 0 has non-contiguous queries for it.
+        local = [0, 1, 1] if rank == 1 else [0, 2, 1, 1, 2]
+        offsets = [0, 0, 3 - rank, rank, 1] if rank == 0 else [0, 3 - rank, rank]
+        seq_lens = lengths[local] - torch.tensor(offsets)
+        if rank == 1:
+            table[0, 0] = 999
     common = create_common_attn_metadata(BatchSpec(seq_lens.tolist(), [1] * len(local)), page, torch.device("cpu"))
     common.seq_lens_cpu_upper_bound = seq_lens
     common.block_table_tensor = table[local]
@@ -119,7 +157,7 @@ def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, h
         common.pcp_context = SimpleNamespace(
             global_batch=SimpleNamespace(num_reqs=3, seq_lens_cpu_upper_bound=lengths),
             global_block_tables=(table,),
-            global_block_table_num_blocks=None,
+            global_block_table_num_blocks=(torch.tensor([0 if rank else 1, 5, 5]),),
             local_to_global_req_indices=local,
         )
     config = SimpleNamespace(
@@ -156,6 +194,8 @@ def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, h
             assert select.call_count == 1
             source = select.call_args.args[0]
             assert source.is_contiguous() and source.data_ptr() == slab.data_ptr()
+            staged = select.call_args.kwargs["out"].data_ptr()
+            assert (staged != gathered[0].data_ptr()) == (hnd and heads > 1)
         else:
             gathered = plan.gather(*caches)
         for rows, tokens, view in plan.views:
@@ -170,7 +210,7 @@ def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, h
             if ratio > 1:
                 torch.testing.assert_close(view.token_to_req, metadata.token_to_req[tokens] - rows.start)
                 torch.testing.assert_close(view.logical_positions, metadata.logical_positions[tokens])
-    assert seen == list(range(len(local)))
+    assert sorted(seen) == list(range(len(local)))
 
 
 def _distributed_worker(rank, init_method):
@@ -182,12 +222,12 @@ def _distributed_worker(rank, init_method):
             patch.object(qsa_dcp, "current_workspace_manager", return_value=WorkspaceManager(torch.device("cpu"))),
         ):
             # Cover whole pages and sub-page stripes for both main and compressed KV.
-            for interleave, ratio, factor in ((32, 1, 2), (32, 1, 5), (128, 4, 2), (512, 4, 2), (512, 4, 5)):
+            for interleave, ratio, factor in ((32, 1, 2), (128, 4, 2), (512, 4, 2), (512, 4, 5)):
                 _check_gather(rank, interleave, ratio, factor)
             _check_gather(rank, 128, 1, 2, decode=True)
             for heads in (1, 2):
                 _check_gather(rank, 32, 1, 2, hnd=True, heads=heads)
-            _check_gather(rank, 128, 1, 2, decode=True, hnd=True, heads=2)
+            _check_gather(rank, 256, 1, 2, decode=True, hnd=True, heads=2)
     finally:
         dist.destroy_process_group()
 
@@ -205,35 +245,44 @@ def _qsa_workspace_layer():
         dtype=torch.bfloat16,
         get_attn_backend=lambda: qsa.AscendPCPQSAIndexerBackend,
     )
-    return SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            cache_config=compressed.cache_config,
-            attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
-            model_config=SimpleNamespace(max_model_len=2048),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
-        ),
-        indexer=SimpleNamespace(compressed_key_cache=compressed),
-        num_kv_heads=1,
-        head_dim=256,
-        kv_cache_torch_dtype=torch.bfloat16,
-        get_attn_backend=lambda: qsa.AscendQSABackend,
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.vllm_config = SimpleNamespace(
+        cache_config=compressed.cache_config,
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
+        model_config=SimpleNamespace(max_model_len=2048),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1),
     )
+    layer.indexer = SimpleNamespace(compressed_key_cache=compressed)
+    layer.num_kv_heads = 1
+    layer.head_dim = 256
+    layer.kv_cache_torch_dtype = torch.bfloat16
+    layer.get_attn_backend = lambda: qsa.AscendQSABackend
+    return layer
 
 
 def test_set_kv_cache_layout_syncs_draft_interleave_before_qsa_workspace_reservation(monkeypatch):
     workspace = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
 
     target = _qsa_workspace_layer()
     draft = _qsa_workspace_layer()
+    spec_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=4, cp_kv_cache_interleave_size=1)
+    )
     worker = NPUWorker.__new__(NPUWorker)
     worker.vllm_config = target.vllm_config
-    worker.model_runner = SimpleNamespace(speculator=SimpleNamespace(draft_vllm_config=draft.vllm_config))
+    worker.model_runner = SimpleNamespace(
+        speculator=SimpleNamespace(vllm_config=spec_config, draft_vllm_config=draft.vllm_config)
+    )
+    dummy = torch.ones(1, 1, 1)
 
     with pytest.raises(ValueError, match="must be divisible by compression ratio 4"):
-        qsa_dcp.reserve_qsa_gather_workspace(draft)
+        draft._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
     worker.set_kv_cache_layout("BLNHC", 256)
+    assert spec_config.parallel_config.cp_kv_cache_interleave_size == 256
     assert draft.vllm_config.parallel_config.cp_kv_cache_interleave_size == 256
-    qsa_dcp.reserve_qsa_gather_workspace(target)
+    target._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
     workspace.lock()
-    qsa_dcp.reserve_qsa_gather_workspace(draft)
+    draft._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)

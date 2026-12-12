@@ -1318,6 +1318,15 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, manager_bloc
 
     monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
+    main_cache = caches[main_group.layer_names[0]]
+    main_budget = qsa_dcp._page_budget(config, main_cache[0].size(1), 1)
+    qsa_dcp.QSAGatherBatch(
+        torch.zeros(main_budget, dtype=torch.long),
+        [],
+        config.parallel_config.cp_kv_cache_interleave_size,
+        main_budget,
+        request_end=1,
+    ).gather(*main_cache)
     budget = qsa_dcp._page_budget(config, cache.size(1), compressed.compress_ratio)
     interleave = config.parallel_config.cp_kv_cache_interleave_size // compressed.compress_ratio
     batch = qsa_dcp.QSAGatherBatch(torch.tensor([1]), [], interleave, budget, request_end=1)
