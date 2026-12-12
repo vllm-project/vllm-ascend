@@ -54,7 +54,7 @@ This document uses the quantized [Hy4-preview-w8a8](https://www.modelscope.cn/mo
 
 ### 3.2 Hardware and Software Preparation
 
-| Hardware | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
+| Hardware | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM-Ascend version |
 | --- | --- | --- | --- | --- | --- |
 | Atlas A3 products | 25.5.0 (recommended) | CANN 9.0.1 | 2.10.0.post2 | Based on v0.23.0 | Based on v0.23.0 |
 
@@ -96,7 +96,7 @@ The output should contain the downloaded `quay.io/ascend/vllm-ascend:hy4-a3`.
 
 #### Create Docker Container
 
-Use the following command to create the container. The Atlas 800I A3 exposes 16 DIE devices, so select all of them with `ASCEND_VISIBLE_DEVICES=0-15`. Ascend Docker Runtime mounts the device nodes, the management devices, and the driver libraries. Also mount the weight directory (this guide assumes the weights are stored on the host at `/mnt/weight` and mounted to the same path inside the container).
+Use the following command to create the container. The Atlas 800I A3 exposes 16 Die devices, so select all of them with `ASCEND_VISIBLE_DEVICES=0-15`. Ascend Docker Runtime mounts the device nodes, the management devices, and the driver libraries. Also mount the weight directory (this guide assumes the weights are stored on the host at `/mnt/weight` and mounted to the same path inside the container).
 
 ```bash
 export IMAGE=quay.io/ascend/vllm-ascend:hy4-a3
@@ -161,8 +161,8 @@ DP=2 cross-machine deployment with TP=16 per node extends the context to 96k. No
 
 Startup order:
 
-1. First execute the following script in the container on Node 1 (rank 0, including the API);
-2. After seeing the `Started DP Coordinator process` log, execute the corresponding script in the container on Node 2;
+1. First execute the following script in the container on Node 1 (rank 0, including the API).
+2. After seeing the `Started DP Coordinator process` log, execute the corresponding script in the container on Node 2.
 3. After about 10 minutes, seeing `Application startup complete` indicates that the service is ready. The startup time is related to the disk read/write speed of the weights, etc.
 
 **Node 1 script:**
@@ -305,7 +305,7 @@ Refer to [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md) f
 
 Refer to [Using AISBench for performance evaluation](../../developer_guide/evaluation/using_ais_bench.md#execute-performance-evaluation) for details.
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Declaration
 
@@ -316,6 +316,6 @@ Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 
 For common environment, installation, and general parameter issues, refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

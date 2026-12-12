@@ -840,13 +840,13 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
     ```
 
-    **Key PD Settings**
+    **Key PD Settings:**
 
     | Setting | 950DT Products Prefill | 950DT Products Decode |
     |---|---|---|
     | DP / TP / PP | `1 / 1 / 4` | `4 / 8 / 1` |
     | PCP / DCP | `8 / 8` | `1 / 8` |
-    | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | — |
+    | `VLLM_PP_LAYER_PARTITION` | `24,24,24,21` | Not explicitly set |
     | `--block-size` / `--cp-kv-cache-interleave-size` | `1536 / 1536` | `1536 / 1536` |
     | `--max-model-len` | `140000` | `140000` |
     | `--max-num-batched-tokens` | `24576` | `768` |
@@ -2308,7 +2308,7 @@ Prepare the model environment and W4A8_MXFP target and compatible DSpark draft c
 
 === "Decode"
 
-    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode coordinator IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
+    Save the following script as `run_ep64_decode.sh` on each D host. Replace the local IP, NIC, Decode master IP, and model-path placeholders. Use the same coordinator address and RPC port on all eight hosts.
 
     ```bash
     #!/usr/bin/env bash
@@ -2570,10 +2570,10 @@ The following accuracy results were reported for Kimi K3.1 Pro with PD separatio
 | Dataset | Version | Metric | Mode | Score (%) | Deployment |
 |---|---|---|---|---|---|
 | GPQA | - | accuracy | gen | 92.93 | 950DT Products, PD separation |
-| MMMU-PRO | - | accuracy | gen | 83.75 | 950DT Products, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.75 | 950DT Products, PD separation |
 | DeepSWE | - | accuracy | gen | 78.76 | 950DT Products, PD separation |
 | GPQA | - | accuracy | gen | 93.94 | Atlas 800I A3, PD separation |
-| MMMU-PRO | - | accuracy | gen | 83.06 | Atlas 800I A3, PD separation |
+| MMMU-Pro | - | accuracy | gen | 83.06 | Atlas 800I A3, PD separation |
 | DeepSWE | - | accuracy | gen | 75.22 | Atlas 800I A3, PD separation |
 
 ### 7.1 Using AISBench {: #71-using-aisbench}
@@ -2640,6 +2640,6 @@ For common environment, installation, and parameter questions, refer to the [pub
 
 - **Q: How is DSpark enabled in PD separation?** A: Prepare a DSpark draft checkpoint compatible with the target model on this platform and replace `<YOUR_DRAFT_MODEL_PATH>` in both templates with its local directory. Apply the role-specific `--speculative-config` from [Section 5.1](#51-pd-deployment), [Section 5.2](#52-long-context), or [Section 5.3](#53-pooled-pd). Keep the draft checkpoint and `num_speculative_tokens` identical on both sides, and retain `--enforce-eager` for the Prefill target model.
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

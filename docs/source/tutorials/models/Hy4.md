@@ -34,11 +34,11 @@ For multi-node deployment, follow [multi-node interconnect preparation](../../ge
 
 Use the Hy4 openEuler image `quay.io/ascend/vllm-ascend:hy4-1120-a5-openeuler` on 950DT products. The deployment was validated with the following software versions:
 
-| Hardware | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
+| Hardware | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM Ascend version |
 | --- | --- | --- | --- | --- | --- |
 | 950DT products | 25.1.rc3 | CANN 9.1.0 | 2.10.0.post4 | v0.30.0 | Based on v0.30.0 |
 
-Use matching vLLM, vLLM Ascend, CANN, and torch-npu versions on every host.
+Use matching vLLM, vLLM Ascend, CANN, and TorchNPU versions on every host.
 
 Follow [Installation](../../getting_started/installation.md) for the container setup appropriate to the hardware. On every host:
 
@@ -446,7 +446,7 @@ The following results use the DP2 + TP8 + EP service with FP8 weights, DFly 5, w
 | Dataset | Hardware | Score | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | GPQA-Diamond | Ascend 950DT | 182/198 (91.92%) | 131072 | 256 | 131072 | 256 | model default config |
-| Hullusionbench | Ascend 950DT | 960/1129 (85.03%) | 131072 | 256 | 131072 | 256 | temperature=0.8 top_k=15 top_p=0.95 repetition_penalty=1.0 |
+| HallusionBench | Ascend 950DT | 960/1129 (85.03%) | 131072 | 256 | 131072 | 256 | temperature=0.8 top_k=15 top_p=0.95 repetition_penalty=1.0 |
 
 ## 8 Performance Evaluation
 
