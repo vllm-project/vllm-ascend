@@ -503,6 +503,7 @@ class NPUWorker(GPUWorker):
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_recurrent_gate_biases()
+        self._refresh_gemma_rms_norm_weights()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 
     def shutdown(self) -> None:
@@ -1662,6 +1663,14 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
+    def _refresh_gemma_rms_norm_weights(self) -> None:
+        if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+            return
+
+        from vllm_ascend.ops.layernorm import refresh_gemma_rms_norm_weights
+
+        refresh_gemma_rms_norm_weights(self.model_runner.get_model())
+
     def _refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -1677,6 +1686,7 @@ class NPUWorker(GPUWorker):
                     validate()
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
+        self._refresh_gemma_rms_norm_weights()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 
     def check_health(self) -> None:

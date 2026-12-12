@@ -132,3 +132,25 @@ def test_fused_norm_quant_producers_and_key_helper(monkeypatch):
         quantized, _ = fq.maybe_fused_add_norm_quant(hidden, residual, norm, linear)
         assert quantized is hidden
     fq._fused_add_norm_quant_producers.cache_clear()
+
+
+def test_maybe_fused_add_norm_quant_forwards_prefolded_gemma_buffer(default_vllm_config):
+    default_vllm_config.quant_config = None
+    layer = AscendGemmaRMSNorm(hidden_size=8)
+    with torch.no_grad():
+        layer.weight.copy_(torch.linspace(-0.5, 0.5, 8))
+    layer.process_weights_after_loading()
+
+    hidden = torch.zeros((4, 8), dtype=torch.bfloat16)
+    residual = torch.zeros_like(hidden)
+    linear = MagicMock(custom_op=None)
+    key = kInt8DynamicTokenSym
+    producer = MagicMock(return_value=("quantized", residual))
+    with (
+        patch("vllm_ascend.models.common.ops.fused_norm_quant.get_ascend_input_quant_key", return_value=key),
+        patch.object(fq, "_fused_add_norm_quant_producers", return_value={key: producer}),
+    ):
+        out = fq.maybe_fused_add_norm_quant(hidden, residual, layer, linear)
+
+    assert out == ("quantized", residual)
+    assert producer.call_args.args[4] is layer._folded_weight

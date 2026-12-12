@@ -201,3 +201,60 @@ def test_failed_weight_transfer_finish_does_not_refresh_gdn_bias():
         worker.finish_weight_update()
     torch.testing.assert_close(model.linear_attn._recurrent_dt_bias_fp32, before)
     _model_refresh_hook(worker).assert_not_called()
+
+
+def _make_gemma_norm_model():
+    from vllm.config import set_current_vllm_config
+
+    from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
+
+    mock_cfg = MagicMock()
+    mock_cfg.compilation_config.custom_ops = ["all"]
+    mock_cfg.quant_config = None
+    with set_current_vllm_config(mock_cfg):
+        norm = AscendGemmaRMSNorm(hidden_size=2, eps=1e-6)
+    with torch.no_grad():
+        norm.weight = nn.Parameter(torch.tensor([0.25, -0.5], dtype=torch.bfloat16))
+    norm.process_weights_after_loading()
+    model = nn.Module()
+    model.input_layernorm = norm
+    return model
+
+
+def test_reload_and_weight_transfer_refresh_gemma_rms_norm_in_place():
+    model = _make_gemma_norm_model()
+    worker = _make_worker(model)
+    norm = model.input_layernorm
+    folded = norm._folded_weight
+    address = folded.data_ptr()
+
+    replacement = torch.tensor([0.5, -0.25], dtype=torch.bfloat16)
+    worker.reload_weights(
+        weights_iterator=[("input_layernorm.weight", replacement)],
+        weights_path=None,
+        is_checkpoint_format=False,
+    )
+    torch.testing.assert_close(folded, (replacement.float() + 1.0).to(torch.bfloat16), rtol=0, atol=0)
+    assert norm._folded_weight is folded
+    assert folded.data_ptr() == address
+    assert "input_layernorm._folded_weight" not in model.state_dict()
+
+    _init_update_state(worker)
+    worker.weight_transfer_engine = MagicMock()
+    before = folded.clone()
+
+    def update_chunk(_):
+        with torch.no_grad():
+            norm.weight.fill_(1.25)
+
+    def finish():
+        with torch.no_grad():
+            norm.weight.fill_(-0.75)
+
+    worker.weight_transfer_engine.update_weights.side_effect = update_chunk
+    worker.weight_transfer_engine.finish_weight_update.side_effect = finish
+    worker.update_weights({})
+    torch.testing.assert_close(folded, before, rtol=0, atol=0)
+    worker.finish_weight_update()
+    torch.testing.assert_close(folded, torch.full((2,), 0.25, dtype=torch.bfloat16), rtol=0, atol=0)
+    assert folded.data_ptr() == address
