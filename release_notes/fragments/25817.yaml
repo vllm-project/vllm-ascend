@@ -2,6 +2,5 @@ pr: 25817
 entries:
   - category: performance
     text: >-
-      HiSparse decode on A3 invalidates recycled Host blocks across index groups in batches.
-      In a 22-group microbenchmark with one active request and one recycled block,
-      median invalidation latency fell from 4.54 ms to 0.135 ms.
+      HiSparse decode on A3 and A5 spends less time invalidating recycled Host blocks.
+      Both devices now process index groups together without a separate device copy of block IDs.

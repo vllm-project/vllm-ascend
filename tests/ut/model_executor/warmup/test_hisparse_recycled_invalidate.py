@@ -41,13 +41,21 @@ def binding(monkeypatch, request):
     sentinel = _tensor(device, address=0x2000000, shape=(1,), dtype=torch.int64)
     upload = Mock(return_value=sentinel)
     launch = Mock()
+    original_launch = recycled.RecycledGroupInvalidator._launch
     monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: request.param)
     monkeypatch.setattr(recycled, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(recycled.torch.accelerator, "current_stream", lambda: stream)
     monkeypatch.setattr(recycled, "async_tensor_h2d", upload)
     monkeypatch.setattr(recycled.RecycledGroupInvalidator, "_launch", launch)
     return SimpleNamespace(
-        worker=worker, tables=tables, device=device, stream=stream, sentinel=sentinel, upload=upload, launch=launch
+        original_launch=original_launch,
+        worker=worker,
+        tables=tables,
+        device=device,
+        stream=stream,
+        sentinel=sentinel,
+        upload=upload,
+        launch=launch,
     )
 
 
@@ -131,3 +139,15 @@ def test_runtime_changes_fall_back_without_launch(binding, monkeypatch, reason):
         blocks[:] = [1.5]
     assert not owner.try_call(binding.worker, blocks, states)
     binding.launch.assert_not_called()
+
+
+def test_recycled_ids_are_launch_arguments_without_per_bucket_upload(binding, monkeypatch):
+    monkeypatch.setattr(recycled.RecycledGroupInvalidator, "_launch", binding.original_launch)
+    warmup, live = Mock(), Mock()
+    monkeypatch.setattr(recycled, "_invalidate_recycled_groups", {(2, 1, 5): warmup, (2, 2, 5): live})
+    owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
+    warmup.assert_called_once_with(binding.sentinel, binding.sentinel, *([0] * 8), 3, 10240, 128, 2048)
+    states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
+    assert owner.try_call(binding.worker, binding.worker._pending_invalid_block_ids, states)
+    live.assert_called_once_with(binding.sentinel, states, 1, *([9] * 7), 3, 10240, 128, 2048)
+    assert binding.upload.call_count == 2  # Pointer table and warmup state only.

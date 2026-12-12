@@ -153,17 +153,16 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `SOURCE_STRIDE`, `DEST_STRIDE` | Attribute | Physical page strides in bytes | Integer | Scalar |
 | `ROW_BYTES`, `BLOCK_ROWS`, `BLOCK_BYTES` | Attribute | Payload bytes and launch tiles | Integer | Scalar |
 
-### `_invalidate_recycled_groups` and `_invalidate_recycled_groups_scalar`
+### `_invalidate_recycled_groups`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `tables` | Input | Pointers to nonoverlapping live group tag tables | INT64 | `[groups]` |
-| `blocks` | Input | A5 binary search over sorted recycled Host block IDs, padded by repeating the last ID | INT32 | `[BLOCK_COUNT]` |
 | `state_indices` | Input | Live scheduler state indices; negative sentinel masks warmup | INT64 | Contiguous 1D |
 | Tables addressed by `tables` | Input/Output | Tags whose `tag // PAGE_ROWS` is recycled become `-1` | INT32 | Contiguous `[STATES, HOT]` |
 | `STATES`, `HOT`, `PAGE_ROWS` | Attribute | State count, Hot capacity and Host block rows | Integer | Scalar |
-| `BLOCK_COUNT`, `ITERATIONS`, `TILE` | Attribute | A5 bucket size and search iterations, both kernels use a tag scan tile | Integer | Scalar |
-| `b0` through `b7` | Input | A3 compares eight runtime IDs directly, without a block-ID tensor | INT32 | Scalars |
+| `TILE` | Attribute | Number of tags per program | Integer | Scalar |
+| `b0` through `b7` | Input | Eight recycled Host block IDs passed as runtime arguments | INT32 | Scalars |
 
 ## Constraints
 
@@ -186,7 +185,11 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   initialization launch uses state `-1`, so no payload/tag memory is modified.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
   the upstream worker path. Recycled block lists are deduplicated and split into
-  eight-ID buckets before launch. A3 processes 2048 tags per program and A5 processes 256.
+  eight-ID buckets before launch. The last bucket repeats its final ID to fill
+  unused arguments. Both architectures compare each tag against inclusive
+  slot ranges derived from the eight scalar IDs. Integer bounds avoid rounding
+  at the largest supported slot. No separate block-ID tensor is uploaded.
+  Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
   neighboring bytes, page gaps and invalid rows.
