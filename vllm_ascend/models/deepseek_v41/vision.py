@@ -153,6 +153,8 @@ def _merge_packed_patches(x: torch.Tensor, merge_idx: torch.Tensor, merge_mask: 
         and x.device.type == "npu"
         and x.is_contiguous()
         and merge_idx.is_contiguous()
+        and merge_idx.device == x.device
+        and merge_mask.device == x.device
         and merge_mask.dtype == x.dtype
     ):
         # Packed metadata supplies in-range, nonnegative indices. Gather

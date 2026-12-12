@@ -65,3 +65,12 @@ def test_packed_merge_strides_and_promoted_mask():
     mask = torch.ones((128, 9, 1), dtype=torch.float32, device=device)
     expected = x.cpu()[indices.cpu()].float().transpose(1, 2).flatten(1)
     torch.testing.assert_close(_merge_packed_patches(x, indices, mask).cpu(), expected, rtol=0, atol=0)
+
+
+def test_packed_merge_preserves_host_index_support():
+    device = torch.device("npu")
+    x = torch.arange(36, dtype=torch.bfloat16, device=device).reshape(9, 4)
+    indices = torch.arange(9).repeat(128, 1)
+    mask = torch.ones((128, 9, 1), dtype=x.dtype, device=device)
+    expected = (x.cpu()[indices] * mask.cpu()).transpose(1, 2).flatten(1)
+    torch.testing.assert_close(_merge_packed_patches(x, indices, mask).cpu(), expected, rtol=0, atol=0)
