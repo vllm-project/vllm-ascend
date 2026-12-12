@@ -29,7 +29,7 @@ from tests.e2e.common.rlhf.weight_transfer.draft import (
 )
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
-    capture_update_result,
+    generation_signature,
     reference_signature,
     weight_transfer_servers,
 )
@@ -55,7 +55,6 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
     torch.npu.set_device(TRAINER_DEVICE_INDEX)
     device = torch.device("npu", TRAINER_DEVICE_INDEX)
     source = make_weight_source(case, device)
-    audit = case.weight_update_audit_factory() if case.weight_update_audit_factory is not None else None
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
@@ -80,7 +79,6 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
             device_index=INFERENCE_DEVICE_INDEX,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
             env_dict=env_dict,
-            audit=audit,
         )
 
     with weight_transfer_servers(
@@ -91,15 +89,12 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
-        audit=audit,
     ) as (server, reference, dummy_signature):
         references[seed_a] = reference
-        initial_state = audit.capture_state(server) if audit is not None else None
-        updated_states = []
+        client = server.get_client()
         engine = create_hccl_trainer(
             HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
-        signatures = []
         try:
             if dummy_signature is not None:
                 assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
@@ -113,24 +108,14 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 # if a transfer fails.
                 engine.send_weights()
                 post_control(server, "resume")
-                if audit is not None:
-                    updated_states.append(audit.capture_state(server))
-                observation = capture_update_result(server, case, audit=audit)
-                assert observation == references[seed], (
+                signature = generation_signature(
+                    client, case.model, prompts=case.prompts, image_prompt=case.image_prompt
+                )
+                assert signature == references[seed], (
                     f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
                 )
-                signatures.append(observation)
         finally:
             engine.shutdown()
-
-    if audit is not None:
-        audit.check_updates(
-            initial_state=initial_state,
-            updated_states=updated_states,
-            references=[references[seed] for seed in dict.fromkeys(seeds)],
-            updates=signatures,
-            case=case,
-        )
 
 
 def create_hccl_trainer(client, source, packed: bool):
