@@ -1,0 +1,9 @@
+pr: 25746
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 DSpark draft now reuses the target's packed Q-A/WKV projection and a
+      fused norm/RoPE/cast/store kernel for its context KV, cutting the draft decode step
+      from about six kernels to two per layer. Measured on A5 1P1D: GSM8K decode wall
+      time roughly halved (2.4x output throughput) with unchanged draft acceptance and
+      accuracy.
