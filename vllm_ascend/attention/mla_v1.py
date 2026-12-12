@@ -565,6 +565,13 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 adapter=adapter,
                 max_query_len=self.decode_threshold,
             )
+        # FULL draft replay refreshes external FlashMLA decode metadata inside
+        # the graph from live buffers. DCP-sharded decode still relies on
+        # UpdatableGraph task updates, so keep the eager per-propose build
+        # there.
+        self.supports_draft_decode_metadata_update = (
+            self.flashmla_state is not None and self.flashmla_state.dcp_size == 1
+        )
 
     def _build_external_flashmla(self, common_prefix_len, common, *, retain_for_graph: bool = False):
         """Keep FIA prefill metadata, but build decode inputs from device state."""
@@ -631,6 +638,16 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             causal=common.causal,
             external_flashmla=flash,
         )
+
+    def update_draft_decode_metadata(self, metadata: AscendMLAMetadata) -> None:
+        """Refresh retained FlashMLA decode buffers in place.
+
+        Recorded into the FULL draft graph at capture; every replay reruns it
+        against the persistent draft input buffers, so FULL draft proposals
+        skip the per-propose host metadata build.
+        """
+        if self.flashmla_state is not None and metadata.external_flashmla is not None:
+            self.flashmla_state.update_draft_decode_metadata(metadata.external_flashmla)
 
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
