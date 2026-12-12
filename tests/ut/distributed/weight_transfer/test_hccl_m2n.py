@@ -952,7 +952,11 @@ def test_packed_transfer_with_staged_destinations_and_mark_loaded(monkeypatch):
         session=_TransferSession(cast(Any, _MemoryP2P(1, queues)), recv_pieces, batches, packed_buffer_size_bytes=1024),
     )
 
+    with pytest.raises(ValueError, match="contiguous manifest order"):
+        worker.receive_weights(M2NWeightTransferUpdateInfo(names=["fused.k", "fused.q"]))
+    assert worker._next_parameter_index == 0
     worker.receive_weights(M2NWeightTransferUpdateInfo(names=["fused.q", "fused.k"]))
+    assert worker._next_parameter_index == 2
     torch.testing.assert_close(fused_target[0:2, :], w_q)
     torch.testing.assert_close(fused_target[2:4, :], w_k)
     assert marked == ["fused.weight", "fused.weight"]
