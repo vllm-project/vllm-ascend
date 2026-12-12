@@ -40,6 +40,11 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend.attention.dsa_indexer_prefill_shard import (
+    IndexerPrefillRowShardPolicy,
+    declare_indexer_prefill_row_shard,
+    exchange_prefill_shard_topk,
+)
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -244,7 +249,24 @@ class AscendIndexerOps:
         scale_cache: torch.Tensor,
         metadata: typing.Any,
     ) -> torch.Tensor:
-        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
+        prefill_row_shard = getattr(metadata, "prefill_row_shard", None)
+        op_metadata = metadata
+        if prefill_row_shard is not None:
+            num_decode_tokens = prefill_row_shard.num_decode_tokens
+
+            def pack_decode_and_local_prefill(value: torch.Tensor) -> torch.Tensor:
+                local_prefill = value[prefill_row_shard.start : prefill_row_shard.stop]
+                if num_decode_tokens == 0:
+                    return local_prefill.contiguous()
+                return torch.cat((value[:num_decode_tokens], local_prefill), dim=0)
+
+            # Decode rows stay replicated and precede this rank's prefill
+            # slice; the QLI metadata swaps to the rank-local, rebased copy.
+            query = pack_decode_and_local_prefill(query)
+            weights = pack_decode_and_local_prefill(weights)
+            query_scale = pack_decode_and_local_prefill(query_scale)
+            op_metadata = prefill_row_shard
+        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata.qli_metadata))
         topk_idxs, _ = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
             query=query,
             key=key_cache,
@@ -253,17 +275,24 @@ class AscendIndexerOps:
             key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
             topk=self.index_topk,
             quant_mode=self.device_operator.get_dsa_indexer_quant_mode(),
-            cu_seqlens_q=metadata.qli_cu_seqlens_q,
-            seqused_k=metadata.qli_seqused_k,
-            cmp_residual_k=metadata.qli_cmp_residual_k,
-            block_table=metadata.block_table,
-            metadata=metadata.qli_metadata,
+            cu_seqlens_q=op_metadata.qli_cu_seqlens_q,
+            seqused_k=op_metadata.qli_seqused_k,
+            cmp_residual_k=op_metadata.qli_cmp_residual_k,
+            block_table=op_metadata.block_table,
+            metadata=op_metadata.qli_metadata,
             layout_q="TND",
             layout_k="PA_BBND",
             mask_mode=3,
             cmp_ratio=4,
             return_value=0,
         )
+        if prefill_row_shard is not None:
+            num_decode_tokens = prefill_row_shard.num_decode_tokens
+            return exchange_prefill_shard_topk(
+                topk_idxs[num_decode_tokens:],
+                prefill_row_shard.sizes,
+                leading_topk=topk_idxs[:num_decode_tokens] if num_decode_tokens else None,
+            )
         return topk_idxs
 
     def quantize_update_cache_and_select_topk(
@@ -295,6 +324,24 @@ class AscendIndexerOps:
         )
 
 
+# ``wq_b`` and ``weights_proj`` are replicated and every rank holds a complete
+# indexer K cache, so any rank can score any prefill row and gather the TopK
+# slices. Declared to the shared DSA backend with the floors measured on 910B:
+#  * rows: below this many prefill rows per rank, short batches spend more on
+#    the extra TP gather than the removed duplicate scoring saves. Chunked
+#    prefill caps a single prompt's batch at ``max_num_batched_tokens`` minus
+#    the speculative reserve (8186 rows at the 8192/7-token deployment), so
+#    the floor must stay below that: at TP8 a 1024/rank floor (8192 rows)
+#    would decline every real chunk. 512/rank lets full-size chunks through
+#    while the cost floor still declines the small and first-chunk work.
+#  * cost: a boundary fresh 8k-token prompt at the TP8 row floor scores
+#    ~8.4Mi compressed-key pairs and measured 2.0% of its prefill window on
+#    910B; twice that boundary work separates batches that gain from batches
+#    that only pay the extra collective. TP-independent and conservative.
+@declare_indexer_prefill_row_shard(
+    "deepseek_v4",
+    IndexerPrefillRowShardPolicy(min_rows_per_rank=512, min_cost=16 * 1024 * 1024),
+)
 class DeepseekV4Indexer(nn.Module):
     def __init__(
         self,

@@ -29,17 +29,23 @@ from vllm_ascend.attention.context_parallel.dsa_cp import (
     AscendDSAPCPMetadata,
     AscendDSAPCPMetadataBuilder,
 )
+from vllm_ascend.attention.dsa_indexer_prefill_shard import (
+    IndexerPrefillRowShardPolicy,
+    declare_indexer_prefill_row_shard,
+)
 from vllm_ascend.attention.dsa_v1 import (
     _WO_A_SMALL_M_LIMIT,
     QLI_METADATA_BUFFER_SIZE,
     SAS_METADATA_BUFFER_SIZE,
     AscendDSABackend,
     AscendDSAImpl,
+    AscendDSAIndexerMetadataBuilder,
     AscendDSALayerMetadata,
     AscendDSAMetadata,
     AscendDSAMetadataBuilder,
     AscendDSAReqMetadata,
     OProjBufferPool,
+    balanced_prefill_row_shard,
     build_compressor_metadata_out,
     build_dspark_swa_indices,
     build_vision_bidirectional_swa_indices,
@@ -3206,3 +3212,291 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
         )
     assert builder._build_sas_metadata.call_args.kwargs["max_seqlen_q"] == expected
     assert builder._build_qli_metadata.call_args.kwargs["max_seqlen_q"] == expected
+
+
+# ---------------------------------------------------------------------------
+# Prefill indexer row sharding
+# ---------------------------------------------------------------------------
+
+
+# Which model opts in, and with which floors, is that model's own declaration
+# (see tests/ut/models/test_deepseek_v4_indexer.py); the planner and the gate
+# here only honor the policy they are handed.
+_ROWS_PER_RANK = 512
+_MIN_COST = 16 * 1024 * 1024
+
+
+def _prefill_row_costs(seq_lens: list[int], query_lens: list[int], compress_ratio: int = 4):
+    return [
+        (seq_len - query_len + 1 + row) // compress_ratio
+        for seq_len, query_len in zip(seq_lens, query_lens)
+        for row in range(query_len)
+    ]
+
+
+class TestBalancedPrefillRowShard:
+    @pytest.mark.parametrize(
+        ("tp_size", "seq_lens", "query_lens"),
+        [
+            # A fresh prompt's row cost grows with its offset ((1+r)//4), so its
+            # cost-balanced split is front-loaded; at TP4 the largest slice
+            # sits exactly at the skew cap.
+            (4, [16384], [16384]),
+            # Deep histories dominate the row cost, giving near-uniform work.
+            (8, [216384], [16384]),
+            # Ragged requests of similar depth.
+            (8, [40000, 38000, 36000], [8192, 4096, 8192]),
+            # Chunked prefill shapes (mnbt 8192 with a 7-token speculative
+            # reserve, i.e. 8186-row chunks): a full chunk over a same-size
+            # prefix, and the ragged tail chunk of a 21k prompt.
+            (8, [16372], [8186]),
+            (8, [21006], [4634]),
+        ],
+    )
+    def test_balances_scored_key_work(self, tp_size, seq_lens, query_lens):
+        sizes = balanced_prefill_row_shard(
+            torch.tensor(seq_lens),
+            torch.tensor(query_lens),
+            4,
+            tp_size,
+            _ROWS_PER_RANK,
+            _MIN_COST,
+        )
+        assert sizes is not None, f"expected a shard for tp={tp_size}"
+
+        rows = sum(query_lens)
+        assert len(sizes) == tp_size
+        assert min(sizes) > 0
+        assert sum(sizes) == rows
+        # Skew cap in product form: tp x largest slice <= 2 x rows.
+        assert max(sizes) * tp_size <= 2 * rows
+
+        # No rank scores more than an equal share of the keys plus one row:
+        # each boundary lands on the first row past k/tp of the cumulative cost.
+        costs = _prefill_row_costs(seq_lens, query_lens)
+        rank_costs, offset = [], 0
+        for size in sizes:
+            rank_costs.append(sum(costs[offset : offset + size]))
+            offset += size
+        assert max(rank_costs) * tp_size <= sum(costs) + max(costs) * tp_size
+
+    @pytest.mark.parametrize(
+        ("seq_lens", "query_lens", "tp_size", "min_rows_per_rank"),
+        [
+            # Each case clears the two other checks, so it pins one of them:
+            # fewer rows than min_rows_per_rank x tp;
+            pytest.param([1_000_000], [2000], 4, 1024, id="row-floor"),
+            # a fresh 8k prompt at TP2, inside the row floor and the skew cap
+            # but under ~8Mi scored pairs (< 16Mi);
+            pytest.param([8192], [8192], 2, 512, id="cost-floor"),
+            # the same fresh prompt at TP8, whose front-loaded split puts 2.8x
+            # the batch rows in one rank's padded slice.
+            pytest.param([16384], [16384], 8, 512, id="skew-cap"),
+        ],
+    )
+    def test_declines_below_a_floor_or_past_the_skew_cap(self, seq_lens, query_lens, tp_size, min_rows_per_rank):
+        assert (
+            balanced_prefill_row_shard(
+                torch.tensor(seq_lens), torch.tensor(query_lens), 4, tp_size, min_rows_per_rank, _MIN_COST
+            )
+            is None
+        )
+
+
+_UT_INDEXER_MODEL = "ut_indexer_shard_model"
+_UT_SHARD_POLICY = IndexerPrefillRowShardPolicy(min_rows_per_rank=_ROWS_PER_RANK, min_cost=_MIN_COST)
+
+
+@declare_indexer_prefill_row_shard(_UT_INDEXER_MODEL, _UT_SHARD_POLICY)
+class _UtIndexer:
+    """Stands in for a model whose indexer declares the sharding policy."""
+
+
+def _gate_builder() -> AscendDSAIndexerMetadataBuilder:
+    builder = AscendDSAIndexerMetadataBuilder.__new__(AscendDSAIndexerMetadataBuilder)
+    builder.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type=_UT_INDEXER_MODEL))
+    builder.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        )
+    )
+    builder.compressor_ratio = 4
+    builder.num_prefills = 1
+    return builder
+
+
+class TestPrefillRowShardGate:
+    def test_returns_the_declared_policy_on_pure_tp_prefill(self):
+        builder = _gate_builder()
+        with patch(
+            "vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size",
+            return_value=4,
+        ):
+            assert builder._prefill_row_shard_policy(full_graph_mode=False) is _UT_SHARD_POLICY
+
+    @pytest.mark.parametrize(
+        ("override", "value"),
+        [
+            ("world_size", 1),
+            ("prefill_context_parallel_size", 2),
+            ("decode_context_parallel_size", 2),
+            ("num_prefills", 0),
+            ("full_graph_mode", True),
+            ("model_type", "ut_model_without_a_policy"),
+            ("compressor_ratio", 128),
+        ],
+    )
+    def test_declines_unsupported_shapes(self, override, value):
+        builder = _gate_builder()
+        if override == "world_size":
+            world_size = value
+        else:
+            world_size = 4
+        if override == "prefill_context_parallel_size":
+            builder.vllm_config.parallel_config.prefill_context_parallel_size = value
+        if override == "decode_context_parallel_size":
+            builder.vllm_config.parallel_config.decode_context_parallel_size = value
+        if override == "num_prefills":
+            builder.num_prefills = value
+        if override == "model_type":
+            builder.model_config.hf_config.model_type = value
+        if override == "compressor_ratio":
+            builder.compressor_ratio = value
+        full_graph_mode = value if override == "full_graph_mode" else False
+        with patch(
+            "vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size",
+            return_value=world_size,
+        ):
+            assert builder._prefill_row_shard_policy(full_graph_mode) is None
+
+
+def _shard_builder(num_decodes: int, num_decode_tokens: int) -> AscendDSAIndexerMetadataBuilder:
+    builder = _gate_builder()
+    builder.device = "cpu"
+    builder.num_decodes = num_decodes
+    builder.num_decode_tokens = num_decode_tokens
+    builder.block_table = torch.tensor([[10, 11], [20, 21], [30, 31], [40, 41]], dtype=torch.int32)
+    builder.prefill_shard_qli_metadata_buffer = torch.zeros(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    builder.prefill_shard_qli_seqused_k = torch.zeros(8, dtype=torch.int32)
+    builder.prefill_shard_qli_cmp_residual_k = torch.zeros(8, dtype=torch.int32)
+    builder.prefill_shard_cu_seqlens_q = torch.zeros(8, dtype=torch.int32)
+    builder.common_ratio_to_sas_metadata = {}
+    return builder
+
+
+def _rebase_as_rank_1(builder: AscendDSAIndexerMetadataBuilder, common: SimpleNamespace, num_actual_reqs: int):
+    """Run the rebase as TP rank 1 of 2, with the planner stubbed to (3, 7)."""
+    with (
+        patch(
+            "vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size",
+            return_value=2,
+        ),
+        patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_rank", return_value=1),
+        patch(
+            "vllm_ascend.attention.dsa_v1.balanced_prefill_row_shard",
+            return_value=(3, 7),
+        ) as balance,
+    ):
+        shard = builder._prepare_prefill_row_shard(common, num_actual_reqs=num_actual_reqs, full_graph_mode=False)
+    return shard, balance
+
+
+class TestPreparePrefillRowShard:
+    @pytest.mark.parametrize(
+        "device",
+        [
+            "cpu",
+            # The crash shape from the first 910B E2E run: the rebase runs on
+            # CPU while the persistent QLI buffers live on NPU, so the writes
+            # must go through copy_ rather than out=, which refuses
+            # cross-device inputs.
+            pytest.param(
+                "npu",
+                marks=pytest.mark.skipif(
+                    not getattr(torch, "npu", None) or not torch.npu.is_available(),
+                    reason="cross-device rebase needs an NPU device",
+                ),
+            ),
+        ],
+    )
+    def test_rebases_pure_prefill_batch(self, device):
+        builder = _shard_builder(num_decodes=0, num_decode_tokens=0)
+        for name in (
+            "prefill_shard_qli_metadata_buffer",
+            "prefill_shard_qli_seqused_k",
+            "prefill_shard_qli_cmp_residual_k",
+            "prefill_shard_cu_seqlens_q",
+            "block_table",
+        ):
+            setattr(builder, name, getattr(builder, name).to(device))
+        common = SimpleNamespace(
+            num_reqs=2,
+            query_start_loc_cpu=torch.tensor([0, 4, 10], dtype=torch.int32),
+            _seq_lens_cpu=None,
+            seq_lens_cpu=torch.tensor([8, 10]),
+            seq_lens=torch.tensor([8, 10]),
+        )
+        shard, _ = _rebase_as_rank_1(builder, common, num_actual_reqs=2)
+
+        assert shard is not None
+        assert (shard.start, shard.stop, shard.sizes) == (3, 10, (3, 7))
+        assert shard.num_decode_tokens == 0
+        assert shard.qli_seqused_k.device.type == device
+        assert torch.equal(shard.qli_cu_seqlens_q.cpu(), torch.tensor([0, 1, 7], dtype=torch.int32))
+        assert torch.equal(shard.qli_seqused_k.cpu(), torch.tensor([2, 2], dtype=torch.int32))
+        assert torch.equal(shard.qli_cmp_residual_k.cpu(), torch.tensor([0, 2], dtype=torch.int32))
+        assert shard.max_seqlen_q == 6
+        assert shard.max_seqlen_kv == 10
+        assert torch.equal(shard.block_table, builder.block_table[:2])
+
+    def test_preserves_decode_rows_in_mixed_batch(self):
+        builder = _shard_builder(num_decodes=2, num_decode_tokens=3)
+        common = SimpleNamespace(
+            num_reqs=4,
+            query_start_loc_cpu=torch.tensor([0, 1, 3, 7, 13], dtype=torch.int32),
+            _seq_lens_cpu=None,
+            seq_lens_cpu=torch.tensor([9, 14, 8, 10]),
+            seq_lens=torch.tensor([9, 14, 8, 10]),
+        )
+        shard, balance = _rebase_as_rank_1(builder, common, num_actual_reqs=4)
+
+        assert shard is not None
+        assert (shard.start, shard.stop) == (6, 13)
+        assert shard.num_decode_tokens == 3
+        assert torch.equal(shard.qli_cu_seqlens_q, torch.tensor([0, 1, 3, 4, 10], dtype=torch.int32))
+        assert torch.equal(shard.qli_seqused_k, torch.tensor([2, 3, 2, 2], dtype=torch.int32))
+        assert torch.equal(shard.qli_cmp_residual_k, torch.tensor([1, 2, 0, 2], dtype=torch.int32))
+        assert shard.max_seqlen_q == 6
+        assert shard.max_seqlen_kv == 14
+        assert torch.equal(shard.block_table, builder.block_table)
+        # Only the prefill requests reach the planner.
+        balance_args = balance.call_args.args
+        assert torch.equal(balance_args[0], torch.tensor([8, 10]))
+        assert torch.equal(balance_args[1], torch.tensor([4, 6]))
+
+    def test_seq_lens_fallback_prefers_cached_then_private_field(self):
+        builder = _shard_builder(num_decodes=0, num_decode_tokens=0)
+        common = SimpleNamespace(
+            num_reqs=2,
+            query_start_loc_cpu=torch.tensor([0, 4, 10], dtype=torch.int32),
+            _seq_lens_cpu=torch.tensor([8, 10]),
+            seq_lens_cpu=None,
+            seq_lens=torch.tensor([99, 99]),
+        )
+        shard, _ = _rebase_as_rank_1(builder, common, num_actual_reqs=2)
+        # The _seq_lens_cpu field won over the device tensor's .cpu() copy.
+        assert shard is not None
+        assert torch.equal(shard.qli_seqused_k, torch.tensor([2, 2], dtype=torch.int32))
+
+    def test_declines_when_decode_token_count_mismatches(self):
+        builder = _shard_builder(num_decodes=2, num_decode_tokens=5)
+        common = SimpleNamespace(
+            num_reqs=4,
+            query_start_loc_cpu=torch.tensor([0, 1, 3, 7, 13], dtype=torch.int32),
+            _seq_lens_cpu=torch.tensor([9, 14, 8, 10]),
+            seq_lens_cpu=None,
+            seq_lens=torch.tensor([9, 14, 8, 10]),
+        )
+        shard, _ = _rebase_as_rank_1(builder, common, num_actual_reqs=4)
+        assert shard is None
