@@ -403,10 +403,15 @@ def test_two_update_rounds_reconstruct_latest_weight(monkeypatch, failures):
         assert start.call_count == finish.call_count == 2
         assert all(trainer._failed for trainer in trainers)
         return
-    for _ in range(2):
-        _run_concurrent(*[trainer.send_weights for trainer in trainers])
-        torch.testing.assert_close(loaded["weight"], tensor)
-        tensor.add_(100)
+    first_weight = tensor.clone()
+    _run_concurrent(*[trainer.send_weights for trainer in trainers])
+    retained = loaded["weight"]
+    torch.testing.assert_close(retained, first_weight)
+
+    tensor.add_(100)
+    _run_concurrent(*[trainer.send_weights for trainer in trainers])
+    torch.testing.assert_close(loaded["weight"], tensor)
+    torch.testing.assert_close(retained, first_weight)
     assert start.call_args_list == [call(worker.model)] * (2 + failures)
     assert finish.call_args_list == [call(worker.model, worker.model_config, worker.device)] * (2 + failures)
 

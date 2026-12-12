@@ -290,9 +290,6 @@ class _TransferSession:
     comm_stream: torch.npu.Stream | None = None
     plan_agreed: bool = True
     slots: tuple[_PackedSlot, _PackedSlot] | None = field(default=None, init=False)
-    _fallback_buffers: dict[int, torch.Tensor] = field(default_factory=dict, init=False)
-    _fallback_bytes: int = field(default=0, init=False)
-    _fallback_stream: torch.npu.Stream | None = field(default=None, init=False)
     # On a failed non-packed stream drain, keep tensors alive until process exit
     # because raw HCCL pointers are invisible to PyTorch's NPU allocator.
     _unsynchronized_tensors: ClassVar[list[torch.Tensor]] = []
@@ -300,25 +297,7 @@ class _TransferSession:
     def close(self) -> None:
         self.comm_stream = None
         self.slots = None
-        self._fallback_buffers.clear()
-        self._fallback_bytes = 0
-        self._fallback_stream = None
         self.group.close()
-
-    def fallback_buffer(self, index: int, meta: M2NParamMeta, stream: torch.npu.Stream) -> torch.Tensor:
-        # The loader may retain multiple weights. Never alias different indices
-        # and cap persistent storage even for a fully replicated checkpoint.
-        buffer = self._fallback_buffers.get(index)
-        if buffer is None:
-            buffer = torch.empty(meta.shape, dtype=meta.dtype, device=self.group.device)
-            if self._fallback_bytes + buffer.nbytes > _MAX_STAGING_BYTES:
-                return buffer
-            self._fallback_buffers[index] = buffer
-            self._fallback_bytes += buffer.nbytes
-        if self._fallback_stream is not None and self._fallback_stream != stream:
-            stream.wait_stream(self._fallback_stream)
-        self._fallback_stream = stream
-        return buffer
 
     def finalize_plan(
         self,
@@ -795,7 +774,8 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
                 elif destination.kind == "staged":
                     yield torch.empty(destination.shape, dtype=meta.dtype, device=self.device)
                 else:
-                    yield session.fallback_buffer(index, meta, stream)
+                    # A loader can retain this tensor across updates.
+                    yield torch.empty(meta.shape, dtype=meta.dtype, device=self.device)
 
         received = session.transfer(
             stream,
