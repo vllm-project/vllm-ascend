@@ -2245,10 +2245,15 @@ class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
         return gate * torch.sigmoid(swiglu_alpha * gate) * (up + swiglu_beta)
 
 
+class A6DeviceAdaptor(BaseDeviceAdaptor):
+    """Device operation adaptor for Ascend960 (A6)."""
+
+
 def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
     adaptor_by_family = {
         DeviceAdaptorFamily.STANDARD: BaseDeviceAdaptor,
         DeviceAdaptorFamily.FP8_OPTIMIZED: A5DeviceAdaptor,
+        DeviceAdaptorFamily.A6: A6DeviceAdaptor,
         DeviceAdaptorFamily.COMPATIBILITY: Ascend310PDeviceAdaptor,
     }
     return adaptor_by_family[get_current_hardware_profile().device_adaptor_family]

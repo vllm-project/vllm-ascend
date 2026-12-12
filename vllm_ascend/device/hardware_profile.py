@@ -166,6 +166,8 @@ class HardwareCapability(Enum):
     IRQ_CPU_RESERVATION = auto()
     # Create the local communication resource used by supported KV-transfer deployments.
     LOCAL_KV_COMM_RESOURCE = auto()
+    # Disable NPU operator early start on worker initialization.
+    DISABLE_OP_EARLY_START = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
     LORA_CUSTOM_OPS = auto()
     # Use the token-fused MLA cache protocol for eligible FlashMLA models.
@@ -288,6 +290,7 @@ class DeviceAdaptorFamily(Enum):
     STANDARD = auto()
     FP8_OPTIMIZED = auto()
     COMPATIBILITY = auto()
+    A6 = auto()
 
 
 class DeviceAddressingMode(Enum):
@@ -441,6 +444,84 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
     HardwareCapability.RMS_NORM_CAST,
 }
+_A5_CAPABILITIES = frozenset(
+    {
+        HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+        HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.CANN_MEGAMOE_MXFP,
+        HardwareCapability.DEEPGEMM_MEGA_MOE,
+        HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
+        HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
+        HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
+        HardwareCapability.CLUSTER_CPU_TOPOLOGY,
+        HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
+        HardwareCapability.DSV4_COMPRESSED_CACHE,
+        HardwareCapability.DSV41_PACKED_CACHE,
+        HardwareCapability.ENGRAM_UNROTATED_GATE,
+        HardwareCapability.ENGRAM_MXFP8,
+        HardwareCapability.DEEPGEMM_MEGA_MHC,
+        HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
+        HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
+        HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+        HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+        HardwareCapability.FP8_ATTENTION,
+        HardwareCapability.CROSS_DP_HBM_ENGRAM,
+        HardwareCapability.INDEXER_QUANT_CACHE,
+        HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
+        HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+        HardwareCapability.LOCAL_KV_COMM_RESOURCE,
+        HardwareCapability.LORA_CUSTOM_OPS,
+        HardwareCapability.MC2_HIERARCHY_COMM,
+        HardwareCapability.MLA_FLASH,
+        HardwareCapability.MLAPO_NATIVE_WEIGHTS,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
+        HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
+        HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
+        HardwareCapability.MM_REDUCE_SCATTER_BF16,
+        HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
+        HardwareCapability.NPUGRAPH_EX,
+        HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.RUNTIME_CUSTOM_OPS,
+        HardwareCapability.STANDARD_MAMBA_PATCH,
+        HardwareCapability.STANDARD_WORKER_PATCHES,
+        HardwareCapability.SWIGLU_OAI_MX_QUANT,
+        HardwareCapability.TRITON_BATCH_MEMCPY,
+        HardwareCapability.UNRESTRICTED_MLAPO,
+        HardwareCapability.NPU_TOP_K_TOP_P,
+    }
+)
+# A6 reuses A5's validated capability set minus contracts not supported on A6.
+_A6_UNSUPPORTED_CAPABILITIES = frozenset(
+    {
+        # Use generic cache writes without changing tensor views or dtypes.
+        HardwareCapability.SCATTER_ND_CACHE_STORE,
+        HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+        HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.ATB_EXTENSIONS,
+        HardwareCapability.ATB_WARMUP,
+        # No flash-attention-npu models are enabled on A6.
+        HardwareCapability.FLASH_ATTN_NPU_3,
+        # The muls_add fusion pass traces torch._foreach_add (aclnnForeachAddListV2),
+        # which has no ascend960dt binary on A6.
+        HardwareCapability.GRAPH_MULS_ADD_FUSION,
+        # The current A6 CANN MatMul+ReduceScatter kernel rejects the fusion pass's
+        # AIV communication mode. Sequence parallelism uses unfused ops.
+        HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
+        # CANN registers no ascend960dt TopKTopP binary, so sampling falls back
+        # to the PyTorch implementation.
+        HardwareCapability.NPU_TOP_K_TOP_P,
+    }
+)
+_A6_CAPABILITIES = (_A5_CAPABILITIES - _A6_UNSUPPORTED_CAPABILITIES) | {
+    HardwareCapability.DISABLE_OP_EARLY_START,
+}
 _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
 _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyType(
     {
@@ -547,59 +628,22 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_WORLD_SIZE,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            capabilities=frozenset(
-                {
-                    HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
-                    HardwareCapability.SCATTER_ND_CACHE_STORE,
-                    HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
-                    HardwareCapability.CANN_MEGAMOE,
-                    HardwareCapability.CANN_MEGAMOE_MXFP,
-                    HardwareCapability.DEEPGEMM_MEGA_MOE,
-                    HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
-                    HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
-                    HardwareCapability.FLASH_ATTN_NPU_3,
-                    HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
-                    HardwareCapability.CLUSTER_CPU_TOPOLOGY,
-                    HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
-                    HardwareCapability.DSV4_COMPRESSED_CACHE,
-                    HardwareCapability.DSV41_PACKED_CACHE,
-                    HardwareCapability.ENGRAM_UNROTATED_GATE,
-                    HardwareCapability.ENGRAM_MXFP8,
-                    HardwareCapability.DEEPGEMM_MEGA_MHC,
-                    HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
-                    HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
-                    HardwareCapability.FLA_GDN_PREFILL,
-                    HardwareCapability.FLA_GDN_RECURRENT_FUSION,
-                    HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
-                    HardwareCapability.FP8_ATTENTION,
-                    HardwareCapability.CROSS_DP_HBM_ENGRAM,
-                    HardwareCapability.INDEXER_QUANT_CACHE,
-                    HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
-                    HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
-                    HardwareCapability.GRAPH_MULS_ADD_FUSION,
-                    HardwareCapability.GRAPH_NORM_QUANT_FUSION,
-                    HardwareCapability.LOCAL_KV_COMM_RESOURCE,
-                    HardwareCapability.LORA_CUSTOM_OPS,
-                    HardwareCapability.MC2_HIERARCHY_COMM,
-                    HardwareCapability.MLA_FLASH,
-                    HardwareCapability.MLAPO_NATIVE_WEIGHTS,
-                    HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
-                    HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
-                    HardwareCapability.MOE_DISPATCH_SHARED_EXPERT_ARGS,
-                    HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE,
-                    HardwareCapability.MM_REDUCE_SCATTER_BF16,
-                    HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
-                    HardwareCapability.NPUGRAPH_EX,
-                    HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
-                    HardwareCapability.RUNTIME_CUSTOM_OPS,
-                    HardwareCapability.STANDARD_MAMBA_PATCH,
-                    HardwareCapability.STANDARD_WORKER_PATCHES,
-                    HardwareCapability.SWIGLU_OAI_MX_QUANT,
-                    HardwareCapability.TRITON_BATCH_MEMCPY,
-                    HardwareCapability.UNRESTRICTED_MLAPO,
-                    HardwareCapability.NPU_TOP_K_TOP_P,
-                }
-            ),
+            capabilities=_A5_CAPABILITIES,
+        ),
+        # Ascend960 (A6): reuse A5's validated capability set minus contracts
+        # not supported on A6.
+        AscendDeviceType.A6: HardwareProfile(
+            _device_type=AscendDeviceType.A6,
+            attention_backend_family=AttentionBackendFamily.STANDARD,
+            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
+            default_worker_cls=_DEFAULT_WORKER_CLS,
+            device_adaptor_family=DeviceAdaptorFamily.A6,
+            device_addressing_mode=DeviceAddressingMode.DIRECT,
+            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
+            moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+            quantization_backend_family=QuantizationBackendFamily.STANDARD,
+            native_weight_formats=_FP8_WEIGHT_FORMATS,
+            capabilities=_A6_CAPABILITIES,
         ),
     }
 )
