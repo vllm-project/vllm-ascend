@@ -128,7 +128,7 @@ Whether the E2E suite runs on your pull request depends on a label. Only users w
 | `main2main` | The full suite, once against the verified vLLM main commit and once against the matched release tag. |
 | `ready-a5` | Adds the curated A5 tests to the run. On its own it does not start the recommended E2E suite. A5 capacity is limited, so this is opt-in. |
 
-A pull request that changes source code cannot merge until a labeled run has passed. Source code means `vllm_ascend/`, `csrc/`, the build files, `tools/`, the unit tests under `tests/ut/`, and the PR E2E tests under `tests/e2e/pull_request/`. If nobody has added a label, ask for `ready-precise` in a comment. [How CI works](./ci.md) explains what each label selects and which paths count as source.
+A pull request that changes source code cannot merge until a labeled run has passed. Source code means `vllm_ascend/`, `csrc/`, the build files, `tools/`, and the PR E2E tests under `tests/e2e/pull_request/`. A pull request that only changes the unit tests under `tests/ut/` needs no label: pre-commit and the CPU unit tests are enough. If nobody has added a label, ask for `ready-precise` in a comment. [How CI works](./ci.md) explains what each label selects and which paths count as source.
 
 ### Keep the pull request mergeable
 
