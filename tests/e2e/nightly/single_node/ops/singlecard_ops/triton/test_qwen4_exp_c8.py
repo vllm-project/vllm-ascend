@@ -15,11 +15,16 @@ import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: E402,F
 
 enable_custom_op()
 
-from vllm_ascend.models.qwen4_exp.c8_formats import quantize_qsa_rows, quantize_qsa_values  # noqa: E402
+from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
+    qsa_int8_c8_indexer_cache_views,
+    quantize_qsa_rows,
+    quantize_qsa_values,
+)
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.gbsa_int8_quantization import store_qsa_c8_kv_rows  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.gbsa_int8_quantization import quantize_qsa_query, store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.lightning_indexer_int8_quantization import (  # noqa: E402
+    prepare_qli_metadata_inputs,
     prepare_qli_query,
     qli_padded_query_heads,
     store_qsa_c8_rows,
@@ -48,6 +53,95 @@ def _dense_ref(query, kc, vc, ks, table, lengths, v_scale):
         exp = (score - score.amax(-1, keepdim=True)).exp()
         out[row] = torch.einsum("hs,shd->hd", (exp * 127).round() / 127, vals) / exp.sum(-1, keepdim=True)
     return out
+
+
+@pytest.mark.parametrize("dim", [128, 256])
+@torch.inference_mode()
+def test_quantize_qsa_query(dim):
+    init_device_properties_triton()
+    # Twenty rows exercise the final partial 16-row tile and a non-contiguous query.
+    query = torch.randn(5, dim, 4, dtype=torch.bfloat16).transpose(1, 2)
+    query[0, 0].zero_()
+    query[0, 1, :5] = torch.tensor([127, 0.5, 1.5, -0.5, -1.5])
+    # Compare against device FP32 division. A one-ULP CPU scale difference can
+    # move a halfway value across the round-to-nearest-even boundary.
+    query = query.npu()
+    expected_codes, expected_scales = quantize_qsa_rows(query)
+    codes, scales = quantize_qsa_query(query)
+    assert codes[0, 1, :5].cpu().tolist() == [127, 0, 2, 0, -2]
+    torch.testing.assert_close(codes.cpu(), expected_codes.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(scales.cpu(), expected_scales.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("heads", "padded"), [(4, 4), (5, 8), (16, 16), (17, 32), (64, 64)])
+@torch.inference_mode()
+def test_prepare_qli_query(heads, padded):
+    init_device_properties_triton()
+    query = torch.randn(3, 128, heads, dtype=torch.bfloat16).transpose(1, 2)
+    query = query.npu()
+    expected_codes, expected_scales = quantize_qsa_rows(query)
+    codes, scales, weights = prepare_qli_query(query)
+    assert codes.shape == (3, padded, 128)
+    torch.testing.assert_close(codes[:, :heads].cpu(), expected_codes.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(scales[:, :heads].cpu(), expected_scales.half().cpu(), rtol=0, atol=0)
+    expected_weights = torch.zeros(3, padded, dtype=torch.float16)
+    expected_weights[:, :heads] = query.shape[-1] ** -0.5
+    torch.testing.assert_close(weights.cpu(), expected_weights, rtol=0, atol=0)
+    if heads < padded:
+        assert not codes[:, heads:].cpu().any()
+        assert (scales[:, heads:].cpu() == 1).all()
+
+
+@torch.inference_mode()
+def test_prepare_qli_metadata_inputs():
+    table = torch.arange(12, dtype=torch.int32).view(2, 6)[:, ::2]
+    requests = torch.tensor([0, 0, 1, -1], dtype=torch.int32)
+    positions = torch.tensor([2, 3, 15, -1], dtype=torch.int32)
+    lengths = torch.tensor([8, 11], dtype=torch.int32)
+    cu_q, visible, pages = prepare_qli_metadata_inputs(
+        table.npu(), requests.npu(), positions.npu(), lengths.npu(), compress_ratio=4
+    )
+    torch.testing.assert_close(cu_q.cpu(), torch.arange(5, dtype=torch.int32))
+    torch.testing.assert_close(visible.cpu(), torch.tensor([0, 1, 2, 0], dtype=torch.int32))
+    torch.testing.assert_close(pages.cpu(), table[requests.long()])
+
+
+@torch.inference_mode()
+def test_store_indexer_rows_across_pages():
+    init_device_properties_triton()
+    cache = torch.zeros(2, 32, 1, 132, dtype=torch.int8)
+    rows = torch.randn(4, 1, 128, dtype=torch.bfloat16)
+    slots = torch.tensor([-1, 31, 32, 64])
+    actual = cache.npu()
+    store_qsa_c8_rows(actual, slots.npu(), rows.npu())
+    codes, scales = qsa_int8_c8_indexer_cache_views(cache)
+    expected_codes, expected_scales = quantize_qsa_rows(rows[1:3].npu())
+    codes[0, 31], codes[1, 0] = expected_codes.cpu().unbind()
+    scales[0, 31], scales[1, 0] = expected_scales.half().cpu().unbind()
+    torch.testing.assert_close(actual.cpu(), cache, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_store_kv_rows_across_pages():
+    init_device_properties_triton()
+    keys = torch.randn(4, 2, 128, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    v_scale = torch.linspace(0.01, 0.04, 256).view(2, 128)
+    slots = torch.tensor([-1, 127, 128, 256])
+    cache = torch.zeros(2, 2, 128, 2, 128, dtype=torch.int8)
+    scales = torch.zeros(2, 2, 128)
+    actual, actual_scales = cache.npu(), scales.npu()
+    store_qsa_c8_kv_rows(
+        actual[:, 0], actual[:, 1], actual_scales, slots.npu(), keys.npu(), values.npu(), v_scale.npu()
+    )
+    k_codes, k_scales = quantize_qsa_rows(keys[1:3].npu())
+    v_codes = quantize_qsa_values(values[1:3].npu(), v_scale.npu())
+    for row, (page, offset) in enumerate(((0, 127), (1, 0))):
+        cache[page, 0, offset] = k_codes[row].cpu()
+        cache[page, 1, offset] = v_codes[row].cpu()
+        scales[page, :, offset] = k_scales[row].cpu()
+    torch.testing.assert_close(actual.cpu(), cache, rtol=0, atol=0)
+    torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
 
 
 @torch.inference_mode()
