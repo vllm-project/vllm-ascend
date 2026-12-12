@@ -28,6 +28,7 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.ascend_config import is_deepgemm_mega_moe_requested
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -591,6 +592,12 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         vllm_config = get_current_vllm_config()
         use_mega_moe = use_cann_megamoe(vllm_config)
+        if use_mega_moe and is_deepgemm_mega_moe_requested(vllm_config):
+            from vllm_ascend.ops.fused_moe.deepinfer_megamoe import prepare_weights
+
+            prepare_weights(layer, vllm_config)
+            layer._mxfp8_transformed = True
+            return
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
             _, k, n = layer.w13_weight.shape

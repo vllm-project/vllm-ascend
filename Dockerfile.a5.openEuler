@@ -125,12 +125,12 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
 
 # ===== Install deep-build wheels & precompiled JIT cache (Ascend 950 aarch64) =====
 # Published by https://github.com/vllm-ascend/deep-build CI to the Ascend PyPI repo.
-ARG DEEP_GEMM_ASCEND_VERSION="0.1.6+gfd5d22d.cann9.3.0.20261203200000"
+ARG DEEP_GEMM_ASCEND_VERSION="0.1.6.post1+gfd5d22d.cann9.3.0.20261203200000"
 ARG DEEP_EP_ASCEND_VERSION="1.1.0+ga161447.cann9.3.0.20261203200000"
 ARG DEEP_SELECT_ASCEND_VERSION="1.0.0+gbfa4507.cann9.3.0.20261203200000"
 ARG FLASH_MLA_ASCEND_VERSION="0.1.0+gbfba1fd.cann9.3.0.20261203200000"
 ARG TILE_KERNELS_VERSION="2.2.0+g370fc7f.cann9.3.0.20261203200000"
-ARG DEEP_JIT_CACHE_A5_VERSION="26.12.0+cann9.3.0.20261203200000.tl0115"
+ARG DEEP_JIT_CACHE_A5_VERSION="26.12.0.post1+cann9.3.0.20261203200000.tl0115"
 RUN case "$(uname -m)" in \
   aarch64) \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
