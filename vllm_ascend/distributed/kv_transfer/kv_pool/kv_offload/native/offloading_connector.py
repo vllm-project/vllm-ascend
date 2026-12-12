@@ -343,6 +343,18 @@ class AscendOffloadingConnector(OffloadingConnector):
 
     connector_worker: OffloadingConnectorWorker | None
 
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        # Upstream OffloadingConnector requests LBHNC (HND) for CUDA kernels,
+        # which would force non-HiSparse Ascend GQA models onto 4D BNSD even
+        # when legacy combined [K|V] pages are non-contiguous (unsupported by
+        # arch22 FIA for shapes like head_dim=128). AscendOffloadingConnectorWorker
+        # transfers raw block bytes and is layout-agnostic across NHD and HND,
+        # so only require BLHNC for HiSparse and let default/env layout apply.
+        if vllm_config.attention_config.hisparse_config is not None:
+            return "BLHNC"
+        return None
+
     def __init__(
         self,
         vllm_config: VllmConfig,

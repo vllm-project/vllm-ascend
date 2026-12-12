@@ -160,23 +160,46 @@ def _allocate_unified(
     return raw, caches
 
 
+def _assert_write_isolation(
+    raw: torch.Tensor,
+    caches: dict[str, tuple[torch.Tensor, ...]],
+    *,
+    sentinel: int = 33,
+    probe: int = 77,
+) -> None:
+    snapshot = raw.clone()
+    for name, parts in caches.items():
+        for comp_idx, part in enumerate(parts):
+            if part.numel() == 0:
+                continue
+            part.view(torch.uint8).fill_(probe)
+            for other_name, other_parts in caches.items():
+                for other_idx, other_part in enumerate(other_parts):
+                    if (other_name, other_idx) == (name, comp_idx) or other_part.numel() == 0:
+                        continue
+                    assert bool((other_part.view(torch.uint8) == sentinel).all()), (
+                        f"Write into {name}[{comp_idx}] bled into {other_name}[{other_idx}]"
+                    )
+            raw.copy_(snapshot)
+
+
 @pytest.mark.parametrize(
-    "main_dtype,packed_flag,main_width,nope_dim,rope_dim",
+    "main_dtype,packed_flag,main_width,nope_dim,rope_dim,idx_dtype,idx_width,scale_dim,scale_dtype,li_c4",
     [
-        (torch.bfloat16, None, 16, 12, 4),
-        (torch.float16, None, 16, 12, 4),
-        (torch.uint8, "cache_sparse_sfa_hif8", 12, 12, 0),
-        (torch.int8, "cache_sparse_sfa_c8", 20, None, 4),
-        (torch.uint8, "cache_sparse_sfa_turboquant", 18, None, 4),
+        (torch.bfloat16, None, 16, 12, 4, torch.bfloat16, 8, 0, torch.int8, False),
+        (torch.float16, None, 16, 12, 4, torch.int8, 8, 1, torch.float16, False),
+        (torch.uint8, "cache_sparse_sfa_hif8", 12, 12, 0, torch.float8_e4m3fn, 8, 1, torch.float32, False),
+        (torch.int8, "cache_sparse_sfa_c8", 20, None, 4, torch.int8, 8, 1, torch.float16, False),
+        (torch.int8, "cache_sparse_sfa_c8", 20, None, 4, torch.uint8, 8, 4, torch.float8_e8m0fnu, True),
+        (torch.uint8, "cache_sparse_sfa_turboquant", 18, None, 4, torch.uint8, 8, 4, torch.float8_e8m0fnu, True),
     ],
-)
-@pytest.mark.parametrize(
-    "idx_dtype,idx_width,scale_dim,scale_dtype,li_c4",
-    [
-        (torch.bfloat16, 8, 0, torch.int8, False),
-        (torch.int8, 8, 1, torch.float16, False),
-        (torch.float8_e4m3fn, 8, 1, torch.float32, False),
-        (torch.uint8, 8, 4, torch.float8_e8m0fnu, True),
+    ids=[
+        "bf16_split__idx_bf16",
+        "fp16_split__idx_int8",
+        "hif8__idx_fp8",
+        "sfa_c8__idx_int8",
+        "sfa_c8__idx_c4",
+        "turboquant__idx_c4",
     ],
 )
 def test_glm52_53_unified_pool_supports_all_sfa_and_indexer_formats(
@@ -262,19 +285,7 @@ def test_glm52_53_unified_pool_supports_all_sfa_and_indexer_formats(
             assert scale_view.data_ptr() == key_view.data_ptr() + key_view.nbytes
 
     # Byte-oracle write isolation across every layer and component.
-    snapshot = raw.clone()
-    for name, parts in caches.items():
-        for part in parts:
-            if part.numel() == 0:
-                continue
-            part.view(torch.uint8).fill_(91)
-            for other_name, other_parts in caches.items():
-                for other_part in other_parts:
-                    if other_part.data_ptr() != part.data_ptr() and other_part.numel() > 0:
-                        assert bool((other_part.view(torch.uint8) == 33).all()), (
-                            f"Write into {name} bled into {other_name}"
-                        )
-            raw.copy_(snapshot)
+    _assert_write_isolation(raw, caches, probe=91)
 
 
 def test_split_main_and_contiguous_indexer_exact_byte_oracle():
@@ -419,17 +430,7 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
     assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
     assert draft_k.stride(0) * draft_k.element_size() == draft_k[0].nbytes + draft_v[0].nbytes
 
-    snapshot = raw.clone()
-    for name, parts in caches.items():
-        for part in parts:
-            part.view(torch.uint8).fill_(77)
-            for other_name, other_parts in caches.items():
-                for other_part in other_parts:
-                    if other_part.data_ptr() != part.data_ptr():
-                        assert bool((other_part.view(torch.uint8) == 33).all()), (
-                            f"Write into {name} bled into {other_name}"
-                        )
-            raw.copy_(snapshot)
+    _assert_write_isolation(raw, caches)
 
 
 @pytest.mark.parametrize(
@@ -511,17 +512,12 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
     assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k[0].nbytes
     assert draft_k.stride(0) * draft_k.element_size() == draft_k[0].nbytes + draft_v[0].nbytes
 
-    snapshot = raw.clone()
-    for name, parts in caches.items():
-        for part in parts:
-            part.view(torch.uint8).fill_(77)
-            for other_name, other_parts in caches.items():
-                for other_part in other_parts:
-                    if other_part.data_ptr() != part.data_ptr():
-                        assert bool((other_part.view(torch.uint8) == 33).all()), (
-                            f"Write into {name} bled into {other_name}"
-                        )
-            raw.copy_(snapshot)
+    _assert_write_isolation(raw, caches)
+
+    if backend_kind == "fa3":
+        non_divisible = FullAttentionSpec(block_size=192, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="must divide the manager block size"):
+            DraftBackend.get_runtime_shapes_and_dtypes(non_divisible, 3, kernel_block_size=128)
 
 
 @pytest.mark.parametrize(
