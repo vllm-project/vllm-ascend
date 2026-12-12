@@ -21,7 +21,7 @@ If the seed service or its planner advertisement fails after the model is loaded
 
 A draft model whose transferable weights are already owned by the loaded target model skips registration, seed acquisition, and transfer, and reports `source=shared_target`; see [MTP draft weight reuse](#when-does-a-draft-model-report-shared_target).
 
-Engram host-table handling and deployment-wide coordination are covered in the [FAQ](#faq).
+Engram host-table handling and load coordination are covered in the [FAQ](#faq).
 
 ## Key Concepts
 
@@ -415,16 +415,16 @@ If you intentionally start a new seed pool without upgrading, change `model_depl
 
 With Engram CPU offload enabled, RFork transfers NPU weights while offloaded DeepSeek V4.1 Engram tables are loaded from the local checkpoint. Every receiver therefore needs the matching indexed safetensors checkpoint, including the Engram weights and scales, even when a seed is available. RFork reuses the Engram shard reader and supports `dp_shared_memory=true` through its existing shared-writer synchronization. Host tables and process-local UVA pointers are not transferred.
 
-> **Coordination scope:** Whenever `engram_config` is set — with or without CPU offload — the loader stages wrapped by
-> the deployment-wide coordinator run over the deployment world's CPU group: session setup, model construction,
-> model-state preparation, host weight loading, shared-weight inspection, transfer-layout preparation, weight transfer,
-> transferred-model finalization, fallback cleanup, and local model loading. A fallback-eligible failure in one of those
-> stages — such as a seed miss, registration failure, or transfer failure — on any rank makes every rank load locally,
-> while failures in wrapped stages that cannot be safely retried, such as model construction, shared-weight
-> finalization, fallback cleanup, and local loading, abort every rank instead of splitting the group. Bypass selection
-> and processed-layout detection run before the coordinator is created, so they are not covered by this coordination.
-> This coordination is not yet covered by dedicated distributed tests; validate group fallback behavior on target
-> hardware before relying on it.
+> **Coordination scope:** When `engram_config` is set, RFork coordinates main model loading across the deployment
+> using the world CPU group. For a pipeline-parallel MoE target, only the last pipeline stage loads the draft.
+> Those ranks coordinate draft loading through that stage's expert parallel CPU group.
+>
+> RFork coordinates session setup, model construction, model-state preparation, host weight loading, shared-weight
+> inspection and finalization, transfer-layout preparation, weight transfer, transferred-model finalization,
+> fallback cleanup, and local model loading. A seed miss or a recoverable registration or transfer failure
+> makes all participants in the group load locally after successful cleanup.
+> Failures during model construction, shared-weight finalization, fallback cleanup, or local loading abort the group.
+> Bypass selection and processed-layout detection happen before coordination begins.
 
 The host-table rules below apply only with Engram CPU offload. The host table must finish loading before destination registration or shared-weight reuse. RFork records completion for the supported DeepSeek table implementation and checks tensor identity, storage address, and checkpoint binding before exempting its host tensors from the non-NPU state check. Other registered parameters and buffers that remain on CPU are still rejected. After the default loader successfully returns, RFork records the same state so the locally loaded instance can publish its NPU weights as a seed. The model implementation and its default loading path require no RFork hooks.
 
@@ -482,7 +482,7 @@ For MTP drafts using `AscendDeepSeekMTP` and DeepSeek V4/V4.1 DSpark drafts, RFo
 
 When a draft model is loaded after its target model, RFork checks whether every transferable draft tensor already falls inside a weight block registered by the target. If all draft weights are shared, no draft weight is independent, and no non-NPU state remains, RFork skips destination registration, seed acquisition, and the TransferEngine copy. It also skips post-load processing, because reprocessing can mutate target-owned storage, then finalizes the model and logs `source=shared_target`. This path never contacts the planner and does not publish the draft as a separate seed.
 
-If any draft tensor is independent or any non-NPU state exists, RFork follows the normal `transfer`, `local`, or `fallback` path instead. With Engram enabled, every deployment rank must reach the same decision; a split decision aborts startup rather than mixing shared and transferred draft weights.
+If any draft tensor is independent or any non-NPU state exists, RFork follows the normal `transfer`, `local`, or `fallback` path instead. With Engram enabled, all ranks loading the draft must reach the same decision; a split decision aborts startup rather than mixing shared and transferred draft weights.
 
 ### How do I configure TransferEngine ports?
 

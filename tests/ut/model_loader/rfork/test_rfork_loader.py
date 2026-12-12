@@ -678,7 +678,7 @@ def test_load_coordinator_is_transparent_without_a_world_group(monkeypatch):
     import vllm.distributed.parallel_state as parallel_state
 
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: SimpleNamespace(world_size=1, cpu_group=None))
-    coordinator = _RForkLoadCoordinator(SimpleNamespace(engram_config=object()))
+    coordinator = _RForkLoadCoordinator(SimpleNamespace(engram_config=object()), SimpleNamespace())
 
     with coordinator.stage("noop"):
         pass
@@ -693,7 +693,7 @@ def test_load_coordinator_is_transparent_without_a_world_group(monkeypatch):
 def test_load_coordinator_stage_applies_peer_outcome(monkeypatch, outcome, fallback, expected):
     _install_multi_rank_world(monkeypatch)
     _stub_all_reduce(monkeypatch, outcome)
-    coordinator = _RForkLoadCoordinator(SimpleNamespace(engram_config=object()))
+    coordinator = _RForkLoadCoordinator(SimpleNamespace(engram_config=object()), SimpleNamespace())
 
     if expected is None:
         with coordinator.stage("transfer", fallback=fallback):
@@ -707,7 +707,7 @@ def test_load_coordinator_stage_applies_peer_outcome(monkeypatch, outcome, fallb
 def test_load_coordinator_requires_unanimous_reuse(monkeypatch, outcome, expected):
     _install_multi_rank_world(monkeypatch)
     _stub_all_reduce(monkeypatch, outcome)
-    coordinator = _RForkLoadCoordinator(SimpleNamespace(engram_config=object()))
+    coordinator = _RForkLoadCoordinator(SimpleNamespace(engram_config=object()), SimpleNamespace())
 
     if expected is None:
         with pytest.raises(_RForkLoadAborted, match="reuse"):

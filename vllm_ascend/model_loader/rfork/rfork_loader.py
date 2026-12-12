@@ -84,20 +84,41 @@ class _RForkLoadAborted(RuntimeError):
 
 
 class _RForkLoadCoordinator:
-    """Keep Engram loader branches aligned across one deployment."""
+    """Keep Engram loader branches aligned across ranks loading the same model."""
 
-    def __init__(self, vllm_config: VllmConfig):
+    def __init__(self, vllm_config: VllmConfig, model_config: ModelConfig):
         self.group: torch.distributed.ProcessGroup | None = None
         self.size = 1
         if getattr(vllm_config, "engram_config", None) is None:
             return
         from vllm.distributed.parallel_state import get_world_group
 
-        # The deployment world covers TP locality checks and node-local DP table sharing.
-        world = get_world_group()
-        if world.world_size > 1:
-            self.group = world.cpu_group
-            self.size = world.world_size
+        # Only the last pipeline stage loads the draft. Its EP group spans
+        # TP, PCP and DP within that stage, including when EP routing is off.
+        # Both the draft config and its PP group can report PP=1.
+        spec = getattr(vllm_config, "speculative_config", None)
+        target = getattr(spec, "target_model_config", None)
+        target_parallel = getattr(spec, "target_parallel_config", None)
+        if (
+            _is_draft_model(vllm_config, model_config)
+            and target is not None
+            and target.is_moe
+            and target_parallel is not None
+            and target_parallel.pipeline_parallel_size > 1
+        ):
+            # A missing group must not disable coordination or enlist other PP stages.
+            message = "RFork requires an initialized EP group to coordinate pipeline-parallel MoE draft loading."
+            try:
+                group = get_ep_group()
+            except AssertionError as exc:
+                raise _RForkLoadAborted(message) from exc
+            if group is None:
+                raise _RForkLoadAborted(message)
+        else:
+            group = get_world_group()
+        if group.world_size > 1:
+            self.group = group.cpu_group
+            self.size = group.world_size
 
     def _reduce(self, value: int, op: torch.distributed.ReduceOp) -> int:
         if self.group is None:
@@ -125,7 +146,7 @@ class _RForkLoadCoordinator:
         if outcome == 2:
             raise _RForkLoadAborted(f"RFork {name} failed on a rank; coordinated loading aborted.") from error
         if outcome == 1:
-            logger.warning("RFork %s failed on a rank; all deployment ranks will load locally.", name)
+            logger.warning("RFork %s failed on a rank; all participating ranks will load locally.", name)
             if error is None:
                 raise RuntimeError(f"RFork peer failed during {name}; coordinated fallback required.")
             raise error
@@ -794,7 +815,7 @@ class RForkModelLoader(BaseModelLoader):
                 )
                 return _load_with_default_loader(vllm_config, model_config, self.load_config, prefix)
 
-            coordinator = _RForkLoadCoordinator(vllm_config)
+            coordinator = _RForkLoadCoordinator(vllm_config, model_config)
             try:
                 # Keep session and TransferEngine initialization inside fallback-protected RFork loading.
                 with coordinator.stage("session setup"):
