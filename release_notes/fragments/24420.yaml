@@ -1,0 +1,5 @@
+pr: 24420
+entries:
+  - category: bugfix
+    text: >-
+      Release shared host memory and CANN registrations when an Engram or Qwen PLE startup collective fails.
