@@ -1,0 +1,6 @@
+pr: 25174
+entries:
+  - category: bugfix
+    text: With VLLM_KV_CACHE_LAYOUT=LBHNC or HND on A2/A3, 512-dim attention layers that run PagedAttention now keep the token-major KV cache, so hybrid models such as Gemma 4 no longer fail graph capture and can use MooncakeConnectorV2 for P/D disaggregation.
+    model: Gemma4
+    hardware: [A2, A3]
