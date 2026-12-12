@@ -172,6 +172,8 @@ class ReqMeta:
     save_start_token: int = 0
     # Exact producer-computed boundary for an admitted shared PD handoff.
     published_prompt_end: int = 0
+    # Producer topology for PD continuation writes only. Ordinary reads use lookup's layout.
+    store_tp: int | None = None
     # Prefix found during admission, carried to later save-only steps as a hint.
     shared_pool_prefix_end: int = 0
 
@@ -236,6 +238,7 @@ class ReqMeta:
         *,
         draft_key_suffixes: list[int | str] | None = None,
         published_prompt_end: int = 0,
+        store_tp: int | None = None,
         shared_pool_prefix_end: int = 0,
         **transfer_fields: Any,
     ) -> None:
@@ -250,6 +253,7 @@ class ReqMeta:
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
         self.published_prompt_end = published_prompt_end
+        self.store_tp = store_tp
         self.draft_key_suffixes = draft_key_suffixes or []
         self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens

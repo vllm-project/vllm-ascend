@@ -179,6 +179,7 @@ def transfer(
     kv_role=None,
     prefetch=False,
     parallel_lookup=False,
+    store_tp=4,
 ):
     layout, caches = attention(tp, rank, source=source, chunk=4)
     spec = next(iter(layout.specs.values()))
@@ -196,7 +197,7 @@ def transfer(
                 kv_connector="LayerwisePoolConnector",
                 kv_role=kv_role,
                 kv_connector_extra_config={
-                    "store_tp_size": 4,
+                    "store_tp_size": store_tp,
                     "use_layerwise": layerwise,
                     "shared_pool_prefetch": prefetch,
                     "cache_prefix": "weights-v1",

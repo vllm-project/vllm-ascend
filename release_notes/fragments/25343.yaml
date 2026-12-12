@@ -1,0 +1,15 @@
+pr: 25343
+entries:
+  - category: config
+    text: >-
+      LayerwisePoolConnector consumers now select the producer's Store TP from
+      each request's kv_transfer_params, so their launch configuration no longer
+      needs the producer's store_tp_size and one consumer can receive handoffs
+      from different compatible producer TP sizes. Omitting store_tp_size now
+      defaults it to local TP; an explicit consumer value still selects its
+      ordinary pool lookup layout. Producer TP must remain a positive multiple
+      of consumer TP, with PP, PCP and DCP equal to 1.
+  - category: bugfix
+    text: >-
+      Fixed worker crashes when LayerwisePoolConnector reuses a shared-pool
+      prefix with layerwise loading enabled.
