@@ -164,11 +164,39 @@ class GlobalTE:
             # stray call here cannot register a still-registered buffer twice.
             if self.registered_buffers:
                 return
-            for ptr, size in zip(ptrs, sizes):
-                ret_value = self.transfer_engine.register_memory(ptr, size)
-                if ret_value != 0:
-                    raise RuntimeError("Mooncake memory registration failed.")
-            self.registered_buffers = list(zip(ptrs, sizes))
+            registered_in_call: list[tuple[int, int]] = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret_value = self.transfer_engine.register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, size={size}, ret={ret_value!r}."
+                        )
+                    registered_in_call.append((ptr, size))
+            except Exception:
+                still_registered: list[tuple[int, int]] = []
+                for prev_ptr, prev_size in reversed(registered_in_call):
+                    try:
+                        unreg_ret = self.transfer_engine.unregister_memory(prev_ptr)
+                    except Exception:
+                        logger.warning(
+                            "Failed to roll back partial GlobalTE registration for ptr=%#x",
+                            prev_ptr,
+                        )
+                        still_registered.append((prev_ptr, prev_size))
+                        continue
+                    if unreg_ret != 0:
+                        logger.warning(
+                            "GlobalTE rollback unregister_memory returned %r for ptr=%#x; retaining tracked address",
+                            unreg_ret,
+                            prev_ptr,
+                        )
+                        still_registered.append((prev_ptr, prev_size))
+                if still_registered:
+                    still_registered.reverse()
+                    self.registered_buffers = still_registered
+                raise
+            self.registered_buffers = registered_in_call
 
     def unregister_buffer(self):
         with self.register_buffer_lock:

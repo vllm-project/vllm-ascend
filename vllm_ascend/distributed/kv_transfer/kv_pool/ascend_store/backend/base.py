@@ -17,6 +17,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 QOS_VALUE_MIN = 0
 QOS_VALUE_MAX = 7
 QOS_WARNING_THRESHOLD = 4
+DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
+DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
 
 def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | None:
@@ -66,6 +68,22 @@ class BatchResultShapeError(RuntimeError):
     """Raised when a backend returns malformed per-key batch results."""
 
 
+class TransferCompletionUnknown(RuntimeError):
+    """Raised when native DMA/RDMA transfer completion cannot be proven.
+
+    Callers must retain source/destination HBM buffers and veto buffer
+    unregistration or memory release until process recovery.
+    """
+
+
+class StoreCapacityError(RuntimeError):
+    """Raised when a store PUT settled cleanly with capacity exhaustion (-200)."""
+
+    def __init__(self, message: str, results: Iterable[int] = ()) -> None:
+        super().__init__(message)
+        self.results: tuple[int, ...] = tuple(int(v) for v in results)
+
+
 def require_aligned_batch_results(
     operation: str,
     keys: list[str],
@@ -103,6 +121,7 @@ class Backend(ABC):
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
     strict_get_results: bool = False
+    _completion_unknown: bool = False
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:

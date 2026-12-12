@@ -179,6 +179,30 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         } and not extra_config.get("use_layerwise", False)
 
     @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
+        if vllm_config.model_config is None or vllm_config.kv_transfer_config is None:
+            return None
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        if "store_tp_size" in extra_config and not getattr(vllm_config.model_config, "use_mla", False):
+            return "HND"
+        return None
+
+    @property
+    def has_unordered_loads(self) -> bool:
+        if (
+            self.shared_pool_enabled
+            and getattr(self, "backend_name", "") == "mooncake"
+            and not getattr(self, "use_layerwise", False)
+        ):
+            return getattr(self, "load_async", False) is True and getattr(
+                self, "enable_lookup", self.kv_role != "kv_consumer"
+            )
+        base_val = getattr(super(), "has_unordered_loads", None)
+        if base_val is not None:
+            return bool(base_val)
+        return self.kv_role in ("kv_consumer", "kv_both")
+
+    @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """
         AscendStore requires PIECEWISE CUDA graph mode when layerwise
@@ -208,6 +232,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         else:
             self.use_layerwise = extra_config.get("use_layerwise", False)
         self.save_decode_cache = extra_config.get("save_decode_cache", False)
+        self.load_async = extra_config.get("load_async", False)
+        self.enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
         self.supports_attention_prefetch_gate = self.use_layerwise and not self.shared_pool_enabled
         self.backend_name = extra_config.get("backend", "mooncake").lower()
         if has_hisparse_cache_layout(kv_cache_config):
@@ -447,6 +473,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def unregister_kv_caches(self) -> None:
         assert self.connector_worker is not None
+        if self.connector_worker.shared_pool is not None:
+            self.connector_worker.shared_pool.drain_queued_saves()
         self.connector_worker.m_store.unregister_kv_caches()
 
     def restore_kv_caches(self) -> None:
