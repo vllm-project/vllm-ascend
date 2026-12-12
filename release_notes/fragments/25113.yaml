@@ -1,0 +1,8 @@
+pr: 25113
+entries:
+  - category: bugfix
+    text: >-
+      Fixed `LayerNormFn` in `vllm_ascend/ops/triton/fla/layernorm_guard.py`
+      silently ignoring `activation="sigmoid"` and applying SiLU gating
+      instead, and ensured padded tail lanes cannot affect LayerNorm mean
+      reductions on non-power-of-two group sizes.
