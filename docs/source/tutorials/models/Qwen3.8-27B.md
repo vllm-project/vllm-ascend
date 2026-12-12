@@ -436,7 +436,7 @@ This example deploys **3P1D on one 16-NPU Atlas 800I A3 host** for the 64K-input
 | Prefill P2    | 12,13            | 2  | 1  | 8083      | 58030            | 2           |
 | Decode D0     | 14,15            | 2  | 1  | 8088      | 58080            | 7           |
 
-We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV1` with the standard Pull proxy in [Section 5.4](#54-request-forwarding).
+We recommend using Mooncake for deployment. Refer to [Mooncake](../features/pd_disaggregation_mooncake_multi_node.md) for the general PD disaggregation workflow. This example uses `MooncakeConnectorV1` with the standard Pull proxy in [Section 5.5](#55-request-forwarding).
 
 #### 5.2.1 Prefill Service Group
 
@@ -579,7 +579,7 @@ bash run_d.sh
 
 #### 5.2.3 Proxy
 
-After all P and D services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.4](#54-request-forwarding)):
+After all P and D services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.5](#55-request-forwarding)):
 
 ```shell
 unset ftp_proxy
@@ -778,13 +778,323 @@ Send client requests to `http://<HOST_IP>:8090`.
 - C8 (`--kv-cache-dtype mxfp8`) is supported on 950PR&950DT Products only. With it enabled, `--block-size` must be a multiple of 512 (it defaults to 512 if unset).
 - After the PD data path is up, check outputs for repeated punctuation or abnormal repetition, which indicate a KV-transfer or quantization mismatch.
 
-### 5.4 Request Forwarding {: #54-request-forwarding }
+### 5.4 1P1D Deployment with Memcache KV Cache Pool (Atlas 800I A3) {: #54-1p1d-deployment-with-memcache-kv-cache-pool-atlas-800i-a3 }
+
+This section adds a DRAM KV Cache Pool to the Atlas 800I A3 PD deployment in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3). `MultiConnector` combines `MooncakeConnectorV1` for P-to-D transfer with `AscendStoreConnector` for Memcache access. Prefill looks up, loads, and stores reusable prefixes; Decode receives KV from Prefill. Set `use_layerwise: false` in the `AscendStoreConnector` child on both Prefill and Decode.
+
+Both roles retain the MTP speculative decoding, quantization, and model settings from ordinary PD deployment. The key differences are:
+
+- Both Prefill and Decode use `--enable-prefix-caching` instead of `--no-enable-prefix-caching`, so that prefix hits can be stored in and loaded from the external pool.
+- The `--kv-transfer-config` uses `MultiConnector` wrapping `MooncakeConnectorV1` and `AscendStoreConnector` instead of `MooncakeConnectorV1` alone.
+- Additional environment variables are required for the Memcache runtime.
+
+#### 5.4.1 Prepare Memcache
+
+Install `memcache-hybrid` on the deployment node. Create a working directory for the pooled deployment:
+
+```shell
+mkdir -p ~/qwen38-memcache
+cd ~/qwen38-memcache
+```
+
+Create `mmc-meta.conf` for the MetaService:
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5001
+ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6001
+ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:7001
+ock.mmc.log_level = info
+```
+
+Create `mmc-local.conf` for the embedded LocalService used by vLLM workers:
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5001
+ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6001
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_sdma
+ock.mmc.local_service.dram.size = 0GB
+ock.mmc.local_service.max.dram.size = 1024GB
+```
+
+`protocol` is `device_sdma` for intra-node transfer on A3; use `device_rdma` on A2. `dram.size` is set to `0GB` because a standalone LocalService process manages the DRAM pool (see below). `max.dram.size` is the upper bound for any LocalService contribution. `world_size` is the maximum number of LocalServices in the pool.
+
+Create `mmc-local-standalone.conf` for the standalone LocalService:
+
+```ini
+ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5001
+ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6001
+ock.mmc.log_level = info
+ock.mmc.local_service.world_size = 256
+ock.mmc.local_service.protocol = device_sdma
+ock.mmc.local_service.dram.size = 200GB
+ock.mmc.local_service.max.dram.size = 1024GB
+```
+
+The standalone LocalService contributes `200GB` of DRAM to the pool. Adjust this value to the available host memory after model loading.
+
+Create `mmc-local-standalone.py`:
+
+```python
+import time
+
+from memcache_hybrid import DistributedObjectStore
+
+store = DistributedObjectStore()
+result = store.init(0)
+if result != 0:
+    raise RuntimeError(f"Failed to initialize Memcache: {result}")
+print("Successfully initialized Memcache")
+
+while True:
+    time.sleep(1)
+```
+
+Start the MetaService before starting vLLM:
+
+```shell
+export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
+```
+
+Keep MetaService running in its terminal. After MetaService is ready, start the standalone LocalService:
+
+```shell
+export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
+python3 mmc-local-standalone.py
+```
+
+#### 5.4.2 Start the Prefill Service Group with Pooling
+
+Create `run_p_mmc.sh` on the A3 host. Set `MODEL_PATH`, `MEMCACHE_CONFIG_DIR`, and `NETWORK_CARD_NAME` for the deployment environment. The script below is for P0; adjust `ASCEND_RT_VISIBLE_DEVICES`, `--port`, and `kv_port` for additional Prefill groups.
+
+```shell
+#!/usr/bin/env bash
+set -euo pipefail
+
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"
+MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+export ASCEND_RT_VISIBLE_DEVICES=8,9
+export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+export OMP_NUM_THREADS=1
+sysctl -w vm.swappiness=0 || true
+sysctl -w kernel.numa_balancing=0 || true
+sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+export TASK_QUEUE_ENABLE=2
+
+# HCCL_OP_EXPANSION_MODE="AIV" is only used on the Decode side; unset any
+# value inherited from a previous Decode/co-located session in this terminal,
+# otherwise long-input Prefill slows down.
+unset HCCL_OP_EXPANSION_MODE
+
+# Single-host deployment; use the host service IP for multi-host deployment
+export HCCL_IF_IP="127.0.0.1"
+export HCCL_BUFFSIZE=512
+export ASCEND_BUFFER_POOL="0:0"
+# e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
+# or Mooncake transfer setup fails)
+export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+# Parameters required by the Memcache KV Cache Pool.
+export PYTHONHASHSEED=0
+export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+export LD_LIBRARY_PATH="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/"
+export HCCL_IF_BASE_PORT=61000
+export ACL_OP_INIT_MODE=1
+export ASCEND_ENABLE_USE_FABRIC_MEM=1
+
+vllm serve "${MODEL_PATH}" \
+    --host 0.0.0.0 \
+    --port 8081 \
+    --data-parallel-size 1 \
+    --tensor-parallel-size 2 \
+    --served-model-name "qwen3.8" \
+    --max-model-len 262144 \
+    --max-num-batched-tokens 16384 \
+    --max-num-seqs 32 \
+    --gpu-memory-utilization 0.85 \
+    --dtype bfloat16 \
+    --quantization ascend \
+    --enforce-eager \
+    --enable-prefix-caching \
+    --trust-remote-code \
+    --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+    --additional-config '{"enable_cpu_binding": true}' \
+    --kv-transfer-config '{
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV1",
+                    "kv_role": "kv_producer",
+                    "kv_port": 58010,
+                    "kv_connector_extra_config": {
+                        "prefill": {"dp_size": 1, "tp_size": 2},
+                        "decode":  {"dp_size": 1, "tp_size": 2}
+                    }
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {
+                        "backend": "memcache",
+                        "lookup_rpc_port": "qwen38_pool_p",
+                        "use_layerwise": false
+                    }
+                }
+            ]
+        }
+    }'
+```
+
+Run the script in a separate terminal:
+
+```shell
+bash run_p_mmc.sh
+```
+
+If a Prefill service does not become ready, confirm that its two devices are free, and that its HTTP port and Mooncake KV port are unused.
+
+#### 5.4.3 Start the Decode Service Group with Pooling
+
+Create `run_d_mmc.sh` on the same host. Use the same checkpoint, tokenizer, `--served-model-name`, and MTP configuration as Prefill.
+
+```shell
+#!/usr/bin/env bash
+set -euo pipefail
+
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+MODEL_PATH="<LOCAL_W8A8_MODEL_PATH>"
+MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+export ASCEND_RT_VISIBLE_DEVICES=14,15
+export PYTORCH_NPU_ALLOC_CONF="expandable_segments:True"
+export OMP_NUM_THREADS=1
+sysctl -w vm.swappiness=0 || true
+sysctl -w kernel.numa_balancing=0 || true
+sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
+export TASK_QUEUE_ENABLE=1
+
+export HCCL_IF_IP="127.0.0.1"
+export HCCL_OP_EXPANSION_MODE="AIV"
+export HCCL_BUFFSIZE=512
+export ASCEND_BUFFER_POOL="0:0"
+# e.g. enp48s3u1u1; find the active NIC with "ip a" (do not use "lo",
+# or Mooncake transfer setup fails)
+export NETWORK_CARD_NAME="<SERVICE_NETWORK_INTERFACE>"
+export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}"
+
+# Parameters required by the Memcache KV Cache Pool.
+export PYTHONHASHSEED=0
+export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+export LD_LIBRARY_PATH="/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/lib/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/"
+export HCCL_IF_BASE_PORT=61000
+export ACL_OP_INIT_MODE=1
+export ASCEND_ENABLE_USE_FABRIC_MEM=1
+
+vllm serve "${MODEL_PATH}" \
+    --host 0.0.0.0 \
+    --port 8088 \
+    --data-parallel-size 1 \
+    --tensor-parallel-size 2 \
+    --served-model-name "qwen3.8" \
+    --max-model-len 262144 \
+    --max-num-batched-tokens 512 \
+    --max-num-seqs 32 \
+    --gpu-memory-utilization 0.90 \
+    --dtype bfloat16 \
+    --quantization ascend \
+    --compilation-config '{"cudagraph_capture_sizes": [4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128], "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+    --enable-prefix-caching \
+    --trust-remote-code \
+    --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+    --additional-config '{"enable_cpu_binding": true, "scheduler_config": {"recompute_scheduler_enable": true}}' \
+    --kv-transfer-config '{
+        "kv_connector": "MultiConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV1",
+                    "kv_role": "kv_consumer",
+                    "kv_port": 58080,
+                    "kv_connector_extra_config": {
+                        "prefill": {"dp_size": 1, "tp_size": 2},
+                        "decode":  {"dp_size": 1, "tp_size": 2}
+                    }
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_consumer",
+                    "kv_connector_extra_config": {
+                        "backend": "memcache",
+                        "lookup_rpc_port": "qwen38_pool_d",
+                        "use_layerwise": false
+                    }
+                }
+            ]
+        }
+    }'
+```
+
+Run the script in a separate terminal:
+
+```shell
+bash run_d_mmc.sh
+```
+
+#### 5.4.4 Proxy
+
+After all P and D services report ready, start the standard Pull proxy on the same host. Run the command from the directory containing `load_balance_proxy_server_example.py` (see [Section 5.5](#55-request-forwarding)):
+
+```shell
+unset ftp_proxy
+unset https_proxy
+unset http_proxy
+
+python load_balance_proxy_server_example.py \
+    --port 8199 \
+    --host 0.0.0.0 \
+    --prefiller-hosts 127.0.0.1 \
+    --prefiller-ports 8081 \
+    --decoder-hosts 127.0.0.1 \
+    --decoder-ports 8088
+```
+
+Send client requests to `http://<HOST_IP>:8199`.
+
+#### 5.4.5 Key Parameter Descriptions
+
+- `MultiConnector` wraps two child connectors: `MooncakeConnectorV1` for P-to-D KV transfer and `AscendStoreConnector` for Memcache pool access. `kv_role` must be `kv_producer` on Prefill and `kv_consumer` on Decode for both children.
+- `AscendStoreConnector` uses `"backend": "memcache"` and `"use_layerwise": false` on both roles. `lookup_rpc_port` identifies the pool namespace; use distinct values for Prefill (`"qwen38_pool_p"`) and Decode (`"qwen38_pool_d"`).
+- Both roles use `--enable-prefix-caching` so that prefix hits can be stored in and loaded from the external pool. This differs from the ordinary PD deployment in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3), which disables prefix caching.
+- `MMC_LOCAL_CONFIG_PATH` points to the embedded LocalService config used by each vLLM worker. `MMC_META_CONFIG_PATH` points to the MetaService config. Both must use the same MetaService endpoint.
+- `PYTHONHASHSEED=0` ensures deterministic hash behavior for Memcache key routing.
+- `HCCL_IF_BASE_PORT=61000` sets the base port for HCCL intra-node communication. `ACL_OP_INIT_MODE=1` and `ASCEND_ENABLE_USE_FABRIC_MEM=1` are required for the Memcache runtime on A3.
+- The standalone LocalService (`mmc-local-standalone.py`) contributes DRAM to the pool. Start it after MetaService and before vLLM. Adjust `dram.size` in `mmc-local-standalone.conf` to the available host memory.
+- `protocol` is `device_sdma` for intra-node transfer on A3; use `device_rdma` on A2.
+- Prefill uses `--enforce-eager` and `--max-num-batched-tokens 16384`. Decode uses `FULL_DECODE_ONLY` aclgraph, `--max-num-batched-tokens 512`, and `recompute_scheduler_enable: true`.
+- The Mooncake `kv_port` values must match the ordinary PD deployment: `58010` for Prefill and `58080` for Decode. `engine_id` and `kv_buffer_device` are not used with `MultiConnector`.
+
+### 5.5 Request Forwarding {: #55-request-forwarding }
 
 Use the proxy paired with the actual connector, rather than choosing it by hardware name. The standard proxy script is in `examples/disaggregated_prefill_v1/`; run the command from that directory. Replace the example hosts with reachable service IPs and use each service's HTTP port. `--served-model-name` is a server-side CLI parameter configured identically when launching P and D; the client is not involved in configuring it, but each client request must set its `model` field to that same served-model name (for example `"model": "qwen3.8"` in the request body).
 
 | Connector | Request Order | Proxy | Scope |
 | --------- | ------------- | ----- | ----- |
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV | `load_balance_proxy_server_example.py` | A3 and 950PR&950DT PD recipes in [Section 5.2](#52-prefill-decode-disaggregation-atlas-800i-a3) and [Section 5.3](#53-prefill-decode-disaggregation-950pr950dt-products) |
+| `MultiConnector` | Proxy calls P, then D; D pulls KV via Mooncake; both roles access Memcache pool | `load_balance_proxy_server_example.py` | A3 Memcache pool recipe in [Section 5.4](#54-1p1d-deployment-with-memcache-kv-cache-pool-atlas-800i-a3) |
 
 Do not use a DP RPC port or a Mooncake KV-transfer port as a proxy backend. If requests reach the proxy but return no output, verify the P and D `/health` endpoints from the proxy host, confirm that the configured backend addresses exactly match each service's `--host` and HTTP port, and then run the end-to-end checks in [Section 6](#6-functional-verification).
 
