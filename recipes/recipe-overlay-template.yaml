@@ -1,0 +1,1196 @@
+# Ascend recipe overlay template
+
+# 1. Find the base recipe for the canonical Hugging Face ID. For a shared model, create
+# recipes/overlays/<org>/<repo>.yaml in vllm-ascend with that exact spelling. The templates
+# here are outside the published content directories.
+# 2. Only A01 is active. Start with its YAML and remove unused fields. For an optional
+# example, search for its ID and remove the first "# " from each line between BEGIN and END.
+# Merge by key. Alternatives can conflict if pasted together.
+# 3. Add only Huawei settings. Keep shared model fields and existing values in the base.
+# Match the hardware, variant, feature and strategy IDs before combining examples. For full
+# recipes and Omni see section E.
+# 4. Replace example-org, example.org, angle brackets and all sample values with your own
+# public, reproducible settings. Check image tags, versions, memory and topology. The
+# examples illustrate syntax and carry no hardware validation claims.
+
+# A01–A07  Hardware, images and installation
+# B01–B12  Checkpoints, quantization, features and frontends
+# C01–C11  Single-node and multi-node parallelism
+# D01–D11  Prefill/decode disaggregation and KV caching
+# E01–E04  Excerpts from full recipes only
+
+# https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
+# https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
+
+# ---------------------------------------------------------------------------
+# A01–A07  Hardware, images and installation
+
+# Use exact IDs from taxonomy.yaml. These restricted profiles need an entry in meta.hardware.
+# Use supported for declared support, verified for an end-to-end test and unsupported for a
+# confirmed blocker. The numbers below are devices per node and GB per device.
+
+# ascend_310p3       1 × 48 GB      ascend_910c         16 × 64 GB
+# ascend_910b3       1 × 64 GB      ascend_950pr         1 × 128 GB
+# ascend_910b4       1 × 32 GB      ascend_950pr_8x      8 × 128 GB
+# ascend_910b4_1_4x  4 × 64 GB      ascend_950dt         8 × 96 GB
+# ascend_910b        8 × 64 GB      ascend_950dt_8x      8 × 96 GB
+
+# A01  Extend the base BF16 variant on two profiles
+# Assume the base has a BF16 variant named default and both features below.
+# Append to supported_hardware only if the base already has an allowlist. Omit that field for
+# an unrestricted variant. If the base sets a scalar tp, use a preset like C02 instead of
+# converting it to a map.
+# default_variant picks the initial variant per profile. hardware_opt_in_features starts the
+# listed features disabled. Remove entries for features the base does not define.
+# The note matches all three conditions. The guide section fills the matching overlay marker
+# or appends to the base guide.
+# BEGIN A01
+meta:
+  hardware:
+    ascend_910b: supported
+    ascend_910c: supported
+  default_variant:
+    ascend_910b: default
+    ascend_910c: default
+
+variants:
+  default:
+    supported_hardware: [ascend_910b, ascend_910c]
+    tp: {ascend_910b: 1, ascend_910c: 1}
+    hardware_overrides:
+      ascend_910b:
+        docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+        docker_serve_command: vllm serve
+        install: {pip: false}
+      ascend_910c:
+        docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+        docker_serve_command: vllm serve
+        install: {pip: false}
+
+hardware_opt_in_features:
+  ascend_910b: [tool_calling, reasoning]
+  ascend_910c: [tool_calling, reasoning]
+
+notes:
+  - title: Single-device memory budget
+    when:
+      hardware: [ascend_910b, ascend_910c]
+      variants: [default]
+      strategies: [single_node_tp]
+    body: |
+      Check available memory before increasing context length or batch size.
+
+guide_sections:
+  ascend: |
+    ## Ascend deployment
+
+    Use the BF16 checkpoint with the image for your device.
+    Start with one NPU and check the service health before sending requests.
+# END A01
+
+# A02  FP16 speech recognition on a single 310P3 device
+# Use the matching runtime for this profile. Add audio decoders only when missing from the
+# image. The dependency runs after the base steps in Docker. Omitting install_modes selects
+# pip only.
+# BEGIN A02
+# meta:
+#   hardware: {ascend_310p3: supported}
+#   default_variant: {ascend_310p3: ascend_fp16}
+# variants:
+#   ascend_fp16:
+#     precision: fp16
+#     vram_minimum_gb: 8
+#     supported_hardware: [ascend_310p3]
+#     supported_frontends: [python]
+#     tp: 1
+#     extra_args:
+#       - "--dtype"
+#       - "float16"
+#       - "--max-model-len"
+#       - "4096"
+#       - "--compilation-config"
+#       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,4]}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# dependencies:
+#   - brand: Huawei
+#     install_modes: [docker]
+#     position: end
+#     note: Install audio decoders in the serving environment.
+#     command: python -m pip install av soundfile
+# END A02
+
+# A03  Single-device OCR with a pinned Docker image
+# This example assumes the same model ID exists on ModelScope. The hub choice affects the
+# whole process, including tokenizer and draft downloads. Check the digest and confirm the
+# multi-node restriction before publishing.
+# BEGIN A03
+# meta:
+#   hardware: {ascend_910b4: supported}
+#   default_variant: {ascend_910b4: ascend_bf16}
+# variants:
+#   ascend_bf16:
+#     hub: modelscope
+#     precision: bf16
+#     vram_minimum_gb: 4
+#     supported_hardware: [ascend_910b4]
+#     tp: 1
+#     hardware_overrides:
+#       ascend_910b4:
+#         docker_image: "registry.example.org/ascend/serve@sha256:<digest>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+#         extra_args: ["--dtype", "bfloat16", "--max-num-batched-tokens", "16384"]
+# strategy_hardware:
+#   multi_node_tp: {ascend_910b4: unsupported}
+# END A03
+
+# A04  Private shared memory or host IPC by profile
+# Merge into the W4A8 variant in B04. Use exact profile IDs for docker_shm_size and
+# docker_ipc. Select one per profile. Host IPC shares the host namespace and requires an
+# environment where this is appropriate.
+# BEGIN A04
+# variants:
+#   ascend_w4a8:
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         docker_shm_size: 64g
+#         install: {pip: false}
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         docker_ipc: host
+#         install: {pip: false}
+# END A04
+
+# A05  Record the vLLM version in the image
+# Use this alternative for B04 on 910C. Replace the example version with the one in the
+# image. min_vllm_version describes the minimum required version. Set pip to the boolean
+# false for a Docker-only setup.
+# BEGIN A05
+# variants:
+#   ascend_w4a8:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install:
+#           pip: false
+#           docker: {vllm_version: "0.30.0"}
+# END A05
+
+# A06  NPU defaults and per-strategy network settings
+# Recipe and variant family overrides combine unless a strategy family override replaces
+# them. Exact profile settings apply separately. Feature and mode overrides replace args or
+# env by specificity. Set IFACE_NAME on each host.
+# BEGIN A06
+# hardware_overrides:
+#   npu:
+#     extra_env: {PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"}
+# strategy_overrides:
+#   multi_node_tp:
+#     hardware_overrides:
+#       ascend_910b:
+#         extra_env: {HCCL_SOCKET_IFNAME: "$IFACE_NAME"}
+# END A06
+
+# A07  Offer Docker and a custom pip installation
+# Another option for B04 on 910C. Replace both wheel paths with compatible builds. Document
+# the host prerequisites and check each installation in a clean environment.
+# BEGIN A07
+# hardware_notes:
+#   ascend_910c:
+#     title: Host requirements
+#     body: Check driver, firmware and CANN compatibility before installing.
+# variants:
+#   ascend_w4a8:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install:
+#           pip:
+#             note: Use wheels built for the same Python and CANN versions.
+#             command: |
+#               python -m pip install "./<vllm-wheel>.whl" "./<ascend-wheel>.whl"
+#               python -m pip check
+# END A07
+
+# ---------------------------------------------------------------------------
+# B01–B12  Checkpoints, quantization, features and frontends
+
+# Restrict every new variant to its Ascend profiles. For vram_minimum_gb use the renderer
+# convention of ceil(resident weight bytes / 1e9 × 1.2), including all resident MoE experts.
+# Check capacity again with the target context, KV cache and concurrency.
+# Set hub on the variant to select ModelScope. Inspect the generated VLLM_USE_MODELSCOPE
+# setting and the cache mount. Check inherited features, modes and variants against the base
+# before enabling them.
+
+# B01  BF16 on ModelScope with TP2 and expert parallelism
+# Use single_node_tp for an MoE checkpoint that uses two devices. Enable expert parallelism
+# explicitly. single_node_tep would use the entire node.
+# BEGIN B01
+# variants:
+#   ascend_bf16:
+#     model_id: example-org/example-bf16
+#     hub: modelscope
+#     precision: bf16
+#     vram_minimum_gb: 80
+#     supported_hardware: [ascend_910c]
+#     tp: 2
+#     extra_args: ["--enable-expert-parallel"]
+# END B01
+
+# B02  Extend an existing FP8 variant
+# The base recipe must already define fp8 and its supported_hardware list. This adds a single
+# 950PR device. Use ascend_950pr_8x for the eight-device profile.
+# BEGIN B02
+# variants:
+#   fp8:
+#     supported_hardware: [ascend_950pr]
+#     hardware_overrides:
+#       ascend_950pr:
+#         docker_image: "registry.example.org/ascend/serve:<tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# END B02
+
+# B03  W8A8 QuaRot and W8A8 MXFP8
+# Use separate variants when the two devices need different checkpoints. These examples both
+# use the Ascend quantization backend. Verify each checkpoint's quantization metadata.
+# BEGIN B03
+# variants:
+#   ascend_w8a8:
+#     model_id: example-org/example-w8a8-quarot
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8 QuaRot
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910c]
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w8a8_mxfp8:
+#     model_id: example-org/example-w8a8-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     label: W8A8 MXFP8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt]
+#     extra_args: ["--quantization", "ascend"]
+# END B03
+
+# B04  W4A8 defaults and a Python-only frontend
+# Set a compatible default for each listed device. supported_frontends restricts the
+# available choices. A preset's select.frontend only sets the initial selection.
+# BEGIN B04
+# meta:
+#   default_variant:
+#     ascend_910b: ascend_w4a8
+#     ascend_910c: ascend_w4a8
+#     ascend_950dt: ascend_w4a8_mxfp
+# variants:
+#   ascend_w4a8:
+#     model_id: example-org/example-w4a8
+#     hub: modelscope
+#     precision: int4
+#     label: W4A8
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_910b, ascend_910c]
+#     tp: {ascend_910b: 2, ascend_910c: 2}
+#     supported_frontends: [python]
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w4a8_mxfp:
+#     model_id: example-org/example-w4a8-mxfp
+#     hub: modelscope
+#     precision: mxfp4
+#     label: W4A8 MXFP
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_950dt]
+#     supported_frontends: [python]
+#     extra_args: ["--quantization", "ascend", "--dtype", "bfloat16"]
+# END B04
+
+# B05  W8A8C8 with an INT8 KV cache
+# Set the KV cache dtype separately from weight precision. Confirm that the checkpoint
+# supplies the required cache scales and the runtime supports INT8 KV caching.
+# BEGIN B05
+# variants:
+#   ascend_w8a8c8:
+#     model_id: example-org/example-w8a8c8
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8C8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910b]
+#     extra_args: ["--quantization", "ascend", "--kv-cache-dtype", "int8"]
+# END B05
+
+# B06  Selectable and fixed MTP configurations
+# The first two variants require an existing spec_decoding.modes.mtp that allows both. The
+# last variant fixes MTP in extra_args and exposes only tool_calling from the base recipe.
+# BEGIN B06
+# variants:
+#   ascend_w4a4_mxfp4:
+#     model_id: example-org/example-w4a4-mxfp4
+#     hub: modelscope
+#     precision: mxfp4
+#     label: W4A4 MXFP4
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_950dt]
+#     default_modes: {spec_decoding: mtp}
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w8a8_mtp:
+#     model_id: example-org/example-w8a8-mtp
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8 MTP
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910c]
+#     default_modes: {spec_decoding: mtp}
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w4a8_mtp:
+#     model_id: example-org/example-w4a8-mtp
+#     hub: modelscope
+#     precision: int4
+#     label: W4A8 with fixed MTP
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_910b]
+#     supported_features: [tool_calling]
+#     extra_args:
+#       - "--quantization"
+#       - "ascend"
+#       - "--speculative-config"
+#       - '{"method":"mtp","num_speculative_tokens":2}'
+# END B06
+
+# B07  Native MXFP8 and a fixed 1M context layout
+# Use a checkpoint that supports 1M tokens. Keep TP, PP, KV cache settings and the batch
+# budget together. The explicit PP value assumes single_node_tp on eight devices and stays
+# fixed when the strategy changes.
+# BEGIN B07
+# variants:
+#   ascend_mxfp8:
+#     model_id: example-org/example-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt_8x]
+#     tp: 4
+#     extra_args: ["--quantization", "mxfp8", "--dtype", "bfloat16"]
+#   ascend_mxfp8_1m:
+#     model_id: example-org/example-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     label: MXFP8 1M TP4 PP2
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt_8x]
+#     tp: 4
+#     extra_args:
+#       - "--quantization"
+#       - "mxfp8"
+#       - "--dtype"
+#       - "bfloat16"
+#       - "--pipeline-parallel-size"
+#       - "2"
+#       - "--kv-cache-dtype"
+#       - "fp8"
+#       - "--max-model-len"
+#       - "1048576"
+#       - "--max-num-seqs"
+#       - "1"
+#       - "--max-num-batched-tokens"
+#       - "4096"
+#       - "--enable-chunked-prefill"
+# END B07
+
+# B08  Tool calling and single-method MTP
+# Use this form when tool_calling and spec_decoding already exist without modes. Each args
+# list replaces the feature's arguments for that device. Choose a parser that matches the
+# checkpoint's chat template.
+# BEGIN B08
+# features:
+#   tool_calling:
+#     hardware_overrides:
+#       ascend_910b:
+#         args: ["--enable-auto-tool-choice", "--tool-call-parser", "hermes"]
+#   spec_decoding:
+#     hardware_overrides:
+#       ascend_910b:
+#         args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":2,"enforce_eager":true}']
+#       ascend_950dt:
+#         args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":2,"enforce_eager":false}']
+# END B08
+
+# B09  Change one speculative mode and disable another
+# Both modes must already exist in the base recipe. Disable DFlash only for a confirmed
+# incompatibility. The base recipe owns each mode's variant list.
+# BEGIN B09
+# features:
+#   spec_decoding:
+#     modes:
+#       mtp:
+#         hardware_overrides:
+#           ascend_910c:
+#             args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":2}']
+#       dflash:
+#         hardware: {ascend_910c: unsupported}
+# END B09
+
+# B10  External EAGLE3 draft and multimodal encoder
+# Use an existing eagle3 mode and encoder_parallel feature. The serving process must be able
+# to load the draft from its selected hub. The KV dtype inside the JSON applies to the draft.
+# BEGIN B10
+# features:
+#   spec_decoding:
+#     modes:
+#       eagle3:
+#         hardware_overrides:
+#           ascend_950dt_8x:
+#             args:
+#               - "--speculative-config"
+#               - '{"method":"eagle3","model":"example-org/example-draft","num_speculative_tokens":2,"kv_cache_dtype":"bfloat16"}'
+#   encoder_parallel:
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         args: ["--mm-encoder-tp-mode", "data"]
+# END B10
+
+# B11  Choose a default frontend on one device profile
+# Use the variant from B03. Omitting strategy lets this preset apply across compatible
+# strategies. Check for vllm-rs in the image before selecting rust.
+# BEGIN B11
+# presets:
+#   ascend_python:
+#     label: Python frontend
+#     hardware: ascend_910c
+#     default: true
+#     variants: [ascend_w8a8]
+#     select: {frontend: python}
+# END B11
+
+# B12  DFlash on the Decode role only
+# Use a flat spec_decoding feature with a compatible draft and an existing W4A8 variant. This
+# preset enables it and removes its flag from Prefill. Verify both generated commands.
+# BEGIN B12
+# features:
+#   spec_decoding:
+#     hardware_overrides:
+#       ascend_910c:
+#         args:
+#           - "--speculative-config"
+#           - '{"method":"dflash","model":"example-org/example-draft","num_speculative_tokens":4}'
+# presets:
+#   ascend_dflash_decode:
+#     label: DFlash on Decode
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [ascend_w4a8]
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       frontend: python
+#       features: {spec_decoding: true}
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 4
+#         remove_args: ["--speculative-config"]
+#       decode: {nodes: 1, parallelism: dep, tp: 4}
+# END B12
+
+# ---------------------------------------------------------------------------
+# C01–C11  Single-node and multi-node parallelism
+
+# These presets assume a compatible default variant. Substitute the actual variant ID and
+# give each preset a unique key. Confirm the strategy is available on the target hardware.
+# Expert parallelism (EP) requires a compatible MoE model.
+# TP, PP and DP mean tensor, pipeline and data parallelism. PCP and DCP split context during
+# prefill and decode. TP alone does not isolate devices. Check device visibility and rank
+# placement on each host.
+
+# C01  Strategy availability and minimum device count
+# Enable only the strategies supported on this profile. The higher of the global and
+# profile-specific floors applies. A floor of 16 devices needs at least two eight-device
+# nodes.
+# BEGIN C01
+# strategy_hardware:
+#   single_node_tep: {ascend_910b: supported}
+#   single_node_dep: {ascend_910b: supported}
+#   single_node_dpa_tp: {ascend_910b: supported}
+#   multi_node_tep: {ascend_910b: supported}
+#   multi_node_tp_pp: {ascend_910b: supported}
+#   multi_node_tp_dp: {ascend_910b: supported}
+#   multi_node_dep: {ascend_910b: supported}
+#   pd_cluster: {ascend_910b: supported}
+# strategy_min_gpus:
+#   ascend_910b: {multi_node_tp_pp: 16}
+# END C01
+
+# C02  Single-node TP4 with expert parallelism and two concurrency points
+# Set tp explicitly to use part of the node. Set concurrency on every point to display the
+# Concurrency row. Configure the scheduler limit separately with --max-num-seqs.
+# BEGIN C02
+# presets:
+#   tp4_ep:
+#     label: TP4 + EP
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--enable-expert-parallel", "--max-num-seqs", "32"]
+#     points:
+#       c8:
+#         label: "8"
+#         concurrency: 8
+#         default: true
+#         args: ["--max-num-seqs", "8"]
+#       c32: {label: "32", concurrency: 32}
+# END C02
+
+# C03  Full-node TEP, DEP and DPA+TP with a router
+# Use these layouts only with a compatible MoE runtime. DPA+TP replicates attention and
+# tensor-shards experts. Match the companion ID to companions[].feature in the rendered JSON.
+# BEGIN C03
+# presets:
+#   full_tep:
+#     label: TP8 + EP
+#     hardware: ascend_910b
+#     strategy: single_node_tep
+#     variants: [default]
+#   full_dep:
+#     label: DP8 + EP
+#     hardware: ascend_910b
+#     strategy: single_node_dep
+#     variants: [default]
+#   attention_dp:
+#     label: DP attention + TP experts
+#     hardware: ascend_910b
+#     strategy: single_node_dpa_tp
+#     variants: [default]
+#     companion_overrides:
+#       "strategy:single_node_dpa_tp":
+#         description: Start the router once all local ranks are ready.
+# END C03
+
+# C04  TP and prefill context parallelism on one or two nodes
+# Budget TP × PCP devices per replica for these layouts. Set tp and pcp on a TP preset or
+# point. Enable long_context only if the owner provides the required context settings, such
+# as YaRN.
+# BEGIN C04
+# presets:
+#   local_context:
+#     label: TP4 x PCP2
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     pcp: 2
+#     select:
+#       features: {long_context: true}
+#   distributed_context:
+#     label: Two-node TP
+#     hardware: ascend_910b
+#     strategy: multi_node_tp
+#     variants: [default]
+#     select: {nodes: 2}
+#     tp: 16
+#     points:
+#       full: {label: TP16, default: true}
+#       context: {label: TP8 x PCP2, tp: 8, pcp: 2}
+# END C04
+
+# C05  Multi-node TEP and pipeline parallelism
+# On two eight-device nodes, TEP spans all 16 devices. TP+PP uses one TP8 stage per node.
+# Only multi_node_* presets and their points accept select.nodes.
+# BEGIN C05
+# presets:
+#   distributed_tep:
+#     label: TP16 + EP
+#     hardware: ascend_910b
+#     strategy: multi_node_tep
+#     variants: [default]
+#     select: {nodes: 2}
+#   pipeline:
+#     label: TP8 x PP2
+#     hardware: ascend_910b
+#     strategy: multi_node_tp_pp
+#     variants: [default]
+#     select: {nodes: 2}
+# END C05
+
+# C06  Internal load balancing for multi-node TP+DP
+# Pair TP4 with two local DP ranks per node for global DP4. The second node starts at rank 2
+# with --headless and omits --api-server-count. Set data_parallel_lb on the multi_node_tp_dp
+# or multi_node_dep preset itself.
+# BEGIN C06
+# presets:
+#   internal_dp:
+#     label: TP4 x DP4 + EP with internal load balancing
+#     hardware: ascend_910b
+#     strategy: multi_node_tp_dp
+#     variants: [default]
+#     select: {nodes: 2, frontend: python}
+#     data_parallel_lb: internal
+#     args:
+#       - "--tensor-parallel-size"
+#       - "4"
+#       - "--data-parallel-size-local"
+#       - "2"
+#       - "--enable-expert-parallel"
+#       - "--api-server-count"
+#       - "2"
+# END C06
+
+# C07  Multi-node DEP with local DP ranks
+# With the default hybrid policy, both nodes accept requests. The renderer derives the global
+# DP size and each worker’s starting rank from the local size.
+# BEGIN C07
+# presets:
+#   hybrid_dep:
+#     label: TP4 x DP4 + EP with hybrid load balancing
+#     hardware: ascend_910b
+#     strategy: multi_node_dep
+#     variants: [default]
+#     select: {nodes: 2, frontend: python}
+#     args: ["--tensor-parallel-size", "4", "--data-parallel-size-local", "2"]
+# END C07
+
+# C08  Fixed single-node DEP layout for one profile
+# This override sets TP4 and DP4 across 16 devices for all variants that use single_node_dep
+# on this profile. Use a preset for a layout specific to one variant.
+# BEGIN C08
+# strategy_overrides:
+#   single_node_dep:
+#     hardware_overrides:
+#       ascend_910c:
+#         extra_args: ["--tensor-parallel-size", "4", "--data-parallel-size", "4"]
+# END C08
+
+# C09  Separate latency, throughput and long-context presets
+# Use separate presets for distinct workload goals. The example assumes the checkpoint
+# supports 131072 tokens. Measure each workload before publishing performance claims.
+# BEGIN C09
+# presets:
+#   latency:
+#     label: Latency target
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--max-num-seqs", "8", "--enable-expert-parallel"]
+#   throughput:
+#     label: Throughput target
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 1
+#     args: ["--max-num-seqs", "64"]
+#   long_prompts:
+#     label: Long prompts
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--max-model-len", "131072", "--max-num-seqs", "4"]
+# END C09
+
+# C10  Preset provenance, image and runbook
+# Replace the source and image placeholders and record the workload. Pin the guide revision
+# and runtime image independently. Use the runbook for checks beyond the generated command.
+# BEGIN C10
+# presets:
+#   distributed_example:
+#     label: Two-node TP4 x DP4
+#     hardware: ascend_950dt_8x
+#     strategy: multi_node_tp_dp
+#     variants: [default]
+#     workload: 2048 input tokens, 512 output tokens, concurrency 16
+#     source:
+#       label: Deployment guide
+#       href: https://example.org/guide
+#       key: distributed_example
+#       revision: "<revision>"
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {nodes: 2}
+#     data_parallel_lb: internal
+#     args: ["--tensor-parallel-size", "4", "--data-parallel-size-local", "2"]
+#     env:
+#       HCCL_SOCKET_IFNAME: "$IFACE_NAME"
+#       GLOO_SOCKET_IFNAME: "$IFACE_NAME"
+#     runbook: |
+#       Check the network interface on each node.
+#       Confirm that all four ranks join the same DP group.
+# END C10
+
+# C11  Single-node TP+DP+EP with DSpark and image input
+# Use this fixed 16-device layout only with a multimodal MoE model and a runtime that
+# supports DSpark. The owner must expose spec_decoding without modes. The feature override
+# applies to every compatible variant on this profile.
+# BEGIN C11
+# features:
+#   spec_decoding:
+#     hardware_overrides:
+#       ascend_910c:
+#         args: ["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}']
+# presets:
+#   vision_dp:
+#     label: TP4 x DP4 + EP with image input
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     select:
+#       features: {spec_decoding: true}
+#     args:
+#       - "--data-parallel-size"
+#       - "4"
+#       - "--enable-expert-parallel"
+#       - "--limit-mm-per-prompt"
+#       - '{"image":1,"video":0}'
+# END C11
+
+# ---------------------------------------------------------------------------
+# D01–D11  Prefill/decode disaggregation and KV caching
+
+# For Ascend pd_cluster, select a preset with pd_router set to ascend and pd_connector set to
+# mooncake_ascend. Each role has one pool. nodes counts hosts in that pool. Use external load
+# balancing for multi-node DEP.
+# Inspect both role commands, the KV connector configuration on each side, the router
+# endpoints and the client port. D08–D10 cover single-node alternatives.
+
+# D01  Dedicated pools and load balancing
+# With external balancing, Prefill exposes two endpoints and Decode exposes four. Internal
+# balancing gives each single-node DEP pool one endpoint. Each point inherits the preset
+# independently, so keep the connector choice consistent across both roles.
+# BEGIN D01
+# presets:
+#   pd_dedicated:
+#     label: Dedicated pools
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     remove_args: ["--data-parallel-hybrid-lb"]
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 4
+#         data_parallel_lb: external
+#         remove_args: ["--speculative-config"]
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 2
+#         data_parallel_lb: external
+#     points:
+#       external: {label: One port per rank, default: true}
+#       internal:
+#         label: One port per role
+#         roles:
+#           prefill: {data_parallel_lb: internal}
+#           decode: {data_parallel_lb: internal}
+#       distributed:
+#         label: Two nodes per role
+#         roles:
+#           prefill: {nodes: 2, tp: 8}
+#           decode: {nodes: 2, tp: 4}
+#       hybrid:
+#         label: Hybrid connector
+#         roles:
+#           prefill:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 30000}
+#           decode:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 31000}
+#       v1:
+#         label: V1 connector
+#         roles:
+#           prefill:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2:
+#                   kv_connector: MooncakeConnectorV1
+#                   kv_connector_extra_config: {prefill: {pp_size: null}, decode: {pp_size: null}}
+#           decode:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2:
+#                   kv_connector: MooncakeConnectorV1
+#                   kv_connector_extra_config: {prefill: {pp_size: null}, decode: {pp_size: null}}
+# END D01
+
+# D02  Shared host with an even device split
+# Set shared_node on the preset or point. Prefill gets devices 0–3 and Decode gets 4–7 on the
+# same host. Omit device lists and masks, and reserve distinct HTTP, DP RPC, KV and router
+# ports.
+# BEGIN D02
+# presets:
+#   pd_shared:
+#     label: Shared host
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: true
+#     router_port: 9000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         tp: 4
+#         args: ["--port", "8100"]
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 2
+#         data_parallel_lb: internal
+#         args: ["--port", "8200", "--data-parallel-rpc-port", "13389"]
+# END D02
+
+# D03  Dedicated device lists and a Prefill CPU cache
+# List unique local IDs in the required order on each dedicated host. The cache point adds
+# Simple to the Prefill connector and leaves Decode on V2. Edit the named connector to
+# preserve the surrounding MultiConnector.
+# BEGIN D03
+# presets:
+#   pd_devices:
+#     label: Selected devices on dedicated nodes
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 2, parallelism: tp, devices: [6, 2], pp: 2}
+#       decode: {nodes: 2, parallelism: dep, devices: [6, 2, 5, 7], tp: 2}
+#     points:
+#       direct: {label: Direct transfer, default: true}
+#       cache:
+#         label: CPU cache for Prefill
+#         router_port: 9001
+#         select: {kv_offload: simple}
+#         roles:
+#           prefill:
+#             json_args:
+#               --kv-transfer-config:
+#                 SimpleCPUOffloadConnector:
+#                   kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+# END D03
+
+# D04  External DEP with Prefill context parallelism
+# Use PCP on dedicated external DEP Prefill nodes with PP1, direct transfer and matching V2
+# or Hybrid connectors. Hybrid also requires DCP1 and Prefill TP at least as large as Decode
+# TP, so this layout uses V2. Pin an image with multi-port external DP and PCP support.
+# BEGIN D04
+# presets:
+#   pd_prefill_pcp:
+#     label: Prefill PCP4 and DP2 with Decode DP4
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: dep, tp: 1, pp: 1, pcp: 4, data_parallel_lb: external}
+#       decode: {nodes: 1, parallelism: dep, tp: 2, pp: 1, data_parallel_lb: external}
+#     json_args:
+#       --kv-transfer-config:
+#         MooncakeConnectorV2:
+#           kv_connector_extra_config:
+#             prefill: {pcp_size: 4}
+# END D04
+
+# D05  Expert and pipeline parallelism with Decode DCP
+# Prefill uses TP4 and PP2 with expert parallelism. Decode reuses TP ranks for DCP2. Reserve
+# select.dcp for a shared setting listed in the base recipe's decode_context_parallel.sizes.
+# BEGIN D05
+# presets:
+#   pd_pipeline_dcp:
+#     label: Prefill TEP with PP2 and Decode DCP2
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tep, pp: 2}
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 4
+#         data_parallel_lb: external
+#         args: ["--decode-context-parallel-size", "2"]
+# END D05
+
+# D06  Eight nodes split across two pools
+# Each role forms one pool across four eight-device hosts. Prefill uses TP8 and PP4, while
+# Decode uses TP2 and global DP16 with four local ranks per node.
+# BEGIN D06
+# presets:
+#   pd_eight_nodes:
+#     label: Four Prefill and four Decode nodes
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 4, parallelism: tp, tp: 8, pp: 4}
+#       decode: {nodes: 4, parallelism: dep, tp: 2, data_parallel_lb: external}
+# END D06
+
+# D07  Symmetric and asymmetric expert parallelism
+# Use one TEP node per role for symmetric pools. The second layout splits Prefill into four
+# pipeline stages on one host and distributes Decode across two DEP hosts.
+# BEGIN D07
+# presets:
+#   pd_symmetric:
+#     label: One TEP node per role
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tep}
+#       decode: {nodes: 1, parallelism: tep}
+#   pd_asymmetric:
+#     label: One TEP node and two DEP nodes
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tep, pp: 4}
+#       decode: {nodes: 2, parallelism: dep, tp: 4, pp: 1, data_parallel_lb: external}
+# END D07
+
+# D08  Single-node CPU KV offload
+# Budget 8 GiB of host memory per rank in this example. Simple offloads KV to local memory.
+# Ascend Mooncake transfers KV between roles, and the generic Mooncake store is unavailable
+# on Huawei profiles.
+# BEGIN D08
+# presets:
+#   cpu_kv:
+#     label: 8 GiB of CPU memory per rank
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     select: {kv_offload: simple, frontend: python}
+#     json_args:
+#       --kv-transfer-config:
+#         SimpleCPUOffloadConnector:
+#           kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+# END D08
+
+# D09  Single-node LMCache companion
+# Check LMCache support in the target NPU environment before using single-node TP, TEP or
+# DEP. The command replaces the active companion command, so keep the server port aligned
+# with LMCacheMPConnector.
+# BEGIN D09
+# presets:
+#   lmcache_local:
+#     label: Local LMCache server
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     select: {kv_offload: lmcache, frontend: python}
+#     companion_overrides:
+#       kv_offload:lmcache:
+#         description: Start this server on the engine host before serving.
+#         command: |
+#           lmcache server --port 5555 --http-port 8080 --l1-size-gb 64 --l1-init-size-gb 8 --chunk-size 1024
+# END D09
+
+# D10  Legacy paired points for separate worker commands
+# Each single_node_tp point produces only one command. These points illustrate selection only
+# and omit device partitioning, KV transfer and routing. Use D02 for a shared host where the
+# renderer manages both roles.
+# BEGIN D10
+# presets:
+#   paired_workers:
+#     label: Separate worker examples
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     select: {frontend: python, kv_offload: "off"}
+#     points:
+#       prefill:
+#         label: Prefill worker
+#         default: true
+#         tp: 4
+#         args: ["--port", "8100"]
+#       decode:
+#         label: Decode worker
+#         tp: 2
+#         args: ["--port", "8200"]
+# END D10
+
+# D11  One Prefill endpoint and eight Decode endpoints
+# PCP8 consumes all eight Prefill devices with TP1 and global DP1. Decode uses DP8, so verify
+# eight consecutive HTTP ports. Supply matching pcp_size metadata when the runtime requires
+# it.
+# BEGIN D11
+# presets:
+#   pd_full_pcp:
+#     label: Prefill PCP8 with Decode DP8
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: dep, tp: 1, pcp: 8, data_parallel_lb: external}
+#       decode: {nodes: 1, parallelism: dep, tp: 1, data_parallel_lb: external}
+#     json_args:
+#       --kv-transfer-config:
+#         MooncakeConnectorV2:
+#           kv_connector_extra_config:
+#             prefill: {pcp_size: 8}
+# END D11
+
+# ---------------------------------------------------------------------------
+# E01–E04  Excerpts from full recipes only
+
+# These excerpts require the remaining fields of a full recipe, including metadata and guide.
+# For E01, E02 and E04 use recipes/models/<org>/<repo>.yaml in vllm-ascend only when no other
+# source owns the ID and all hardware is Huawei. Use E03 in vllm-omni.
+
+# E01  Embedding requests for a pooling model
+# For a vision embedding checkpoint, keep the pooling runner and replace the input with the
+# multimodal payload required by its processor. Check the response dimensions separately from
+# throughput.
+# BEGIN E01
+# meta:
+#   tasks: [embedding]
+#   default_hardware: ascend_910c
+#   hardware: {ascend_910c: supported}
+# model:
+#   model_id: example-org/example-embedding
+#   architecture: dense
+#   parameter_count: 2B
+#   base_args: ["--runner", "pooling", "--max-model-len", "4096"]
+# variants:
+#   default:
+#     precision: bf16
+#     vram_minimum_gb: 5
+#     supported_hardware: [ascend_910c]
+#     tp: 1
+# compatible_strategies: [single_node_tp]
+# client:
+#   endpoint: /v1/embeddings
+#   request_body:
+#     input: ["How does a solar panel work?"]
+#   benchmark:
+#     backend: openai-embeddings
+#     dataset_name: random
+#     args: ["--random-input", "200", "--num-prompts", "100"]
+# END E01
+
+# E02  Reranking with a classification head and a JSON client
+# Adapt E01 for a reranker. Use the classification override only when required by the
+# checkpoint and match the prompt template to it. The renderer supplies model in the request
+# body and builds the benchmark endpoint and connection flags.
+# BEGIN E02
+# meta:
+#   tasks: [embedding]
+# model:
+#   model_id: example-org/example-reranker
+#   base_args:
+#     - "--runner"
+#     - "pooling"
+#     - "--hf-overrides"
+#     - '{"architectures":["<classification-architecture>"],"classifier_from_token":["no","yes"]}'
+# client:
+#   endpoint: /v1/rerank
+#   request_body:
+#     query: How does a solar panel work?
+#     documents:
+#       - Solar cells convert sunlight into electricity.
+#       - Wind turbines convert wind energy into electricity.
+#   benchmark:
+#     backend: vllm-rerank
+#     dataset_name: random-rerank
+#     args: ["--random-input", "200", "--num-prompts", "100"]
+# END E02
+
+# E03  Omni tasks in the vllm-omni repository
+# For a recipe served by vLLM-Omni with omni in meta.tasks, submit the task definition to
+# vllm-project/vllm-omni under recipes/models/. Check the runtime and task list even if the
+# model name contains Omni.
+# The owner uses a list. Select a task by key when present, otherwise by id. Use
+# task-specific curl and benchmark fields. Omit the generic client block. Keep this example
+# out of Ascend overlays.
+# BEGIN E03
+# meta:
+#   tasks: [omni]
+#   hardware: {ascend_950pr: supported}
+# omni:
+#   tasks:
+#     - id: t2v
+#       key: short_video
+#       label: Short video
+#       hardware_overrides:
+#         ascend_950pr:
+#           vram_minimum_gb: 64
+#           extra_args: ["--task-type", "t2v"]
+# END E03
+
+# E04  Ascend-only vision model with quantized default weights
+# Keep the canonical page ID in model.model_id. Put the actual checkpoint and its hub on the
+# variant. Adjust media limits and test the request format for the selected processor.
+# BEGIN E04
+# meta:
+#   tasks: [multimodal]
+#   default_hardware: ascend_910c
+#   hardware: {ascend_910c: supported}
+# model:
+#   model_id: example-org/example-vision
+#   architecture: dense
+#   parameter_count: 32B
+#   base_args: ["--limit-mm-per-prompt", '{"image":1,"video":0}']
+# variants:
+#   default:
+#     model_id: example-org/example-vision-w8a8
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910c]
+#     tp: 4
+#     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# compatible_strategies: [single_node_tp]
+# END E04
+
+# ---------------------------------------------------------------------------
+# Validation and preview
+
+# Save the adapted file under overlays/ or models/ before checking it. From a
+# vllm-project/recipes checkout with dependencies installed, point SRC at the complete
+# vllm-ascend/recipes directory. The source validator skips these root templates.
+
+# SRC=/path/to/vllm-ascend/recipes
+# node scripts/sync-sources.mjs
+# node scripts/validate-source.mjs --source vllm-ascend --dir "$SRC"
+# node "$SRC/tools/validate-ascend.mjs" --renderer . --recipes "$SRC" --report ascend.json
+#
+# /<org>/<repo>.json?hardware=ascend_910c
+# /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
+
+# In the preview, compare hardware-only selection, explicit variants, baseline, presets and
+# each point. Inspect selection.adjusted in the JSON export and compare the Markdown
+# commands, installation steps and client model ID.
+# Record the source revisions, image digest and workload. Validate startup, requests,
+# cross-node KV transfer, accuracy and performance on the target NPUs as applicable.

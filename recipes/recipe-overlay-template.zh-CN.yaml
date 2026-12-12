@@ -1,0 +1,1207 @@
+# Ascend 模型配方 overlay 模板
+
+# 1. 按 Hugging Face 标准 ID 找到基础配方。
+# 共享模型在 vllm-ascend 中创建 recipes/overlays/<org>/<repo>.yaml，大小写必须一致。
+# 本目录中的模板不会作为模型发布。
+# 2. 只有 A01 生效。
+# 从这段 YAML 起步，删去不适用的字段。
+# 需要其他示例时搜索对应编号，去掉 BEGIN 和 END 之间每行开头的第一个“# ”，按键合并。
+# 备选方案可能互斥，避免直接拼接。
+# 3. 仅追加 Huawei 范围内的设置，保留基础配方中的共享字段和已有值。
+# 组合示例前逐一核对硬件、变体、特性与策略 ID。
+# 完整配方和 Omni 见 E 组。
+# 4. 将 example-org、example.org、尖括号占位符和示例参数替换为可公开复现的配置。
+# 核实镜像、版本、显存和拓扑。
+# 示例仅演示写法，未提供硬件实测结论。
+
+# A01–A07  硬件、镜像与安装
+# B01–B12  权重、量化、特性与前端
+# C01–C11  单机与多机并行
+# D01–D11  PD 分离与 KV 缓存
+# E01–E04  仅用于完整配方的片段
+
+# https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
+# https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
+
+# ---------------------------------------------------------------------------
+# A01–A07  硬件、镜像与安装
+
+# 请使用 taxonomy.yaml 中的精确硬件 ID。
+# 这些受限硬件需在 meta.hardware 中声明。
+# supported 表示声明支持，verified 需要端到端验证，unsupported 表示存在已确认的阻塞。
+# 下表给出每节点设备数与单设备显存。
+
+# ascend_310p3       1 × 48 GB      ascend_910c         16 × 64 GB
+# ascend_910b3       1 × 64 GB      ascend_950pr         1 × 128 GB
+# ascend_910b4       1 × 32 GB      ascend_950pr_8x      8 × 128 GB
+# ascend_910b4_1_4x  4 × 64 GB      ascend_950dt         8 × 96 GB
+# ascend_910b        8 × 64 GB      ascend_950dt_8x      8 × 96 GB
+
+# A01  两种硬件复用基础配方的 BF16 变体
+# 本例假设基础配方已有名为 default 的 BF16 变体及下方两个特性。
+# 已有 supported_hardware 白名单时才追加硬件。
+# 原变体未限定硬件时，删去这一行。
+# 若原 tp 是标量，请用 C02 的预设指定 TP，保留原字段类型。
+# default_variant 按硬件选择初始变体。
+# hardware_opt_in_features 列出的特性默认关闭，用户可手动开启。
+# 删去基础配方没有的特性。
+# 提示仅在三个条件同时满足时显示。
+# guide_sections 插入对应的占位标记处，找不到标记时追加到原指南末尾。
+# BEGIN A01
+meta:
+  hardware:
+    ascend_910b: supported
+    ascend_910c: supported
+  default_variant:
+    ascend_910b: default
+    ascend_910c: default
+
+variants:
+  default:
+    supported_hardware: [ascend_910b, ascend_910c]
+    tp: {ascend_910b: 1, ascend_910c: 1}
+    hardware_overrides:
+      ascend_910b:
+        docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+        docker_serve_command: vllm serve
+        install: {pip: false}
+      ascend_910c:
+        docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+        docker_serve_command: vllm serve
+        install: {pip: false}
+
+hardware_opt_in_features:
+  ascend_910b: [tool_calling, reasoning]
+  ascend_910c: [tool_calling, reasoning]
+
+notes:
+  - title: Single-device memory budget
+    when:
+      hardware: [ascend_910b, ascend_910c]
+      variants: [default]
+      strategies: [single_node_tp]
+    body: |
+      Check available memory before increasing context length or batch size.
+
+guide_sections:
+  ascend: |
+    ## Ascend deployment
+
+    Use the BF16 checkpoint with the image for your device.
+    Start with one NPU and check the service health before sending requests.
+# END A01
+
+# A02  310P3 单逻辑设备上的 FP16 语音识别
+# 按 310P3 选择运行环境。
+# 只有镜像缺少音频解码依赖时才添加这一步。
+# 此处在 Docker 基础安装步骤之后执行，省略 install_modes 时仅用于 pip。
+# BEGIN A02
+# meta:
+#   hardware: {ascend_310p3: supported}
+#   default_variant: {ascend_310p3: ascend_fp16}
+# variants:
+#   ascend_fp16:
+#     precision: fp16
+#     vram_minimum_gb: 8
+#     supported_hardware: [ascend_310p3]
+#     supported_frontends: [python]
+#     tp: 1
+#     extra_args:
+#       - "--dtype"
+#       - "float16"
+#       - "--max-model-len"
+#       - "4096"
+#       - "--compilation-config"
+#       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,4]}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# dependencies:
+#   - brand: Huawei
+#     install_modes: [docker]
+#     position: end
+#     note: Install audio decoders in the serving environment.
+#     command: python -m pip install av soundfile
+# END A02
+
+# A03  单卡 OCR 与固定摘要的 Docker 镜像
+# 此处假设 ModelScope 上有同名权重。
+# hub 影响整个进程的下载来源，包括分词器和草稿模型。
+# 发布前核对镜像摘要，并确认确实不支持多机 TP。
+# BEGIN A03
+# meta:
+#   hardware: {ascend_910b4: supported}
+#   default_variant: {ascend_910b4: ascend_bf16}
+# variants:
+#   ascend_bf16:
+#     hub: modelscope
+#     precision: bf16
+#     vram_minimum_gb: 4
+#     supported_hardware: [ascend_910b4]
+#     tp: 1
+#     hardware_overrides:
+#       ascend_910b4:
+#         docker_image: "registry.example.org/ascend/serve@sha256:<digest>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+#         extra_args: ["--dtype", "bfloat16", "--max-num-batched-tokens", "16384"]
+# strategy_hardware:
+#   multi_node_tp: {ascend_910b4: unsupported}
+# END A03
+
+# A04  按硬件配置独立共享内存或宿主机 IPC
+# 将下方字段合入 B04 的 W4A8 变体。
+# docker_shm_size 和 docker_ipc 仅放在精确硬件 ID 下，每种硬件二选一。
+# host 模式共享宿主机 IPC 命名空间，使用前确认环境允许。
+# BEGIN A04
+# variants:
+#   ascend_w4a8:
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         docker_shm_size: 64g
+#         install: {pip: false}
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         docker_ipc: host
+#         install: {pip: false}
+# END A04
+
+# A05  标注镜像内的 vLLM 版本
+# 这是 B04 在 910C 上的另一种安装方案。
+# 将示例版本替换为镜像内的 vLLM 版本。
+# min_vllm_version 表示最低版本要求。
+# 仅提供 Docker 时把 pip 写为布尔值 false。
+# BEGIN A05
+# variants:
+#   ascend_w4a8:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install:
+#           pip: false
+#           docker: {vllm_version: "0.30.0"}
+# END A05
+
+# A06  NPU 通用设置与多机策略的网络配置
+# 配方与变体的硬件族设置会叠加。
+# 策略命中族键时替换前两层族设置，精确硬件设置另行叠加。
+# 特性和模式按最具体的键替换 args 或 env。
+# 每台主机都要设置实际的 IFACE_NAME。
+# BEGIN A06
+# hardware_overrides:
+#   npu:
+#     extra_env: {PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"}
+# strategy_overrides:
+#   multi_node_tp:
+#     hardware_overrides:
+#       ascend_910b:
+#         extra_env: {HCCL_SOCKET_IFNAME: "$IFACE_NAME"}
+# END A06
+
+# A07  同时提供 Docker 和自定义 pip 安装
+# 这是 B04 在 910C 上同时提供两种安装方式的示例。
+# 将两个 wheel 路径换成相互兼容的构建产物，写明宿主机前提，并在干净环境中分别验证。
+# BEGIN A07
+# hardware_notes:
+#   ascend_910c:
+#     title: Host requirements
+#     body: Check driver, firmware and CANN compatibility before installing.
+# variants:
+#   ascend_w4a8:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install:
+#           pip:
+#             note: Use wheels built for the same Python and CANN versions.
+#             command: |
+#               python -m pip install "./<vllm-wheel>.whl" "./<ascend-wheel>.whl"
+#               python -m pip check
+# END A07
+
+# ---------------------------------------------------------------------------
+# B01–B12  权重、量化、特性与前端
+
+# 新增变体必须显式限定到适用的 Ascend 硬件。
+# vram_minimum_gb 按 ceil(常驻权重字节数 / 1e9 × 1.2) 估算，包含 MoE 的全部常驻专家。
+# 再按实际上下文、KV 缓存和并发核对显存。
+# 需要 ModelScope 时在变体上设置 hub。
+# 检查生成的 VLLM_USE_MODELSCOPE 和缓存挂载。
+# 启用前对照基础配方确认继承的特性、模式和变体。
+
+# B01  ModelScope 上的 BF16 权重与 TP2、专家并行
+# MoE 的 BF16 权重只用两张卡时，选择 single_node_tp 并显式开启专家并行。
+# single_node_tep 会使用整机设备。
+# BEGIN B01
+# variants:
+#   ascend_bf16:
+#     model_id: example-org/example-bf16
+#     hub: modelscope
+#     precision: bf16
+#     vram_minimum_gb: 80
+#     supported_hardware: [ascend_910c]
+#     tp: 2
+#     extra_args: ["--enable-expert-parallel"]
+# END B01
+
+# B02  复用已有 FP8 变体
+# 基础配方须已定义 fp8 变体及其 supported_hardware 列表。
+# 此处追加单卡 950PR，八卡机型使用 ascend_950pr_8x。
+# BEGIN B02
+# variants:
+#   fp8:
+#     supported_hardware: [ascend_950pr]
+#     hardware_overrides:
+#       ascend_950pr:
+#         docker_image: "registry.example.org/ascend/serve:<tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# END B02
+
+# B03  W8A8 QuaRot 与 W8A8 MXFP8
+# 两种硬件需要不同权重时分别定义变体。
+# 这两个示例均使用 Ascend 量化后端，请分别核对权重的量化元数据。
+# BEGIN B03
+# variants:
+#   ascend_w8a8:
+#     model_id: example-org/example-w8a8-quarot
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8 QuaRot
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910c]
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w8a8_mxfp8:
+#     model_id: example-org/example-w8a8-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     label: W8A8 MXFP8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt]
+#     extra_args: ["--quantization", "ascend"]
+# END B03
+
+# B04  W4A8 默认权重与 Python 前端限制
+# 为每种已声明的硬件指定兼容的默认变体。
+# supported_frontends 限定可选范围，预设的 select.frontend 只设置初始选择。
+# BEGIN B04
+# meta:
+#   default_variant:
+#     ascend_910b: ascend_w4a8
+#     ascend_910c: ascend_w4a8
+#     ascend_950dt: ascend_w4a8_mxfp
+# variants:
+#   ascend_w4a8:
+#     model_id: example-org/example-w4a8
+#     hub: modelscope
+#     precision: int4
+#     label: W4A8
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_910b, ascend_910c]
+#     tp: {ascend_910b: 2, ascend_910c: 2}
+#     supported_frontends: [python]
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w4a8_mxfp:
+#     model_id: example-org/example-w4a8-mxfp
+#     hub: modelscope
+#     precision: mxfp4
+#     label: W4A8 MXFP
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_950dt]
+#     supported_frontends: [python]
+#     extra_args: ["--quantization", "ascend", "--dtype", "bfloat16"]
+# END B04
+
+# B05  W8A8C8 与 INT8 KV 缓存
+# 权重精度和 KV 缓存精度分别设置。
+# 确认权重包含所需的缓存量化系数，且运行时支持 INT8 KV 缓存。
+# BEGIN B05
+# variants:
+#   ascend_w8a8c8:
+#     model_id: example-org/example-w8a8c8
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8C8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910b]
+#     extra_args: ["--quantization", "ascend", "--kv-cache-dtype", "int8"]
+# END B05
+
+# B06  可切换与固定的 MTP 配置
+# 前两个变体依赖已有的 spec_decoding.modes.mtp，且该模式要允许这两个变体。
+# 最后一个变体在 extra_args 中固定 MTP，只开放基础配方已有的 tool_calling 开关。
+# BEGIN B06
+# variants:
+#   ascend_w4a4_mxfp4:
+#     model_id: example-org/example-w4a4-mxfp4
+#     hub: modelscope
+#     precision: mxfp4
+#     label: W4A4 MXFP4
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_950dt]
+#     default_modes: {spec_decoding: mtp}
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w8a8_mtp:
+#     model_id: example-org/example-w8a8-mtp
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8 MTP
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910c]
+#     default_modes: {spec_decoding: mtp}
+#     extra_args: ["--quantization", "ascend"]
+#   ascend_w4a8_mtp:
+#     model_id: example-org/example-w4a8-mtp
+#     hub: modelscope
+#     precision: int4
+#     label: W4A8 with fixed MTP
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_910b]
+#     supported_features: [tool_calling]
+#     extra_args:
+#       - "--quantization"
+#       - "ascend"
+#       - "--speculative-config"
+#       - '{"method":"mtp","num_speculative_tokens":2}'
+# END B06
+
+# B07  原生 MXFP8 与固定的 1M 上下文布局
+# 权重须支持 1M 上下文。
+# 同步核对 TP、PP、KV 缓存配置和批处理预算。
+# 此处显式指定的 PP 值适用于八卡 single_node_tp，切换策略后仍会保留。
+# BEGIN B07
+# variants:
+#   ascend_mxfp8:
+#     model_id: example-org/example-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt_8x]
+#     tp: 4
+#     extra_args: ["--quantization", "mxfp8", "--dtype", "bfloat16"]
+#   ascend_mxfp8_1m:
+#     model_id: example-org/example-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     label: MXFP8 1M TP4 PP2
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt_8x]
+#     tp: 4
+#     extra_args:
+#       - "--quantization"
+#       - "mxfp8"
+#       - "--dtype"
+#       - "bfloat16"
+#       - "--pipeline-parallel-size"
+#       - "2"
+#       - "--kv-cache-dtype"
+#       - "fp8"
+#       - "--max-model-len"
+#       - "1048576"
+#       - "--max-num-seqs"
+#       - "1"
+#       - "--max-num-batched-tokens"
+#       - "4096"
+#       - "--enable-chunked-prefill"
+# END B07
+
+# B08  工具调用与单一 MTP 方法
+# 适用于基础配方已有 tool_calling 和 spec_decoding 且两者均无 modes 的情况。
+# 每组 args 会替换对应硬件的特性参数。
+# 解析器应匹配权重的对话模板。
+# BEGIN B08
+# features:
+#   tool_calling:
+#     hardware_overrides:
+#       ascend_910b:
+#         args: ["--enable-auto-tool-choice", "--tool-call-parser", "hermes"]
+#   spec_decoding:
+#     hardware_overrides:
+#       ascend_910b:
+#         args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":2,"enforce_eager":true}']
+#       ascend_950dt:
+#         args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":2,"enforce_eager":false}']
+# END B08
+
+# B09  修改一种投机模式并禁用另一种
+# 基础配方须已定义这两种模式。
+# 确认 DFlash 不兼容后才禁用该模式。
+# 各模式的变体白名单由基础配方维护。
+# BEGIN B09
+# features:
+#   spec_decoding:
+#     modes:
+#       mtp:
+#         hardware_overrides:
+#           ascend_910c:
+#             args: ["--speculative-config", '{"method":"mtp","num_speculative_tokens":2}']
+#       dflash:
+#         hardware: {ascend_910c: unsupported}
+# END B09
+
+# B10  外置 EAGLE3 草稿模型与多模态编码器
+# 需已有 eagle3 模式和 encoder_parallel 特性。
+# 服务进程须能从所选模型源加载草稿权重。
+# JSON 内的 KV 精度针对草稿模型。
+# BEGIN B10
+# features:
+#   spec_decoding:
+#     modes:
+#       eagle3:
+#         hardware_overrides:
+#           ascend_950dt_8x:
+#             args:
+#               - "--speculative-config"
+#               - '{"method":"eagle3","model":"example-org/example-draft","num_speculative_tokens":2,"kv_cache_dtype":"bfloat16"}'
+#   encoder_parallel:
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         args: ["--mm-encoder-tp-mode", "data"]
+# END B10
+
+# B11  按硬件指定默认前端
+# 使用 B03 的变体。
+# 省略 strategy 时，该预设可匹配多个兼容策略。
+# 选择 rust 前请检查镜像是否包含 vllm-rs。
+# BEGIN B11
+# presets:
+#   ascend_python:
+#     label: Python frontend
+#     hardware: ascend_910c
+#     default: true
+#     variants: [ascend_w8a8]
+#     select: {frontend: python}
+# END B11
+
+# B12  仅在 Decode 角色启用 DFlash
+# 需有不带 modes 的 spec_decoding 特性、兼容的草稿模型和 W4A8 变体。
+# 预设开启该特性，再从 Prefill 移除对应参数。
+# 请核对两侧的实际命令。
+# BEGIN B12
+# features:
+#   spec_decoding:
+#     hardware_overrides:
+#       ascend_910c:
+#         args:
+#           - "--speculative-config"
+#           - '{"method":"dflash","model":"example-org/example-draft","num_speculative_tokens":4}'
+# presets:
+#   ascend_dflash_decode:
+#     label: DFlash on Decode
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [ascend_w4a8]
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       frontend: python
+#       features: {spec_decoding: true}
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 4
+#         remove_args: ["--speculative-config"]
+#       decode: {nodes: 1, parallelism: dep, tp: 4}
+# END B12
+
+# ---------------------------------------------------------------------------
+# C01–C11  单机与多机并行
+
+# 下列预设假设 default 变体兼容。
+# 替换为实际的变体 ID，为每个预设选择唯一的键，并确认目标硬件可选该策略。
+# 专家并行（EP）需要兼容的 MoE 模型。
+# TP、PP、DP 分别表示张量、流水线和数据并行。
+# PCP 与 DCP 分别用于预填充和解码阶段的上下文并行。
+# TP 本身不隔离设备，请逐台检查可见设备与进程 rank 分布。
+
+# C01  策略入口与最少设备数
+# 只开放该硬件支持的策略。
+# 全局和精确硬件指定的设备数下限取较大值。
+# 每机 8 卡时，16 卡的下限至少需要两机。
+# BEGIN C01
+# strategy_hardware:
+#   single_node_tep: {ascend_910b: supported}
+#   single_node_dep: {ascend_910b: supported}
+#   single_node_dpa_tp: {ascend_910b: supported}
+#   multi_node_tep: {ascend_910b: supported}
+#   multi_node_tp_pp: {ascend_910b: supported}
+#   multi_node_tp_dp: {ascend_910b: supported}
+#   multi_node_dep: {ascend_910b: supported}
+#   pd_cluster: {ascend_910b: supported}
+# strategy_min_gpus:
+#   ascend_910b: {multi_node_tp_pp: 16}
+# END C01
+
+# C02  单机 TP4 + EP 与两个并发点
+# 只用部分设备时显式指定 tp。
+# 每个点都设置 concurrency 才会显示并发选择行。
+# 调度上限由 --max-num-seqs 单独控制。
+# BEGIN C02
+# presets:
+#   tp4_ep:
+#     label: TP4 + EP
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--enable-expert-parallel", "--max-num-seqs", "32"]
+#     points:
+#       c8:
+#         label: "8"
+#         concurrency: 8
+#         default: true
+#         args: ["--max-num-seqs", "8"]
+#       c32: {label: "32", concurrency: 32}
+# END C02
+
+# C03  整机 TEP、DEP 与带路由的 DPA+TP
+# 这些布局需要兼容的 MoE 运行环境。
+# DPA+TP 复制注意力并将专家权重按张量切分。
+# 伴随进程的 ID 应与渲染后 JSON 中的 companions[].feature 一致。
+# BEGIN C03
+# presets:
+#   full_tep:
+#     label: TP8 + EP
+#     hardware: ascend_910b
+#     strategy: single_node_tep
+#     variants: [default]
+#   full_dep:
+#     label: DP8 + EP
+#     hardware: ascend_910b
+#     strategy: single_node_dep
+#     variants: [default]
+#   attention_dp:
+#     label: DP attention + TP experts
+#     hardware: ascend_910b
+#     strategy: single_node_dpa_tp
+#     variants: [default]
+#     companion_overrides:
+#       "strategy:single_node_dpa_tp":
+#         description: Start the router once all local ranks are ready.
+# END C03
+
+# C04  单机和双机 TP 与预填充上下文并行
+# 此处每个副本需要 TP × PCP 张卡。
+# 在 TP 预设或配置点中填写 tp 和 pcp。
+# 仅在基础配方提供 YaRN 等所需的上下文配置时开启 long_context。
+# BEGIN C04
+# presets:
+#   local_context:
+#     label: TP4 x PCP2
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     pcp: 2
+#     select:
+#       features: {long_context: true}
+#   distributed_context:
+#     label: Two-node TP
+#     hardware: ascend_910b
+#     strategy: multi_node_tp
+#     variants: [default]
+#     select: {nodes: 2}
+#     tp: 16
+#     points:
+#       full: {label: TP16, default: true}
+#       context: {label: TP8 x PCP2, tp: 8, pcp: 2}
+# END C04
+
+# C05  多机 TEP 与流水线并行
+# 两台 8 卡节点上，TEP 跨全部 16 卡，TP+PP 每机运行一个 TP8 流水段。
+# 只有 multi_node_* 预设及其配置点可用 select.nodes。
+# BEGIN C05
+# presets:
+#   distributed_tep:
+#     label: TP16 + EP
+#     hardware: ascend_910b
+#     strategy: multi_node_tep
+#     variants: [default]
+#     select: {nodes: 2}
+#   pipeline:
+#     label: TP8 x PP2
+#     hardware: ascend_910b
+#     strategy: multi_node_tp_pp
+#     variants: [default]
+#     select: {nodes: 2}
+# END C05
+
+# C06  多机 TP + DP 的内部负载均衡
+# 每机两个 TP4 副本，两机合计 DP4。
+# 第二台从 rank 2 开始，使用 --headless 并省略 --api-server-count。
+# 将 data_parallel_lb 写在 multi_node_tp_dp 或 multi_node_dep 预设主层。
+# BEGIN C06
+# presets:
+#   internal_dp:
+#     label: TP4 x DP4 + EP with internal load balancing
+#     hardware: ascend_910b
+#     strategy: multi_node_tp_dp
+#     variants: [default]
+#     select: {nodes: 2, frontend: python}
+#     data_parallel_lb: internal
+#     args:
+#       - "--tensor-parallel-size"
+#       - "4"
+#       - "--data-parallel-size-local"
+#       - "2"
+#       - "--enable-expert-parallel"
+#       - "--api-server-count"
+#       - "2"
+# END C06
+
+# C07  多机 DEP 与本地 DP
+# 默认混合负载均衡下，两台节点都接收请求。
+# 渲染器根据每机的 DP 规模推导全局 DP 和各节点的起始 rank。
+# BEGIN C07
+# presets:
+#   hybrid_dep:
+#     label: TP4 x DP4 + EP with hybrid load balancing
+#     hardware: ascend_910b
+#     strategy: multi_node_dep
+#     variants: [default]
+#     select: {nodes: 2, frontend: python}
+#     args: ["--tensor-parallel-size", "4", "--data-parallel-size-local", "2"]
+# END C07
+
+# C08  指定硬件的单机 DEP 固定布局
+# 该覆盖为此硬件上所有使用 single_node_dep 的变体设置 TP4 × DP4，共需 16 卡。
+# 只有某个变体需要时，改用预设。
+# BEGIN C08
+# strategy_overrides:
+#   single_node_dep:
+#     hardware_overrides:
+#       ascend_910c:
+#         extra_args: ["--tensor-parallel-size", "4", "--data-parallel-size", "4"]
+# END C08
+
+# C09  低延迟、高吞吐和长上下文三组预设
+# 为不同负载目标分别设预设。
+# 此例假定权重支持 131072 个 token。
+# 发布性能结论前应按各自负载实测。
+# BEGIN C09
+# presets:
+#   latency:
+#     label: Latency target
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--max-num-seqs", "8", "--enable-expert-parallel"]
+#   throughput:
+#     label: Throughput target
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 1
+#     args: ["--max-num-seqs", "64"]
+#   long_prompts:
+#     label: Long prompts
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--max-model-len", "131072", "--max-num-seqs", "4"]
+# END C09
+
+# C10  预设来源、镜像与复现说明
+# 替换来源和镜像占位符，记录实际负载。
+# 分别固定指南版本和运行镜像。
+# 在 runbook 中补充生成命令以外的检查步骤。
+# BEGIN C10
+# presets:
+#   distributed_example:
+#     label: Two-node TP4 x DP4
+#     hardware: ascend_950dt_8x
+#     strategy: multi_node_tp_dp
+#     variants: [default]
+#     workload: 2048 input tokens, 512 output tokens, concurrency 16
+#     source:
+#       label: Deployment guide
+#       href: https://example.org/guide
+#       key: distributed_example
+#       revision: "<revision>"
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {nodes: 2}
+#     data_parallel_lb: internal
+#     args: ["--tensor-parallel-size", "4", "--data-parallel-size-local", "2"]
+#     env:
+#       HCCL_SOCKET_IFNAME: "$IFACE_NAME"
+#       GLOO_SOCKET_IFNAME: "$IFACE_NAME"
+#     runbook: |
+#       Check the network interface on each node.
+#       Confirm that all four ranks join the same DP group.
+# END C10
+
+# C11  单机 TP + DP + EP、DSpark 与图像输入
+# 此固定 16 卡布局需要多模态 MoE 模型和支持 DSpark 的运行环境。
+# 基础配方须提供不带 modes 的 spec_decoding。
+# 该特性覆盖对指定硬件上的全部兼容变体生效。
+# BEGIN C11
+# features:
+#   spec_decoding:
+#     hardware_overrides:
+#       ascend_910c:
+#         args: ["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}']
+# presets:
+#   vision_dp:
+#     label: TP4 x DP4 + EP with image input
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     select:
+#       features: {spec_decoding: true}
+#     args:
+#       - "--data-parallel-size"
+#       - "4"
+#       - "--enable-expert-parallel"
+#       - "--limit-mm-per-prompt"
+#       - '{"image":1,"video":0}'
+# END C11
+
+# ---------------------------------------------------------------------------
+# D01–D11  PD 分离与 KV 缓存
+
+# Ascend 的 pd_cluster 需要选择带有 pd_router 为 ascend、pd_connector 为 mooncake_ascend 的预设。
+# 每个角色对应一个池，nodes 表示该池的主机数。
+# 多机 DEP 使用外部负载均衡。
+# 核对两侧启动命令和 KV 连接器配置、路由端点及客户端端口。
+# D08–D10 为单机用法。
+
+# D01  独立节点的负载均衡与连接器选择
+# 外部均衡时 Prefill 有两个端点，Decode 有四个。
+# 内部均衡让每个单节点 DEP 池只暴露一个端点。
+# 各配置点独立继承预设，两侧需选择一致的连接器。
+# BEGIN D01
+# presets:
+#   pd_dedicated:
+#     label: Dedicated pools
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     remove_args: ["--data-parallel-hybrid-lb"]
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 4
+#         data_parallel_lb: external
+#         remove_args: ["--speculative-config"]
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 2
+#         data_parallel_lb: external
+#     points:
+#       external: {label: One port per rank, default: true}
+#       internal:
+#         label: One port per role
+#         roles:
+#           prefill: {data_parallel_lb: internal}
+#           decode: {data_parallel_lb: internal}
+#       distributed:
+#         label: Two nodes per role
+#         roles:
+#           prefill: {nodes: 2, tp: 8}
+#           decode: {nodes: 2, tp: 4}
+#       hybrid:
+#         label: Hybrid connector
+#         roles:
+#           prefill:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 30000}
+#           decode:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2: {kv_connector: MooncakeHybridConnector, kv_port: 31000}
+#       v1:
+#         label: V1 connector
+#         roles:
+#           prefill:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2:
+#                   kv_connector: MooncakeConnectorV1
+#                   kv_connector_extra_config: {prefill: {pp_size: null}, decode: {pp_size: null}}
+#           decode:
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2:
+#                   kv_connector: MooncakeConnectorV1
+#                   kv_connector_extra_config: {prefill: {pp_size: null}, decode: {pp_size: null}}
+# END D01
+
+# D02  单机共置与自动对半分卡
+# 在预设或配置点上写 shared_node。
+# Prefill 自动分到同一主机的 0–3 号卡，Decode 分到 4–7 号卡。
+# 省略设备列表和手工掩码，为 HTTP、DP RPC、KV 和路由分别预留端口。
+# BEGIN D02
+# presets:
+#   pd_shared:
+#     label: Shared host
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: true
+#     router_port: 9000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         tp: 4
+#         args: ["--port", "8100"]
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 2
+#         data_parallel_lb: internal
+#         args: ["--port", "8200", "--data-parallel-rpc-port", "13389"]
+# END D02
+
+# D03  独立节点选卡与 Prefill 侧 CPU 缓存
+# 独立节点按所需顺序列出不重复的本地设备 ID。
+# 缓存配置点只在 Prefill 侧叠加 Simple，Decode 仍用 V2。
+# 按连接器名称修改配置以保留外层 MultiConnector。
+# BEGIN D03
+# presets:
+#   pd_devices:
+#     label: Selected devices on dedicated nodes
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 2, parallelism: tp, devices: [6, 2], pp: 2}
+#       decode: {nodes: 2, parallelism: dep, devices: [6, 2, 5, 7], tp: 2}
+#     points:
+#       direct: {label: Direct transfer, default: true}
+#       cache:
+#         label: CPU cache for Prefill
+#         router_port: 9001
+#         select: {kv_offload: simple}
+#         roles:
+#           prefill:
+#             json_args:
+#               --kv-transfer-config:
+#                 SimpleCPUOffloadConnector:
+#                   kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+# END D03
+
+# D04  外部 DEP 与 Prefill 上下文并行
+# PCP 用于独立的外部 DEP Prefill 节点，要求 PP1、直连，且两侧使用相同的 V2 或 Hybrid 连接器。
+# Hybrid 另需 DCP1 且 Prefill TP 不小于 Decode TP，因此本例用 V2。
+# 请固定支持外部多端口 DP 和 PCP 的镜像。
+# BEGIN D04
+# presets:
+#   pd_prefill_pcp:
+#     label: Prefill PCP4 and DP2 with Decode DP4
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: dep, tp: 1, pp: 1, pcp: 4, data_parallel_lb: external}
+#       decode: {nodes: 1, parallelism: dep, tp: 2, pp: 1, data_parallel_lb: external}
+#     json_args:
+#       --kv-transfer-config:
+#         MooncakeConnectorV2:
+#           kv_connector_extra_config:
+#             prefill: {pcp_size: 4}
+# END D04
+
+# D05  专家并行、流水线并行与 Decode DCP
+# Prefill 使用 TP4、PP2 和专家并行。
+# Decode 复用 TP 分组实现 DCP2。
+# 仅在两侧共用的取值已列入基础配方的 decode_context_parallel.sizes 时使用 select.dcp。
+# BEGIN D05
+# presets:
+#   pd_pipeline_dcp:
+#     label: Prefill TEP with PP2 and Decode DCP2
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tep, pp: 2}
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 4
+#         data_parallel_lb: external
+#         args: ["--decode-context-parallel-size", "2"]
+# END D05
+
+# D06  两个并行池共用八台独立主机
+# 每个角色用四台八卡主机组成一个并行池。
+# Prefill 采用 TP8 和 PP4，Decode 采用 TP2 和全局 DP16，每机四个本地 rank。
+# BEGIN D06
+# presets:
+#   pd_eight_nodes:
+#     label: Four Prefill and four Decode nodes
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 4, parallelism: tp, tp: 8, pp: 4}
+#       decode: {nodes: 4, parallelism: dep, tp: 2, data_parallel_lb: external}
+# END D06
+
+# D07  对称与非对称专家并行
+# 对称方案的两个角色各使用一台 TEP 主机。
+# 第二种方案把 Prefill 分成单机四段流水线，将 Decode 分布在两台 DEP 主机上。
+# BEGIN D07
+# presets:
+#   pd_symmetric:
+#     label: One TEP node per role
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tep}
+#       decode: {nodes: 1, parallelism: tep}
+#   pd_asymmetric:
+#     label: One TEP node and two DEP nodes
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tep, pp: 4}
+#       decode: {nodes: 2, parallelism: dep, tp: 4, pp: 1, data_parallel_lb: external}
+# END D07
+
+# D08  单机 CPU KV 卸载
+# 本例每个 rank 预留 8 GiB 主机内存。
+# Simple 将 KV 卸载到本地内存。
+# Ascend Mooncake 负责角色间 KV 传输，通用 Mooncake 存储池未对 Huawei 硬件开放。
+# BEGIN D08
+# presets:
+#   cpu_kv:
+#     label: 8 GiB of CPU memory per rank
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     select: {kv_offload: simple, frontend: python}
+#     json_args:
+#       --kv-transfer-config:
+#         SimpleCPUOffloadConnector:
+#           kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+# END D08
+
+# D09  单机 LMCache 伴随进程
+# 在单机 TP、TEP 或 DEP 上使用前先确认目标 NPU 环境支持 LMCache。
+# command 会整体替换已启用的伴随进程命令，服务端口要与 LMCacheMPConnector 一致。
+# BEGIN D09
+# presets:
+#   lmcache_local:
+#     label: Local LMCache server
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     select: {kv_offload: lmcache, frontend: python}
+#     companion_overrides:
+#       kv_offload:lmcache:
+#         description: Start this server on the engine host before serving.
+#         command: |
+#           lmcache server --port 5555 --http-port 8080 --l1-size-gb 64 --l1-init-size-gb 8 --chunk-size 1024
+# END D09
+
+# D10  历史配方中分别生成两侧命令的成对配置点
+# 每个 single_node_tp 配置点只生成一条命令。
+# 这里只演示分开选择两个角色，省略了设备划分、KV 传输和路由配置。
+# 若由渲染器统一管理同机的两个角色，使用 D02。
+# BEGIN D10
+# presets:
+#   paired_workers:
+#     label: Separate worker examples
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     select: {frontend: python, kv_offload: "off"}
+#     points:
+#       prefill:
+#         label: Prefill worker
+#         default: true
+#         tp: 4
+#         args: ["--port", "8100"]
+#       decode:
+#         label: Decode worker
+#         tp: 2
+#         args: ["--port", "8200"]
+# END D10
+
+# D11  单个 Prefill 端点与八个 Decode 端点
+# Prefill 采用 TP1 和全局 DP1，PCP8 用满八张卡。
+# Decode 采用 DP8，需要检查八个连续的 HTTP 端口。
+# 若运行时要求 pcp_size，应填写与拓扑一致的元数据。
+# BEGIN D11
+# presets:
+#   pd_full_pcp:
+#     label: Prefill PCP8 with Decode DP8
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill: {nodes: 1, parallelism: dep, tp: 1, pcp: 8, data_parallel_lb: external}
+#       decode: {nodes: 1, parallelism: dep, tp: 1, data_parallel_lb: external}
+#     json_args:
+#       --kv-transfer-config:
+#         MooncakeConnectorV2:
+#           kv_connector_extra_config:
+#             prefill: {pcp_size: 8}
+# END D11
+
+# ---------------------------------------------------------------------------
+# E01–E04  仅用于完整配方的片段
+
+# 这些片段需补齐完整配方的其他字段，包括元数据与 guide。
+# E01、E02、E04 仅在没有其他来源维护该 ID 且硬件全部为 Huawei 时放入 vllm-ascend 的 recipes/models/<org>/<repo>.yaml。
+# E03 用于 vllm-omni。
+
+# E01  池化模型的文本和多模态嵌入请求
+# 视觉嵌入模型同样使用 pooling。
+# 请按模型处理器要求替换为多模态输入。
+# 单独检查返回向量的维数，再进行吞吐测试。
+# BEGIN E01
+# meta:
+#   tasks: [embedding]
+#   default_hardware: ascend_910c
+#   hardware: {ascend_910c: supported}
+# model:
+#   model_id: example-org/example-embedding
+#   architecture: dense
+#   parameter_count: 2B
+#   base_args: ["--runner", "pooling", "--max-model-len", "4096"]
+# variants:
+#   default:
+#     precision: bf16
+#     vram_minimum_gb: 5
+#     supported_hardware: [ascend_910c]
+#     tp: 1
+# compatible_strategies: [single_node_tp]
+# client:
+#   endpoint: /v1/embeddings
+#   request_body:
+#     input: ["How does a solar panel work?"]
+#   benchmark:
+#     backend: openai-embeddings
+#     dataset_name: random
+#     args: ["--random-input", "200", "--num-prompts", "100"]
+# END E01
+
+# E02  使用分类头与 JSON 客户端进行重排
+# 将 E01 改为重排任务。
+# 仅当权重需要时才使用分类头覆盖，并按模型要求准备提示模板。
+# 渲染器会向请求体注入 model，并生成压测所需的端点和连接参数。
+# BEGIN E02
+# meta:
+#   tasks: [embedding]
+# model:
+#   model_id: example-org/example-reranker
+#   base_args:
+#     - "--runner"
+#     - "pooling"
+#     - "--hf-overrides"
+#     - '{"architectures":["<classification-architecture>"],"classifier_from_token":["no","yes"]}'
+# client:
+#   endpoint: /v1/rerank
+#   request_body:
+#     query: How does a solar panel work?
+#     documents:
+#       - Solar cells convert sunlight into electricity.
+#       - Wind turbines convert wind energy into electricity.
+#   benchmark:
+#     backend: vllm-rerank
+#     dataset_name: random-rerank
+#     args: ["--random-input", "200", "--num-prompts", "100"]
+# END E02
+
+# E03  在 vllm-omni 仓库维护 Omni 任务
+# 当执行框架为 vLLM-Omni 且 meta.tasks 包含 omni 时，将任务定义提交到 vllm-project/vllm-omni 的 recipes/models/。
+# 即使模型名含 Omni，也要核实框架与任务列表。
+# 完整配方使用任务数组，优先按 key 选择，省略时按 id 选择。
+# 请求与压测分别写入任务的 curl 和 benchmark，省略通用 client。
+# 请勿将本例放进 Ascend overlay。
+# BEGIN E03
+# meta:
+#   tasks: [omni]
+#   hardware: {ascend_950pr: supported}
+# omni:
+#   tasks:
+#     - id: t2v
+#       key: short_video
+#       label: Short video
+#       hardware_overrides:
+#         ascend_950pr:
+#           vram_minimum_gb: 64
+#           extra_args: ["--task-type", "t2v"]
+# END E03
+
+# E04  Ascend 独占的多模态模型与量化默认权重
+# model.model_id 保留页面对应的标准模型 ID，变体单独指定实际权重和下载源。
+# 按处理器要求配置媒体数量限制并验证请求格式。
+# BEGIN E04
+# meta:
+#   tasks: [multimodal]
+#   default_hardware: ascend_910c
+#   hardware: {ascend_910c: supported}
+# model:
+#   model_id: example-org/example-vision
+#   architecture: dense
+#   parameter_count: 32B
+#   base_args: ["--limit-mm-per-prompt", '{"image":1,"video":0}']
+# variants:
+#   default:
+#     model_id: example-org/example-vision-w8a8
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_910c]
+#     tp: 4
+#     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# compatible_strategies: [single_node_tp]
+# END E04
+
+# ---------------------------------------------------------------------------
+# 校验与预览
+
+# 请先将改写后的文件放到 overlays/ 或 models/ 中。
+# 进入已安装依赖的 vllm-project/recipes 工作目录，把 SRC 指向完整的 vllm-ascend/recipes 目录。
+# 源校验器会跳过根目录下的模板。
+
+# SRC=/path/to/vllm-ascend/recipes
+# node scripts/sync-sources.mjs
+# node scripts/validate-source.mjs --source vllm-ascend --dir "$SRC"
+# node "$SRC/tools/validate-ascend.mjs" --renderer . --recipes "$SRC" --report ascend.json
+#
+# /<org>/<repo>.json?hardware=ascend_910c
+# /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
+
+# 在预览中对比仅指定硬件、显式指定变体、基线、预设及每个配置点的结果。
+# 检查 JSON 导出的 selection.adjusted，核对 Markdown 命令、安装步骤与客户端模型 ID。
+# 记录源版本、镜像摘要和负载。
+# 按场景在目标 NPU 上验证启动、请求、跨机 KV 传输、精度与性能。
