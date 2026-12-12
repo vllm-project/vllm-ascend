@@ -517,6 +517,44 @@ def test_a3_window_replay_matches_fresh_buffers_after_batch_changes(monkeypatch,
             torch.testing.assert_close(getattr(actual, name), getattr(expected, name))
 
 
+def test_a3_uniform_window_replay_refreshes_dynamic_inputs_and_invalidates_masks(monkeypatch):
+    builder, _ = _a3_builder(monkeypatch, 1, window=1024)
+    inputs = common((128,), (0, 8))
+    inputs.causal = True
+    flash = builder.build(inputs, 1, 8, False, retain_for_graph=True)
+    with patch.object(builder, "_refresh_a3_window_masks", wraps=builder._refresh_a3_window_masks) as masks:
+        with builder.uniform_window_queries(1, 8):
+            builder.build(inputs, 1, 8, False)
+            inputs.seq_lens.fill_(256)
+            inputs.block_table_tensor.fill_(37)
+            inputs.slot_mapping.add_(50)
+            inputs.positions.add_(248)
+            assert builder.build(inputs, 1, 8, False) is flash
+        assert masks.call_count == 1
+        assert flash.cache_lens.tolist() == [256] + [0] * 8
+        assert flash.block_table[:, 0].tolist() == [37] + [0] * 8
+        torch.testing.assert_close(flash.slots, inputs.slot_mapping)
+        torch.testing.assert_close(flash.positions, inputs.positions)
+        torch.testing.assert_close(flash.schedule, torch.cat((flash.cache_lens, flash.cu)).to(torch.uint8))
+
+        # One clipped proposal invalidates the full block even at the same graph size.
+        with builder.limit_query_positions(torch.tensor([1021]), 1024):
+            builder.build(inputs, 1, 8, False)
+        assert flash.output_mask.tolist() == [False] * 3 + [True] * 5
+        with builder.uniform_window_queries(1, 8):
+            builder.build(inputs, 1, 8, False)
+        assert not flash.output_mask.any() and flash.token_live.all()
+        assert masks.call_count == 3
+
+        # Two shorter blocks use the same retained storage and different boundaries.
+        pair = common((7, 23), (0, 4, 8))
+        pair.causal = True
+        with builder.uniform_window_queries(2, 8):
+            assert builder.build(pair, 2, 8, False) is flash
+        assert flash.cu[:5].tolist() == [0, 4, 4, 8, 8]
+        assert masks.call_count == 4
+
+
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("dcp_size", [1, 2])
 def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, causal, dcp_size):

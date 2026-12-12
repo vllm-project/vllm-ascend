@@ -177,6 +177,18 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 first_positions = self.sample_pos[: num_reqs * stride : stride] - 1
                 for builder in self._windowed_flashmla_builders:
                     stack.enter_context(builder.limit_query_positions(first_positions, self.max_model_len))
+            elif (
+                use_band
+                and self.use_a3_mla_sink
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and self.draft_max_seq_len < self.max_model_len
+                and num_reqs == num_reqs_padded
+                and num_tokens == num_reqs * step
+            ):
+                # prepare_dflash_inputs writes a full query block per request.
+                # Below the model limit every row owns a visible causal key.
+                for builder in self._windowed_flashmla_builders:
+                    stack.enter_context(builder.uniform_window_queries(num_reqs, num_tokens))
             if use_fia or use_band:
                 stack.enter_context(
                     build_attn_metadata_factory(

@@ -311,7 +311,15 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
         yield
         bounds.pop()
 
-    spec._windowed_flashmla_builders = (SimpleNamespace(limit_query_positions=limit_query_positions),)
+    @contextmanager
+    def uniform_window_queries(reqs, tokens):
+        bounds.append((reqs, tokens))
+        yield
+        bounds.pop()
+
+    spec._windowed_flashmla_builders = (
+        SimpleNamespace(limit_query_positions=limit_query_positions, uniform_window_queries=uniform_window_queries),
+    )
     spec.num_speculative_steps = 7
     spec.sample_pos = torch.zeros(28, dtype=torch.int64)
     spec.sample_pos[::7] = torch.tensor([4093, 4097, 2041, 0])
@@ -328,10 +336,15 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
     monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
     monkeypatch.setattr(dflash_speculator_module, "prepare_draft_fia_lengths", lambda *_a, **_kw: pytest.fail("D2H"))
 
-    for max_len, expected in [(4095, []), (4096, [([4092, 4096, 2040], 4096)]), (4096, [([4090, 4096, 2040], 4096)])]:
+    for max_len, rows, expected in [
+        (4095, 3, [(3, 24)] if a3_sink else []),
+        (4095, 4, []),
+        (4096, 3, [([4092, 4096, 2040], 4096)]),
+        (4096, 4, [([4090, 4096, 2040], 4096)]),
+    ]:
         spec.draft_max_seq_len = max_len
         metadata = spec._build_uniform_attn_metadata(
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4),
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=rows * 8, num_reqs=rows),
             num_reqs=3,
             num_query_per_req=8,
             seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
@@ -343,5 +356,5 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
         assert spec.draft_graph_replay_metadata is metadata
         assert metadata["draft.0"].decode.actual_seq_lengths_q is None
         assert not bounds
-        if expected:
+        if max_len == 4096:
             spec.sample_pos[0] -= 2

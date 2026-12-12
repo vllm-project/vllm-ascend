@@ -13,5 +13,7 @@ entries:
       scores and IDs fit in a single FP32 exchange.
       On A3, sliding-window drafts using FA3 device tiling now reuse query
       boundaries and token indices to prepare the slot and attention masks.
-      These drafts skip redundant buffer resets at full batch capacity
-      and skip cross-stream synchronization when no graph updates are needed.
+      Unpadded graph replays below the model length limit reuse the masks
+      while refreshing KV lengths, page tables and the FA3 schedule.
+      These drafts also skip redundant buffer resets at full batch capacity
+      and cross-stream synchronization when no graph updates are needed.
