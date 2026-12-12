@@ -1,0 +1,5 @@
+pr: 19817
+entries:
+  - category: feature
+    text: Added support for ModelSlim W8A16_FP8 and W4A16_MXFP4 quantized linear and fused MoE layers on Ascend 950.
+    hardware: [A5]
