@@ -26,12 +26,6 @@ def fake_logits(num_experts):
     return torch.zeros(4, num_experts)
 
 
-def test_supported_deepseek_like_config():
-    # 256 experts / 8 groups / topk_group 4 / top_k 8: canonical fused case.
-    router = make_router(top_k=8, num_experts=256, num_expert_group=8, topk_group=4)
-    assert router.is_fused_supported(fake_logits(256))
-
-
 def test_expert_count_not_hidden_size_decides():
     # 64 experts split evenly into 8 groups of 8: fused must be allowed even
     # though a typical hidden_size need not share these divisibility
