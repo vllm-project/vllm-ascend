@@ -51,6 +51,8 @@ def _make_runner(*args, **kwargs):
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
+        pcp_decode_balance_policy="round_robin",
+        pcp_decode_balance_flatten_guard_tau=0.10,
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
@@ -82,6 +84,7 @@ def _make_runner(*args, **kwargs):
     runner._debugger_started = False
     runner.attn_groups = []
     runner._target_uses_flashmla = False
+    runner.pcp_manager = None
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -1708,6 +1711,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
     runner.pcp_manager = MagicMock(spec=AscendPCPManager)
     runner.pcp_manager.max_num_local_reqs = 16
+    runner.ascend_config.pcp_decode_balance_policy = "load_balance"
+    runner.ascend_config.pcp_decode_balance_flatten_guard_tau = 0.10
     runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
@@ -1763,6 +1768,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
     runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
+    assert runner.pcp_manager.decode_balance_policy == "load_balance"
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
 
@@ -2120,6 +2126,7 @@ def _run_prepare_inputs(
         patch("vllm_ascend.worker.v2.model_runner.update_cos_sin"),
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
+        batch.constructor_kwargs = make_batch.call_args.kwargs
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
         if vllm_version_is("0.34.0"):
             assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
@@ -2142,6 +2149,45 @@ def test_prepare_inputs_common_path():
         assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
+
+
+@pytest.mark.parametrize(
+    ("mode", "dispatch_num_reqs", "dispatch_num_tokens", "has_prefill", "expected_tokens"),
+    [
+        pytest.param(CUDAGraphMode.NONE, 1, 2, False, 4, id="eager-local-rows"),
+        pytest.param(CUDAGraphMode.NONE, 2, 4, True, 4, id="eager-global-rows"),
+        pytest.param(CUDAGraphMode.PIECEWISE, None, 6, True, 6, id="piecewise"),
+        pytest.param(CUDAGraphMode.FULL, 3, 6, False, 8, id="full"),
+    ],
+)
+def test_prepare_inputs_validates_dispatch_and_sizes_global_request_arrays(
+    mode, dispatch_num_reqs, dispatch_num_tokens, has_prefill, expected_tokens
+):
+    full_graph = mode == CUDAGraphMode.FULL
+    runner, scheduler, state, desc = _prepare_inputs_runner(full_cg=full_graph)
+    desc.cg_mode = mode
+    desc.num_reqs = dispatch_num_reqs
+    desc.num_tokens = dispatch_num_tokens
+    state.has_prefill = has_prefill
+    state.is_prefilling_np[:] = has_prefill
+    state.decode_graph_eligible = not has_prefill
+    if not has_prefill:
+        state.num_computed_prefill_tokens_np[:] = state.prefill_len_np
+    if full_graph:
+        desc.uniform_token_count = 2
+    manager = SimpleNamespace(
+        validate_decode_dispatch=Mock(),
+        get_global_graph_num_reqs=Mock(return_value=4 if full_graph else None),
+        partition_batch=Mock(side_effect=lambda batch, descriptor: batch),
+    )
+    runner.pcp_manager = manager
+    out, batch = _run_prepare_inputs(runner, scheduler, state, desc)
+    assert out is batch
+    manager.validate_decode_dispatch.assert_called_once_with(desc)
+    manager.partition_batch.assert_called_once_with(batch, desc)
+    # Retain the two global requests or pad to the global FULL graph capacity.
+    assert batch.constructor_kwargs["num_reqs_after_padding"] == (4 if full_graph else 2)
+    assert batch.constructor_kwargs["num_tokens_after_padding"] == expected_tokens
 
 
 @pytest.mark.parametrize("enabled", [True, False])

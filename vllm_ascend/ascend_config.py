@@ -678,6 +678,8 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "pcp_decode_balance_policy": "round_robin",
+            "pcp_decode_balance_flatten_guard_tau": 0.10,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -805,6 +807,13 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # MRV2 sharded decode policy; token/request capacities remain constraints.
+    pcp_decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
+    # load_balance keeps a layout only when its worst per-rank proxy work is
+    # within this fraction of the fleet mean (true flattening); rebalanced
+    # layouts that still leave a straggler far above average fall back to
+    # round-robin instead of taxing every rank for an unshaved peak.
+    pcp_decode_balance_flatten_guard_tau: float = Field(default=0.10, ge=0.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

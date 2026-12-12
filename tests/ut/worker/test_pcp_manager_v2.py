@@ -275,14 +275,19 @@ def test_factory_partition_decode_ownership(pcp_size, stack_dcp, kpool, query_le
             assert not local.seq_lens_cpu_upper_bound.any()
 
 
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
 @pytest.mark.parametrize(
     "length,expected_chunks,expected_charge,expected_peak",
     [(16, 2, 2, 2), (17, 1, 17, 17), (23, 1, 23, 23), (24, 2, 4, 3), (225, 2, 30, 29), (226, 2, 30, 30)],
 )
-def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(length, expected_chunks, expected_charge, expected_peak):
+def test_dcp_prefill_chunks_keep_indexer_charge_rank_invariant(
+    length, expected_chunks, expected_charge, expected_peak, balance_policy
+):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
     manager = _make_factory_pcp_manager(config, 0)
+    manager.decode_balance_policy = balance_policy
+    assert not manager.decode_balance_enabled
     counts = np.array([length], dtype=np.int32)
     prefilling = np.array([True])
     assert manager.get_num_tokens_for_dispatch(counts, prefilling) == expected_peak
@@ -395,6 +400,10 @@ def test_kpool_decode_sharding_follows_parallel_config(speculative: bool, bind_r
 
     expected = [(1, 0, query_len)] if sharded else [(0, 0, query_len), (1, 0, query_len)]
     assert list(manager._iter_rank_chunks(1, counts, prefilling)) == expected
+    if not sharded:
+        # Sharding off means the load-balance policy can never engage.
+        manager.decode_balance_policy = "load_balance"
+        assert not manager.decode_balance_enabled
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -766,6 +775,77 @@ def test_partition_batch_assigns_mla_short_prefill_as_sharded_decode(pcp_rank, e
     assert local_batch.prefill_runs_as_decode_np.tolist() == [True]
     assert local_batch.decode_graph_eligible is True
     assert local_batch.attn_state == "global-decode-state"
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL])
+def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_len, graph_mode):
+    """Exercise upstream tensor partitioning with rebalanced owners and graph rows."""
+    buffers = AscendInputBuffers(4, 4 * query_len, device=torch.device("cpu"))
+    base = InputBatch.make_dummy(num_reqs=4, num_tokens=4 * query_len, input_buffers=buffers)
+    base.req_ids = [f"r{i}" for i in range(4)]
+    base.has_prefill = False
+    base.num_draft_tokens = 4 * (query_len - 1)
+    base.idx_mapping = torch.arange(4, dtype=torch.int32)
+    base.idx_mapping_np = np.arange(4, dtype=np.int32)
+    base.expanded_idx_mapping = base.idx_mapping
+    base.num_scheduled_tokens = np.full(4, query_len, dtype=np.int32)
+    base.query_start_loc_np = np.arange(5, dtype=np.int32) * query_len
+    base.query_start_loc.copy_(torch.from_numpy(base.query_start_loc_np))
+    base.is_prefilling_np = np.zeros(4, dtype=np.bool_)
+    scheduler_context = np.array([1000, 10, 1000, 10], dtype=np.int32)
+    # Execution lengths are corrected after planning; only these lengths may
+    # reach the actual positions and attention sequence-length metadata.
+    base.num_computed_tokens_np = scheduler_context - 1
+    base.prefill_len_np = base.num_computed_tokens_np.copy()
+    base.num_computed_prefill_tokens_np = base.prefill_len_np.copy()
+    seq_lens = base.num_computed_tokens_np + query_len
+    base.seq_lens.copy_(torch.from_numpy(seq_lens))
+    base.seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens.copy())
+    base.input_ids.copy_(torch.arange(4 * query_len, dtype=torch.int32))
+    base.positions.copy_(torch.from_numpy((base.num_computed_tokens_np[:, None] + np.arange(query_len)).ravel()))
+    base.is_padding.fill_(False)
+    batch = AscendInputBatch(**_input_batch_fields(base), seq_lens_np=seq_lens.copy(), attn_state="decode")
+    padded_rows = 4 if graph_mode == CUDAGraphMode.FULL else 3
+    desc = BatchExecutionDescriptor(graph_mode, padded_rows * query_len, padded_rows, query_len)
+    locals_by_rank = []
+    for rank in range(2):
+        manager = AscendPCPManager(2, rank, torch.device("cpu"), max_num_reqs=4, max_num_tokens=4 * query_len)
+        manager.vllm_config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
+        # bind_config normally derives this; this test bypasses bind_config.
+        manager.shard_decode_requests = True
+        manager.global_input_buffers = buffers
+        manager.decode_balance_policy = "load_balance"
+        manager.prepare_decode_partition(
+            batch.req_ids, batch.num_scheduled_tokens, batch.is_prefilling_np, scheduler_context
+        )
+        plan = manager._decode_partition_plan
+        assert plan is not None
+        np.testing.assert_array_equal(plan.owner_ranks, [0, 0, 1, 1])
+        assert plan.max_num_local_rows == 2
+        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 2 * query_len
+        with (
+            patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu),
+            patch("vllm_ascend.worker.v2.pcp_manager.async_copy_to_gpu", side_effect=_mock_async_copy_to_cpu),
+        ):
+            local = manager.partition_batch(batch, desc)
+        expected = np.flatnonzero(plan.owner_ranks == rank)
+        assert local.req_ids == [batch.req_ids[i] for i in expected]
+        assert local.num_tokens == len(expected) * query_len
+        # Both ranks keep two real rows. FULL also pads to the graph row count.
+        assert local.num_tokens_after_padding == (
+            padded_rows * query_len if graph_mode == CUDAGraphMode.FULL else len(expected) * query_len
+        )
+        assert local.num_reqs_after_padding == (padded_rows if graph_mode == CUDAGraphMode.FULL else len(expected))
+        np.testing.assert_array_equal(local.seq_lens_np[: len(expected)], seq_lens[expected])
+        assert torch.equal(local.seq_lens[: len(expected)], torch.from_numpy(seq_lens[expected]))
+        assert manager._local_batch is local
+        assert manager._decode_partition_plan is None
+        assert manager._decode_owner_ranks is None
+        assert int(manager._gathered_kv_write_mask.sum()) == batch.num_tokens
+        locals_by_rank.append(local.input_ids.clone())
+    restored = torch.cat(locals_by_rank)[manager._hidden_restore_idx]
+    assert torch.equal(restored, batch.input_ids)
 
 
 def test_full_decode_request_layout_is_token_sized_only_without_drafts():
