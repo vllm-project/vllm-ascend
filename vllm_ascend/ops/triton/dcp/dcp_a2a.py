@@ -367,6 +367,10 @@ def _validate_output_mask(output_mask, output):
         raise ValueError("DCP output mask must be contiguous same-device bool [tokens]")
 
 
+def _use_ascendc_pack() -> bool:
+    return not is_950() and hasattr(torch.ops._C_ascend, "dcp_pack_output_lse")
+
+
 def pack_dcp_output_lse(
     partial_output: torch.Tensor,
     softmax_lse: torch.Tensor,
@@ -387,6 +391,15 @@ def pack_dcp_output_lse(
         ):
             raise ValueError("softmax_sum must match the FP32 softmax_max shape and device")
     _validate_output_mask(output_mask, partial_output)
+    if (
+        _use_ascendc_pack()
+        and scatter_dim == 1
+        and partial_output.dtype == torch.bfloat16
+        and partial_output.stride(-1) == 1
+        and 0 < head_dim <= 1024
+        and head_dim % 16 == 0
+    ):
+        return torch.ops._C_ascend.dcp_pack_output_lse(partial_output, softmax_lse, dcp_size, softmax_sum, output_mask)
     lse_pack_dim = _lse_pack_dim(partial_output.dtype)
     send = torch.empty(
         (dcp_size, local_scatter_size, replicated_size, head_dim + lse_pack_dim),
