@@ -8,7 +8,6 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
-
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -18,6 +17,10 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+
 from vllm_ascend.models.qwen4_exp.cache_config import (
     GDN,
     HIDDEN,
@@ -31,9 +34,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     make_slab_view,
 )
-from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
 def _groups() -> list[KVCacheGroupSpec]:
@@ -948,9 +948,8 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
 def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, kernel_block_size):
     kwargs = {}
     if not vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
         from tests.ut.kvpp_utils import make_layer_cache_configs
+        from vllm.v1.kv_cache_interface import KVCacheGroup
         from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 
         kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
@@ -997,8 +996,9 @@ def _assert_qsa_compressed_page_boundary(cache, metadata, manager_table, manager
 
 
 def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
-    from vllm_ascend.models.qwen4_exp import qsa
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+    from vllm_ascend.models.qwen4_exp import qsa
 
     groups, runtime_config = _qsa_page_test_config(256)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
@@ -1040,9 +1040,9 @@ def test_qsa_hisparse_can_negotiate_source_pages_with_large_indexer_pages(manage
 )
 def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manager_block_size, kernel_block_size):
     from vllm.v1.worker.utils import AttentionGroup
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     groups, runtime_config = _qsa_page_test_config(manager_block_size)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9)
@@ -1199,9 +1199,9 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     expected_compressed_factor,
 ):
     from vllm.v1.worker.utils import AttentionGroup
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     groups, runtime_config = _qsa_page_test_config(manager_block_size)
     specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
@@ -1463,3 +1463,23 @@ def test_qwen4_exp_planner_is_identical_and_pure_across_raw_and_aligned_specs() 
     raw_plan = builder.get_kv_cache_config_from_groups(vllm_config, raw_groups, num_blocks=5)
     aligned_plan = builder.get_kv_cache_config_from_groups(vllm_config, aligned_groups, num_blocks=5)
     assert raw_plan.kv_cache_tensors == aligned_plan.kv_cache_tensors
+
+
+@pytest.mark.parametrize("input_order", ["original", "raw_first", "reversed"])
+def test_qsa_pool_group_ids_do_not_depend_on_upstream_group_order(input_order):
+    specs = _ungrouped_qwen_specs()
+    owners = _prepare_qsa_composite_groups(specs)
+    assert owners is not None
+    groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
+    if input_order == "raw_first":
+        groups.sort(key=lambda group: not group.layer_names[0].endswith(".indexer.raw_key_cache"))
+    elif input_order == "reversed":
+        groups.reverse()
+    other_groups = [group for group in groups if not set(group.layer_names) & (owners[0] | owners[1] | owners[2])]
+    merged = _merge_qsa_composite_groups(groups, specs, *owners)
+    assert set(merged[0].layer_names) == owners[0] | owners[1]
+    assert set(merged[1].layer_names) == owners[2]
+    assert merged[2:] == other_groups
+    assert set(name for group in merged for name in group.layer_names) == set(specs)
+    assert merged[0].kv_cache_spec.block_size == 256
+    assert merged[1].kv_cache_spec.block_size == 8

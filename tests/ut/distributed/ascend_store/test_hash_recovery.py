@@ -7,18 +7,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
-
-import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.utils import vllm_version_is
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
 try:
     importlib.import_module("vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator")
@@ -501,7 +501,9 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
     send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.token_database = SimpleNamespace(
+        hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-", project_group_ids=list
+    )
     send.m_store = SimpleNamespace(
         requires_exists_before_put=requires_exists,
         exists=Mock(return_value=exists),
