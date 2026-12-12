@@ -27,6 +27,26 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 ## Ascend PyTorch Profiler
 
+!!! note
+
+    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer MSProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to the running process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
+
+    ```bash
+    # Set this before starting the service, so that the process can be attached later.
+    export PROFILING_MODE=dynamic
+    # After the service is up, attach msprof to the service process.
+    msprof --dynamic=on --pid=<service_pid> --output=./msprof_profile
+    (msprof) start
+    (msprof) stop
+    (msprof) quit
+    ```
+
+    See [Collect performance data dynamically](https://gitcode.com/cann/oam-tools/blob/master/docs/zh/user_guide/profiling/msprof_cmd/dynamically.md) for the full command reference and for how to obtain the process ID. Run the attach command in the same container as the service.
+
+    Attach mode collects CANN and NPU layer data. It does not produce the PyTorch operator data or the `*_ascend_pt` output described in [4. Analyze Data](#4-analyze-data) and [5. View Results](#5-view-results); parse the generated `PROF_*` directory with `msprof` instead.
+
+    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, bind the profiling collection threads to CPU cores that the inference threads do not use, for example with `taskset`, so that they no longer compete for the same cores. Automatic binding of the profiling threads is planned for a later release.
+
 ### 0. Installation and Configuration
 
 The Ascend PyTorch Profiler is included with `torch_npu`. To find the Python call site of an operator, set `profiler_kwargs.with_stack` to `true` in a single `/start_profile` request. Operator call stacks are off by default because they add collection overhead.
