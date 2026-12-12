@@ -608,6 +608,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
         )
 
+    def _can_defer_sp_shared_output_wait(self) -> bool:
+        # A residual-accumulating projection consumes the shared output itself.
+        # Join its stream inside the MoE op before exposing the tensor to FX.
+        transform = self.routed_output_transform
+        return self._can_overlap_sp_shared_with(transform) and not getattr(transform, "accumulates_residual", False)
+
     def _use_latent_moe_overlap(self) -> bool:
         projection = getattr(self, "routed_input_transform", None)
         if getattr(type(projection), "prepare_moe_overlap_input", None) is None:
@@ -816,17 +822,13 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     def apply_routed_output_transform(
         self, fused_output: torch.Tensor, residual: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Run the latent up projection before joining the SP shared output."""
-        if residual is not None:
-            # Only transforms that set `accumulates_residual` get the shared
-            # output here; keep the eager ordering for them.
-            fused_output = super().apply_routed_output_transform(fused_output, residual=residual)
-            if self._can_overlap_sp_shared_with(self.routed_output_transform):
-                shared_experts = self.ascend_shared_experts
-                assert shared_experts is not None
-                shared_experts.wait_for_output()
-            return fused_output
-        if self._can_overlap_sp_shared_with(self.routed_output_transform):
+        """Overlap only projections that do not consume the shared output."""
+        if residual is not None and self.routed_output_transform is not None:
+            # vLLM 0.34's runner does not accept residual. Pass it directly to
+            # the projection and unwrap its optional bias as newer runners do.
+            result = self.routed_output_transform(fused_output, residual=residual)
+            return result[0] if isinstance(result, tuple) else result
+        if self._can_defer_sp_shared_output_wait():
             if torch.compiler.is_compiling():
                 output_dim = self._routed_output_transform_out_dim()
                 assert output_dim is not None
@@ -1003,7 +1005,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     input_ids=input_ids,
                 )
             shared_input_is_gathered = self._can_overlap_sp_shared_with(self.routed_input_transform)
-            defer_shared_output_wait = self._can_overlap_sp_shared_with(self.routed_output_transform)
+            defer_shared_output_wait = self._can_defer_sp_shared_output_wait()
             prepared_shared_input = (
                 PreparedSharedExpertInput(shared_hidden_states, is_gathered=True)
                 if shared_input_is_gathered
@@ -1102,6 +1104,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if not early_rs:
             milestones.routed_finalize_done = main.record_event()
         shared_out = shared_experts.forward(
-            prepared_shared, milestones, defer_output_wait=True, early_reduce_scatter=early_rs
+            prepared_shared,
+            milestones,
+            defer_output_wait=self._can_defer_sp_shared_output_wait(),
+            early_reduce_scatter=early_rs,
         )
         return shared_out, routed_out

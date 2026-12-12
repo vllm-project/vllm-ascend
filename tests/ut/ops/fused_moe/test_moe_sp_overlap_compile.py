@@ -19,7 +19,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 import vllm_ascend.ops.fused_moe.fused_moe as fused_moe_module
 from vllm_ascend.compilation.compiler_interface import compile_fx
-from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput
+from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
 
@@ -94,6 +94,7 @@ class _StubForwardContext:
 
     def __init__(self, no_compile_layers: dict[str, object]) -> None:
         self.attn_metadata: dict[str, object] = {}
+        self.dp_metadata = None
         self.no_compile_layers = no_compile_layers
         self.is_padding: torch.Tensor | None = None
         self.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
@@ -135,6 +136,7 @@ def _moe_sp_cpu_ops_scope() -> Iterator[None]:
         lib._destroy()
 
 
+@pytest.mark.parametrize("accumulate", [False, True], ids=["plain", "residual"])
 @pytest.mark.parametrize(
     "parallel_mode",
     [
@@ -143,7 +145,7 @@ def _moe_sp_cpu_ops_scope() -> Iterator[None]:
     ],
 )
 def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
-    monkeypatch, parallel_mode: SharedExpertParallelMode
+    monkeypatch, parallel_mode: SharedExpertParallelMode, accumulate: bool
 ) -> None:
     """SP shared-expert overlap transforms compile as opaque ops and split cleanly across layers.
 
@@ -151,6 +153,9 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
     `split_module` -> `record_cross_partition_use` -> `free_symbols(<Stream>)`
     when `prepare_input_async` / `wait_for_output` emitted Stream FX nodes across
     multiple layers separated by a piecewise splitting op.
+
+    A residual-accumulating transform writes into the shared output. It needs
+    that output ready before addmm_, unlike an independent up projection.
     """
     torch._dynamo.reset()
     tp_size = 4
@@ -180,6 +185,7 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
     main_stream = _FakeNPUStream()
     aux_stream = _FakeNPUStream()
     monkeypatch.setattr(fused_moe_module.torch.npu, "current_stream", lambda: main_stream, raising=False)
+    monkeypatch.setattr(fused_moe_module, "maybe_record_event", main_stream.record_event)
 
     def _build_runner(layer_idx: int) -> AscendMoERunner:
         layer_name = f"model.layers.{layer_idx}.mlp.experts"
@@ -191,9 +197,6 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
         runner._shared_experts = object()
         runner.gate = None
         runner.router = SimpleNamespace()
-        runner.routed_experts = SimpleNamespace(
-            quant_method=SimpleNamespace(has_unpadded_output=False, skip_forward_padding=True)
-        )
         tp_group = SimpleNamespace(world_size=tp_size)
         fg_group = (
             SimpleNamespace(world_size=tp_size)
@@ -227,11 +230,17 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
                 return x @ w_up, None
 
         class _OutTransform(nn.Module):
+            accumulates_residual = accumulate
+
             def __init__(self) -> None:
                 super().__init__()
                 self.up_proj = _UpProj()
 
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
+            def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
+                if accumulate:
+                    assert residual is not None
+                    out = residual.addmm_(x, w_up)
+                    return (out, None) if layer_idx == 0 else out
                 events_log.append(f"L{layer_idx}:up")
                 return self.up_proj(x)[0]
 
@@ -248,6 +257,22 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
             events_log.append(f"L{layer_idx}:wait_output")
             main_stream.wait_stream(aux_stream)
 
+        def _route(hidden_states: torch.Tensor, **kwargs):
+            events_log.append(f"L{layer_idx}:moe_impl")
+            return hidden_states * 1.25, RoutedMoEMilestones()
+
+        def _shared(prepared: PreparedSharedExpertInput, milestones, *, defer_output_wait: bool):
+            assert prepared.is_gathered
+            shared = prepared.hidden_states
+            assert shared.shape == (num_tokens * tp_size, hidden_dim)
+            if not defer_output_wait:
+                _wait_output()
+            return shared[: shared.shape[0] // tp_size] * 0.5
+
+        runner.routed_experts = SimpleNamespace(
+            quant_method=SimpleNamespace(has_unpadded_output=False, skip_forward_padding=True),
+            forward_impl=_route,
+        )
         runner.routed_input_transform = _DownProj()
         runner.routed_output_transform = _OutTransform()
         runner.ascend_shared_experts = SimpleNamespace(
@@ -255,6 +280,8 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
             finegrained_tp_group=fg_group,
             parallel_mode=lambda: parallel_mode,
             prepare_input_async=_prepare_async,
+            prepare_for_router_overlap=lambda *args: None,
+            forward=_shared,
             wait_for_output=_wait_output,
             megamoe_shared_weights_ready=False,
             _megamoe_shared_fusion_disabled=True,
@@ -262,23 +289,6 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
         runner._forward_entry = torch.ops.vllm.ascend_moe_forward_shared_sp
         runner._encode_layer_name = lambda ln=layer_name: ln  # type: ignore[method-assign]
 
-        def _fake_forward_impl(
-            hidden_states: torch.Tensor,
-            router_logits: torch.Tensor,
-            shared_experts_input: torch.Tensor | None,
-            input_ids: torch.Tensor | None = None,
-            prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
-            image_token_mask: torch.Tensor | None = None,
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            del router_logits, input_ids, prequantized_mx, image_token_mask
-            assert shared_experts_input is not None
-            assert shared_experts_input.shape == (hidden_states.shape[0] * tp_size, hidden_dim)
-            events_log.append(f"L{layer_idx}:moe_impl")
-            shared_local = shared_experts_input[: hidden_states.shape[0]] * 0.5
-            routed_local = hidden_states * 1.25
-            return shared_local, routed_local
-
-        runner._forward_impl = _fake_forward_impl  # type: ignore[method-assign]
         no_compile_layers[layer_name] = runner
         return runner
 
@@ -302,7 +312,7 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
 
     def _inspect_and_split_backend(gm: torch.fx.GraphModule, example_inputs: list[object]):
         for node in gm.graph.nodes:
-            if node.op == "call_function":
+            if node.op in ("call_function", "call_method"):
                 captured_targets.append(str(node.target))
             ex = node.meta.get("example_value")
             if ex is not None:
@@ -337,29 +347,25 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
 
                 torch.testing.assert_close(compiled_out, eager_out, rtol=1e-5, atol=1e-5)
                 assert compiled_events == eager_events
-                assert compiled_events == [
-                    "L0:prepare_async",
-                    "L0:down",
-                    "wait_event",
-                    "L0:moe_impl",
-                    "L0:up",
-                    "L0:wait_output",
-                    "wait_stream",
-                    "L1:prepare_async",
-                    "L1:down",
-                    "wait_event",
-                    "L1:moe_impl",
-                    "L1:up",
-                    "L1:wait_output",
-                    "wait_stream",
-                ]
+                expected_events = []
+                for layer in range(2):
+                    expected_events.extend(
+                        [f"L{layer}:prepare_async", f"L{layer}:down", "wait_event", f"L{layer}:moe_impl"]
+                    )
+                    if not accumulate:
+                        expected_events.append(f"L{layer}:up")
+                    expected_events.extend([f"L{layer}:wait_output", "wait_stream"])
+                assert compiled_events == expected_events
 
     assert split_record["compile_count"] == 1
     assert len(split_record["split_op_names"]) == 2
     assert len(split_record["compiled_piece_names"]) == 3
     assert not any(issubclass(t, torch.Stream) for t in captured_example_types)
     assert sum("ascend_moe_routed_input_transform_sp" in t for t in captured_targets) == 2
-    assert sum("ascend_moe_routed_output_transform_sp" in t for t in captured_targets) == 2
+    if accumulate:
+        assert sum("addmm_" in t for t in captured_targets) == 2
+    else:
+        assert sum("ascend_moe_routed_output_transform_sp" in t for t in captured_targets) == 2
 
 
 def test_ascend_moe_sp_transform_decouples_ready_event_alias_views_and_linear_out_dim(monkeypatch) -> None:

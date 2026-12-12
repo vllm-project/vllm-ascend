@@ -141,8 +141,8 @@ def test_latent_moe_topk_stream_waits_for_down_quant(monkeypatch, has_capture_ca
 
 
 @pytest.mark.parametrize("separate_communicators", [False, True])
-@pytest.mark.parametrize("local_tp", [False, True])
-def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communicators, local_tp):
+@pytest.mark.parametrize(("local_tp", "accumulate"), [(False, False), (True, False), (True, True)])
+def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communicators, local_tp, accumulate):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)
     order = MagicMock()
@@ -153,8 +153,17 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     tp_group = SimpleNamespace(world_size=1 if local_tp else 8, device_group=object())
     finegrained_tp_group = SimpleNamespace(world_size=8, device_group=object()) if local_tp else None
     shared_tp_group = finegrained_tp_group or tp_group
+    runner.routed_output_transform = SimpleNamespace(accumulates_residual=accumulate)
     runner.ascend_shared_experts = SimpleNamespace(
-        prepare_input_async=order.gather, forward=order.shared, finegrained_tp_group=finegrained_tp_group
+        multistream_overlap=True,
+        parallel_mode=lambda: (
+            SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL
+            if local_tp
+            else SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY
+        ),
+        prepare_input_async=order.gather,
+        forward=order.shared,
+        finegrained_tp_group=finegrained_tp_group,
     )
     runner.routed_experts = SimpleNamespace(forward_impl=order.route)
     mc2_group = SimpleNamespace(device_group=object() if separate_communicators else shared_tp_group.device_group)
@@ -189,7 +198,7 @@ def test_latent_moe_sets_shared_expert_milestones(monkeypatch, separate_communic
     if not separate_communicators:
         expected.append(call.main.record_event())
     expected.append(
-        call.shared(gathered, milestones, defer_output_wait=True, early_reduce_scatter=separate_communicators)
+        call.shared(gathered, milestones, defer_output_wait=not accumulate, early_reduce_scatter=separate_communicators)
     )
     assert order.mock_calls == expected
     assert milestones.shared_input_ready is topk_done
@@ -2754,7 +2763,7 @@ def test_sp_multistream_reduce_scatter_overlaps_routed_output_transform(
         assert states is latent_states
         return full_states, None
 
-    runner.routed_output_transform = MagicMock(side_effect=latent_up)
+    runner.routed_output_transform = latent_up
     runner.ascend_shared_experts = SimpleNamespace(
         multistream_overlap=True,
         parallel_mode=MagicMock(return_value=parallel_mode),
