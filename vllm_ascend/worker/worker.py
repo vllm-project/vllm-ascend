@@ -952,10 +952,16 @@ class NPUWorker(GPUWorker):
         # V2 is the only model runner; its KV-cache helpers apply unconditionally.
         from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
 
+        shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
         # Like Step, HY4 overlays its attention groups in the standardized backing.
-        shares_attention_pool = (
-            layout.is_layer_compact and self.model_config.hf_text_config.model_type in ("hy_v4_flash", "hy_v4_flash_vl")
-        ) or can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        hy4_shares_attention_pool = (
+            self.model_config.hf_text_config.model_type
+            in (
+                "hy_v4_flash",
+                "hy_v4_flash_vl",
+            )
+            and layout.is_layer_compact
+        )
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
         # `or is_step_model` budget gate below.
@@ -968,7 +974,7 @@ class NPUWorker(GPUWorker):
         )
         if (
             has_attention
-            and (has_mamba or is_step_model or shares_attention_pool)
+            and (has_mamba or is_step_model or shares_attention_pool or hy4_shares_attention_pool)
             and layout.is_block_compact
             and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
             and not getattr(model_runner, "use_sparse", False)
