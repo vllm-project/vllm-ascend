@@ -266,7 +266,6 @@ nav:
         - tutorials/models/Hy4-preview.md
         - tutorials/models/Hy4.md
         - tutorials/models/HY4-Flash.md
-        - tutorials/models/HY4-Flash-Native.md
         - tutorials/models/Minitron-8B-Base.md
         - tutorials/models/LLaVA-OneVision-Qwen2-0.5B-OV.md
         - tutorials/models/gpt-oss-120b.md
