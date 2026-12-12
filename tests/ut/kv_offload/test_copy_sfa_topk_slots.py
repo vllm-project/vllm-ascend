@@ -62,6 +62,24 @@ def test_copy_sfa_slot_allocator_exhausts_capacity():
         allocator.bind("req-b")
 
 
+def test_copy_sfa_slot_allocator_preserves_fifo_after_release():
+    allocator = CopySfaTopkSlotAllocator(4)
+    assert allocator.bind("req-a") == 0
+    assert allocator.bind("req-b") == 1
+    assert allocator.release("req-b") == 1
+    assert allocator.release("req-a") == 0
+    assert allocator.release("req-a") is None
+    assert allocator.release("unknown") is None
+
+    # Unused rows precede released rows, which keep their release order.
+    assert [allocator.bind(req) for req in ("req-c", "req-d", "req-e", "req-f")] == [2, 3, 1, 0]
+    assert allocator.bind("req-f") == 0
+    assert allocator.can_bind("req-f")
+    assert not allocator.can_bind("req-g")
+    with pytest.raises(RuntimeError, match="exhausted"):
+        allocator.bind("req-g")
+
+
 def _prepare(states, req_ids, lengths=None, *, live=None, prebound=None, dummy=False, capacity=4, histories=()):
     slots = np.zeros(capacity, dtype=np.int32)
     active = np.zeros(capacity, dtype=np.bool_)
