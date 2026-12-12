@@ -1,0 +1,7 @@
+pr: 23464
+entries:
+  - category: performance
+    text: >-
+      Cap DeepSeek V4.1 Atlas A3 SWA auxiliary overlap-stream vector work to
+      20% of AIV cores and fuse pure-decode partial RoPE with paged cache
+      scatter at 0-ULP parity, reducing multi-stream vector/bandwidth contention.
