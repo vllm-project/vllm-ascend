@@ -16,18 +16,7 @@ def _activation_id(activation: str) -> int:
     raise ValueError(f"Unsupported activation: {activation}")
 
 
-@triton.jit(
-    do_not_specialize=[
-        "stride_x_token",
-        "stride_x_head",
-        "stride_z_token",
-        "stride_z_head",
-        "stride_y_token",
-        "stride_y_head",
-        "output_tokens",
-        "eps",
-    ]
-)
+@triton.jit(do_not_specialize=["stride_x_token", "stride_x_head"])
 def _gdn_layer_norm_scatter_kernel(
     X,
     Y,
@@ -41,7 +30,6 @@ def _gdn_layer_norm_scatter_kernel(
     stride_z_head,
     stride_y_token,
     stride_y_head,
-    output_tokens,
     eps,
     HEADS: tl.constexpr,
     N: tl.constexpr,
@@ -53,9 +41,8 @@ def _gdn_layer_norm_scatter_kernel(
     dst_token = tl.program_id(0)
     head = tl.arange(0, BLOCK_H)
     cols = tl.arange(0, BLOCK_N)
-    token_in_range = dst_token < output_tokens
-    token_valid = tl.load(valid + dst_token, mask=token_in_range, other=0).to(tl.int1)
-    src_token = tl.load(indices + dst_token, mask=token_in_range, other=0)
+    token_valid = tl.load(valid + dst_token).to(tl.int1)
+    src_token = tl.load(indices + dst_token)
     value_mask = token_valid & (head[:, None] < HEADS) & (cols[None, :] < N)
 
     x_ptrs = X + src_token[:, None] * stride_x_token + head[:, None] * stride_x_head + cols[None, :]
@@ -76,7 +63,7 @@ def _gdn_layer_norm_scatter_kernel(
     y = tl.where(token_valid, y, 0.0)
 
     y_ptrs = Y + dst_token[:, None] * stride_y_token + head[:, None] * stride_y_head + cols[None, :]
-    tl.store(y_ptrs, y, mask=token_in_range & (head[:, None] < HEADS) & (cols[None, :] < N))
+    tl.store(y_ptrs, y, mask=(head[:, None] < HEADS) & (cols[None, :] < N))
 
 
 def gdn_layer_norm_scatter_npu(
@@ -123,7 +110,6 @@ def gdn_layer_norm_scatter_npu(
         z.stride(1),
         out.stride(0),
         out.stride(1),
-        indices.numel(),
         eps,
         HEADS=x.shape[1],
         N=x.shape[2],
