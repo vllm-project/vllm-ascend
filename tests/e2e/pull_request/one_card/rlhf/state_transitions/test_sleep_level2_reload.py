@@ -16,7 +16,7 @@ from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper
 )
 
 # The offline engine starts a separate core process. Spawn is required for a
-# clean process tree on Ascend and for the reload RPC below.
+# clean process tree on Ascend and for the reload/probe RPCs below.
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 

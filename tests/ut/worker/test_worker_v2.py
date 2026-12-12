@@ -183,8 +183,10 @@ class TestNPUWorkerV2(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch(
                 "vllm_ascend.worker.v2.utils.torch_cuda_wrapper",
                 side_effect=wrapper,
@@ -204,7 +206,6 @@ class TestNPUWorkerV2(TestBase):
         torch_cuda_wrapper.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, runner)
-        report_usage_stats.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)

@@ -5,7 +5,7 @@ import importlib
 import inspect
 import sys
 from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 
@@ -309,12 +309,16 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto"):
     import torch
 
     config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.float16),
+        model_config=SimpleNamespace(dtype=torch.float16, enable_sleep_mode=False),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         parallel_config=SimpleNamespace(
-            enable_fault_tolerance=False, world_size=1, tensor_parallel_size=1, prefill_context_parallel_size=1
+            enable_fault_tolerance=False,
+            world_size=1,
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+            enable_dbo=False,
+            dbo_schedule="",
         ),
-        gpu_iteration_timing=False,
         kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace(set_default=Mock())),
         compilation_config=SimpleNamespace(ir_enable_torch_wrap=False),
         profiler_config=SimpleNamespace(profiler="torch"),
@@ -484,6 +488,8 @@ def test_init_device_selects_runner_and_orders_registration(
         runner_module = ModuleType("vllm_ascend.worker.v2.model_runner")
         runner_module.NPUModelRunner = factory  # type: ignore[attr-defined]
         monkeypatch.setitem(sys.modules, runner_module.__name__, runner_module)
+    from vllm.v1.worker import gpu_worker
+
     init_device = Mock(return_value=device)
     fla, workspace, usage = Mock(), Mock(), Mock()
     ordered = Mock()
@@ -497,13 +503,13 @@ def test_init_device_selects_runner_and_orders_registration(
         ordered.attach_mock(mock, name)
     monkeypatch.setattr(worker, "_init_device", init_device)
     monkeypatch.setattr(worker_constructor.module, "register_ascend_fla_customop", fla)
-    monkeypatch.setattr(worker_constructor.module, "init_workspace_manager", workspace)
-    monkeypatch.setattr(worker_constructor.module, "report_usage_stats", usage)
+    monkeypatch.setattr(gpu_worker, "init_workspace_manager", workspace)
+    monkeypatch.setattr(gpu_worker, "report_usage_stats", usage)
     worker.init_device()
     assert ordered.mock_calls == [
         call.init_device(),
         call.register_fla(),
-        call.init_workspace(device, 1),
+        call.init_workspace(device, 1, 1, alloc_context=ANY),
         call.make_runner(worker.vllm_config, device),
         call.report_usage(worker.vllm_config),
     ]
