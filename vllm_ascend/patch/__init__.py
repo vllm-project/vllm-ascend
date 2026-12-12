@@ -495,6 +495,21 @@
 #       before DSpark draft selection, or otherwise guarantees that rebuilding
 #       `model_arch_config` preserves the selected draft architecture.
 #
+#   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
+#    Why:
+#       Upstream rejects every Qwen4Exp speculative method except native MTP
+#       and n-gram, before the Ascend DFlash2 drafter can be initialized.
+#    How:
+#       Suppress only that exact rejection for a DFlash2DraftModel draft using
+#       the dflash method. Other drafts and all other validation errors retain
+#       upstream behavior.
+#    Related PR (if no, explain why):
+#       No upstream PR currently exposes a backend-specific speculative-method
+#       extension point for Qwen4Exp.
+#    Future Plan:
+#       Remove this guard once upstream permits backend-registered DFlash2
+#       drafts for Qwen4Exp.
+#
 # ** 19. File: platform/patch_structured_output.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.sampling_params.SamplingParams._validate_structured_outputs`
@@ -1284,15 +1299,11 @@
 #
 # ** File: worker/patch_v2_static_kernel.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Targets: CudaGraphManager.capture and BreakableCUDAGraphCapture._end_segment.
-# Why: vLLM v0.34.0 lacks the graph warmup hook. Segment optimization still needs a patch.
-# How: wrap the existing warmup input factory and optimize completed graph segments.
+# Target: CudaGraphManager.capture on vLLM v0.34.0.
+# Why: v0.34.0 uses NONE for both warmup and FULL capture. Its factory's warmup
+#      flag lets Ascend call _warmup_for_capture only for the eager forward.
 # Related PR: https://github.com/vllm-project/vllm/pull/70190
-# TODO: When upgrading to vLLM v0.35 and dropping v0.34.0 support, remove _wrap_capture
-#       and its registration. Override _warmup_for_capture in AscendGraphManagerMixin.
-#       Call prepare_static_kernels(forward_fn, config) when enable_static_kernel is true
-#       and enable_npugraph_ex is false. Otherwise call super()._warmup_for_capture(forward_fn).
-#       Keep _wrap_end_segment until upstream provides a segment-finalization hook.
+# Remove this adapter once the minimum supported vLLM includes #70190.
 #
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

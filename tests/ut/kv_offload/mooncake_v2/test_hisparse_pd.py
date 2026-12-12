@@ -22,6 +22,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import Moon
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .helpers import make_full_spec, make_metadata_groups, make_pp_metadata, make_sfa_indexer_spec
+from .test_pull_worker import make_thread
 
 
 @pytest.mark.parametrize("stage_layers", [("layer0",), ("layer1",)])
@@ -275,6 +276,24 @@ def test_pull_reads_one_descriptor_per_packed_mla_page():
     assert _flatten_chunks(local, peer, sizes) == ([108, 124], [1020, 1050], [6, 6])
 
 
+@pytest.mark.parametrize(
+    "local_scale,remote_scale,error",
+    [
+        (2, 1, "local kernel block size == Host Source page size"),
+        (1, 2, r"remote kernel block size \(remote_layer_block_size / remote_scale\) == Host Source page size"),
+        (1, 0, r"remote kernel block size \(remote_layer_block_size / remote_scale\) == Host Source page size"),
+    ],
+)
+def test_dcp_pull_rejects_subpage_host_mapping(local_scale, remote_scale, error):
+    thread = make_thread(thread_cls=_HiSparsePullThread, block_size_scales=[[local_scale]])
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = True
+    pp = make_pp_metadata(block_size_scales=[[remote_scale]], tp_base_addrs={0: [[5000]], 1: [[6000]]})
+    remote = replace(make_metadata_groups(tp_size=2, pp_metadata=pp), dcp_size=2)
+
+    with pytest.raises(ValueError, match=error):
+        thread._build_remote_transfer_layout(remote)
+
+
 def test_pull_uses_selected_prefill_pcp_rank():
     thread, remote = pull_layout()
     remote.metadata_by_pcp_rank[1] = NS(metadata_by_tp_rank={0: NS(kv_caches_base_addr=[[3000, 4000]])})
@@ -292,11 +311,15 @@ def test_pull_rejects_different_component_sizes():
         thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, [], [], [])
 
 
-def test_pull_rejects_decode_pcp():
-    thread, remote = pull_layout()
-    thread.pcp_size = 2
-    with pytest.raises(ValueError, match="D PCP=1"):
-        thread._append_spec_transfer_addresses(0, 0, 0, 1, 2, 1, {}, remote, [], [], [])
+@pytest.mark.parametrize(
+    "decode_pcp,decode_dcp,prefill_dcp,error",
+    [(2, 1, 1, "D PCP=1"), (1, 2, 2, "HiSparse Pull from a DCP producer requires D DCP=1")],
+)
+def test_pull_rejects_unsupported_decode_topology(decode_pcp, decode_dcp, prefill_dcp, error):
+    thread = make_thread(thread_cls=_HiSparsePullThread, pcp_size=decode_pcp, dcp_size=decode_dcp, tp_size=2)
+    remote = replace(make_metadata_groups(tp_size=2), dcp_size=prefill_dcp)
+    with pytest.raises(ValueError, match=error):
+        thread._build_remote_transfer_layout(remote)
 
 
 def test_pull_registers_producer_sources_and_consumer_destinations():
