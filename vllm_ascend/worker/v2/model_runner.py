@@ -1822,7 +1822,11 @@ class NPUModelRunner(GPUModelRunner):
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+        if (
+            (self.speculator is not None or self.sync_spec_pp_cpu_counts)
+            and scheduler_output.scheduled_cached_reqs.req_ids
+            and not self._can_skip_spec_cpu_length_sync()
+        ):
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self._sync_num_computed_tokens()
             cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
