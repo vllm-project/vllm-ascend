@@ -25,6 +25,7 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 
 from .a3_mla_sink import A3MLAAdapter
@@ -43,6 +44,13 @@ FLASHMLA_CAUSAL_MASK_MODE = 3
 FLASHMLA_BAND_MASK_MODE = 4
 FLASHMLA_KV_LAYOUT = "PA_BBND"
 FLASHMLA_MAX_BATCH_SIZE = 65535
+
+
+def split_flashmla_cache(cache: torch.Tensor, latent_dim: int, *, quantized: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose NoPE and RoPE slices without changing physical page strides."""
+    if quantized and cache.ndim == 5:
+        return cache[:, :, : latent_dim // 32], cache[:, :, latent_dim // 32 :]
+    return cache[..., :latent_dim], cache[..., latent_dim:]
 
 
 def target_attn_groups_without_draft_flashmla(
@@ -143,6 +151,32 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
+def flashmla_cache_shape(impl, spec, component_shape, nope_dim, rope_dim, vllm_config):
+    pages, block_size, heads = component_shape
+    if not getattr(impl, "use_quant_flashmla", False):
+        return (*component_shape, nope_dim + rope_dim)
+    transfer = vllm_config.kv_transfer_config
+    # Both PD endpoints must opt in to the same physical layout for whole-page transfer.
+    if transfer is None:
+        use_nz = impl.num_heads == 96 or (impl.use_dcp and impl.num_heads == 12)
+    else:
+        use_nz = (
+            transfer.kv_connector == "MooncakeConnectorV2"
+            and (transfer.kv_connector_extra_config or {}).get("draft_kv_cache_layout") == "PA_NZ"
+            and impl.num_heads in (12, 96)
+        )
+    if (
+        is_950()
+        and spec.is_draft
+        and not impl.use_pcp
+        and use_nz
+        and spec.dtype == torch.float8_e4m3fn
+        and (heads, nope_dim, rope_dim, block_size) == (1, 512, 64, 128)
+    ):
+        return pages, heads, (nope_dim + rope_dim) // 32, block_size, 32
+    return (*component_shape, nope_dim + rope_dim)
+
+
 def _check_mask_and_kv_layout(mask_mode: int, layout_kv: str, sliding_window: int | None = None) -> None:
     if sliding_window is not None:
         if mask_mode != FLASHMLA_BAND_MASK_MODE or not 1 <= sliding_window <= 2**31:
@@ -237,7 +271,9 @@ def _check_attention_inputs(
     batch_size = _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
     if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
         raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
-    cache_tail = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    cache_tail: tuple[int, ...] = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    if isinstance(config, QuantFlashMLAConfig) and k_cache.ndim == 5:
+        cache_tail = (FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
         raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
@@ -371,6 +407,7 @@ class QuantFlashMLAImpl:
     config: QuantFlashMLAConfig
     attention_op: Callable
     metadata_op: Callable
+    fast_metadata_op: Callable | None = None
 
     @classmethod
     def load(cls, config: QuantFlashMLAConfig) -> "QuantFlashMLAImpl":
@@ -384,6 +421,18 @@ class QuantFlashMLAImpl:
         attention_op, metadata_op = available_ops
         return cls(config, attention_op, metadata_op)
 
+    @staticmethod
+    def select_fast_metadata_op(impl, dcp_size):
+        """Admit the validated local draft topologies independently of the attention kernel."""
+        transfer = impl.vllm_config.kv_transfer_config
+        if not is_950() or impl.use_pcp or (transfer is not None and transfer.kv_connector != "MooncakeConnectorV2"):
+            return None
+        if (dcp_size, impl.num_heads) == (1, 96):
+            return getattr(torch.ops._C_ascend, "qmla_fast_meta", None)
+        if (dcp_size, impl.num_heads) == (8, 12) and impl.pcp_group.world_size == 1:
+            return getattr(torch.ops._C_ascend, "dcp_fast_flash_mla_meta", None)
+        return None
+
     def build_metadata(
         self,
         cache_seqlens: torch.Tensor,
@@ -392,10 +441,19 @@ class QuantFlashMLAImpl:
         *,
         max_seqlen_q: int = -1,
         max_seqlen_kv: int = -1,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Build the AICPU/device tiling schedule for the current batch."""
+        op = self.fast_metadata_op
+        if op is not None:
+            args = (cache_seqlens, cu_seqlens_q, seqused_q, self.config.num_heads)
+            if out is not None and hasattr(op, "out"):
+                op.out(*args, out=out)
+                return out
+            schedule = op(*args)
+            return schedule if out is None else out.copy_(schedule)
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
-        return self.metadata_op(
+        schedule = self.metadata_op(
             cache_seqlens,
             self.config.num_heads,
             self.config.NUM_KV_HEADS,
@@ -409,6 +467,7 @@ class QuantFlashMLAImpl:
             mask_mode=self.config.mask_mode,
             layout_q="TND",
         )
+        return schedule if out is None else out.copy_(schedule)
 
     def attention(
         self,
@@ -454,7 +513,7 @@ class QuantFlashMLAImpl:
             max_seqlen_q=-1,
             max_seqlen_kv=-1,
             layout_q="TND",
-            layout_kv=self.config.layout_kv,
+            layout_kv="PA_NZ" if k_cache.ndim == 5 else self.config.layout_kv,
             layout_out="NTD",
             return_softmax_lse=self.config.return_softmax_lse,
         )
@@ -548,7 +607,19 @@ class FlashMLAMetadataBuilder:
                     sliding_window=window,
                 )
             )
+        elif isinstance(adapter, QuantFlashMLAImpl) and device.type == "npu":
+            adapter = replace(adapter, fast_metadata_op=adapter.select_fast_metadata_op(impl, self.dcp_size))
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
+        if (
+            isinstance(adapter, QuantFlashMLAImpl)
+            and adapter.fast_metadata_op is not None
+            and self.dcp_size == 8
+            and self.use_spec_decode
+            and impl.vllm_config.speculative_config.num_speculative_tokens == 3
+        ):
+            grouped_op = getattr(torch.ops._C_ascend, "dcp_grouped_fast_flash_mla_meta", None)
+            if grouped_op is not None:
+                adapter = replace(adapter, fast_metadata_op=grouped_op)
         self.current_adapter = adapter
         self.adapters = {True: adapter}
         self._split_window_queries = (
@@ -620,8 +691,13 @@ class FlashMLAMetadataBuilder:
         )
         return adapter, torch.empty_like(schedule_meta, device=self.device)
 
-    def _refresh_schedule(self, batch, lengths, cu, used):
-        schedule = batch.adapter.build_metadata(lengths, cu, used, **self._metadata_bounds())
+    def _refresh_schedule(self, batch, lengths, cu, used, *, current=False):
+        if isinstance(batch.adapter, QuantFlashMLAImpl) and batch.schedule is not None:
+            batch.adapter.build_metadata(
+                lengths, cu, used, out=batch.schedule, **self._metadata_bounds(current=current)
+            )
+            return
+        schedule = batch.adapter.build_metadata(lengths, cu, used, **self._metadata_bounds(current=current))
         if batch.schedule is None:
             # The first real A3 schedule provides the buffer retained by graph capture.
             batch.schedule = schedule
@@ -819,13 +895,7 @@ class FlashMLAMetadataBuilder:
                     requests = torch.searchsorted(flash.cu[1:], indices.to(torch.int32), right=True)
                 current.slots.copy_(page_starts[requests] * FLASHMLA_BLOCK_SIZE + indices - flash.cu[requests])
                 current.slots.masked_fill_(padding, -1)
-                schedule = current.adapter.build_metadata(
-                    flash.used_q, flash.cu, flash.used_q, **self._metadata_bounds(current=True)
-                )
-                if current.schedule is None:
-                    current.schedule = schedule
-                else:
-                    current.schedule.copy_(schedule)
+                self._refresh_schedule(current, flash.used_q, flash.cu, flash.used_q, current=True)
 
         # Refresh on the caller's stream before return; captured buffer caching
         # preserves the addresses used by graph replay.

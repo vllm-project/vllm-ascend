@@ -94,6 +94,7 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
     scope = {
         "torch": torch,
         "torch_npu": SimpleNamespace(npu_mla_prolog_v3=Mock()),
+        "split_flashmla_cache": load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", {"torch": torch}),
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "notify_kv_cache_written": notify,
         "cdiv": lambda x, y: (x + y - 1) // y,
@@ -440,6 +441,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     scope = {
         "torch": torch,
         "torch_npu": npu,
+        "split_flashmla_cache": load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", {"torch": torch}),
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "notify_kv_cache_written": Mock(),
         "cdiv": lambda x, y: (x + y - 1) // y,
@@ -448,6 +450,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         "wait_for_kv_layer_from_connector": Mock(),
         "DecodeMLAPreprocessResult": SimpleNamespace,
     }
+    scope["store_quant_flashmla_rows"] = load(MLA, "store_quant_flashmla_rows", scope)
     weights = dict.fromkeys(("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr"), object())
     norm = SimpleNamespace(weight=SimpleNamespace(data=object()), variance_epsilon=1e-6)
     impl = SimpleNamespace(
@@ -539,3 +542,47 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     torch.testing.assert_close(history[0, 1, 0].float(), torch.cat((torch.full((512,), 2.0), torch.full((64,), 4.0))))
     torch.testing.assert_close(history[1, 0, 0].float(), torch.cat((torch.full((512,), 4.0), torch.full((64,), 5.0))))
     torch.testing.assert_close(history[0, 0, 0].float(), torch.full((576,), -8.0))
+
+
+@pytest.mark.parametrize("num_tokens", [0, 3])
+def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
+    scope = {"torch": torch}
+    scope["mla_context_slots"] = load("vllm_ascend/device/paged_mla_cache_read.py", "mla_context_slots", scope)
+    read = load(MLA, "load_quant_flashmla_context_rows", scope)
+    raw = torch.arange(3 * 20 * 128 * 32, dtype=torch.int64).byte().reshape(3, 1, 20, 128, 32)
+    raw.bitwise_xor_(torch.tensor([13, 42, 71], dtype=torch.uint8).view(3, 1, 1, 1, 1))
+    raw.bitwise_xor_(torch.arange(20, dtype=torch.uint8).view(1, 1, 20, 1, 1))
+    fp8 = raw[:, :, :18].view(torch.float8_e4m3fn)
+    split = load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", scope)
+    latent, rope = split(fp8, 512, quantized=True)
+    assert latent.stride(0) == rope.stride(0) == raw.stride(0)
+    assert rope.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
+    lengths = torch.tensor([2, 1]) if num_tokens else torch.zeros(2, dtype=torch.int64)
+    result = read(latent, rope, torch.tensor([[1, 0], [2, 1]]), lengths, torch.tensor([127, 5]), num_tokens)
+    expected = torch.stack([raw[page, 0, :18, offset].flatten() for page, offset in [(1, 127), (0, 0), (2, 5)]])
+    torch.testing.assert_close(result.view(torch.uint8), expected[:num_tokens])
+
+
+@pytest.mark.parametrize(
+    "heads,dcp,draft,connector,request_nz,expected_nz",
+    [
+        (96, False, True, None, False, True),
+        (12, True, True, None, False, True),
+        (12, False, True, None, False, False),
+        (96, False, False, None, False, False),
+        (12, True, True, "Other", True, False),
+        (12, True, True, "MooncakeConnectorV2", False, False),
+        (12, False, True, "MooncakeConnectorV2", True, True),
+        (12, True, True, "MooncakeConnectorV2", True, True),
+    ],
+)
+def test_quant_flashmla_page_allocation_is_opt_in(heads, dcp, draft, connector, request_nz, expected_nz):
+    transfer = None
+    if connector:
+        extra_config = {"draft_kv_cache_layout": "PA_NZ"} if request_nz else {}
+        transfer = SimpleNamespace(kv_connector=connector, kv_connector_extra_config=extra_config)
+    shape = load("vllm_ascend/attention/flashmla.py", "flashmla_cache_shape", {"torch": torch, "is_950": lambda: True})
+    impl = SimpleNamespace(use_quant_flashmla=True, num_heads=heads, use_pcp=False, use_dcp=dcp)
+    spec = SimpleNamespace(is_draft=draft, dtype=torch.float8_e4m3fn)
+    actual = shape(impl, spec, (2, 128, 1), 512, 64, SimpleNamespace(kv_transfer_config=transfer))
+    assert actual == ((2, 1, 18, 128, 32) if expected_nz else (2, 128, 1, 576))

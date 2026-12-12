@@ -44,7 +44,9 @@ def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths():
     scope = dict(torch=torch, _check_lengths=Mock(), FLASHMLA_QK_DIM=576, FLASHMLA_V_DIM=512)
     build = load_method("vllm_ascend/attention/flashmla.py", "QuantFlashMLAImpl", "build_metadata", scope)
     impl = SimpleNamespace(
-        metadata_op=operation, config=SimpleNamespace(num_heads=96, quant_mode=1, mask_mode=0, NUM_KV_HEADS=1)
+        metadata_op=operation,
+        fast_metadata_op=None,
+        config=SimpleNamespace(num_heads=96, quant_mode=1, mask_mode=0, NUM_KV_HEADS=1),
     )
     build(impl, lengths, cuts, used, max_seqlen_q=3, max_seqlen_kv=2048)
     assert operation.call_args.args[0] is lengths
@@ -52,3 +54,50 @@ def test_metadata_capacity_bounds_do_not_change_empty_actual_lengths():
     assert operation.call_args.kwargs["max_seqlen_q"] == 3
     assert operation.call_args.kwargs["max_seqlen_kv"] == 2048
     assert not torch.count_nonzero(lengths)
+
+
+def test_fast_metadata_refreshes_captured_buffer():
+    operation = Mock()
+    build = load_method(
+        "vllm_ascend/attention/flashmla.py",
+        "QuantFlashMLAImpl",
+        "build_metadata",
+        dict(torch=torch),
+    )
+    impl = SimpleNamespace(config=SimpleNamespace(num_heads=12), fast_metadata_op=operation)
+    lengths = torch.tensor([128], dtype=torch.int32)
+    cu = torch.tensor([0, 3], dtype=torch.int32)
+    used = torch.tensor([3], dtype=torch.int32)
+    out = torch.empty(2, 16384, dtype=torch.int32)
+    assert build(impl, lengths, cu, used, out=out) is out
+    operation.out.assert_called_once_with(lengths, cu, used, 12, out=out)
+
+
+@pytest.mark.parametrize(
+    "dcp,heads,pcp,transfer,on_950,expected",
+    [
+        (1, 96, 1, None, True, "qmla_fast_meta"),
+        (8, 12, 1, None, True, "dcp_fast_flash_mla_meta"),
+        (1, 12, 1, None, True, None),
+        (8, 12, 2, None, True, None),
+        (8, 12, 1, SimpleNamespace(kv_connector="Other"), True, None),
+        (8, 12, 1, SimpleNamespace(kv_connector="MooncakeConnectorV2"), True, "dcp_fast_flash_mla_meta"),
+        (1, 96, 1, None, False, None),
+    ],
+)
+def test_fast_metadata_admission(monkeypatch, dcp, heads, pcp, transfer, on_950, expected):
+    ops = SimpleNamespace(qmla_fast_meta=object(), dcp_fast_flash_mla_meta=object())
+    monkeypatch.setattr(torch.ops, "_C_ascend", ops)
+    select = load_method(
+        "vllm_ascend/attention/flashmla.py",
+        "QuantFlashMLAImpl",
+        "select_fast_metadata_op",
+        dict(torch=torch, is_950=lambda: on_950),
+    )
+    impl = SimpleNamespace(
+        num_heads=heads,
+        use_pcp=False,
+        pcp_group=SimpleNamespace(world_size=pcp),
+        vllm_config=SimpleNamespace(kv_transfer_config=transfer),
+    )
+    assert select(impl, dcp) is (getattr(ops, expected) if expected else None)

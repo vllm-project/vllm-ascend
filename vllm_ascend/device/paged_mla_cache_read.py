@@ -28,6 +28,12 @@ def load_mla_cache_context_rows(cache_k, cache_v, block_table, seq_lens, seq_off
     """Read the requested history rows in request order, preserving source strides."""
     if num_tokens == 0:
         return cache_k.new_empty((0, cache_k.shape[-1] + cache_v.shape[-1]))
+    slots = mla_context_slots(block_table, seq_lens, seq_offset, num_tokens, cache_k.shape[1])
+    return load_mla_cache_rows_by_slots(cache_k, cache_v, slots)
+
+
+def mla_context_slots(block_table, seq_lens, seq_offset, num_tokens, block_size):
+    """Map local chunk positions to physical token slots for either page layout."""
     # Device lengths describe local rows for both base and DCP paths.
     # Do not use global cumulative lengths from the CPU.
     lengths = seq_lens.to(torch.int64)
@@ -41,11 +47,8 @@ def load_mla_cache_context_rows(cache_k, cache_v, block_table, seq_lens, seq_off
     positions = positions - prefix_starts.index_select(0, requests)
     if seq_offset is not None:
         positions = positions + seq_offset.to(torch.int64).index_select(0, requests)
-    block_size = cache_k.shape[1]
     physical_blocks = block_table[requests, positions // block_size].to(torch.int64)
-    slots = physical_blocks * block_size + positions % block_size
-
-    return load_mla_cache_rows_by_slots(cache_k, cache_v, slots)
+    return physical_blocks * block_size + positions % block_size
 
 
 def try_load_strided_mla_cache(cache_k, cache_v, block_table, seq_lens, seq_offset, key, value) -> bool:

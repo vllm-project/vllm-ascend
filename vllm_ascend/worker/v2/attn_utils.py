@@ -71,6 +71,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.flashmla import flashmla_cache_shape
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -1981,15 +1982,15 @@ def _reshape_kv_cache_v2(
                     kv_cache_spec.num_kv_heads,
                 )
                 nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
-                fused_dim = nope_dim + rope_dim
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
                 if attn_impl.use_flashmla:
-                    # FlashMLA consumes one token-fused tensor with
-                    # [nope | rope] in the trailing 576 lanes of every token.
+                    shape = flashmla_cache_shape(
+                        attn_impl, kv_cache_spec, component_shape, nope_dim, rope_dim, vllm_config
+                    )
                     fused_cache = make_page_strided_cache_view(
                         single_raw_mla_cache,
-                        (*component_shape, fused_dim),
+                        shape,
                         kv_cache_spec.dtype,
                         slot_bytes,
                     )
