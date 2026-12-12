@@ -60,7 +60,7 @@ def mega_mhc_into(
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
     if out_fp4 is not None:
-        import deep_gemm_pod
+        import deep_gemm_pod  # type: ignore[import-not-found]
 
         runtime = deep_gemm_pod
         quant = dict(
