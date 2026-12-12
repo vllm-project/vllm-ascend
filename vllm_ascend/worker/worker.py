@@ -955,9 +955,7 @@ class NPUWorker(GPUWorker):
         shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
         # Use the allocator's backend declaration for overlaid group storage;
         # model names alone do not establish that a shared pool is supported.
-        declared_shared_pool = can_use_unified_kv_cache(
-            self.vllm_config, (name for group in kv_cache_groups for name in group.layer_names)
-        )
+        declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
         # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
         # are, remove this is_step_model exemption: this line and the
         # `or is_step_model` budget gate below.

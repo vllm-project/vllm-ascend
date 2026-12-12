@@ -124,6 +124,8 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -1585,23 +1587,23 @@ def _resolve_cache_attention_groups(
 
 def can_use_unified_kv_cache(
     vllm_config: VllmConfig,
-    layer_names: Iterable[str],
+    kv_cache_groups: Sequence["KVCacheGroup"],
     *,
     attn_layers: Mapping[str, AttentionLayerBase] | None = None,
 ) -> bool:
     """Keep allocation and budget admission on the same declared shared layout."""
-    names = tuple(layer_names)
+    names = [name for group in kv_cache_groups for name in group.layer_names]
+    if not names:
+        return False
     if attn_layers is None:
         # Without registered owners there is no backend declaration to trust.
         if getattr(vllm_config, "compilation_config", None) is None:
             return False
         attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    if not names or not all(
-        name in attn_layers
-        and getattr(attn_layers[name].get_attn_backend(), "supports_unified_kv_cache", False) is True
-        for name in names
-    ):
-        return False
+    for name in names:
+        layer = attn_layers.get(name)
+        if layer is None or getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is not True:
+            return False
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     return layout.is_layer_compact and layout.is_block_compact
 
@@ -1712,11 +1714,8 @@ def allocate_kv_cache_main(
 
     # A backend opts into shared placement through the same capability checked
     # by the worker budget gate; the allocator still validates every descriptor.
-    if can_use_unified_kv_cache(
-        vllm_config,
-        (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names),
-        attn_layers=attn_layers,
-    ) or (
+    use_unified_cache = can_use_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups, attn_layers=attn_layers)
+    if use_unified_cache or (
         model_type == "glm_moe_dsa"
         and _can_use_glm_unified_kv_cache(vllm_config, kv_cache_config, attn_groups, kernel_block_sizes)
     ):
