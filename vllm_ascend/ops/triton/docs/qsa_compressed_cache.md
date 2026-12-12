@@ -38,5 +38,6 @@
 ## Test Cases
 
 ```bash
-pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_qsa.py
+pytest -sv tests/ut/ops/test_qsa_compressed_cache.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k segmented
 ```

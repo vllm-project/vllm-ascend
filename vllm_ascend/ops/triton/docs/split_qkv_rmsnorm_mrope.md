@@ -132,7 +132,7 @@ Input widths and head counts remain JIT specializations. Token counts and rotary
 strides keep the existing non-specialization controls; the optional input adds one
 static packed/separate variant. No new warmup registry or runtime switch is added.
 
-CPU wrapper contracts: `tests/ut/ops/test_qsa_separate_projection_prepare.py`.
-NPU exact packed/separate, PCP restore, and graph-replay checks:
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_separate_projection_prepare.py`.
-These tests cover actual TP1/TP2 Qwen4Exp widths and empty/single/prefill rows.
+CPU wrapper contracts are covered in `tests/ut/ops/test_rope_cache_specialization.py`.
+For NPU checks of gate output, packed and separate Indexer projections,
+and PCP payloads, run
+`pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py`.

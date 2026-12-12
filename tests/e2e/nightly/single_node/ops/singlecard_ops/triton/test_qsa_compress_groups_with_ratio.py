@@ -8,9 +8,9 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (
     qsa_compress_groups_with_ratio,
-    qsa_compress_norm_mrope_store,
     qsa_store_cache_rows,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_compressed_cache import try_qsa_compress_groups_norm_rope_store
 from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
 
 pytestmark = [
@@ -21,7 +21,11 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(params=[qsa_compress_groups_with_ratio, qsa_compress_norm_mrope_store], ids=["upstream", "row-tiles"])
+def _segmented(*args, **kwargs):
+    assert try_qsa_compress_groups_norm_rope_store(*args, **kwargs, norm_eps=1e-6)
+
+
+@pytest.fixture(params=[qsa_compress_groups_with_ratio, _segmented], ids=["upstream", "segmented"])
 def compress_norm_store(request):
     return request.param
 
@@ -68,7 +72,7 @@ def test_compress_norm_store_matches_decomposition(with_positions, chunk, compre
     if compress_norm_store is qsa_compress_groups_with_ratio and chunk >= 342:
         # On A5 the upstream one-row reduction differs from the decomposed
         # multi-head normalization by one BF16 ULP at a rounding boundary.
-        # Keep untouched cache slots exact; do not relax the new tiled path.
+        # Keep untouched cache slots exact; do not relax the segmented path.
         ulp = (cache.view(torch.int16).int() - expected.view(torch.int16).int()).abs()
         assert torch.all((ulp <= 1) | (cache == expected))
         live = torch.zeros(cache.shape[0] * cache.shape[1], dtype=torch.bool, device=cache.device)
