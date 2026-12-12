@@ -755,8 +755,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 source_block_table = cache.source_block_table
                 resolve_residency = cache.swap_in
             else:
-                source_block_table = cache.host_block_table
-                resolve_residency = cache.resolve_residency
+                # vLLM main renamed the source table to the host table and
+                # swap_in to resolve_residency. Older callers (including the
+                # tests merged from main) still provide the previous names.
+                source_block_table = getattr(cache, "host_block_table", None)
+                if source_block_table is None:
+                    source_block_table = cache.source_block_table
+                resolve_residency = getattr(cache, "resolve_residency", None)
+                if resolve_residency is None:
+                    resolve_residency = cache.swap_in
             assert source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
