@@ -12,15 +12,132 @@ from vllm_ascend.attention import dsa_v41
 from vllm_ascend.models.deepseek_v41 import indexer
 
 
+class TestV41MQAChunks(TestCase):
+    def test_c2_chunk_slices_use_global_rows_and_packed_query_scales(self):
+        query = torch.zeros(5, 32, 64, dtype=torch.uint8)
+        scale = torch.arange(160, dtype=torch.int16).repeat(2, 1).t()
+        positions = torch.tensor([0, 1, 4, 5, 6])
+        output = torch.empty(5, 8, dtype=torch.int32)
+        lengths = torch.empty(5, dtype=torch.int32)
+        view = Mock()
+        metadata = Mock()
+        paged_calls = []
+
+        def paged(views, q, sf, weights, pos, slots, meta, width, topk, out_lengths, *, plan, row_offset):
+            self.assertIs(views, view)
+            self.assertIs(meta, metadata)
+            self.assertIsNone(slots)
+            self.assertIsNone(plan)
+            self.assertEqual(sf[:, 0].tolist(), list(range(row_offset * 32, (row_offset + q.shape[0]) * 32)))
+            paged_calls.append((row_offset, pos.tolist()))
+            visible = ((pos + 1) // 2).to(torch.int32)
+            out_lengths.copy_(visible)
+            return torch.zeros(q.shape[0], width), visible
+
+        def topk(scores, valid, out):
+            cols = torch.arange(out.shape[1], dtype=torch.int32)
+            out.copy_(torch.where(cols < valid[:, None], cols, -1))
+
+        with (
+            patch.dict("sys.modules", deep_select=SimpleNamespace(get_stride_requirement=lambda: (1024, 32))),
+            patch.object(indexer, "supports_paged_inputs", return_value=True),
+            patch.object(indexer, "_paged_logits", side_effect=paged),
+            patch.object(indexer, "_topk", side_effect=topk),
+            patch.object(indexer, "_MQA_LOGITS_BUDGET_BYTES", 2048),
+        ):
+            actual = indexer.select_c2_mqa(
+                view, query, scale, torch.ones(5, 32), positions, None, metadata, 512, output, lengths
+            )
+        self.assertIs(actual, output)
+        self.assertEqual(paged_calls, [(0, [0, 1]), (2, [4, 5]), (4, [6])])
+        self.assertEqual(lengths.tolist(), [0, 1, 2, 3, 3])
+        self.assertEqual(output[:, 0].tolist(), [-1, 0, 0, 0, 0])
+
+    def test_c1_chunks_reuse_candidates_without_retaining_page_tables(self):
+        positions = torch.arange(5)
+        query = torch.zeros(5, 32, 64, dtype=torch.uint8)
+        scale = torch.zeros(5, 32, 4, dtype=torch.uint8)
+        view = torch.empty(1, 64, 1, 68, dtype=torch.uint8)
+        metadata = SimpleNamespace(
+            storage_block_size=64, block_table=torch.zeros(1, 1), cache_seq_lens=torch.tensor([5])
+        )
+        shared = SimpleNamespace(
+            candidates=torch.empty(5, 1, 8, dtype=torch.int32),
+            topk_indices=torch.empty(5, 8, dtype=torch.int32),
+            topk_lengths=None,
+        )
+
+        def paged(views, q, sf, weights, pos, *args, row_offset, **kwargs):
+            self.assertEqual(pos[0].item(), row_offset)
+            return torch.zeros(q.shape[0], 512), pos.int() + 1, None, None
+
+        def build_rows(pos, *args, row_offset):
+            self.assertEqual(pos[0].item(), row_offset)
+            return pos.int() + 1, None, None
+
+        def select_blocks(scores, visible, blocks, block_size):
+            blocks.copy_(visible[:, None].expand_as(blocks))
+
+        def sparse(views, q, sf, weights, blocks, plan, block_size, output, lengths):
+            visible, _, _, compact, _ = plan
+            self.assertEqual(blocks[:, 0].tolist(), visible.tolist())
+            self.assertIs(compact, visible)
+            output.copy_(visible[:, None].expand_as(output))
+            return plan
+
+        with (
+            patch.dict("sys.modules", deep_select=SimpleNamespace(get_stride_requirement=lambda: (1024, 32))),
+            patch.object(indexer, "audited_page_view", return_value=view),
+            patch.object(indexer, "supports_paged_inputs", return_value=True),
+            patch.object(indexer, "_paged_logits", side_effect=paged) as dense,
+            patch.object(indexer, "_select_candidates", side_effect=select_blocks),
+            patch.object(indexer, "_topk"),
+            patch.object(indexer, "build_mqa_rows", side_effect=build_rows) as build,
+            patch.object(indexer, "_sparse_select", side_effect=sparse) as sparse_select,
+            patch(
+                "vllm_ascend.ops.tilelang.candidate_compact_lengths.candidate_compact_lengths",
+                side_effect=lambda blocks, visible, block_size: visible,
+            ),
+            patch.object(indexer, "_MQA_LOGITS_BUDGET_BYTES", 2048),
+        ):
+            for produce in (True, False):
+                indexer.select_c1_mqa(
+                    (view, view),
+                    "source",
+                    0,
+                    produce,
+                    8,
+                    query,
+                    scale,
+                    torch.ones(5, 32),
+                    positions,
+                    None,
+                    metadata,
+                    512,
+                    shared,
+                )
+                self.assertIsNone(shared.flashmla_c1_plan[1])
+        self.assertEqual(dense.call_count, 3)
+        self.assertEqual(build.call_count, 3)
+        self.assertEqual(sparse_select.call_count, 3)
+        self.assertEqual(shared.topk_indices[:, 0].tolist(), [1, 2, 3, 4, 5])
+
+
 class TestV41MQADecode(TestCase):
-    def test_nonempty_decode_selects_shared_topk(self):
+    def test_prefill_and_decode_select_shared_topk(self):
         prefix = "model.layers.0.self_attn.indexer.k_cache"
         positions = torch.tensor([7])
         shared = SimpleNamespace(topk_indices=torch.zeros(2, 512, dtype=torch.int32), topk_lengths=None)
         output = shared.topk_indices[: positions.numel()]
         attn = SimpleNamespace(shared_state=shared, indexer=SimpleNamespace(mqa_context=16384, select_projected=Mock()))
         swa = SimpleNamespace(
-            num_actual_reqs=1, num_decodes=1, num_prefills=0, flat_slot_mapping=positions, flashmla_mqa_plans=None
+            num_actual_reqs=1,
+            num_decodes=1,
+            num_prefills=0,
+            flat_slot_mapping=positions,
+            flashmla_mqa_plans=None,
+            causal=True,
+            num_actual_tokens=1,
         )
         cache = SimpleNamespace(max_cache_seq_len=8, storage_block_size=64)
         metadata = SimpleNamespace(swa=swa, indexer=SimpleNamespace(cache=cache))
@@ -41,8 +158,10 @@ class TestV41MQADecode(TestCase):
         impl.use_deepselect_indexer = True
         impl.index_k_source_prefix = prefix
         impl.topology = SimpleNamespace(candidate_block_size=8)
-        for ratio in (1, 2):
-            with self.subTest(ratio=ratio):
+        for ratio, prefills in ((1, 0), (2, 0), (1, 1), (2, 1)):
+            with self.subTest(ratio=ratio, prefills=prefills):
+                swa.num_prefills = prefills
+                swa.num_decodes = 1 - prefills
                 impl.role = SimpleNamespace(
                     has_long_context=True,
                     is_index_source=True,
@@ -53,6 +172,7 @@ class TestV41MQADecode(TestCase):
                 )
                 with (
                     patch.object(dsa_v41, "get_forward_context", return_value=context),
+                    patch.object(dsa_v41, "uses_a5_packed_cache", return_value=True),
                     patch.object(indexer, "select_c1_mqa", autospec=True, return_value=output) as c1,
                     patch.object(indexer, "select_c2_mqa", autospec=True, return_value=output) as c2,
                 ):
@@ -61,9 +181,11 @@ class TestV41MQADecode(TestCase):
                 if ratio == 1:
                     c1.assert_called_once()
                     self.assertIs(c1.call_args.args[-1], shared)
+                    self.assertIs(c1.call_args.args[9], None if prefills else positions)
                     c2.assert_not_called()
                 else:
                     c2.assert_called_once()
+                    self.assertIs(c2.call_args.args[5], None if prefills else positions)
                     passed_output = c2.call_args.args[-2]
                     self.assertEqual(passed_output.shape, output.shape)
                     self.assertEqual(passed_output.data_ptr(), output.data_ptr())
