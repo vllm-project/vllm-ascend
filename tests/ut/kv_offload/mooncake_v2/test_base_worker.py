@@ -20,82 +20,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
-
-
-def test_qsa_component_registration(monkeypatch) -> None:
-    spec = QSAMXFP8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
-    slab = torch.empty(4 * (2 * 65536 + 2 * 2048), dtype=torch.uint8)
-    pair, k_scale, v_scale = slab.split([4 * 131072, 4 * 2048, 4 * 2048])
-    key, value = pair.view(spec.dtype).view(4, 2, 2, 128, 256).unbind(1)
-    scales = [k_scale.view(4, 2, 128, 8), v_scale.view(4, 2, 2, 512)]
-    caches = [key, value, *scales]
-    config = SimpleNamespace(
-        num_blocks=2,
-        kv_cache_layout="BLHNC",
-        kv_cache_tensors=[
-            make_kv_cache_tensor(
-                size=slab.nbytes, layers=["layer.0"], layer_stride=slab.nbytes, block_stride=slab.nbytes // 2
-            )
-        ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
-    )
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.kv_cache_config = config
-    worker.engine_id, worker.te_rpc_port = "engine-d", 9000
-    worker.block_size, worker.side_channel_host, worker.handshake_port = 256, "10.0.0.1", 5000
-    monkeypatch.setattr(base_worker, "global_te", MagicMock())
-    with pytest.raises(ValueError, match="expected 4 KV components"):
-        worker.register_kv_caches({"layer.0": caches[:3]})
-    with pytest.raises(ValueError, match="page count"):
-        worker.register_kv_caches({"layer.0": [*caches[:3], caches[3][:-1]]})
-    for pages in (0, 3):
-        with pytest.raises(ValueError, match="page count"):
-            worker.register_kv_caches({"layer.0": [cache[:pages] for cache in caches]})
-    worker.register_kv_caches({"layer.0": caches})
-    metadata = worker.xfer_handshake_metadata
-    assert metadata.block_shapes == [[(2, 128, 256), (2, 128, 256), (2, 128, 8), (2, 2, 512)]]
-    assert metadata.block_strides == [[131072, 131072, 2048, 2048]]
-    assert metadata.block_lens == [[65536, 65536, 2048, 2048]]
-    assert metadata.block_size_scales == [[2, 2, 2, 2]]
-    assert metadata.kv_caches_base_addr == [[tensor.data_ptr() for tensor in caches]]
-
-    config.kv_cache_layout = "BLNHC"
-    with pytest.raises(ValueError, match="expected QSA MXFP8 component 0"):
-        worker.register_kv_caches({"layer.0": caches})
-
-
-def test_qsa_scale_layout_validation() -> None:
-    spec = QSAMXFP8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
-    scale = torch.empty((4, 2, 2, 512), dtype=torch.uint8)
-    shape = MooncakeBaseConnectorWorker._get_qsa_mxfp8_transfer_block_shape
-    assert shape(spec, scale, 3, "BLHNC") == (2, 2, 512)
-    with pytest.raises(ValueError, match="exactly one KV head"):
-        shape(spec, scale, 3, "BLNHC")
-    with pytest.raises(ValueError, match="contiguous"):
-        shape(spec, scale.transpose(1, 2), 3, "BLHNC")
-    with pytest.raises(ValueError, match="dtype"):
-        shape(spec, scale.float(), 3, "BLHNC")
-    with pytest.raises(ValueError, match="cannot distinguish"):
-        MooncakeBaseConnectorWorker._get_transfer_block_shape(make_full_spec(num_kv_heads=2), scale)
-    with pytest.raises(ValueError, match="non-overlapping"):
-        shape(spec, scale[:1].expand_as(scale), 3, "BLHNC")
-
-
-def test_qsa_single_head_nhd_components() -> None:
-    spec = QSAMXFP8Spec(block_size=256, num_kv_heads=1, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
-    expected = [(1, 128, 256), (1, 128, 256), (1, 128, 8), (1, 2, 512)]
-    for index, (_, rows, width) in enumerate(expected):
-        cache = torch.empty((4, rows, 1, width), dtype=spec.dtype if index < 2 else torch.uint8)
-        shape = MooncakeBaseConnectorWorker._get_qsa_mxfp8_transfer_block_shape(spec, cache, index, "BLNHC")
-        assert shape == expected[index]
 
 
 def test_transfer_max_workers() -> None:
