@@ -324,6 +324,17 @@ class Glm5NextImageProcessorKwargs(ImagesKwargs, total=False):  # type: ignore[c
     max_image_tokens: int | None
 
 
+def _validate_unresized_image_size(height: int, width: int, patch_size: int, merge_size: int) -> None:
+    if min(height, width, patch_size, merge_size) <= 0:
+        raise ValueError("Image dimensions, patch_size and merge_size must be positive.")
+    alignment = patch_size * merge_size
+    if height % alignment or width % alignment:
+        raise ValueError(
+            f"With do_resize=False, image dimensions must be multiples of {alignment} "
+            f"(patch_size * merge_size), got {height}x{width}."
+        )
+
+
 class Glm5NextImageProcessor(BaseImageProcessorFast):
     """Fast torchvision image processor for GLM-5.3-Flash.
 
@@ -406,6 +417,8 @@ class Glm5NextImageProcessor(BaseImageProcessorFast):
                     resize=self.resize,
                     allow_upscale=(temporal_patch_size * height * width < min_pixels),
                 )
+            else:
+                _validate_unresized_image_size(height, width, patch_size, merge_size)
             resized_images_grouped[shape] = stacked_images
 
         resized_images = reorder_images(resized_images_grouped, grouped_images_index)
@@ -485,6 +498,9 @@ class Glm5NextImageProcessor(BaseImageProcessorFast):
         images_kwargs = images_kwargs or {}
         patch_size = images_kwargs.get("patch_size", self.patch_size)
         merge_size = images_kwargs.get("merge_size", self.merge_size)
+        if not images_kwargs.get("do_resize", self.do_resize):
+            _validate_unresized_image_size(height, width, patch_size, merge_size)
+            return (height // patch_size) * (width // patch_size)
         patch_expand_factor = images_kwargs.get("patch_expand_factor", self.patch_expand_factor)
         min_pixels, max_pixels = _pixel_budget(
             images_kwargs.get("min_image_tokens", self.min_image_tokens),
