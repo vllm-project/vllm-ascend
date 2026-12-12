@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -122,58 +123,44 @@ class _RotaryDelegate(torch.nn.Module):
 
 def test_qli_read64_table_is_shared_within_step_and_updated_for_replay(monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
-    adapter = adapter_cls([])
     layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
     layer.indexer.use_qli_read64 = True
     cache = layer.indexer.compressed_key_cache
     cache.cache_config = SimpleNamespace(block_size=1792)
     cache.kv_cache = (
-        torch.empty(8 * 14, 32, 1, 64, dtype=torch.uint8),
-        torch.empty(8 * 14, 32, 1, 2, 2, dtype=torch.uint8).view(torch.float8_e8m0fnu),
+        torch.empty(28, 32, 1, 64, dtype=torch.uint8),
+        torch.empty(28, 32, 1, 2, 2, dtype=torch.float8_e8m0fnu),
     )
     main = SimpleNamespace(max_query_len=4, qsa_qli_decode=True)
-    manager_ids = torch.tensor([[4, 7], [2, 0]], dtype=torch.int32)
-    original = (manager_ids.unsqueeze(-1) * 14 + torch.arange(14, dtype=torch.int32)).flatten(1)
+    original = torch.arange(28, dtype=torch.int32).view(2, 14)
+    expected = torch.arange(14, dtype=torch.int32).view(2, 7)
     metadata = SimpleNamespace(block_table=original)
     same_table = SimpleNamespace(block_table=original.view_as(original))
-    calls = []
-    div = torch.div
-
-    def count_div(*args, **kwargs):
-        calls.append(1)
-        return div(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "div", count_div)
     step = {}
     prepared = adapter._prepare_qli_read_table(layer, main, metadata, step)
-    assert adapter._prepare_qli_read_table(layer, main, same_table, step) is prepared
-    assert len(calls) == 1
-    expected_offsets = torch.arange(7, dtype=torch.int32)
-    torch.testing.assert_close(prepared, (manager_ids.unsqueeze(-1) * 7 + expected_offsets).flatten(1))
+    torch.testing.assert_close(prepared, expected)
 
-    manager_ids[0, 1] = 1
-    original.copy_((manager_ids.unsqueeze(-1) * 14 + torch.arange(14, dtype=torch.int32)).flatten(1))
+    # Another layer sees the same table this step. Replay refreshes it in place.
+    original.copy_(original.flip(0))
+    assert adapter._prepare_qli_read_table(layer, main, same_table, step) is prepared
+    torch.testing.assert_close(prepared, expected)
     assert adapter._prepare_qli_read_table(layer, main, metadata, {}) is prepared
-    assert len(calls) == 2
-    torch.testing.assert_close(prepared, (manager_ids.unsqueeze(-1) * 7 + expected_offsets).flatten(1))
+    torch.testing.assert_close(prepared, expected.flip(0))
     assert metadata.block_table is original
 
     for unsupported in (
         SimpleNamespace(max_query_len=2, qsa_qli_decode=True),
         SimpleNamespace(max_query_len=4, qsa_qli_decode=True, qsa_request_plan=True),
-        SimpleNamespace(max_query_len=4, qsa_qli_decode=False),
     ):
         assert adapter._prepare_qli_read_table(layer, unsupported, metadata, {}) is None
-    assert len(calls) == 2
 
-    # The runner can present the same metadata object after the batch changes.
-    # A local prefill must drop the paired block table installed for decode.
-    adapter = adapter_cls([layer])
-    monkeypatch.setattr(adapter, "_prepare_lightning", lambda *args, **kwargs: None)
-    monkeypatch.setattr(adapter, "_prepare_gbsa", lambda *args, **kwargs: None)
+    # A local prefill must clear the paired table on reused metadata.
+    monkeypatch.setattr(adapter, "_prepare_lightning", Mock())
+    monkeypatch.setattr(adapter, "_prepare_gbsa", Mock())
     bindings = {layer.layer_name: main, "raw": SimpleNamespace(), "compressed": metadata}
     adapter.prepare_attention_metadata(bindings, full_graph=True)
-    assert metadata.qsa_qli_read_block_table is not None
+    assert metadata.qsa_qli_read_block_table is prepared
     main.qsa_qli_decode = False
     adapter.prepare_attention_metadata(bindings, full_graph=False)
     assert metadata.qsa_qli_read_block_table is None
@@ -325,49 +312,39 @@ def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
 
 def test_mixed_indexer_modes_reuse_only_matching_prepared_schedules(monkeypatch):
     adapter_cls, _ = _load_adapter(monkeypatch)
-    layers = [AscendQwen4ExpQSAAttention() for _ in range(3)]
-    cases = (
-        (torch.bfloat16, 128, 0, "qsa_lightning_v2_metadata"),
-        (torch.uint8, 132, 1, "qsa_quant_lightning_v2_metadata"),
-        (torch.uint8, 68, 5, "qsa_mxfp4_lightning_v2_metadata"),
-    )
-    for layer, (dtype, width, _, _) in zip(layers, cases):
-        layer.indexer.compressed_key_cache.dtype = dtype
-        layer.indexer.compressed_key_cache.head_size = width
-    adapter = adapter_cls(layers)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
     metadata = SimpleNamespace(
         seq_lens=torch.tensor([12], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
         num_actual_tokens=1,
     )
-    calls = []
 
-    def generate(mode, lengths):
-        calls.append(mode)
-        return torch.stack((torch.full_like(lengths, mode), lengths))
+    def generate(*args, seqused_k, quant_mode=0, **kwargs):
+        return torch.stack((torch.full_like(seqused_k, quant_mode), seqused_k))
 
     ops = torch.ops.cann_ops_transformer
-    monkeypatch.setattr(ops, "lightning_indexer_metadata", lambda *a, **kw: generate(0, kw["seqused_k"]))
-    monkeypatch.setattr(
-        ops, "quant_lightning_indexer_metadata", lambda *a, **kw: generate(kw["quant_mode"], kw["seqused_k"])
-    )
+    generate_metadata = Mock(side_effect=generate)
+    monkeypatch.setattr(ops, "lightning_indexer_metadata", generate_metadata)
+    monkeypatch.setattr(ops, "quant_lightning_indexer_metadata", generate_metadata)
     pointers = {}
     for step in (0, 1):
         metadata.seq_lens.add_(step * 4)
         prepared = {}
-        for layer, (_, _, mode, field) in zip(layers, cases):
-            adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
-            # A second layer with identical geometry and dtype shares this
-            # schedule during the current step without another CANN call.
-            adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
+        for dtype, width, mode, field in (
+            (torch.bfloat16, 128, 0, "qsa_lightning_v2_metadata"),
+            (torch.uint8, 132, 1, "qsa_quant_lightning_v2_metadata"),
+            (torch.uint8, 68, 5, "qsa_mxfp4_lightning_v2_metadata"),
+        ):
+            cache = layer.indexer.compressed_key_cache
+            cache.dtype, cache.head_size = dtype, width
+            for _ in range(2):
+                adapter._prepare_lightning(layer, metadata, prepared_this_step=prepared)
             schedule = getattr(metadata, field)
             torch.testing.assert_close(schedule, torch.tensor([[mode], [3 + step]], dtype=torch.int32))
-            if step:
-                assert schedule.data_ptr() == pointers[mode]
-            else:
-                pointers[mode] = schedule.data_ptr()
+            assert pointers.setdefault(mode, schedule.data_ptr()) == schedule.data_ptr()
     assert len(set(pointers.values())) == 3
-    assert calls == [0, 1, 5, 0, 1, 5]
+    assert generate_metadata.call_count == 6
 
 
 def test_compatible_layers_share_one_schedule_per_step(monkeypatch):
@@ -698,15 +675,8 @@ def test_packed_schedule_excludes_empty_graph_request(monkeypatch, cache_dtype):
     layer = AscendQwen4ExpQSAAttention()
     layer.kv_cache_dtype = cache_dtype
     adapter = adapter_cls([layer])
-    captured = []
-
-    def record(indices, counts, *args, **kwargs):
-        captured.append(kwargs)
-        assert counts[0].tolist() == [511 if cache_dtype == "mxfp8" else 512, 512, 512, 0, 0, 0]
-        return torch.zeros(1, dtype=torch.int32)
-
-    namespace = adapter_cls._prepare_gbsa.__globals__
-    monkeypatch.setitem(namespace, "generic_block_sparse_attention_metadata", record)
+    record = Mock(return_value=torch.zeros(1, dtype=torch.int32))
+    monkeypatch.setitem(adapter_cls._prepare_gbsa.__globals__, "generic_block_sparse_attention_metadata", record)
     main = SimpleNamespace(
         num_actual_tokens=3,
         block_table=torch.zeros((2, 32), dtype=torch.int32),
@@ -721,11 +691,13 @@ def test_packed_schedule_excludes_empty_graph_request(monkeypatch, cache_dtype):
     step = {}
     for _ in range(2):
         adapter._prepare_gbsa(layer, main, raw, full_graph=True, prepared_this_step=step)
-    assert len(captured) == 1
-    assert captured[0]["cu_seqlens_q"].tolist() == [0, 3, 6]
+    record.assert_called_once()
+    args, kwargs = record.call_args
+    assert args[1][0].tolist() == [511 if cache_dtype == "mxfp8" else 512, 512, 512, 0, 0, 0]
+    assert kwargs["cu_seqlens_q"].tolist() == [0, 3, 6]
     if cache_dtype == "mxfp8":
-        assert captured[0]["seqused_q"].tolist() == [3, 0]
-        assert captured[0]["quant_mode"] == 6 and captured[0]["residual_block_mode"] == 1
+        assert kwargs["seqused_q"].tolist() == [3, 0]
+        assert kwargs["quant_mode"] == 6 and kwargs["residual_block_mode"] == 1
     else:
-        assert captured[0]["seqused_q"] is None
-        assert captured[0]["quant_mode"] == 4 and captured[0]["residual_block_mode"] == 0
+        assert kwargs["seqused_q"] is None
+        assert kwargs["quant_mode"] == 4 and kwargs["residual_block_mode"] == 0

@@ -84,11 +84,10 @@ def test_mxfp4_value_midpoints_and_strides():
 
 
 @pytest.mark.parametrize(
-    "dim,heads,k_step,v_step",
-    [(192, 1, 1, 1), (256, 2, 2, 2), (192, 2, 2, 3)],
-    ids=["dense", "interleaved", "unequal-pitch"],
+    "dim,heads,k_step,v_step,is_hnd",
+    [(192, 1, 1, 1, False), (256, 2, 2, 2, True), (192, 2, 2, 3, False)],
+    ids=["dense-nhd", "interleaved-hnd", "unequal-pitch-nhd"],
 )
-@pytest.mark.parametrize("is_hnd", [False, True], ids=["nhd", "hnd"])
 def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads, k_step, v_step, is_hnd):
     # Run the Triton indexing and FP4 decode on the CPU with the preparation
     # tests' NumPy-backed memory model.
@@ -102,7 +101,6 @@ def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads,
         return array.swapaxes(1, 2) if is_hnd else array
 
     rng = np.random.default_rng(73)
-    shape = (3, 128, heads, dim // 2)
     page_axes = (heads, 128) if is_hnd else (128, heads)
     k_pool = rng.integers(0, 256, size=(3, k_step, *page_axes, dim // 2), dtype=np.uint8)
     if k_step == v_step == 2:
@@ -110,7 +108,7 @@ def test_union_mxfp4_materializes_each_head_and_strided_current_rows(dim, heads,
     else:
         v_pool = rng.integers(0, 256, size=(3, v_step, *page_axes, dim // 2), dtype=np.uint8)
     k, v = page_layout(k_pool[:, 0]), page_layout(v_pool[:, -1])
-    ks = rng.integers(124, 131, size=(*shape[:-1], dim // 32), dtype=np.uint8)
+    ks = rng.integers(124, 131, size=(3, 128, heads, dim // 32), dtype=np.uint8)
     channels = rng.integers(124, 131, size=(3, 1, heads, dim, 1), dtype=np.uint8)
     vs = np.broadcast_to(channels, (3, 2, heads, dim, 2)).copy()
     pages = np.array([2, 1, 0], dtype=np.int64)

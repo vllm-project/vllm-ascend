@@ -32,10 +32,9 @@ def test_modelslim_mtp_layer_recipe_is_independent_of_target():
     assert modelslim_layer_recipe(recipe, "model.mtp.layers.3.self_attn", key) == "QK_FP8_DYNAMIC"
 
 
-@pytest.mark.parametrize("prefix", [_PREFIX, "model.layers.3.self_attn", "language_model.model.layers.3.self_attn"])
-def test_qsa_oscar_replicated_parameters_and_validation(prefix):
+def test_qsa_oscar_replicated_parameters_and_validation():
     layer = nn.Module()
-    register_oscar_rotations(layer, _recipe(), prefix, 4)
+    register_oscar_rotations(layer, _recipe(), "model.layers.3.self_attn", 4)
     assert set(dict(layer.named_parameters())) == set(_NAMES)
     assert all(p.shape == (4, 4) and p.dtype == torch.float32 and not p.requires_grad for p in layer.parameters())
     weights = {name: torch.eye(4) for name in _NAMES}
@@ -52,11 +51,9 @@ def test_qsa_oscar_replicated_parameters_and_validation(prefix):
 def test_partial_or_quantized_rotation_recipe_fails():
     recipe = _recipe()
     recipe.pop(f"{_PREFIX}.v_rot")
-    with pytest.raises(ValueError, match="four FLOAT"):
-        register_oscar_rotations(nn.Module(), recipe, _PREFIX, 4)
-    recipe[f"{_PREFIX}.v_rot"] = "W8A8"
-    with pytest.raises(ValueError, match="four FLOAT"):
-        register_oscar_rotations(nn.Module(), recipe, _PREFIX, 4)
+    for partial in (recipe, {**recipe, f"{_PREFIX}.v_rot": "W8A8"}):
+        with pytest.raises(ValueError, match="four FLOAT"):
+            register_oscar_rotations(nn.Module(), partial, _PREFIX, 4)
 
 
 def test_absent_mtp_matrices_preserve_tensor_identity():

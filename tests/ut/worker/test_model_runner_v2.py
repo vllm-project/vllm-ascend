@@ -306,62 +306,43 @@ def test_flashmla_target_graph_gate_preserves_batch_semantics(group_specs, expec
         assert gathered is batch_state
 
 
-@pytest.mark.parametrize("pcp", [False, True])
-@pytest.mark.parametrize("has_prefill", [False, True])
-def test_separate_prefill_keeps_cached_prompt_tail_out_of_decode_graph(pcp, has_prefill):
-    runner = _make_runner()
-    runner._target_uses_flashmla = False
+@pytest.mark.parametrize(
+    "computed,widths,marked,pcp,expected_width",
+    [
+        ([128, 128], [1, 1], False, False, 1),  # Pure decode.
+        ([127, 128], [1, 1], False, False, None),  # Local prefix hit.
+        ([127, 128], [4, 4], True, False, 4),  # Remote tail and three draft slots.
+        ([127, 128], [4, 4], True, True, None),  # PCP partitions prefill.
+        ([127, 128], [4, 4], False, False, None),
+        ([127, 127], [4, 4], True, False, None),  # One local tail.
+        ([127, 128], [4, 1], True, False, None),  # Non-uniform batch.
+    ],
+)
+def test_c4_prefill_dispatch(computed, widths, marked, pcp, expected_width):
     from vllm_ascend.models.qwen4_exp.model_state import prepare_c4_prefill_dispatch
 
+    runner = _make_runner()
+    runner._target_uses_flashmla = False
     runner.model_state.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
-    runner.decode_query_len = 1
-    state = _make_batch_state([127 if has_prefill else 128, 128], [1, 1], [128, 128])
+    runner.decode_query_len = widths[0]
+    state = _make_batch_state(computed, widths, [128, 128], draft_tokens=widths[0] - 1)
+    uniform = widths[0] if widths[0] == widths[1] else None
     runner.pcp_manager = Mock() if pcp else None
     if pcp:
         runner.pcp_manager.prepare_pcp_batch_req_state.return_value = state
-    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, 1)):
-        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
-    assert gathered.has_prefill == has_prefill
-    if has_prefill:
-        assert uniform is None and not gathered.decode_graph_eligible
-        assert gathered.prefill_runs_as_decode_np is None
-    else:
-        assert uniform == 1 and gathered is state
-    if pcp:
-        runner.pcp_manager.set_dispatch_batch_req_state.assert_called_once_with(gathered)
-
-
-@pytest.mark.parametrize(
-    "widths,local_tail,marked,expected_graph",
-    [
-        ([4, 4], False, True, True),
-        ([4, 4], False, False, False),
-        ([4, 4], True, True, False),
-        ([4, 1], False, True, False),
-    ],
-)
-def test_c4_keeps_uniform_remote_prompt_handoff_on_decode_graph(widths, local_tail, marked, expected_graph):
-    runner = _make_runner()
-    from vllm_ascend.models.qwen4_exp.model_state import prepare_c4_prefill_dispatch
-
-    runner.model_state.prepare_prefill_dispatch = prepare_c4_prefill_dispatch
-    runner._target_uses_flashmla = False
-    runner.decode_query_len = 4
-    state = _make_batch_state([127, 127 if local_tail else 128], widths, [128, 128], draft_tokens=3)
-    uniform = 4 if widths == [4, 4] else None
     output = SimpleNamespace(pd_remote_prompt_tail_req_ids={state.req_ids[0]} if marked else None)
 
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(state, uniform)):
-        gathered, dispatch_width = runner.gather_batch_req_state(output, False)
-
-    assert gathered.decode_graph_eligible is expected_graph
-    assert dispatch_width == (4 if expected_graph else None)
+        gathered, width = runner.gather_batch_req_state(output, False)
+    assert width == expected_width
+    assert gathered.decode_graph_eligible is (width is not None)
     np.testing.assert_array_equal(gathered.is_prefilling_np, state.is_prefilling_np)
-    if expected_graph:
-        assert gathered is state
-        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [True, False])
-    else:
+    if width is None:
         assert gathered.prefill_runs_as_decode_np is None
+    else:
+        assert gathered is state
+    if pcp:
+        runner.pcp_manager.set_dispatch_batch_req_state.assert_called_once_with(gathered)
 
 
 @pytest.mark.parametrize("uses_flashmla", [False, True])

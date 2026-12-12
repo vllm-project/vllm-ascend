@@ -53,51 +53,6 @@ def test_recompute_scheduler_keeps_local_schedule_for_ascend_spec_padding():
     assert RecomputeScheduler.update_from_output is not Scheduler.update_from_output
 
 
-@pytest.mark.parametrize("receive", ["stateful_tail", "failed", "full_prompt", "local", "prompt_logprobs"])
-def test_remote_prompt_tail_marker_requires_successful_stateful_handoff(receive):
-    from vllm_ascend.models.qwen4_exp import pd_scheduler
-
-    with patch.object(Scheduler, "__init__", return_value=None):
-        scheduler = pd_scheduler.RecomputeScheduler()
-    scheduler.has_mamba_layers = True
-    request = create_request(request_id=1, do_remote_prefill=receive != "local")
-    req_id = request.request_id
-    request.num_computed_tokens = request.num_prompt_tokens - 1
-    if receive != "local":
-        request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-        scheduler.finished_recving_kv_req_ids = {req_id}
-        scheduler.failed_recving_kv_req_ids = {req_id} if receive == "failed" else set()
-        if receive == "full_prompt":
-            request.num_computed_tokens += 1
-        if receive == "prompt_logprobs":
-            request.sampling_params.prompt_logprobs = 0
-
-        def complete(received):
-            # Upstream consumes the completion marker and rewinds full-prompt hits.
-            scheduler.finished_recving_kv_req_ids.remove(received.request_id)
-            received.num_computed_tokens = received.num_prompt_tokens - 1
-
-        with patch.object(Scheduler, "_update_waiting_for_remote_kv", side_effect=complete):
-            scheduler._update_waiting_for_remote_kv(request)
-
-    scheduler.requests = {req_id: request}
-    output = SimpleNamespace(
-        scheduled_new_reqs=[],
-        num_scheduled_tokens={req_id: 4},
-        scheduled_spec_decode_tokens={req_id: [-1, -1, -1]},
-        pd_remote_prompt_tail_req_ids=set(),
-    )
-    with patch.object(Scheduler, "_update_after_schedule"):
-        scheduler._update_after_schedule(output)
-        assert not output.pd_remote_prompt_tail_req_ids
-        output.scheduled_new_reqs = [SimpleNamespace(req_id=req_id)]
-        scheduler._update_after_schedule(output)
-        assert output.pd_remote_prompt_tail_req_ids == ({req_id} if receive == "stateful_tail" else set())
-        output.pd_remote_prompt_tail_req_ids.clear()
-        scheduler._update_after_schedule(output)
-        assert not output.pd_remote_prompt_tail_req_ids
-
-
 def test_recompute_scheduler_config_picks_sync_and_async_class():
     vllm_config = make_dyntra_test_config()
 

@@ -209,11 +209,10 @@ def test_mxfp4_thirteen_subpages_share_one_gdn_block(monkeypatch):
     assert key[13].data_ptr() - key[0].data_ptr() == layout.region("r0").block_stride == 818688
     assert value.data_ptr() - key.data_ptr() == 16384
     assert k_scale.is_contiguous() and v_scale.is_contiguous()
+    expected = torch.full_like(backing, 0x35)
     for page in (0, 12, 13, 25):
         key[page].fill_(0x12)
         value[page].fill_(0x34)
-    expected = torch.full_like(backing, 0x35)
-    for page in (0, 12, 13, 25):
         start = page * 62976
         expected[start : start + 16384] = 0x12
         expected[start + 16384 : start + 32768] = 0x34
@@ -237,14 +236,11 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
     monkeypatch.setattr(config, "kv_cache_layout", kv_cache_layout, raising=False)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     k, v, ks, vs = caches[main.layer_names[0]]
-    if cache_dtype == "mxfp8":
-        assert k.shape == v.shape == (6, 2, 128, 256)
-        assert ks.shape == (6, 2, 128, 8)
-        assert vs.shape == (6, 2, 2, 512)
-    else:
-        assert k.shape == v.shape == (6, 128, 1, 128)
-        assert ks.shape == (6, 128, 1, 8)
-        assert vs.shape == (6, 2, 1, 512)
+    page = (heads, 128) if kv_cache_layout == "HND" else (128, heads)
+    scale = (heads, 2) if kv_cache_layout == "HND" else (2, heads)
+    assert k.shape == v.shape == (6, *page, 128 if cache_dtype == "mxfp4" else 256)
+    assert ks.shape == (6, *page, 8)
+    assert vs.shape == (6, *scale, 512)
     assert layout.slot_backing_size == all_mxfp.slot_backing_size
     token_axis = 2 if kv_cache_layout == "HND" else 1
     for name in main.layer_names[1:]:

@@ -890,7 +890,7 @@ class TestNPUPlatform(TestBase):
             _validate_eplb_config(vllm_config)
 
     def test_get_recompute_scheduler_cls(self):
-        from importlib import import_module
+        from vllm.utils.import_utils import resolve_obj_by_qualname
 
         from vllm_ascend import platform
 
@@ -933,10 +933,8 @@ class TestNPUPlatform(TestBase):
                     dyntra_lb_enabled=dyntra_lb_enabled,
                     qsa_mxfp4=True,
                 )
-                module, name = qsa_cls.rsplit(".", 1)
-                base_module, base_name = expected_scheduler_cls.rsplit(".", 1)
-                scheduler = getattr(import_module(module), name)
-                base = getattr(import_module(base_module), base_name)
+                scheduler = resolve_obj_by_qualname(qsa_cls)
+                base = resolve_obj_by_qualname(expected_scheduler_cls)
                 self.assertTrue(issubclass(scheduler, base))
                 self.assertIsNot(scheduler.output_cls, base.output_cls)
 
