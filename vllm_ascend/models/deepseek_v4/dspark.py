@@ -16,7 +16,6 @@ import torch
 import torch.nn as nn
 import vllm.envs as envs
 from transformers import PretrainedConfig
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -400,7 +399,6 @@ class DeepseekV4DSparkModel(nn.Module):
         )
 
 
-@support_torch_compile
 class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
     # Extend the target's checkpoint mapping with the DSpark-specific rename,

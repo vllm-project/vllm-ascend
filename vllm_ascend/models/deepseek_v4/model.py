@@ -42,7 +42,6 @@ from torch import nn
 # vLLM #61392 switched DeepseekV4Config to the upstream Transformers class.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -814,7 +813,6 @@ class DeepseekV4DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
-@support_torch_compile
 class DeepseekV4Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
     # vLLM #50514 validates and relays the model's existing PP aux payload.

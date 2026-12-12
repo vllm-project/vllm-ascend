@@ -81,15 +81,6 @@ else:
     MLAPrefillSelectorConfig = None
     AscendConfig = None
 
-# Keep Breakable CUDAGraph opt-in on Ascend. Upstream may auto-enable it
-# for selected architectures when the environment variable is absent.
-value = os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
-logger.info_once(
-    "Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=%s.",
-    value,
-    scope="process",
-)
-
 _CUSTOM_OP_REGISTERED = False
 _MINIMAX_M3_ARCHITECTURES = frozenset(
     {
@@ -1814,8 +1805,6 @@ def _setup_compile_backend(
         compilation_config.splitting_ops.extend(
             [
                 "vllm::mla_forward",
-                "vllm::dsa_forward",
-                "vllm::dsa_v41_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
                 "vllm::step5_sparse_attention_forward",

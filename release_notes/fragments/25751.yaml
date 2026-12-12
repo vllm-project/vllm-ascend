@@ -1,0 +1,18 @@
+pr: 25751
+entries:
+  - category: config
+    text: >-
+      Models on vLLM's Breakable ACLGraph default list now use Breakable ACLGraph
+      on Ascend when `VLLM_USE_BREAKABLE_CUDAGRAPH` is unset.
+      Set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to disable Breakable ACLGraph.
+  - category: breaking
+    text: >-
+      DeepSeek V4 and V4.1, their DSpark draft models, and the DeepSeek V4 MTP
+      draft model no longer support model-level `torch.compile` on Ascend,
+      including when Breakable ACLGraph is explicitly disabled.
+  - category: config
+    text: >-
+      Models compiled on Ascend no longer receive the Q/K-only RMSNorm and RoPE
+      graph fusion. The existing `fuse_qknorm_rope` setting still controls the
+      graph fusion that also includes weightless V RMSNorm on supported hardware.
+      Existing configurations can keep this setting.

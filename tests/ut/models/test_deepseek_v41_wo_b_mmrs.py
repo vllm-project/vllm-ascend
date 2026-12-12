@@ -140,7 +140,7 @@ def test_attention_forward_allocates_sharded_output_buffer(monkeypatch, shard_si
         captured["layer_name"] = layer_name
         output.fill_(1.0)
 
-    monkeypatch.setattr(dsv41_model_module.torch.ops.vllm, "dsa_v41_forward", fake_dsa_v41_forward, raising=False)
+    monkeypatch.setattr(dsv41_model_module, "dsa_v41_forward", fake_dsa_v41_forward)
     hidden_states = torch.randn(num_tokens, 64, dtype=torch.bfloat16)
     positions = torch.arange(num_tokens)
 
