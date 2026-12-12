@@ -74,7 +74,7 @@ on:
         required: false
         type: boolean
         default: false
-        description: "If true, build the isolated (/presmoke) variant of the nightly test image. Only the repositories differ: it consumes and publishes to the '-presmoke' repositories while keeping the standard 'nightly-ci-<branch>-<target>[-openeuler]' tag. It is pushed only to the CI repository (never atlas_inference), the quay.io and swr.cn-north-4 syncs are skipped, and the build is always full-scale (ubuntu and openEuler on amd64 and arm64). Default false keeps the standard nightly behaviour untouched."
+        description: "If true, build the isolated (/presmoke) variant of the nightly test image. Only the repositories differ: it consumes and publishes to the '-presmoke' repositories while keeping the standard 'nightly-ci-<branch>-<target>[-openeuler]' tag. It is pushed only to the CI repository, the quay.io and swr.cn-north-4 syncs are skipped, and the build is always full-scale (ubuntu and openEuler on amd64 and arm64). With publish=true, the unique -cann...-r<run> tag is additionally written to atlas_inference; a later sync-tools mirror run may copy it to swr.cn-north-4. Default false keeps the standard nightly behaviour untouched."
       source_ref:
         required: false
         type: string

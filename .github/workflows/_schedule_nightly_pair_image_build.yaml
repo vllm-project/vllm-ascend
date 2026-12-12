@@ -82,7 +82,7 @@ on:
         required: false
         type: boolean
         default: false
-        description: "If true, build an isolated (/presmoke) pair instead of the standard nightly one. Both layers are derived from this single flag: they are published to the '-presmoke' repositories with the standard tags unchanged, never pushed to atlas_inference and never synced to quay.io. Default false keeps the standard repositories and tags."
+        description: "If true, build an isolated (/presmoke) pair instead of the standard nightly one. Both layers are derived from this single flag: they are published to the '-presmoke' repositories with the standard tags unchanged, not pushed to atlas_inference and not synced to quay.io, except that publish=true adds the unique tag to atlas_inference (a later sync-tools mirror run may copy it to swr.cn-north-4). Default false keeps the standard repositories and tags."
       source_ref:
         required: false
         type: string

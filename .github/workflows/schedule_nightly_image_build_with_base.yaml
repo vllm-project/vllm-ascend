@@ -63,7 +63,7 @@ on:
         default: false
         type: boolean
       isolated_build:
-        description: "If true, publish an isolated build (/presmoke) instead of the standard nightly artifacts. Everything isolation-related is derived from this single flag: both layers are built full-scale (amd64+arm64 for ubuntu and openEuler), the tags are unchanged and only the '-presmoke' CI repositories differ (ascend/vllm-ascend-presmoke, base_image/ascend-ci/vllm-ascend-presmoke), images are never pushed to atlas_inference and never synced to quay.io or swr.cn-north-4. Default false keeps the standard nightly behaviour untouched."
+        description: "If true, publish an isolated build (/presmoke) instead of the standard nightly artifacts. Everything isolation-related is derived from this single flag: both layers are built full-scale (amd64+arm64 for ubuntu and openEuler), the tags are unchanged and only the '-presmoke' CI repositories differ (ascend/vllm-ascend-presmoke, base_image/ascend-ci/vllm-ascend-presmoke), images are not pushed to atlas_inference and not synced to quay.io or swr.cn-north-4, except that publish=true adds the unique -cann...-r<run> tag to atlas_inference (a later sync-tools mirror run may copy that tag to swr.cn-north-4). Default false keeps the standard nightly behaviour untouched."
         required: false
         default: false
         type: boolean
@@ -73,7 +73,7 @@ on:
         default: ''
         type: string
       publish:
-        description: "Only meaningful with isolated_build=true (presmoke). When true, additionally tag the built image in atlas_inference with the unique (-cann...-r<run>) tag so it can be used for green-zone testing. The stable nightly tag is not modified, nothing is synced, and build-info is not collected."
+        description: "Only meaningful with isolated_build=true (presmoke). When true, additionally tag the built image in atlas_inference with the unique (-cann...-r<run>) tag so it can be used for green-zone testing. The stable nightly tag is not modified, no sync is dispatched, and build-info is not collected. Note: sync-tools mirrors tags under atlas_inference/vllm-ascend to swr.cn-north-4, so this unique tag may later be copied there."
         required: false
         default: false
         type: boolean
