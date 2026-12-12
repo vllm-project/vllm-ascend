@@ -1971,6 +1971,32 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_output = nn.functional.pad(attn_output, (0, 0, 0, capacity - attn_output.shape[0]))
         output.copy_(self.o_proj(attn_output)[0][: output.shape[0]])
 
+    def _try_fused_post_sfa_gate(
+        self,
+        attn_output: torch.Tensor,
+        output: torch.Tensor,
+        capacity: int,
+        finish_gate: Callable[[], torch.Tensor],
+    ) -> bool:
+        if not get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            return False
+        post_gate = getattr(torch.ops._C_ascend, "mega_post_sfa_gate", None)
+        finish_gate_raw = getattr(finish_gate, "raw", None)
+        if post_gate is None or finish_gate_raw is None or attn_output.dtype != torch.bfloat16:
+            return False
+
+        o_proj = self.o_proj.custom_op
+        gate, gate_capacity, gate_tp = finish_gate_raw()
+        if gate_tp != o_proj.tp_size:
+            return False
+
+        send_buf = post_gate(
+            attn_output, gate, attn_output.shape[0], gate_tp, o_proj.input_size_per_partition, gate_capacity, capacity
+        )
+        projected, _ = o_proj.apply_from_send_buf(send_buf, capacity)
+        output.copy_(projected[: output.shape[0]])
+        return True
+
     def _forward_dummy(
         self, hidden_states: torch.Tensor, output: torch.Tensor, project_gate, o_capacity: int | None
     ) -> torch.Tensor:
@@ -2332,14 +2358,18 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
-        if gate_hidden_states is not None:
-            assert self.g_proj is not None
-            if finish_gate is not None:
-                gate = finish_gate().flatten(1)[: attn_output.shape[0]]
-            else:
-                gate = self.g_proj(gate_hidden_states.contiguous())[0]
-            flash_attention_gate(attn_output, gate)
         dst = output[:num_input_tokens]
+        if gate_hidden_states is not None:
+            if finish_gate is not None:
+                if o_capacity is not None and self._try_fused_post_sfa_gate(attn_output, dst, o_capacity, finish_gate):
+                    maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
+                    return output
+                gate = finish_gate().flatten(1)[: attn_output.shape[0]]
+                flash_attention_gate(attn_output, gate)
+            else:
+                assert self.g_proj is not None
+                gate = self.g_proj(gate_hidden_states.contiguous())[0]
+                flash_attention_gate(attn_output, gate)
         if o_capacity is not None:
             self._project_finegrained_o(attn_output, dst, o_capacity)
         elif not (
