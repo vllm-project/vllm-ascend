@@ -35,6 +35,7 @@ def _make_wrapper(
     capturing=False,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._use_torch_lora_ops = False
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper.ascend_device_type = device_type
@@ -157,6 +158,40 @@ def test_prefill_calls_sgmv_when_lora_active() -> None:
     wrapper._apply_expand(y, x, weights, 0, 8, True)
     wrapper.sgmv_shrink.assert_called_once()
     wrapper.sgmv_expand_slice.assert_called_once()
+
+
+def test_torch_prefill_uses_existing_token_mapping() -> None:
+    with (
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+        patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=AscendDeviceType.A5),
+    ):
+        wrapper = PunicaWrapperNPU(
+            5,
+            4,
+            torch.device("cpu"),
+            lora_config=SimpleNamespace(max_lora_rank=128, max_loras=2, fully_sharded_loras=False),
+        )
+    wrapper.is_prefill = True
+    # Two adapters, a base-only token, and an unused entry in the backing buffer.
+    wrapper._token_lora_indices.copy_(torch.tensor([1, 1, -1, 0, 99]))
+    wrapper.indices_len[0] = 4
+    wrapper._update_prefill_metadata(wrapper.token_lora_indices)
+    x = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
+    weights = torch.tensor([2.0, 5.0]).reshape(2, 1, 1, 1)
+    expected = torch.tensor([[5.0], [10.0], [0.0], [8.0]])
+    shrink = torch.zeros_like(x)
+    expand = torch.ones_like(x)
+    sliced = torch.ones(4, 3)
+
+    with patch.object(torch, "repeat_interleave", side_effect=AssertionError("unexpected index expansion")):
+        wrapper._apply_shrink(shrink, x, weights, 0.5)
+        wrapper.add_lora_embedding(expand, x, weights, add_inputs=True)
+        wrapper._apply_expand(sliced, x, weights, 1, 1, add_inputs=True)
+
+    torch.testing.assert_close(shrink, expected * 0.5)
+    torch.testing.assert_close(expand, 1 + expected)
+    torch.testing.assert_close(sliced[:, 1:2], 1 + expected)
+    torch.testing.assert_close(sliced[:, (0, 2)], torch.ones(4, 2))
 
 
 def test_prefill_shrink_and_expand_skip_when_no_lora() -> None:

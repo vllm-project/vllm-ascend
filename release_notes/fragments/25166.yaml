@@ -1,0 +1,4 @@
+pr: 25166
+entries:
+  - category: bugfix
+    text: The Ascend PyTorch LoRA fallback now reuses per-token adapter indices during prefill to avoid a stream synchronization that could fail NPU graph capture with CANN error 107027.
