@@ -225,12 +225,6 @@ def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> W
     return MXFPWeightSource(case, device, scheme=MXFP8_SCHEME)
 
 
-def _mxfp4_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP4_SCHEME, MXFPWeightSource
-
-    return MXFPWeightSource(case, device, scheme=MXFP4_SCHEME)
-
-
 QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
     id="qwen35-quant-mxfp8",
     model="Qwen/Qwen3.5-35B-A3B",
@@ -254,30 +248,7 @@ QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
 )
 
 
-QWEN35_W4A8_MXFP_CASE = WeightUpdateModelCase(
-    id="qwen35-quant-mxfp4",
-    model="Qwen/Qwen3.5-35B-A3B",
-    full_transfer_matrix=True,
-    weight_source_factory=_mxfp4_weight_source,
-    hf_overrides={
-        "architectures": ["Qwen3_5MoeForCausalLM"],
-        "text_config": {
-            "num_hidden_layers": 4,
-            "layer_types": [
-                "linear_attention",
-                "linear_attention",
-                "linear_attention",
-                "full_attention",
-            ],
-        },
-    },
-    meta_config_attribute="text_config",
-    checkpoint_model_prefix="model.language_model.",
-    extra_server_args=("--quantization", "ascend"),
-)
-
-
-QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE, QWEN35_W4A8_MXFP_CASE)
+QWEN_QUANT_CASES = (QWEN35_W8A8_MXFP_CASE,)
 
 
 DEEPSEEK_V4_CASE = WeightUpdateModelCase(

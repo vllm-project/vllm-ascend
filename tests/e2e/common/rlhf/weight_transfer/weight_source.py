@@ -15,9 +15,8 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     docstring and ``_dsv41_fetch_header``.
 
 ``MXFPWeightSource``
-    Wraps either source above and re-exports its projections as a low-precision
-    ModelSlim checkpoint.  ``MXQuantScheme`` selects the wire format, so one
-    class serves the W8A8-MXFP8 (FP8) and W4A8-MXFP4 (FP4) lanes.
+    Exports selected random projections as ModelSlim W8A8-MXFP8 weights and
+    E8M0 scales for both the HCCL sender and the startup checkpoint.
 
 ``Step5WeightSource``
     Generates the Step5 VL tensors from the reduced model configuration.
@@ -487,27 +486,12 @@ def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch.float8_e4m3fn)
 
 
-def _mxfp4_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize to FP4, which packs two values into every byte of the input dimension."""
-    import torch_npu
-
-    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch_npu.float4_e2m1fn_x2)
-
-
 @dataclass(frozen=True)
 class MXQuantScheme:
-    """One low-precision (microscaling) weight export a trainer can ship.
-
-    Both schemes pair the weight with one E8M0 scale per ``MX_GROUP_SIZE`` input
-    elements; only the weight's storage differs. W8A8 keeps one FP8 value per
-    element, while W4A8 packs two FP4 values into one byte and therefore halves
-    the checkpoint's input dimension. Everything that depends on the choice
-    (metadata dtypes, checkpoint shapes, quantization op) is derived from here,
-    so a lane cannot mix a W8A8 recipe with W4A8 payload shapes.
-    """
+    """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
 
     name: str
-    """Short identifier for diagnostics, e.g. ``w4a8-mxfp4``."""
+    """Short identifier for diagnostics."""
 
     quant_type: str
     """ModelSlim ``model_quant_type`` the synthetic recipe declares."""
@@ -531,15 +515,6 @@ MXFP8_SCHEME = MXQuantScheme(
 )
 
 
-MXFP4_SCHEME = MXQuantScheme(
-    name="w4a8-mxfp4",
-    quant_type="W4A8_MXFP",
-    weight_dtype=torch.uint8,
-    weight_pack_factor=2,
-    quantize=_mxfp4_dynamic_quant,
-)
-
-
 def write_msmodelslim_quant_config(
     case: WeightUpdateModelCase,
     directory: str | Path,
@@ -548,11 +523,6 @@ def write_msmodelslim_quant_config(
     scheme: MXQuantScheme = MXFP8_SCHEME,
 ) -> Path:
     """Write a synthetic ModelSlim recipe beside a temporary random checkpoint.
-
-    ``scheme`` selects the export format: the recipe declares the scheme's
-    ``model_quant_type`` for the checkpoint as a whole and for every projection
-    weight, so one builder describes both a W8A8-MXFP8 and a W4A8-MXFP4
-    checkpoint.
 
     The source applies hf_overrides before constructing a meta model and
     expanding experts. Reading metadata never materializes random weights.
@@ -590,10 +560,8 @@ def write_msmodelslim_quant_config(
 class MXFPWeightSource(WeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
-    ``scheme`` selects the export format (``MXFP8_SCHEME`` / ``MXFP4_SCHEME``),
-    so one class carries both a W8A8-MXFP8 and a W4A8-MXFP4 lane. Metadata
-    describes the wire representation. The exact same iterator writes the
-    fresh-load checkpoint and supplies HCCL. No rollout quantizer is used.
+    The case selects the export scheme. The same iterator writes the
+    fresh-load checkpoint and supplies the HCCL trainer.
     """
 
     def __init__(
@@ -647,8 +615,6 @@ class MXFPWeightSource(WeightSource):
                 weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
                 groups = math.ceil(tensor.shape[-1] / MX_GROUP_SIZE)
                 shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
-                # FP4 packs two values per byte, so its weight arrives as a
-                # packed tensor that the checkpoint stores as plain uint8.
                 yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
                 yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
 

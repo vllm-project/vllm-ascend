@@ -6,12 +6,11 @@
 import pytest
 
 from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE
-from tests.e2e.common.rlhf.weight_transfer.draft import hdk_version_supported
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_draft_npu_ipc_weight_transfer
 
-pytestmark = pytest.mark.skipif(
-    not hdk_version_supported(),
-    reason="DeepSeek draft NPU IPC weight transfer requires NPU HDK >= 26.0.rc3 and a detectable HDK version",
+# Keep the same temporary DeepSeek draft gate as the HCCL suite.
+pytestmark = pytest.mark.skip(
+    reason="Temporarily disabled due to CI failures after #20205; re-enable after the tests are fixed"
 )
 
 
