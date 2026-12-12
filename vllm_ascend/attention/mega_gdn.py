@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import flashinfer
 import torch
 import torch_npu
 from flashinfer import mega_gdn_prefill
@@ -14,6 +15,8 @@ from vllm.logger import logger
 
 from vllm_ascend.attention.gdn_recoverssm_metadata import MegaPrefillGraphMetadata
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
+
+_VALIDATE_PREFILL_METADATA = getattr(flashinfer, "validate_mega_gdn_prefill_metadata", None)
 
 
 def _nd(tensor):
@@ -75,14 +78,14 @@ def _run_prefill_graph(
     meta,
     prefill: Callable,
 ) -> bool:
-    batch = meta.mega_prefill_graph
+    batch = meta.mega_prefill_graph[hidden_states.shape[0]]
     buffers = batch.buffers
     caches = layer.kv_cache[:2]
     if not hidden_states.is_contiguous() or torch_npu.get_npu_format(hidden_states) != 2:
         return False
-    if any(batch.max_slot >= cache.shape[0] for cache in caches):
+    if any(max(batch.max_slot + 1, buffers.slots.numel()) > cache.shape[0] for cache in caches):
         return False
-    key = (hidden_states.shape[0], meta.num_prefills)
+    key = (hidden_states.shape[0], buffers.slots.numel())
     if not hasattr(layer, "_mega_prefill_graphs"):
         layer._mega_prefill_graphs = {}
     graphs = layer._mega_prefill_graphs
@@ -93,9 +96,14 @@ def _run_prefill_graph(
         # A different outer piecewise graph may own different activations.
         return False
     if not batch.uploaded:
-        buffers.slots.copy_(meta.mega_prefill_pages.slots, non_blocking=True)
-        buffers.starts.copy_(meta.mega_prefill_pages.starts, non_blocking=True)
-        buffers.initial.copy_(meta.prefill_has_initial_state)
+        requests = meta.num_prefills
+        if buffers.slots.numel() > requests:
+            buffers.slots[requests:].fill_(-1)
+            buffers.starts[requests + 1 :].fill_(meta.num_prefill_tokens)
+            buffers.initial[requests:].zero_()
+        buffers.slots[:requests].copy_(meta.mega_prefill_pages.slots, non_blocking=True)
+        buffers.starts[: requests + 1].copy_(meta.mega_prefill_pages.starts, non_blocking=True)
+        buffers.initial[:requests].copy_(meta.prefill_has_initial_state)
         batch.uploaded = True
     if entry is None:
         # Keep the outer split so the per-batch connector callbacks run outside
@@ -109,6 +117,10 @@ def _run_prefill_graph(
     else:
         logger.info_once("Replayed a cached pure Mega GDN Prefill ACL graph.", scope="process")
     entry.graph.replay()
+    if meta.num_prefill_tokens < output.shape[0]:
+        # The native op only defines output for real tokens. Preserve the
+        # generic fallback's zero-filled tail for the next graph segment.
+        output[meta.num_prefill_tokens :].zero_()
     return True
 
 
@@ -156,6 +168,21 @@ def forward_mega_gdn(layer, hidden_states, output=None):
         if token_indices is not None:
             x = x.index_select(0, token_indices)
             initial = initial.index_select(0, pages.request_indices)
+        slots, starts = pages.slots, pages.starts
+        options = {}
+        if _VALIDATE_PREFILL_METADATA is not None and not isinstance(pages, MegaPrefillGraphMetadata):
+            # Include the actual capacity and token count in the batch cache
+            # key. Some groups share metadata across layers with different views.
+            capacity = min(cache[0].shape[0], cache[1].shape[0])
+            key = (id(pages), x.shape[0], capacity, x.device)
+            prepared = meta.mega_prefill_eager_metadata.get(key)
+            if prepared is None:
+                prepared = _VALIDATE_PREFILL_METADATA(
+                    slots, starts, num_tokens=x.shape[0], num_cache_slots=capacity, device=x.device
+                )
+                meta.mega_prefill_eager_metadata[key] = prepared
+            slots, starts = prepared
+            options["validate_request_metadata"] = False
         out = mega_gdn_prefill(
             _nd(x.contiguous()),
             q[0],
@@ -170,15 +197,16 @@ def forward_mega_gdn(layer, hidden_states, output=None):
             o[2],
             cache[0],
             cache[1],
-            pages.slots,
+            slots,
             initial.bool().contiguous(),
-            pages.starts,
+            starts,
             num_k_heads=16,
             num_v_heads=32,
             qkvz_layout="flat",
             eps=layer.layer_norm_epsilon,
             out=target,
             backend="ascendc",
+            **options,
         )
         if token_indices is None:
             return out
@@ -218,7 +246,7 @@ def forward_mega_gdn(layer, hidden_states, output=None):
 
     # Without speculative or ordinary decode rows, the metadata builder keeps
     # prefill tokens in their original order (non_spec_token_indx is None).
-    # Preserve the generic path for indexed/mixed batches and any padding.
+    # Only this ordered path can use the Prefill subgraph.
     if (
         meta.num_prefills > 0
         and meta.num_decodes == 0
@@ -226,11 +254,10 @@ def forward_mega_gdn(layer, hidden_states, output=None):
         and meta.num_decode_tokens == 0
         and meta.num_spec_decode_tokens == 0
         and meta.non_spec_token_indx is None
-        and meta.num_prefill_tokens == hidden_states.shape[0]
     ):
         pages = meta.mega_prefill_pages
         # The caller owns the output consumed by the next graph segment.
-        # Write it directly only when the kernel produces the full ordered batch.
+        # The graph path also clears its padding tail before returning.
         target = None
         if (
             pages is not None
@@ -248,17 +275,25 @@ def forward_mega_gdn(layer, hidden_states, output=None):
         if (
             target is not None
             and not capturing
-            and meta.mega_prefill_graph is not None
+            and hidden_states.shape[0] in meta.mega_prefill_graph
+            and (
+                _VALIDATE_PREFILL_METADATA is not None
+                or (
+                    meta.num_prefill_tokens == hidden_states.shape[0]
+                    and meta.num_prefills == meta.mega_prefill_graph[hidden_states.shape[0]].buffers.slots.numel()
+                )
+            )
             and context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
             and _run_prefill_graph(layer, hidden_states, target, meta, prefill)
         ):
             maybe_save_kv_layer_to_connector(layer.prefix, [])
             return target
-        result = prefill(hidden_states, meta.prefill_has_initial_state, pages, target=target)
-        maybe_save_kv_layer_to_connector(layer.prefix, [])
-        if output is not None and target is None:
-            output[: result.shape[0]].copy_(result)
-        return result
+        if meta.num_prefill_tokens == hidden_states.shape[0]:
+            result = prefill(hidden_states, meta.prefill_has_initial_state, pages, target=target)
+            maybe_save_kv_layer_to_connector(layer.prefix, [])
+            if output is not None and target is None:
+                output[: result.shape[0]].copy_(result)
+            return result
 
     # The builder proves identity token ordering from the CPU request layout.
     # Keep indexed, mixed, padded and non-contiguous batches on the generic path.

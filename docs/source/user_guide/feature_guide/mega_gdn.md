@@ -20,13 +20,17 @@ flat QKVZ, and TP1. Eager execution is supported. In a P/D deployment, the
 validated compiled modes are `PIECEWISE` on P and `FULL_DECODE_ONLY` on D.
 The P custom operator remains a piecewise boundary so the KV connector's
 per-batch callbacks run on the host. With a graph-capable A3 Prefill package,
-set `mega_gdn_prefill_graph_shapes` to a list of exact `[tokens, requests]` pairs
-in additional config, for example `[[128, 1]]`. The list is empty by default
-because each captured shape retains graph resources. Select token counts also
-covered by the worker's Prefill capture sizes. The eligible operator captures
-a subgraph on first use and writes directly to the caller's output buffer.
-Matching batches with the same buffer addresses replay the subgraph. Padded,
-mixed, and unlisted batches use the existing paths. D captures uniform
+set `mega_gdn_prefill_graph_shapes` to a list of `[token capacity, request capacity]`
+pairs in additional config, for example `[[128, 4]]`. The list is empty by
+default because each captured shape retains graph resources. Select token
+capacities covered by the worker's Prefill capture sizes. Eligible pure
+Prefill batches capture a subgraph on first use and write directly to the
+caller's output buffer. Matching batches with the same buffer addresses
+replay the subgraph. With FlashInfer PR29's batch metadata API and padding
+support, a token bucket can serve shorter pure Prefill batches with empty
+request slots. The remaining output rows are cleared before the next graph
+segment. Older FlashInfer wheels require exact token and request counts.
+Mixed or unlisted batches use the existing paths. D captures uniform
 speculative Decode. Internal Prefill checkpoints, other geometries, and other TP sizes are
 outside this integration's supported configuration. A2/A5 and prefix caching
 were excluded from the current serving validation.
@@ -39,7 +43,9 @@ directly. Decode writes convolution history and replay records directly and
 reads the checkpoint. RecoverSSM commits the accepted prefix after verification.
 
 Prefill prepares owned host slot and offset metadata once per attention group.
-It skips null pages and compacts inactive rows. Ordered pure Prefill can write
+It skips null pages and compacts inactive rows. When the wheel exports
+`validate_mega_gdn_prefill_metadata`, eager layers share device metadata
+validated once per batch and cache capacity. Ordered pure Prefill can write
 straight to the caller's output buffer. Other batches keep the indexed
 output path. Decode copies the group page-ID column into a fixed device
 buffer before replay. Layers share that buffer, including zero for padding.

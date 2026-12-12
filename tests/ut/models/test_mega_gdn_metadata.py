@@ -92,11 +92,16 @@ def test_decode_padding_and_mixed_batches_skip_fast_path(case):
     assert not getattr(meta, "mega_decode_tokens_contiguous", False)
 
 
-@pytest.mark.parametrize("variant", ["exact", "padding", "mixed", "null_page", "duplicate_page", "uncaptured"])
-def test_prefill_graph_metadata_requires_exact_pure_batch(monkeypatch, variant):
+@pytest.mark.parametrize(
+    "variant",
+    ["exact", "padding", "token_padding", "request_padding", "mixed", "null_page", "duplicate_page", "uncaptured"],
+)
+def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, variant):
     from vllm_ascend.attention import gdn_recoverssm_metadata as metadata_module
 
-    monkeypatch.setattr(metadata_module, "get_ascend_config", lambda: NS(mega_gdn_prefill_graph_shapes=((8, 2),)))
+    monkeypatch.setattr(
+        metadata_module, "get_ascend_config", lambda: NS(mega_gdn_prefill_graph_shapes=((8, 2), (8, 4)))
+    )
     slots = [7, 3]
     builder = NS(
         spec_state_indices_tensor=torch.empty(2, dtype=torch.int32),
@@ -110,26 +115,38 @@ def test_prefill_graph_metadata_requires_exact_pure_batch(monkeypatch, variant):
         checkpoint=None,
         non_spec_token_indx=None,
         prefill_has_initial_state=torch.zeros(2, dtype=torch.bool),
-        mega_prefill_graph=None,
+        mega_prefill_graph={},
     )
     batch = NS(num_actual_tokens=8, num_reqs=3 if variant == "padding" else 2)
-    if variant == "null_page":
+    if variant == "token_padding":
+        meta.num_prefill_tokens = batch.num_actual_tokens = 7
+    elif variant == "request_padding":
+        meta.num_prefills = batch.num_reqs = 1
+        meta.prefill_has_initial_state = meta.prefill_has_initial_state[:1]
+        slots = [7]
+    elif variant == "null_page":
         slots[1] = 0
     elif variant == "duplicate_page":
         slots[1] = slots[0]
     elif variant == "uncaptured":
-        meta.num_prefill_tokens = batch.num_actual_tokens = 7
-    meta.mega_prefill_pages = prepare_mega_prefill_pages(torch.tensor(slots), torch.tensor([0, 3, 8]))
+        meta.num_prefill_tokens = batch.num_actual_tokens = 9
+    meta.mega_prefill_pages = prepare_mega_prefill_pages(
+        torch.tensor(slots), torch.tensor([0, 3, meta.num_prefill_tokens] if len(slots) == 2 else [0, 8])
+    )
 
-    Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, 2)
+    actual_reqs = 3 if variant == "padding" else batch.num_reqs
+    Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, actual_reqs)
     if variant == "exact":
-        first = meta.mega_prefill_graph
+        first = meta.mega_prefill_graph[8]
+        meta.mega_prefill_graph.clear()
         assert first.max_slot == 7
         assert first.uploaded is False
         meta.mega_prefill_pages = prepare_mega_prefill_pages(torch.tensor([5, 9]), torch.tensor([0, 4, 8]))
         Builder._prepare_mega_prefill_graph_metadata(builder, meta, batch, 2)
-        assert meta.mega_prefill_graph.max_slot == 9
-        assert meta.mega_prefill_graph.buffers is first.buffers
+        assert meta.mega_prefill_graph[8].max_slot == 9
+        assert meta.mega_prefill_graph[8].buffers is first.buffers
+    elif variant in {"token_padding", "request_padding"}:
+        assert meta.mega_prefill_graph[8].buffers.slots.numel() == 2
     else:
-        assert meta.mega_prefill_graph is None
+        assert not meta.mega_prefill_graph
         assert not builder._mega_prefill_graph_buffers

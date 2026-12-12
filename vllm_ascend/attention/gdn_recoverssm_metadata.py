@@ -101,8 +101,11 @@ class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
     mega_decode_page_ids: torch.Tensor | None = None
     mega_decode_tokens_contiguous: bool = False
     mega_prefill_pages: MegaPrefillPages | None = None
-    mega_prefill_graph: MegaPrefillGraphBatch | None = None
+    mega_prefill_graph: dict[int, MegaPrefillGraphBatch] = field(default_factory=dict)
     mega_non_spec_decode_pages: MegaPrefillPages | None = None
+    mega_prefill_eager_metadata: dict[tuple[int, int, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
     recoverssm_commit: AscendGDNRecoverSSMCommitMetadata | None = None
     recoverssm_context: GDNRecoverSSMCommitContext | None = field(
         default=None,
@@ -246,7 +249,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if get_ascend_config().enable_mega_gdn:
             self._prepare_mega_prefill_host_metadata(result_meta, m)
             if not self._capturing:
-                self._prepare_mega_prefill_graph_metadata(result_meta, common_attn_metadata, num_actual_reqs)
+                self._prepare_mega_prefill_graph_metadata(result_meta, m, num_actual_reqs)
             self._prepare_mega_decode_pages(result_meta)
             if not self._capturing:
                 self._mark_mega_decode_contiguous(result_meta, m)
@@ -276,7 +279,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     def _prepare_mega_prefill_graph_metadata(self, meta, common, num_actual_reqs) -> None:
         shapes = get_ascend_config().mega_gdn_prefill_graph_shapes
         tokens, requests = meta.num_prefill_tokens, meta.num_prefills
-        if requests <= 0 or not any((tokens, requests) == tuple(shape) for shape in shapes):
+        if not shapes or requests <= 0:
             return
         if (
             meta.num_decodes
@@ -284,8 +287,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             or meta.checkpoint is not None
             or meta.non_spec_token_indx is not None
             or tokens != common.num_actual_tokens
-            or requests != common.num_reqs
-            or (num_actual_reqs is not None and num_actual_reqs != requests)
+            or requests != (common.num_reqs if num_actual_reqs is None else num_actual_reqs)
         ):
             return
         pages = meta.mega_prefill_pages
@@ -303,15 +305,26 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             or initial.numel() != requests
         ):
             return
-        key = (tokens, requests)
-        if key not in self._mega_prefill_graph_buffers:
-            device = self.spec_state_indices_tensor.device
-            self._mega_prefill_graph_buffers[key] = MegaPrefillGraphMetadata(
-                torch.empty_like(pages.slots, device=device),
-                torch.empty_like(pages.starts, device=device),
-                torch.empty(requests, dtype=torch.bool, device=device),
+        # Only the configured (token capacity, request capacity) pairs can
+        # allocate persistent graph storage. Use the smallest matching request
+        # capacity for each token bucket.
+        device = self.spec_state_indices_tensor.device
+        max_slot = max(slots)
+        for token_capacity, request_capacity in sorted(shapes):
+            if token_capacity < tokens or not requests <= request_capacity <= token_capacity:
+                continue
+            if token_capacity in meta.mega_prefill_graph:
+                continue
+            key = (token_capacity, request_capacity)
+            if key not in self._mega_prefill_graph_buffers:
+                self._mega_prefill_graph_buffers[key] = MegaPrefillGraphMetadata(
+                    torch.empty(request_capacity, dtype=torch.int32, device=device),
+                    torch.empty(request_capacity + 1, dtype=torch.int32, device=device),
+                    torch.empty(request_capacity, dtype=torch.bool, device=device),
+                )
+            meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(
+                self._mega_prefill_graph_buffers[key], max_slot
             )
-        meta.mega_prefill_graph = MegaPrefillGraphBatch(self._mega_prefill_graph_buffers[key], max(slots))
 
     @staticmethod
     def _mark_mega_decode_contiguous(meta, common_attn_metadata) -> None:
