@@ -916,6 +916,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.worker import worker as worker_module
 
     resolved = []
 
@@ -928,6 +929,9 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
             supports_kv_cache_grouping=supports_kv_cache_grouping(model_class),
             architectures=[model_class.__name__],
             hf_config=SimpleNamespace(model_type="hy_v4_flash"),
+            hf_text_config=SimpleNamespace(
+                model_type="hy_v4_flash" if model_class is AscendHYV4FlashForCausalLM else "hy_v4_flash_vl"
+            ),
             registry=SimpleNamespace(resolve_model_cls=resolve),
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -968,6 +972,21 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert descriptor.offset == 0
         assert descriptor.block_stride == full.page_size_bytes
         assert descriptor.layer_stride == 2 * full.page_size_bytes
+
+    # Seven groups overlay six physical layer slots; do not divide their shared
+    # budget by seven. A runner without shared backing must keep the safe scale.
+    worker = SimpleNamespace(
+        vllm_config=runtime,
+        model_config=runtime.model_config,
+        get_kv_cache_layer_configs=lambda: configs,
+    )
+    budget = 70 * 6 * full.page_size_bytes
+    for shared_backing, expected in ((True, budget), (False, budget // 7)):
+        worker.model_runner = SimpleNamespace(
+            supports_standardized_shared_kv_backing=shared_backing, use_sparse=False, use_compress=False
+        )
+        with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
+            assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
 
 
 def test_flash_backend_uses_public_full_graph_replay():
