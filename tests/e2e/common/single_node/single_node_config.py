@@ -181,6 +181,14 @@ class SingleNodeConfigLoader:
             if not isinstance(case["name"], str) or not case["name"].strip():
                 raise ValueError("test case field 'name' must be a non-empty string")
 
+            if "prefix_cache_pair" in (case.get("test_content") or []):
+                if mode != "openai" or case.get("kv_pool"):
+                    raise ValueError("prefix_cache_pair requires a single OpenAI service with local cache only")
+                if case["test_content"] != ["prefix_cache_pair"] or case.get("benchmarks"):
+                    raise ValueError("prefix_cache_pair uses a dedicated paired case")
+            elif "apc_performance_args" in case:
+                raise ValueError("apc_performance_args requires prefix_cache_pair")
+
             if mode == "pd":
                 cmds = case["pd_server_cmds"]
                 if not isinstance(cmds, list) or not cmds:

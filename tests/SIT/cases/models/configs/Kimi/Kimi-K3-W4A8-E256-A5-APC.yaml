@@ -1,0 +1,80 @@
+test_cases:
+- name: Kimi-K3-W4A8-E256-A5-APC
+  model: /root/.cache/modelscope/hub/models/CuiZ2007/Kimi-K3-w4a8-mxfp-QuaRot-experts256
+  envs:
+    SERVER_PORT: "8080"
+    HCCL_BUFFSIZE: '800'
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    OMP_NUM_THREADS: '1'
+    VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+  server_cmd:
+  - --host
+  - 0.0.0.0
+  - --trust-remote-code
+  - --tokenizer-mode
+  - kimi_k3
+  - --quantization
+  - ascend
+  - --generation-config
+  - vllm
+  - --reasoning-parser
+  - kimi_k3
+  - --tensor-parallel-size
+  - '8'
+  - --enable-expert-parallel
+  - --dtype
+  - bfloat16
+  - --enforce-eager
+  - --max-model-len
+  - '4096'
+  - --max-num-seqs
+  - '100'
+  - --max-num-batched-tokens
+  - '2048'
+  - --enable-chunked-prefill
+  - --gpu-memory-utilization
+  - '0.85'
+  - --mm-processor-cache-gb
+  - '0'
+  - --limit-mm-per-prompt
+  - '{"vision_chunk":0}'
+  - --additional-config
+  - '{"enable_flashcomm1":true}'
+  - --seed
+  - '42'
+  - --port
+  - $SERVER_PORT
+  - --default-chat-template-kwargs
+  - '{"thinking_effort":"low"}'
+  test_content: [prefix_cache_pair]
+  apc_performance_args:
+    mode: gate
+    input_tokens: 3072
+    prefix_tokens: 2304
+    output_tokens: 128
+    concurrency: 4
+    request_count: 128
+    # Calibrated on three paired 950DT TP8 runs with alternating APC startup order.
+    thresholds:
+      off_cold:
+        ttft_p90_ms_max: 2220
+        tpot_p90_ms_max: 418
+        output_tps_min: 9.35
+      off_hot:
+        ttft_p90_ms_max: 2140
+        tpot_p90_ms_max: 420
+        output_tps_min: 9.35
+      on_cold:
+        ttft_p90_ms_max: 2510
+        tpot_p90_ms_max: 401
+        output_tps_min: 9.67
+      on_hot:
+        ttft_p90_ms_max: 1470
+        tpot_p90_ms_max: 399
+        output_tps_min: 9.90
+        local_hit_ratio_min: 0.75
+      hot_ttft_on_off_ratio_max: 0.72
+      cold_ttft_on_off_ratio_max: 1.20
+      cold_tpot_on_off_ratio_max: 1.04
+      cold_output_tps_on_off_ratio_min: 0.95

@@ -1,0 +1,6 @@
+test_name: Kimi-K3-W4A8-E256-A3-PD-APC-Functional
+dp_load_balancing: external
+num_nodes: 2
+pd_apc:
+  base_config: Kimi-K3-W4A8-E256-A3-PD-Accu-First100.yaml
+  scenario: chunked-prefill
