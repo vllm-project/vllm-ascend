@@ -5,3 +5,6 @@ entries:
       Kimi K3.1 Pro on Ascend A3 and A5 now computes the attention residual
       mixture only once per selected target layer in each DFlash2 decoding step.
       This applies automatically to draft checkpoints with `aux_hidden_stream="attn_res"`.
+      For unquantized BF16 DFlash2 MLA drafts with dense ND weights, ordinary
+      context KV writes also skip the unused query projection. PROLOG_V3
+      continues to use the full projection.

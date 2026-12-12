@@ -543,6 +543,8 @@ def store_mla_draft_context_kv(
     cos: torch.Tensor,
     sin: torch.Tensor,
     slot_mapping: torch.Tensor | list[torch.Tensor | None] | tuple[torch.Tensor | None, ...] | None,
+    *,
+    project_kv_only: bool = False,
 ) -> None:
     """Project draft context during profiling and write the selected layers once KV cache is bound."""
     for layer_idx, layer in enumerate(layers):
@@ -564,8 +566,14 @@ def store_mla_draft_context_kv(
                 continue
 
         assert attn.fused_qkv_a_proj is not None and attn.q_lora_rank is not None
-        qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
-        kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
+        if project_kv_only and slots is not None and context_states.dtype == torch.bfloat16:
+            # Ordinary context writes consume only the KV rows. Slice the live
+            # weight so reloading it also updates the context projection.
+            kv_weight = attn.fused_qkv_a_proj.weight[attn.q_lora_rank :]
+            kv_no_split = torch.ops.vllm.unquantized_gemm(context_states, kv_weight, None)
+        else:
+            qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
+            kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
         if slots is not None:
             attn.impl.exec_kv_prefill(kv_no_split, cos, sin, cache, slots, return_bf16_kv=False)
 

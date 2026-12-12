@@ -27,6 +27,7 @@ from vllm.model_executor.models.qwen3_dflash2 import (
     dflash2_grouped_conv,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
@@ -34,13 +35,14 @@ from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
+from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import get_rotation_path, is_internal_npu_format
 
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
@@ -366,10 +368,37 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
         self._init_convs(vllm_config, config, quant_config, prefix)
 
 
+def _can_project_context_kv_only(attn: AscendKimiMLAAttention) -> bool:
+    """Check the loaded, unsharded [Q, KV] layout before graph capture."""
+    if attn.q_lora_rank is None or attn.use_output_gate:
+        return False
+    proj = attn.fused_qkv_a_proj
+    sizes = [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim]
+    return (
+        type(proj) is AscendMergedColumnParallelLinear
+        and type(proj.quant_method) is AscendUnquantizedLinearMethod
+        and proj.custom_op is None
+        and proj.tp_size == 1
+        and not proj.gather_output
+        and proj.bias is None
+        and proj.output_sizes == sizes
+        and proj.weight.shape == (sum(sizes), attn.hidden_size)
+        and proj.weight.dtype == torch.bfloat16
+        and proj.weight.is_contiguous()
+        and not is_internal_npu_format(proj.weight)
+        and not proj._forward_hooks
+        and not proj._forward_pre_hooks
+        and "forward" not in vars(proj)
+        and "apply" not in vars(proj.quant_method)
+        and proj._compiled_call_impl is None
+    )
+
+
 class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
     """DFlash2 draft model whose decoder layers use MLA draft attention."""
 
     decoder_layer_cls = DFlash2Qwen3MLADecoderLayer
+    _project_kv_only = False
 
     hf_to_vllm_mapper = replace(
         DFlashQwen3Model.hf_to_vllm_mapper,
@@ -406,7 +435,14 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
-        store_mla_draft_context_kv(self.layers, self.hidden_norm(context_states), cos, sin, context_slot_mapping)
+        store_mla_draft_context_kv(
+            self.layers,
+            self.hidden_norm(context_states),
+            cos,
+            sin,
+            context_slot_mapping,
+            project_kv_only=self._project_kv_only,
+        )
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
@@ -444,11 +480,20 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
-        if get_rotation_path(vllm_config) is None:
-            return
-        if not hasattr(self.model, "fc"):
-            raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        align_draft_weights(self, self.model.fc, vllm_config)
+        if get_rotation_path(vllm_config) is not None:
+            if not hasattr(self.model, "fc"):
+                raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
+            align_draft_weights(self, self.model.fc, vllm_config)
+        if isinstance(self.model, DFlash2Qwen3MLAModel):
+            self.model._project_kv_only = (
+                vllm_config.model_config.hf_config.model_type == "kimi_k31"
+                and self.model.quant_config is None
+                and vllm_config.lora_config is None
+                and isinstance(get_offloader(), NoopOffloader)
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+                and all(_can_project_context_kv_only(layer.self_attn) for layer in self.model.layers)
+            )
 
     def compute_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if not isinstance(self.lm_head.quant_method, UnquantizedEmbeddingMethod):
