@@ -65,16 +65,17 @@ def async_scheduling_seq_lens_update_handler(original_func, runner, *args, **kwa
     return result
 
 
-def async_scheduling_d2h_sync_handler(original_func, runner):
+def async_scheduling_d2h_sync_handler(original_func, runner, *args, **kwargs):
     """Wall clock of the blocking D2H wait in ``_update_seq_lens_cpu``.
 
     The synchronization must happen even when the metric is off, so the
     original method is always called; only the clock sampling and the
-    recording are gated on the active level.
+    recording are gated on the active level. ``*args``/``**kwargs`` keep the
+    hook mounted when the wrapped method gains parameters.
     """
     if not metric_enabled(_D2H_SYNC_SPEC):
-        return original_func(runner)
-    result, elapsed_ms = invoke_original(original_func, (runner,), {})
+        return original_func(runner, *args, **kwargs)
+    result, elapsed_ms = invoke_original(original_func, (runner, *args), kwargs)
     record_observation(
         _recorders,
         _KEY,
