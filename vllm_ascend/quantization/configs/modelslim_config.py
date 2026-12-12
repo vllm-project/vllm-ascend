@@ -385,6 +385,15 @@ def _resolve_fused_packed_shard_keys(
     gate_up_key = _find_quant_description_key(quant_description, f"{prefix}.gate_up_proj")
     down_key = _find_quant_description_key(quant_description, f"{prefix}.down_proj")
     if gate_up_key is None or down_key is None:
+        # Muse Spark stores the stacked expert tensors under the names of the
+        # fused linears they feed, ``w13_weight`` and ``w2_weight``, and a
+        # ModelSlim description of such a checkpoint carries those names
+        # verbatim. Tried second so a description written with the logical
+        # module names still wins, and both keys have to come from the same
+        # naming or the pair is not describing one layer.
+        gate_up_key = _find_quant_description_key(quant_description, f"{prefix}.w13_weight")
+        down_key = _find_quant_description_key(quant_description, f"{prefix}.w2_weight")
+    if gate_up_key is None or down_key is None:
         return None
     return [gate_up_key, down_key]
 
