@@ -40,7 +40,7 @@ def test_context_is_reused_only_while_all_layer_buffers_remain_bound(monkeypatch
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config(pcp_size):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, tensor_parallel_size=2),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
@@ -59,12 +59,17 @@ def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config
     assert builder.pcp_rank == (1 if pcp_size > 1 else 0)
     assert builder._pcp_restore_idx.numel() == 16 * pcp_size
     assert builder._pcp_local_idx.numel() == 16
+    assert builder.head_parallel_size == 2 * pcp_size
 
 
 def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     builder = object.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
     builder.pcp_size = 2
     builder.pcp_rank = 0
+    builder.head_parallel_size = 4
+    builder._pcp_scatter_idx = torch.zeros(8, dtype=torch.long)
+    builder._pcp_scatter_mask = torch.zeros(8, dtype=torch.bool)
+    builder._pcp_logical_idx = torch.arange(8, dtype=torch.long)
     builder._pcp_restore_idx = torch.zeros(8, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(8, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(4, dtype=torch.long)
@@ -86,6 +91,8 @@ def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     assert result.pcp_restore_mask.tolist() == [True, True, True, False]
     assert result.pcp_local_idx.tolist() == [0, 2]
     assert result.pcp_local_mask.tolist() == [True, True]
+    assert result.pcp_scatter_idx.tolist() == [0, 2, 1, 0]
+    assert result.pcp_scatter_mask.tolist() == [True, True, True, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
