@@ -44,11 +44,10 @@ the minimum of the row count, the platform AIV count and this budget. The
 `[384, 4608]` and `[384, 12]` input pair selects a BS12 tiling key for either
 compact or padded beta rows. Other supported shapes use the generic tiling
 keys. The A3 kernel binds its input and output queues to the same UB tile.
-Atlas A3 also accepts six logical beta columns in compact rows or in a view
-with stride `(16, 1)`.
+The KDA caller uses `torch.cat` when beta has fewer than 12 logical columns.
 
 ## Validation
 
-The [single-card test](../../../tests/e2e/nightly/single_node/ops/singlecard_ops/test_fast_concat_qkv_beta.py)
-covers bitwise agreement with `torch.cat`, empty inputs, wide rows, and rejected
-inputs and ACL Graph replay. The Decode BS12 benchmark uses `N=384`, `Q=4608`, and `B=12`.
+Single-card validation covered bitwise agreement with `torch.cat`, empty inputs,
+wide rows, rejected inputs, and ACL Graph replay. The Decode BS12 benchmark used
+`N=384`, `Q=4608`, and `B=12`.

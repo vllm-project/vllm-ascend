@@ -20,9 +20,9 @@ inline int64_t GetFastConcatBetaWidth(const gert::Shape& qkv, const gert::Shape&
         b = beta.GetDim(1);
     } else if (beta.GetDimNum() == 1 && rows > 0) {
         b = beta.GetDim(0) - (rows - 1) * 16;
-        if (b != 6 && b != 12) {
+        if (b != 12) {
             return 0;
         }
     }
-    return (b == 6 || b >= 12) && b % 2 == 0 && b <= 7680 - q ? b : 0;
+    return b >= 12 && b % 2 == 0 && b <= 7680 - q ? b : 0;
 }

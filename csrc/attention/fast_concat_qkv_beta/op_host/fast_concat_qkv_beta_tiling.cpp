@@ -27,13 +27,6 @@ static ge::graphStatus TilingFastConcatQkvBeta(gert::TilingContext* context) {
         return ge::GRAPH_FAILED;
     }
     auto platform = platform_ascendc::PlatformAscendC(platformInfo);
-    if (betaWidth == 6) {
-        const auto socVersion = platform.GetSocVersion();
-        if (socVersion != platform_ascendc::SocVersion::ASCEND910_93 &&
-            socVersion != platform_ascendc::SocVersion::ASCEND910B) {
-            return ge::GRAPH_FAILED;
-        }
-    }
     const int32_t rows = static_cast<int32_t>(qkvShape.GetDim(0));
     if (rows == 0) {
         return ge::GRAPH_FAILED;
