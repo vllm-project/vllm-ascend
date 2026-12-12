@@ -67,6 +67,31 @@ def test_ihc_tail_cpu_preserves_fallback():
     assert not pre._can_fuse_decode_tail(torch.empty(6, 4, 3072, dtype=torch.bfloat16))
 
 
+@pytest.mark.parametrize("case", ["eligible", "prefill", "imprecise", "padding", "strided", "fp32"])
+def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkeypatch, case):
+    class NpuTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("npu:0")
+
+    pre = object.__new__(ihc.FlashHCPreLayer)
+    pre.fuse_decode_tail, pre.sequence_parallel_input, pre.hc_mult = True, False, 4
+    x = torch.empty(
+        6, 4, 6144 if case == "strided" else 3072, dtype=torch.float32 if case == "fp32" else torch.bfloat16
+    ).as_subclass(NpuTensor)
+    if case == "strided":
+        x = x[:, :, ::2]
+    batch = SimpleNamespace(
+        prefill_reqs=(case == "prefill",),
+        precise_decode_reqs=(case != "imprecise",),
+        query_start_loc=(0, 5 if case == "padding" else 6),
+    )
+    monkeypatch.setattr(ihc, "HAS_TRITON", True)
+    monkeypatch.setattr(ihc, "is_950", lambda: True)
+    monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
+    assert pre._can_fuse_decode_tail(x) == (case == "eligible")
+
+
 def test_disabled_ihc_needs_no_pre_layer():
     wrapper = object.__new__(ihc.FlashHCLayer)
     wrapper.enable_ihc = False

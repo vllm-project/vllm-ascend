@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Additional target embedding and eager-prefill RoPE launches."""
 
+import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.hy_v4_flash.rope import has_prefill_rope_row, prefill_rope_position
@@ -60,7 +61,8 @@ def _prepare_hy4_rope_positions(
             tl.store(positions + dim * STRIDE + first + lane, pos, mask)
 
 
-def prepare_target_embeddings(ids, weight, output):
+def prepare_target_embeddings(ids: torch.Tensor, weight: torch.Tensor, output: torch.Tensor) -> None:
+    """Fill active output rows; strides and output padding belong to the caller."""
     if ids.numel():
         _target_embedding_prepare_kernel[(ids.numel(), triton.cdiv(output.shape[1], 256))](
             ids,
@@ -75,8 +77,17 @@ def prepare_target_embeddings(ids, weight, output):
 
 
 def prepare_prefill_positions(
-    positions, table, deltas, linear, mapping, starts, prefill_lens, input_positions, row_size
-):
+    positions: torch.Tensor,
+    table: torch.Tensor,
+    deltas: torch.Tensor,
+    linear: torch.Tensor,
+    mapping: torch.Tensor,
+    starts: torch.Tensor,
+    prefill_lens: torch.Tensor,
+    input_positions: torch.Tensor,
+    row_size: int,
+) -> None:
+    """Write only scheduled three-axis positions, retaining executor-owned buffers."""
     _prepare_hy4_rope_positions[(mapping.shape[0],)](
         positions,
         table,

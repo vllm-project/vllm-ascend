@@ -15,32 +15,20 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _FUSED_PRE_CHANNELS as _FUSED_PRE_CHANNELS
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _FUSED_PRE_GATE_BLOCK as _FUSED_PRE_GATE_BLOCK
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _FUSED_PRE_HIDDEN_SIZE as _FUSED_PRE_HIDDEN_SIZE
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _FUSED_PRE_WEIGHT_BLOCK as _FUSED_PRE_WEIGHT_BLOCK
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _PRECISE_MEAN_TILE_ROWS as _PRECISE_MEAN_TILE_ROWS
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _decode_mean_workers as _decode_mean_workers
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _hy4_first_ihc_post as _hy4_first_ihc_post
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _hy4_first_ihc_pre as _hy4_first_ihc_pre
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _ihc_post_kernel as _ihc_post_kernel
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _ihc_pre_gate_logits_kernel as _ihc_pre_gate_logits_kernel
 from vllm_ascend.ops.triton.hy_v4_flash.ihc import (
-    _ihc_pre_weighted_channels_kernel as _ihc_pre_weighted_channels_kernel,
+    DECODE_CHANNELS,
+    DECODE_HIDDEN_SIZE,
+    decode_mean_workers,
+    first_ihc_post,
+    first_ihc_pre,
+    fused_ihc_post,
+    fused_ihc_pre_tail,
+    precise_row_mean,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import _parallel_precise_mean as _parallel_precise_mean
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import first_ihc_post as first_ihc_post
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import first_ihc_pre as first_ihc_pre
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import fused_ihc_post as fused_ihc_post
-from vllm_ascend.ops.triton.hy_v4_flash.ihc import fused_ihc_pre_tail as fused_ihc_pre_tail
 
 from .attention_backend import get_flash_attention_metadata
 
 logger = init_logger_ascend(__name__)
-
-# CANN 9.3 ReduceMean on contiguous FP32 width 12288 changes reduction
-# order with the number of outer rows. These tile sizes reproduce one row
-# bit for bit on 950DT. Any request count can be composed from them.
 
 
 def _inverse_rms(
@@ -81,7 +69,7 @@ def _inverse_rms(
         ]
         if len(precise_rows) >= 6:
             logger.info_once("HYV4 Decode runs precise iHC row means on parallel NPU streams")
-            means = _parallel_precise_mean(squares, default, precise_rows, mean_workers)
+            means = precise_row_mean(squares, default, precise_rows, mean_workers)
             return (means + eps).rsqrt()
 
     means = []
@@ -123,28 +111,13 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             or x.dtype != torch.bfloat16
             or x.ndim != 3
             or not x.is_contiguous()
-            or x.shape[1:] != (_FUSED_PRE_CHANNELS, _FUSED_PRE_HIDDEN_SIZE)
+            or x.shape[1:] != (DECODE_CHANNELS, DECODE_HIDDEN_SIZE)
             or x.shape[0] == 0
-            or self.hc_mult != _FUSED_PRE_CHANNELS
+            or self.hc_mult != DECODE_CHANNELS
         ):
             return False
-        weight, scales, bias = self.hc_fn.weight, self.hc_scale, self.hc_base
-        if (
-            weight.shape != (2 * _FUSED_PRE_CHANNELS, _FUSED_PRE_CHANNELS * _FUSED_PRE_HIDDEN_SIZE)
-            or scales.shape != (2,)
-            or bias.shape != (2 * _FUSED_PRE_CHANNELS,)
-            or weight.dtype != scales.dtype
-            or scales.dtype != bias.dtype
-            or bias.dtype != torch.float32
-            or weight.device != x.device
-            or scales.device != x.device
-            or bias.device != x.device
-            or not weight.is_contiguous()
-            or not scales.is_contiguous()
-            or not bias.is_contiguous()
-            or getattr(self.hc_fn, "bias", None) is not None
-        ):
-            return False
+        # HYV4HCPreLayer owns FP32, bias-free gate parameters with these
+        # dimensions. Their construction contract need not be rechecked per step.
         batch = get_flash_attention_metadata(self.metadata_layer_name)
         return (
             is_decode_batch(batch)
@@ -414,10 +387,10 @@ class FlashHCLayer(HYV4HCLayer):
         if not self.enable_ihc:
             return
         self.hc_pre.fuse_decode_tail = True
-        if self.enable_ihc and is_950():
+        if is_950():
             self.fuse_decode_post = True
             self.cann_post_op = getattr(torch_npu, "npu_mhc_post", None)
-            self.hc_pre.inverse_rms_workers = _decode_mean_workers(torch.npu.current_device())
+            self.hc_pre.inverse_rms_workers = decode_mean_workers(torch.npu.current_device())
 
     def post(self, output_with_bias, residual, post_gates):
         if self.enable_ihc and residual.ndim == 2 and residual.shape[0] in self.hc_pre.broadcast_gate_buffers:

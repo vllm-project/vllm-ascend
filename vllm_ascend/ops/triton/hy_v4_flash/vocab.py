@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Rank-local token indices for eager HY4 vocabulary lookup."""
+
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.triton_utils import tl, triton
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbeddingShardIndices
 
 
 @triton.jit
@@ -44,7 +51,10 @@ def _hy4_vocab_indices(
         tl.store(padding + row, ~valid, row < rows)
 
 
-def vocab_indices(tokens, shard, *, padding_index=None):
+def vocab_indices(
+    tokens: torch.Tensor, shard: "VocabParallelEmbeddingShardIndices", *, padding_index: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Produce local indices plus a mask, or indices into a padded zero row."""
     rows = tokens.numel()
     write_mask = padding_index is None
     indices = torch.empty_like(tokens, dtype=torch.int64 if write_mask else torch.int32)

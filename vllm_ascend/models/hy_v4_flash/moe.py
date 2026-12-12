@@ -16,8 +16,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import is_decode_batch, is_prefill_batch
-from vllm_ascend.ops.triton.hy_v4_flash.moe import _mask_local_experts as _mask_local_experts
-from vllm_ascend.ops.triton.hy_v4_flash.moe import mask_local_experts as mask_local_experts
+from vllm_ascend.ops.triton.hy_v4_flash.moe import mask_local_experts
 
 from .attention_backend import get_flash_attention_metadata
 from .config import uses_eager_prefill_fusions, uses_prefill_ops

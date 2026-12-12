@@ -1,28 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""HY4 iHC gates/residuals and precision-preserving decode row reductions."""
+
 from functools import cache
 
 import torch
+import torch_npu
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _hy4_first_ihc_pre(
     embedding,
     token_ids,
     gates,
     reduced,
     post,
-    TOKENS: tl.constexpr,
+    tokens,
     VOCAB_SIZE: tl.constexpr,
     WIDTH: tl.constexpr,
     CHANNELS: tl.constexpr,
     TILE: tl.constexpr,
     ROWS: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
 ):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     col = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    row_live = row < TOKENS
+    row_live = row < tokens if HAS_TAIL else tl.full((ROWS,), True, tl.int1)
     live = row_live[:, None] & (col[None, :] < WIDTH)
     offset = row[:, None] * WIDTH + col[None, :]
     token = tl.load(token_ids + row, row_live, other=VOCAB_SIZE)
@@ -39,34 +43,39 @@ def _hy4_first_ihc_pre(
     tl.store(reduced + offset, mixed, live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _hy4_first_ihc_post(
     hidden,
     embedding,
     post,
     output,
-    TOKENS: tl.constexpr,
+    tokens,
     WIDTH: tl.constexpr,
     CHANNELS: tl.constexpr,
     HIDDEN_ROW_STRIDE: tl.constexpr,
     HIDDEN_COL_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
     ROWS: tl.constexpr,
+    HAS_TAIL: tl.constexpr,
 ):
     row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
     col = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    live = (row[:, None] < TOKENS) & (col[None, :] < WIDTH)
+    row_live = row < tokens if HAS_TAIL else tl.full((ROWS,), True, tl.int1)
+    live = row_live[:, None] & (col[None, :] < WIDTH)
     offset = row[:, None] * WIDTH + col[None, :]
     hidden_offset = row[:, None] * HIDDEN_ROW_STRIDE + col[None, :] * HIDDEN_COL_STRIDE
     x = tl.load(hidden + hidden_offset, live, 0).to(tl.float32)
     residual = tl.load(embedding + offset, live, 0).to(tl.float32)
     for channel in tl.static_range(CHANNELS):
-        gate = tl.load(post + row * CHANNELS + channel, row < TOKENS, 0)
+        gate = tl.load(post + row * CHANNELS + channel, row_live, 0)
         dst = (row[:, None] * CHANNELS + channel) * WIDTH + col[None, :]
         tl.store(output + dst, residual + x * gate[:, None], live)
 
 
-def first_ihc_pre(embedding, token_ids, gates):
+def first_ihc_pre(
+    embedding: torch.Tensor, token_ids: torch.Tensor, gates: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read prepacked gates for contiguous [tokens, width] embeddings."""
     tokens, width = embedding.shape
     channels = gates.shape[1] // 2
     reduced = torch.empty_like(embedding)
@@ -84,13 +93,15 @@ def first_ihc_pre(embedding, token_ids, gates):
         channels,
         tile,
         rows,
+        tokens % rows != 0,
         num_warps=1,
         enable_fp_fusion=False,
     )
     return reduced, post
 
 
-def first_ihc_post(hidden, embedding, post):
+def first_ihc_post(hidden: torch.Tensor, embedding: torch.Tensor, post: torch.Tensor) -> torch.Tensor:
+    """Broadcast a strided [tokens, width] residual into the iHC channels."""
     tokens, width = embedding.shape
     channels = post.shape[1]
     output = torch.empty((tokens, channels, width), dtype=hidden.dtype, device=embedding.device)
@@ -107,17 +118,21 @@ def first_ihc_post(hidden, embedding, post):
         hidden.stride(1),
         tile,
         rows,
+        tokens % rows != 0,
         num_warps=1,
         enable_fp_fusion=False,
     )
     return output
 
 
+# CANN 9.3 FP32 width-12288 means use the single-row reduction order at
+# these outer-row tile sizes. Decompose precise request spans without changing
+# their arithmetic; general batch reductions can change speculative decisions.
 _PRECISE_MEAN_TILE_ROWS = (126, 84, 63, 28, 18, 9, 6, 2, 1)
 
-_FUSED_PRE_CHANNELS = 4
+DECODE_CHANNELS = 4
 
-_FUSED_PRE_HIDDEN_SIZE = 3072
+DECODE_HIDDEN_SIZE = 3072
 
 _FUSED_PRE_GATE_BLOCK = 128
 
@@ -185,7 +200,15 @@ def _ihc_pre_weighted_channels_kernel(
         tl.store(post_gates + gate, MAGNITUDE * post_gate_probability + EPSILON, gate_live)
 
 
-def fused_ihc_pre_tail(hidden, mixes, inverse_rms, scales, bias, magnitude, epsilon):
+def fused_ihc_pre_tail(
+    hidden: torch.Tensor,
+    mixes: torch.Tensor,
+    inverse_rms: torch.Tensor,
+    scales: torch.Tensor,
+    bias: torch.Tensor,
+    magnitude: float,
+    epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse decode gate arithmetic while keeping CANN sigmoid and channel sum."""
     tokens, channels, width = hidden.shape
     pre_logits = torch.empty((tokens, channels), dtype=torch.float32, device=hidden.device)
@@ -251,7 +274,8 @@ def _ihc_post_kernel(
     tl.store(output + lane * HIDDEN_SIZE + col, r + p * x, mask)
 
 
-def fused_ihc_post(hidden, residual, gates):
+def fused_ihc_post(hidden: torch.Tensor, residual: torch.Tensor, gates: torch.Tensor) -> torch.Tensor:
+    """Add [tokens, channels, width] residuals using FP32 gates, then cast once."""
     tokens, channels, hidden_size = residual.shape
     output = torch.empty_like(residual)
     block_size = 1024
@@ -270,11 +294,14 @@ def fused_ihc_post(hidden, residual, gates):
 
 
 @cache
-def _decode_mean_workers(device_index: int) -> tuple[torch.npu.Stream, ...]:
-    return tuple(torch.npu.Stream(device=device_index) for _ in range(3))
+def decode_mean_workers(device_index: int) -> tuple[torch_npu.npu.Stream, ...]:
+    """Reuse three streams per worker device; they outlive all captured graphs."""
+    return tuple(torch_npu.npu.Stream(device=device_index) for _ in range(3))
 
 
-def _parallel_precise_mean(squares, means, rows, workers):
+def precise_row_mean(
+    squares: torch.Tensor, means: torch.Tensor | None, rows: list[int], workers: tuple[torch_npu.npu.Stream, ...]
+) -> torch.Tensor:
     """Keep each original single-row CANN mean, using independent output rows."""
     if means is None:
         means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
@@ -295,13 +322,13 @@ def _parallel_precise_mean(squares, means, rows, workers):
             at = end
         return means
 
-    main = torch.npu.current_stream()
+    main = torch_npu.npu.current_stream()
     workers = workers[:1] if len(rows) < 18 else workers
     for stream in workers:
         stream.wait_stream(main)
     streams = (main, *workers)
     for offset, stream in enumerate(streams):
-        with torch.npu.stream(stream):
+        with torch_npu.npu.stream(stream):
             for row in rows[offset :: len(streams)]:
                 torch.mean(squares[row : row + 1], dim=-1, keepdim=True, out=means[row : row + 1])
     for stream in workers:

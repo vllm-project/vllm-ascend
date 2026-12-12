@@ -6,9 +6,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.ops.triton.hy_v4_flash.vocab import _hy4_vocab_indices as _hy4_vocab_indices
-from vllm_ascend.ops.triton.hy_v4_flash.vocab import rank_local_vocab_index as rank_local_vocab_index
-from vllm_ascend.ops.triton.hy_v4_flash.vocab import vocab_indices as vocab_indices
+from vllm_ascend.ops.triton.hy_v4_flash.vocab import vocab_indices
 from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
 
 from .config import uses_prefill_ops
