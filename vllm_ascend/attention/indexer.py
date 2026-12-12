@@ -13,6 +13,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
@@ -494,13 +495,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._use_paired_rope = (
             HAS_TRITON
             and type(self) is AscendSFAIndexerBackend
-            and model_type == "glm_moe_dsa"
             and self.qk_rope_head_dim > 0
             and vllm_config.model_config.dtype == torch.bfloat16
             and vllm_config.speculative_config is None
             and not self.use_pcp
             and parallel_config.decode_context_parallel_size == 1
             and not self.enable_sparse_li_quant
+            and getattr(get_model_cls(vllm_config.model_config), "supports_paired_indexer_rope", False) is True
         )
         self._use_fused_cache_store = (
             type(self) is AscendSFAIndexerBackend

@@ -26,6 +26,7 @@ from vllm_ascend.attention.indexer import (
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
+from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 
 _KERNEL_BLOCK_SIZE = 128
 
@@ -1189,7 +1190,10 @@ def test_glm_indexer_rope_cache_write_precedes_selection(monkeypatch, compute_to
         ({"pcp": 2}, False),
         ({"dcp": 2}, False),
         ({"dtype": torch.float16}, False),
-        ({"model": "kimi_k31"}, False),
+        ({"model": "kimi_k31", "adapter": torch.nn.Module}, False),
+        ({"adapter": torch.nn.Module}, False),
+        ({"model": "custom_dsa"}, True),
+        ({"triton": False}, False),
         ({"spec": object()}, False),
         ({"quantized": True}, False),
         ({"rope_dim": 0}, False),
@@ -1226,7 +1230,8 @@ def test_paired_rope_preserves_parallel_and_quantized_paths(monkeypatch, changes
         softmax_scale=1.0,
         k_cache=cache,
     )
-    monkeypatch.setattr(indexer_module, "HAS_TRITON", True)
+    monkeypatch.setattr(indexer_module, "HAS_TRITON", changes.get("triton", True))
+    monkeypatch.setattr(indexer_module, "get_model_cls", lambda _: changes.get("adapter", AscendGlmMoeDsaForCausalLM))
     monkeypatch.setattr(indexer_module, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda: False)
