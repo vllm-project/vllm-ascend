@@ -613,6 +613,7 @@ def test_select_moe_comm_method_a5_reads_num_experts_per_token(
     vllm_config = _make_vllm_config(
         world_size=world_size,
         pipeline_parallel_size=pipeline_parallel_size,
+        tensor_parallel_size=4,
     )
     vllm_config.model_config.hf_text_config = SimpleNamespace(
         num_experts_per_token=16,
