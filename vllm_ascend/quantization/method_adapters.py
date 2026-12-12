@@ -137,13 +137,17 @@ class AscendLinearMethod(LinearMethodBase):
             layer.register_parameter(perchannel_name, param)
             set_weight_attrs(param, extra_weight_attrs)
 
-        # NOTE: In w4a8 quantization implementation,
-        # for down_proj and o_proj scale_bias shape is [output_size, 16],
-        # others are [output_size, 1]
-        layer_type = "row" if isinstance(layer, RowParallelLinear) else "others"
+        scale_input_size = input_size_per_partition
+        mx_group_size = None
+        if isinstance(layer, RowParallelLinear) and getattr(self.quant_method, "supports_unaligned_tp_groups", False):
+            assert hasattr(self.quant_method, "group_size")
+            mx_group_size = self.quant_method.group_size
+            # Count groups from the start of the first shared group. The loader
+            # still needs the unpadded shard width to find that group.
+            scale_input_size += (layer.tp_rank * input_size_per_partition) % mx_group_size
 
         pergroup_dict = self.quant_method.get_pergroup_param(
-            input_size_per_partition, output_size_per_partition, params_dtype, layer_type=layer_type
+            scale_input_size, output_size_per_partition, params_dtype, layer_type=layer_type
         )
         scale_packed_dim = pergroup_dict.pop("_packed_dim", None)
         scale_packed_factor = pergroup_dict.pop("_packed_factor", None)
@@ -189,15 +193,12 @@ class AscendLinearMethod(LinearMethodBase):
                 or is_mx_quant_type(self.quant_method)
             ):
                 param.input_dim = 1
-            if isinstance(layer, RowParallelLinear) and getattr(
-                self.quant_method, "supports_unaligned_tp_groups", False
-            ):
-                assert hasattr(self.quant_method, "group_size")
+            if mx_group_size is not None:
                 param.weight_loader = _make_mx_scale_weight_loader(
                     weight_loader,
                     layer.tp_rank,
                     input_size_per_partition,
-                    self.quant_method.group_size,
+                    mx_group_size,
                 )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
