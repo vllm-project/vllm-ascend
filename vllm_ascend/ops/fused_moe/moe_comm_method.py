@@ -266,6 +266,7 @@ class AlltoAllCommImpl(MoECommMethod):
 
     def _get_token_dispatcher(self):
         return TokenDispatcherWithAll2AllV(
+            is_sequence_parallel=self.moe_config.is_sequence_parallel,
             top_k=self.moe_config.experts_per_token,
             num_experts=self.moe_config.num_experts,
             num_local_experts=self.moe_config.num_local_experts,

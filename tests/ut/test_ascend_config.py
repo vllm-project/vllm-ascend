@@ -231,6 +231,14 @@ class TestQuantizedAllReduceConfig(TestBase):
 
 
 class TestAscendConfig(TestBase):
+    def test_moe_allgather_dispatch_is_opt_in_and_typed(self):
+        sparse = SimpleNamespace(enabled=False)
+        self.assertFalse(AscendConfig(sparse_kv_offload_config=sparse).enable_moe_allgather_dispatch)
+        config = AscendConfig(sparse_kv_offload_config=sparse, enable_moe_allgather_dispatch=True)
+        self.assertTrue(config.enable_moe_allgather_dispatch)
+        with self.assertRaises(ValueError):
+            AscendConfig(sparse_kv_offload_config=sparse, enable_moe_allgather_dispatch="invalid")
+
     @staticmethod
     def _clean_up_ascend_config(func):
         def wrapper(*args, **kwargs):

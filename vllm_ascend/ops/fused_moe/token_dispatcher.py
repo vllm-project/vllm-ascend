@@ -27,12 +27,13 @@ import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_mc2_tokens_capacity, get_standard_mc2_capacity
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.lora.fused_moe import (
     all2all_lora_indices,
@@ -56,6 +57,16 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+
+# Limit hybrid dispatch to the validated A3 prefill layout.
+_HYBRID_TP_SIZE = 2
+_HYBRID_DP_SIZE = 2
+_HYBRID_EP_SIZE = _HYBRID_TP_SIZE * _HYBRID_DP_SIZE
+_HYBRID_EXPERTS = 512
+_HYBRID_TOP_K = 10
+_HYBRID_HIDDEN_SIZE = 2560
+_HYBRID_TOKEN_THRESHOLD = 1024
+_PERMUTATION_STUB_WIDTH = 32
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -492,6 +503,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.num_local_experts = kwargs.get("num_local_experts", 0)
+        self._hybrid_dispatch = kwargs.get("is_sequence_parallel", False) and self._supports_hybrid_dispatch()
         self._input_splits_staging: torch.Tensor | None = None
         self._output_splits_staging: torch.Tensor | None = None
         self._splits_copy_done: torch.npu.Event | None = None
@@ -517,6 +529,114 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         local_rank = torch.distributed.get_rank(group=self.ep_group)
         backend = self.ep_group._get_backend(torch.device("npu"))
         self.moe_all_to_all_group_name = backend.get_hccl_comm_name(local_rank)
+
+    def _supports_hybrid_dispatch(self) -> bool:
+        if not get_ascend_config().enable_moe_allgather_dispatch:
+            return False
+        config = get_current_vllm_config()
+        parallel = config.parallel_config
+        return (
+            get_current_hardware_profile().moe_comm_policy == MoECommPolicy.FUSED_OR_CAPACITY
+            and config.model_config.enforce_eager
+            and config.lora_config is None
+            and not parallel.enable_eplb
+            and parallel.tensor_parallel_size == _HYBRID_TP_SIZE
+            and parallel.data_parallel_size == _HYBRID_DP_SIZE
+            and parallel.prefill_context_parallel_size == 1
+            and self.ep_size == _HYBRID_EP_SIZE
+            and self.num_experts == _HYBRID_EXPERTS
+            and self.num_local_experts * self.ep_size == self.num_experts
+            and self.top_k == _HYBRID_TOP_K
+        )
+
+    def _can_gather_dispatch(self, inputs: MoETokenDispatchInput) -> bool:
+        if (
+            inputs.quant.quant_type != QuantType.W4A8
+            or self.lora_context is not None
+            or inputs.routing.pertoken_scale is not None
+            or inputs.routing.global_redundant_expert_num
+            or inputs.routing.apply_router_weight_on_input
+            or inputs.hidden_states.dtype != torch.bfloat16
+            or inputs.hidden_states.ndim != 2
+            or inputs.hidden_states.shape[-1] != _HYBRID_HIDDEN_SIZE
+            or inputs.topk_ids.shape[-1] != _HYBRID_TOP_K
+            or _EXTRA_CTX.is_draft_model
+            or _EXTRA_CTX.draft_moe_comm_types is not None
+            or _EXTRA_CTX.capturing
+            or (_EXTRA_CTX.max_tokens_across_dp or 0) <= _HYBRID_TOKEN_THRESHOLD
+        ):
+            return False
+
+        # ops.__init__ imports fused_moe before registering custom ops.
+        from vllm_ascend.ops.register_custom_ops import _get_ep_local_sizes
+
+        # Every EP rank must select the same collectives. Test the shared SP
+        # layout, never the number of tokens on this rank. Unequal DP shards
+        # are valid, including a single token padded across both TP ranks.
+        sizes = _get_ep_local_sizes(get_forward_context().dp_metadata, get_ep_group())
+        if not sizes or len(sizes) != _HYBRID_EP_SIZE or min(sizes) <= 0 or sizes[::2] != sizes[1::2]:
+            return False
+        # The histogram counts physical SP rows. A stale layout would silently
+        # drop or insert routes on gather. Never switch collectives locally.
+        if inputs.hidden_states.shape[0] != sizes[self.ep_rank] or inputs.topk_ids.shape[0] != sizes[self.ep_rank]:
+            raise ValueError("MoE dispatch rows disagree with the sequence-parallel layout")
+        return True
+
+    def _gather_dispatch(self, inputs: MoETokenDispatchInput) -> MoETokenDispatchOutput[MoEAllToAllCombineMetadata]:
+        """Gather before Top-K expansion, preserving the ordinary AllToAllV return path."""
+        x, ids = inputs.hidden_states, inputs.topk_ids
+        counts, send, recv, per_rank, done, num_routes = self._preprocess(ids)
+        quantized, scales = DeviceOperator.npu_dynamic_quant(x, act_quant_type=torch.int8, use_mxfp_quant=False)
+        gathered = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(quantized)
+        # FP32 represents every expert ID exactly. Both collectives remove the
+        # same transport padding while retaining the physical SP tail rows.
+        metadata = torch.ops.vllm.maybe_all_gather_and_maybe_unpad(
+            torch.cat((ids.float(), scales.reshape(-1, 1)), dim=1)
+        )
+        global_ids = metadata[:, :-1].int().contiguous()
+        global_scales = metadata[:, -1].contiguous()
+
+        # Only the inverse maps are needed. Use narrow aligned placeholders
+        # instead of permuting full BF16 activations a second time.
+        _, local_rev = torch_npu.npu_moe_token_permute(
+            x.new_zeros((x.size(0), _PERMUTATION_STUB_WIDTH)), ids, num_out_tokens=num_routes
+        )
+        routed, _, _, routed_scales = torch_npu.npu_moe_init_routing_v2(
+            gathered,
+            global_ids,
+            scale=global_scales,
+            expert_num=self.num_experts,
+            expert_tokens_num_type=EXPERT_TOKEN_NUMS_TYPE_COUNT,
+            expert_tokens_num_flag=True,
+            active_expert_range=[self.local_expert_indices[0], self.local_expert_indices[-1] + 1],
+            quant_mode=-1,
+            x_dtype=torch.int8,
+        )
+        input_splits, output_splits, indices = self._finish_dispatch_splits(send, recv, per_rank, done)
+        assert indices is not None
+        # Stable routing orders rows by expert, source rank, then local slot.
+        # Reverse the expert/source transpose before the usual AllToAllV.
+        num_received = indices.numel()
+        global_rev = None
+        if num_received:
+            _, global_rev = torch_npu.npu_moe_token_permute(
+                x.new_zeros((num_received, _PERMUTATION_STUB_WIDTH)), indices
+            )
+        return MoETokenDispatchOutput(
+            hidden_states=routed[:num_received],
+            dynamic_scale=routed_scales[:num_received],
+            group_list=counts,
+            group_list_type=EXPERT_TOKEN_NUMS_TYPE_COUNT,
+            combine_metadata=MoEAllToAllCombineMetadata(
+                input_splits=input_splits,
+                output_splits=output_splits,
+                topk_weights=inputs.topk_weights,
+                reversed_local_input_permutation_mapping=local_rev,
+                reversed_global_input_permutation_mapping=global_rev,
+                hidden_shape=x.shape,
+                hidden_shape_before_permute=x.shape,
+            ),
+        )
 
     def _get_split_copy_state(self, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.npu.Event]:
         if (
@@ -549,6 +669,9 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         self,
         token_dispatch_input: MoETokenDispatchInput,
     ):
+        if self._hybrid_dispatch and self._can_gather_dispatch(token_dispatch_input):
+            return self._gather_dispatch(token_dispatch_input)
+
         use_mxfp_quant = token_dispatch_input.quant.is_mxfp
         with_quant = token_dispatch_input.quant.dispatch_with_quant
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
@@ -678,6 +801,23 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
                 reversed_permutation_mapping=reversed_local_input_permutation_mapping,
             )
 
+        input_splits, output_splits, global_input_tokens_local_experts_indices = self._finish_dispatch_splits(
+            input_splits_cpu, output_splits_cpu, num_global_tokens_per_local_expert, splits_copy_done
+        )
+        return (
+            permutated_local_input_tokens,
+            reversed_local_input_permutation_mapping,
+            tokens_per_expert,
+            input_splits,
+            output_splits,
+            global_input_tokens_local_experts_indices,
+            hidden_shape,
+            hidden_shape_before_permute,
+        )
+
+    def _finish_dispatch_splits(
+        self, input_splits_cpu, output_splits_cpu, num_global_tokens_per_local_expert, splits_copy_done
+    ):
         splits_copy_done.synchronize()
         # The staging buffers are reused by the next dispatch. Copy the small
         # split arrays so this dispatch retains ownership of its metadata.
@@ -694,16 +834,7 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
                 output_size=int(output_splits.sum()),
             )
 
-        return (
-            permutated_local_input_tokens,
-            reversed_local_input_permutation_mapping,
-            tokens_per_expert,
-            input_splits,
-            output_splits,
-            global_input_tokens_local_experts_indices,
-            hidden_shape,
-            hidden_shape_before_permute,
-        )
+        return input_splits, output_splits, global_input_tokens_local_experts_indices
 
     def _preprocess(self, topk_ids: torch.Tensor):
         """Build AllToAllV dispatch metadata without blocking in this method.

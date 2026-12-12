@@ -7,3 +7,11 @@ entries:
       and enable_ec_mooncake_early_claim in scheduler_config to let prefill
       start in the same step when all local receiving ranks confirm. Both
       options are disabled by default.
+  - category: performance
+    text: >-
+      Added optional AllGather dispatch for large Qwen4 W4A8 prefill batches
+      on A3 with TP2, DP2 and sequence parallelism. Set
+      enable_moe_allgather_dispatch to true in the additional configuration
+      to send each quantized token once before expanding its expert routes.
+      Expert results still return through AllToAllV for the original weighted
+      sum. The option is disabled by default.
