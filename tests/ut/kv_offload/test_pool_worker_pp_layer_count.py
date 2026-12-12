@@ -92,7 +92,6 @@ def _make_pp_layer_count_worker(pp_rank, pp_size=2, initial_num_layers=4, use_la
     }
 
     worker.tp_rank = 0
-    worker.pcp_size = 1
     worker.pcp_rank = 0
     worker.dcp_size = 1
     worker.put_step = 1

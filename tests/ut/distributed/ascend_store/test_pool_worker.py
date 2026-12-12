@@ -5534,8 +5534,9 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
     def test_pcp_allocates_masked_shared_prefix_and_partial_once(self):
         written: list[str] = []
-        for rank in range(2):
-            worker = self._make_worker(pcp_size=2, pcp_rank=rank)
+        partial_key = "llama-7b@partial@r1@0@4@66@0"
+        for rank in range(3):
+            worker = self._make_worker(pcp_size=3, pcp_rank=rank)
             worker.m_store.batch_alloc.side_effect = lambda keys, *_: [101] * len(keys)
             worker.m_store.batch_is_exist.side_effect = lambda keys: [int("@h1@" in key) for key in keys]
             request = self._make_request(
@@ -5551,8 +5552,12 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
             gvas = request.transfer.block_gvas_by_group_np[0]
             self.assertEqual(np.flatnonzero(gvas).tolist(), [i for i in (2, 3) if f"llama-7b@h{i}@0" in keys])
             partial = request.transfer.partial_save_gva_per_group[0]
-            self.assertEqual(partial > 0, any("@partial@" in key for key in keys))
-        self.assertCountEqual(written, ["llama-7b@h2@0", "llama-7b@h3@0", "llama-7b@partial@r1@0@4@66@0"])
+            self.assertEqual(partial > 0, partial_key in keys)
+            self.assertEqual(worker._snapshot_keys["r1"][0], {4: partial_key})
+            # The shared keys are still unpublished when the next step starts at h2.
+            worker._data_plane._alloc_gvas_for_save([second])
+            self.assertEqual(second.transfer.save_keys, [key for key in keys if key != partial_key])
+        self.assertCountEqual(written, ["llama-7b@h2@0", "llama-7b@h3@0", partial_key])
 
     def test_pcp_shares_writes_only_among_replicas_of_the_same_key(self):
         align = LegacyMambaSpec(

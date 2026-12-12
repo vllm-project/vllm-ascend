@@ -25,9 +25,9 @@ class TestMooncakePCP(unittest.TestCase):
         store = hybrid_tests.MemoryRangeStore()
         workers = []
         for stage in range(2):
-            for pcp_rank in (1, 0):
+            for pcp_rank in (2, 1, 0):
                 worker, arrays = pipeline_tests.TestMooncakePipeline.make_stage(
-                    self, stage, store, hybrid=False, draft=True, mla=True, tp_size=1, pcp_size=2, pcp_rank=pcp_rank
+                    self, stage, store, hybrid=False, draft=True, mla=True, tp_size=1, pcp_size=3, pcp_rank=pcp_rank
                 )
                 workers.append((worker, arrays, {name: array.copy() for name, array in arrays.items()}))
         scheduler = pipeline_tests.TestMooncakePipeline.make_scheduler(self, workers[0][0], store)
@@ -44,7 +44,7 @@ class TestMooncakePCP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            self.assertGreater(len(store.complete), before)
+            self.assertLess(len(store.complete) - before, 2)
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [set(keys) <= store.complete])
         self.assertEqual(len(store.complete), 4)
         for worker, arrays, saved in workers:

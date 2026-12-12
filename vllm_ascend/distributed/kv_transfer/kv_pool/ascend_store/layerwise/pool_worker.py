@@ -85,6 +85,8 @@ if TYPE_CHECKING:
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    pcp_size: int = 1
+
     def __init__(
         self,
         vllm_config: VllmConfig,

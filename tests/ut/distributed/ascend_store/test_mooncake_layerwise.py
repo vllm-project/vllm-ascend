@@ -206,8 +206,6 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.tp_rank = 0
         worker.pp_rank = 0
         worker.pcp_rank = 0
-        worker.pcp_size = 1
-        worker.use_kvpp = False
         worker.put_step = 1
         worker.dcp_size = 1
         worker.group_uses_align_state = [False]

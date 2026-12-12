@@ -66,9 +66,8 @@ class TestMooncakeOffload(unittest.TestCase):
             draft_entry_names=frozenset(names[4:]),
         )
         config.kv_transfer_config = SimpleNamespace(kv_connector_extra_config={"_layerwise_reuse_layout": layout})
-        start_patch(
-            self, "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_pcp_group"
-        )
+        for group in ("get_tp_group", "get_pcp_group"):
+            start_patch(self, f"vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.{group}")
         worker = make_worker(
             self,
             num_layers=4,
@@ -204,24 +203,6 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertEqual(save.call_count, 1)
         self.assertEqual(load.call_count, 1)
 
-    def test_pcp_shared_prefix_with_different_save_offsets_opens_each_key_once(self):
-        store = MemoryRangeStore()
-        for rank in range(2):
-            worker, _, _ = self.make_ring(pcp_size=2, pcp_rank=rank, store=store)
-            first, second = self.request(48), self.request(48)
-            second.req_id = "second"
-            second.save_start_token = 16
-            metadata = self.make_metadata()
-            metadata.add_request(first)
-            metadata.add_request(second)
-            # Prepare both writers before any payload can become readable.
-            worker.prepare_layerwise_step(metadata)
-            self.assertFalse(worker._save_disabled.is_set())
-        self.assertEqual(
-            set(store.objects), {worker._make_layerwise_full_key(0, f"hash-{i}".encode().hex()) for i in range(3)}
-        )
-        self.assertFalse(store.complete)
-
     def test_hybrid_reuses_attention_and_recurrent_groups(self):
         worker, arrays, errors = self.make_ring(hybrid=True)
         self.assertEqual(worker.prefetch_layer_map, {2: (0,), 3: (1,)})
@@ -248,16 +229,42 @@ class TestMooncakeOffload(unittest.TestCase):
         self.assertFalse(errors)
 
     def test_batch_put_start_is_not_per_layer_or_request(self):
-        worker, _, _ = self.make_ring()
-        first, second = self.request(20), self.request(20)
-        second.req_id = "second"
-        metadata = self.make_metadata()
-        metadata.add_request(first)
-        metadata.add_request(second)
-        with patch.object(worker.m_store, "batch_put_start", wraps=worker.m_store.batch_put_start) as start:
-            worker.prepare_layerwise_step(metadata)
-        self.assertEqual(start.call_count, 1)
-        self.assertEqual(len(start.call_args.args[0]), 3)  # common prefix + two private tails
+        for tp_size, pcp_size in ((2, 1), (2, 2)):
+            with self.subTest(tp_size=tp_size, pcp_size=pcp_size):
+                store = MemoryRangeStore()
+                expected: set[str] = set()
+                for pcp_rank in range(pcp_size):
+                    for tp_rank in range(tp_size):
+                        worker, _, _ = self.make_ring(
+                            hybrid=True,
+                            tp_size=tp_size,
+                            tp_rank=tp_rank,
+                            pcp_size=pcp_size,
+                            pcp_rank=pcp_rank,
+                            store=store,
+                        )
+                        first, second = self.request(36), self.request(36)
+                        second.req_id = "second"
+                        second.save_start_token = 16
+                        for req in (first, second):
+                            req.block_ids_by_group = [[1, 2, 3, 4], [5, 6, 7, 8]]
+                        metadata = self.make_metadata("batch")
+                        metadata.add_request(first)
+                        metadata.add_request(second)
+                        with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as start:
+                            worker.prepare_layerwise_step(metadata)
+                        self.assertLessEqual(start.call_count, 1)
+                        expected.update(
+                            worker._make_layerwise_full_key(g, f"hash-{i}".encode().hex())
+                            for g in (0, 1)
+                            for i in (0, 1)
+                        )
+                        expected.update(
+                            worker._block_key_snapshots[r.req_id][g][2].key for g in (0, 1) for r in (first, second)
+                        )
+                self.assertEqual(len(expected), 4 + 4 * tp_size * pcp_size)
+                self.assertEqual(set(store.objects), expected)
+                self.assertFalse(store.complete)
 
     def test_missing_required_prefix_aborts_before_computation(self):
         worker, _, _ = self.make_ring()

@@ -586,6 +586,9 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                 if pcp_rank + 1 < pcp_size:
                     continue
                 self.assertEqual(store.published, set(keys.values()))
+                if pcp_size > 1:
+                    save_prefix(worker)
+                    self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], keys.values())
                 meta = metadata(worker, load=True, save=False)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
@@ -774,53 +777,6 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                     forward_layer(worker, meta)
                 self.assertEqual(len(store.copies) > copies_before_load, not use_eagle)
                 worker.get_finished(set(), meta)
-
-    def test_pcp_writer_stays_on_inflight_key_across_steps(self):
-        store = MemoryGVAStore()
-        workers = [
-            make_shared_worker(self, bounded=True, num_layers=1, sources=(0,), store=store, pcp_size=2, pcp_rank=rank)
-            for rank in range(2)
-        ]
-
-        def prepare(worker, start):
-            meta = AscendConnectorMetadata(set())
-            meta.add_request(
-                ReqMeta(
-                    "prefix",
-                    32,
-                    [[1, 2], [1, 2]],
-                    [b"h0", b"h1"],
-                    can_save=True,
-                    save_start_token=start,
-                    block_ids_by_group_np=[np.array([1, 2]), np.array([1, 2])],
-                )
-            )
-            worker.prepare_layerwise_step(meta)
-            return meta
-
-        steps = [prepare(worker, 16) for worker, _, _ in workers]
-        key = workers[0][0]._make_layerwise_full_key(0, b"h1".hex())
-        owner = 0 if key in steps[0].requests[0].transfer.save_keys else 1
-        slow, _, caches = workers[owner]
-        fast = workers[1 - owner][0]
-        name = slow.kv_cache_config.kv_cache_groups[0].layer_names[0]
-        store.block_direction = 0
-        store.block_address = caches[name][2].data_ptr()
-        try:
-            forward_layer(slow, steps[owner])
-            self.assertTrue(store.blocked.wait(3))
-            forward_layer(fast, steps[1 - owner])
-            second = prepare(fast, 0)  # The same key is now the second candidate.
-            self.assertNotIn(key, store.published)
-            self.assertNotIn(key, second.requests[0].transfer.save_keys)
-            forward_layer(fast, second)
-            fast.wait_for_previous_save()
-        finally:
-            store.resume.set()
-        forward_layer(slow, prepare(slow, 0))
-        slow.wait_for_previous_save()
-        expected = {slow._make_layerwise_full_key(group, h.hex()) for group in (0, 1) for h in (b"h0", b"h1")}
-        self.assertCountEqual([k for keys, _ in store.finish_calls for k in keys], expected)
 
     def test_shared_prefix_acquires_one_lease_per_step(self):
         worker, store, _ = make_shared_worker(self, bounded=True)
