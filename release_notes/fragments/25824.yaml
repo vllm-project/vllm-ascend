@@ -1,7 +1,0 @@
-pr: 25824
-entries:
-  - category: bugfix
-    text: >-
-      Users running Kimi K3.1 with windowed GQA DSpark on the vLLM v0.34 cache
-      interface no longer lose long-context request capacity when enabling
-      Mooncake P/D. No launch option changes are required.
