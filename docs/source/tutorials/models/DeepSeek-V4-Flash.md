@@ -1172,6 +1172,13 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
 ### 5.3 KV Cache Pool Deployment {: #53-memcache-kv-cache-pool-deployment }
 
+!!! note "Pair PCP with DCP when a KV cache pool is enabled"
+    Running this recipe with `--decode-context-parallel-size 1` (PCP without DCP) keeps a full
+    KV-cache replica on every PCP rank. The pool then sees roughly `pcp_size` times the
+    lookup/get/put traffic, and the "keep less KV locally, reuse from the pool" benefit is
+    cancelled out. When the pool is enabled, pair PCP with DCP the way `Kimi-K3.1-Pro.md` does
+    (PCP16 + DCP16); the exact DCP value depends on the host topology.
+
 This section provides PD separation deployment examples with a KV Cache Pool for cross-engine KV cache reuse. The 950DT and A3 examples use the Memcache backend, while the A2 examples cover both Mooncake and MemCache. Each hardware tab describes backend and storage configuration, Prefill and Decode startup steps, and KV cache reuse verification.
 
 === "950DT products"
