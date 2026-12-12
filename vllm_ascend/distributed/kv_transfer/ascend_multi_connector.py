@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_events import KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
         KVConnectorStats,
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
@@ -168,6 +170,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        self._restore_scheduler: HiSparseConnectorScheduler | None = None
+        self._receiving_restores: dict[str, dict[int, int]] = {}
+        if len(self._connectors) == 2 and names == {"HiSparseConnector", "MooncakeConnectorV2"}:
+            self._configure_pd_restore(vllm_config.parallel_config, role)
         # Only standalone Push can keep WRITEs in flight across the step boundary.
         for child in self._connectors:
             impl = getattr(
@@ -215,6 +221,55 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def _configure_pd_restore(self, parallel, role):
+        from vllm.v1.hisparse.coordinator import HiSparseCoordinator
+
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
+        from vllm_ascend.hisparse.connector import HiSparseConnector
+
+        if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            return
+        # Older Core versions restore only the tail and have different completion bookkeeping.
+        if not hasattr(HiSparseCoordinator, "_promote_imported_pages"):
+            return
+        source = next((c for c in self._connectors if isinstance(c, HiSparseConnector)), None)
+        pull = next((c for c in self._connectors if isinstance(c, _HiSparseMooncakePullConnector)), None)
+        if source is None or pull is None or not pull.kv_transfer_config.is_kv_consumer:
+            return
+        if role == KVConnectorRole.SCHEDULER:
+            self._restore_scheduler = source.connector_scheduler
+        else:
+            source.connector_worker.async_pd_restore = True
+
+    def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
+        # Both children must see the original Mooncake completion. Core plans
+        # restores here, before the scheduler consumes finished_recving.
+        super().update_connector_output(connector_output)
+        scheduler = self._restore_scheduler
+        if scheduler is None:
+            return
+        waiting = self._receiving_restores
+        received = connector_output.finished_recving
+        if received:
+            assert scheduler.coordinator is not None
+            for req_id in received - connector_output.failed_recving:
+                state = scheduler.coordinator.request_states.get(req_id)
+                if state is None:
+                    continue
+                # vLLM #59465 renamed pending_pages. Core drains this same
+                # mapping on completion, even after the request is detached.
+                pending = state.in_flight_transfers if hasattr(state, "in_flight_transfers") else state.pending_pages
+                if pending:
+                    waiting[req_id] = pending
+        if not waiting:
+            return
+        ready = (received or set()).difference(waiting)
+        for req_id, pending in list(waiting.items()):
+            if not pending:
+                ready.add(req_id)
+                del waiting[req_id]
+        connector_output.finished_recving = ready or None
 
     def get_hisparse_child(self) -> "HiSparseConnector":
         """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""

@@ -13,6 +13,9 @@ from vllm_ascend.utils import vllm_version_is
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
+    async_pd_restore = False
+    _restore_stream: torch.Stream | None = None
+
     def initialize(
         self,
         cache_handles,
@@ -43,6 +46,8 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             is_host_writer=is_host_writer,
             **host_leader_kwargs,
         )
+        if self.async_pd_restore:
+            self._restore_stream = torch.Stream(device=device)
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (
@@ -58,7 +63,20 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         if self.shared_host_region is not None and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration
         with self.backend.host_to_device_dma(mapping):
-            super()._restore_pages(transfers)
+            stream = self._restore_stream
+            if stream is None or not transfers:
+                return super()._restore_pages(transfers)
+            # Order after previous uses of recycled blocks. Core records its
+            # completion event on the current stream; decode never joins here.
+            stream.wait_stream(torch.accelerator.current_stream())
+            with stream:
+                super()._restore_pages(transfers)
+
+    def shutdown(self):
+        if self._restore_stream is not None:
+            self._restore_stream.synchronize()
+            self._restore_stream = None
+        super().shutdown()
 
     def invalidate_blocks(self, block_ids, request_state_indices):
         owner = getattr(self, "_ascend_recycled_invalidator", None)

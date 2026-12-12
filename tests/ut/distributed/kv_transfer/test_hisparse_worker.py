@@ -286,3 +286,70 @@ def test_worker_reuses_core_local_events(monkeypatch):
     state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
+
+
+def test_pd_receive_waits_only_for_its_own_restore(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+    from vllm.v1.outputs import KVConnectorOutput
+
+    from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
+
+    parent = AscendMultiConnector.__new__(AscendMultiConnector)
+    states = {}
+    parent._restore_scheduler = NS(coordinator=NS(request_states=states))
+    parent._receiving_restores = {}
+
+    def plan(self, output):
+        if output.finished_recving:
+            assert output.finished_recving == {"new", "tail", "hit", "failed"}
+            states["new"] = NS(in_flight_transfers={1: 10, 2: 11})
+            states["tail"] = NS(pending_pages={0: 12})
+            states["hit"] = NS(in_flight_transfers={})
+
+    monkeypatch.setattr(MultiConnector, "update_connector_output", plan)
+    result = KVConnectorOutput(finished_recving={"new", "tail", "hit", "failed"}, failed_recving={"failed"})
+    parent.update_connector_output(result)
+    assert result.finished_recving == {"hit", "failed"}
+    del states["new"].in_flight_transfers[1]
+    states["tail"].pending_pages.clear()
+    result = KVConnectorOutput()
+    parent.update_connector_output(result)
+    assert result.finished_recving == {"tail"}
+    # Aborted requests still need one completion to release their block leases.
+    detached = states.pop("new")
+    result = KVConnectorOutput()
+    parent.update_connector_output(result)
+    assert not result.finished_recving
+    detached.in_flight_transfers.clear()
+    parent.update_connector_output(result)
+    assert result.finished_recving == {"new"}
+    assert not parent._receiving_restores
+
+
+def test_pd_restore_orders_after_compute_without_joining(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker.shared_host_region = None
+    worker.backend = AscendHiSparseBackend()
+    compute, restore = Mock(), MagicMock()
+    worker._restore_stream = restore
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute)
+
+    def submit(self, transfers):
+        restore.wait_stream.assert_called_once_with(compute)
+        restore.__enter__.assert_called_once()
+        restore.__exit__.assert_not_called()
+
+    monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", submit)
+    worker._restore_pages([object()])
+    restore.__exit__.assert_called_once()
+    compute.wait_stream.assert_not_called()
+    restore.synchronize.assert_not_called()
+    monkeypatch.setattr(HiSparseConnectorWorker, "shutdown", lambda self: None)
+    worker.shutdown()
+    restore.synchronize.assert_called_once()

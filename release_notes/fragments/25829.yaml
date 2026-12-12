@@ -1,0 +1,8 @@
+pr: 25829
+entries:
+  - category: performance
+    text: >-
+      HiSparse decode workers using Mooncake MemFabric Pull with TP=1 and PP=1
+      can continue decoding existing requests while restoring imported KV pages
+      for new requests on a separate stream. This applies when vLLM supports
+      imported page promotion.
