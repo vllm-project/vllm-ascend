@@ -37,6 +37,7 @@ from vllm_ascend.platform import (
     _validate_initial_dcp_kv_interleave,
     _validate_parallel_config,
     _validate_target_dcp_config,
+    graph_offload_requested,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -2940,6 +2941,25 @@ def test_normalize_sleep_backend(enable_sleep_mode, backend, expected):
     _normalize_sleep_backend(model_config)
 
     assert model_config.sleep_mode_backend == expected
+
+
+@pytest.mark.parametrize(
+    "sleep_enabled,backend,graph_mode,expected",
+    [
+        (True, "camem", CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (False, "camem", CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (True, "cumem", CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (True, "camem", CUDAGraphMode.NONE, False),
+    ],
+)
+def test_graph_offload_requested(sleep_enabled, backend, graph_mode, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            enable_sleep_mode=sleep_enabled, sleep_mode_backend=backend, sleep_mode_offload_cudagraph=True
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
+    )
+    assert graph_offload_requested(config) is expected
 
 
 def test_normalize_sleep_backend_rejects_third_party():

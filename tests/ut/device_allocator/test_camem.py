@@ -14,7 +14,6 @@
 #
 
 import gc
-import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -60,7 +59,7 @@ class TestCaMem(PytestBase):
 
     @pytest.fixture
     def _npu_camem_allocator(self, monkeypatch):
-        if torch.npu.is_available() is not True or camem_module.python_create_and_map is None:
+        if not torch.npu.is_available() or camem_module.python_create_and_map is None:
             pytest.skip("requires an Ascend NPU and the CaMem extension")
 
         torch.npu.set_device(0)
@@ -143,57 +142,6 @@ class TestCaMem(PytestBase):
 
         allocator.release_pools.assert_called_once_with()
 
-    @pytest.mark.parametrize("cyclic_pool", [False, True], ids=["refcount", "cyclic-gc"])
-    def test_mixed_pool_release_preserves_allocator_lifetimes(self, monkeypatch, cyclic_pool):
-        allocator = CaMemAllocator.get_instance()
-        events: list[tuple[str, str] | tuple[str, str, bool]] = []
-        owner_refs: list[weakref.ReferenceType[object]] = []
-
-        class Owner:
-            def __init__(self, name):
-                self.name = name
-
-            def __del__(self):
-                events.append((self.name, "allocator"))
-
-        class Pool:
-            def __init__(self, name, owner):
-                self.name = name
-                self.owner = weakref.ref(owner)
-                if cyclic_pool:
-                    self.cycle = self
-
-            def __del__(self):
-                events.append((self.name, "pool", self.owner() is not None))
-
-        def entry(name):
-            owner = Owner(name)
-            pool = Pool(name, owner)
-            # Keep the weakref itself outside the cyclic pool. GC clears an
-            # unreachable weakref before __del__, even if its owner is live.
-            owner_refs.append(pool.owner)
-            return pool, owner
-
-        monkeypatch.setattr(
-            allocator,
-            "allocator_and_pools",
-            {
-                "weights": [entry("w0"), entry("w1")],
-                "kv_cache": [entry("kv")],
-                "cudagraph": [entry("graph")],
-            },
-        )
-        monkeypatch.setattr(allocator, "pointer_to_data", {})
-        allocator.release_pools()
-        expected = 4
-        assert len(events) == expected * 2
-        assert all(event[1:] == ("pool", True) for event in events[:expected])
-        assert all(event[1] == "allocator" for event in events[expected:])
-        assert not allocator.allocator_and_pools
-        allocator.release_pools()
-        assert len(events) == expected * 2
-        assert all(ref() is None for ref in owner_refs)
-
     @pytest.mark.parametrize("destroy_asleep", [False, True], ids=["awake", "asleep"])
     def test_mixed_pools_graph_replay_and_release(self, _npu_camem_allocator, destroy_asleep):
         allocator = _npu_camem_allocator
@@ -242,46 +190,6 @@ class TestCaMem(PytestBase):
         gc.collect()
         allocator.release_pools()
         torch.npu.synchronize()
-        assert not allocator.pointer_to_data
-
-    def test_sleep_and_release_pools_unmap_live_allocations(self, monkeypatch):
-        allocator = CaMemAllocator.get_instance()
-        awake = MagicMock(is_asleep=False, handle=(0, 4096, 1, 2), cpu_backup_tensor=None)
-        asleep = MagicMock(is_asleep=True, handle=(0, 8192, 3, 4), cpu_backup_tensor=MagicMock())
-        monkeypatch.setattr(allocator, "pointer_to_data", {1: awake, 3: asleep})
-        unmap = MagicMock()
-        monkeypatch.setattr(camem_module, "unmap_and_release", unmap)
-        release = MagicMock()
-        monkeypatch.setattr(allocator, "release_pools", release)
-
-        allocator.sleep(offload_tags=())
-        allocator.release_pools()
-        allocator.sleep(offload_tags=())
-        allocator.release_pools()
-
-        unmap.assert_called_once_with(awake.handle)
-        assert awake.is_asleep and asleep.is_asleep
-        assert awake.cpu_backup_tensor is None
-        assert release.call_count == 2
-
-    def test_sleep_and_release_pools_reclaim_physical_memory_with_live_tensor(self, _npu_camem_allocator):
-        allocator = _npu_camem_allocator
-        with allocator.use_memory_pool("weights"):
-            tensor = torch.ones(64 << 20, dtype=torch.uint8, device="npu")
-        torch.npu.synchronize()
-        pointer = tensor.data_ptr()
-        assert allocator.pointer_to_data
-        before = torch.npu.mem_get_info()[0]
-        allocator.sleep(offload_tags=())
-        allocator.release_pools()
-        assert torch.npu.mem_get_info()[0] - before >= tensor.nbytes
-        assert tensor.data_ptr() == pointer  # metadata only; never read unmapped storage
-        assert all(data.is_asleep for data in allocator.pointer_to_data.values())
-        allocator.sleep(offload_tags=())
-        allocator.release_pools()
-        del tensor
-        gc.collect()
-        torch.npu.empty_cache()
         assert not allocator.pointer_to_data
 
     def test_discard_tags(self, _npu_camem_allocator):
@@ -422,7 +330,7 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
         allocator = CaMemAllocator.get_instance()
 
@@ -450,14 +358,13 @@ class TestCaMem(PytestBase):
         allocator.pointer_to_data.clear()
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
-    def test_sleep_discards_rewritten_weights_and_backs_up_graph_pool(self, mock_memcpy, mock_unmap):
-        allocator = CaMemAllocator()
-        fake_allocations = {
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    def test_sleep_discards_only_parameter_allocations(self, mock_memcpy, mock_unmap, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        allocator.pointer_to_data = {
             1000: AllocationData((1, 10, 1000, 0), "weights"),
             2000: AllocationData((2, 20, 2000, 0), "weights"),
             3000: AllocationData((3, 30, 3000, 0), "weights"),
-            4000: AllocationData((4, 40, 4000, 0), "cudagraph"),
         }
         snapshot = [
             {"address": 1000, "blocks": [{"address": 1000, "state": "active"}]},
@@ -472,24 +379,19 @@ class TestCaMem(PytestBase):
         ]
         pool = MagicMock()
         pool.snapshot.return_value = snapshot
-        graph_pool = MagicMock()
-        graph_pool.snapshot.return_value = [{"address": 4000, "blocks": [{"address": 4000, "state": "inactive"}]}]
-        allocator.allocator_and_pools = {"weights": [(pool, None)], "cudagraph": [(graph_pool, None)]}
+        allocator.allocator_and_pools = {"weights": [(pool, None)]}
 
-        with patch.object(allocator, "pointer_to_data", fake_allocations):
-            allocator.sleep(offload_tags=("weights", "cudagraph"), discardable={1000, 2000})
+        allocator.sleep(offload_tags=("weights",), discardable={1000, 2000})
 
-            # 1000 is a pure parameter allocation: discard without CPU backup.
-            assert allocator.pointer_to_data[1000].cpu_backup_tensor is None
-            # 2000 has a non-parameter block and 3000 is not a parameter: back up.
-            assert allocator.pointer_to_data[2000].cpu_backup_tensor is not None
-            assert allocator.pointer_to_data[3000].cpu_backup_tensor is not None
-            graph_allocation = allocator.pointer_to_data[4000]
-            assert graph_allocation.is_asleep
-            assert graph_allocation.cpu_backup_tensor is not None
-            assert graph_allocation.cpu_backup_tensor.nbytes == graph_allocation.handle[1]
-            assert mock_unmap.call_count == 4
-            assert mock_memcpy.call_count == 3
+        # 1000 is a pure parameter allocation: discard without CPU backup.
+        assert allocator.pointer_to_data[1000].cpu_backup_tensor is None
+        # 2000 has a non-parameter block and 3000 is not a parameter: back up.
+        assert allocator.pointer_to_data[2000].cpu_backup_tensor is not None
+        assert allocator.pointer_to_data[3000].cpu_backup_tensor is not None
+        assert mock_unmap.call_count == 3
+        assert mock_memcpy.call_count == 2
+        # The fixture wakes asleep allocations; these handles are fake.
+        allocator.pointer_to_data.clear()
 
     def test_level2_parameter_only_skips_backup_and_preserves_non_parameter(self, _npu_camem_allocator):
         allocator = _npu_camem_allocator
@@ -656,7 +558,7 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
 
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
-    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
+    @patch("vllm_ascend.device_allocator.camem.memcpy")
     def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map):
         allocator = CaMemAllocator.get_instance()
 

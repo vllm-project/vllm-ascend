@@ -220,9 +220,7 @@ class CaMemAllocator(CuMemAllocator):
         total_bytes = 0
         backup_bytes = 0
         has_policy_conflict = False
-        # Captured ACL graphs can still reference graph pool blocks marked inactive.
-        weights_pools = {"weights": self.allocator_and_pools.get("weights", ())}
-        discarded = discardable_allocations(weights_pools, discardable)
+        discarded = discardable_allocations(self.allocator_and_pools, discardable)
 
         for ptr, data in self.pointer_to_data.items():
             offload = data.tag in offload_tags and ptr not in discarded

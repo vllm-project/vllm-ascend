@@ -1124,6 +1124,20 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
     )
 
 
+def graph_offload_requested(config: VllmConfig) -> bool:
+    """Return whether sleep should offload captured graphs through CaMem."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    model = config.model_config
+    return bool(
+        model is not None
+        and model.enable_sleep_mode
+        and getattr(model, "sleep_mode_offload_cudagraph", False) is True
+        and model.sleep_mode_backend == "camem"
+        and config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+    )
+
+
 def _normalize_sleep_backend(model_config) -> None:
     if not model_config.enable_sleep_mode:
         return
