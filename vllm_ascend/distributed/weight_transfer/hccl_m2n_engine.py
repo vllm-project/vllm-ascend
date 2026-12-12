@@ -286,7 +286,9 @@ class _TransferSession:
         except BaseException:
             _TransferSession._unsynchronized_tensors.extend(keepalive)
             raise
-        keepalive.clear()
+        finally:
+            # On failure the class owns the references. Do not drain them twice.
+            keepalive.clear()
 
     def transfer(
         self,
