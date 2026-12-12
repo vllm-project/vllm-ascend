@@ -14,6 +14,7 @@
 #
 
 import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -134,6 +135,98 @@ class TestCaMem(PytestBase):
         # Cleanup is safe to call repeatedly, including during shutdown.
         allocator.release_pools()
 
+    @pytest.mark.parametrize("cyclic_pool", [False, True], ids=["refcount", "cyclic-gc"])
+    def test_mixed_pool_release_preserves_allocator_lifetimes(self, monkeypatch, cyclic_pool):
+        allocator = CaMemAllocator.get_instance()
+        events: list[tuple[str, str] | tuple[str, str, bool]] = []
+        owner_refs: list[weakref.ReferenceType[object]] = []
+
+        class Owner:
+            def __init__(self, name):
+                self.name = name
+
+            def __del__(self):
+                events.append((self.name, "allocator"))
+
+        class Pool:
+            def __init__(self, name, owner):
+                self.name = name
+                self.owner = weakref.ref(owner)
+                if cyclic_pool:
+                    self.cycle = self
+
+            def __del__(self):
+                events.append((self.name, "pool", self.owner() is not None))
+
+        def entry(name):
+            owner = Owner(name)
+            pool = Pool(name, owner)
+            # Keep the weakref itself outside the cyclic pool. GC clears an
+            # unreachable weakref before __del__, even if its owner is live.
+            owner_refs.append(pool.owner)
+            return pool, owner
+
+        monkeypatch.setattr(
+            allocator,
+            "allocator_and_pools",
+            {
+                "weights": [entry("w0"), entry("w1")],
+                "kv_cache": [entry("kv")],
+                "cudagraph": [entry("graph")],
+            },
+        )
+        monkeypatch.setattr(allocator, "pointer_to_data", {})
+        allocator.release_pools()
+        expected = 4
+        assert len(events) == expected * 2
+        assert all(event[1:] == ("pool", True) for event in events[:expected])
+        assert all(event[1] == "allocator" for event in events[expected:])
+        assert not allocator.allocator_and_pools
+        allocator.release_pools()
+        assert len(events) == expected * 2
+        assert all(ref() is None for ref in owner_refs)
+
+    def test_sleep_and_release_pools_unmap_live_allocations(self, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
+        awake = MagicMock(is_asleep=False, handle=(0, 4096, 1, 2), cpu_backup_tensor=None)
+        asleep = MagicMock(is_asleep=True, handle=(0, 8192, 3, 4), cpu_backup_tensor=MagicMock())
+        monkeypatch.setattr(allocator, "pointer_to_data", {1: awake, 3: asleep})
+        monkeypatch.setattr(camem_module, "is_mapped", Mock(return_value=True))
+        unmap = MagicMock()
+        monkeypatch.setattr(camem_module, "unmap_and_release", unmap)
+        release = MagicMock()
+        monkeypatch.setattr(allocator, "release_pools", release)
+
+        allocator.sleep(offload_tags=())
+        allocator.release_pools()
+        allocator.sleep(offload_tags=())
+        allocator.release_pools()
+
+        unmap.assert_called_once_with(awake.handle)
+        assert awake.is_asleep and asleep.is_asleep
+        assert awake.cpu_backup_tensor is None
+        assert release.call_count == 2
+
+    def test_sleep_and_release_pools_reclaim_physical_memory_with_live_tensor(self, _npu_camem_allocator):
+        allocator = _npu_camem_allocator
+        with allocator.use_memory_pool("weights"):
+            tensor = torch.ones(64 << 20, dtype=torch.uint8, device="npu")
+        torch.npu.synchronize()
+        pointer = tensor.data_ptr()
+        assert allocator.pointer_to_data
+        before = torch.npu.mem_get_info()[0]
+        allocator.sleep(offload_tags=())
+        allocator.release_pools()
+        assert torch.npu.mem_get_info()[0] - before >= tensor.nbytes
+        assert tensor.data_ptr() == pointer  # metadata only; never read unmapped storage
+        assert all(data.is_asleep for data in allocator.pointer_to_data.values())
+        allocator.sleep(offload_tags=())
+        allocator.release_pools()
+        del tensor
+        gc.collect()
+        torch.npu.empty_cache()
+        assert not allocator.pointer_to_data
+
     def test_shutdown_singleton_releases_pools(self, monkeypatch):
         allocator = MagicMock()
         monkeypatch.setattr(CaMemAllocator, "instance", allocator)
@@ -232,12 +325,13 @@ class TestCaMem(PytestBase):
         allocator = _npu_camem_allocator
         data = AllocationData((1, 10, 1000, 0), "weights")
         allocator.pointer_to_data = {1000: data}
-        allocator._python_free_callback = Mock(return_value=data.handle)
         pool = MagicMock()
         pool.snapshot.return_value = [{"address": 1000, "allocated_size": 0}]
 
-        allocator._trim(pool)
+        with patch.object(allocator, "_python_free_callback", return_value=data.handle) as free:
+            allocator._trim(pool)
 
+        free.assert_called_once_with(1000)
         mock_unmap.assert_called_once_with(data.handle)
 
     def test_trim_real_pool_release_after_idle_allocation(self, _npu_camem_allocator):
@@ -279,9 +373,26 @@ class TestCaMem(PytestBase):
         assert ptr not in allocator.pointer_to_data
         assert data.cpu_backup_tensor is None
 
+    def test_failed_malloc_callback_removes_partial_registration(self):
+        allocator = CaMemAllocator()
+        handle = (1, 100, 1234, 0)
+
+        def fail_after_registration(instance, allocation_handle):
+            instance.pointer_to_data[allocation_handle[2]] = AllocationData(allocation_handle, instance.current_tag)
+            raise RuntimeError("allocation callback failed")
+
+        with (
+            patch("vllm_ascend.device_allocator.camem.CuMemAllocator._python_malloc_callback", fail_after_registration),
+            pytest.raises(RuntimeError, match="allocation callback failed"),
+        ):
+            allocator.python_malloc_callback(handle)
+
+        assert handle[2] not in allocator.pointer_to_data
+
+    @patch("vllm_ascend.device_allocator.camem.is_mapped", return_value=True)
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
+    def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, _mock_is_mapped):
         allocator = CaMemAllocator.get_instance()
 
         # prepare allocation， one tag match，one not match
@@ -307,9 +418,12 @@ class TestCaMem(PytestBase):
         # The fixture wakes asleep allocations; these handles are fake.
         allocator.pointer_to_data.clear()
 
+    @patch("vllm_ascend.device_allocator.camem.is_mapped", return_value=True)
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
-    def test_sleep_discards_only_parameter_allocations(self, mock_memcpy, mock_unmap, _npu_camem_allocator):
+    def test_sleep_discards_only_parameter_allocations(
+        self, mock_memcpy, mock_unmap, _mock_is_mapped, _npu_camem_allocator
+    ):
         allocator = _npu_camem_allocator
         allocator.pointer_to_data = {
             1000: AllocationData((1, 10, 1000, 0), "weights"),
@@ -427,7 +541,8 @@ class TestCaMem(PytestBase):
     def test_cpu_backup_npu_pageable_fallback_sleep_wake_roundtrip(self, _npu_camem_allocator, monkeypatch):
         unregister = Mock()
         fake_ops = SimpleNamespace(
-            register_pinned_host_mmap=Mock(side_effect=RuntimeError("forced pinning failure")),
+            # An exception instance retains its traceback and the live NPU tensor past pool teardown.
+            register_pinned_host_mmap=Mock(side_effect=RuntimeError),
             unregister_pinned_host_mmap=unregister,
         )
         monkeypatch.setattr(camem_module.torch, "ops", SimpleNamespace(_C_ascend=fake_ops))
@@ -466,6 +581,7 @@ class TestCaMem(PytestBase):
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
     @patch("vllm_ascend.device_allocator.camem.memcpy")
     def test_cpu_backup_reused_on_second_offload_and_released_on_discard(self, mock_memcpy, mock_unmap, monkeypatch):
+        monkeypatch.setattr(camem_module, "is_mapped", Mock(return_value=True))
         unregistered = []
         ops = SimpleNamespace(
             register_pinned_host_mmap=Mock(),
