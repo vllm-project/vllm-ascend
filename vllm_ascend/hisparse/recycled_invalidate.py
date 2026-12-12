@@ -10,11 +10,11 @@ from vllm.logger import logger
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups
+from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups, _invalidate_recycled_range
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-_BLOCK_BUCKET = 8
-_TILE = 256
+_BLOCK_BUCKET = 32
+_TILE = 2048
 _INT32_MAX = 2**31 - 1
 _JIT_POINTER_ALIGNMENT = 16
 
@@ -46,7 +46,7 @@ class RecycledGroupInvalidator:
         kernel_config = getattr(worker.vllm_config, "kernel_config", None)
         if (
             not getattr(kernel_config, "enable_jit_warmup", True)
-            or get_ascend_device_type() != AscendDeviceType.A5
+            or get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5)
             or worker.backend.is_current_stream_capturing()
             or worker.kernel_block_size <= 0
             or not worker.leader_runtimes
@@ -73,28 +73,25 @@ class RecycledGroupInvalidator:
         dummy_states = async_tensor_h2d([-1], first.device, torch.int64)
         if dummy_states.data_ptr() % _JIT_POINTER_ALIGNMENT:
             return None
-        owner._launch([0] * _BLOCK_BUCKET, dummy_states)
+        owner._prewarm(dummy_states)
         logger.info(
-            "HiSparse recycled invalidation prewarmed: rank=%d groups=%d state_dtype=int64 bucket=8",
+            "HiSparse recycled invalidation prewarmed: rank=%d groups=%d state_dtype=int64 bucket=%d",
             owner._rank,
             len(tables),
+            _BLOCK_BUCKET,
         )
         return owner
 
-    def _launch(self, blocks, indices):
-        device_blocks = async_tensor_h2d(blocks, self._device, torch.int32)
-        grid = (len(self._tables), indices.numel(), triton.cdiv(self._hot, _TILE))
-        _invalidate_recycled_groups[grid](
-            self._pointer_table,
-            device_blocks,
-            indices,
-            self._states,
-            self._hot,
-            _BLOCK_BUCKET,
-            self._block_size,
-            _BLOCK_BUCKET.bit_length(),
-            _TILE,
+    def _prewarm(self, dummy_states: torch.Tensor) -> None:
+        self._tiles = triton.cdiv(self._hot, _TILE)
+        constants = (self._states, self._hot, self._block_size, _TILE)
+        grid = (len(self._tables), 1, self._tiles)
+        self._range_kernel = _invalidate_recycled_range[grid](self._pointer_table, dummy_states, 0, 0, *constants)
+        self._kernel = _invalidate_recycled_groups[grid](
+            self._pointer_table, dummy_states, *([0] * _BLOCK_BUCKET), *constants
         )
+        # Triton versions differ in whether a compiled launcher takes constexpr arguments.
+        self._constants = constants if "constexpr" in self._kernel.src.signature.values() else ()
 
     def try_call(self, worker, block_ids, indices) -> bool:
         # The pinned caller passes unique, live scheduler indices, not the
@@ -126,9 +123,15 @@ class RecycledGroupInvalidator:
         blocks = _normalize_blocks(block_ids, self._block_size)
         if blocks is None:
             return False
+        grid = (len(self._tables), indices.numel(), self._tiles)
+        # Sorted unique IDs span a single interval iff there are no gaps.
+        if blocks[-1] - blocks[0] + 1 == len(blocks):
+            self._range_kernel[grid](self._pointer_table, indices, blocks[0], blocks[-1], *self._constants)
+            return True
+        launch = self._kernel[grid]
         for start in range(0, len(blocks), _BLOCK_BUCKET):
             chunk = blocks[start : start + _BLOCK_BUCKET]
             # Repeating the last ID preserves membership without a sentinel.
             chunk.extend([chunk[-1]] * (_BLOCK_BUCKET - len(chunk)))
-            self._launch(chunk, indices)
+            launch(self._pointer_table, indices, *chunk, *self._constants)
         return True
