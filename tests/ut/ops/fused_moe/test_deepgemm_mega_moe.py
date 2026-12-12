@@ -869,7 +869,10 @@ def test_moe_runner_consumes_one_indexed_layer(use_direct_write, monkeypatch):
     from vllm_ascend.ops.fused_moe import fused_moe
 
     x = torch.empty((2, 64), dtype=torch.bfloat16)
-    mx = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.empty((2, 1), dtype=torch.int16))
+    mx: tuple[torch.Tensor, ...] = (
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty((2, 1), dtype=torch.int16),
+    )
     mask = torch.tensor([False, True])
     encoded_name = "from_forward_context"
     runner = SimpleNamespace(
@@ -984,7 +987,10 @@ def test_mega_mhc_and_moe_share_one_graph_op(activation_format, monkeypatch):
     pre = torch.empty((2, 4), dtype=torch.float32)
     post = torch.empty_like(pre)
     comb = torch.empty((2, 4, 4), dtype=torch.float32)
-    mx = (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.empty((2, 1), dtype=torch.int16))
+    mx: tuple[torch.Tensor, ...] = (
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty((2, 1), dtype=torch.int16),
+    )
     if activation_format == "fp4":
         mx += (torch.empty((2, 32), dtype=torch.int8), torch.empty((2, 1), dtype=torch.int16))
     use_direct_write = activation_format is not None
