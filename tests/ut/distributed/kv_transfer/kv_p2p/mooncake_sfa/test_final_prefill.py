@@ -283,9 +283,12 @@ def test_staging_is_aligned_and_bounded_and_registration_failure_raises():
         pack.assert_called_once()
 
 
-@pytest.mark.parametrize("pp", [1, 2, 3, 4])
-@pytest.mark.parametrize("mtp", [False, True])
-def test_bulk_export_accepts_configured_pipeline_and_draft(pp, mtp):
+def test_bulk_export_accepts_configured_pipeline_and_draft():
+    # One representative PP+MTP case: final_prefill_mode() does not branch on the
+    # concrete PP degree, so pp=3/4 exercise exactly the same path as pp=2. The
+    # plain pp=1/no-draft acceptance case is covered by
+    # test_role_config_and_reject_context_parallel.
+    pp, mtp = 2, True
     config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(
             kv_connector="MooncakeConnectorV1",
