@@ -253,7 +253,8 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return super().embed_input_ids(input_ids) * self.input_embedding_scale
+        embeddings = super().embed_input_ids(input_ids)
+        return embeddings if self.input_embedding_scale == 1.0 else embeddings * self.input_embedding_scale
 
 
 def _maybe_gather_lm_head_hidden_states(
@@ -272,6 +273,8 @@ def _gather_lm_head_candidates(
     ids: torch.Tensor,
     lm_head: nn.Module,
     num_rows: int,
+    *,
+    stack_rows: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Collect vocabulary-shard candidates and return each owner's global TopK."""
     top_k = values.shape[-1]
@@ -280,7 +283,7 @@ def _gather_lm_head_candidates(
         parallel_mode is VocabParallelMode.STANDARD and get_tensor_model_parallel_world_size() == 1
     ):
         return values, ids
-    # Interleave scores and IDs for one exchange when FP32 preserves both.
+    # Pack scores and IDs for one exchange when FP32 preserves both.
     # Larger IDs and FP64 scores retain their own dtype in separate exchanges.
     packed = (
         values.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -288,6 +291,15 @@ def _gather_lm_head_candidates(
     )
     # Packed scores and IDs complete this TP column's candidates in one exchange.
     output_gather_group = getattr(lm_head, "output_gather_group", None)
+    if packed and stack_rows and parallel_mode is VocabParallelMode.STANDARD:
+        # Standard TP shares token rows. Stack [scores; IDs] on the row axis
+        # to get two dense views after gathering, without strided unpacking.
+        rows = torch.cat((values.float(), ids.float()), dim=0)
+        rows = gather_lm_head_outputs(rows, parallel_mode, output_gather_group)
+        scores, token_ids = rows.chunk(2, dim=0)
+        # Keep the original ranking dtype and cast only the winning IDs.
+        values, selected = torch.topk(scores.to(values.dtype), top_k, dim=-1)
+        return values, token_ids.gather(-1, selected).to(torch.int64)
     if packed:
         score_dtype = values.dtype
         pairs = torch.stack((values.float(), ids.float()), dim=-1)
@@ -519,9 +531,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         values, ids = torch.topk(logits, selector.top_k, dim=-1)
         ids = ids.to(torch.int64) + self.lm_head.shard_indices.org_vocab_start_index
 
-        values, ids = _gather_lm_head_candidates(values, ids, self.lm_head, num_rows)
+        values, ids = _gather_lm_head_candidates(
+            values, ids, self.lm_head, num_rows, stack_rows=isinstance(self.model, DFlash2Qwen3MLAModel)
+        )
 
-        values = values.float() * self.output_multiplier
+        values = values.float()
+        if self.output_multiplier != 1.0:
+            values = values * self.output_multiplier
         if self.final_logit_softcapping is not None:
             cap = self.final_logit_softcapping
             values = torch.tanh(values / cap) * cap

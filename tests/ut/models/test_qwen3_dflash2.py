@@ -287,3 +287,14 @@ def test_kimi_only_uses_int64_context_slots_for_direct_writes(kimi_context_draft
         config.model_config.hf_config.model_type = "other"
     draft.post_process(config)
     assert draft.context_slot_dtype == (torch.int64 if route == "direct" else torch.int32)
+
+
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_dflash2_embedding_scale(mla_context_model, scale):
+    model = mla_context_model
+    model.input_embedding_scale = scale
+    embeddings = torch.randn(8, 3, dtype=torch.bfloat16)
+    with patch.object(dflash2.DFlashQwen3Model, "embed_input_ids", return_value=embeddings):
+        output = model.embed_input_ids(torch.arange(8))
+    torch.testing.assert_close(output, embeddings * scale)
+    assert (output is embeddings) == (scale == 1.0)
