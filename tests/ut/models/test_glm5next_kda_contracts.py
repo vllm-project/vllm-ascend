@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,6 +10,59 @@ import torch
 
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
+
+
+def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
+    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+    from vllm.v1.worker.utils import clear_layer_kv_caches
+
+    from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
+    from vllm_ascend.models.glm5next import kda as model_kda
+    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    layer.local_num_heads, layer.head_dim = 8, 128
+    shape = (2, 8, 128, 128)
+    stride = 8 * 128**2 + 128
+    state = torch.empty_strided(shape, (stride, 128**2, 128, 1), dtype=torch.float32)
+    cache = (None, state)
+    profiling_cache = (None, torch.empty(shape, dtype=torch.float32))
+    registry = JitWarmupRegistry(SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=True)))
+    kernel = object()
+    launch = object()
+
+    def register(device, heads, head_dim, state_stride, dtype):
+        assert layer.kv_cache is cache
+        JitWarmupRegistry.register(kernel, state_stride)
+        return launch
+
+    register_warmup = MagicMock(side_effect=register)
+    monkeypatch.setattr(model_kda, "_supports_tilelang_kda_prefill", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.tilelang.kda_prefill",
+        SimpleNamespace(register_kda_prefill_warmup=register_warmup),
+    )
+    layers = {"kda": layer}
+    bind_kv_cache_to_layers({"kda": cache}, layers)
+    register_warmup.assert_not_called()
+
+    with registry.activate():
+        with override_mrv2_in_profile_run(True):
+            bind_kv_cache_to_layers({"kda": profiling_cache}, layers)
+        assert layer.kv_cache is profiling_cache
+        assert len(registry) == 0
+        bind_kv_cache_to_layers({"kda": cache}, layers)
+
+    register_warmup.assert_called_once_with(state.device, 8, 128, stride, torch.bfloat16)
+    assert registry._registrations[kernel] == [((stride,), {})]
+    assert layer.tilelang_kda_prefill is launch
+
+    clear_layer_kv_caches([layer])
+    assert layer.kv_cache == []
+    assert layer.tilelang_kda_prefill is None
 
 
 @pytest.mark.parametrize(
@@ -88,11 +142,9 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
     q = torch.ones(1, 3, 1, 128, dtype=torch.bfloat16)
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
-    indices = torch.tensor([3, 1], dtype=torch.int32)
-    has_initial = torch.tensor([True, False])
-    keep = torch.tensor([0]) if compact else None
+    indices = torch.tensor([3] if compact else [3, 1], dtype=torch.int32)
+    has_initial = torch.tensor([True] if compact else [True, False])
     metadata = SimpleNamespace(
-        keep_meta=keep,
         cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
         cu_seqlens_kern=None,
         chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
@@ -128,3 +180,92 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         torch.testing.assert_close(state[1], saved[1])
     else:
         assert (state[1] == 17).all()
+
+
+@pytest.mark.parametrize(
+    ("route", "compact"), [("direct", False), ("direct", True), ("unwarmed", True), ("native", False)]
+)
+def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact):
+    tokens, heads, dim = 129, 8, 128
+    q = torch.ones(1, tokens, heads, dim, dtype=torch.bfloat16)
+    raw_beta = torch.zeros(q.shape[:-1], dtype=torch.bfloat16)
+    state = torch.full((3, heads, dim, dim), 3, dtype=torch.float32)
+    offsets = (0, 64, tokens)
+    slots = torch.tensor([2, 0], dtype=torch.int32)
+    has_state = torch.tensor([True, False])
+    metadata = SimpleNamespace(
+        cu_seqlens_host=(0, 64, 64, tokens) if compact else offsets,
+        cu_seqlens_kern=offsets if compact else None,
+        chunk_indices_chunk64_host=(0, 0, 1, 0, 1, 1),
+    )
+    query_start_loc = torch.tensor(offsets, dtype=torch.int32)
+    output_buffer = torch.empty_like(q)
+
+    def launch(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cache,
+        indices,
+        initial,
+        a_log,
+        bias,
+        bound,
+        output,
+        *,
+        cu_seqlens_host,
+        chunk_indices_host,
+        cu_tokens,
+    ):
+        assert cache is state and output is output_buffer
+        assert beta is raw_beta
+        torch.testing.assert_close(indices, torch.tensor([2, 0], dtype=torch.int32))
+        torch.testing.assert_close(initial, torch.tensor([True, False]))
+        assert cu_seqlens_host is offsets
+        assert chunk_indices_host is metadata.chunk_indices_chunk64_host
+        assert cu_tokens is query_start_loc
+        assert cu_tokens.tolist() == list(offsets)
+        if route == "unwarmed":
+            return None
+        cache.index_fill_(0, indices.long(), 7)
+        output.copy_(v)
+        return output
+
+    def compute(q, k, v, g, beta, initial, cu, chunk_ids, *args, **kwargs):
+        assert cu is offsets and chunk_ids is metadata.chunk_indices_chunk64_host
+        assert kwargs == {"lower_bound": -5.0, "use_qk_l2norm_in_kernel": True}
+        torch.testing.assert_close(initial[:, 0, 0, 0], torch.tensor([3.0, 0.0]))
+        torch.testing.assert_close(beta, torch.full_like(raw_beta, 0.5, dtype=torch.float32))
+        return v, torch.full_like(initial, 7)
+
+    tilelang = MagicMock(side_effect=launch)
+    native = MagicMock(side_effect=compute)
+    gather = MagicMock(wraps=kda.gather_initial_states)
+    scatter = MagicMock(wraps=kda.scatter_states)
+    monkeypatch.setattr(kda, "run_chunk_kda", native)
+    monkeypatch.setattr(kda, "gather_initial_states", gather)
+    monkeypatch.setattr(kda, "scatter_states", scatter)
+    out = kda.chunk_kda(
+        q,
+        q,
+        q,
+        q,
+        raw_beta,
+        state,
+        slots,
+        has_state,
+        metadata,
+        torch.zeros(heads),
+        torch.zeros(heads * dim),
+        -5.0,
+        tilelang_prefill=tilelang,
+        prefill_query_start_loc=None if route == "native" else query_start_loc,
+        output_buffer=output_buffer,
+    )
+    assert tilelang.call_count == int(route != "native")
+    assert native.call_count == gather.call_count == scatter.call_count == int(route != "direct")
+    assert out is (output_buffer if route == "direct" else q)
+    torch.testing.assert_close(out, q)
+    torch.testing.assert_close(state[:, 0, 0, 0], torch.tensor([7.0, 3.0, 7.0]))

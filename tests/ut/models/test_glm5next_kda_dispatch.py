@@ -28,12 +28,14 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
         padded = torch.nn.functional.pad(hidden, (0, 0, 0, 1))
         return padded * 2, torch.zeros(1, 3, 1, 4), torch.zeros(1, 3, 1), torch.zeros(3, 1, 4)
 
-    def core(qkv_proj_states, g1, beta, core_attn_out):
+    def core(qkv_proj_states, g1, beta, core_attn_out, *, allow_output_alias):
         seen.append(("core", context.attn_metadata))
         if context.attn_metadata is None:
             core_attn_out.zero_()
         else:
             core_attn_out.copy_(qkv_proj_states.view(1, 3, 1, 4))
+        assert allow_output_alias
+        return core_attn_out
 
     def norm(output, gate):
         seen.append(("norm", context.attn_metadata))
@@ -47,6 +49,14 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
     layer._forward_core, layer.o_norm, layer.o_proj = core, norm, output_projection
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     name = "glm5next_kda_forward_with_output" if needs_output_buffer else "glm5next_kda_forward"
+
+    def split_backend(graph, example_inputs):
+        from vllm.compilation.backends import split_graph
+
+        graph, parts = split_graph(graph, [f"vllm::{name}"])
+        assert sum(part.is_splitting_graph for part in parts) == 1
+        return graph
+
     library = torch.library.Library("vllm", "IMPL", "CPU")
     hidden = torch.arange(8, dtype=torch.float32).view(2, 4)
     try:
@@ -54,7 +64,7 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
         if not torch._C._dispatch_has_kernel_for_dispatch_key(f"vllm::{name}", "CPU"):
             library.impl(name, getattr(model_kda, name))
         with torch.inference_mode():
-            compiled = torch.compile(layer, backend="eager", fullgraph=True)
+            compiled = torch.compile(layer, backend=split_backend if needs_output_buffer else "eager", fullgraph=True)
             torch.testing.assert_close(compiled(hidden, torch.arange(2)), torch.zeros_like(hidden))
             context.attn_metadata = {"live": True}
             torch.testing.assert_close(compiled(hidden, torch.arange(2)), hidden * 6)
@@ -117,6 +127,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     # True dispatches to the mutable op writing a graph-owned buffer, False to
     # the variant returning its own output.
     layer._needs_output_buffer = needs_output_buffer
+    layer._pad_verify_projection = False
     layer.projection_tp = None
     layer.is_pcp_decode_sharded = decode_sharded and pcp_size > 1
     layer.local_projection_size = 2
@@ -153,10 +164,12 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         layer.o_proj = projection
     seen = []
 
-    def run_kda(qkv_proj_states, g1, beta, core_attn_out):
+    def run_kda(qkv_proj_states, g1, beta, core_attn_out, *, allow_output_alias):
         seen.extend(qkv_proj_states[:, 0].tolist())
         core_attn_out[0, :, 0, 0] = qkv_proj_states[:, 0]
         core_attn_out[0, :, 0, 1].zero_()
+        assert allow_output_alias
+        return core_attn_out
 
     layer._forward_core = run_kda
     mixed = is_prefilling == [False, True]
@@ -233,7 +246,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
 
-    def recurrent(qkv_proj_states, g1, beta, core_attn_out):
+    def recurrent(qkv_proj_states, g1, beta, core_attn_out, *, allow_output_alias):
         # A CPU recurrence makes stale or misordered request state observable;
         # the device convolution and KDA kernels are outside this routing test.
         assert qkv_proj_states.shape[0] == len(metadata.request_ids)
@@ -241,6 +254,8 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
         for row, req in enumerate(metadata.request_ids):
             state[req] = state.get(req, 0) + qkv_proj_states[row, 0].item()
             core_attn_out[0, row, 0, 0] = state[req]
+        assert allow_output_alias
+        return core_attn_out
 
     layer._forward_core = recurrent
     steps = [
@@ -316,6 +331,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     layer.head_dim = layer.local_projection_size = 128
     layer.kda_lower_bound = -4.0
     layer.use_recoverssm = recover
+    layer.tilelang_kda_prefill = None
     layer.num_spec = 1
     state_shape = (8, 384, 6) if dim_first else (8, 6, 384)
     layer.kv_cache = (torch.zeros(state_shape, dtype=torch.bfloat16), torch.zeros(8, 1, 128, 128))
@@ -357,8 +373,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         num_prefills=1,
         num_decodes=1,
         num_decode_tokens=1,
-        prefill_state_indices=torch.tensor([5]),
-        prefill_has_initial_state=torch.tensor([False]),
+        kda_prefill_state_indices=torch.tensor([5]),
+        kda_prefill_has_initial_state=torch.tensor([False]),
         non_spec_prefill_metadata=SimpleNamespace(chunk=object()),
     )
     if speculative:
@@ -487,12 +503,28 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         state.index_fill_(0, state_slots, 2.0)
         return q * 2
 
-    def prefill(q, k, v, gate, beta, state, indices, initial, chunk, *args):
+    def prefill(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state,
+        indices,
+        initial,
+        chunk,
+        *args,
+        tilelang_prefill=None,
+        prefill_query_start_loc=None,
+        output_buffer=None,
+    ):
         events.append("state_write")
         calls.append("prefill")
+        assert tilelang_prefill is layer.tilelang_kda_prefill
+        assert output_buffer is None
         assert q.shape[1] == 3
         assert chunk is metadata.non_spec_prefill_metadata.chunk
-        torch.testing.assert_close(indices, metadata.prefill_state_indices)
+        torch.testing.assert_close(indices, metadata.kda_prefill_state_indices)
         torch.testing.assert_close(k, q + 8, rtol=0, atol=0)
         torch.testing.assert_close(v, q + 16, rtol=0, atol=0)
         assert state is layer.kv_cache[1]
@@ -523,7 +555,22 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     query = query + torch.arange(128, dtype=torch.bfloat16)[None, :] / 128
     qkv = torch.cat((query, query + 8, query + 16), dim=-1)
     out = torch.full((1, tokens + 1, 1, 128), float("nan"), dtype=torch.bfloat16)
+    cat = torch.cat
+    concat_destination = []
+
+    def track_concat(tensors, dim=0, *, out=None):
+        if dim == 1:
+            concat_destination.append(out)
+        return cat(tensors, dim=dim, out=out)
+
+    monkeypatch.setattr(torch, "cat", track_concat)
     layer._forward_core(qkv, torch.zeros(1, tokens, 1, 128), torch.zeros(1, tokens, 1), out)
+    if speculative:
+        assert concat_destination == []
+    else:
+        (destination,) = concat_destination
+        assert destination.data_ptr() == out.data_ptr()
+        assert destination.shape == out[:, :tokens].shape
     expected = query * 3
     recurrent_tokens = 2 if speculative else 1
     expected[:recurrent_tokens] = query[:recurrent_tokens] * 2
@@ -539,7 +586,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         )
         expected_state.index_fill_(0, recurrent_slots, 2.0)
     if not spec_only:
-        expected_state.index_fill_(0, metadata.prefill_state_indices, 3.0)
+        expected_state.index_fill_(0, metadata.kda_prefill_state_indices, 3.0)
     torch.testing.assert_close(layer.kv_cache[1], expected_state, rtol=0, atol=0)
     spec_call = "recover_verify" if recover else "recurrent"
     assert calls == ([spec_call] if spec_only else [spec_call, "prefill"])
@@ -549,6 +596,108 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     if not spec_only:
         expected_execution_events.append("state_write")
     assert events == [("load", "layer"), *expected_execution_events, "save"]
+
+
+@pytest.mark.parametrize(
+    ("allow_output_alias", "pad", "strided", "direct_write", "tilelang_admitted"),
+    [
+        (False, 0, False, True, False),
+        (True, 0, False, True, True),
+        (True, 1, False, True, True),
+        (True, 1, False, False, True),
+        (True, 0, True, False, True),
+        (True, 0, False, False, False),
+    ],
+)
+def test_pure_glm_prefill_qkv_layout_and_output(
+    monkeypatch, allow_output_alias, pad, strided, direct_write, tilelang_admitted
+):
+    heads, dim, tokens = 2, 128, 5
+    width = heads * dim
+    metadata = Mock(spec=model_kda.GDNAttentionMetadata)
+    metadata.num_actual_tokens = tokens
+    metadata.num_spec_decodes = metadata.num_decodes = metadata.num_decode_tokens = 0
+    metadata.num_prefills = 1
+    offsets = (0, tokens if tilelang_admitted else tokens + 1)
+    metadata.kda_prefill_query_start_loc = torch.tensor(offsets, dtype=torch.int32)
+    metadata.non_spec_prefill_metadata = SimpleNamespace(
+        causal_conv1d=Mock(),
+        chunk=SimpleNamespace(
+            cu_seqlens_host=offsets,
+            cu_seqlens_kern=None,
+        ),
+    )
+    for field in (
+        "non_spec_query_start_loc",
+        "non_spec_state_indices_tensor",
+        "spec_query_start_loc",
+        "spec_state_indices_tensor",
+        "spec_token_indx",
+        "non_spec_token_indx",
+        "num_accepted_tokens",
+        "kda_prefill_state_indices",
+        "kda_prefill_has_initial_state",
+    ):
+        setattr(metadata, field, None)
+    layer = SimpleNamespace(
+        prefix="layer",
+        local_num_heads=heads,
+        head_dim=dim,
+        local_projection_size=width,
+        tilelang_kda_prefill=Mock(),
+        kv_cache=(Mock(), Mock()),
+        kda_lower_bound=-5.0,
+        _conv_state_dim_first=False,
+        _merged_conv_weight=Mock(),
+        A_log=Mock(),
+        dt_bias=Mock(),
+    )
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": metadata}))
+    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", Mock())
+    conv = torch.arange((tokens + 1) * (3 * width + 8)).reshape(tokens + 1, -1)[1:, : 3 * width]
+    monkeypatch.setattr(model_kda, "causal_conv1d", Mock(return_value=conv))
+    result = torch.arange(tokens * width).reshape(1, tokens, heads, dim).float()
+    if strided:
+        result = result.transpose(1, 3).contiguous().transpose(1, 3)
+    destination = torch.full((1, tokens + pad, heads, dim), float("nan"))
+    version = destination._version
+
+    def prefill(*args, tilelang_prefill, prefill_query_start_loc, output_buffer):
+        assert prefill_query_start_loc is (metadata.kda_prefill_query_start_loc if tilelang_admitted else None)
+        assert output_buffer.data_ptr() == destination.data_ptr()
+        assert output_buffer.shape == result.shape
+        if direct_write:
+            output_buffer.copy_(result)
+            return output_buffer
+        return result
+
+    chunk = Mock(side_effect=prefill)
+    monkeypatch.setattr(model_kda, "chunk_kda", chunk)
+    output = model_kda.Glm5NextLinearAttention._forward_core(
+        layer, conv, result, result[..., 0], destination, allow_output_alias=allow_output_alias
+    )
+    if direct_write:
+        assert output is destination
+        assert destination._version == version + 1
+    elif allow_output_alias and not pad and not strided:
+        assert output is result
+        assert torch.isnan(destination).all()
+    else:
+        assert output is destination
+    torch.testing.assert_close(output[:, :tokens], result, rtol=0, atol=0)
+    assert torch.isnan(destination[:, tokens:]).all()
+    model_kda.maybe_save_kv_layer_to_connector.assert_called_once_with("layer", [])
+    assert chunk.call_args.kwargs["tilelang_prefill"] is (layer.tilelang_kda_prefill if tilelang_admitted else None)
+    if tilelang_admitted:
+        assert len({tensor.untyped_storage().data_ptr() for tensor in chunk.call_args.args[:3]}) == 1
+    for actual, expected in zip(chunk.call_args.args[:3], conv.split(width, dim=-1), strict=True):
+        if tilelang_admitted:
+            assert actual.is_contiguous()
+        else:
+            assert actual.data_ptr() == expected.data_ptr()
+            assert actual.stride(1) == conv.stride(0)
+        torch.testing.assert_close(actual, expected.reshape(1, tokens, heads, dim))
 
 
 @pytest.mark.parametrize(("width", "num_spec"), [(1, 0), (5, 0), (3, 3)])

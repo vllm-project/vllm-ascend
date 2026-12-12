@@ -125,6 +125,8 @@ class HardwareCapability(Enum):
     FLA_GDN_RECURRENT_FUSION = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
+    # Allow TileLang kernels to run on the device.
+    TILELANG = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
@@ -571,6 +573,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
+                    HardwareCapability.TILELANG,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.INDEXER_QUANT_CACHE,

@@ -104,6 +104,7 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
         state = thread.state
         state[:count].mul_(forget[0, :count].sigmoid()).add_(q * k + v * beta[0, :count, :, None].sigmoid())
         output[0, :count].copy_(state[:count])
+        return output
 
     monkeypatch.setattr(ascend_forward_context, "get_forward_context", lambda: thread.context)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: thread.context)
@@ -166,7 +167,7 @@ def test_projection_tp_matches_dense_weights_with_ragged_and_idle_owners(monkeyp
             g_b_proj=linear(gate_weight),
             o_proj=linear(output_weight) if output_op is None else output_op.apply,
             o_norm=lambda output, gate: output * gate.unsqueeze(0).sigmoid(),
-            _forward_core=lambda qkv_proj_states, g1, beta, core_attn_out: core(
+            _forward_core=lambda qkv_proj_states, g1, beta, core_attn_out, **kwargs: core(
                 qkv_proj_states, g1, beta, core_attn_out
             ),
         )

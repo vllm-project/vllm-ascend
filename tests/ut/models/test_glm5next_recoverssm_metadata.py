@@ -10,7 +10,10 @@ import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    AscendKDARecoverSSMMetadataBuilder,
+    Glm5NextRecoverSSMMetadataBuilder,
+)
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 
 
@@ -339,3 +342,64 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     args, kwargs = prepare_chunk.call_args
     assert args[0] is builder and args[1].tolist() == [0, 4, 10] and args[2] == starts.device
     assert kwargs == {"build_device_metadata": False}
+
+
+@pytest.mark.parametrize("offsets", [[0, 1, 8193, 16385], [0, 1, 8193, 8193]])
+def test_glm_recoverssm_prefill_preserves_host_chunk_plan(offsets):
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_spec_decodes=0,
+        num_decodes=1,
+        num_prefills=2,
+        num_decode_tokens=1,
+        non_spec_query_start_loc=starts,
+        non_spec_state_indices_tensor=torch.tensor([4, 5, 6], dtype=torch.int32),
+        has_initial_state=torch.tensor([True, False, True]),
+    )
+    common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=starts)
+
+    builder._build_conv_metadata(common, metadata, None)
+
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    expected_starts = starts[1:] - 1
+    assert chunk.cu_seqlens_host == tuple(expected_starts.tolist())
+    torch.testing.assert_close(metadata.prefill_query_start_loc, expected_starts)
+    assert metadata.prefill_state_indices.tolist() == [5, 6]
+    assert metadata.prefill_has_initial_state.tolist() == [False, True]
+    if offsets[-2] < offsets[-1]:
+        assert chunk.cu_seqlens_kern is None
+        assert len(chunk.chunk_indices_chunk64_host) == 512
+    else:
+        assert chunk.cu_seqlens_kern == (0, 8192)
+        assert chunk.chunk_indices_chunk64_host[-2:] == (0, 127)
+
+
+def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    starts = torch.tensor([0, 8192, 16384], dtype=torch.int32)
+    states = torch.arange(2, dtype=torch.int32)
+
+    def build():
+        current = starts.clone()
+        metadata = SimpleNamespace(
+            num_spec_decodes=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            non_spec_query_start_loc=current,
+            non_spec_state_indices_tensor=states,
+            has_initial_state=states.bool(),
+        )
+        common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current)
+        chunk = builder._build_prefill_chunk_metadata(common, metadata, None)
+        assert metadata.prefill_query_start_loc is current
+        assert chunk.chunk_indices_chunk32_host is None
+        return chunk
+
+    first = build()
+    second = build()
+    assert first.chunk_indices_chunk64_host is second.chunk_indices_chunk64_host
+    starts[1] += 64
+    changed = build()
+    assert first.chunk_indices_chunk64_host[256:258] == (1, 0)
+    assert changed.chunk_indices_chunk64_host[256:258] == (0, 128)

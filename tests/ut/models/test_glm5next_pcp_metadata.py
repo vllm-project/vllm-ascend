@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder, Glm5NextPCPMetadataMixin
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
@@ -88,11 +89,26 @@ def test_glm_metadata_rejects_invalid_permutations(invalid):
         pytest.param(Glm5NextRecoverSSMMetadataBuilder, AscendKDARecoverSSMMetadataBuilder, id="recoverssm"),
     ],
 )
-def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
+@pytest.mark.parametrize("offsets", [(0, 64, 129), (0, 64, 64, 129)])
+def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls, offsets):
     builder = _make_permutation_builder(builder_cls)
+    buffers = Glm5NextKDAPrefillBuffers(4, torch.device("cpu"))
+    builder._kda_prefill_buffers = buffers
     context = _make_permutation_context(2, 4)
     common = SimpleNamespace()
-    base_metadata = SimpleNamespace(pcp_context=context)
+    compact_offsets = (0, 64, 129) if len(offsets) == 4 else None
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    indices = torch.arange(1, len(offsets), dtype=torch.int32)
+    flags = indices != 1
+    base_metadata = SimpleNamespace(
+        pcp_context=context,
+        prefill_query_start_loc=starts,
+        prefill_state_indices=indices,
+        prefill_has_initial_state=flags,
+        non_spec_prefill_metadata=SimpleNamespace(
+            chunk=SimpleNamespace(cu_seqlens_host=offsets, cu_seqlens_kern=compact_offsets)
+        ),
+    )
     with patch.object(base_cls, "build", return_value=base_metadata) as build:
         metadata = builder.build(0, common)
     build.assert_called_once_with(0, common)
@@ -100,6 +116,36 @@ def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
     assert metadata.pcp_context.padded_gather_idx.data_ptr() == builder._pcp_gather_indices.data_ptr()
     assert metadata.pcp_context.padded_gather_idx.tolist() == [0, 1, 2, 3]
     assert context.padded_gather_idx is None
+    assert metadata.prefill_query_start_loc is starts
+    if compact_offsets is None:
+        torch.testing.assert_close(metadata.kda_prefill_query_start_loc, starts)
+        torch.testing.assert_close(metadata.kda_prefill_state_indices, indices)
+        torch.testing.assert_close(metadata.kda_prefill_has_initial_state, flags)
+    else:
+        assert metadata.kda_prefill_query_start_loc.tolist() == list(compact_offsets)
+        assert metadata.kda_prefill_state_indices.tolist() == [1, 3]
+        assert metadata.kda_prefill_has_initial_state.tolist() == [False, True]
+        assert metadata.kda_prefill_rows.data_ptr() == buffers.active_rows.data_ptr()
+
+    updated = SimpleNamespace(
+        pcp_context=context,
+        prefill_query_start_loc=torch.tensor([0, 0, 48, 48], dtype=torch.int32),
+        prefill_state_indices=torch.tensor([11, 12, 13], dtype=torch.int32),
+        prefill_has_initial_state=torch.tensor([False, True, False]),
+        non_spec_prefill_metadata=SimpleNamespace(
+            chunk=SimpleNamespace(cu_seqlens_host=(0, 0, 48, 48), cu_seqlens_kern=(0, 48))
+        ),
+    )
+    with patch.object(base_cls, "build", return_value=updated):
+        live = builder.build(0, common)
+    assert live.kda_prefill_query_start_loc.data_ptr() == metadata.kda_prefill_query_start_loc.data_ptr()
+    assert live.kda_prefill_state_indices.data_ptr() == metadata.kda_prefill_state_indices.data_ptr()
+    assert live.kda_prefill_has_initial_state.data_ptr() == metadata.kda_prefill_has_initial_state.data_ptr()
+    assert live.kda_prefill_rows.data_ptr() == buffers.active_rows.data_ptr()
+    assert live.kda_prefill_query_start_loc.tolist() == [0, 48]
+    assert live.kda_prefill_rows.tolist() == [1]
+    assert live.kda_prefill_state_indices.tolist() == [12]
+    assert live.kda_prefill_has_initial_state.tolist() == [True]
 
 
 def test_replicated_decode_skips_permutation_until_prefill():

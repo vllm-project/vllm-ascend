@@ -63,13 +63,35 @@ def chunk_kda(
     a_log,
     dt_bias,
     lower_bound,
+    *,
+    tilelang_prefill=None,
+    prefill_query_start_loc=None,
+    output_buffer=None,
 ):
-    """Run prefill with CPU chunk descriptors prepared by the GDN builder."""
-    if metadata.keep_meta is not None:
-        state_indices = state_indices[metadata.keep_meta]
-        has_initial_state = has_initial_state[metadata.keep_meta]
+    """Run TileLang or CANN with the cache group's prepared prefill state."""
+    cu_seqlens_host = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
+    if tilelang_prefill is not None and prefill_query_start_loc is not None:
+        output = tilelang_prefill(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta,
+            state,
+            state_indices,
+            has_initial_state,
+            a_log,
+            dt_bias,
+            lower_bound,
+            output_buffer,
+            cu_seqlens_host=cu_seqlens_host,
+            chunk_indices_host=metadata.chunk_indices_chunk64_host,
+            cu_tokens=prefill_query_start_loc,
+        )
+        if output is not None:
+            return output
+
     initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
-    cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
     output, final_state = run_chunk_kda(
         q,
         k,
@@ -77,7 +99,7 @@ def chunk_kda(
         raw_gate,
         raw_beta.float().sigmoid(),
         initial_state,
-        cu_seqlens,
+        cu_seqlens_host,
         metadata.chunk_indices_chunk64_host,
         a_log,
         dt_bias,
