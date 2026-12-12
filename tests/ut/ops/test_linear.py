@@ -276,8 +276,16 @@ class TestAscendRowParallelLinear(BaseLinearTest):
                 )
                 self.assertEqual(linear.custom_op.comm_group, expected_group)
 
-                input_tensor = torch.randn(16, 8)
-                linear(input_tensor)
+                if prefix == "o_proj":
+                    with patch("vllm_ascend.ops.linear_op.dist.all_to_all_single") as all_to_all:
+                        all_to_all.side_effect = lambda recv, send, *, group: recv.copy_(send)
+                        linear(torch.randn(16, 16))
+
+                    all_to_all.assert_called_once()
+                    send_buf = all_to_all.call_args.args[1]
+                    self.assertEqual(send_buf.numel(), 256)
+                else:
+                    linear(torch.randn(16, 8))
 
 
 class TestAscendMergedColumnParallelLinear(BaseLinearTest):
