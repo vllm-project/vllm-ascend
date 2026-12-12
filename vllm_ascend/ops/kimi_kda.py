@@ -88,7 +88,7 @@ def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
     profile = get_current_hardware_profile()
     if profile.supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
         beta_width = beta.shape[-1]
-        if beta_width != 6 or profile.supports(HardwareCapability.FAST_CONCAT_QKV_BETA_SUPPORTS_WIDTH_6):
+        if beta_width >= 12:
             fast_concat = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
             if fast_concat is not None and qkv.shape[-1] + beta_width <= 7680:
                 return fast_concat(qkv, beta)

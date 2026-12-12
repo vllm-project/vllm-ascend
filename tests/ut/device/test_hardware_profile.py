@@ -75,7 +75,6 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
-        HardwareCapability.FAST_CONCAT_QKV_BETA_SUPPORTS_WIDTH_6,
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
         HardwareCapability.NATIVE_INT8_SPARSE,

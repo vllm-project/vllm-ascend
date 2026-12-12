@@ -6,7 +6,6 @@
 #include <acl/acl_rt.h>
 #include <algorithm>
 #include <limits>
-#include <string_view>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
 namespace vllm_ascend {
@@ -21,15 +20,8 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
   const int64_t qkvWidth = qkv.size(1);
   const int64_t betaWidth = beta.size(1);
   c10_npu::NPUGuard guard(qkv.device());
-  const bool narrowBeta = betaWidth == 6;
-  if (narrowBeta) {
-    const char* socName = aclrtGetSocName();
-    constexpr std::string_view a3SocPrefix = "Ascend910_93";
-    TORCH_CHECK(socName != nullptr && std::string_view(socName).substr(0, a3SocPrefix.size()) == a3SocPrefix,
-                "fast_concat_qkv_beta supports six beta columns only on Ascend A3");
-  }
   TORCH_CHECK(
-      qkvWidth > 0 && qkvWidth % 16 == 0 && (narrowBeta || betaWidth >= 12) && betaWidth % 2 == 0 &&
+      qkvWidth > 0 && qkvWidth % 16 == 0 && betaWidth >= 12 && betaWidth % 2 == 0 &&
           qkvWidth <= 7680 && betaWidth <= 7680 - qkvWidth,
       "fast_concat_qkv_beta unsupported width");
 
@@ -46,7 +38,7 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
   TORCH_CHECK(numRows <= std::numeric_limits<int32_t>::max() - std::min(numRows, availableAiv),
               "fast_concat_qkv_beta too many rows");
 
-  const bool paddedBeta = (narrowBeta || betaWidth == 12) && beta.stride(0) == 16 && beta.stride(1) == 1;
+  const bool paddedBeta = betaWidth == 12 && beta.stride(0) == 16 && beta.stride(1) == 1;
   // Pass the contiguous storage span for the strided view. Stop at the last
   // logical element so sliced storage does not need padding after its last row.
   at::Tensor betaInput = paddedBeta ? beta.as_strided({(numRows - 1) * 16 + betaWidth}, {1}) : beta.contiguous();
@@ -55,6 +47,7 @@ inline at::Tensor fastConcatQkvBeta(const at::Tensor& qkv, const at::Tensor& bet
 }
 
 inline at::Tensor fastConcatQkvBetaMeta(const at::Tensor& qkv, const at::Tensor& beta) {
+  TORCH_CHECK(beta.size(1) >= 12, "fast_concat_qkv_beta unsupported width");
   return at::empty({qkv.size(0), qkv.size(1) + beta.size(1)}, qkv.options());
 }
 }  // namespace vllm_ascend
