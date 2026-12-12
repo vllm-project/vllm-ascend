@@ -23,12 +23,36 @@ def recurrent_kda(
     lower_bound,
     num_accepted_tokens=None,
     output_buffer=None,
+    *,
+    use_upstream_recurrent=False,
 ):
     """Update the selected VK state slots, including MTP rejection rollback."""
     num_seqs = cu_seqlens.numel() - 1
     state_indices = state_indices[:num_seqs]
     if num_accepted_tokens is not None:
         num_accepted_tokens = num_accepted_tokens[:num_seqs]
+    if use_upstream_recurrent:
+        # The upstream GLM package imports FLA, which can initialize an NPU
+        # context before the worker selects its device during model discovery.
+        from vllm.models.glm5next.nvidia.ops.third_party.kda import fused_recurrent_kda
+
+        output, _ = fused_recurrent_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_gate,
+            beta=raw_beta,
+            initial_state=state,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=state_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            a_log=a_log,
+            g_bias=dt_bias,
+            lower_bound=lower_bound,
+            compute_gate=True,
+            sigmoid_beta=True,
+        )
+        return output
     output = run_recurrent_kda(
         q,
         k,

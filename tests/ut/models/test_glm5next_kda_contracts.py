@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -80,6 +81,36 @@ def test_recurrent_raw_gates_rollback_slots_and_padding(monkeypatch, accepted, q
         # by the caller (index_copy_ / write_recurrent_output), so the sentinel
         # NaNs written by the kernel must survive unchanged.
         assert torch.isnan(out[:, 3:]).all()
+
+
+def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verification(monkeypatch):
+    q, k, v, gate = torch.ones(4, 1, 2, 1, 128, dtype=torch.bfloat16).unbind()
+    beta = torch.zeros(1, 2, 1, dtype=torch.bfloat16)
+    state = torch.zeros(7, 1, 128, 128)
+    starts = torch.tensor([0, 2], dtype=torch.int32)
+    # Verify two tokens from checkpoint five. The second request is graph padding.
+    slots = torch.tensor([[1, 2, 3, 4, 5, 6], [0, 0, 0, 0, 0, 0]], dtype=torch.int32)
+    accepted = torch.tensor([5, 1], dtype=torch.int32)
+    a_log, bias = torch.zeros(1), torch.zeros(128)
+    expected = torch.empty_like(q)
+    upstream = MagicMock()
+    upstream.fused_recurrent_kda.return_value = (expected, state)
+    monkeypatch.setitem(sys.modules, "vllm.models.glm5next.nvidia.ops.third_party.kda", upstream)
+
+    out = kda.recurrent_kda(
+        q, k, v, gate, beta, state, starts, slots, a_log, bias, -4.0, accepted, use_upstream_recurrent=True
+    )
+
+    assert out is expected
+    upstream.fused_recurrent_kda.assert_called_once()
+    args = upstream.fused_recurrent_kda.call_args.kwargs
+    assert args["q"] is q and args["k"] is k and args["v"] is v
+    assert args["initial_state"] is state and args["cu_seqlens"] is starts
+    torch.testing.assert_close(args["ssm_state_indices"], slots[:1])
+    torch.testing.assert_close(args["num_accepted_tokens"], torch.tensor([5], dtype=torch.int32))
+    assert args["g"] is gate and args["beta"] is beta
+    assert args["a_log"] is a_log and args["g_bias"] is bias
+    assert args["compute_gate"] and args["sigmoid_beta"] and args["lower_bound"] == -4.0
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])

@@ -1,0 +1,9 @@
+pr: 24843
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3-Flash now supports adaptive verification with MTP, DFlash2 and
+      DSpark on Model Runner V2. Set `"enable_adaptive_verification": true`
+      in `--speculative-config` to vary the verification length per request.
+      Keep PCP and DCP at 1. To also enable RecoverSSM, pass `--use-replayssm`.
+    model: glm-5.3-flash

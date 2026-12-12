@@ -806,7 +806,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if use_spec:
             assert spec_state_indices_tensor is not None
             assert num_accepted_tokens is not None
-            conv_meta = attn_metadata_narrowed.spec_decode_metadata.spec_causal_conv1d
+            spec_meta = attn_metadata_narrowed.spec_decode_metadata
+            conv_meta = spec_meta.spec_causal_conv1d
             qkv_spec = causal_conv1d(
                 qkv_spec,
                 conv_weights,
@@ -816,6 +817,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 run_mode=1,
                 num_accepted_tokens=conv_meta.num_accepted_tokens,
                 output_buffer=conv_meta.output_buffer,
+                use_upstream_conv=spec_meta.use_upstream_conv,
+                max_query_len=self.num_spec + 1,
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
@@ -896,6 +899,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     self.dt_bias,
                     lower_bound,
                     num_accepted_tokens,
+                    use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
             if spec_token_indx is None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
