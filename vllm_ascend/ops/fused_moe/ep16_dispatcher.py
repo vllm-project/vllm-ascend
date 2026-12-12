@@ -135,13 +135,22 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
         x = item.hidden_states
         experts = options["moe_expert_num"]
         topk = item.topk_ids.shape[1]
+        # NOTE(weixuezheng): the v0.34 compile/cudagraph path always sets a
+        # compile-time global_bs (num_tokens_per_tp_rank * ep_world_size), and
+        # the island MC2 options actually REQUIRE that non-zero value for the
+        # capacity block (global_bs=0 deadlocks the island operators), so the
+        # original `self.global_bs != 0` guard inverted the intended contract
+        # and made the transport unreachable on single-node 8-rank EP stacks.
+        # The island dispatch shares the flat MC2 contract (quant_mode=4 with
+        # the same x/y dtypes), so the y_dtype==fp4 guard is likewise dropped:
+        # profile runs carry bf16 dummy weights and must reach the transport
+        # too, otherwise the flat MC2 fallback crashes on stacks without MC2
+        # multicast links.
         if (
             self.domain_groups.ep_size < 2 * DOMAIN_SIZE
             or experts % self.domain_groups.ep_size != 0
             or item.routing.global_redundant_expert_num
             or options["quant_mode"] != 4
-            or options.get("y_dtype") != torch_npu.float4_e2m1fn_x2
-            or self.global_bs != 0
             or x.dtype != torch.bfloat16
             or not 0 < x.shape[0] <= MAX_DOMAIN_EP_LOCAL_ROWS
             or x.shape[1] % 128 != 0
