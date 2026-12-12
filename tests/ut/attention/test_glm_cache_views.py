@@ -764,9 +764,10 @@ def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch)
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
     with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
         _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+    for layout in ("LBHNC", "HND", "BLHNC"):
+        monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout)
+        with pytest.raises(ValueError, match="HND layout"):
+            AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
