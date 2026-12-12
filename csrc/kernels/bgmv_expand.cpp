@@ -184,27 +184,26 @@ private:
         for (int32_t i = 0; i < static_cast<int32_t>(maxLoRARank_); i++) {
             xScalar_[i] = xLocal.GetValue(i);
         }
+        // inQueueX_ has depth 1 and FreeTensor only signals V->MTE2; wait for
+        // the scalar reads above before the next token's MTE2 overwrites xLocal.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_MTE2>();
 #else
         AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
-        // As we are generating multiple output elements with one API invocation,
-        // we need to duplicate the X vector multiple times to fill one NUM_BYTES_PER_REPEAT
+        // Duplicate X on PIPE_V to fill one repeat (NUM_ELEMENTS_PER_REPEAT floats).
+        // Supported ranks {8, 16, 32, 64} are exact multiples of 32B (8 floats) and
+        // exact divisors of 64, avoiding PIPE_S scalar loops and redundant V<->S syncs.
+        uint8_t rankBlocks = static_cast<uint8_t>((maxLoRARank_ * sizeof(float)) / 32);
+        uint8_t repeatTimes = static_cast<uint8_t>(NUM_ELEMENTS_PER_REPEAT / maxLoRARank_);
         if constexpr (std::is_same_v<X_T, float>) {
-            for (int32_t i = 0; i < NUM_ELEMENTS_PER_REPEAT; i += maxLoRARank_) {
-                for (int32_t j = 0; j < maxLoRARank_; j++) {
-                    float entry = xLocal.GetValue(j);
-                    xDup.SetValue(i + j, entry);
-                }
-            }
+            AscendC::Copy(xDup, xLocal, maxLoRARank_, repeatTimes, {1, 1, rankBlocks, 0});
+            AscendC::PipeBarrier<PIPE_V>();
         } else {
             Cast(xDup, xLocal, AscendC::RoundMode::CAST_NONE, maxLoRARank_);
             AscendC::PipeBarrier<PIPE_V>();
-
-            for (int32_t i = maxLoRARank_; i < NUM_ELEMENTS_PER_REPEAT; i += maxLoRARank_) {
-                for (int32_t j = 0; j < maxLoRARank_; j++) {
-                    float entry = xDup.GetValue(j);
-                    xDup.SetValue(i + j, entry);
-                }
+            if (repeatTimes > 1) {
+                AscendC::Copy(xDup[maxLoRARank_], xDup, maxLoRARank_, repeatTimes - 1, {1, 1, rankBlocks, 0});
+                AscendC::PipeBarrier<PIPE_V>();
             }
         }
 #endif
@@ -436,7 +435,10 @@ extern void bgmv_expand_impl(AscendType type, void* stream, void* x, void* weigh
                              void* yIn, void* yOut, uint32_t batchSize, uint32_t numTokensPerCore, uint32_t maxLoRARank,
                              uint32_t outputHiddenDim, uint32_t sliceOffset, uint32_t outputFullDim)
 {
-    uint32_t blockDim = (batchSize + numTokensPerCore - 1) / numTokensPerCore;
+    if (batchSize == 0 || numTokensPerCore == 0 || outputHiddenDim == 0) {
+        return;
+    }
+    uint32_t blockDim = (batchSize - 1) / numTokensPerCore + 1;
     if (type == AscendType::FP16) {
         bgmv_expand_half<<<blockDim, nullptr, stream>>>(x, weight, indices, indicesSize, yIn, yOut, batchSize, numTokensPerCore,
                                                         maxLoRARank, outputHiddenDim, sliceOffset, outputFullDim);
