@@ -325,12 +325,13 @@ class TestCaMem(PytestBase):
         allocator = _npu_camem_allocator
         data = AllocationData((1, 10, 1000, 0), "weights")
         allocator.pointer_to_data = {1000: data}
-        allocator._python_free_callback = Mock(return_value=data.handle)
         pool = MagicMock()
         pool.snapshot.return_value = [{"address": 1000, "allocated_size": 0}]
 
-        allocator._trim(pool)
+        with patch.object(allocator, "_python_free_callback", return_value=data.handle) as free:
+            allocator._trim(pool)
 
+        free.assert_called_once_with(1000)
         mock_unmap.assert_called_once_with(data.handle)
 
     def test_trim_real_pool_release_after_idle_allocation(self, _npu_camem_allocator):
