@@ -14,13 +14,10 @@ import pytest
 UNVERIFIED_GPU_WORKER_METHODS = (
     "checkpoint_prepare",
     "checkpoint_restore",
-    "_scoped_allocator_max_split",
     "_compile_or_warm_up_model",
     "_maybe_activate_jit_monitor",
     "_get_cudagraph_capture_context",
-    "get_compilation_match_table",
     "annotate_profile",
-    "randomize_dummy_inputs",
     "save_sharded_state",
     "save_tensorized_model",
     "elastic_ep_execute",
@@ -59,16 +56,122 @@ def test_shutdown_weight_transfer_engine_is_inherited():
 
 @pytest.mark.parametrize(
     "name",
-    ("reset_mm_cache", "compute_weight_checksums", "reset_weights"),
+    (
+        "reset_mm_cache",
+        "compute_weight_checksums",
+        "reset_weights",
+        "update_max_model_len",
+        "update_config",
+        "synchronize_device",
+        "randomize_dummy_inputs",
+        "_scoped_allocator_max_split",
+        "get_compilation_match_table",
+    ),
 )
 def test_model_accessors_are_inherited(name):
     from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
+    from vllm_ascend._310p.worker_310p import NPUWorker310
     from vllm_ascend.worker.worker import NPUWorker
 
-    # Every supported runner exposes get_model()/reset_mm_cache(), so these
-    # worker RPCs need no Ascend override.
-    assert getattr(NPUWorker, name) is getattr(GPUWorker, name)
+    # These worker RPCs and helpers need no Ascend override on either lane.
+    expected = inspect.getattr_static(GPUWorker, name, None)
+    if expected is None:
+        from vllm.v1.worker.worker_base import WorkerBase
+
+        expected = inspect.getattr_static(WorkerBase, name)
+    assert inspect.getattr_static(NPUWorker, name) is expected
+    assert inspect.getattr_static(NPUWorker310, name) is expected
+
+
+def test_inherited_update_config_synchronizes_worker_and_runner():
+    from vllm.config import LoadConfig
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    load_config = LoadConfig(load_format="auto")
+    worker = object.__new__(NPUWorker)
+    worker.vllm_config = SimpleNamespace(load_config=load_config)
+    worker.load_config = load_config
+    worker.model_runner = SimpleNamespace(load_config=load_config)
+
+    worker.update_config({"load_config": {"load_format": "dummy"}})
+
+    assert worker.vllm_config.load_config.load_format == "dummy"
+    assert worker.load_config is worker.vllm_config.load_config
+    assert worker.model_runner.load_config is worker.vllm_config.load_config
+
+    with pytest.raises(ValueError, match="not supported"):
+        worker.update_config({"cache_config": {"block_size": 32}})
+
+
+def test_inherited_update_max_model_len_updates_config_and_runner():
+    from vllm_ascend.worker.worker import NPUWorker
+
+    worker = object.__new__(NPUWorker)
+    worker.model_config = SimpleNamespace(max_model_len=1024)
+    worker.model_runner = Mock()
+
+    worker.update_max_model_len(2048)
+
+    assert worker.model_config.max_model_len == 2048
+    worker.model_runner.update_max_model_len.assert_called_once_with(2048)
+
+
+@pytest.mark.parametrize(
+    ("env_enabled", "dp_size", "expected"),
+    [(False, 1, False), (False, 2, False), (True, 1, False), (True, 2, True)],
+)
+def test_inherited_randomize_dummy_inputs(monkeypatch, env_enabled, dp_size, expected):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    monkeypatch.setattr(gpu_worker.envs, "VLLM_RANDOMIZE_DP_DUMMY_INPUTS", env_enabled)
+    worker = object.__new__(NPUWorker)
+    worker.parallel_config = SimpleNamespace(data_parallel_size=dp_size)
+
+    assert worker.randomize_dummy_inputs is expected
+
+
+def test_inherited_scoped_allocator_max_split_is_noop_on_npu(monkeypatch):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: False)
+    worker = object.__new__(NPUWorker)
+
+    with worker._scoped_allocator_max_split(21):
+        entered = True
+    assert entered is True
+
+
+def test_inherited_get_compilation_match_table_delegates(monkeypatch):
+    from vllm.compilation.passes import vllm_inductor_pass
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    expected = {"rms_norm": 4}
+    monkeypatch.setattr(vllm_inductor_pass, "get_match_table", lambda: expected)
+    worker = object.__new__(NPUWorker)
+
+    assert worker.get_compilation_match_table() == expected
+
+
+def test_inherited_synchronize_device_uses_torch_accelerator(monkeypatch):
+    import torch
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    sync = Mock()
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "synchronize", sync)
+    worker = object.__new__(NPUWorker)
+
+    worker.synchronize_device()
+
+    sync.assert_called_once_with()
 
 
 @pytest.mark.parametrize("drafter", ["absent", "draft-model", "other-speculator"])
