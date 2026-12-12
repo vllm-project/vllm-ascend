@@ -1,0 +1,4 @@
+pr: 24269
+entries:
+  - category: bugfix
+    text: Fixed preempt offload failing when a request reuses a cached CPU prefix and needs additional blocks with enable_offload_prefix_caching enabled.
