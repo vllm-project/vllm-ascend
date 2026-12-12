@@ -1154,14 +1154,14 @@ class NPUWorker(GPUWorker):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
-        if skip_lora_jit_warmup:
+        if skip_lora_jit_warmup and kernel_config is not None:
             kernel_config.enable_jit_warmup = False
         try:
             for size in sorted(warmup_sizes, reverse=True):
                 logger.info("Compile and warming up model for size %d", size)
                 self.model_runner._dummy_run(size)
         finally:
-            if skip_lora_jit_warmup:
+            if skip_lora_jit_warmup and kernel_config is not None:
                 kernel_config.enable_jit_warmup = jit_warmup_enabled
 
         from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
