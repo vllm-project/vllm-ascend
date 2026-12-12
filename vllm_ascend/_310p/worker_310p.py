@@ -29,7 +29,7 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
 from vllm_ascend.utils import is_rc_device, vllm_version_is
-from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
+from vllm_ascend.worker.worker import NPUWorker
 
 
 class NPUWorker310(NPUWorker):
@@ -48,7 +48,7 @@ class NPUWorker310(NPUWorker):
             return available_memory
         return super()._scale_kv_cache_memory_for_multi_group(available_memory)
 
-    def _create_model_runner(self):
+    def _make_model_runner(self):
         from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
 
         model_runner = NPUModelRunner310V2(self.vllm_config, self.device)
@@ -58,9 +58,7 @@ class NPUWorker310(NPUWorker):
     def init_device(self):
         self.device = self._init_device()
         torch_npu.npu.set_compile_mode(jit_compile=False)
-
-        init_workspace_manager(self.device, num_ubatches=1)
-        self.model_runner = self._create_model_runner()
+        self._init_workspace_and_model_runner()
 
     def save_sharded_state(
         self,

@@ -143,6 +143,8 @@ class TestNPUWorkerV2(TestBase):
 
     @staticmethod
     def _make_worker_for_lifecycle_test():
+        from contextlib import nullcontext
+
         from vllm_ascend.worker.worker import NPUWorker
 
         with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
@@ -151,8 +153,11 @@ class TestNPUWorkerV2(TestBase):
         worker.model_runner = MagicMock()
         worker.vllm_config = MagicMock()
         worker.vllm_config.model_config.enable_sleep_mode = False
+        worker.vllm_config.load_config = SimpleNamespace(release_weight_page_cache=False)
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
+        worker._external_weight_charges = SimpleNamespace(track=nullcontext, fallback_bytes=0)
+        worker._pp_transport = object()
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -206,21 +211,23 @@ class TestNPUWorkerV2(TestBase):
         self.assertIs(worker.model_runner, runner)
         report_usage_stats.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.get_ec_transfer")
-    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
+    @patch("vllm.v1.worker.gpu_worker.set_torch_threads_for_runtime")
+    @patch("vllm.v1.worker.gpu_worker.get_ec_transfer")
+    @patch("vllm.v1.worker.gpu_worker.has_ec_transfer", return_value=True)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_starts_ec_worker_services(
         self,
         _mock_shared_tp,
         mock_has_ec_transfer,
         mock_get_ec_transfer,
+        _mock_set_threads,
     ):
         """Start MRV2 EC services only after model loading completes."""
         events = []
         connector = mock_get_ec_transfer.return_value
         connector.start_worker_services.side_effect = lambda: events.append("ec")
         worker = self._make_worker_for_lifecycle_test()
-        worker.model_runner.load_model.side_effect = lambda: events.append("model")
+        worker.model_runner.load_model.side_effect = lambda **_kwargs: events.append("model")
 
         worker.load_model()
 
@@ -229,14 +236,16 @@ class TestNPUWorkerV2(TestBase):
         mock_get_ec_transfer.assert_called_once_with()
         connector.start_worker_services.assert_called_once_with()
 
-    @patch("vllm_ascend.worker.worker.get_ec_transfer")
-    @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
+    @patch("vllm.v1.worker.gpu_worker.set_torch_threads_for_runtime")
+    @patch("vllm.v1.worker.gpu_worker.get_ec_transfer")
+    @patch("vllm.v1.worker.gpu_worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_skips_ec_worker_services_when_disabled(
         self,
         _mock_shared_tp,
         mock_has_ec_transfer,
         mock_get_ec_transfer,
+        _mock_set_threads,
     ):
         worker = self._make_worker_for_lifecycle_test()
 
