@@ -117,6 +117,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.models import register_lazy_model_ops
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -721,6 +722,9 @@ class NPUWorker(GPUWorker):
         # TODO: Drop this separate call when supported vLLM FLA or Triton Ascend
         # versions fix import-time NPU init and general registration is restored.
         register_ascend_fla_customop()
+        # Model adapters register their OOT ops here: their upstream imports can
+        # query the accelerator, so they must follow device selection.
+        register_lazy_model_ops(self.vllm_config)
 
         self._init_workspace_and_model_runner()
 

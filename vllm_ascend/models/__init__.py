@@ -1,4 +1,60 @@
+import importlib
+from types import ModuleType
+from typing import TYPE_CHECKING
+
 from vllm import ModelRegistry
+
+if TYPE_CHECKING:
+    from torch import nn
+    from vllm.config import VllmConfig
+
+# Adapter modules that own a model family's Ascend registration and
+# capabilities. Each adapter declares the HF architectures it owns, so shared
+# worker and attention code never matches model names itself. An adapter
+# module provides ``ARCHITECTURES``, ``DECLARES_RECURRENT_LAYERS``,
+# ``register_lazy_ops(config)`` and
+# ``gated_attention_output_width(config, o_proj, num_heads, v_head_dim)``.
+MODEL_ADAPTERS = ("vllm_ascend.models.bailing_moe_v3",)
+
+
+def get_model_adapter(vllm_config: "VllmConfig") -> ModuleType | None:
+    """Resolve the adapter that owns ``vllm_config``'s architectures."""
+    model_config = getattr(vllm_config, "model_config", None)
+    architectures = set(getattr(model_config, "architectures", None) or ())
+    if not architectures:
+        return None
+    for module_name in MODEL_ADAPTERS:
+        adapter = importlib.import_module(module_name)
+        if architectures.intersection(adapter.ARCHITECTURES):
+            return adapter
+    return None
+
+
+def register_lazy_model_ops(vllm_config: "VllmConfig") -> None:
+    """Run the model adapter's operator registration after device selection.
+
+    Some upstream model modules query the accelerator at import time, so the
+    hook must run inside the worker once it selected its device.
+    """
+    adapter = get_model_adapter(vllm_config)
+    if adapter is not None:
+        adapter.register_lazy_ops(vllm_config)
+
+
+def model_declares_recurrent_layers(vllm_config: "VllmConfig") -> bool:
+    """Return True when the owning adapter declares recurrent attention layers."""
+    adapter = get_model_adapter(vllm_config)
+    return adapter is not None and adapter.DECLARES_RECURRENT_LAYERS
+
+
+def gated_attention_output_width(
+    vllm_config: "VllmConfig", o_proj: "nn.Module", num_heads: int, v_head_dim: int
+) -> int | None:
+    """Return the model-gated attention output width, or None for the default."""
+    adapter = get_model_adapter(vllm_config)
+    if adapter is None:
+        return None
+    return adapter.gated_attention_output_width(vllm_config, o_proj, num_heads, v_head_dim)
 
 
 def register_model():

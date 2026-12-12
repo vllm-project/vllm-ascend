@@ -1958,6 +1958,14 @@ def check_gdn_layer(vllm_config) -> bool:
     if not hasattr(model_config, "hf_config"):
         return False
 
+    # Model families whose checkpoint config omits ``layer_types`` declare their
+    # recurrent layers through their Ascend model adapter. Import inline
+    # because the adapter modules import this module.
+    from vllm_ascend.models import model_declares_recurrent_layers
+
+    if model_declares_recurrent_layers(vllm_config):
+        return True
+
     hf_config = model_config.hf_config
     for config in (hf_config, getattr(hf_config, "text_config", None)):
         if config is None:
