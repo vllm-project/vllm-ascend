@@ -14,12 +14,10 @@ import pytest
 UNVERIFIED_GPU_WORKER_METHODS = (
     "checkpoint_prepare",
     "checkpoint_restore",
-    "_scoped_allocator_max_split",
     "_compile_or_warm_up_model",
     "_maybe_activate_jit_monitor",
     "_get_cudagraph_capture_context",
     "get_compilation_match_table",
-    "annotate_profile",
     "randomize_dummy_inputs",
     "save_sharded_state",
     "save_tensorized_model",
@@ -415,11 +413,14 @@ def test_310p_constructor_device_runner_and_export(worker_constructor, monkeypat
 
     worker = construct_worker(worker_constructor, worker_310p.NPUWorker310)
     assert worker_310p.NPUWorker310.__bases__ == (worker_constructor.module.NPUWorker,)
+    assert "_make_model_runner" in vars(worker_310p.NPUWorker310)
     device, runner = object(), SimpleNamespace(model=object())
     init_device = Mock(return_value=device)
     monkeypatch.setattr(worker, "_init_device", init_device)
     workspace = Mock()
-    monkeypatch.setattr(worker_310p, "init_workspace_manager", workspace)
+    monkeypatch.setattr(worker_constructor.module, "init_workspace_manager", workspace)
+    usage = Mock()
+    monkeypatch.setattr(worker_constructor.module, "report_usage_stats", usage)
     compile_mode = Mock()
     monkeypatch.setattr(worker_310p.torch_npu.npu, "set_compile_mode", compile_mode)
     runner_module = ModuleType("vllm_ascend._310p.worker.v2.model_runner")
@@ -428,8 +429,9 @@ def test_310p_constructor_device_runner_and_export(worker_constructor, monkeypat
     worker.init_device()
     init_device.assert_called_once_with()
     compile_mode.assert_called_once_with(jit_compile=False)
-    workspace.assert_called_once_with(device, num_ubatches=1)
+    workspace.assert_called_once_with(device, 1)
     runner_module.NPUModelRunner310V2.assert_called_once_with(worker.vllm_config, device)
+    usage.assert_called_once_with(worker.vllm_config)
     assert worker.model_runner is runner
 
     loader_module = ModuleType("vllm_ascend._310p.sharded_state_loader_310p")
@@ -510,3 +512,64 @@ def test_init_device_selects_runner_and_orders_registration(
     assert worker.model_runner is runner
     if xlite:
         assert worker.xlite_runner is runner
+
+
+def test_stage3_load_model_and_annotate_profile_contracts(monkeypatch):
+    """Stage 3 delegates load_model to GPUWorker and unquarantines annotate_profile."""
+    from contextlib import nullcontext
+
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    from vllm_ascend.worker import worker as worker_module
+    from vllm_ascend.worker.worker import NPUWorker
+
+    assert NPUWorker.annotate_profile is GPUWorker.annotate_profile
+    assert NPUWorker._scoped_allocator_max_split is GPUWorker._scoped_allocator_max_split
+
+    # 1. annotate_profile handles both disabled and active profiler sessions.
+    worker = object.__new__(NPUWorker)
+    worker.profiler = None
+    with worker.annotate_profile(SimpleNamespace()):
+        pass
+
+    profiler = Mock(should_annotate=True)
+    profiler.annotate_context_manager.return_value = nullcontext()
+    worker.profiler = profiler
+    worker.vllm_config = SimpleNamespace(profiler_config=SimpleNamespace(detailed_trace_annotation=False))
+    scheduler_output = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="r1", num_computed_tokens=0)],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["r2", "r3"],
+            num_computed_tokens=[4, 4],
+            is_context_phase=lambda _req_id: False,
+        ),
+        num_scheduled_tokens={"r1": 8, "r2": 1, "r3": 1},
+        scheduled_encoder_input_stats=None,
+        iteration_details=SimpleNamespace(
+            num_ctx_requests=1, num_ctx_tokens=8, num_generation_requests=2, num_generation_tokens=2
+        ),
+    )
+    with worker.annotate_profile(scheduler_output):
+        pass
+    profiler.step.assert_called_once_with()
+    profiler.annotate_context_manager.assert_called_once_with("execute_context_1(8)_generation_2(2)")
+
+    # 2. load_model forwards load_dummy_weights through GPUWorker.load_model.
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        load_config=SimpleNamespace(release_weight_page_cache=False),
+        weight_transfer_config=None,
+    )
+    worker.model_runner = Mock()
+    worker.worker_sentinel = None
+    worker._external_weight_charges = SimpleNamespace(track=nullcontext, fallback_bytes=0)
+    worker._pp_transport = object()
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda_alike", lambda: False)
+    monkeypatch.setattr(gpu_worker, "has_ec_transfer", lambda: False)
+    monkeypatch.setattr(gpu_worker, "set_torch_threads_for_runtime", Mock())
+    monkeypatch.setattr(worker_module, "shared_expert_tp_enable", lambda: False)
+
+    worker.load_model(load_dummy_weights=True)
+
+    worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=True)

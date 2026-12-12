@@ -1443,10 +1443,14 @@ class TestNPUWorker(TestBase):
             # In external_launcher mode, it doesn't enter middle processing logic, returns result directly
             self.assertEqual(result, mock_model_output)
 
+    @patch("vllm.v1.worker.gpu_worker.set_torch_threads_for_runtime")
+    @patch("vllm.v1.worker.gpu_worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class):
+    def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class, _mock_has_ec, _mock_set_threads):
         """Test load_model method - with sleep mode enabled"""
+        from contextlib import nullcontext
+
         from vllm_ascend.worker.worker import NPUWorker
 
         # Create worker mock
@@ -1456,9 +1460,12 @@ class TestNPUWorker(TestBase):
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = True
+            worker.vllm_config.load_config = SimpleNamespace(release_weight_page_cache=False)
             worker.vllm_config.weight_transfer_config = None
             worker.vllm_config.kv_transfer_config = None
             worker.worker_sentinel = None
+            worker._external_weight_charges = SimpleNamespace(track=nullcontext, fallback_bytes=0)
+            worker._pp_transport = object()
 
             # Setup allocator mock
             mock_allocator = MagicMock()
@@ -1471,14 +1478,18 @@ class TestNPUWorker(TestBase):
             worker.load_model()
 
             # Verify calls
-            mock_allocator_class.get_instance.assert_called_once()
+            self.assertEqual(mock_allocator_class.get_instance.call_count, 2)
             mock_allocator.get_current_usage.assert_called_once()
             mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-            worker.model_runner.load_model.assert_called_once()
+            worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=False)
 
+    @patch("vllm.v1.worker.gpu_worker.set_torch_threads_for_runtime")
+    @patch("vllm.v1.worker.gpu_worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
+    def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp, _mock_has_ec, _mock_set_threads):
         """Joining prewarm threads belongs to the shared model load, not the worker."""
+        from contextlib import nullcontext
+
         from vllm_ascend.worker.worker import NPUWorker
 
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
@@ -1486,15 +1497,18 @@ class TestNPUWorker(TestBase):
             worker.model_runner = MagicMock()
             worker.vllm_config = MagicMock()
             worker.vllm_config.model_config.enable_sleep_mode = False
+            worker.vllm_config.load_config = SimpleNamespace(release_weight_page_cache=False)
             worker.vllm_config.weight_transfer_config = None
             worker.worker_sentinel = None
+            worker._external_weight_charges = SimpleNamespace(track=nullcontext, fallback_bytes=0)
+            worker._pp_transport = object()
 
             with (
                 patch("vllm_ascend.model_executor.warmup.nz_warmup.join_nz_warm_thread") as join_nz,
             ):
                 worker.load_model()
 
-            worker.model_runner.load_model.assert_called_once()
+            worker.model_runner.load_model.assert_called_once_with(load_dummy_weights=False)
             join_nz.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.CaMemAllocator")

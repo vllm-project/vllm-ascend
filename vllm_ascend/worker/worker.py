@@ -41,8 +41,6 @@ from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, i
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
     ensure_ec_transfer_shutdown,
-    get_ec_transfer,
-    has_ec_transfer,
 )
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
@@ -309,9 +307,6 @@ class NPUWorker(GPUWorker):
     def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_restore is not validated on Ascend.")
 
-    def _scoped_allocator_max_split(self, max_split_size_mb: int):
-        raise NotImplementedError("GPUWorker._scoped_allocator_max_split is not validated on Ascend.")
-
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         raise NotImplementedError("GPUWorker._compile_or_warm_up_model is not validated on Ascend.")
 
@@ -323,9 +318,6 @@ class NPUWorker(GPUWorker):
 
     def get_compilation_match_table(self) -> dict[str, int]:
         raise NotImplementedError("GPUWorker.get_compilation_match_table is not validated on Ascend.")
-
-    def annotate_profile(self, scheduler_output):
-        raise NotImplementedError("GPUWorker.annotate_profile is not validated on Ascend.")
 
     @property
     def randomize_dummy_inputs(self) -> bool:
@@ -1071,27 +1063,22 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
-    def load_model(self) -> None:
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        empty_cache_context: AbstractContextManager[Any]
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
-            context = allocator.use_memory_pool(tag="weights")
-        else:
-            context = nullcontext()  # type: ignore
-
-        # vLLM #57516 reclaims cached memory inside `load_model` via
-        # `torch.accelerator.empty_cache()`. Inside the sleep-mode pluggable
-        # memory pool `torch.npu.empty_cache()` trips "captures_underway.empty()",
-        # so neutralize it while weights load on both supported lanes; the pool
-        # is reclaimed by sleep()/wake_up().
-        empty_cache_context: AbstractContextManager[Any]
-        if self.vllm_config.model_config.enable_sleep_mode:
+            # vLLM #57516 reclaims cached memory inside `load_model` via
+            # `torch.accelerator.empty_cache()`. Inside the sleep-mode pluggable
+            # memory pool `torch.npu.empty_cache()` trips "captures_underway.empty()",
+            # so neutralize it while weights load on both supported lanes; the pool
+            # is reclaimed by sleep()/wake_up().
             empty_cache_context = patch("torch.npu.empty_cache", lambda: None)
         else:
             empty_cache_context = nullcontext()
 
-        with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
-            self.model_runner.load_model()
+        with empty_cache_context:
+            super().load_model(load_dummy_weights=load_dummy_weights)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1104,23 +1091,8 @@ class NPUWorker(GPUWorker):
             ):
                 raise ValueError("shared_expert_tensor_parallel_size > 1 requires a layer using shared-expert TP.")
 
-        if has_ec_transfer():
-            get_ec_transfer().start_worker_services()
-
         if self.worker_sentinel is not None:
             self.worker_sentinel.init_num_local_experts()
-
-        if self.vllm_config.weight_transfer_config is not None:
-            from vllm.distributed.weight_transfer.factory import (
-                WeightTransferEngineFactory,
-            )
-
-            self.weight_transfer_engine = WeightTransferEngineFactory.create_engine(
-                self.vllm_config.weight_transfer_config,
-                self.vllm_config,
-                self.device,
-                self.model_runner.get_model(),
-            )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
