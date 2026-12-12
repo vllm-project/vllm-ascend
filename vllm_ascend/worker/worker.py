@@ -950,6 +950,8 @@ class NPUWorker(GPUWorker):
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         shares_attention_pool = False
         from vllm_ascend.models.hy_v4_flash.config import is_hy4_packed_cache
+
+        # V2 is the only model runner; its KV-cache helpers apply unconditionally.
         from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache
 
         if (
