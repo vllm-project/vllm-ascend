@@ -85,6 +85,8 @@ if TYPE_CHECKING:
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    pcp_size: int = 1
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -742,7 +744,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
-    def _layerwise_save_mask(self, keys: Iterable[str], group_id: int) -> list[bool] | None:
+    def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
         if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return None
         tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step

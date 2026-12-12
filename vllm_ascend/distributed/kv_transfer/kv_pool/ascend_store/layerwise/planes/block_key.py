@@ -16,8 +16,7 @@ Two session protocols live here, both ending in the same worker store I/O:
 from __future__ import annotations
 
 from copy import copy
-from operator import itemgetter
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 from vllm.logger import logger
 
@@ -36,16 +35,6 @@ if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
-
-
-_SaveEntry = TypeVar("_SaveEntry", bound=tuple[str, int | None] | tuple[str, int | None, int])
-
-
-def owned_save_entries(worker: LayerwiseKVPoolWorker, entries: list[_SaveEntry], group: int) -> list[_SaveEntry]:
-    mask = worker._layerwise_save_mask(map(itemgetter(0), entries), group)
-    if mask is None:
-        return entries
-    return [entry for entry, owned in zip(entries, mask, strict=True) if owned]
 
 
 def selected(mask, index: int) -> bool:
@@ -144,10 +133,13 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             key_slots.append((key, block_index - start_block, block_index))
 
         if request.partial_block_index is not None:
-            key = worker._make_layerwise_full_key(0, f"{request.req_id}_lastblock")
-            key_slots.append((key, None, request.partial_block_index))
+            key_slots.append(
+                (worker._make_layerwise_full_key(0, f"{request.req_id}_lastblock"), None, request.partial_block_index)
+            )
 
-        key_slots = owned_save_entries(worker, key_slots, 0)
+        save_mask = worker._layerwise_save_mask(key for key, _, _ in key_slots)
+        if save_mask is not None:
+            key_slots = [entry for entry, owned in zip(key_slots, save_mask, strict=True) if owned]
         requested_keys = list(dict.fromkeys(key for key, _, _ in key_slots))
         if not requested_keys:
             return
@@ -335,7 +327,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not request.can_save or not worker._is_layerwise_save_owner(group):
                     continue
                 key_indices = [(key(index), index) for index in range(start, end) if selected(store_mask, index)]
-                key_indices = owned_save_entries(worker, key_indices, group)
+                save_mask = worker._layerwise_save_mask((name for name, _ in key_indices), group)
+                if save_mask is not None:
+                    key_indices = [entry for entry, owned in zip(key_indices, save_mask, strict=True) if owned]
                 names = [name for name, _ in key_indices]
                 with worker._put_started_keys_lock:
                     started = set(names) & worker._put_started_keys

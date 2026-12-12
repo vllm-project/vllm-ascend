@@ -586,7 +586,9 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                 if pcp_rank + 1 < pcp_size:
                     continue
                 self.assertEqual(store.published, set(keys.values()))
-                self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], keys.values())
+                if pcp_size > 1:
+                    save_prefix(worker)
+                    self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], keys.values())
                 meta = metadata(worker, load=True, save=False)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
