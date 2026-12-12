@@ -80,6 +80,11 @@ def runtime_moe_all_reduce(monkeypatch):
     monkeypatch.setattr(custom_ops, "get_forward_context", lambda: context)
     monkeypatch.setattr(
         custom_ops,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, device_communicator=None),
+    )
+    monkeypatch.setattr(
+        custom_ops,
         "tensor_model_parallel_all_reduce",
         lambda states: fused_moe_module.tensor_model_parallel_all_reduce(states),
     )
@@ -338,7 +343,10 @@ def test_unquantized_apply_builds_current_fused_experts_input(monkeypatch, moe_c
 )
 def test_runner_reduction_contract(monkeypatch, moe_comm_type, is_sequence_parallel, expected):
     runner = AscendMoERunner.__new__(AscendMoERunner)
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel)
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sequence_parallel,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.ascend_shared_experts = SimpleNamespace(
         parallel_mode=MagicMock(return_value=SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP)
     )
@@ -374,7 +382,13 @@ def test_final_output_never_all_reduces_sequence_shards(
     runner = AscendMoERunner.__new__(AscendMoERunner)
     runner.layer_name = "test.reduction"
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sequence_parallel)
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sequence_parallel,
+        tp_size=1,
+        ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = None
     states = torch.ones(2, 4)
@@ -393,10 +407,12 @@ def test_final_output_never_all_reduces_sequence_shards(
     )
 
     if should_reduce:
-        assert result is reduced_states
+        assert result is states
+        torch.testing.assert_close(result, reduced_states)
         all_reduce.assert_called_once_with(states)
     else:
         assert result is states
+        torch.testing.assert_close(result, torch.ones_like(states))
         all_reduce.assert_not_called()
 
 
@@ -421,7 +437,13 @@ def test_shared_output_reduction_depends_on_weight_layout(
     runner = AscendMoERunner.__new__(AscendMoERunner)
     runner.layer_name = "test.reduction"
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=False)
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=False,
+        tp_size=1,
+        ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
+    )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = SimpleNamespace(parallel_mode=MagicMock(return_value=mode))
     shared_output = torch.ones(2, 4)
@@ -439,10 +461,12 @@ def test_shared_output_reduction_depends_on_weight_layout(
     )
 
     if reduce_shared:
-        assert result is reduced_output
+        assert result is shared_output
+        torch.testing.assert_close(result, reduced_output)
         all_reduce.assert_called_once_with(shared_output)
     else:
         assert result is shared_output
+        torch.testing.assert_close(result, torch.ones_like(shared_output))
         all_reduce.assert_not_called()
 
 
@@ -465,10 +489,12 @@ def test_local_shared_expert_dp_reduces_partial_routed_output(
     runtime_moe_all_reduce.no_compile_layers[runner.layer_name] = runner
     runner.ascend_shared_experts = SimpleNamespace(parallel_mode=MagicMock(return_value=mode))
     runner.routed_output_transform = None
+    # EP keeps routed experts local while the actual TP group still spans two ranks.
     runner.moe_config = SimpleNamespace(
         is_sequence_parallel=False,
-        tp_size=2,
+        tp_size=1,
         ep_size=2,
+        tp_group=SimpleNamespace(world_size=2),
     )
     routed_output = torch.ones(2, 4)
     reduced_output = routed_output + 1
@@ -485,7 +511,8 @@ def test_local_shared_expert_dp_reduces_partial_routed_output(
     )
 
     if reduce_routed:
-        assert result is reduced_output
+        assert result is routed_output
+        torch.testing.assert_close(result, reduced_output)
         assert result_is_reduced
         all_reduce.assert_called_once_with(routed_output)
     else:
@@ -3338,7 +3365,12 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
     nn.Module.__init__(runner)
     runner.layer_name = "test.runtime_maybe_all_reduce"
     context.no_compile_layers[runner.layer_name] = runner
-    runner.moe_config = SimpleNamespace(is_sequence_parallel=is_sp, tp_size=tp_size, ep_size=tp_size)
+    runner.moe_config = SimpleNamespace(
+        is_sequence_parallel=is_sp,
+        tp_size=1,
+        ep_size=tp_size,
+        tp_group=SimpleNamespace(world_size=tp_size),
+    )
     runner.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(has_unpadded_output=False))
     runner.routed_scaling_factor = 1.0
     runner.routed_output_transform = (lambda x: x.square()) if layout == "latent" else None

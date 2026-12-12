@@ -208,7 +208,7 @@ def test_layerwise_handoff_retries_only_before_dispatch(monkeypatch, stage, firs
 def test_failed_encode_releases_scores(monkeypatch, state):
     async def check():
         routing = state()
-        monkeypatch.setattr(proxy, "calculate_messages_size", lambda *_: {"mul_token": 32, "text_char_count": 0})
+        monkeypatch.setattr(proxy, "calculate_messages_size", lambda *_, **__: {"mul_token": 32, "text_char_count": 0})
         monkeypatch.setattr(
             proxy, "send_request_to_encode_service", AsyncMock(side_effect=httpx.ReadError("encoder offline"))
         )
