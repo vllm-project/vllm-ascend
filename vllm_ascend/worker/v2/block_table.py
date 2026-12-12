@@ -73,6 +73,7 @@ class AscendBlockTables(BlockTables):
             dtype=torch.int32,
             device=self.device,
         )
+        self._slot_mapping_prefix: tuple[torch.Tensor, int, torch.Tensor] | None = None
 
     def compute_slot_mappings(
         self,
@@ -85,8 +86,18 @@ class AscendBlockTables(BlockTables):
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
+        cached = self._slot_mapping_prefix
+        if out is not None:
+            view = slot_mappings[:, :num_tokens_padded]
+        elif cached is None or cached[0] is not slot_mappings or cached[1] != num_tokens_padded:
+            view = (
+                slot_mappings if slot_mappings.shape[1] == num_tokens_padded else slot_mappings[:, :num_tokens_padded]
+            )
+            self._slot_mapping_prefix = (slot_mappings, num_tokens_padded, view)
+        else:
+            view = cached[2]
         if num_groups == 0:
-            return slot_mappings[:, :num_tokens_padded]
+            return view
         slot_mapping_enabled = self.slot_mapping_enabled
         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
             slot_mappings.shape[1],
@@ -108,4 +119,4 @@ class AscendBlockTables(BlockTables):
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
         )
-        return slot_mappings[:, :num_tokens_padded]
+        return view

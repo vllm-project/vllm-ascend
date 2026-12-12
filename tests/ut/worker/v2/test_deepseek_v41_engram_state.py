@@ -192,8 +192,10 @@ def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkey
         def __init__(self, size):
             self.np = np.zeros(size, dtype=np.int32)
             self.gpu = torch.zeros(size, dtype=torch.int32)
+            self.copy_count = 0
 
         def copy_to_gpu(self, count):
+            self.copy_count += 1
             self.gpu[:count].copy_(torch.from_numpy(self.np[:count]))
 
     captured = {}
@@ -227,4 +229,5 @@ def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkey
 
     assert state._replay_start.gpu.shape == (8,)
     assert torch.count_nonzero(state._replay_start.gpu) == 0
+    assert state._replay_start.copy_count == 0
     assert captured["model_specific_attn_metadata"] is None
