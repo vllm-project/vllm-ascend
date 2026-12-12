@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
 from typing import TYPE_CHECKING, Any
@@ -819,15 +819,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                     }
                 )
             return prefill_fia_params
-        assert self.input_batch is not None
-        num_reqs = active_draft_request_count(self)
         query_start_loc = list(range(1, num_reqs_padded + 1))
         fia_params: list[dict[str, Any]] = []
-        for step in range(1, self.num_speculative_steps):
-            seq_lens = [
-                min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
-            ]
-            seq_lens.extend([0] * (num_reqs_padded - num_reqs))
+        for seq_lens in self._iter_decode_kv_lens(num_reqs_padded):
             for layer_name in self.draft_attn_layer_names:
                 fia_params.append(
                     {
@@ -850,15 +844,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Build MLA DCP draft decode attention parameters."""
         assert self.dcp_manager is not None
         assert not is_draft_model_prefill
-        assert self.input_batch is not None
         parallel_config = self.draft_vllm_config.parallel_config
-        num_reqs = active_draft_request_count(self)
         fia_params: list[dict[str, Any]] = []
-        for step in range(1, self.num_speculative_steps):
-            seq_lens = [
-                min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
-            ]
-            seq_lens.extend([0] * (num_reqs_padded - num_reqs))
+        for seq_lens in self._iter_decode_kv_lens(num_reqs_padded):
             kv_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
             local_kv_lens = get_dcp_local_seq_lens(
                 kv_lens_cpu,
@@ -876,6 +864,20 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 }
                 fia_params.append(params)
         return fia_params
+
+    def _iter_decode_kv_lens(self, num_reqs_padded: int) -> Iterator[list[int]]:
+        """Convert the live host lengths once for all follow-up steps in this replay."""
+        assert self.input_batch is not None
+        if self.num_speculative_steps < 2:
+            return
+        num_reqs = active_draft_request_count(self)
+        live_lens = self.input_batch.seq_lens_np[:num_reqs].tolist()
+        padding = [0] * (num_reqs_padded - num_reqs)
+        max_model_len = self.max_model_len
+        for step in range(1, self.num_speculative_steps):
+            seq_lens = [min(length + step, max_model_len) for length in live_lens]
+            seq_lens.extend(padding)
+            yield seq_lens
 
     def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):
         # NOTE(drslark) to achieve fully alignment with vllm, `num_rejected` should be subtracted from `seq_lens`
