@@ -124,6 +124,26 @@ class TestCoverage:
         errors, warnings = gate.check_coverage(rules, ["real/file.py"])
         assert any("stale" in f and "deleted_dir" in f for f in errors)
 
+    def test_stale_entry_caused_by_pr_deleted_file(self):
+        # A PR that deletes a tracked file must be told to drop its
+        # CODEOWNERS entry in the same PR, even though the file still
+        # exists on the base branch the coverage check runs against.
+        rules = gate.parse_codeowners("/some_dir/old.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["some_dir/old.py"], deleted=["some_dir/old.py"])
+        assert any("stale" in f and "some_dir/old.py" in f for f in errors)
+
+    def test_pr_deleted_file_does_not_flag_unrelated_entry(self):
+        # Deleting one file must not make an entry for another file stale.
+        rules = gate.parse_codeowners("/kept.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["kept.py"], deleted=["gone.py"])
+        assert errors == []
+
+    def test_renamed_file_counts_as_deleted_for_staleness(self):
+        # Renaming leaves the old path gone; an entry pinned to it is stale.
+        rules = gate.parse_codeowners("/some_dir/old.py @alice\n")
+        errors, _ = gate.check_coverage(rules, ["some_dir/old.py", "some_dir/new.py"], deleted=["some_dir/old.py"])
+        assert any("stale" in f and "some_dir/old.py" in f for f in errors)
+
     def test_todo_entry_not_stale_checked(self):
         # TODO entries are inactive; they must not trigger stale errors.
         rules = gate.parse_codeowners("# TODO(owner): /some_dir\n# /some_dir @a\n")
