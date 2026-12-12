@@ -491,9 +491,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
 
     @staticmethod
-    def _get_transfer_block_shape(
-        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: Any = None
-    ) -> tuple[int, ...]:
+    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
         """Describe single-head NHD as byte-equivalent HND without changing the cache."""
         shape = tuple(cache.shape[1:])
         if (
@@ -503,14 +501,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         ):
             return shape
 
-        heads = spec.num_kv_heads
-        qsa_hnd = False
         if isinstance(spec, QSAMXFP8Spec):
-            from vllm_ascend.models.qwen4_exp.cache_config import use_hnd_kv_cache_layout
-
-            # QSA scale pages can have equal head and scale-group dimensions.
-            qsa_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
-        if len(shape) > 3 or qsa_hnd:
+            return shape
+        heads = spec.num_kv_heads
+        if len(shape) > 3:
             # Packed/blocked HND caches (for example C8-MXFP PA_NZ K/V and
             # E8M0 scale caches) keep the KV-head axis first while splitting
             # the token or head-dimension axes into additional fragments.
@@ -675,9 +669,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(
-                            spec, cache, getattr(self.kv_cache_config, "kv_cache_layout", None)
-                        )
+                        block_shape = self._get_transfer_block_shape(spec, cache)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
