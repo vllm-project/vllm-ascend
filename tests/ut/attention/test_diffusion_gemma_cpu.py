@@ -160,10 +160,11 @@ def test_diffusion_causal_fia_window_matches_upstream_boundary():
         "AscendAttentionBackendImpl",
         method="_get_fia_mask_params",
         AscendMetadata=object,
+        AttentionType=SimpleNamespace(ENCODER_ONLY="encoder_only"),
         SWA_INT_MAX=2147483647,
         torch=torch,
     )
-    impl = SimpleNamespace(sliding_window=1024)
+    impl = SimpleNamespace(sliding_window=1024, attn_type="decoder")
     metadata = SimpleNamespace(causal=True, attn_mask=None, diffusion_causal=torch.tensor([True]))
     _, sparse_mode, left, right = mask_params(impl, metadata, torch.device("cpu"))
     assert (sparse_mode, left, right) == (4, 1023, 0)
