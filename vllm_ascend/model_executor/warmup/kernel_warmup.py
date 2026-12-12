@@ -29,6 +29,9 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.model_executor.warmup.paged_decode_attn_warmup import (
+    paged_decode_attn_warmup,
+)
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 if TYPE_CHECKING:
@@ -220,6 +223,8 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+        # Compile the opt-in Triton decode kernel before ACL-graph capture.
+        paged_decode_attn_warmup(worker)
     pruned = _prune_unlaunchable_registrations(registry)
     if dspark_registered or pruned:
         logger.info(
