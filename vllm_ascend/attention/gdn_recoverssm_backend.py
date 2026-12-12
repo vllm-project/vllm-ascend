@@ -22,7 +22,7 @@ DEFAULT_VECTOR_BLOCKS = 64
 
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
     """Return whether hardware and speculative ReplaySSM flags select the A5 TileLang backend."""
-    if not get_current_hardware_profile().supports(HardwareCapability.TILELANG_GDN_RECOVERSSM):
+    if not get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG):
         return False
     spec = getattr(config, "speculative_config", None)
     if spec is None or getattr(config, "model_config", None) is getattr(spec, "draft_model_config", None):
