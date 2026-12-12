@@ -417,12 +417,13 @@ def test_replay_metadata_preserves_architecture_behavior(monkeypatch, architectu
     captured: dict[str, Any] = {}
 
     @contextmanager
-    def factory(positions, pad, seq_lens_cpu=None, *, attn_state=None, parallel_config=None):
+    def factory(positions, pad, seq_lens_cpu=None, *, attn_state=None, parallel_config=None, is_runtime_idle_dp=False):
         if architecture == "MLA":
             assert seq_lens_cpu.tolist() == [5, 0]
         else:
             assert seq_lens_cpu is None
         assert parallel_config is spec.vllm_config.parallel_config
+        assert is_runtime_idle_dp is False
         captured.update(pad=pad, attn_state=attn_state)
         yield
 

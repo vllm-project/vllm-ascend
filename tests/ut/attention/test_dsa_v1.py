@@ -1957,6 +1957,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
         block_table_tensor=torch.tensor([[3]], dtype=torch.int32),
         max_seq_len=8,
         causal=True,
+        is_runtime_idle_dp=False,
         replace=MagicMock(return_value=local_common),
     )
     gather_block_tables = MagicMock(return_value=global_block_tables)
@@ -2029,6 +2030,7 @@ def test_pcp_metadata_builds_global_view_when_batch_has_prefill():
     assert global_common.block_table_tensor is global_block_table
     assert torch.equal(global_common.slot_mapping, global_slot_mapping)
     assert global_common.attn_state is global_batch.attn_state
+    assert global_common.is_runtime_idle_dp is False
     assert global_call.kwargs["num_actual_reqs"] == global_batch.num_reqs
     assert global_call.kwargs["can_use_rope_cache"] is False
     assert global_call.kwargs["common_ratio_to_sas_metadata"] == {}
