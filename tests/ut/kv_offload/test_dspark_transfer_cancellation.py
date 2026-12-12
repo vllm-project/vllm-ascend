@@ -164,7 +164,8 @@ def _fixture(names=("cancel",), *, admit=True):
     upstream.encoder_cache_manager = Mock()
     upstream.connector = connector
     upstream.defer_block_free = False
-    # Upstream main records deferred async connector loads here.
+    # Upstream main consults the connector-agnostic KV checksum scheduler here.
+    upstream.kv_checksum = None  # type: ignore[attr-defined]
     upstream.deferred_loads = {}
     upstream.vllm_config = SimpleNamespace(kv_transfer_config=None)
     upstream.kv_cache_config = SimpleNamespace(kv_cache_groups=[None, None, None])
