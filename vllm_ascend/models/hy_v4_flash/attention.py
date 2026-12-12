@@ -30,7 +30,6 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -976,7 +975,9 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self):
         return FlashAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config):
+    def get_kv_cache_config(self, vllm_config):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+
         geometry = dict(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
@@ -984,24 +985,14 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
             dtype=torch.uint8 if self.use_fp8_cache else torch.bfloat16,
         )
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-            return HiddenStateCacheSpec(**geometry)
+            return FullAttentionManager.layer_config(HiddenStateCacheSpec(**geometry))
+        spec = MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT)
         if self.is_window_layer:
-            return SlidingWindowMLASpec(
-                **geometry,
-                cache_dtype_str=PACKED_CACHE_FORMAT,
+            return SlidingWindowManager.layer_config(
+                spec,
                 sliding_window=self.window,
                 # A P/D consumer can replay the final prefill token.
                 extra_retained_tokens=int(vllm_config.kv_transfer_config is not None),
-            )
-        return MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT)
-
-    def get_kv_cache_config(self, vllm_config):
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-
-        spec = self.get_kv_cache_spec(vllm_config)
-        if isinstance(spec, SlidingWindowMLASpec):
-            return SlidingWindowManager.layer_config(
-                spec, sliding_window=spec.sliding_window, extra_retained_tokens=spec.extra_retained_tokens
             )
         return FullAttentionManager.layer_config(spec)
 

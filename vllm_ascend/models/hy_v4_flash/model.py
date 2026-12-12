@@ -30,6 +30,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 
 from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
+from .config import group_hy4_packed_cache
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
@@ -199,7 +200,21 @@ class AscendFlashModel(HYV4FlashModel):
         return super().embed_input_ids(input_ids.clamp_min(0) if self.uses_dfly else input_ids)
 
 
-class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
+class _FlashModelHooks:
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+            return get_kv_cache_groups(vllm_config, layer_configs)
+        return group_hy4_packed_cache(layer_configs)
+
+    @staticmethod
+    def get_model_state_cls():
+        return FlashModelState
+
+
+class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
     model_cls = AscendFlashModel
     supports_pp = False
     hf_to_vllm_mapper = replace(
@@ -234,10 +249,6 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
             prepared_engram,
         )
 
-    @staticmethod
-    def get_model_state_cls():
-        return FlashModelState
-
     def load_weights(self, weights):
         return super().load_weights(remap_block_fp8_scale(name, value, self.quant_config) for name, value in weights)
 
@@ -255,7 +266,7 @@ class AscendHYV4FlashForCausalLM(HYV4FlashForCausalLM):
 @MULTIMODAL_REGISTRY.register_processor(
     HYV4VLMultiModalProcessor, info=HYV4FlashVLProcessingInfo, dummy_inputs=HYV4VLDummyInputsBuilder
 )
-class AscendHYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
+class AscendHYV4FlashVLForConditionalGeneration(_FlashModelHooks, UpstreamFlashVL):
     """Accept the published VL checkpoint architecture for text-only serving."""
 
     supports_pp = False
@@ -269,10 +280,6 @@ class AscendHYV4FlashVLForConditionalGeneration(UpstreamFlashVL):
         # and constructs the language model through the public model registry.
         HYV4VLForConditionalGeneration.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.language_model.token_lookback_depth
-
-    @staticmethod
-    def get_model_state_cls():
-        return FlashModelState
 
     def forward(
         self,

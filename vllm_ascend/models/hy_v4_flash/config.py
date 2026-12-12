@@ -66,14 +66,17 @@ def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
 
 
 def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
-    from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-
+    if not configs or not all(is_hy4_packed_cache(config.spec) for config in configs.values()):
+        raise ValueError("HY4 packed cache grouping requires packed attention layers.")
     if len({config.spec.page_size_bytes for config in configs.values()}) != 1:
         raise ValueError("HY4 packed cache groups require equal physical page sizes.")
-    full = [name for name, config in configs.items() if isinstance(config.spec, MLAAttentionSpec)]
-    sliding = [name for name, config in configs.items() if isinstance(config.spec, SlidingWindowMLASpec)]
+    full = [name for name, config in configs.items() if config.manager_cls is FullAttentionManager]
+    sliding = [name for name, config in configs.items() if config.manager_cls is SlidingWindowManager]
+    if len(full) + len(sliding) != len(configs):
+        raise ValueError("HY4 packed cache requires full or sliding attention managers.")
     # Mooncake uses these group indices across P/D and PP. Keep contiguous
     # equally sized groups, with full-attention layers before sliding layers.
     group_size = gcd(len(full), len(sliding))

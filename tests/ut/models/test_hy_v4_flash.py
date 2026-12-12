@@ -904,6 +904,70 @@ def test_packed_cache_uses_upstream_views_and_preserves_overlays(monkeypatch, dt
         validate_packed_cache_layout(config, specs)
 
 
+@pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+@pytest.mark.parametrize("retention", [0, None])
+def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, retention):
+    from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    resolved = []
+
+    def resolve(*args):
+        resolved.append(args)
+        return model_class, None
+
+    runtime = SimpleNamespace(
+        model_config=SimpleNamespace(
+            supports_kv_cache_grouping=supports_kv_cache_grouping(model_class),
+            architectures=[model_class.__name__],
+            hf_config=SimpleNamespace(model_type="hy_v4_flash"),
+            registry=SimpleNamespace(resolve_model_cls=resolve),
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            block_size=64,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+            prefix_cache_retention_interval=retention,
+        ),
+        kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+    )
+    configs = {
+        f"layer.{index}": attention.AscendHYV4FlashAttention.get_kv_cache_config(
+            SimpleNamespace(
+                cache_width=1000, use_fp8_cache=dtype == torch.uint8, is_window_layer=index >= 12, window=512
+            ),
+            runtime,
+        )
+        for index in range(42)
+    }
+    assert all(type(config.spec) is MLAAttentionSpec and config.spec.dtype == dtype for config in configs.values())
+    full = configs["layer.0"].spec
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
+    assert len(resolved) == 1 and len(groups) == 7
+    assert [group.layer_names for group in groups] == [
+        [f"layer.{index}" for index in range(start, start + 6)] for start in range(0, 42, 6)
+    ]
+    assert [group.manager_cls for group in groups] == [FullAttentionManager] * 2 + [SlidingWindowManager] * 5
+    assert all(group.manager_config.params.extra_retained_tokens == 1 for group in groups[2:])
+
+    # Core still owns placement and byte accounting; groups overlay six slots.
+    config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=2)
+    assert config.prefix_cache_retention_interval is retention
+    assert len(config.kv_cache_tensors) == 7
+    for descriptor in config.kv_cache_tensors:
+        assert descriptor.size == 2 * 6 * full.page_size_bytes
+        assert descriptor.offset == 0
+        assert descriptor.block_stride == full.page_size_bytes
+        assert descriptor.layer_stride == 2 * full.page_size_bytes
+
+
 def test_flash_backend_supports_updatable_graph():
     from vllm_ascend.models.hy_v4_flash.attention import FlashAttentionBackend
     from vllm_ascend.utils import use_updatable_graph
