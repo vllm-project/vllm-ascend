@@ -1772,11 +1772,13 @@ For the v0.23.0 AscendStore KV Pool known issues, see [vllm-ascend issue #12390]
 
 ### Issue 8: Lazy Init for KV Pool with Fabric Memory and Specific Models
 
-On HDK versions earlier than 26.1, when fabric memory is enabled (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and running one of the affected model families below, the vLLM service hangs during startup with the KV Pool enabled. Lazy store initialization defers the store setup so the service starts normally.
+On HDK versions earlier than 26.1, the vLLM service can hang during startup when KV Pool and fabric memory (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) are enabled for the models listed below.
 
-When lazy init is enabled, the store is not created during backend construction. Instead, it is set up on the first `put()` call and guarded by a lock, so later `put()` calls reuse the same store. Before the first `put()`, `exists()` treats keys as missing so the first store request can reach `put()`; pool lookups that happen before initialization therefore report a miss and the affected requests fall back to recompute once — a safe degradation, not an error.
+**Mooncake decode workers (`kv_role="kv_consumer"`) now initialize the store during startup.** Lazy initialization could cause memory allocation to overlap with incoming KV transfers, causing the receive operation to time out and the service to hang. If a decode worker hangs during startup, upgrade HDK to **26.1 or later**.
 
-Lazy initialization is requested automatically — no configuration is needed — for the following model families when the Mooncake/Memcache backend runs under fabric memory:
+For other Mooncake roles and Memcache, lazy initialization remains available. When lazy init is enabled, the store is not created during backend construction. Instead, it is set up on the first `put()` call and guarded by a lock, so later `put()` calls reuse the same store. Before the first `put()`, `exists()` treats keys as missing so the first store request can reach `put()`; pool lookups that happen before initialization therefore report a miss and the affected requests fall back to recompute once — a safe degradation, not an error.
+
+Lazy initialization is requested automatically — no configuration is needed — for the following model families when using fabric memory with Mooncake (except `kv_consumer`) or Memcache:
 
 | Model family | When lazy init is requested |
 | :--- | :--- |
