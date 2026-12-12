@@ -354,12 +354,12 @@ jobs:
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
           python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
-            "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261203200000" \
-            "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261203200000" \
-            "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261203200000" \
-            "flash-mla-ascend===0.1.0+gbfba1fd.cann9.3.0.20261203200000" \
-            "tile-kernels===2.2.0+g370fc7f.cann9.3.0.20261203200000" \
-            "deep-jit-cache-a5===26.12.0+cann9.3.0.20261203200000.tl0115"
+            "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261113161300" \
+            "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261113161300" \
+            "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261113161300" \
+            "flash-mla-ascend===0.1.0+gbfba1fd.cann9.3.0.20261113161300" \
+            "tile-kernels===2.2.0+g370fc7f.cann9.3.0.20261113161300" \
+            "deep-jit-cache-a5===26.12.0+cann9.3.0.20261113161300.tl0115"
           cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
           TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
             "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
