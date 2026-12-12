@@ -339,7 +339,24 @@ def _open_session(
         except Exception as exc:
             local_error = _format_error(exc)
     check_runtime_ready_agreement(group, local_error)
-    return _TransferSession(_create_hccl_communicator(group, resolved_device), [], plan_agreed=False)
+    communicator = None
+    init_error = None
+    try:
+        communicator = _create_hccl_communicator(group, resolved_device)
+    except Exception as exc:
+        init_error = exc
+    try:
+        error = _format_error(init_error) if init_error is not None else None
+        check_runtime_ready_agreement(group, error, "communicator_init")
+    except BaseException as exc:
+        if communicator is not None:
+            with suppress(Exception):
+                communicator.close()
+        if init_error is not None:
+            raise exc from init_error
+        raise
+    assert communicator is not None
+    return _TransferSession(communicator, [], plan_agreed=False)
 
 
 class HCCLM2NTrainerWeightTransferEngine(M2NTrainerWeightTransferEngine):
@@ -676,7 +693,6 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
             for index, buffer in zip(requested_indices, received, strict=True):
                 meta = self._metas[index]
                 destination = self._parameter_destinations[index]
-                transferred += 1
                 if destination.kind == "fallback":
                     yield meta.name, buffer
                 elif destination.kind == "staged":
@@ -687,6 +703,8 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
                 else:
                     for target_name in destination.loaded:
                         mark_loaded(self.model, target_name)
+                # A fallback is consumed only when the loader resumes the iterator.
+                transferred += 1
 
         has_fallback = any(needs_host_sync)
         with closing(received):
@@ -701,7 +719,24 @@ class HCCLM2NWeightTransferEngine(M2NWeightTransferEngine):
 
     def finish_weight_update(self) -> None:
         self._require_session()
-        self._guard_npu_call(super().finish_weight_update)
+        if self._next_parameter_index != len(self._metas):
+            self._guard_npu_call(super().finish_weight_update)
+            return
+
+        # The trainer can replay one complete update after a reload error.
+        # Only allow that replay if all pending NPU work drained successfully.
+        replay_safe = False
+        try:
+            with torch.npu.device(self.device):
+                try:
+                    super().finish_weight_update()
+                except Exception:
+                    torch.npu.synchronize(self.device)
+                    replay_safe = True
+                    raise
+        except BaseException:
+            self._failed = not replay_safe
+            raise
 
     def _require_session(self) -> _TransferSession:
         if self._failed or self._handle is None:

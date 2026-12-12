@@ -224,7 +224,9 @@ the trainer to a separate NPU and use HCCL.
 Select `--weight-transfer-config '{"backend": "hccl_m2n"}'` and enable RL
 mode. On the trainer, load the Ascend general plugins before creating the
 transfer engine. Every trainer rank initializes the engine and calls
-`send_weights()`. Trainer rank 0 drives the inference RPCs.
+`send_weights()`. Trainer rank 0 drives the inference RPCs. HCCL M2N supports
+one route containing all trainers in global rank order. Pause generation
+before calling `trainer_init()`, which also performs the first weight sync.
 
 ```python
 from vllm.distributed.weight_transfer import (
@@ -252,7 +254,7 @@ engine = WeightTransferTrainerFactory.trainer_init(
     source=ModuleSource(training_model),
 )
 
-# Call on every trainer rank while rollout generation is paused.
+# After a training step, pause generation and synchronize on every trainer rank.
 engine.send_weights()
 ```
 
