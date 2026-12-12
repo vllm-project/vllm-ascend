@@ -3,6 +3,7 @@
 
 import ctypes
 import threading
+from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -142,8 +143,15 @@ def _run_bilateral_chunks_case(
             ctypes.memmove(target_addr, source_addr, size)
         return 0
 
+    def submit_inline(fn, *args):
+        future: Future[object] = Future()
+        future.set_result(fn(*args))
+        return future
+
     for sender in senders:
         sender.engine.batch_transfer_sync_write.side_effect = copy
+        # Verify the byte mapping independently of WRITE thread scheduling.
+        monkeypatch.setattr(sender._sender_executor, "submit", submit_inline)
     previous = 0
     for end in (3, 9, 17, 29):
         for sender in senders:
