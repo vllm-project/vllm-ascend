@@ -418,6 +418,37 @@ def test_broken_baseline_still_writes_the_report(tmp_path) -> None:
     assert any("comparison skipped" in note for note in report["notes"])
 
 
+@pytest.mark.parametrize(
+    "baseline",
+    [
+        {"completed": 1, "failed": 99, "request_throughput": 0.1},
+        {"completed": 0, "failed": 0, "request_throughput": 0.1},
+        {"benchmark": {"failed_requests": 2, "request_throughput_rps": 0.1}},
+        {"benchmark_outcome": "timeout", "benchmark": {"request_throughput_rps": 0.1}},
+        {"request_throughput": float("nan")},
+        {"request_throughput": float("inf")},
+    ],
+)
+def test_unusable_baseline_cannot_pass_regression_gate(tmp_path, baseline) -> None:
+    bench_output = tmp_path / "bench.txt"
+    bench_output.write_text(SERVING_OUTPUT, encoding="utf-8")
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+    code, _, output = _run_cli(
+        tmp_path, "--bench-output", str(bench_output), "--baseline-json", str(path), "--fail-on-regression"
+    )
+    assert code == 2
+    comparison = json.loads(output.read_text())["comparison"]
+    assert all(metric["status"] == "missing" for metric in comparison["metrics"])
+    assert comparison["improvements"] == []
+
+
+def test_raw_successful_baseline_is_comparable() -> None:
+    baseline = {"completed": 10, "failed": 0, "request_throughput": 0.1}
+    comparison = compare_with_tolerance({"request_throughput": 1}, baseline)
+    assert comparison["improvements"] == ["request_throughput_rps"]
+
+
 def test_regression_is_reported_with_exit_code_one(tmp_path) -> None:
     bench_output = tmp_path / "bench.txt"
     bench_output.write_text(SERVING_OUTPUT, encoding="utf-8")

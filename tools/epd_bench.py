@@ -348,16 +348,32 @@ def parse_proxy_metrics_delta(before: str, after: str) -> dict[str, dict[str, fl
 def _numeric(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _metrics_view(data: Any) -> dict[str, Any]:
     """Accept this tool's report, a raw benchmark dict, or vllm result JSON."""
     if not isinstance(data, dict):
         return {}
+    if data.get("benchmark_outcome") not in (None, BENCHMARK_OUTCOME_COMPLETED, BENCHMARK_OUTCOME_PARSED_OUTPUT):
+        return {}
     benchmark = data.get("benchmark")
     if isinstance(benchmark, dict):
-        return benchmark
+        data = benchmark
+    # A raw vllm result can retain throughput even when most requests failed.
+    for name in ("completed", "successful_requests", "failed", "failed_requests"):
+        if data.get(name) is None:
+            continue
+        count = _numeric(data[name])
+        if count is None or not count.is_integer():
+            return {}
+        invalid_count = count != 0 if name.startswith("failed") else count <= 0
+        if invalid_count:
+            return {}
     mapped: dict[str, Any] = dict(data)
     for alias, canonical in VLLM_RESULT_ALIASES.items():
         if alias in data and canonical not in mapped:
@@ -907,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
             notes.append(f"baseline {args.baseline_json} was not usable, comparison skipped: {exc}")
         else:
             report["comparison"] = compare_with_tolerance(report, baseline, args.tolerance)
+            if not _metrics_view(baseline):
+                notes.append("Baseline contains no usable benchmark or reports unsuccessful requests")
 
     try:
         _write_reports(args, report)

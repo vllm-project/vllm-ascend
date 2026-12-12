@@ -429,7 +429,9 @@ report. Install `regex` to parse a saved run or use `--help` on a CPU-only machi
   with `--fail-on-regression`; `2` the harness could not produce a trustworthy
   report. Invalid input and report-write failures return `2` without a report;
   a benchmark failure or timeout returns `2` with the report and a note, and `2`
-  takes precedence over `1`.
+  takes precedence over `1`. A baseline reporting failed requests or zero
+  successes cannot establish a performance improvement. Non-finite values
+  are excluded. With no comparable metric, `--fail-on-regression` returns `2`.
 
 ## Limitations
 
