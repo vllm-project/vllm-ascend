@@ -2154,15 +2154,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     def test_fused_mc2_falls_back_for_per_layer_swiglu_limit(self, mock_fix, mock_find_spec, mock_megamoe_config):
         # A target or draft model with per-layer limits takes the regular path
         # and keeps the requested overlap, including when MegaMoe is available.
+        # Non-shared-fusing modes (enable_fused_mc2=1/2) preserve overlap too.
         for fused_mc2, target_limits, draft_limits, expected in (
             (1, [0, 4], None, (0, True, False)),
             (1, [0, None], [0, 4], (0, True, False)),
-            (1, [0, None], None, (1, False, False)),
+            (1, [0, None], None, (1, True, False)),
             (2, [0, 4], None, (0, True, False)),
             (2, [0, None], [0, 4], (0, True, False)),
-            (2, [0, None], None, (1, False, True)),
-            (2, None, None, (1, False, True)),
-            (2, [], None, (1, False, True)),
+            (2, [0, None], None, (1, True, True)),
+            (2, None, None, (1, True, True)),
+            (2, [], None, (1, True, True)),
             (3, [0, 4], None, (0, True, False)),
         ):
             with self.subTest(fused_mc2=fused_mc2, target_limits=target_limits, draft_limits=draft_limits):
@@ -2188,6 +2189,30 @@ class TestTopLevelSwitchTypeValidation(TestBase):
                 actual = (config.enable_fused_mc2, config.multistream_overlap_shared_expert, is_mega_moe_supported())
                 self.assertEqual(actual, expected)
                 self.assertFalse(config.megamoe_shared_expert_fusion)
+
+    @_clean_up
+    @patch("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", None)
+    @patch.object(AscendConfig, "_is_megamoe_supported_by_config", return_value=True)
+    @patch(
+        "vllm_ascend.ascend_config.importlib.util.find_spec",
+        side_effect=lambda name, *args: None if name == "cann_ops_transformer" else real_find_spec(name, *args),
+    )
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_mode_3_without_cann_ops_preserves_multistream_overlap(
+        self, mock_fix, mock_find_spec, mock_megamoe_config
+    ):
+        vc = VllmConfig()
+        vc.additional_config = {"enable_fused_mc2": 3, "multistream_overlap_shared_expert": True}
+        with patch(
+            "vllm_ascend.ascend_config.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType.A5),
+        ):
+            config = init_ascend_config(vc)
+
+        self.assertEqual(config.enable_fused_mc2, 1)
+        self.assertFalse(is_mega_moe_supported())
+        self.assertFalse(config.megamoe_shared_expert_fusion)
+        self.assertTrue(config.multistream_overlap_shared_expert)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

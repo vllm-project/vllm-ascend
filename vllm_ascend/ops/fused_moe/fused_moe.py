@@ -131,6 +131,16 @@ def _plain_tail_add_enabled() -> bool:
     return not compilation_config.enable_super_kernel
 
 
+def _is_fused_mc2_comm_type() -> bool:
+    """Return whether the active forward context uses ``MoECommType.FUSED_MC2``."""
+    try:
+        return _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+    except AssertionError:
+        # Runners invoked directly outside ``set_forward_context`` (unit tests)
+        # have no active forward context.
+        return False
+
+
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Keeps the graph-safe path for instances built without ``__init__`` (tests
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
@@ -859,6 +869,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
+            submitted_shared_out = None
+            early_finish_fused_routed = (
+                submitted_gate_up is not None
+                and not self._megamoe_shared_expert_fused
+                and hasattr(self.ascend_shared_experts, "enqueue_finish_mlp_for_fused_routed")
+                and _is_fused_mc2_comm_type()
+            )
+            if early_finish_fused_routed:
+                assert submitted_gate_up is not None
+                submitted_shared_out = self.ascend_shared_experts.enqueue_finish_mlp_for_fused_routed(submitted_gate_up)
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -876,11 +896,27 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 # is already contained in routed_out. Skip the standalone
                 # forward to avoid computing it twice.
                 shared_out = None
+            elif submitted_shared_out is not None:
+                assert submitted_gate_up is not None
+                shared_out = self.ascend_shared_experts.finalize_submitted_output(
+                    submitted_shared_out,
+                    submitted_gate_up.local_dp_metadata,
+                    milestones,
+                    defer_output_wait=defer_shared_output_wait,
+                )
             elif submitted_gate_up is None:
                 shared_out = self.ascend_shared_experts.forward(
                     prepared_shared_input,
                     milestones,
                     defer_output_wait=defer_shared_output_wait,
+                )
+            elif early_finish_fused_routed:
+                shared_out = self.ascend_shared_experts.forward(
+                    prepared_shared_input,
+                    milestones,
+                    defer_output_wait=defer_shared_output_wait,
+                    submitted_gate_up=submitted_gate_up,
+                    finish_on_main_stream=True,
                 )
             else:
                 shared_out = self.ascend_shared_experts.forward(

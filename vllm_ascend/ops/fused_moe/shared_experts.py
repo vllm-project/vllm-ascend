@@ -1410,12 +1410,106 @@ class AscendSharedExperts:
         # assigned inside that op is not available while its fake path traces.
         torch.npu.current_stream().wait_stream(shared_experts_calculation_stream())
 
+    def _can_enqueue_finish_before_fused_routed(self, path: SharedExpertMLPPath) -> bool:
+        """Return True when finishing the shared MLP on the auxiliary stream is
+        guaranteed to contain no HCCL collectives.
+
+        Fused routed operators (dispatch_ffn_combine / MegaMoe) execute EP
+        collectives on the main stream; queuing a TP all-reduce inside
+        ``down_proj`` on the auxiliary stream concurrently could deadlock HCCL.
+        """
+        if not self.multistream_overlap:
+            return False
+        if path is SharedExpertMLPPath.A8_INT_FUSED:
+            # _run_a8_int_mlp calls npu_quant_matmul directly without TP reduce.
+            return True
+        mode = self.parallel_mode()
+        if mode in (
+            SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY,
+            SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP,
+        ):
+            return True
+        if mode is SharedExpertParallelMode.TENSOR_PARALLEL and self.moe_config.tp_group.world_size <= 1:
+            return True
+        return not getattr(self.layer.down_proj, "reduce_results", False)
+
+    def enqueue_finish_mlp_for_fused_routed(
+        self,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+    ) -> torch.Tensor | None:
+        """Submit activation/quantization and Down on the auxiliary stream before FusedMC2.
+
+        Fused routed operators (dispatch_ffn_combine / MegaMoe) do not expose
+        intermediate stage milestones. Submitting the pure-compute remainder of
+        the shared MLP before the routed call lets the entire shared expert
+        (quant -> gate_up -> activation/quant -> down) overlap the fused routed
+        operator's communication/MTE2 window while keeping HCCL collectives off
+        the auxiliary stream.
+        """
+        if not self._can_enqueue_finish_before_fused_routed(submitted_gate_up.path):
+            return None
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
+            return self._finish_shared_mlp(submitted_gate_up, RoutedMoEMilestones())
+
+    def _requires_main_stream_finish(
+        self,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+        milestones: RoutedMoEMilestones,
+        finish_on_main_stream: bool,
+    ) -> bool:
+        """Whether remaining shared MLP work must join aux and run on the main stream."""
+        if finish_on_main_stream:
+            return True
+        if not self.multistream_overlap or milestones.has_fine_grained_stage_events:
+            return False
+        if hasattr(self, "moe_config"):
+            return not self._can_enqueue_finish_before_fused_routed(submitted_gate_up.path)
+        return submitted_gate_up.path is not SharedExpertMLPPath.A8_INT_FUSED and bool(
+            getattr(self.layer.down_proj, "reduce_results", False)
+        )
+
+    def finalize_submitted_output(
+        self,
+        shared_out: torch.Tensor,
+        local_dp_metadata: tuple[int, int] | None,
+        milestones: RoutedMoEMilestones,
+        defer_output_wait: bool = False,
+        on_main_stream: bool = False,
+        early_reduce_scatter: bool = False,
+    ) -> torch.Tensor:
+        """Join an auxiliary-stream shared output and run any post-MLP collective."""
+        mode = self.parallel_mode()
+        sharded_reduce_scatter_modes = (
+            SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
+            SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
+        )
+        run_on_aux_stream = self.multistream_overlap and not on_main_stream
+        if run_on_aux_stream and mode in sharded_reduce_scatter_modes:
+            with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
+                if not early_reduce_scatter:
+                    self._wait_for_milestone(
+                        milestones.routed_finalize_done,
+                        "routed_finalize_done",
+                    )
+                shared_out = self._pad_and_reduce_scatter(shared_out)
+
+        if run_on_aux_stream and (mode not in sharded_reduce_scatter_modes or not defer_output_wait):
+            self.wait_for_output()
+
+        if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
+            assert local_dp_metadata is not None
+            shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
+        elif mode in sharded_reduce_scatter_modes and not run_on_aux_stream:
+            shared_out = self._pad_and_reduce_scatter(shared_out)
+        return shared_out
+
     def forward(
         self,
         prepared_input: PreparedSharedExpertInput,
         milestones: RoutedMoEMilestones,
         defer_output_wait: bool = False,
         submitted_gate_up: SubmittedSharedExpertGateUp | None = None,
+        finish_on_main_stream: bool = False,
         early_reduce_scatter: bool = False,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
@@ -1444,36 +1538,32 @@ class AscendSharedExperts:
             )
 
         local_dp_metadata = submitted_gate_up.local_dp_metadata
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
-            if self.multistream_overlap and mode in (
-                SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
-                SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
-            ):
-                if not early_reduce_scatter:
-                    self._wait_for_milestone(
-                        milestones.routed_finalize_done,
-                        "routed_finalize_done",
-                    )
-                shared_out = self._pad_and_reduce_scatter(shared_out)
-
-        if self.multistream_overlap and (
-            mode
-            not in (
-                SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
-                SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
-            )
-            or not defer_output_wait
-        ):
+        run_on_aux_stream = self.multistream_overlap and not self._requires_main_stream_finish(
+            submitted_gate_up,
+            milestones,
+            finish_on_main_stream,
+        )
+        if self.multistream_overlap and not run_on_aux_stream:
+            # Join auxiliary-stream Gate-Up work onto the main stream before finishing
+            # on the main stream (for example when early submission was declined under
+            # FusedMC2 so down_proj collectives never race with FusedMC2 / finalize).
             self.wait_for_output()
+            current_stream = torch.npu.current_stream()
+            for tensor in (
+                submitted_gate_up.hidden_states,
+                submitted_gate_up.gate_up,
+                submitted_gate_up.gate_up_input_scale,
+            ):
+                if tensor is not None and tensor.device.type == "npu":
+                    tensor.record_stream(current_stream)
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=run_on_aux_stream):
+            shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
 
-        if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
-            assert local_dp_metadata is not None
-            shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
-        elif (
-            mode
-            in (SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY, SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL)
-            and not self.multistream_overlap
-        ):
-            shared_out = self._pad_and_reduce_scatter(shared_out)
-        return shared_out
+        return self.finalize_submitted_output(
+            shared_out,
+            local_dp_metadata,
+            milestones,
+            defer_output_wait=defer_output_wait,
+            on_main_stream=not run_on_aux_stream,
+            early_reduce_scatter=early_reduce_scatter,
+        )
