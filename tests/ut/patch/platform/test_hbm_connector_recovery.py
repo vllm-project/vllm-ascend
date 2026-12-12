@@ -288,7 +288,9 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         remote_metadata_lock=threading.Lock(),
         _append_spec_transfer_addresses=Mock(return_value=post_read),
     )
-    metadata = NS(metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: NS(local_ip="host", te_rpc_port=123)})})
+    metadata = NS(
+        layer_dcp_sizes=[1], metadata_by_pcp_rank={0: NS(metadata_by_tp_rank={0: NS(local_ip="host", te_rpc_port=123)})}
+    )
     with pytest.raises(RuntimeError, match="KV transfer failed"):
         execute(recv, 0, 0, 0, 1, 1, 1, metadata, {0: {(0, 0): [("R", [1], [2])]}}, snapshot)
     transfer.assert_called_once()
