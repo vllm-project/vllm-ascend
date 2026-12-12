@@ -96,6 +96,7 @@ from vllm_ascend.ops.triton.sample.thinking_budget import (
     _load_effective_token_ascend,
     _update_committed_marker_cache_kernel_ascend,
 )
+from vllm_ascend.ops.triton.sample.topk_log_softmax import compute_token_logprobs
 from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
 from vllm_ascend.ops.triton.spec_decode.suffix_finalize import launch_suffix_finalize
 from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
@@ -104,10 +105,7 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.sample.apply_top_k_top_p import apply_top_k_top_p
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
 from vllm_ascend.worker.v2.sample.gumbel import apply_temperature
-from vllm_ascend.worker.v2.sample.logprob import (
-    compute_token_logprobs,
-    compute_topk_scores,
-)
+from vllm_ascend.worker.v2.sample.logprob import compute_topk_scores
 from vllm_ascend.worker.v2.sample.min_p import apply_min_p
 from vllm_ascend.worker.v2.sample.penalties import apply_penalties, bincount
 from vllm_ascend.worker.v2.sample.trace_replay import apply_trace_tokens

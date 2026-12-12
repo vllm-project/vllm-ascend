@@ -22,71 +22,8 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
 
 from vllm_ascend.ops.triton.sample.fill_logprob_token_idx import fill_logprob_token_ids
+from vllm_ascend.ops.triton.sample.topk_log_softmax import compute_token_logprobs
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
-
-_LOG_SOFTMAX_VOCAB_BLOCK = 15 * 1024  # Tuned for the UB budget with multibuffer disabled.
-_MAX_TOPK_BLOCK = 8192
-
-
-@triton.jit
-def _topk_log_softmax_kernel(
-    output_ptr,
-    logits_ptr,
-    logits_stride,
-    topk_ids_ptr,
-    topk_ids_stride,
-    topk,
-    vocab_size,
-    BLOCK_SIZE: tl.constexpr,
-    TOPK_BLOCK_SIZE: tl.constexpr,
-):
-    req_idx = tl.program_id(0)
-    row_ptr = logits_ptr + req_idx * logits_stride
-
-    max_val = float("-inf")
-    se = 0.0
-    for i in range(0, vocab_size, BLOCK_SIZE):
-        block = i + tl.arange(0, BLOCK_SIZE)
-        logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
-        logits = logits.to(tl.float32)
-        new_max = tl.maximum(max_val, tl.max(logits), propagate_nan=tl.PropagateNan.ALL)
-        # An all-masked prefix contributes zero until a finite tile arrives.
-        safe_max = tl.where(new_max == -float("inf"), 0.0, new_max)
-        se = se * tl.exp(max_val - safe_max) + tl.sum(tl.exp(logits - safe_max))
-        max_val = new_max
-    lse = tl.log(se)
-
-    for candidate_start in range(0, topk, TOPK_BLOCK_SIZE):
-        candidate_offsets = candidate_start + tl.arange(0, TOPK_BLOCK_SIZE)
-        candidate_mask = candidate_offsets < topk
-        candidate_ids = tl.load(
-            topk_ids_ptr + req_idx * topk_ids_stride + candidate_offsets, mask=candidate_mask, other=0
-        )
-
-        candidate_logits = tl.load(row_ptr + candidate_ids, mask=candidate_mask)
-        candidate_logits = candidate_logits.to(tl.float32)
-        token_logprobs = candidate_logits - lse - max_val
-        tl.store(output_ptr + req_idx * topk + candidate_offsets, token_logprobs, mask=candidate_mask)
-
-
-def compute_token_logprobs(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
-    batch_size, vocab_size = logits.shape
-    token_ids = token_ids.to(torch.int64)
-    num_logprobs = token_ids.shape[1]
-    logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
-    _topk_log_softmax_kernel[(batch_size,)](
-        logprobs,
-        logits,
-        logits.stride(0),
-        token_ids,
-        token_ids.stride(0),
-        num_logprobs,
-        vocab_size,
-        BLOCK_SIZE=_LOG_SOFTMAX_VOCAB_BLOCK,
-        TOPK_BLOCK_SIZE=min(max(triton.next_power_of_2(num_logprobs), 2), _MAX_TOPK_BLOCK),
-        multibuffer=False,
-    )
-    return logprobs
 
 
 @triton.jit(do_not_specialize=["batch_size", "rows_per_core"])
