@@ -14,6 +14,10 @@ Synthetic model sources share the seeding scheme and tensor sampler:
     because Transformers has no ``deepseek_v41`` to enumerate; see the class
     docstring and ``_dsv41_fetch_header``.
 
+``MXFPWeightSource``
+    Exports selected random projections as ModelSlim W8A8-MXFP8 weights and
+    E8M0 scales for both the HCCL sender and the startup checkpoint.
+
 ``Step5WeightSource``
     Generates the Step5 VL tensors from the reduced model configuration.
 """
@@ -28,7 +32,7 @@ import shutil
 import struct
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import cache, cached_property
@@ -469,6 +473,166 @@ class Qwen38WeightSource(FixedRandomWeightSource):
                 for leaf, tensor in buffers.items():
                     values[f"{module_name}.{leaf}"] = tensor
         return values
+
+
+MX_GROUP_SIZE = 32
+QUANT_DESCRIPTION_FILENAME = "quant_model_description.json"
+
+
+def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize along the input dimension to FP8, one E8M0 scale per group."""
+    import torch_npu
+
+    return torch_npu.npu_dynamic_mx_quant(tensor, axis=-1, dst_type=torch.float8_e4m3fn)
+
+
+@dataclass(frozen=True)
+class MXQuantScheme:
+    """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
+
+    name: str
+    """Short identifier for diagnostics."""
+
+    quant_type: str
+    """ModelSlim ``model_quant_type`` the synthetic recipe declares."""
+
+    weight_dtype: torch.dtype
+    """Storage dtype of the exported weight tensor."""
+
+    weight_pack_factor: int
+    """Weight elements stored per element of ``weight_dtype``."""
+
+    quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    """Quantize one BF16 projection into ``(packed weight, E8M0 scales)``."""
+
+
+MXFP8_SCHEME = MXQuantScheme(
+    name="w8a8-mxfp8",
+    quant_type="W8A8_MXFP8",
+    weight_dtype=torch.float8_e4m3fn,
+    weight_pack_factor=1,
+    quantize=_mxfp8_dynamic_quant,
+)
+
+
+def write_msmodelslim_quant_config(
+    case: WeightUpdateModelCase,
+    directory: str | Path,
+    *,
+    source: FixedRandomWeightSource | None = None,
+    scheme: MXQuantScheme = MXFP8_SCHEME,
+) -> Path:
+    """Write a synthetic ModelSlim recipe beside a temporary random checkpoint.
+
+    The source applies hf_overrides before constructing a meta model and
+    expanding experts. Reading metadata never materializes random weights.
+    This is a test recipe, not a calibrated ModelSlim export.
+    """
+    if source is None:
+        source = FixedRandomWeightSource(case, torch.device("cpu"))
+    description = {
+        "quant_method": "ascend",
+        "model_quant_type": scheme.quant_type,
+        "group_size": MX_GROUP_SIZE,
+    }
+    float_modules = {
+        "embed_tokens",
+        "embedding",
+        "lm_head",
+        "gate",
+        "router",
+        "shared_expert_gate",
+    }
+    for param in source.metadata:
+        if not param.name.endswith(".weight"):
+            continue
+        module = param.name.removesuffix(".weight").rsplit(".", 1)[-1]
+        quantized = len(param.shape) == 2 and module not in float_modules and "norm" not in module
+        description[param.name] = scheme.quant_type if quantized else "FLOAT"
+    if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
+        raise ValueError(f"{case.id}: no projection weights selected for {scheme.quant_type}")
+    path = Path(directory) / QUANT_DESCRIPTION_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(description, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+class MXFPWeightSource(WeightSource):
+    """Simulate a trainer exporting BF16 master weights as MX weights/scales.
+
+    The case selects the export scheme. The same iterator writes the
+    fresh-load checkpoint and supplies the HCCL trainer.
+    """
+
+    def __init__(
+        self,
+        case: WeightUpdateModelCase,
+        device: torch.device,
+        *,
+        seed: int = FIXED_WEIGHT_SEED,
+        scheme: MXQuantScheme = MXFP8_SCHEME,
+    ) -> None:
+        self._source = FixedRandomWeightSource(case, device, seed=seed)
+        self._case = case
+        self._scheme = scheme
+        with tempfile.TemporaryDirectory(prefix=f"mx-recipe-{scheme.name}-") as directory:
+            path = write_msmodelslim_quant_config(case, directory, source=self._source, scheme=scheme)
+            self.quant_description = json.loads(path.read_text())
+
+    @property
+    def case_id(self) -> str:
+        return self._case.id
+
+    @property
+    def seed(self) -> int:
+        return self._source.seed
+
+    @seed.setter
+    def seed(self, value: int) -> None:
+        self._source.seed = value
+
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        result = []
+        for param in self._source.metadata:
+            if self.quant_description.get(param.name) != self._scheme.quant_type:
+                result.append(param)
+                continue
+            if param.shape[-1] % self._scheme.weight_pack_factor:
+                raise ValueError(f"{param.name}: input dimension is not divisible by {self._scheme.weight_pack_factor}")
+            groups = math.ceil(param.shape[-1] / MX_GROUP_SIZE)
+            shape = (*param.shape[:-1], param.shape[-1] // self._scheme.weight_pack_factor)
+            result.append(ParamMeta(param.name, self._scheme.weight_dtype, shape))
+            result.append(ParamMeta(param.name + "_scale", torch.uint8, (*param.shape[:-1], groups)))
+        return result
+
+    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
+        with torch.no_grad():
+            for name, tensor in self._source:
+                if self.quant_description.get(name) != self._scheme.quant_type:
+                    yield name, tensor
+                    continue
+                weight, scale = self._scheme.quantize(tensor.to(torch.bfloat16).contiguous())
+                groups = math.ceil(tensor.shape[-1] / MX_GROUP_SIZE)
+                shape = (*tensor.shape[:-1], tensor.shape[-1] // self._scheme.weight_pack_factor)
+                yield name, weight.view(self._scheme.weight_dtype).reshape(shape).contiguous()
+                yield name + "_scale", scale.view(torch.uint8).flatten(-2, -1)[..., :groups].contiguous()
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        yield from self
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        from huggingface_hub import hf_hub_download
+        from safetensors.torch import save_file
+
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        local_config = Path(self._case.model) / "config.json"
+        config = local_config if local_config.is_file() else hf_hub_download(self._case.model, "config.json")
+        shutil.copyfile(config, target / "config.json")
+        (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
+        state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
+        save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
 
 
 # ---------------------------------------------------------------------------

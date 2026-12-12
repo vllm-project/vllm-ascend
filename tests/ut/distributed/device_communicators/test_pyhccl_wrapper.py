@@ -38,6 +38,9 @@ class TestHcclDataTypeEnum(TestBase):
             torch.float32: hcclDataTypeEnum.hcclFloat32,
             torch.float64: hcclDataTypeEnum.hcclFloat64,
             torch.bfloat16: hcclDataTypeEnum.hcclBfloat16,
+            torch.float8_e4m3fn: hcclDataTypeEnum.hcclFloat8E4M3,
+            torch.float8_e5m2: hcclDataTypeEnum.hcclFloat8E5M2,
+            torch.float8_e8m0fnu: hcclDataTypeEnum.hcclFloat8E8M0,
         }
 
         for torch_dtype, expected_enum in expected.items():
