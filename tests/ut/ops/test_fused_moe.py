@@ -1523,6 +1523,83 @@ def test_routed_experts_forward_impl_runs_current_flow(monkeypatch, return_with_
         (False, "publish_then_clear"),
     ],
 )
+def test_routed_experts_forward_impl_keeps_publishing_when_a_peer_can_send_adapters(
+    monkeypatch,
+):
+    """With AlltoAll EP an idle local batch must still take part in the LoRA-index exchange.
+
+    The exchange is a collective over the EP group, so skipping it on a rank whose batch has
+    no adapter would desynchronise the group, and rows arriving from a peer can carry an
+    adapter that still needs the expert-side LoRA work."""
+    _disable_force_eplb(monkeypatch)
+    monkeypatch.setattr(routed_experts_module, "lora_batch_is_idle", lambda _context: False)
+    routed_experts = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    quant_method = AscendUnquantizedFusedMoEMethod.__new__(AscendUnquantizedFusedMoEMethod)
+    quant_method.apply = MagicMock(
+        return_value=SimpleNamespace(
+            routed_out=torch.randn(2, 4),
+            expert_tokens=None,
+            group_list_type=1,
+            before_dispatch_evt=None,
+            before_gmm2_evt=None,
+            before_combine_evt=None,
+            shared_activation_overlap_start_evt=None,
+            swiglu_limit=0.0,
+        )
+    )
+    object.__setattr__(routed_experts, "quant_method", quant_method)
+    routed_experts.enable_npugraph_ex_static_kernel = False
+    routed_experts.router = SimpleNamespace(
+        _select_experts=MagicMock(return_value=(torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64))),
+    )
+    routed_experts.moe_config = SimpleNamespace(num_experts=3, ep_rank=0, ep_size=2, is_sequence_parallel=False)
+    routed_experts.ascend_expert_map = None
+    routed_experts.log2phy = None
+    routed_experts.n_shared_experts = 0
+    routed_experts.global_redundant_expert_num = 0
+    routed_experts._use_v2_model_runner = False
+    routed_experts.dynamic_eplb = False
+    routed_experts.return_with_event = False
+    lora_context = SimpleNamespace(punica_wrapper=SimpleNamespace(no_lora=True))
+    routed_experts._ascend_moe_lora_context = lora_context
+    moe_comm_method = MagicMock()
+    moe_comm_method.prepare.return_value = SimpleNamespace(
+        hidden_states=torch.randn(2, 4),
+        router_logits=torch.randn(2, 3),
+        mc2_mask=None,
+        padded_hidden_states_shape=torch.Size([2, 4]),
+        pertoken_scale=None,
+    )
+    finalized = torch.randn(2, 4)
+    moe_comm_method.finalize.return_value = finalized
+    monkeypatch.setattr(
+        routed_experts_module,
+        "_EXTRA_CTX",
+        SimpleNamespace(
+            in_profile_run=False,
+            moe_comm_type=MoECommType.MC2,
+            moe_comm_method=moe_comm_method,
+            eplb_heat_collection_status=False,
+        ),
+    )
+    monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace(all_moe_layers=None))
+    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *_: moe_comm_method)
+    monkeypatch.setattr(routed_experts_module, "get_moe_num_logical_experts", lambda *args, **kwargs: 3)
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(enable_force_eplb=False))
+    sync_lora_context = MagicMock()
+    monkeypatch.setattr(routed_experts_module, "sync_lora_context", sync_lora_context)
+
+    routed_experts.forward_impl(
+        hidden_states=torch.randn(2, 4),
+        router_logits=torch.randn(2, 3),
+        input_ids=None,
+    )
+
+    published = [sync_call.args[1] for sync_call in sync_lora_context.call_args_list]
+    assert published[:1] == [lora_context], "an idle batch in a multi-rank EP scope must still publish"
+    assert published[-1] is None
+
+
 def test_routed_experts_forward_impl_publishes_lora_context_only_for_active_batch(
     monkeypatch, no_lora, expected_publication
 ):

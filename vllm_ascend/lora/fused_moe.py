@@ -57,6 +57,32 @@ def has_lora(lora_context) -> bool:
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
 
 
+def moe_lora_exchange_is_rank_local() -> bool:
+    """Whether this rank can decide to skip MoE LoRA work from its own batch alone.
+
+    The AlltoAll EP dispatcher exchanges LoRA indices within the EP group, and a peer
+    can dispatch rows that select an adapter here. With more than one rank in that group,
+    "no adapter in this batch" is neither a reason to skip the exchange (the group would
+    desynchronise) nor a reason to skip the expert-side LoRA work (rows arriving from a
+    peer may need it), so the skip is limited to a single-rank exchange scope.
+    """
+    try:
+        from vllm.distributed import get_ep_group
+    except ImportError:  # pragma: no cover - vLLM always provides it
+        return True
+    try:
+        return get_ep_group().world_size <= 1
+    except Exception:  # pragma: no cover - group not initialised (CPU unit tests)
+        return True
+
+
+def lora_batch_is_idle(lora_context) -> bool:
+    """True when this layer provably contributes a zero LoRA delta on every rank."""
+    if lora_context is None:
+        return True
+    return not has_lora(lora_context) and moe_lora_exchange_is_rank_local()
+
+
 def reset_lora_indices(lora_context) -> None:
     for field in _MOE_LORA_INDEX_FIELDS:
         if hasattr(lora_context, field):

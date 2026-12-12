@@ -14,6 +14,7 @@
 # This file is a part of the vllm-ascend project.
 
 import gc
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -494,6 +495,32 @@ def test_add_lora_fused_moe_skips_no_lora_batch(pass_token_mapping: bool) -> Non
     wrapper.bgmv_shrink.assert_not_called()
     wrapper.bgmv_expand_slice.assert_not_called()
     torch.testing.assert_close(y, torch.zeros(2, 4))
+
+
+def test_add_lora_fused_moe_runs_for_no_lora_batch_when_a_peer_can_send_adapters(monkeypatch) -> None:
+    """With AlltoAll EP the rows arriving here can carry an adapter even when the local
+    batch does not, so the idle-batch short-circuit must not apply to a multi-rank scope."""
+    monkeypatch.setattr(
+        sys.modules["vllm_ascend.lora.punica_npu"],
+        "moe_lora_exchange_is_rank_local",
+        lambda: False,
+    )
+    wrapper = _make_wrapper(no_lora=True)
+    a = torch.ones(1, 1, 2, 4)
+    b = torch.ones(1, 1, 4, 2)
+    y = torch.zeros(2, 4)
+
+    wrapper.add_lora_fused_moe(
+        y,
+        torch.ones(2, 4),
+        (a,),
+        (b,),
+        expert_ids=torch.tensor([0, 1]),
+        adapter_enabled=torch.tensor([1]),
+        token_lora_mapping=torch.tensor([-1, -1]),
+    )
+
+    wrapper.bgmv_shrink.assert_called_once()
 
 
 def test_add_lora_fused_moe_still_rejects_unexpanded_rows_without_lora() -> None:
