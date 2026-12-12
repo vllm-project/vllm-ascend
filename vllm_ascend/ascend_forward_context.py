@@ -16,6 +16,7 @@ from vllm_ascend.device.hardware_profile import (
     MoECommPolicy,
     get_current_hardware_profile,
 )
+from vllm_ascend.distributed.fasteep.policy import communication_method, is_fasteep
 from vllm_ascend.quantization.quant_type import A5_SUPPORT_MEGA_MOE_QUANT_TYPES, QuantType
 from vllm_ascend.utils import (
     get_pcp_profile_num_tokens,
@@ -484,6 +485,9 @@ def select_moe_comm_method(
         is_moe = is_moe_model(vllm_config)
     if not is_moe:
         return None
+
+    if is_fasteep(vllm_config):
+        return MoECommType.ALLTOALL if communication_method(vllm_config) == "alltoall" else MoECommType.ALLGATHER
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
