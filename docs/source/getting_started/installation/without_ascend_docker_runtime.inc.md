@@ -1,6 +1,6 @@
 These are the `docker run` commands the tutorials used before Ascend Docker Runtime, kept for hosts that cannot install it or choose not to. The runtime reads `ASCEND_VISIBLE_DEVICES` and binds the NPU nodes and driver paths at container start; these commands pass the same nodes with `--device` and the same paths with `-v`, so they also start on a host without the runtime.
 
-For example, [Quick Start](quick_start.md#quick-start-installation) starts its container with one device: `/dev/davinci0`, or `/dev/davinci0` and `/dev/davinci1` on Atlas A3, where an NPU is two DIE devices. The tabs below do the same, and add one `--device /dev/davinciN` line for each further device.
+For example, [Quick Start](/getting_started/quick_start.md#quick-start-installation) starts its container with one device: `/dev/davinci0`, or `/dev/davinci0` and `/dev/davinci1` on Atlas A3, where an NPU is two DIE devices. The tabs below do the same, and add one `--device /dev/davinciN` line for each further device.
 
 Everything else stays as the tutorial you are adapting writes it: the weight and cache mounts, the ports, the HCCL and network settings, and any extra devices.
 
