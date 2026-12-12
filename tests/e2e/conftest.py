@@ -102,8 +102,8 @@ def _resolve_override_site(key: str) -> tuple[Any, str]:
     return importlib.import_module(module_part), attr
 
 
-def _snapshot_override_originals() -> set[int] | None:
-    """Identity snapshot of the table's originals, taken before registration.
+def _snapshot_override_originals() -> dict[int, Any] | None:
+    """Snapshot the override table's originals before registration.
 
     Returns None when the table is not going to be installed (310P family
     or Triton-less), mirroring the platform hook's registration gates, or
@@ -112,8 +112,19 @@ def _snapshot_override_originals() -> set[int] | None:
     WorkerWrapperBase.init_worker resolves only after firing the platform
     registration hook, so the table sites already hold the replacements
     there. Sweeping for those post-swap values would flag this repo's own
-    raw-swapped kernels as survivors. Only ids are kept, so the snapshot
-    itself holds no originals alive.
+    raw-swapped kernels as survivors.
+
+    The snapshot keeps each original object alive, not just its id. id() is
+    an address: once the snapshot object is freed, a later object can reuse
+    the address and the sweep would blame that innocent object. The concrete
+    case is a classmethod table entry: getattr(cls, name) creates a new
+    bound method on every access, so keeping only its id let
+    dispatcher.__annotations__ reuse the freed address and produce a false
+    failure.
+
+    Class mounts are skipped because this sweep scans module __dict__ values,
+    while a class mount's original lives in the class __dict__; the installed
+    check below verifies the class attribute directly.
     """
     if not HAS_TRITON or (get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY):
         return None
@@ -129,11 +140,18 @@ def _snapshot_override_originals() -> set[int] | None:
         # originals exist to sweep for, and the installed check below still
         # runs in this process.
         return None
-    original_ids: set[int] = set()
+    originals: dict[int, Any] = {}
     for key in TRITON_KERNEL_OVERRIDES:
         host, attr = _resolve_override_site(key)
-        original_ids.add(id(getattr(host, attr)))
-    return original_ids
+        # Class mounts live on the class, not in a module __dict__. A
+        # classmethod also returns a fresh bound method on each getattr(),
+        # so its id is not a stable identity. The installed check below
+        # verifies the class attribute itself.
+        if isinstance(host, type):
+            continue
+        original = getattr(host, attr)
+        originals[id(original)] = original
+    return originals
 
 
 def _assert_kernel_overrides_installed() -> None:
@@ -159,7 +177,7 @@ def _assert_kernel_overrides_installed() -> None:
             )
 
 
-def _assert_no_originals_remain(original_ids: set[int]) -> None:
+def _assert_no_originals_remain(original_objects: dict[int, Any]) -> None:
     """No module namespace may still hold a pre-registration original.
 
     The rebind at registration time covers every reference that existed
@@ -167,22 +185,28 @@ def _assert_no_originals_remain(original_ids: set[int]) -> None:
     surviving original means a rebind missed its site -- that is the
     failure mode behind registration-order concerns. Only module-level
     namespaces are checked; instance attributes (e.g. warmup owners)
-    are covered by the e2e warmup path. The dispatcher's registry keeps
-    its originals inside a dict value, not as a module attribute, so it
-    does not trip this check.
+    are covered by the e2e warmup path, and class mounts are covered by
+    the installed check. The dispatcher's registry keeps its originals
+    inside a dict value, not as a module attribute, so it does not trip
+    this check.
+
+    ``original_objects`` keeps each original alive, so an id match is
+    followed by an identity check: a recycled address is not a surviving
+    reference.
     """
     for module in list(sys.modules.values()):
         namespace = getattr(module, "__dict__", None)
         if not isinstance(namespace, dict):
             continue
         for attr, value in list(namespace.items()):
-            if id(value) in original_ids:
+            expected = original_objects.get(id(value))
+            if expected is not None and value is expected:
                 raise AssertionError(
                     f"{getattr(module, '__name__', module)}.{attr} still holds a pre-registration original"
                 )
 
 
-_original_ids = _snapshot_override_originals()
+_original_objects = _snapshot_override_originals()
 NPUPlatform.register_triton_kernel_overrides()
 
 # Routing tripwire over the whole override table: after registration,
@@ -207,8 +231,8 @@ NPUPlatform.register_triton_kernel_overrides()
 # None there and only the installed check runs.
 if HAS_TRITON and (get_current_hardware_profile().device_adaptor_family is not DeviceAdaptorFamily.COMPATIBILITY):
     _assert_kernel_overrides_installed()
-    if _original_ids is not None:
-        _assert_no_originals_remain(_original_ids)
+    if _original_objects is not None:
+        _assert_no_originals_remain(_original_objects)
 
 from vllm.distributed.parallel_state import (  # noqa E402
     destroy_distributed_environment,
