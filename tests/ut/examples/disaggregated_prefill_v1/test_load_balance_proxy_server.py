@@ -29,10 +29,14 @@ PROXY_SCRIPT = REPO_ROOT / "examples" / "disaggregated_prefill_v1" / "load_balan
 
 
 def _worker_port(port: int) -> int:
-    """Offset fixed ports per xdist worker so parallel workers never share ports.
+    """Offset fixed ports so parallel workers/lanes never share ports.
 
-    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes;
-    without it (serial runs) the base ports are used unchanged.
+    pytest-xdist sets PYTEST_XDIST_WORKER (e.g. "gw3") in worker processes.
+    The main2main gate instead runs the main and release UT lanes as two
+    processes in one network namespace and marks the release lane with
+    VLLM_VERSION; offset that lane too so its fixed server ports do not
+    collide with the main lane's. Serial runs without either marker use the
+    base ports unchanged.
     """
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     if worker.startswith("gw"):
@@ -40,6 +44,8 @@ def _worker_port(port: int) -> int:
             return port + int(worker[2:]) * 200
         except ValueError:
             pass
+    if os.environ.get("VLLM_VERSION"):
+        return port + 10000
     return port
 
 
@@ -120,7 +126,26 @@ def _wait_health(url: str, timeout: int = 30) -> bool:
 
 
 def _kill_port(port: int) -> None:
-    """Kill any process listening on *port* (uses netstat; lsof may not exist)."""
+    """Kill any process listening on *port*.
+
+    Uses psutil first: a previous batch can leave an orphaned listener behind
+    (e.g. a crashed uvicorn worker holding a fixed test port), and ``netstat``
+    is not installed on every runner.
+    """
+    victims = set()
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid:
+                with contextlib.suppress(psutil.Error):
+                    victims.add(psutil.Process(conn.pid))
+    except (psutil.Error, OSError):
+        pass
+    for proc in victims:
+        with contextlib.suppress(psutil.Error):
+            proc.kill()
+    if victims:
+        psutil.wait_procs(list(victims), timeout=5)
+        return
     try:
         out = subprocess.check_output(["netstat", "-tlnp"], stderr=subprocess.DEVNULL, text=True)
         for line in out.splitlines():

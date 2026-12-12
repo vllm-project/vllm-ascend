@@ -152,7 +152,9 @@ def test_flash_attn_192_cache_spec_integration(monkeypatch, backend):
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=None),
+        cache_config=SimpleNamespace(
+            cache_dtype="fp8", block_size=128, skip_page_size_padded=None, mamba_page_size_padded=None
+        ),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
     spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
@@ -541,7 +543,7 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
         metadata.query_start_loc_gpu.copy_(torch.tensor(boundaries, dtype=torch.int32))
         metadata.seq_lens_gpu.copy_(torch.tensor(lengths, dtype=torch.int32))
         builder.update_draft_decode_metadata(metadata)
-        plan, _ = metadata.flash_attn_plan
+        plan, _ = metadata.flash_attn_plan  # type: ignore[misc]
         assert plan.shape == (16,)
         assert plan.data_ptr() == plan_address
         torch.testing.assert_close(plan, torch.full((16,), lengths[0], dtype=torch.int32))
@@ -590,7 +592,9 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=padding),
+        cache_config=SimpleNamespace(
+            cache_dtype="fp8", block_size=128, skip_page_size_padded=padding, mamba_page_size_padded=None
+        ),
         speculative_config=None,
     )
     getter_name = "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config"

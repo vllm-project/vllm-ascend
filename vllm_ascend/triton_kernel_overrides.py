@@ -76,6 +76,12 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+# Import the dispatcher at module load so its registration registry exists
+# before the e2e conftest's pre-registration identity snapshot runs; a lazy
+# import would allocate `_registry` after the snapshot and let its id collide
+# with a freed snapshot temporary.
+import vllm.triton_utils.dispatcher as triton_dispatcher
+
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.apply_grammar_bitmask import apply_grammar_bitmask_npu
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
@@ -277,11 +283,6 @@ TRITON_KERNEL_OVERRIDES: dict[str, Callable[..., Any]] = {
 @functools.cache
 def register_triton_kernels() -> None:
     """Register all NPU Triton kernel overrides with the vLLM dispatcher."""
-    # Fail fast: an ImportError here means the installed vLLM predates the
-    # kernel dispatcher (vllm-project/vllm#43048) and this plugin cannot
-    # install its kernel overrides.
-    from vllm.triton_utils.dispatcher import register_kernels
-
     overrides = TRITON_KERNEL_OVERRIDES
     if not vllm_version_is("0.34.0"):
         # The main sampler's public wrapper otherwise selects a GPU-only
@@ -290,7 +291,8 @@ def register_triton_kernels() -> None:
             **overrides,
             "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
         }
-    register_kernels(overrides)
+    # Call through the module so tests can monkeypatch the dispatcher hook.
+    triton_dispatcher.register_kernels(overrides)
     logger.info(
         "Registered %d NPU Triton kernel overrides",
         len(TRITON_KERNEL_OVERRIDES),
