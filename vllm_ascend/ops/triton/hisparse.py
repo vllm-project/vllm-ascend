@@ -402,11 +402,15 @@ def _invalidate_recycled_groups(
     mask = (state >= 0) & (state < STATES) & (slot < HOT)
     ptr = table + state * HOT + slot
     value = tl.load(ptr, mask=mask, other=_INVALID_INDEX)
-    # On A3, dividing INT32_MAX by 128 can round up to the next page.
-    # Use inclusive integer bounds. The host validates the last slot fits int32.
-    hit = tl.full((TILE,), False, tl.int1)
+    # Integer page starts stay exact at INT32_MAX on A3, unlike division.
     blocks = (b0, b1, b2, b3, b4, b5, b6, b7)
-    for i in tl.static_range(8):
-        first = blocks[i] * PAGE_ROWS
-        hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
+    hit = tl.full((TILE,), False, tl.int1)
+    if (PAGE_ROWS & (PAGE_ROWS - 1)) == 0:
+        page_start = value & (-PAGE_ROWS)
+        for i in tl.static_range(8):
+            hit = hit | (page_start == blocks[i] * PAGE_ROWS)
+    else:
+        for i in tl.static_range(8):
+            first = blocks[i] * PAGE_ROWS
+            hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)

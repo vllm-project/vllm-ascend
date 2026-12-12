@@ -3,7 +3,7 @@
 """CPU contracts for recycled-tag warmup and its upstream fallbacks."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -41,14 +41,17 @@ def binding(monkeypatch, request):
     sentinel = _tensor(device, address=0x2000000, shape=(1,), dtype=torch.int64)
     upload = Mock(return_value=sentinel)
     launch = Mock()
-    original_launch = recycled.RecycledGroupInvalidator._launch
+    compiled = MagicMock()
+    compiled.src.signature = {"TILE": "constexpr"}
+    compiled.__getitem__.return_value = launch
+    warmup = Mock(return_value=compiled)
     monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: request.param)
     monkeypatch.setattr(recycled, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(recycled.torch.accelerator, "current_stream", lambda: stream)
     monkeypatch.setattr(recycled, "async_tensor_h2d", upload)
-    monkeypatch.setattr(recycled.RecycledGroupInvalidator, "_launch", launch)
+    monkeypatch.setattr(recycled, "_invalidate_recycled_groups", {(2, 1, 5): warmup})
     return SimpleNamespace(
-        original_launch=original_launch,
+        warmup=warmup,
         worker=worker,
         tables=tables,
         device=device,
@@ -68,7 +71,7 @@ def test_warmup_uses_negative_state_without_invalidating_live_rows(binding):
         torch.int64,
     )
     assert binding.upload.call_args_list[1].args == ([-1], binding.device, torch.int64)
-    binding.launch.assert_called_once_with([0] * 8, binding.sentinel)
+    binding.warmup.assert_called_once_with(binding.sentinel, binding.sentinel, *([0] * 8), 3, 10240, 128, 2048)
     assert binding.worker._pending_invalid_block_ids == [9, 1, 9]
 
 
@@ -99,12 +102,11 @@ def test_ineligible_warmup_keeps_upstream_path(binding, monkeypatch, reason):
 @pytest.mark.parametrize("count", [1, 8, 9, 17])
 def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, count):
     owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
-    binding.launch.reset_mock()
     blocks = list(reversed(range(count))) + [0]
     binding.worker._pending_invalid_block_ids = blocks
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, blocks, states)
-    chunks = [call.args[0] for call in binding.launch.call_args_list]
+    chunks = [list(call.args[2:10]) for call in binding.launch.call_args_list]
     assert len(chunks) == (count + 7) // 8
     assert all(len(chunk) == 8 for chunk in chunks)
     assert sorted({block for chunk in chunks for block in chunk}) == list(range(count))
@@ -118,7 +120,6 @@ def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, count):
 )
 def test_runtime_changes_fall_back_without_launch(binding, monkeypatch, reason):
     owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
-    binding.launch.reset_mock()
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     blocks = binding.worker._pending_invalid_block_ids
     if reason == "capture":
@@ -141,13 +142,12 @@ def test_runtime_changes_fall_back_without_launch(binding, monkeypatch, reason):
     binding.launch.assert_not_called()
 
 
-def test_recycled_ids_are_launch_arguments_without_per_bucket_upload(binding, monkeypatch):
-    monkeypatch.setattr(recycled.RecycledGroupInvalidator, "_launch", binding.original_launch)
-    warmup, live = Mock(), Mock()
-    monkeypatch.setattr(recycled, "_invalidate_recycled_groups", {(2, 1, 5): warmup, (2, 2, 5): live})
+def test_recycled_ids_use_precompiled_kernel_without_per_bucket_upload(binding):
+    compiled = binding.warmup.return_value
+    compiled.src.signature = {"b0": "i32"}
     owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
-    warmup.assert_called_once_with(binding.sentinel, binding.sentinel, *([0] * 8), 3, 10240, 128, 2048)
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, binding.worker._pending_invalid_block_ids, states)
-    live.assert_called_once_with(binding.sentinel, states, 1, *([9] * 7), 3, 10240, 128, 2048)
-    assert binding.upload.call_count == 2  # Pointer table and warmup state only.
+    compiled.__getitem__.assert_called_once_with((2, 2, 5))
+    binding.launch.assert_called_once_with(binding.sentinel, states, 1, *([9] * 7))
+    assert binding.upload.call_count == 2

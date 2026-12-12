@@ -186,9 +186,11 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
   the upstream worker path. Recycled block lists are deduplicated and split into
   eight-ID buckets before launch. The last bucket repeats its final ID to fill
-  unused arguments. Both architectures compare each tag against inclusive
-  slot ranges derived from the eight scalar IDs. Integer bounds avoid rounding
-  at the largest supported slot. No separate block-ID tensor is uploaded.
+  unused arguments. Both architectures reuse the compiled warmup kernel with
+  the live state count and eight runtime IDs. No block-ID tensor is uploaded.
+  For power-of-two page sizes, a bit mask recovers the page start from each
+  tag. Other page sizes use inclusive integer slot bounds. Both comparisons
+  stay exact at the largest supported slot.
   Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
