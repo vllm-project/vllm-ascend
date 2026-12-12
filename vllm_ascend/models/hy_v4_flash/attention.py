@@ -38,6 +38,7 @@ from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.models.hy_v4_flash.config import (
     PACKED_CACHE_FORMAT,
+    PackedSlidingWindowSpec,
     has_cann_prefill_operators,
     is_decode_consumer,
     uses_decode_fusions,
@@ -986,15 +987,20 @@ class AscendHYV4FlashAttention(nn.Module, AttentionLayerBase):
         )
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             return FullAttentionManager.layer_config(HiddenStateCacheSpec(**geometry))
-        spec = MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT)
         if self.is_window_layer:
+            spec = PackedSlidingWindowSpec(
+                **geometry,
+                cache_dtype_str=PACKED_CACHE_FORMAT,
+                sliding_window=self.window,
+                extra_retained_tokens=int(vllm_config.kv_transfer_config is not None),
+            )
             return SlidingWindowManager.layer_config(
                 spec,
                 sliding_window=self.window,
                 # A P/D consumer can replay the final prefill token.
-                extra_retained_tokens=int(vllm_config.kv_transfer_config is not None),
+                extra_retained_tokens=spec.extra_retained_tokens,
             )
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT))
 
     def allocate_dfly_c8_cache(self, cache: torch.Tensor, allocate: Callable[[int], torch.Tensor]) -> None:
         self.dfly_c8_cache = None

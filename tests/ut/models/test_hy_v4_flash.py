@@ -845,7 +845,7 @@ def test_packed_cache_uses_upstream_views_and_preserves_overlays(monkeypatch, dt
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
 
     from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-    from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, validate_packed_cache_layout
+    from vllm_ascend.models.hy_v4_flash.config import validate_packed_cache_layout
     from vllm_ascend.worker.v2 import attn_utils
 
     geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
@@ -947,7 +947,8 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         layer.is_window_layer = index >= 12
         layer.window = 512
         configs[f"layer.{index}"] = layer.get_kv_cache_config(runtime)
-    assert all(type(config.spec) is MLAAttentionSpec and config.spec.dtype == dtype for config in configs.values())
+    assert all(isinstance(config.spec, MLAAttentionSpec) and config.spec.dtype == dtype for config in configs.values())
+    assert all(not isinstance(config.spec, SlidingWindowMLASpec) for config in configs.values())
     full = configs["layer.0"].spec
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, configs, resolve_dcp_interleave=False)
     assert len(resolved) == 1 and len(groups) == 7
@@ -1009,19 +1010,22 @@ def test_fp32_attention_preserves_kv_and_sink(tuple_kv):
     assert torch.count_nonzero(result[2]) == 0
 
 
-@pytest.mark.parametrize("prompt_tokens", [1, 17, 64, 65, 512, 513, 705])
+@pytest.mark.parametrize("prompt_tokens", [1, 17, 64, 65, 512, 513, 705, 4096, 4643])
 @pytest.mark.parametrize("cached_pages", [0, 1, 8])
 def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens, cached_pages):
-    spec = SlidingWindowMLASpec(
-        block_size=64,
-        num_kv_heads=1,
-        head_size=1000,
-        dtype=torch.uint8,
-        cache_dtype_str=PACKED_CACHE_FORMAT,
-        sliding_window=512,
-        extra_retained_tokens=1,
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    nn.Module.__init__(layer)
+    layer.cache_width, layer.window = 1000, 512
+    layer.use_fp8_cache = layer.is_window_layer = True
+    config = layer.get_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=64),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+            kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+        )
     )
-    group = KVCacheGroup.from_layers({"attn": SlidingWindowManager.layer_config(spec, sliding_window=512)})
+    spec = config.spec
+    group = KVCacheGroup.from_layers({"attn": config})
     producer = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
     producer.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="hy_v4_flash"))
@@ -1052,6 +1056,9 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens, cached_pages)
     first_required = max(0, transferred_tokens - 512) // 64
     remote_full = [0] * first_required + list(range(200 + first_required, 200 + pages))
     remote_suffix = producer._get_transfer_block_ids((remote_full,), transferred_tokens)[0]
+    # The wire payload must retain the window suffix, not the null history.
+    keep = (512 + 1 + 63) // 64 + 1
+    assert remote_suffix == remote_full[max(0, pages - keep) :]
     local_pages = (prompt_tokens + 63) // 64 + 1  # Include Decode lookahead allocation.
     start = min(pages, max(first_required, cached_pages))
     local_full = list(range(100, 100 + local_pages))
