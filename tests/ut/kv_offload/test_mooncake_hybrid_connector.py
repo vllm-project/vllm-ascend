@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.config import KVTransferConfig
 
 fake_engine = types.ModuleType("mooncake.engine")
 fake_engine.TransferEngine = MagicMock()  # type: ignore[attr-defined]
@@ -25,6 +26,10 @@ from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec  # noqa: E402
+from vllm_ascend.distributed.kv_transfer import (  # noqa: E402
+    MOONCAKE_MTP1_LOOKAHEAD,
+    configure_mooncake_hybrid_lookahead,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (  # noqa: E402
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,
@@ -1186,6 +1191,71 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
 
 
 class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
+    @unittest.skipUnless(vllm_version_is("0.34.0"), "v0.34.0 connector capability check")
+    def test_lookahead_capability_is_limited_to_validated_mtp1_configurations(self):
+        role = "kv_consumer"
+        cases = (
+            ("none", False, "Qwen3_5MoeForConditionalGeneration", 1, 2, True, True),
+            ("memcache", False, "Qwen3_5MoeForConditionalGeneration", 1, 2, True, True),
+            ("mooncake", False, "Qwen3_5MoeForConditionalGeneration", 1, 1, True, True),
+            ("memcache", True, "Qwen3_5MoeForConditionalGeneration", 1, 2, True, False),
+            ("none", False, "Qwen3_6MoeForConditionalGeneration", 1, 2, True, False),
+            ("none", False, "Qwen3_5MoeForConditionalGeneration", 2, 2, True, False),
+            ("none", False, "Qwen3_5MoeForConditionalGeneration", 1, 4, True, False),
+            ("none", False, "Qwen3_5MoeForConditionalGeneration", 1, 2, False, False),
+        )
+        for backend, layerwise, architecture, drafts, tp, apc, allowed in cases:
+            with self.subTest(
+                backend=backend, layerwise=layerwise, architecture=architecture, drafts=drafts, tp=tp, apc=apc
+            ):
+                extra = dict(
+                    prefill={"tp_size": tp, "dp_size": 1},
+                    decode={"tp_size": tp, "dp_size": 1},
+                    **{MOONCAKE_MTP1_LOOKAHEAD: True},
+                )
+                pd = dict(kv_connector="MooncakeHybridConnector", kv_role=role, kv_connector_extra_config=extra)
+                store = dict(
+                    kv_connector="AscendStoreConnector",
+                    kv_role=role,
+                    kv_connector_extra_config={"backend": backend, "use_layerwise": layerwise},
+                )
+                transfer = (
+                    KVTransferConfig(**pd)
+                    if backend == "none"
+                    else KVTransferConfig(
+                        kv_connector="MultiConnector",
+                        kv_role=role,
+                        kv_connector_extra_config={"connectors": [pd, store]},
+                    )
+                )
+                config = types.SimpleNamespace(
+                    kv_transfer_config=transfer,
+                    model_config=types.SimpleNamespace(
+                        architecture=architecture,
+                        is_hybrid=True,
+                        dtype=torch.bfloat16,
+                        quantization=None,
+                    ),
+                    speculative_config=types.SimpleNamespace(method="mtp", num_speculative_tokens=drafts),
+                    cache_config=types.SimpleNamespace(enable_prefix_caching=apc, mamba_cache_mode="align"),
+                    scheduler_config=types.SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+                    parallel_config=types.SimpleNamespace(
+                        tensor_parallel_size=tp,
+                        data_parallel_size=1,
+                        pipeline_parallel_size=1,
+                        prefill_context_parallel_size=1,
+                        decode_context_parallel_size=1,
+                    ),
+                    num_prefill_lookahead_tokens=1,
+                )
+                configure_mooncake_hybrid_lookahead(config)
+                child = (
+                    transfer
+                    if backend == "none"
+                    else KVTransferConfig(**transfer.kv_connector_extra_config["connectors"][0])
+                )
+                self.assertEqual(MooncakeConnector.supports_lookahead_block_hashes(child), allowed)
+
     def _make_scheduler(self):
         scheduler = object.__new__(MooncakeConnectorScheduler)
         scheduler.use_hybrid = True
@@ -1202,6 +1272,45 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
         scheduler.pcp_size = 1
         scheduler.multi_nodes_meta_mapping = {}
         return scheduler
+
+    @unittest.skipUnless(vllm_version_is("0.34.0"), "v0.34.0 hybrid replay")
+    def test_remote_mtp_tail_replays_unproven_boundary(self):
+        scheduler = self._make_scheduler()
+        scheduler.has_mamba = scheduler.need_truncate = True
+        scheduler.kv_cache_config = types.SimpleNamespace(hash_block_size=128)
+        cases = (
+            # lookahead, prompt length, Prefill sample, verified local hit, expected pull
+            (1, 1153, 1152, 0, 1152),
+            (1, 1153, 13159, 0, 0),
+            (1, 1153, None, 0, 0),
+            (1, 1153, 13159, 1152, 0),
+            (1, 1154, 13159, 0, 1153),
+            (0, 1153, 13159, 0, 1152),
+            (2, 1154, 1153, 0, 0),
+        )
+        for lookahead, length, sampled, local_hit, expected_pull in cases:
+            with self.subTest(lookahead=lookahead, length=length, sampled=sampled, local_hit=local_hit):
+                scheduler.vllm_config = types.SimpleNamespace(num_hash_lookahead_tokens=lookahead)
+                params = dict(
+                    do_remote_prefill=True,
+                    last_token_id=sampled,
+                    remote_block_ids=([1], [2]),
+                    remote_engine_id="prefill",
+                    remote_host="127.0.0.1",
+                    remote_port=31000,
+                    remote_request_id="prefill-request",
+                )
+                request = MockRequest("decode-request", list(range(length)), params, RequestStatus.WAITING)
+                self.assertEqual(
+                    scheduler.get_num_new_matched_tokens(request, local_hit), (expected_pull, expected_pull > 0)
+                )
+                needs_replay = expected_pull == 0 and local_hit == 0
+                self.assertEqual(params.get("_ascend_defer_mtp_tail_cache", False), needs_replay)
+                if needs_replay:
+                    scheduler._reqs_need_recv = {}
+                    scheduler._reqs_in_batch = set()
+                    scheduler.update_state_after_alloc(request, MagicMock(), 0)
+                    self.assertEqual(scheduler._reqs_need_recv[request.request_id], (request, [], 0))
 
     def test_compute_transfer_block_ids_trims_swa_groups(self):
         scheduler = self._make_scheduler()

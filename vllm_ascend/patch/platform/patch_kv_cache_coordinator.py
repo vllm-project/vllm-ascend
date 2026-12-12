@@ -7,12 +7,16 @@ from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
 from math import lcm
+from typing import TYPE_CHECKING
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
 
 from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 if vllm_version_is("0.34.0"):
     import vllm
@@ -113,6 +117,16 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
     two types of KV cache groups, and one of them must be full attention.
     May extend to more general cases in the future.
     """
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        params = request.kv_transfer_params
+        if params is not None and params.get("_ascend_defer_mtp_tail_cache") is True:
+            # allocate_slots also calls cache_blocks for scheduled positions.
+            # Publish a replayed MTP page after its proof has been processed.
+            processed_tokens = request.num_computed_tokens - request.num_in_flight_tokens
+            proven_tokens = max(0, processed_tokens - self.block_pool.num_hash_lookahead_tokens)
+            num_computed_tokens = min(num_computed_tokens, proven_tokens)
+        super().cache_blocks(request, num_computed_tokens)
 
     def __init__(  # type: ignore[misc]
         self,

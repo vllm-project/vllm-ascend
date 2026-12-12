@@ -22,7 +22,7 @@ import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -56,6 +56,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer import MOONCAKE_MTP1_LOOKAHEAD
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -1381,6 +1382,13 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return (
+            vllm_version_is("0.34.0")
+            and kv_transfer_config.get_from_extra_config(MOONCAKE_MTP1_LOOKAHEAD, False) is True
+        )
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -1540,7 +1548,7 @@ class MooncakeConnectorScheduler:
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
 
         self.kv_cache_specs = []
-        self.need_truncate = self.use_compress
+        self.has_mamba = False
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
         for group in kv_cache_config.kv_cache_groups:
@@ -1560,8 +1568,9 @@ class MooncakeConnectorScheduler:
             self.kv_cache_specs.append(specs)
             self.group_block_size.append(block_size)
             sw_sizes_tokens.append((window, block_size))
-            self.need_truncate |= any(isinstance(spec, MambaSpec) for spec in specs)
+            self.has_mamba |= any(isinstance(spec, MambaSpec) for spec in specs)
 
+        self.need_truncate = self.use_compress or self.has_mamba
         self.num_swa_blocks = [
             cdiv(n_tokens, block_size) + 1 if n_tokens else 0 for n_tokens, block_size in sw_sizes_tokens
         ]
@@ -1649,6 +1658,21 @@ class MooncakeConnectorScheduler:
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             self._truncate_request_for_prefill(request)
 
+    def _needs_mtp_tail_replay(self, prefill_tokens: int, proof_token: int, sampled_token: int | None) -> bool:
+        if not self.has_mamba or not vllm_version_is("0.34.0"):
+            return False
+        lookahead = self.vllm_config.num_hash_lookahead_tokens
+        if not lookahead:
+            return False
+        hash_block_size = self.kv_cache_config.hash_block_size
+        assert hash_block_size is not None
+        boundary = prefill_tokens // hash_block_size * hash_block_size
+        if not boundary or boundary + lookahead <= prefill_tokens:
+            return False
+        # The producer computes one output token. It only proves the draft
+        # tail for a single-token lookahead and a matching Decode prompt.
+        return lookahead != 1 or sampled_token != proof_token
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
@@ -1674,10 +1698,19 @@ class MooncakeConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
-            token_ids = request.prompt_token_ids or []
+            token_ids = request.prompt_token_ids if request.prompt_token_ids is not None else []
             actual = self._state_prefill_token_count(len(token_ids))
             count = actual - num_computed_tokens
             if count > 0:
+                if actual < len(token_ids) and self._needs_mtp_tail_replay(
+                    actual, int(token_ids[actual]), params.get("last_token_id")
+                ):
+                    # The draft at the final Prefill position used its sampled
+                    # token. Replaying just the Decode token would leave that KV
+                    # intact, and the final GDN state cannot rewind one token.
+                    # Resume from Decode's proven local checkpoint, if any.
+                    params["_ascend_defer_mtp_tail_cache"] = True
+                    return 0, False
                 return count, True
 
         # No remote prefill for this request.

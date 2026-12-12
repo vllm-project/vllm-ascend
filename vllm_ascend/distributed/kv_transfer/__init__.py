@@ -15,8 +15,84 @@
 # limitations under the License.
 #
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import logger
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+
+MOONCAKE_MTP1_LOOKAHEAD = "_ascend_mooncake_mtp1_lookahead"
+
+
+def configure_mooncake_hybrid_lookahead(vllm_config: VllmConfig) -> None:
+    """Pass the v0.34.0 platform decision to the connector capability check."""
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return
+    if transfer.kv_connector == "MultiConnector":
+        connectors = transfer.kv_connector_extra_config.get("connectors", [])
+    else:
+        connectors = [
+            {
+                "kv_connector": transfer.kv_connector,
+                "kv_role": transfer.kv_role,
+                "kv_connector_extra_config": transfer.kv_connector_extra_config,
+            }
+        ]
+    for connector in connectors:
+        if connector.get("kv_connector") == "MooncakeHybridConnector":
+            connector.get("kv_connector_extra_config", {}).pop(MOONCAKE_MTP1_LOOKAHEAD, None)
+    names = [connector.get("kv_connector") for connector in connectors]
+    if names not in (["MooncakeHybridConnector"], ["MooncakeHybridConnector", "AscendStoreConnector"]):
+        return
+    if transfer.kv_role not in ("kv_producer", "kv_consumer") or any(
+        connector.get("kv_role") != transfer.kv_role for connector in connectors
+    ):
+        return
+    if len(connectors) == 2:
+        store = connectors[1].get("kv_connector_extra_config", {})
+        if store.get("backend", "mooncake").lower() not in ("memcache", "mooncake") or store.get(
+            "use_layerwise", False
+        ):
+            return
+
+    model = vllm_config.model_config
+    spec = vllm_config.speculative_config
+    cache = vllm_config.cache_config
+    if (
+        model is None
+        or model.architecture != "Qwen3_5MoeForConditionalGeneration"
+        or not model.is_hybrid
+        or model.dtype != torch.bfloat16
+        or model.quantization is not None
+        or spec is None
+        or spec.method != "mtp"
+        or spec.num_speculative_tokens != 1
+        or vllm_config.num_prefill_lookahead_tokens != 1
+        or not cache.enable_prefix_caching
+        or cache.mamba_cache_mode != "align"
+        or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+    ):
+        return
+
+    extra = connectors[0].get("kv_connector_extra_config", {})
+    prefill = extra.get("prefill", {})
+    decode = extra.get("decode", {})
+    parallel = vllm_config.parallel_config
+    if (
+        prefill.get("tp_size") == decode.get("tp_size") == parallel.tensor_parallel_size
+        and parallel.tensor_parallel_size in (1, 2)
+        and prefill.get("dp_size") == decode.get("dp_size") == parallel.data_parallel_size == 1
+        and prefill.get("pp_size", 1) == decode.get("pp_size", 1) == parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+    ):
+        extra[MOONCAKE_MTP1_LOOKAHEAD] = True
 
 
 def _register_with_class_name_alias(name: str, module_path: str, class_name: str, *, override: bool = False) -> None:
