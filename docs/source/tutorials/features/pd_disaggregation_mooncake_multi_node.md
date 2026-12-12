@@ -13,7 +13,7 @@ Take the DeepSeek-r1-w8a8 model as an example, use 4 Atlas 800T A3 servers to de
 - The physical machines must be located on the same LAN, with network connectivity.
 - All NPUs must be interconnected. On A2/A3, intra-node connectivity is via HCCS, and inter-node connectivity is via RDMA. For 950PR&950DT Products, see [950PR&950DT Products Communication Configuration](#950pr950dt-products-communication-configuration).
 
-### 2.2 Communication Verification on A2/A3
+### 2.2 Communication Verification on A2/A3 {: #verify-multi-node-communication-environment }
 
 Execute the following commands on each node in sequence. The results must all be `success` and the status must be `UP`:
 
