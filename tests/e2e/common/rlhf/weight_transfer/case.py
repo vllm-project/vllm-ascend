@@ -670,6 +670,23 @@ def pytest_qwen_reload_cases(backend: str) -> list[Any]:
     return cases
 
 
+def pytest_qwen_mxfp_reload_cases(*, packed: bool) -> list[Any]:
+    """Exercise both reload modes for each Qwen MXFP format."""
+    import pytest
+
+    return [
+        pytest.param(
+            case,
+            packed,
+            reload_mode,
+            id=f"{'packed' if packed else 'unpacked'}-{case.id}-{reload_mode}",
+            marks=pytest.mark.e2e_model(case.model),
+        )
+        for case in QWEN_QUANT_CASES
+        for reload_mode in ("layerwise", "direct")
+    ]
+
+
 def pytest_qwen38_flash_reload_cases(backend: str) -> list[Any]:
     """Exercise layerwise unpacked reload for Qwen3.8-Flash-Next."""
     import pytest

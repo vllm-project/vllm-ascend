@@ -153,6 +153,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_shared_expert_dp.py: 210
   tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py: 200
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_ipc.py: 760
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_mxfp_ipc.py: 1000
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/draft/test_qwen_ipc.py: 480
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_glm_ipc.py: 730
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_minimax_ipc.py: 670
@@ -161,6 +162,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_vision_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py: 300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_hccl.py: 650
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_mxfp_hccl.py: 1300
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_qwen_hccl.py: 900
   # Collection only while the module-level DeepSeek HCCL skip remains in place.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/draft/test_deepseek_hccl.py: 20
