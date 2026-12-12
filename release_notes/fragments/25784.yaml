@@ -1,0 +1,7 @@
+pr: 25784
+entries:
+  - category: performance
+    text: >-
+      Kimi K3.1 Pro on Ascend A3 and A5 now computes the attention residual
+      mixture only once per selected target layer in each DFlash2 decoding step.
+      This applies automatically to draft checkpoints with `aux_hidden_stream="attn_res"`.
