@@ -31,6 +31,7 @@ repos:
   rev: v1.32.0
   hooks:
   - id: typos
+    require_serial: true
     args: [
       "--force-exclude",
       "--exclude", "csrc/**"
