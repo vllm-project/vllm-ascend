@@ -1,0 +1,4 @@
+pr: 25722
+entries:
+  - category: bugfix
+    text: Invalid `--cp-kv-cache-interleave-size` values for Kimi FP8 with Mooncake now report both the cache block size and the kernel block size, so users can choose a value that divides the former and is a positive multiple of the latter.

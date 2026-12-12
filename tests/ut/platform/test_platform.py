@@ -232,9 +232,17 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
 
 
 @pytest.mark.parametrize(
-    "connector,interleave", [("MooncakeConnectorV2", 64), ("MooncakePullConnector", 192), ("MooncakePullConnector", 1)]
+    "connector,interleave",
+    [
+        ("MooncakeConnectorV2", 64),
+        ("MooncakePullConnector", 192),
+        ("MooncakePullConnector", 1),
+        ("MooncakeConnectorV2", 0),
+        ("MooncakePullConnector", -128),
+        ("MooncakeConnectorV2", 512),
+    ],
 )
-def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
+def test_kimi_hybrid_pd_rejects_invalid_interleave(connector, interleave):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
         cache_config=SimpleNamespace(block_size=768, cache_dtype="fp8"),
@@ -248,7 +256,7 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
     )
     with (
         patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        pytest.raises(ValueError, match="interleave.*kernel block size"),
+        pytest.raises(ValueError, match="Mooncake DCP requires .*kernel block size"),
     ):
         _validate_initial_dcp_kv_interleave(config)
 
@@ -434,8 +442,18 @@ def test_parallel_config_rejects_partial_tp_pcp_groups(dcp_size):
         )
 
 
-@pytest.mark.parametrize("model_role", ["target", "draft", "alias", "non_speculative"])
-def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
+@pytest.mark.parametrize(
+    "model_role,pcp_size,dcp_size,valid",
+    [
+        ("target", 1, 2, False),
+        ("draft", 1, 2, True),
+        ("alias", 1, 2, False),
+        ("non_speculative", 1, 2, False),
+        ("target", 2, 2, True),
+        ("target", 2, 8, True),
+    ],
+)
+def test_sfa_replicated_indexer_dcp_topology(model_role, pcp_size, dcp_size, valid):
     target = object()
     draft = target if model_role == "alias" else object()
     spec = (
@@ -445,7 +463,7 @@ def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
     )
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=1, tensor_parallel_size=4, decode_context_parallel_size=2
+            prefill_context_parallel_size=pcp_size, tensor_parallel_size=4, decode_context_parallel_size=dcp_size
         ),
         model_config=draft if model_role == "draft" else target,
         speculative_config=spec,
@@ -454,12 +472,14 @@ def test_sfa_dcp_validation_only_bypasses_separate_draft(model_role):
         patch("vllm_ascend.platform.KVPPConfig.from_vllm_config", return_value=SimpleNamespace(size=1)),
         patch("vllm_ascend.platform.enable_sfa_dcp_replicated_indexer", return_value=True) as enable_sfa,
     ):
-        if model_role == "draft":
+        if valid:
             _validate_parallel_config(config)
-            enable_sfa.assert_not_called()
         else:
             with pytest.raises(AssertionError, match="DCP for SFA"):
                 _validate_parallel_config(config)
+        if model_role == "draft":
+            enable_sfa.assert_not_called()
+        else:
             enable_sfa.assert_called_once_with(config)
 
 
