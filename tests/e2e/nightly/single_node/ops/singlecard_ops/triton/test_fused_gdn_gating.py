@@ -68,7 +68,26 @@ def test_fused_gdn_gating_310p_parity_precision():
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
-@pytest.mark.parametrize("num_tokens", [0, 1, 16, 64, 2048])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_fused_gdn_gating_empty_input(dtype: torch.dtype):
+    init_device_properties_triton()
+    device = "npu"
+    num_heads = 32
+
+    A_log = torch.randn(num_heads, dtype=torch.float32, device=device) * 0.2
+    dt_bias = torch.randn(num_heads, dtype=dtype, device=device) * 0.2
+    ba = torch.empty(0, num_heads * 2, dtype=dtype, device=device)
+    a_nc, b_nc = ba.chunk(2, dim=-1)
+
+    tri_g, tri_beta = fused_gdn_gating_patch(A_log=A_log, a=a_nc, b=b_nc, dt_bias=dt_bias)
+    assert tri_g.shape == (1, 0, num_heads) and tri_g.dtype == torch.float32
+    assert tri_beta.shape == (1, 0, num_heads) and tri_beta.dtype == dtype
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize("num_tokens", [1, 16, 64, 2048])
 @pytest.mark.parametrize("num_heads", [1, 4, 8, 24, 32, 48, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_fused_gdn_gating_non_contiguous_and_shapes(num_tokens: int, num_heads: int, dtype: torch.dtype):
@@ -85,26 +104,19 @@ def test_fused_gdn_gating_non_contiguous_and_shapes(num_tokens: int, num_heads: 
     tri_g, tri_beta = fused_gdn_gating_patch(A_log=A_log, a=a_nc, b=b_nc, dt_bias=dt_bias)
     assert tri_g.shape == (1, num_tokens, num_heads) and tri_g.dtype == torch.float32
     assert tri_beta.shape == (1, num_tokens, num_heads) and tri_beta.dtype == dtype
-    if num_tokens > 0:
-        ref_g, ref_beta = fused_gdn_gating_pytorch(
-            A_log=A_log, a=a_nc.contiguous(), b=b_nc.contiguous(), dt_bias=dt_bias
-        )
-        beta_rtol, beta_atol = BETA_TOLERANCES[dtype]
-        torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
-        torch.testing.assert_close(tri_beta.float().cpu(), ref_beta.float().cpu(), rtol=beta_rtol, atol=beta_atol)
+    ref_g, ref_beta = fused_gdn_gating_pytorch(A_log=A_log, a=a_nc.contiguous(), b=b_nc.contiguous(), dt_bias=dt_bias)
+    beta_rtol, beta_atol = BETA_TOLERANCES[dtype]
+    torch.testing.assert_close(tri_g.cpu(), ref_g.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
+    torch.testing.assert_close(tri_beta.float().cpu(), ref_beta.float().cpu(), rtol=beta_rtol, atol=beta_atol)
 
     # 2. Inner-strided transposed views (stride(-1) != 1 when num_tokens > 1 and num_heads > 1)
-    if num_tokens > 0:
-        a_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
-        b_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
-        tri_g_t, tri_beta_t = fused_gdn_gating_patch(A_log=A_log, a=a_t, b=b_t, dt_bias=dt_bias)
-        assert tri_g_t.dtype == torch.float32 and tri_beta_t.dtype == dtype
-        ref_g_t, ref_beta_t = fused_gdn_gating_pytorch(
-            A_log=A_log, a=a_t.contiguous(), b=b_t.contiguous(), dt_bias=dt_bias
-        )
-        beta_rtol, beta_atol = BETA_TOLERANCES[dtype]
-        torch.testing.assert_close(tri_g_t.cpu(), ref_g_t.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
-        torch.testing.assert_close(tri_beta_t.float().cpu(), ref_beta_t.float().cpu(), rtol=beta_rtol, atol=beta_atol)
+    a_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
+    b_t = torch.randn(num_heads, num_tokens, dtype=dtype, device=device).t()
+    tri_g_t, tri_beta_t = fused_gdn_gating_patch(A_log=A_log, a=a_t, b=b_t, dt_bias=dt_bias)
+    assert tri_g_t.dtype == torch.float32 and tri_beta_t.dtype == dtype
+    ref_g_t, ref_beta_t = fused_gdn_gating_pytorch(A_log=A_log, a=a_t.contiguous(), b=b_t.contiguous(), dt_bias=dt_bias)
+    torch.testing.assert_close(tri_g_t.cpu(), ref_g_t.cpu(), rtol=FP32_RTOL, atol=FP32_ATOL)
+    torch.testing.assert_close(tri_beta_t.float().cpu(), ref_beta_t.float().cpu(), rtol=beta_rtol, atol=beta_atol)
 
 
 @pytest.mark.skipif(
