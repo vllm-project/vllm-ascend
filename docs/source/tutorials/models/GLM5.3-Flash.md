@@ -2229,8 +2229,10 @@ For common environment, installation, and general parameter issues, please refer
 
 - **Q: What should I do if I get an out-of-memory (OOM) error during prefill?**
 
-  A: Start by reserving about 15% of device memory. On an otherwise idle
-  device, try `--gpu-memory-utilization 0.85`. If the error persists, reduce
+  A: On an otherwise idle device, try `--gpu-memory-utilization 0.85`, which
+  reserves about 15% of total device memory. If memory is already in use,
+  start below `free memory / total memory - 0.15` (with 10% already used,
+  use `0.75`). If the error persists, reduce
   `--max-num-batched-tokens`. Once the workload runs reliably, gradually
   increase `--gpu-memory-utilization` only if you need more KV cache.
   Retest with your heaviest workload after each change.
