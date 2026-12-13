@@ -95,10 +95,10 @@ def _minimax_qknorm_rope_cache_kernel(
     INDEX_FP8: tl.constexpr,
     QUERY_FP8: tl.constexpr,
     MATERIALIZE_INDEX_KEY: tl.constexpr,
+    FP8_E4M3_MAX: tl.constexpr,
     INDEX_INT8: tl.constexpr,
     KV_INT8: tl.constexpr,
     KS_STRIDE: tl.constexpr,
-    FP8_E4M3_MAX: tl.constexpr,
 ):
     program = tl.program_id(0).to(tl.int64)
     programs = tl.num_programs(0).to(tl.int64)
