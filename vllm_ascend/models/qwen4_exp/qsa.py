@@ -166,11 +166,10 @@ def apply_qsa_rope(
     if is_310p() and positions.ndim == 2 and getattr(rotary_emb, "mrope_interleaved", False):
         # Select the same axis for both halves without strided in-place writes.
         half = cos_sin.shape[-1] // 2
-        columns = torch.arange(half, device=positions.device, dtype=torch.int32)
-        lane = columns % 3
-        axis1 = (lane == 1) & (columns < sections[1] * 3)
-        axis2 = (lane == 2) & (columns < sections[2] * 3)
-        cos_sin = torch.where(axis2.repeat(2), cos_sin[2], torch.where(axis1.repeat(2), cos_sin[1], cos_sin[0]))
+        from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks
+
+        axis1, axis2 = axis_masks(half, sections, positions.device)
+        cos_sin = torch.where(axis2, cos_sin[2], torch.where(axis1, cos_sin[1], cos_sin[0]))
         return _apply_qsa_rotary(rotary_emb, tensor, *cos_sin.chunk(2, dim=-1))
     cos, sin = cos_sin.chunk(2, dim=-1)
 

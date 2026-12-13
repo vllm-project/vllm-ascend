@@ -48,6 +48,18 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
     assert torch.equal(out, data)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_native_decode_ple_shard_views(checkpoint, dtype):
+    root, _ = checkpoint
+    table = ple.PLECheckpoint(root)
+    for ids in ([4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4]):
+        for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
+            expected = table.lookup_cpu(torch.tensor([ids]), start, end, dtype)
+            actual = table.lookup_native_row(ids, start, end, dtype)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert len(table._native_views) == 2
+
+
 def test_checkpoint_inference_and_padded_bm_publication(checkpoint, monkeypatch):
     root, data = checkpoint
     from vllm_ascend.models.deepseek_v41.engram.shared_pool import has_ple_checkpoint

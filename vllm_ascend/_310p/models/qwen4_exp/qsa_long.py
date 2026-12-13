@@ -197,15 +197,23 @@ def sparse_paged_qsa(
 def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget):
     """Single-query decode with fixed cache gathers and a device-side sparse mask."""
     pos, raw_page, main_slot, kv_rows, group_rows = inputs[:5]
-    index_query, token_key = indexer.project_qk(hidden, positions)
     ratio = indexer.compress_ratio
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     ring_width = raw.shape[1]
     raw = raw.flatten(0, 1)
     group_pages = groups
-    group_start = pos - (ratio - 1)
-    history_slots = raw_page * ring_width + (group_start + torch.arange(ratio - 1, device=pos.device)) % ring_width
+    if len(inputs) == 6:
+        from .native_qsa_prepare import native_slots, rope_schedule
+
+        group_start, history_slots, completed, group_slot, raw_slot = native_slots(inputs, ratio, ring_width)
+        with rope_schedule(inputs[-1]):
+            index_query, token_key = indexer.project_qk(hidden, positions)
+    else:
+        index_query, token_key = indexer.project_qk(hidden, positions)
+        group_start = pos - (ratio - 1)
+        offsets = torch.arange(ratio - 1, device=pos.device)
+        history_slots = raw_page * ring_width + (group_start + offsets) % ring_width
     history = raw.index_select(0, history_slots)
     pooled = torch.cat((history, token_key), dim=0).float().mean(0, keepdim=True).to(token_key.dtype)
     rope_cache = indexer.raw_key_cache.rope_position_cache
@@ -215,11 +223,15 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     else:
         rope_cache = _page_major_index_cache(rope_cache).flatten(0, 1)
         anchor = rope_cache.index_select(0, history_slots[:1]).squeeze(1)
-    compressed_key = indexer.normalize_compressed_keys(pooled, anchor)
-    completed = ((pos + 1) % ratio == 0).view(1, 1, 1)
-    # An incomplete final group has no compressed row to write.
-    group_index = (pos // ratio).clamp_max(group_rows.numel() - 1)
-    group_slot = group_rows.index_select(0, group_index)
+    if len(inputs) == 6:
+        with rope_schedule(inputs[-1]):
+            compressed_key = indexer.normalize_compressed_keys(pooled, anchor)
+    else:
+        compressed_key = indexer.normalize_compressed_keys(pooled, anchor)
+        completed = ((pos + 1) % ratio == 0).view(1, 1, 1)
+        group_index = (pos // ratio).clamp_max(group_rows.numel() - 1)
+        group_slot = group_rows.index_select(0, group_index)
+        raw_slot = raw_page * ring_width + pos % ring_width
     group_width = group_pages.shape[1]
     if group_pages.shape[0] == 1 or group_pages.stride(0) == group_width * group_pages.stride(1):
         previous = group_pages.view(-1, *group_pages.shape[2:]).index_select(0, group_slot)
@@ -227,7 +239,6 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
         previous = group_pages[group_slot // group_width, group_slot % group_width]
     group_value = torch.where(completed, compressed_key, previous)
     _write_graph_slots(group_pages, group_slot, group_value)
-    raw_slot = raw_page * ring_width + pos % ring_width
     if len(inputs) == 6:
         from .qsa_native import native_decode
 

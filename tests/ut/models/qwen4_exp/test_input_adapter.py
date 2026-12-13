@@ -48,6 +48,7 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
     namespace = {
         "torch": torch,
         "os": os,
+        "is_310p": lambda: False,
         "Any": object,
         "QSAIndexerFormat": QSAIndexerFormat,
         "QSAKVCacheFormat": QSAKVCacheFormat,
@@ -404,6 +405,24 @@ def test_model_state_prepares_forward_mrope_positions():
         model_positions,
         2,
     )
+
+
+def test_native_decode_skips_redundant_rope_rows_and_resumes_after_invalidation():
+    positions = torch.arange(3).reshape(3, 1)
+
+    class _Base:
+        def prepare_inputs(self, input_batch, req_states):
+            return {"positions": positions}
+
+    state = _load_model_state_prepare_inputs(_Base)()
+    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
+    batch = SimpleNamespace(positions=positions[0], num_tokens_after_padding=1)
+    state._native_decode_cache = (("request", 0), 5, {})
+    assert state.prepare_inputs(batch, object())["positions"] is positions
+    assert state.qsa_prepared_input_adapter.call is None
+    state._native_decode_cache = None
+    state.prepare_inputs(batch, object())
+    assert state.qsa_prepared_input_adapter.call == (positions, 1)
 
 
 def test_model_state_falls_back_to_scheduler_positions():

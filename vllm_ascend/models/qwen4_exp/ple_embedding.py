@@ -4,6 +4,7 @@
 import ctypes
 import hashlib
 import json
+from bisect import bisect_right
 from pathlib import Path
 from typing import cast
 
@@ -82,6 +83,8 @@ class PLECheckpoint:
                 self.shards.append((path, key, self.rows, self.rows + shape[0]))
                 self.rows += shape[0]
         self._cpu_shard_ends = np.asarray([right for _, _, _, right in self.shards], dtype=np.int64)
+        self._native_views: dict[int, np.ndarray] = {}
+        self._native_ends = self._cpu_shard_ends.tolist()
         if self.width * 2 > GIB:
             raise ValueError("PLE row exceeds BM mapping size")
         self.weight_names = frozenset(shard[1] for shard in self.shards)
@@ -91,6 +94,25 @@ class PLECheckpoint:
             digest.update(path.read_bytes())
         digest.update(self.prefix.encode())
         self.identity = digest.hexdigest()
+
+    def lookup_native_row(self, ids, vocab_start, vocab_end, dtype):
+        """Gather one native Decode row from immutable CPU checkpoint mappings."""
+        bits = np.zeros((len(ids), self.width), dtype=np.uint16)
+        start, end = max(vocab_start, 0), min(vocab_end, self.rows)
+        for i, token in enumerate(ids):
+            if not start <= token < end:
+                continue
+            shard = bisect_right(self._native_ends, token)
+            path, key, left, _ = self.shards[shard]
+            if shard not in self._native_views:
+                handle = self._cpu_shard_files.get(path)
+                if handle is None:
+                    handle = safe_open(path, framework="pt", device="cpu")
+                    self._cpu_shard_files[path] = handle
+                self._native_views[shard] = handle.get_tensor(key).view(torch.int16).numpy().view(np.uint16)
+            bits[i] = self._native_views[shard][token - left]
+        # Preserve the original BF16 bits until the final checkpoint conversion.
+        return torch.from_numpy(bits.view(np.int16)).view(torch.bfloat16).to(dtype).unsqueeze(0)
 
     def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
         """Read only the rows owned by this ETP rank from the mapped checkpoint."""
@@ -386,12 +408,12 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         )
 
     def stage_310p_graph_rows(self, ids: torch.Tensor, *, non_blocking: bool = False) -> None:
-        rows = self._cpu_checkpoint.lookup_cpu(
-            ids,
-            self.shard_indices.org_vocab_start_index,
-            self.shard_indices.org_vocab_end_index,
-            self._cpu_lookup_dtype,
-        )
+        shard = self.shard_indices
+        args = (shard.org_vocab_start_index, shard.org_vocab_end_index, self._cpu_lookup_dtype)
+        if non_blocking and ids.device.type == "cpu" and ids.ndim == 2 and ids.shape[0] == 1:
+            rows = self._cpu_checkpoint.lookup_native_row(ids[0].tolist(), *args)
+        else:
+            rows = self._cpu_checkpoint.lookup_cpu(ids, *args)
         target = self.graph_rows_310p[: rows.shape[0]]
         if non_blocking and target.device.type == "npu":
             target.copy_(rows.pin_memory(), non_blocking=True)

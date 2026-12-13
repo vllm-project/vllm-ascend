@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Per-forward device expressions for the native single-query QSA graph."""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+import torch
+
+_schedule = ContextVar("qsa_native_schedule", default=None)
+
+
+@contextmanager
+def rope_schedule(schedule):
+    # Only indexer projections in this capture may reuse these graph tensors.
+    token = _schedule.set(schedule)
+    try:
+        yield
+    finally:
+        _schedule.reset(token)
+
+
+def axis_masks(half, sections, device):
+    schedule = _schedule.get()
+    key = ("axes", half, sections[1], sections[2], device)
+    if schedule is not None and key in schedule:
+        return schedule[key]
+    columns = torch.arange(half, device=device, dtype=torch.int32)
+    lane = columns % 3
+    masks = tuple(((lane == i) & (columns < sections[i] * 3)).repeat(2) for i in (1, 2))
+    if schedule is not None:
+        schedule[key] = masks
+    return masks
+
+
+def native_slots(inputs, ratio, ring_width):
+    """All layers in this schedule share page tables, never their KV contents."""
+    pos, raw_page, _, _, group_rows, schedule = inputs
+    key = ("slots", ratio, ring_width)
+    if key not in schedule:
+        start = pos - (ratio - 1)
+        base = raw_page * ring_width
+        offsets = torch.arange(ratio - 1, device=pos.device)
+        history = base + (start + offsets) % ring_width
+        if ratio == 4:
+            # Logical positions are nonnegative. The history start can be negative.
+            index = torch.bitwise_right_shift(pos.to(torch.int32), 2).long()
+            complete = torch.bitwise_and(pos.to(torch.int32), 3) == 3
+        else:
+            index = pos // ratio
+            complete = (pos + 1) % ratio == 0
+        slot = group_rows.index_select(0, index.clamp_max(group_rows.numel() - 1))
+        schedule[key] = start, history, complete.view(1, 1, 1), slot, base + pos % ring_width
+    return schedule[key]

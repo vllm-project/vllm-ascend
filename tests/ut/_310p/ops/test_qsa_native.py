@@ -14,6 +14,7 @@ from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     padded_gather_rows,
     split_page_table,
 )
+from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
 from vllm_ascend.ascend_config import AscendConfig
 
 
@@ -95,3 +96,33 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
         expected[slot // width, slot % width] = row
     qsa_long._write_graph_slots(cache, slots, rows)
     torch.testing.assert_close(backing, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("ratio", [2, 4, 8])
+@pytest.mark.parametrize("width", [4, 96, 384])
+def test_native_slots_shared_only_within_layout(ratio, width):
+    rows = torch.arange(2304).flip(0)
+    for i in (0, 1, 2, 3, 4, 7, 8, 95, 96, 383, 384, 385, 3071, 3072, 9215):
+        inputs = torch.tensor([i]), torch.tensor([7]), None, None, rows, {}
+        result = native_slots(inputs, ratio, width)
+        assert native_slots(inputs, ratio, width) is result
+        assert native_slots(inputs, ratio, width + 1) is not result
+        start, history, done, slot, raw = result
+        assert start.item() == i - ratio + 1
+        assert history.tolist() == [7 * width + j % width for j in range(i - ratio + 1, i)]
+        assert done.item() == ((i + 1) % ratio == 0)
+        assert slot.item() == 2303 - min(i // ratio, 2303)
+        assert raw.item() == 7 * width + i % width
+
+
+def test_native_rope_mask_scope():
+    sections = [11, 11, 10]
+    with rope_schedule({}):
+        masks = axis_masks(32, sections, "cpu")
+        assert axis_masks(32, sections, "cpu") is masks
+        for i, mask in enumerate(masks, 1):
+            assert mask.tolist() == [j % 3 == i and j < 3 * sections[i] for j in range(32)] * 2
+        with rope_schedule({}):
+            assert axis_masks(32, sections, "cpu") is not masks
+        assert axis_masks(32, sections, "cpu") is masks
+    assert axis_masks(32, sections, "cpu") is not masks

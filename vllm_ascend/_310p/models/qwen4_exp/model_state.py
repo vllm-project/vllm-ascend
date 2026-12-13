@@ -135,9 +135,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         split = 3 + self._host_columns.size
 
         def address(dst, table, page_size, last):
-            columns = np.minimum(self._host_columns[: dst.size], last)
-            pages, offsets = np.divmod(columns, page_size)
-            dst[:] = table[0, pages].astype(np.int64, copy=False) * page_size + offsets
+            # Expand live pages only. Padding must repeat the last physical row.
+            n = last + 1
+            whole, rest = divmod(n, page_size)
+            columns = self._host_columns[:page_size]
+            if whole:
+                bases = table[0, :whole].astype(np.int64) * page_size
+                np.add(bases[:, None], columns, out=dst[: whole * page_size].reshape(whole, page_size))
+            if rest:
+                dst[whole * page_size : n] = np.int64(table[0, whole]) * page_size + columns[:rest]
+            dst[n:] = dst[last]
 
         address(rows[3:split], tables[main_idx], width, pos)
         address(rows[split:], tables[compressed_idx], group_width, max((pos + 1) // self._qsa_compress_ratio - 1, 0))
@@ -379,6 +386,18 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         # host. Read the same snapshot as input preparation, before replay.
         requests = input_batch.idx_mapping_np[:num_reqs]
         starts = input_batch.num_computed_tokens_np[:num_reqs]
+        if (
+            num_reqs == 1
+            and getattr(self, "_native_decode_cache", None) is not None
+            and starts[0] >= self.ngram_context_len
+        ):
+            end = int(starts[0])
+            history = req_states.all_token_ids.cpu[int(requests[0]), end - self.ngram_context_len : end].view(1, -1)
+            self._ple_history_cpu = history
+            snapshot = torch.empty_like(history, device="cpu", pin_memory=context.device.type == "npu")
+            snapshot.copy_(history)
+            context[:1].copy_(snapshot, non_blocking=context.device.type == "npu")
+            return context
         offsets = np.arange(-self.ngram_context_len, 0)
         indices = starts[:, None] + offsets
         history = req_states.all_token_ids.cpu[requests[:, None], np.maximum(indices, 0)]
@@ -415,7 +434,11 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     and not input_batch.is_prefilling_np.any()
                     and not getattr(input_batch, "is_dummy", False)
                 ):
-                    constants = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
+                    if not hasattr(self, "_native_constants"):
+                        self._native_constants = {}
+                    if layer not in self._native_constants:
+                        self._native_constants[layer] = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
+                    constants = self._native_constants[layer]
                     ids = _native_single_ids(
                         req_states.last_sampled_tokens_cpu[int(input_batch.idx_mapping_np[0]), 0].item(),
                         self._ple_history_cpu[0].tolist(),
