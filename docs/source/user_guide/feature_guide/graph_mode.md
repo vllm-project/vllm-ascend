@@ -450,3 +450,15 @@ vllm serve path/to/your/model --enforce-eager
 - [Npugraph_ex guide](https://www.hiascend.com/document/detail/zh/Pytorch/2600/modthirdparty/torchairuseguide/docs/zh/overview.md)
 - [Npugraph_ex RFC](https://github.com/vllm-project/vllm-ascend/issues/4715)
 - [ACL Graph Developer Guide](../../developer_guide/Design_Documents/ACL_Graph.md)
+
+## Fault-tolerant retry
+
+On Ascend, fault-tolerant `retry` rebuilds MC2 communication and recaptures enabled
+ACL graphs for both HBM UCE and other recoverable faults. This includes speculative
+decoding graphs and multimodal encoder graphs enabled with `cudagraph_mm_encoder`,
+even when decoder `cudagraph_mode` is `NONE`. Graph recapture adds recovery latency.
+
+After fault classification, all participating workers check recovery support before
+KV transfer teardown and device reset. Retry after a previous scale-down with dead
+DP ranks requires an engine restart. Non-KV HBM UCE follows its existing device
+repair and faulted-DP exit path before this support check.

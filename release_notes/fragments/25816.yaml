@@ -1,0 +1,8 @@
+pr: 25816
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend fault-tolerant retry failures after non-HBM faults by rebuilding
+      communication and recapturing enabled graphs, including speculative decoding
+      and multimodal encoder graphs. Retries after scale-down with dead DP ranks
+      now fail before transfer teardown and device reset and require an engine restart.

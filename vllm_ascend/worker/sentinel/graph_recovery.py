@@ -14,43 +14,38 @@ from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeup
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 
 
-def graph_recovery_unsupported_reason(worker, dead_dp_ranks) -> str | None:
-    """Return why MC2/ACL graph recovery cannot run, or None when it can."""
-    if dead_dp_ranks:
-        # MC2 retains original EP slots for elastic masks. Recreating it with
-        # fewer ranks would change expert routing; the old group waits on dead ranks.
-        return "HBM UCE recovery after scale-down requires engine restart"
-    runner = worker.model_runner
-    if runner.model_state.supports_mm_inputs and runner.model_state.encoder_runner.has_cudagraph():
-        return "HBM UCE recovery does not support encoder graphs yet"
-    return None
-
-
-def validate_hbm_recovery(worker, dead_dp_ranks) -> None:
+def validate_graph_recovery(dead_dp_ranks) -> None:
     """Reject unsupported recovery before transfers or communicator teardown."""
-    reason = graph_recovery_unsupported_reason(worker, dead_dp_ranks)
-    if reason is not None:
-        raise RuntimeError(reason)
+    if dead_dp_ranks:
+        # MC2 must retain the original EP slots, but dead ranks cannot join its rebuild.
+        raise RuntimeError("Retry recovery after scale-down requires engine restart")
+
+
+def _get_encoder_graph_manager(runner):
+    if runner.model_state.supports_mm_inputs:
+        return runner.model_state.encoder_runner.cudagraph_manager
+    return None
 
 
 @torch.inference_mode()
 def recover_acl_graphs(worker, request_id: str) -> None:
     """Rebuild MC2 and recapture ACL graphs after a coordinated worker retry."""
-    validate_hbm_recovery(worker, get_dp_group().dead_dp_ranks)
+    validate_graph_recovery(get_dp_group().dead_dp_ranks)
     runner = worker.model_runner
-    if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
+    encoder_manager = _get_encoder_graph_manager(runner)
+    if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE and encoder_manager is None:
         with set_current_vllm_config(runner.vllm_config):
             _rebuild_mc2_after_recovery(worker, request_id)
         return
-    _recover_v2_graphs(worker, request_id)
+    _recover_v2_graphs(worker, request_id, encoder_manager)
 
 
-def _recover_v2_graphs(worker, request_id: str) -> None:
+def _recover_v2_graphs(worker, request_id: str, encoder_manager) -> None:
     """Rebuild the original V2 capture plan, retaining replay checks for uniform decode plans."""
     runner = worker.model_runner
     graph_manager = runner.cudagraph_manager
     if graph_manager is None:
-        raise RuntimeError("HBM UCE graph recovery requires a V2 graph manager")
+        raise RuntimeError("Retry graph recovery requires a V2 graph manager")
     descriptors = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
     # _dummy_run cannot reproduce arbitrary descriptor shapes, LoRA counts
     # or microbatch layouts. Its limitations must not restrict recapture.
@@ -65,6 +60,9 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     logger.info("[FT] Invalidating V2 ACL graphs during retry: request_id=%s rank=%s", request_id, worker.rank)
     with set_current_vllm_config(runner.vllm_config):
         torch.npu.synchronize()
+        if encoder_manager is not None:
+            encoder_keys = {path: set(graphs) for path, graphs in encoder_manager.budget_graphs.items()}
+            encoder_manager.clear()
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
         # sleep() alone does not release breakable PIECEWISE graphs.
         graph_manager.release_graphs()
@@ -87,12 +85,16 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         try:
             runner.capture_model()
             torch.npu.synchronize()
+            if encoder_manager is not None:
+                rebuilt_keys = {path: set(graphs) for path, graphs in encoder_manager.budget_graphs.items()}
+                if rebuilt_keys != encoder_keys or not encoder_manager.is_captured():
+                    raise RuntimeError("Retry recovery did not rebuild the original encoder graphs")
             rebuilt = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
             if rebuilt != descriptors or (descriptors and not graph_manager._graphs_captured):
-                raise RuntimeError("HBM UCE recovery did not rebuild the original V2 capture plan")
+                raise RuntimeError("Retry recovery did not rebuild the original V2 capture plan")
             full_descriptors = {desc for desc in descriptors if desc.cg_mode == CUDAGraphMode.FULL}
             if not full_descriptors.issubset(graph_manager.graphs):
-                raise RuntimeError("HBM UCE recovery is missing recaptured V2 FULL graphs")
+                raise RuntimeError("Retry recovery is missing recaptured V2 FULL graphs")
             if verify_decode_replay:
                 graph_manager.recovery_replayed_graphs = set()
                 for desc in descriptors:
@@ -101,7 +103,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
                     runner._dummy_run(desc.num_tokens, uniform_decode=True, skip_eplb=True, skip_gdn_state_update=True)
                     torch.npu.synchronize()
                 if not set(descriptors).issubset(graph_manager.recovery_replayed_graphs):
-                    raise RuntimeError("HBM UCE recovery did not replay all recaptured V2 graphs")
+                    raise RuntimeError("Retry recovery did not replay all recaptured V2 graphs")
         finally:
             graph_manager.recovery_replayed_graphs = None
     logger.info(
@@ -167,15 +169,15 @@ def _rebuild_mc2_after_recovery(worker, request_id: str) -> None:
     Rebuild only MC2, preserving other groups and the EP dead-rank mask.
     """
     if not HcclSleepWakeupManager.prepare_moe_hccl_teardown():
-        raise RuntimeError("HBM UCE recovery could not retire MC2 runtime state")
+        raise RuntimeError("Retry recovery could not retire MC2 runtime state")
     group = get_mc2_group()
     # Synchronize peers independently of the device communicator being replaced.
     torch.distributed.barrier(group=group.cpu_group)
     logger.info("[FT] Rebuilding MC2 communicator: request_id=%s rank=%s", request_id, worker.rank)
     if not group.destroy_hccl():
-        raise RuntimeError("HBM UCE recovery could not destroy the MC2 communicator")
+        raise RuntimeError("Retry recovery could not destroy the MC2 communicator")
     if not group.restore_hccl():
-        raise RuntimeError("HBM UCE recovery could not restore the MC2 communicator")
+        raise RuntimeError("Retry recovery could not restore the MC2 communicator")
     HcclSleepWakeupManager.refresh_moe_hccl_groups()
     HcclSleepWakeupManager.refresh_moe_hccl_runtime_state()
     torch.distributed.barrier(group=group.cpu_group)

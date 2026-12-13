@@ -162,3 +162,71 @@ def test_non_kv_dp_exits_only_after_all_workers_repair():
     with ThreadPoolExecutor(4) as executor:
         futures = [executor.submit(run, worker, key) for worker, key in zip(workers, members)]
         assert [future.result() for future in futures] == ["exit", "exit", "quarantined", "quarantined"]
+
+
+@pytest.mark.parametrize("fault", ["normal", "kv", "non_kv"])
+def test_graph_support_vote_follows_classification(agree, fault):
+    prepare = load_method(
+        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_agree_retry_and_release_transfers"
+    )
+    validate = load_method("vllm_ascend/worker/sentinel/graph_recovery.py", None, "validate_graph_recovery")
+    store = torch.distributed.HashStore()
+    non_kv = type("NonKv", (RuntimeError,), {})
+
+    def classify(_, device):
+        if fault == "non_kv" and device.index == 1:
+            raise non_kv()
+        return fault != "normal"
+
+    check = Mock(side_effect=validate)
+    prepare.__globals__.update(
+        json=json,
+        timedelta=timedelta,
+        _agree_retry=agree,
+        torch=NS(distributed=NS(TCPStore=lambda *args, **kwargs: store, PrefixStore=torch.distributed.PrefixStore)),
+        torch_npu=NS(npu=NS(stop_device=lambda _: 0)),
+        NPUPlatform=Mock(),
+        HbmUceNonKvFault=non_kv,
+        classify_uce_after_stop=classify,
+        validate_graph_recovery=check,
+    )
+    workers = [
+        NS(
+            worker=NS(
+                rank=rank,
+                model_runner=NS(kv_caches=[]),
+                parallel_config=NS(world_size=2, fault_tolerance_config=NS(engine_recovery_timeout_sec=2)),
+            ),
+            device=NS(index=rank),
+            _prepare_retry_transfers=Mock(),
+            _repair_non_kv_fault=Mock(return_value="repaired"),
+        )
+        for rank in range(2)
+    ]
+    requests = [
+        NS(
+            request_id="round",
+            params=dict(
+                recovery_round="round",
+                dp_group_rank=0,
+                dp_group_size=1,
+                dp_master_ip="127.0.0.1",
+                recovery_store_port=1234,
+                abort=True,
+                dead_dp_ranks=[1] if rank == 0 else [],
+            ),
+        )
+        for rank in range(2)
+    ]
+    with ThreadPoolExecutor(2) as executor:
+        futures = [executor.submit(prepare, worker, request) for worker, request in zip(workers, requests)]
+        for future in futures:
+            if fault == "non_kv":
+                assert future.result() == "repaired"
+            else:
+                with pytest.raises(RuntimeError, match="scale-down"):
+                    future.result()
+    assert check.call_count == (0 if fault == "non_kv" else 2)
+    for worker in workers:
+        worker._prepare_retry_transfers.assert_not_called()
+        assert worker._repair_non_kv_fault.call_count == int(fault == "non_kv")
