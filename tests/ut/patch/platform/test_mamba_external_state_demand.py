@@ -6,21 +6,24 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
+from vllm_ascend.utils import vllm_version_is
 
 
 def _make_manager(mtp, mode="align"):
     pool = BlockPool(64, False, 128, False, MagicMock())
+    spec = LegacyMambaSpec(
+        block_size=8704,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode=mode,
+        num_speculative_blocks=mtp,
+    )
+    cache = spec if vllm_version_is("0.34.0") else KVCacheGroupSpec(["state"], spec)
     manager = AscendMambaManager(
-        kv_cache_spec=MambaSpec(
-            block_size=8704,
-            shapes=((1,),),
-            dtypes=(torch.float32,),
-            mamba_cache_mode=mode,
-            num_speculative_blocks=mtp,
-        ),
+        cache,
         block_pool=pool,
         enable_caching=False,
         kv_cache_group_id=0,

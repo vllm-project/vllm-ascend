@@ -88,6 +88,9 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         from "left to the update", which is what legacy trainers rely on.
         """
         self.shutdown()
+        # v0.32 has no metadata cache in the parent; initialize it here for both
+        # versions and never reuse metadata across transfer sessions.
+        self._last_hccl_update_info: dict[torch.nn.Module, HCCLWeightTransferUpdateInfo] = {}
         if init_info.world_size < 2:
             raise ValueError("HCCL weight transfer requires at least one trainer and one worker")
         self._init_info = init_info
@@ -142,14 +145,17 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         if self.model_update_group is None:
             raise RuntimeError("HCCL weight transfer not initialized. Call init_transfer_engine() first.")
         params = self._wire_params(update_info)
-
-        from vllm.model_executor.model_loader.mtp_validation import (
-            disable_mtp_completeness_check,
-        )
+        # Upstream main omits unchanged metadata after the first update. Keep
+        # the cache model-specific, while resolving this round's wire params
+        # above independently of the cached parameter metadata.
+        if update_info.names:
+            self._last_hccl_update_info[self.model] = update_info
+        else:
+            update_info = self._last_hccl_update_info.get(self.model, update_info)
 
         # The worker is handed an explicit NPU device, so bind it before touching
         # any stream: the packed helpers resolve the ambient device.
-        with torch.npu.device(self.device), disable_mtp_completeness_check():
+        with torch.npu.device(self.device):
             metadata = zip(update_info.names, update_info.shapes, update_info.dtype_names)
             if params["packed"]:
                 packed_broadcast_consumer(
@@ -284,16 +290,30 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
                 self._release_group()
             raise
 
-    def _broadcast(self, source: WeightSource, meta: list[ParamMeta]) -> None:
+    def _broadcast(self, meta: list[ParamMeta], src: int) -> None:  # type: ignore[misc]
+        """Broadcast one update slice from the single HCCL trainer sender.
+
+        Upstream calls `_broadcast(meta, src)` once per broadcasting rank.
+        HCCL keeps a single sender at group rank 0, which also drives the
+        worker RPC in `_send_update`.
+        """
         with torch.npu.device(self.device):
             if not self.is_sender:
-                # Non-sender ranks only replay the source to stay in the
-                # trainer-side collective (an FSDP `full_tensor()` gather, say).
-                super()._broadcast(source, meta)
+                # Non-sender trainer ranks hold no HCCL communicator. They
+                # still have to replay the source so the trainer-side
+                # gather (an FSDP `full_tensor()`, say) keeps every rank in
+                # the collective; only the rank-0 sender ships weights.
+                source = self.source
+                if source is not None:
+                    for _ in source.iter_full():
+                        pass
                 return
             if self.model_update_group is None:
                 raise RuntimeError("HCCL trainer communicator is not initialized")
-            pairs = self._checked_iter(source, meta)
+            if src != 0:
+                raise RuntimeError(f"HCCL weight transfer has a single trainer sender at group rank 0, got {src}.")
+            assert self.source is not None
+            pairs = self._checked_iter(self.source, meta)
             if self.packed:
                 packed_broadcast_producer(
                     iterator=pairs,

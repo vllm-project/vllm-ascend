@@ -19,7 +19,10 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    MergedColumnParallelLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -30,10 +33,11 @@ from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSparkMarkovHead
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.platforms import current_platform
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, scatter_cache_sk
+from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -41,15 +45,18 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v4.dspark import _duplicate_context_wkv_weights
 from vllm_ascend.models.deepseek_v41.model import (
     AscendDeepseekV41SWACache,
+    DecoderMHCState,
     DeepseekV41Attention,
     DeepseekV41DecoderLayer,
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
+    prepare_mega_gate_image_mask,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import enable_dsa_cp, normalize_deepseek_v41_config
+from vllm_ascend.utils import normalize_deepseek_v41_config
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -60,8 +67,9 @@ def _apply_dsv4_rope(
     x: torch.Tensor,
     *,
     inverse: bool = False,
+    rope=None,
 ) -> torch.Tensor:
-    cos, sin = get_cos_and_sin_dsa(positions)
+    cos, sin = rope if rope is not None else get_cos_and_sin_dsa(positions)
     layer_name = rotary_emb.layername
     cos_t = cos[layer_name]
     sin_t = sin[layer_name]
@@ -98,6 +106,10 @@ class DeepseekV41DSparkSWACache(AscendDeepseekV41SWACache):
         )
 
     def get_attn_backend(self):
+        if self.spec.cache_dtype_str == "dsv41_flashmla_swa_fp8_e8m0":
+            from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftBackend
+
+            return FlashMLADraftBackend
         return DeepseekV41CacheBackend
 
 
@@ -107,13 +119,29 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
     swa_cache_cls = DeepseekV41DSparkSWACache
 
     def __init__(self, *args, **kwargs):
+        vllm_config = kwargs["vllm_config"]
+        use_flashmla = (
+            getattr(getattr(vllm_config, "attention_config", None), "backend", None)
+            is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
+        )
+        if use_flashmla:
+            from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl, validate_flashmla_config
+
+            validate_flashmla_config(vllm_config, kwargs["config"])
+            kwargs["use_flashmla"] = True
+            impl_cls = AscendDSAV41FlashMLAImpl
+        else:
+            impl_cls = get_v41_cp_classes()[1]
         super().__init__(*args, **kwargs)
+        self.is_native_flashmla_draft = use_flashmla
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.softmax_scale = self.scale
         self.shared_state = None
         prefix = kwargs["prefix"]
         # Returns (metadata_builder_cls, impl_cls); select the CP-aware implementation.
-        self.v41_impl = get_v41_cp_classes()[1](
+        if use_flashmla:
+            impl_cls.configure_output_projection(self.dsa_attn.dsa_attn.impl, vllm_config)
+        self.v41_impl = impl_cls(
             prefix=prefix,
             role=DeepseekV41LayerRole(
                 layer_idx=int(prefix.split(".")[-2]),
@@ -132,6 +160,11 @@ class DeepseekV41DSparkAttention(DeepseekV41SWAAttention):
         )
         self.v41_layer_name = f"{prefix}.v41_attn"
         context = kwargs["vllm_config"].compilation_config.static_forward_context
+        self.kv_transfer_cache_names = tuple(
+            name
+            for name, cache in context.items()
+            if name.startswith(f"{prefix}.") and isinstance(cache, DeepseekV41CacheLayer)
+        )
         context[self.v41_layer_name] = self
 
     forward = DeepseekV41Attention.forward
@@ -186,17 +219,34 @@ class DeepseekV41DSparkModel(torch.nn.Module):
 
         first_layer = self.layers[str(self.mtp_start_layer_idx)]
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
+
+        # The context path feeds the same hidden states to every draft layer.
+        # Pack their WKV projections into one linear to reduce launch overhead
+        # and improve GEMM utilization. Reuse the first layer's real prefix so
+        # ModelSlim selects the checkpoint's WKV quantization scheme for this
+        # synthetic runtime module.
+        self.context_wkv_proj = MergedColumnParallelLinear(
+            config.hidden_size,
+            [config.head_dim] * self.num_dspark_layers,
+            bias=False,
+            return_bias=False,
+            quant_config=vllm_config.quant_config,
+            prefix="mtp.0.self_attn.wkv",
+            disable_tp=True,
+        )
+
         # V4.1 keeps the checkpoint quantization contract on the composite
-        # config.  Its DSpark main projection is FP8 in the release checkpoint,
-        # so constructing a BF16 linear drops the scale parameter and makes the
-        # draft loader fail on ``main_proj.scale``.
+        # config.  Release checkpoints mark main_proj FP8, and ModelSlim
+        # ascend_v1 checkpoints might mark it W8A8_MXFP8.  A BF16 linear drops the
+        # scale parameter and makes the draft loader fail on main_proj.scale.
         checkpoint_config = getattr(draft_model_config, "hf_config", None)
         model_quant_config = getattr(checkpoint_config, "quantization_config", None)
+        quant_method = None if model_quant_config is None else model_quant_config.get("quant_method")
+        if quant_method is None and vllm_config.quant_config is not None:
+            quant_method = vllm_config.quant_config.get_name()
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None
-            and model_quant_config is not None
-            and model_quant_config.get("quant_method") == "fp8"
+            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -205,7 +255,8 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             bias=False,
             return_bias=False,
             quant_config=main_proj_quant_config,
-            prefix=maybe_prefix(prefix, f"layers.{self.mtp_start_layer_idx}.main_proj"),
+            # Match the checkpoint name so per-layer quant descriptions resolve.
+            prefix="mtp.0.main_proj",
             gather_output=True,
         )
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -235,12 +286,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             return
         cache = attn.dsa_attn.swa_cache_layer
         values = shared_kv.squeeze(1)
+        if getattr(attn, "is_native_flashmla_draft", False):
+            from vllm_ascend.models.deepseek_v41.flashmla_kv.cache import write
+
+            write(cache.kv_cache, slot_mapping, values)
+            return
         if attn.packed_cache_ops is not None:
             # A5's cache is physically packed and must be updated through the
             # device-routed writer.  The draft proposer already supplies linear
             # physical slots, so keep them in that form for the native kernel.
             attn.packed_cache_ops.write_attention_cache(
-                cache.kv_cache[0],
+                cache.kv_cache,
                 slot_mapping,
                 values,
                 kind="win",
@@ -253,10 +309,10 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 torch.int32
             )
             slot_mapping.masked_fill_(~valid.unsqueeze(-1), -1)
-        scatter_cache_sk(cache.kv_cache[0], slot_mapping, values)
+        scatter_cache_sk(cache.kv_cache, slot_mapping, values)
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.embed_tokens(input_ids).unsqueeze(-2).repeat(1, self.hc_mult, 1)
+        hidden_states = self.embed_tokens(input_ids)
         full_num_tokens = positions.shape[0]
         if self.use_sequence_parallel_moe:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
@@ -267,17 +323,17 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 )
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
+        hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
-        for layer in self.layers.values():
+        mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(input_ids, self.config))
+        layers = tuple(self.layers.values())
+        for idx, layer in enumerate(layers):
             last_layer = layer
+            next_layer = layers[idx + 1] if idx + 1 < len(layers) else None
             hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=input_ids,
+                positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
@@ -293,13 +349,14 @@ class DeepseekV41DSparkModel(torch.nn.Module):
 
     def _project_shared_kv(
         self,
-        hidden_states: torch.Tensor,
+        kv: torch.Tensor,
         positions: torch.Tensor,
         attn: type[nn.Module],
+        rope=None,
     ) -> torch.Tensor:
-        kv = attn.kv_norm(attn.wkv(hidden_states))
+        kv = attn.kv_norm(kv)
         k_nope, k_pe = kv.split([attn.nope_head_dim, attn.rope_head_dim], dim=-1)
-        k_pe = _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1)).squeeze(1)
+        k_pe = _apply_dsv4_rope(attn.rotary_emb, positions, k_pe.unsqueeze(1), rope=rope).squeeze(1)
         return torch.cat([k_nope, k_pe], dim=-1).view(-1, 1, attn.head_dim).contiguous()
 
     def precompute_and_store_context_kv(
@@ -308,14 +365,27 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         context_positions: torch.Tensor,
         context_slot_mapping: list[torch.Tensor | None] | None = None,
     ) -> None:
-        if context_states.numel() == 0 or context_slot_mapping is None:
+        if context_states.numel() == 0 or context_positions.numel() == 0:
             return
-        for layer_idx, layer in enumerate(self.layers.values()):
-            layer_context_slot_mapping = None if context_slot_mapping is None else context_slot_mapping[layer_idx]
-            if context_positions.numel() == 0:
-                return
+
+        # Profiling omits slot mappings, but must still execute this projection
+        # so its workspace is included in the memory profile.
+        all_kv = self.context_wkv_proj(context_states).view(
+            context_states.shape[0],
+            self.num_dspark_layers,
+            self.config.head_dim,
+        )
+        if context_slot_mapping is None:
+            return
+
+        rope_layers = [layer.self_attn.rotary_emb.layername for layer in self.layers.values()]
+        rope = get_cos_and_sin_dsa(context_positions, layer_names=rope_layers)
+        for layer_idx, (layer, kv) in enumerate(zip(self.layers.values(), all_kv.unbind(1), strict=True)):
+            layer_context_slot_mapping = context_slot_mapping[layer_idx]
+            if layer_context_slot_mapping is None:
+                continue
             attn = layer.self_attn
-            shared_kv = self._project_shared_kv(context_states, context_positions, attn)
+            shared_kv = self._project_shared_kv(kv, context_positions, attn, rope=rope)
             self._store_standard_swa_kv(shared_kv, layer_context_slot_mapping, attn)
 
     def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
@@ -374,6 +444,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        from vllm_ascend.models.deepseek_v41.deepgemm_lmhead import configure_deepgemm_lmhead
+
+        configure_deepgemm_lmhead(self.lm_head, vllm_config)
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
         self.set_moe_parameters()
         from vllm_ascend.ascend_forward_context import MoECommType
@@ -382,6 +455,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         self.moe_comm_methods = {kind: get_moe_comm_method(kind) for kind in MoECommType}
 
     def _remap_dspark_name(self, name: str) -> str | None:
+        if name.startswith("context_wkv_proj."):
+            return f"model.{name}"
+
         mapped = self._remap_checkpoint_name(name)
         if mapped is None:
             return None
@@ -494,6 +570,12 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         head_start = n_local_head * tp_rank
         head_end = n_local_head * (tp_rank + 1)
 
+        # Keep per-layer WKV weights for draft-token forward. The merged
+        # projection adds one packed [num_layers * head_dim, hidden_size] copy
+        # per TP rank plus quantization metadata, trading bounded memory for a
+        # single context projection.
+        weights = _duplicate_context_wkv_weights(weights, self.model.num_dspark_layers)
+
         for name, loaded_weight in weights:
             if name == "embed.weight" and not self.rotation_path:
                 name = "model.embed_tokens.weight"
@@ -514,6 +596,12 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
             # Expert scale parameters use Ascend's ``weight_scale`` convention.
             if name.endswith(".scale"):
                 name = name.replace(".scale", ".weight_scale")
+
+            if name.startswith("model.context_wkv_proj."):
+                param = params_dict[name]
+                param.weight_loader(param, loaded_weight, loaded_weight.shard_id)
+                loaded_params.add(name)
+                continue
 
             # The multimodal checkpoint also contains one vision-router bias
             # for each MTP/DSpark layer.  DSpark runs only during text decode,
@@ -557,10 +645,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                 break
             else:
                 if "attn_sink" in name:
-                    if enable_dsa_cp():
-                        narrow = loaded_weight
-                    else:
-                        narrow = loaded_weight[head_start:head_end]
+                    narrow = loaded_weight[head_start:head_end]
                     with torch.no_grad():
                         params_dict[name].copy_(narrow)
                     loaded_params.add(name)

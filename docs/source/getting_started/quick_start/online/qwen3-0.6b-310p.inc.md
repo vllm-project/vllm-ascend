@@ -1,4 +1,4 @@
-The following Qwen3-0.6B example has been validated on Atlas 300I DUO and Atlas 200I Pro.
+The following Qwen3-0.6B example has been validated on Atlas 300I Duo and Atlas 200I Pro.
 
 ???+ important "Runtime requirements for this hardware path"
 
@@ -7,6 +7,7 @@ The following Qwen3-0.6B example has been validated on Atlas 300I DUO and Atlas 
     - `enable_npugraph_ex` is not supported. Set `--additional-config '{"ascend_compilation_config": {"enable_npugraph_ex":false}}'`.
 
 <!-- doctest: quickstart-300i-duo-online-serve -->
+
 ```bash
 vllm serve Qwen/Qwen3-0.6B \
     --dtype float16 \
@@ -17,18 +18,19 @@ vllm serve Qwen/Qwen3-0.6B \
 
 If you see the following logs:
 
-```text
+```output
 INFO:     Started server process [3594]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
-Congratulations! You have successfully started the vLLM server.
+Congratulations. You have successfully started the vLLM server.
 
 You can query the model list:
 
 <!-- doctest: quickstart-300i-duo-online-model-list -->
+
 ```bash
 curl --fail http://localhost:8000/v1/models
 ```
@@ -36,6 +38,7 @@ curl --fail http://localhost:8000/v1/models
 You can also send a prompt to the model:
 
 <!-- doctest: quickstart-300i-duo-online-completion -->
+
 ```bash
 curl --fail http://localhost:8000/v1/completions \
     -H "Content-Type: application/json" \
@@ -59,6 +62,7 @@ vLLM is running as a background process. You can use `kill -2 $VLLM_PID` to stop
     Before running `kill`, confirm that `VLLM_PID` is the service started by this example to avoid stopping another running vLLM process by mistake.
 
 <!-- doctest: quickstart-300i-duo-online-stop -->
+
 ```bash
 VLLM_PID=$(pgrep -f "vllm serve")
 kill -2 "$VLLM_PID"
@@ -66,7 +70,7 @@ kill -2 "$VLLM_PID"
 
 The output is as follows:
 
-```text
+```output
 INFO:     Shutting down FastAPI HTTP server.
 INFO:     Shutting down
 INFO:     Waiting for application shutdown.

@@ -43,8 +43,14 @@ struct AttnResFwdInitParams {
     GM_ADDR materialized{nullptr};
 };
 
-template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false>
-class AttnResFwdReload {
+// Kernel variants can provide a compile-time prefix loader.
+struct DefaultPrefixLoader {
+    static constexpr bool kEnabled = false;
+};
+
+template <typename D_IN, bool FUSED_PREFIX = false, bool PREFILL_CACHE = false,
+          typename PrefixLoader = DefaultPrefixLoader>
+class AttnResFwdReload : private PrefixLoader {
 public:
     __aicore__ inline AttnResFwdReload(TPipe *pipe, const AttnResFwdTilingData *tilingData)
     {
@@ -62,7 +68,7 @@ public:
         hiddenSizeAlignFp32_ = (hiddenSize_ + ELEM_PER_BLK_FP32 - 1U) / ELEM_PER_BLK_FP32 * ELEM_PER_BLK_FP32;
     }
 
-    __aicore__ inline void Init(const AttnResFwdInitParams &params)
+    __aicore__ inline void Init(const AttnResFwdInitParams &params, GM_ADDR prefixOperand = nullptr)
     {
         blockIdx_ = GetBlockIdx();
         blockNum_ = GetBlockNum();
@@ -89,6 +95,9 @@ public:
         if (fuseAdd_) {
             addendGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.addend));
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
+        }
+        if constexpr (PrefixLoader::kEnabled) {
+            this->InitPrefixLoader(prefixOperand);
         }
         if (tiling_->fusedChain != 0) {
             prefixOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN *>(params.prefixOut));
@@ -139,7 +148,9 @@ private:
         pipe_->InitBuffer(outFp32Buf_, hiddenSizeAlignFp32_ * sizeof(float));
         metaAlign_ = (blockCount_ + ELEM_PER_BLK_FP32 - 1U) / ELEM_PER_BLK_FP32 * ELEM_PER_BLK_FP32;
         pipe_->InitBuffer(vecMetaBuf_, metaAlign_ * sizeof(float));
-        pipe_->InitBuffer(metaSoftmaxBuf_, metaAlign_ * sizeof(float));
+        // Brcb(repeat=1) writes eight 32-byte blocks, even for one scalar.
+        const uint32_t scratchElems = metaAlign_ < ELEM_PER_REP_FP32 ? ELEM_PER_REP_FP32 : metaAlign_;
+        pipe_->InitBuffer(metaSoftmaxBuf_, scratchElems * sizeof(float));
         pipe_->InitBuffer(metaBrcBuf_, metaAlign_ * ELEM_PER_BLK_FP32 * sizeof(float));
         pipe_->InitBuffer(scalarBuf_, SCALAR_LOCAL_ELEMS * sizeof(float));
 
@@ -216,6 +227,7 @@ private:
         Cast(vRow_, inLocal, RoundMode::CAST_NONE, hiddenSize_);
         PipeBarrier<PIPE_V>();
         // 非原地平方：outFp32=v²，保留 vRow=v
+        ClearFp32TailBlock(outFp32_, hiddenSize_);
         Mul(outFp32_, vRow_, vRow_, hiddenSize_);
         PipeBarrier<PIPE_V>();
         ReduceSumHalfInterval(scalarLocal_, outFp32_, static_cast<int32_t>(hiddenSize_));
@@ -237,6 +249,7 @@ private:
         }
         BroadcastScalarMulTensor(vRow_, vRow_, scalarLocal_, metaSoftmax_, metaBrc_, hiddenSize_,
                                  hiddenSizeAlignFp32_);
+        ClearFp32TailBlock(outFp32_, hiddenSize_);
         Mul(outFp32_, vRow_, scoreWeight_, hiddenSize_);
         PipeBarrier<PIPE_V>();
         // Reduce directly into the compact score slot. WholeReduceSum emits
@@ -294,10 +307,7 @@ private:
         Duplicate(metaSoftmax_, 0.0f, metaAlign_);
         PipeBarrier<PIPE_V>();
         CopyCompactFloatsUb(metaSoftmax_, vecMeta_, blockCount_);
-        const uint8_t brcRepeat =
-            static_cast<uint8_t>((blockCount_ + ELEM_PER_BLK_FP32 - 1U) / ELEM_PER_BLK_FP32);
-        Brcb(metaBrc_, metaSoftmax_, brcRepeat, {1, MOV_8});
-        PipeBarrier<PIPE_V>();
+        BroadcastCompactScores(metaBrc_, metaSoftmax_, metaAlign_);
     }
 
     /*! Softmax 后：每 token 一次搬出 B 个 probs（Que 同步） */
@@ -358,6 +368,7 @@ private:
         if (tiling_->fusedChain != 0 && tiling_->outputNormEps > 0.0f) {
             Cast(outFp32_, outLocal, RoundMode::CAST_NONE, hiddenSize_);
             PipeBarrier<PIPE_V>();
+            ClearFp32TailBlock(vRow_, hiddenSize_);
             Mul(vRow_, outFp32_, outFp32_, hiddenSize_);
             PipeBarrier<PIPE_V>();
             ReduceSumHalfInterval(scalarLocal_, vRow_, static_cast<int32_t>(hiddenSize_));
@@ -395,11 +406,21 @@ private:
             return;
         }
         const uint64_t offset = static_cast<uint64_t>(tokenIdx) * hiddenSize_;
-        LocalTensor<D_IN> row = CopyInRowSync(prefixSumGm_, offset);
+        if constexpr (PrefixLoader::kEnabled) {
+            this->LoadPrefix(inQue_, prefixSumGm_, addendGm_, offset, hiddenSize_,
+                                fusedPrefix_, vRow_, outFp32_);
+            WriteFusedPrefix(tokenIdx, offset);
+            return;
+        }
+        CopyInRowEnqueue(prefixSumGm_, offset);
+        if (fuseAdd_) {
+            CopyInRowEnqueue(addendGm_, offset);
+        }
+        LocalTensor<D_IN> row = CopyInRowDeQue();
         CopyB16Row(fusedPrefix_, row);
         FreeInRow(row);
         if (fuseAdd_) {
-            row = CopyInRowSync(addendGm_, offset);
+            row = CopyInRowDeQue();
             // Preserve the BF16 rounding boundary after the FP32 addition.
             Cast(vRow_, fusedPrefix_, RoundMode::CAST_NONE, hiddenSize_);
             Cast(outFp32_, row, RoundMode::CAST_NONE, hiddenSize_);
@@ -410,6 +431,11 @@ private:
             PipeBarrier<PIPE_V>();
             FreeInRow(row);
         }
+        WriteFusedPrefix(tokenIdx, offset);
+    }
+
+    __aicore__ inline void WriteFusedPrefix(uint32_t tokenIdx, uint64_t offset)
+    {
         if (!fuseAdd_ && tiling_->blockWriteIdx < 0) {
             return;
         }
@@ -440,10 +466,17 @@ private:
     __aicore__ inline void CopyB16Row(const LocalTensor<D_IN> &dst, const LocalTensor<D_IN> &src)
     {
         constexpr uint32_t elems = 256U / sizeof(D_IN);
-        for (uint32_t offset = 0; offset < hiddenSizeAlignBf16_; offset += elems) {
-            const uint32_t remaining = hiddenSizeAlignBf16_ - offset;
-            const uint64_t mask = remaining < elems ? remaining : elems;
-            Copy(dst[offset], src[offset], mask, 1, {1, 1, 8, 8});
+        constexpr uint32_t maxRepeats = 255;
+        uint32_t offset = 0;
+        uint32_t repeats = hiddenSizeAlignBf16_ / elems;
+        while (repeats != 0) {
+            const uint8_t batch = static_cast<uint8_t>(repeats > maxRepeats ? maxRepeats : repeats);
+            Copy(dst[offset], src[offset], elems, batch, {1, 1, 8, 8});
+            offset += static_cast<uint32_t>(batch) * elems;
+            repeats -= batch;
+        }
+        if (offset < hiddenSizeAlignBf16_) {
+            Copy(dst[offset], src[offset], hiddenSizeAlignBf16_ - offset, 1, {1, 1, 8, 8});
         }
         PipeBarrier<PIPE_V>();
     }
