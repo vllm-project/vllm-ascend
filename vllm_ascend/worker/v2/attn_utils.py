@@ -59,6 +59,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.attention.attention_c4_mxfp import align_mxfp4_page_size, mxfp4_cache_views_for_spec
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
@@ -111,6 +112,7 @@ from vllm_ascend.utils import (
     calc_split_factor,
     enable_sfa,
     get_kv_cache_tensor_layers,
+    is_c4_mxfp_kv_quant,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
     is_qfa_int8_kv_quant,
@@ -136,6 +138,11 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+
+_MXFP_CACHE_VIEWS = {
+    ("mxfp4", torch.uint8): mxfp4_cache_views_for_spec,
+    ("mxfp8", torch.float8_e4m3fn): mxfp_cache_views_for_spec,
+}
 
 
 # MRV2's upstream _dummy_run drops runner-specific kwargs such as``skip_gdn_state_update``
@@ -317,8 +324,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 if spec.page_size_bytes < mamba_page_size:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
         else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
+            use_mxfp4 = is_c4_mxfp_kv_quant(vllm_config)
+            if not use_mxfp4:
+                _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
+            if use_mxfp4:
+                common_page_size = align_mxfp4_page_size(common_page_size, vllm_config.cache_config.block_size)
             for layer_name in attention_layer_names:
                 spec = kv_cache_spec[layer_name]
                 page_size_padded = (
@@ -1325,8 +1336,8 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
-                    # One packet-backed allocation holds K, V and both scales.
+                if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config):
+                    # One packet-backed allocation holds K, V and their paged scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if is_qfa_int8_kv_quant(vllm_config):
@@ -1653,7 +1664,7 @@ def _can_use_glm_unified_kv_cache(
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
     if _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups):
         return False
-    if is_c8_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
+    if is_c8_mxfp_kv_quant(vllm_config) or is_c4_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
@@ -1816,13 +1827,12 @@ def _reshape_kv_cache_v2(
             if (
                 qwen4_cache_layout is None
                 and type(kv_cache_spec) is FullAttentionSpec
-                and kv_cache_spec.dtype == torch.float8_e4m3fn
-                and is_c8_mxfp_kv_quant(vllm_config)
+                and (cache_views := _MXFP_CACHE_VIEWS.get((cache_dtype, kv_cache_spec.dtype))) is not None
             ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
-                    raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
-                kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
+                    raise ValueError("MXFP KV cache requires one combined raw allocation per layer.")
+                kv_caches[layer_name] = cache_views(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):

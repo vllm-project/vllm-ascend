@@ -456,6 +456,11 @@ def get_requirements() -> list[str]:
 
     try:
         requirements = _read_requirements("requirements.txt")
+        # The A3 and A5 wheels install the same Python namespace. Resolving
+        # both can replace the QFA binding or its SoC-specific AOT kernels.
+        device = hardware.device_type_from_soc_version(envs.SOC_VERSION)
+        family = "a5" if device == hardware.AscendDeviceType.A5 else "a3"
+        requirements.append(f"flashinfer_ascend_{family}===0.1.0.dev0")
     except ValueError:
         print("Failed to read requirements.txt in vllm_ascend.")
     return requirements

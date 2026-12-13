@@ -848,6 +848,7 @@ class AscendConfig:
     dump_config_path: str | None = None
     runtime_config_path: str | None = None
     runtime_config_hot_reload: bool = False
+    mxfp4_static_v_scale: bool = False
     # Runtime object constructed in init_ascend_config (not from additional_config dict).
     runtime_config: Any = None
     mc2_comm_alg: Literal["", "fullmesh", "hierarchy", "fullmesh_v2"] = ""

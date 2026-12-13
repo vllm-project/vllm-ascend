@@ -47,6 +47,7 @@ from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
     calc_split_factor,
+    is_c4_mxfp_kv_quant,
     is_hif8_c8_kv_quant,
 )
 
@@ -539,6 +540,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         self.model_type: str | None = None
         self.hf_to_vllm_mapper: WeightsMapper | None = None
         self._mapper_applied = False
+        self._uses_mxfp4_kv = False
         self._add_kvcache_quant_metadata()
 
     @property
@@ -639,6 +641,13 @@ class AscendModelSlimConfig(QuantizationConfig):
         """Upstream use staticmethod, but we need to use instance attribute"""
         suffix_map: dict[str, str | None] = {}
         regex_map: dict[re.Pattern[str], str | None] = {}
+        # In-place reload can run without a current vLLM config.
+        config = get_current_vllm_config_or_none()
+        use_mxfp4 = self._uses_mxfp4_kv if config is None else is_c4_mxfp_kv_quant(config)
+        if use_mxfp4:
+            from ..methods.kv_cache.mxfp_c4 import C4_CACHE_SUFFIX_MAP
+
+            suffix_map.update(C4_CACHE_SUFFIX_MAP)
         if self._has_mxfp_c8_recipe and not self.enable_mxfp_c8_quant:
             logger.warning_once(
                 "[quantization] The checkpoint carries an MXFP8 KV recipe, but "
@@ -972,7 +981,12 @@ class AscendModelSlimConfig(QuantizationConfig):
             return AscendLinearMethod(scheme)
 
         elif isinstance(layer, AttentionLayerBase):
-            if self.is_fa_quant_layer(prefix):
+            if getattr(layer, "kv_cache_dtype", None) == "mxfp4" and self._is_full_attention_layer(layer):
+                from ..methods.kv_cache.mxfp_c4 import AscendC4MXFPKVCacheAttentionMethod
+
+                scheme = AscendC4MXFPKVCacheAttentionMethod(self.quant_description, prefix)
+                self._uses_mxfp4_kv = True
+            elif self.is_fa_quant_layer(prefix):
                 fa_quant_type = self.quant_description["fa_quant_type"]
                 scheme = create_scheme_for_layer(fa_quant_type, prefix, "attention")
             elif self.is_indexer_quant_layer(prefix):

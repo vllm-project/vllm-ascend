@@ -1740,6 +1740,11 @@ def is_hif8_c8_kv_quant(vllm_config: VllmConfig) -> bool:
     return cache_config is not None and cache_config.cache_dtype == HIF8_C8_KV_CACHE_DTYPE
 
 
+def is_c4_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return getattr(cache_config, "cache_dtype", None) == "mxfp4"
+
+
 def refresh_block_size(vllm_config):
     """
     Refresh the block size in cache config.
@@ -1768,6 +1773,17 @@ def refresh_block_size(vllm_config):
     if is_c8_mxfp_kv_quant(vllm_config):
         # Preserve explicit sizes across the generic 128-token override below.
         # The loaded backends resolve the page size before cache planning.
+        return
+
+    if is_c4_mxfp_kv_quant(vllm_config):
+        from vllm_ascend.attention.attention_c4_mxfp import AscendC4MXFPAttentionBackend
+
+        # Each packed scheduler page must contain whole QFA kernel blocks.
+        kernel_size = AscendC4MXFPAttentionBackend.get_supported_kernel_block_sizes()[0]
+        if cache_config.block_size % kernel_size:
+            if getattr(cache_config, "user_specified_block_size", False):
+                raise ValueError(f"MXFP4 requires --block-size to be a multiple of {kernel_size}.")
+            cache_config.block_size = kernel_size
         return
 
     if not scheduler_config or not model_config:

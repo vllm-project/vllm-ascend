@@ -32,6 +32,7 @@
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
 #include "moe/rms_norm_cast/rms_norm_cast_torch_adpt.h"
+#include "attention/qkv_rotate_quant_cache/qkv_rotate_quant_cache_torch_adpt.h"
 #include "mc2/dispatch_ffn_combine/dispatch_ffn_combine_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_weight_nz_tensor_list/grouped_matmul_swiglu_quant_torch_adpt.h"
 #include "gmm/grouped_matmul_swiglu_quant_v2/grouped_matmul_swiglu_quant_v2_torch_adpt.h"
@@ -2925,6 +2926,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def(
+        "qkv_rotate_quant_cache(Tensor q, Tensor k, Tensor v, Tensor qk_rotation_t, Tensor reciprocal,"
+        " Tensor? v_scales, Tensor slots, Tensor(a!) k_cache, Tensor(b!) v_cache, Tensor(c!) k_scale_cache,"
+        " Tensor(d!)? v_scale_cache, bool n2tgd, str kv_layout=\"PA_NZ\", *, Tensor? v_rotation_t=None,"
+        " bool write_v_scale=True)"
+        " -> (Tensor q_packed, Tensor q_scales)");
+    ops.impl("qkv_rotate_quant_cache", c10::DispatchKey::PrivateUse1, &vllm_ascend::mxfp4::qkv_rotate_quant_cache);
+
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "
