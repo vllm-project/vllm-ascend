@@ -7,8 +7,7 @@ import torch.distributed as dist
 from vllm.triton_utils import tl, triton
 
 DOMAIN_SIZE = 4
-EP_SIZE = 8
-DOMAINS = EP_SIZE // DOMAIN_SIZE
+MIN_EP_SIZE = 8
 MX_BLOCK_SIZE = 32
 WIDTH_ALIGNMENT = 128
 PACKET_ALIGNMENT_WORDS = 8
@@ -59,7 +58,10 @@ def pack_domains(
         tl.store(JoinedID + index * K + slot, local_ids, slot < K)
         tl.store(JoinedWeight + index * K + slot, weights, slot < K)
     else:
-        packet = Send + row * STRIDE
+        # One packet segment per peer domain so any number of domains can be
+        # exchanged without overwriting each other.
+        slot = dest if dest < LOCAL else dest - 1
+        packet = Send + slot * M * STRIDE + row * STRIDE
         tl.store(packet + col, q, col < W)
         tl.store(packet + W + sc, scale, sc < S)
         tl.store(packet + W + S + slot, local_ids, slot < K)
@@ -87,8 +89,12 @@ def unpack_domains(
     BK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    packet = Recv + row * STRIDE
-    index = (1 - LOCAL) * M + row
+    slot = tl.program_id(1)
+    # recv lays the peer domains out in ascending domain order, skipping the
+    # empty own segment; joined lays segments out by source domain.
+    dest = tl.where(slot < LOCAL, slot, slot + 1)
+    packet = Recv + slot * M * STRIDE + row * STRIDE
+    index = dest * M + row
     col = tl.arange(0, BW)
     sc = tl.arange(0, BS)
     slot = tl.arange(0, BK)
@@ -102,45 +108,52 @@ def unpack_domains(
     tl.store(JoinedWeight + index * K + slot, weights.to(tl.float32, bitcast=True), slot < K)
 
 
-class EP8DomainTransport:
+class EPDomainTransport:
     """Quantize once, exchange fixed packets, then sum domain contributions.
 
-    Source chunks remain in ascending domain order. Buffers belong to one
+    Works for any EP group made of at least two contiguous DOMAIN_SIZE-rank
+    UB domains (EP8: DP2×TP4 / DP1×TP8; EP16: DP8×TP2 / DP1×TP16). Source
+    chunks remain in ascending domain order. Buffers belong to one
     dispatch/combine pair and must not be reused by concurrent prepares.
     """
 
     def __init__(self, groups, rows, width, topk, total_experts, device):
         if not (
             total_experts > 0
-            and total_experts % EP_SIZE == 0
+            and total_experts % groups.ep_size == 0
             and rows > 0
             and width > 0
             and width % WIDTH_ALIGNMENT == 0
             and 0 < topk <= MAX_TOPK
         ):
-            raise ValueError("Expected positive rows/width, EP8 linear experts, MX-aligned width and top-k <= 16")
+            raise ValueError("Expected positive rows/width, EP-divisible experts, MX-aligned width and top-k <= 16")
         if not (
-            groups.ep_size == EP_SIZE
-            and groups.domains == DOMAINS
-            and 0 <= groups.domain < DOMAINS
+            groups.ep_size % DOMAIN_SIZE == 0
+            and groups.ep_size >= MIN_EP_SIZE
+            and groups.domains == groups.ep_size // DOMAIN_SIZE
+            and 0 <= groups.domain < groups.domains
             and 0 <= groups.lane < DOMAIN_SIZE
         ):
-            raise ValueError("Expected two four-rank EP8 domains and a valid lane")
+            raise ValueError(
+                "Expected EP groups made of contiguous four-rank UB domains "
+                "(at least two domains) and a valid lane"
+            )
         self.groups = groups
         self.rows = rows
         self.width = width
         self.topk = topk
-        self.experts = total_experts // DOMAINS
+        self.domains = groups.domains
+        self.experts = total_experts // self.domains
         self.words = width // 8
         self.scale_words = width // WIDTH_ALIGNMENT
         packet_words = self.words + self.scale_words + 2 * topk
         self.stride = triton.cdiv(packet_words, PACKET_ALIGNMENT_WORDS) * PACKET_ALIGNMENT_WORDS
-        self.splits = [0 if domain == groups.domain else rows for domain in range(DOMAINS)]
-        self.send = torch.empty((rows, self.stride), device=device, dtype=torch.int32)
+        self.splits = [0 if domain == groups.domain else rows for domain in range(self.domains)]
+        self.send = torch.empty(((self.domains - 1) * rows, self.stride), device=device, dtype=torch.int32)
         self.recv = torch.empty_like(self.send)
-        self.joined = torch.empty((DOMAINS * rows, width // 2), device=device, dtype=torch.uint8)
-        self.scales = torch.empty((DOMAINS * rows, width // MX_BLOCK_SIZE), device=device, dtype=torch.uint8)
-        self.ids = torch.empty((DOMAINS * rows, topk), device=device, dtype=torch.int32)
+        self.joined = torch.empty((self.domains * rows, width // 2), device=device, dtype=torch.uint8)
+        self.scales = torch.empty((self.domains * rows, width // MX_BLOCK_SIZE), device=device, dtype=torch.uint8)
+        self.ids = torch.empty((self.domains * rows, topk), device=device, dtype=torch.int32)
         self.weights = torch.empty_like(self.ids, dtype=torch.float32)
         self.all_active = torch.ones((rows,), device=device, dtype=torch.bool)
 
@@ -191,7 +204,7 @@ class EP8DomainTransport:
             input_split_sizes=self.splits,
             group=self.groups.link,
         )
-        unpack_domains[(self.rows, 1)](
+        unpack_domains[(self.rows, self.domains - 1)](
             self.recv,
             *joined,
             *common,
@@ -201,7 +214,7 @@ class EP8DomainTransport:
         return self.joined, self.scales.view(torch.float8_e8m0fnu), self.ids, self.weights
 
     def finish(self, partial):
-        if partial.shape != (DOMAINS * self.rows, self.width) or partial.dtype != torch.bfloat16:
+        if partial.shape != (self.domains * self.rows, self.width) or partial.dtype != torch.bfloat16:
             raise ValueError("Expected BF16 partial results with two domains of configured rows")
         if partial.device != self.send.device:
             raise ValueError("Partial results must be on the configured device")

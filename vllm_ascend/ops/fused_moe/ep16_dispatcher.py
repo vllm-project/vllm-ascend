@@ -45,7 +45,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
 )
-from vllm_ascend.ops.fused_moe.ep8_prequant_transport import DOMAINS, EP_SIZE, EP8DomainTransport
+from vllm_ascend.ops.fused_moe.ep8_prequant_transport import EPDomainTransport
 from vllm_ascend.ops.fused_moe.ep16_domain_transport import (
     DOMAIN_SIZE,
     DomainGroups,
@@ -105,7 +105,7 @@ class DomainEPCombineMetadata(MoEMC2CombineMetadata):
 
 @dataclass(frozen=True, slots=True)
 class PrequantizedDomainEPCombineMetadata(MoEMC2CombineMetadata):
-    transport: EP8DomainTransport = field(kw_only=True)
+    transport: EPDomainTransport = field(kw_only=True)
 
 
 def prewrite_domain_groups() -> None:
@@ -189,8 +189,8 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
         rows, width = x.shape
         if (
             self._prequantized_ep8
-            and self.domain_groups.ep_size == EP_SIZE
-            and self.domain_groups.domains == DOMAINS
+            and self.domain_groups.ep_size % DOMAIN_SIZE == 0
+            and self.domain_groups.ep_size >= 2 * DOMAIN_SIZE
             and (width, topk, experts) == PREQUANTIZED_GLM53_SHAPE
             and options["expert_token_nums_type"] == 0
         ):
@@ -247,7 +247,7 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
 
     def _dispatch_prequantized(self, item, rows, width, topk, experts):
         groups = self.domain_groups
-        transport = EP8DomainTransport(groups, rows, width, topk, experts, item.hidden_states.device)
+        transport = EPDomainTransport(groups, rows, width, topk, experts, item.hidden_states.device)
         q, scales, ids, weights = transport.prepare(
             item.hidden_states, item.topk_ids, item.topk_weights, item.routing.mc2_mask
         )

@@ -44,22 +44,33 @@ _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "A
 _MEGA_MOE_SUPPORTED = None
 
 
-def _glm53_domain_ep8_prequantized_allowed(vllm_config: VllmConfig) -> bool:
-    """Keep prequantized transport on the original single-node DP2×TP4 Decode layout."""
+def _glm53_domain_ep_prequantized_allowed(vllm_config: VllmConfig) -> bool:
+    """Allow prequantized transport on single-node Decode layouts whose EP
+    group is built from contiguous four-rank UB domains (DP2×TP4, DP1×TP8,
+    DP8×TP2, DP1×TP16)."""
     parallel = vllm_config.parallel_config
     transfer = vllm_config.kv_transfer_config
     assigned = parallel.assigned_physical_gpu_ids
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size
     return (
         transfer is not None
         and transfer.is_kv_consumer
         and not transfer.is_kv_producer
-        and parallel.tensor_parallel_size == 4
-        and parallel.data_parallel_size == parallel.data_parallel_size_local == 2
+        and ep_size >= 8
+        and ep_size % 4 == 0
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and parallel.pipeline_parallel_size == parallel.nnodes_within_dp == 1
-        # vLLM assigns each EngineCore its ordered four-device UB domain
-        # before spawning; the unbound parent has no assignment yet.
-        and (assigned is None or tuple(assigned) in ((0, 1, 2, 3), (4, 5, 6, 7)))
+        # vLLM assigns each EngineCore its ordered devices before spawning; the
+        # unbound parent has no assignment yet. Every four-rank UB domain slice
+        # must be physically contiguous.
+        and (
+            assigned is None
+            or all(
+                assigned[start + offset + 1] - assigned[start + offset] == 1
+                for start in range(0, len(assigned), 4)
+                for offset in range(3)
+            )
+        )
         and parallel.data_parallel_backend != "ray"
         and parallel.distributed_executor_backend not in ("ray", "external_launcher")
         and not parallel.enable_elastic_ep
@@ -877,9 +888,12 @@ class AscendConfig:
                 "used in production."
             )
         if self.enable_glm53_ep8_prequantized_dispatch and (
-            not self.enable_glm53_ep16_transport or not _glm53_domain_ep8_prequantized_allowed(vc)
+            not self.enable_glm53_ep16_transport or not _glm53_domain_ep_prequantized_allowed(vc)
         ):
-            raise ValueError("GLM-5.3 prequantized dispatch requires grouped domain EP and single-node DP2×TP4 Decode.")
+            raise ValueError(
+                "GLM-5.3 prequantized dispatch requires a grouped domain EP built from "
+                "contiguous four-rank UB domains on a single-node Decode node."
+            )
         if self.enable_glm53_ep16_transport and vc.model_config is not None:
             parallel = vc.parallel_config
             architecture = getattr(vc.model_config, "architecture", "")

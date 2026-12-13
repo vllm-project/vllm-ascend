@@ -42,7 +42,7 @@ def worker(rank, rendezvous):
                 return q, scales.reshape(x.shape[0], -1, 2)
 
             npu.npu_dynamic_mx_quant = quantize
-            current = transport["EP8DomainTransport"](groups, rows, 6144, 8, 256, "cpu")
+            current = transport["EPDomainTransport"](groups, rows, 6144, 8, 256, "cpu")
             q, scales, ids, weights = current.prepare(
                 item.hidden_states, item.topk_ids, item.topk_weights, item.routing.mc2_mask
             )

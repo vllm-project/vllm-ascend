@@ -163,7 +163,7 @@ def load_dispatcher(transport, npu, enabled):
         torch_npu=npu,
         dataclass=dataclass,
         field=field,
-        EP8DomainTransport=transport["EP8DomainTransport"],
+        EPDomainTransport=transport["EPDomainTransport"],
         DomainTransport=object,
         DomainGroups=SimpleNamespace,
         DOMAIN_SIZE=4,
@@ -177,7 +177,6 @@ def load_dispatcher(transport, npu, enabled):
         check_domain_layout=lambda: None,
         logger=SimpleNamespace(info=lambda *args: None),
     )
-    scope.update(EP_SIZE=transport["EP_SIZE"], DOMAINS=transport["DOMAINS"])
     shape = [
         node
         for node in ast.parse(path.read_text()).body
@@ -362,7 +361,7 @@ def test_ineligible_dispatch_preserves_original_paths(monkeypatch, condition):
 def test_malformed_packet_shape_fails_before_allocation(rows, width, topk, experts):
     transport = load_transport()
     with pytest.raises(ValueError):
-        transport["EP8DomainTransport"](
+        transport["EPDomainTransport"](
             SimpleNamespace(ep_size=8, domains=2, domain=0, lane=0), rows, width, topk, experts, "cpu"
         )
 
@@ -371,7 +370,7 @@ def test_malformed_packet_shape_fails_before_allocation(rows, width, topk, exper
 def test_prepare_rejects_invalid_inputs_before_quantization(monkeypatch, condition):
     transport = load_transport()
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
-    instance = transport["EP8DomainTransport"](
+    instance = transport["EPDomainTransport"](
         SimpleNamespace(ep_size=8, domains=2, domain=0, lane=0), 1, 6144, 8, 256, "cpu"
     )
     item = make_item(1, 0, "mixed")
@@ -388,7 +387,7 @@ def test_prepare_rejects_invalid_inputs_before_quantization(monkeypatch, conditi
 @pytest.mark.parametrize("condition", ["dtype", "rows", "width"])
 def test_finish_rejects_invalid_partials_before_collective(condition):
     transport = load_transport()
-    instance = transport["EP8DomainTransport"](
+    instance = transport["EPDomainTransport"](
         SimpleNamespace(ep_size=8, domains=2, domain=0, lane=0), 1, 6144, 8, 256, "cpu"
     )
     partial = torch.zeros((2, 6144), dtype=torch.bfloat16)
