@@ -19,7 +19,7 @@
 
 ## Constraints
 
-Buffer capacities, external device compatibility and output width are checked without reading device values. The speculator owns output/control dtypes/layouts. Production dispatch is NPU-only. Runtime and graph capture use the same wrapper and launch options.
+Buffer capacities, external device compatibility and output width are checked without reading device values. The attention metadata builder owns output buffers; upstream query preparation supplies typed control buffers. Production dispatch is NPU-only. Runtime and graph capture use the same wrapper and launch options.
 
 ## Origin and Differences
 
@@ -28,7 +28,7 @@ Buffer capacities, external device compatibility and output width are checked wi
 
 ## Test Cases
 
-B1/B8/B16/B32, Q6, K1024, windows0/128, strided snapshots/tables and repeated updates; exact independent CPU indices and invalid padding. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
+One padded B32 execution with 31 real requests, Q6/K1024/window128 and strided snapshots/tables. The attention metadata builder invokes the production kernel; exact CPU indices, page tables, positions, inactive rows and padding are checked. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_prepare_draft_c8_metadata.py::test_target_reuse_metadata_updates_and_clears_padding

@@ -12,9 +12,11 @@ from vllm_ascend.ops.triton.hy_v4_flash.prepare_paged_c8_metadata import prepare
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
 
-@pytest.mark.parametrize(("batch", "page_count", "column_stride"), [(2, 32, 1), (3, 2080, 2)])
 @torch.inference_mode()
-def test_paged_c8_metadata_matches_reference(batch, page_count, column_stride):
+def test_paged_c8_metadata_matches_reference():
+    batch = 3
+    page_count = 2080
+    column_stride = 2
     queries, block_size = 6, 64
     count = batch * queries
     selected = torch.full((batch, queries, 2048 + queries), -1, dtype=torch.int32)

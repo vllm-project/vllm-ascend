@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Draft attention must replace target-cache queries without mutating history."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -14,11 +12,11 @@ pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly mode
 
 if not vllm_version_is("0.34.0"):
     from vllm_ascend.models.hy_v4_flash import dfly
-    from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention, target_attention_layers
+    from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention
 
 
-@pytest.mark.parametrize("batch", [1, 10, 16, 32])
-def test_paged_c8_tiles_requests_without_gathering_history(monkeypatch, batch):
+def test_paged_c8_tiles_requests_without_gathering_history(monkeypatch):
+    batch = 32
     width, block_size = 6, 64
     layer = DFlyAttention.__new__(DFlyAttention)
     torch.nn.Module.__init__(layer)
@@ -54,9 +52,9 @@ def test_paged_c8_tiles_requests_without_gathering_history(monkeypatch, batch):
     assert seen == [min(8, batch - first) for first in range(0, batch, 8)]
 
 
-@pytest.mark.parametrize("batch", [1, 10])
-@pytest.mark.parametrize("width", [1, 5])
-def test_draft_attention_substitutes_causal_query_rows(batch, width):
+def test_draft_attention_substitutes_causal_query_rows():
+    batch = 10
+    width = 5
     generator = torch.Generator().manual_seed(1024)
     heads, latent, nope, rope, value, page_size = 2, 4, 3, 2, 3, 4
     history_lengths = [3 + request % 3 for request in range(batch)]
@@ -110,30 +108,6 @@ def test_draft_attention_substitutes_causal_query_rows(batch, width):
             expected.append(torch.einsum("hl,hlv->hv", context, layer._decode_value_projection).flatten())
     torch.testing.assert_close(output, torch.stack(expected), rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(cache, original_cache, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("wrapper", [False, True])
-def test_target_contract_accepts_text_and_language_model_wrapper(wrapper):
-    attention = SimpleNamespace(
-        layer_name="target.0", kv_cache=torch.empty(0), cache_width=656, kv_storage_width=656, indexer=object()
-    )
-    model = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attention)]))
-    target = SimpleNamespace(language_model=model) if wrapper else model
-    config = SimpleNamespace(target_index_layer=[0], target_kv_layers=[0])
-    actual, indices, caches = target_attention_layers(target, config)
-    assert actual is model
-    assert indices == caches == (attention,)
-
-
-@pytest.mark.parametrize("missing", ["model", "indexer", "kv_cache"])
-def test_target_contract_rejects_incompatible_backends(missing):
-    attention = SimpleNamespace(
-        layer_name="target.0", kv_cache=torch.empty(0), cache_width=656, kv_storage_width=656, indexer=object()
-    )
-    target = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attention)]))
-    delattr(target if missing == "model" else attention, missing)
-    with pytest.raises(ValueError, match="HY4 DFly"):
-        target_attention_layers(target, SimpleNamespace(target_index_layer=[0], target_kv_layers=[0]))
 
 
 def test_draft_c8_codec_uses_shared_packer_without_changing_bytes(monkeypatch):

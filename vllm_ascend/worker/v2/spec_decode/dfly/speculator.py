@@ -3,8 +3,6 @@
 
 from copy import copy
 from types import SimpleNamespace
-from typing import NamedTuple, cast
-from weakref import proxy
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -12,7 +10,6 @@ from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs, HYV4DFlyQueryModel, HYV4DFlySpeculator
-from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
@@ -22,14 +19,12 @@ from vllm_ascend.models.hy_v4_flash.dfly import (
     MODEL_PREFIX,
     FlashDFlyDraft,
     FlashDFlyQueryAdapter,
-    target_attention_layers,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.prepare_draft_c8_metadata import try_prepare_draft_c8_metadata
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
-from .cache_config import prepare_scratch_storage
+from .target_reuse import AscendDFlyTargetReuse
 
 logger = init_logger_ascend(__name__)
 
@@ -46,52 +41,6 @@ def draft_quant_config(config):
         quant.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix=overrides))
         quant.packed_modules_mapping = FlashDFlyDraft.packed_modules_mapping.copy()
     return quant
-
-
-class DFlyAttentionMetadata(NamedTuple):
-    """C8 gather state; query K/V stay temporary instead of writing target KV."""
-
-    block_size: int
-    block_table: torch.Tensor
-    indices: torch.Tensor
-    query_positions: torch.Tensor
-
-
-def build_reuse_indices(target_rows, anchor, width, window, active):
-    """Combine the target's recalled history with the causal draft block."""
-    starts = anchor[:, None] - window
-    history = target_rows.masked_fill((target_rows < 0) | (target_rows >= starts), -1)
-    batch = target_rows.shape[0]
-    local = starts + torch.arange(window, device=anchor.device)
-    offsets = torch.arange(width, device=anchor.device)
-    positions = anchor[:, None] + offsets
-    query = positions[:, None, :].expand(batch, width, width)
-    query = query.masked_fill(offsets[None, :] > offsets[:, None], -1)
-    result = torch.cat(
-        (
-            history[:, None, :].expand(-1, width, -1),
-            local.clamp_min(-1)[:, None, :].expand(-1, width, -1),
-            query,
-        ),
-        dim=-1,
-    )
-    return result.masked_fill(~active[:, None, None], -1)
-
-
-class _C8TargetReuse:
-    """Adapt upstream input preparation to the read-only Ascend C8 metadata."""
-
-    def __init__(self, speculator):
-        self.speculator = cast("AscendFlashDFlySpeculator", proxy(speculator))
-
-    def validate_storage(self):
-        self.speculator._init_attention_buffers()
-
-    def update_indices(self, active, source_rows, anchors, batch):
-        spec = self.speculator
-        spec._c8_metadata = spec._build_attention_state(
-            batch * spec.num_query_per_req, spec._num_target_reqs, spec._target_metadata
-        )
 
 
 class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
@@ -113,10 +62,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._draft_vllm_config.parallel_config.enable_expert_parallel = False
         self._draft_vllm_config.parallel_config.is_moe_model = False
         self._init_query_buffers()
-        self.reuse = _C8TargetReuse(self)
+        self.reuse = None
         self._storage_validated = False
-        self._target_metadata = None
-        self._c8_metadata: dict[str, DFlyAttentionMetadata] = {}
         self._real_num_reqs = None
         self.query_model = None
 
@@ -129,8 +76,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self.source_rows = torch.zeros(self.query_capacity, dtype=torch.long, device=self.device)
         self.anchors = torch.zeros_like(self.source_rows)
         self.mrope_positions = None
-        self.query_block_tables = None
-        self.query_indices = None
 
     def load_draft_model(self, target_model, target_attn_layer_names):
         config = copy(self._draft_vllm_config)
@@ -148,20 +93,14 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             loader.load_weights(draft, self.draft_model_config)
             process_weights_after_loading(draft, self.draft_model_config, self.device)
         self._draft_vllm_config = config
-        self.target, self.index_layers, self.kv_layers = target_attention_layers(target_model, draft.config)
+        self.reuse = AscendDFlyTargetReuse(
+            target_model, draft, self.vllm_config, self.max_num_tokens, self.query_capacity, self.device
+        )
+        self.target = self.reuse.target
         draft.bind_lm_head(self.target.lm_head)
         self.query_model = HYV4DFlyQueryModel(
             FlashDFlyQueryAdapter(draft, self.target), self.draft_tokens, self._sample_step
         )
-        for attn in set(self.index_layers):
-            if attn.indexer is None:
-                raise ValueError("DFly target index must be produced by a sparse attention layer")
-            attn.topk_snapshot = torch.empty(
-                (self.max_num_tokens, draft.config.target_index_topk), dtype=torch.int64, device=self.device
-            )
-        prepare_scratch_storage(self.vllm_config, self.kv_layers, self.device)
-        for layer, source in zip(draft.layers, self.kv_layers, strict=True):
-            layer.self_attn.bind_target(source)
         logger.info(
             "HYV4 Flash DFly loaded %d layers (FFN width %d), proposing %d tokens per step.",
             len(draft.layers),
@@ -179,9 +118,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         target_attn_groups,
         kernel_block_sizes=None,
     ):
-        # Each draft layer reads its bound target's physical KV tensor and uses
-        # that tensor's page size in _query_attention_state.
-
         self.model_state = model_state
         rope = getattr(model_state, "rope_state", None)
         if rope is not None:
@@ -275,103 +211,17 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         # C8 draft queries have no writable target KV slots. The reuse adapter
         # builds C8/Top-K metadata after upstream has filled accepted query rows.
         real = getattr(self, "_real_num_reqs", None)
-        self._num_target_reqs = num_reqs if real is None else min(num_reqs, real)
+        num_reqs = num_reqs if real is None else min(num_reqs, real)
+        self.reuse.prepare_query(num_reqs, self.input_buffers.positions)
         super()._prepare_query(
             self._dummy_propose_inputs() if inputs is None else inputs,
-            self._num_target_reqs,
+            num_reqs,
             padded_batch,
             write_slots=False,
         )
 
-    def _init_attention_buffers(self):
-        if self.query_block_tables is not None:
-            return
-        self.query_block_tables = tuple(
-            torch.zeros(
-                (self.query_capacity, cdiv(self.max_model_len, source.kv_cache.shape[2])),
-                dtype=torch.int32,
-                device=self.device,
-            )
-            for source in self.kv_layers
-        )
-        candidates = self.model.config.target_index_topk + (self.model.config.context_local_window or 0)
-        self.query_indices = tuple(
-            torch.full(
-                (self.query_capacity, self.num_query_per_req, candidates + self.num_query_per_req),
-                -1,
-                dtype=torch.int64,
-                device=self.device,
-            )
-            for _ in self.kv_layers
-        )
-
     def _query_attention_state(self, desc, seq_lens_cpu_upper_bound):
-        return self._c8_metadata, None
-
-    def _build_attention_state(self, count, num_reqs, target_metadata):
-        """Update persistent C8 metadata before either eager execution or replay.
-
-        Unlike upstream MLA, DFlyAttention gathers history and concatenates
-        temporary query K/V. It must not create writable slots into target KV.
-        Native attention lengths are bounded by the fixed candidate width and
-        are computed from these indices, not by a captured host max_seq_len.
-        """
-        self._init_attention_buffers()
-        batch = count // self.num_query_per_req
-        positions = self.input_buffers.positions[:count].view(batch, self.num_query_per_req)
-        metadata = {}
-        for layer, index, source, table, indices in zip(
-            self.model.layers,
-            self.index_layers,
-            self.kv_layers,
-            cast(list[torch.Tensor], self.query_block_tables),
-            cast(list[torch.Tensor], self.query_indices),
-            strict=True,
-        ):
-            current = None
-            if num_reqs:
-                target = target_metadata[source.layer_name]
-                current = getattr(target, "block_table_tensor", None)
-                if current is None:
-                    current = target.block_table
-            self._prepare_layer_metadata(index.topk_snapshot, current, table, indices, num_reqs, batch)
-            metadata[layer.self_attn.layer_name] = DFlyAttentionMetadata(
-                source.kv_cache.shape[2], table[:batch], indices[:batch], positions
-            )
-        return metadata
-
-    def _prepare_layer_metadata(self, snapshot, current, table, indices, num_reqs, batch):
-        window = self.model.config.context_local_window or 0
-        if num_reqs and self.device.type == "npu":
-            if try_prepare_draft_c8_metadata(
-                snapshot,
-                current,
-                table,
-                indices,
-                self.active_requests,
-                self.source_rows,
-                self.anchors,
-                num_reqs,
-                batch,
-                window,
-            ):
-                return
-
-        # Active request slots are overwritten below. Clear only replay padding
-        # so stale rows from a larger preceding batch cannot enter the graph.
-        if num_reqs < batch:
-            table[num_reqs:batch].zero_()
-            indices[num_reqs:batch].fill_(-1)
-        if num_reqs:
-            table[:num_reqs].copy_(current[:num_reqs, : table.shape[1]])
-            selected = build_reuse_indices(
-                snapshot[self.source_rows[:num_reqs]],
-                self.anchors[:num_reqs],
-                self.num_query_per_req,
-                window,
-                self.active_requests[:num_reqs],
-            )
-            indices[:num_reqs].copy_(selected)
+        return self.reuse.metadata, None
 
     def _run_query_model(self, count, metadata, slots, cg_mode):
         saved_pad_size = getattr(self, "_lmhead_pad_size", None)
@@ -421,42 +271,34 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     ):
         batch = input_batch.num_reqs
         result = self.draft_tokens[:batch]
-        sync_vocab = self._requires_dp_vocab_sync()
-        if not sync_vocab and (batch == 0 or num_speculative_tokens == 0):
+        participation = self._draft_participation(
+            batch,
+            self.query_capacity,
+            dp_sync_state,
+            num_speculative_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
+        )
+        if participation.skip_drafts:
             return result.fill_(-1)
         if dummy_run and is_profile:
-            # The target has no KV allocation during memory profiling.
-            if sync_vocab and dp_sync_state is not None and dp_sync_state.skip_drafts:
-                return result.fill_(-1)
-            profile_batch = (
-                self.query_capacity
-                if sync_vocab and dp_sync_state is None
-                else (dp_sync_state.num_reqs if sync_vocab else min(batch, self.query_capacity))
-            )
-            count = profile_batch * self.num_query_per_req
-            if count == 0:
-                return result.fill_(-1)
-            positions = self.offsets.repeat(count // self.num_query_per_req)
+            # Target KV is not allocated during memory profiling.
+            count = participation.num_reqs * self.num_query_per_req
+            positions = self.offsets.repeat(participation.num_reqs)
             if self.vllm_config.model_config.uses_mrope:
                 positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, count)
             self.model(self.target.embed_input_ids(positions[0] if positions.ndim == 2 else positions), positions)
             return result.fill_(-1)
-        if dummy_run and not sync_vocab:
-            return result.fill_(-1)
-        self._target_metadata = attn_metadata
-        self._real_num_reqs = batch
+
+        self._real_num_reqs = participation.local_num_reqs
         manager = self.cudagraph_manager
         try:
-            if sync_vocab:
-                if dp_sync_state is not None and dp_sync_state.skip_drafts:
-                    return result.fill_(-1)
-                padded = self.query_capacity if dp_sync_state is None else dp_sync_state.num_reqs
-                if padded > self.query_capacity:
-                    raise ValueError("DFly query block exceeds max_num_batched_tokens")
-                self._real_num_reqs = 0 if dummy_run or num_speculative_tokens == 0 else batch
+            if self._requires_dp_vocab_sync():
+                # Only DFly's query-input representation is local. Participation
+                # and the shared execution bound are decided by the mixin.
                 inputs = (
                     self._dummy_propose_inputs()
-                    if not self._real_num_reqs
+                    if not participation.local_num_reqs
                     else DFlyProposeInputs(
                         input_batch.query_start_loc,
                         input_batch.positions,
@@ -470,39 +312,38 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                     )
                 )
                 input_batch = SimpleNamespace(
-                    num_reqs=padded,
+                    num_reqs=participation.num_reqs,
                     query_start_loc=inputs.query_start_loc,
                     positions=inputs.positions,
                     idx_mapping=inputs.idx_mapping,
-                    seq_lens_cpu_upper_bound=torch.zeros(padded, dtype=torch.int32),
+                    seq_lens_cpu_upper_bound=torch.zeros(participation.num_reqs, dtype=torch.int32),
                 )
                 num_sampled, num_rejected, last_sampled = inputs.num_sampled, inputs.num_rejected, inputs.last_sampled
                 last_hidden_states, temperature, seeds = inputs.last_hidden_states, inputs.temperature, inputs.seeds
                 dummy_run, num_speculative_tokens = False, None
                 if dp_sync_state is None:
                     self.cudagraph_manager = None
-            if batch > self.query_capacity and not sync_vocab:
-                raise ValueError("DFly query block exceeds max_num_batched_tokens")
-            super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                dp_sync_state=dp_sync_state,
-                dummy_run=dummy_run,
-                skip_attn_for_dummy_run=False,
-                mm_inputs=mm_inputs,
-                is_profile=is_profile,
-                num_speculative_tokens=num_speculative_tokens,
-            )
-            if sync_vocab and self._real_num_reqs == 0:
+            with self.reuse.use_target_metadata(attn_metadata):
+                super().propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings,
+                    last_hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    last_sampled,
+                    next_prefill_tokens,
+                    temperature,
+                    seeds,
+                    dp_sync_state=dp_sync_state,
+                    dummy_run=dummy_run,
+                    skip_attn_for_dummy_run=False,
+                    mm_inputs=mm_inputs,
+                    is_profile=is_profile,
+                    num_speculative_tokens=num_speculative_tokens,
+                )
+            if not participation.local_num_reqs:
                 result.fill_(-1)
             return result
         finally:

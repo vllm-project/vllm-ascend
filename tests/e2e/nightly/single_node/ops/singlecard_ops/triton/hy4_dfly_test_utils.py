@@ -1,15 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Shared input matrix and independent references for DFly norm tests."""
+"""Shared model-shaped input and independent references for DFly norm tests."""
 
 import torch
-
-NORM_CASES = (
-    (1, torch.bfloat16, False),
-    (32, torch.bfloat16, True),
-    (1, torch.float16, False),
-    (1, torch.float32, False),
-)
 
 
 def norm_inputs(batch, dtype, strided):

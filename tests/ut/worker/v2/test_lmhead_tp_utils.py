@@ -384,3 +384,32 @@ def test_propose_uses_request_bounds(draft_mixin, dp_size, pcp_enabled, shared_r
     state = None if shared_reqs is None else SimpleNamespace(num_reqs=shared_reqs)
     assert draft.propose(batch, *([None] * 10), dp_sync_state=state) == "drafted"
     assert draft._lmhead_pad_size is None
+
+
+def test_uncoordinated_state_cannot_skip_an_idle_draft_rank(monkeypatch):
+    """A locally replicated skip vote must not bypass peers' collectives."""
+    spec = lmhead_tp_utils.LmheadTPDraftSamplingMixin()
+    spec._requires_dp_vocab_sync = lambda: True
+    uncoordinated = SimpleNamespace(num_reqs=0, skip_drafts=True)
+
+    def coordinate(votes):
+        assert votes[:, 3].tolist() == [0, 1]
+        votes.copy_(torch.tensor([[8, 4, 2, 0], [0, 0, 0, 1]], dtype=torch.int32))
+
+    group = SimpleNamespace(world_size=4, rank_in_group=3, cpu_all_reduce_=MagicMock(side_effect=coordinate))
+    monkeypatch.setattr(lmhead_tp_utils, "get_dp_group", lambda: group)
+    decision = spec._draft_participation(0, 8, uncoordinated, 0)
+    assert decision == lmhead_tp_utils.DraftParticipation(8, 0, False)
+    group.cpu_all_reduce_.assert_called_once()
+
+
+def test_coordinated_global_skip_never_enters_draft_collectives(monkeypatch):
+    spec = lmhead_tp_utils.LmheadTPDraftSamplingMixin()
+    spec._requires_dp_vocab_sync = lambda: True
+    sync = SimpleNamespace(num_reqs=8, skip_drafts=True)
+    spec._coordinated_draft_dp_sync = sync
+    group = MagicMock()
+    monkeypatch.setattr(lmhead_tp_utils, "get_dp_group", group)
+    decision = spec._draft_participation(4, 8, sync, 0)
+    assert decision == lmhead_tp_utils.DraftParticipation(8, 0, True)
+    group.assert_not_called()
