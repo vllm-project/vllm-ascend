@@ -61,13 +61,19 @@ def _artifact_signature(example_inputs: list[Any]) -> str:
 
 
 @contextmanager
-def _capture_npugraph_ex_artifact(nfx: ModuleType, cache_enabled: bool) -> Iterator[list[Any]]:
+def _capture_npugraph_ex_artifact(nfx: ModuleType | None, cache_enabled: bool) -> Iterator[list[Any]]:
     """Collect stage compiler results from one top-level AOT call."""
     captured: list[Any] = []
     owner = object()
     token = _NPUGRAPH_EX_COMPILE_CONTEXT.set(owner)
     lock_acquired = False
     try:
+        # Newer torch_npu packages npugraph_ex without this private module. Keep
+        # compiling normally, but skip artifact capture because the entry point
+        # to attribute the result is unavailable.
+        if nfx is None:
+            yield captured
+            return
         # A compile in progress should never block another compile or share its
         # cache capture. Older backends without this entry point still compile.
         lock_acquired = cache_enabled and _NPUGRAPH_EX_PATCH_LOCK.acquire(blocking=False)
@@ -300,7 +306,13 @@ def npugraph_ex_compile(
         _configure_backend(
             config, ascend_compilation_config, vllm_config, process_kwargs_options=_process_kwargs_options
         )
-        import npugraph_ex.npu_fx_compiler as nfx
+        try:
+            import npugraph_ex.npu_fx_compiler as nfx
+        except ImportError:
+            # Newer torch_npu ships npugraph_ex as a separate package without
+            # this private module. Keep compiling with npugraph_ex, just skip
+            # artifact capture instead of falling back to torchair.
+            nfx = None
 
         with _capture_npugraph_ex_artifact(nfx, cache_enabled=cache_path is not None) as captured:
             backend = nge.get_npu_backend(compiler_config=config)
@@ -408,6 +420,53 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
+
+        def recompile(reason: str):
+            logger.info("npugraph_ex cache miss for key %s (%s), recompiling", key, reason)
+            # Mirror the same pre-processing done in compile(): deepcopy the graph
+            # to prevent make_graph_return_tuple from mutating the caller's copy,
+            # and re-wrap FakeTensor inputs under the current fake mode to avoid
+            # "fake mode mismatch" in aot_module_simplified.
+            local_graph = copy.deepcopy(graph)
+            local_inputs = example_inputs
+            from torch._guards import detect_fake_mode
+
+            current_fake_mode = detect_fake_mode()
+            if current_fake_mode is not None:
+                local_inputs = [
+                    current_fake_mode.from_tensor(inp)
+                    if (
+                        isinstance(inp, torch.Tensor)
+                        and hasattr(inp, "fake_mode")
+                        and inp.fake_mode is not current_fake_mode
+                    )
+                    else inp
+                    for inp in example_inputs
+                ]
+            ascend_compilation_config = get_ascend_config().ascend_compilation_config
+            assert hasattr(self, "vllm_config")
+            compiled_fn, _ = npugraph_ex_compile(
+                local_graph,
+                local_inputs,
+                {},
+                self.vllm_config,
+                ascend_compilation_config,
+                compile_range,
+                key,
+                getattr(self, "cache_dir", None),
+            )
+            return compiled_fn
+
+        # A handle is (key, None) when this graph was not persisted (e.g. a
+        # concurrent compile lost the writer lock or the backend had no AOT entry
+        # point). Recover the published artifact from the cache directory instead
+        # of recompiling on every startup. This is read-only: a missing file
+        # still falls back to a fresh compilation.
+        if not path and key:
+            cache_dir = getattr(self, "cache_dir", None)
+            if cache_dir:
+                path = os.path.join(cache_dir, key)
+
         # Previous cache paths may contain auxiliary graph code. Resolve only
         # artifacts published by the top-level AOT writer.
         py_code = None
@@ -424,49 +483,27 @@ class AscendCompiler(CompilerInterface):
         # and cannot be serialized).  Fall back to a fresh compilation so the Triton
         # kernels are properly registered in the current process.
         if not py_code:
-            logger.info(
-                "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
-                key,
-            )
-            # Mirror the same pre-processing done in compile(): deepcopy the graph
-            # to prevent make_graph_return_tuple from mutating the caller's copy,
-            # and re-wrap FakeTensor inputs under the current fake mode to avoid
-            # "fake mode mismatch" in aot_module_simplified.
-            graph = copy.deepcopy(graph)
-            from torch._guards import detect_fake_mode
+            return recompile("file absent or not saved")
 
-            current_fake_mode = detect_fake_mode()
-            if current_fake_mode is not None:
-                example_inputs = [
-                    current_fake_mode.from_tensor(inp)
-                    if (
-                        isinstance(inp, torch.Tensor)
-                        and hasattr(inp, "fake_mode")
-                        and inp.fake_mode is not current_fake_mode
-                    )
-                    else inp
-                    for inp in example_inputs
-                ]
-            ascend_compilation_config = get_ascend_config().ascend_compilation_config
-            assert hasattr(self, "vllm_config")
-            compiled_fn, _ = npugraph_ex_compile(
-                graph,
-                example_inputs,
-                {},
-                self.vllm_config,
-                ascend_compilation_config,
-                compile_range,
-                key,
-                getattr(self, "cache_dir", None),
-            )
-            return compiled_fn
+        # An artifact written by a different process cannot replay process-local
+        # Triton kernel indices, even if it slipped through the writer-side guard.
+        if "triton_kernel_wrapper" in py_code:
+            return recompile("artifact contains Triton kernels")
 
-        from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
+        try:
+            from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
+        except ImportError:
+            return recompile("npugraph_ex artifact API unavailable")
 
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
-        compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
+        try:
+            compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
+        except Exception as error:
+            # Never let a stale cache entry crash engine initialization.
+            logger.warning("npugraph_ex cache replay failed for key %s: %s; recompiling", key, error)
+            return recompile(f"replay failed: {error}")
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
         # to return a flat tuple. If the original graph didn't return a tuple, we need to

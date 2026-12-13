@@ -136,8 +136,14 @@ def test_super_kernel_options_enabled():
 
 
 def test_artifact_signature_is_stable_for_same_input_contract():
-    first = [SimpleNamespace(dtype="torch.float16"), SimpleNamespace(dtype="torch.int32")]
-    second = [SimpleNamespace(dtype="torch.float16"), SimpleNamespace(dtype="torch.int32")]
+    first = [
+        SimpleNamespace(dtype="torch.float16", shape=(1, 8)),
+        SimpleNamespace(dtype="torch.int32", shape=(2,)),
+    ]
+    second = [
+        SimpleNamespace(dtype="torch.float16", shape=(4, 32)),
+        SimpleNamespace(dtype="torch.int32", shape=(16,)),
+    ]
 
     assert _artifact_signature(first) == _artifact_signature(second)
 
@@ -156,13 +162,6 @@ def test_artifact_signature_changes_when_dtype_changes():
     assert _artifact_signature(fp16_input) != _artifact_signature(bf16_input)
 
 
-def test_artifact_signature_ignores_dynamic_shape_values():
-    first = [SimpleNamespace(dtype="torch.float16", shape=(1, 8))]
-    second = [SimpleNamespace(dtype="torch.float16", shape=(4, 32))]
-
-    assert _artifact_signature(first) == _artifact_signature(second)
-
-
 def test_legacy_handle_resolves_the_current_artifact(tmp_path, monkeypatch):
     inputs = [torch.zeros(1, dtype=torch.float16)]
     legacy_path = tmp_path / "subgraph_0"
@@ -179,6 +178,27 @@ def test_legacy_handle_resolves_the_current_artifact(tmp_path, monkeypatch):
     compiled = AscendCompiler.load(None, (legacy_path.name, str(legacy_path)), graph, inputs, 0, None)
 
     assert compiled() == signed_code
+
+
+def test_none_path_handle_recovers_artifact_from_cache_dir(tmp_path, monkeypatch):
+    inputs = [torch.zeros(1, dtype=torch.float16)]
+    key = "subgraph_0"
+    signed_code = "arg0_1, = args\n# recovered snapshot"
+    (tmp_path / f"{key}_aot_v1_{_artifact_signature(inputs)}").write_text(signed_code, encoding="utf-8")
+    backend = ModuleType("npugraph_ex.npu_fx_compiler")
+    backend._CompiledFxArtifacts = SimpleNamespace
+    backend._CompiledFxGraph = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+    graph = torch.fx.symbolic_trace(lambda x: (x,))
+
+    compiler = object.__new__(AscendCompiler)
+    compiler.cache_dir = str(tmp_path)
+
+    first = AscendCompiler.load(compiler, (key, None), graph, inputs, 0, None)
+    second = AscendCompiler.load(compiler, (key, None), graph, inputs, 0, None)
+
+    assert first() == signed_code
+    assert second() == signed_code
 
 
 @pytest.fixture
@@ -258,3 +278,59 @@ def test_cache_capture_rejects_multiple_top_level_aot_calls(aot_module):
             aot_module.aot_module_simplified(object(), [], inference_compiler=lambda *args: object())
 
     assert not captured
+
+
+def test_cache_capture_without_artifact_api_skips_save():
+    with _capture_npugraph_ex_artifact(None, cache_enabled=True) as captured:
+        pass
+
+    assert not captured
+
+
+def _prepare_load_fallback(tmp_path, monkeypatch, py_code, load_artifacts):
+    inputs = [torch.zeros(1, dtype=torch.float16)]
+    key = "subgraph_0"
+    (tmp_path / f"{key}_aot_v1_{_artifact_signature(inputs)}").write_text(py_code, encoding="utf-8")
+    backend = ModuleType("npugraph_ex.npu_fx_compiler")
+    backend._CompiledFxArtifacts = SimpleNamespace
+    backend._CompiledFxGraph = SimpleNamespace(load_artifacts=load_artifacts)
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+    sentinel = object()
+    calls = []
+
+    def fake_compile(*args, **kwargs):
+        calls.append(args)
+        return sentinel, (key, None)
+
+    monkeypatch.setattr("vllm_ascend.compilation.compiler_interface.npugraph_ex_compile", fake_compile)
+    monkeypatch.setattr(
+        "vllm_ascend.compilation.compiler_interface.get_ascend_config",
+        lambda: SimpleNamespace(ascend_compilation_config=object()),
+    )
+    compiler = object.__new__(AscendCompiler)
+    compiler.cache_dir = str(tmp_path)
+    compiler.vllm_config = object()
+    graph = torch.fx.symbolic_trace(lambda x: (x,))
+    return compiler, key, inputs, graph, sentinel, calls
+
+
+def test_triton_artifact_is_recompiled_on_load(tmp_path, monkeypatch):
+    backend = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
+    compiler, key, inputs, graph, sentinel, calls = _prepare_load_fallback(
+        tmp_path, monkeypatch, "arg0_1, = args\n# triton_kernel_wrapper", backend.load_artifacts
+    )
+
+    assert AscendCompiler.load(compiler, (key, None), graph, inputs, 0, None) is sentinel
+    assert calls
+
+
+def test_replay_failure_is_recompiled_on_load(tmp_path, monkeypatch):
+    def fail(_artifacts):
+        raise RuntimeError("corrupted artifact")
+
+    compiler, key, inputs, graph, sentinel, calls = _prepare_load_fallback(
+        tmp_path, monkeypatch, "arg0_1, = args\n# stale", fail
+    )
+
+    assert AscendCompiler.load(compiler, (key, None), graph, inputs, 0, None) is sentinel
+    assert calls
