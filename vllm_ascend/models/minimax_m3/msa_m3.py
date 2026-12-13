@@ -7,14 +7,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 from torch import nn
 from torch.nn.parameter import Parameter
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
-from vllm.distributed import divide, get_tensor_model_parallel_world_size
+from vllm.distributed import divide, get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import (
@@ -53,6 +53,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _MSA_INDEX_BLOCK_SIZE,
     _can_use_index_score_topk_fusion,
     _decode_gbsa_metadata_key,
+    minimax_m3_index_decode_sharded,
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
     prepare_decode_gbsa_metadata,
@@ -72,6 +73,8 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
 )
 from vllm_ascend.ops.linear import AscendColumnParallelLinear
 from vllm_ascend.ops.linear_op import get_parallel_op
+from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
+from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
 from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -79,6 +82,40 @@ if not vllm_version_is("0.34.0"):
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
+
+
+def get_indexer_cp_size(vllm_config: VllmConfig) -> int:
+    """Return the Indexer CP width; model initialization validates its layout."""
+    if not getattr(vllm_config.attention_config, "indexer_decode_cp", False):
+        return 1
+    return vllm_config.parallel_config.tensor_parallel_size
+
+
+def _validate_indexer_cp_config(vllm_config: VllmConfig) -> None:
+    """Validate the initial layout once, before KV planning changes its span."""
+    if not getattr(vllm_config.attention_config, "indexer_decode_cp", False):
+        return
+    # Import lazily because the model imports the indexer definitions here.
+    from vllm_ascend.models.minimax_m3.minimax_m3 import _get_text_config, _sparse_attention_layer_ids
+
+    config = _get_text_config(vllm_config)
+    parallel = vllm_config.parallel_config
+    if parallel.tensor_parallel_size not in (2, 4):
+        raise ValueError(f"MiniMax indexer_decode_cp requires TP2 or TP4; got TP{parallel.tensor_parallel_size}.")
+    sparse = getattr(config, "sparse_attention_config", None) or {}
+    index_heads = sparse.get("sparse_num_index_heads", 1) if sparse else config.index_n_heads
+    if index_heads != 4 or _sparse_attention_layer_ids(config) != set(range(config.num_hidden_layers)):
+        raise ValueError("MiniMax indexer_decode_cp requires an all-MSA model with four index heads.")
+    if (
+        vllm_config.cache_config.block_size != _MSA_INDEX_BLOCK_SIZE
+        or parallel.cp_kv_cache_interleave_size != _MSA_INDEX_BLOCK_SIZE
+    ):
+        raise ValueError("MiniMax indexer_decode_cp requires --block-size 128 and --cp-kv-cache-interleave-size 128.")
+    if parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
+        raise ValueError("MiniMax indexer_decode_cp requires ordinary attention DCP=1 and PCP=1.")
+    transfer = vllm_config.kv_transfer_config
+    if transfer and transfer.is_kv_producer and not transfer.is_kv_consumer:
+        raise ValueError("Disable MiniMax indexer_decode_cp on a dedicated prefill producer.")
 
 
 @lru_cache
@@ -315,6 +352,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         cache_config: CacheConfig | None = None,
         kv_cache_dtype: str = "auto",
         kv_cache_torch_dtype: torch.dtype = torch.bfloat16,
+        local_blocks: int = 0,
     ) -> None:
         super().__init__()
         self.kv_cache = torch.tensor([])
@@ -323,6 +361,7 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         self.kv_cache_dtype = kv_cache_dtype
         self.prefix = prefix
         self.cache_config = cache_config
+        self.local_blocks = local_blocks
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -335,8 +374,11 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        shards = get_indexer_cp_size(vllm_config)
         return AscendSFAIndexerCacheSpec(
-            block_size=vllm_config.cache_config.block_size,
+            block_size=vllm_config.cache_config.block_size * shards,
+            indexer_cp_size=shards,
+            max_tp_shards=shards,
             num_kv_heads=1,
             head_size=self.head_dim // 2 if self.kv_cache_dtype == "mxfp4" else self.head_dim,
             dtype=self.dtype,
@@ -365,6 +407,7 @@ class AscendMiniMaxM3IndexerPrefillMetadata:
     max_query_len: int
     max_seq_len: int
     start_loc: torch.Tensor | None = None
+    gather_page_ids: torch.Tensor | None = None
 
 
 @dataclass
@@ -376,6 +419,8 @@ class AscendMiniMaxM3IndexerDecodeMetadata:
     cu_seqlens_q: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     start_loc: torch.Tensor | None = None
+    local_seq_lens: torch.Tensor | None = None
+    local_page_limits: torch.Tensor | None = None
 
 
 @dataclass
@@ -405,21 +450,79 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         device: torch.device,
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.context_len_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
             device=device,
         )
         self.block_size = kv_cache_spec.block_size
+        self.index_page_shards = get_indexer_cp_size(vllm_config)
+        self._init_reorder_batch_threshold(
+            1, supports_spec_as_decode=True, supports_dcp_with_varlen=self.index_page_shards > 1
+        )
+        if self.index_page_shards > 1:
+            self.block_table_is_kernel_granular = True
+            self.index_page_rank = get_tensor_model_parallel_rank()
+            self.block_size = _MSA_INDEX_BLOCK_SIZE
+            span = kv_cache_spec.block_table_block_size or kv_cache_spec.block_size
+            pages_per_rank, remainder = divmod(span, self.block_size * self.index_page_shards)
+            if remainder or not pages_per_rank:
+                raise ValueError(f"Index K block span {span} must be a multiple of 128 x TP")
+            self.index_page_offsets = torch.arange(pages_per_rank, dtype=torch.int32, device=device)
+            self.expanded_index_tables: dict[int, torch.Tensor] = {}
+            self.local_seq_lens_buffer = torch.empty_like(self.context_len_buffer)
+            self.local_page_limit_buffer = torch.zeros_like(self.context_len_buffer)
+            self.index_query_offsets = torch.arange(self.context_len_buffer.numel(), dtype=torch.int32, device=device)
+            self.local_blocks = vllm_config.compilation_config.static_forward_context[layer_names[0]].local_blocks
+            self.index_slot_mapping = torch.empty_like(self.context_len_buffer, dtype=torch.int64)
         self.prefill_cu_seqlens_q_buffer = torch.empty_like(self.context_len_buffer)
         self.prefill_start_loc_buffer = (
             torch.empty_like(self.context_len_buffer) if _USE_ASCENDC_INDEX_SCORE_PREFILL else None
         )
-        self.decode_start_loc_buffer = (
-            torch.empty_like(self.context_len_buffer) if _USE_ASCENDC_INDEX_SCORE_DECODE else None
-        )
+        self.decode_start_loc_buffer = None
+        if _USE_ASCENDC_INDEX_SCORE_DECODE:
+            # CP scores complete local history in dense mode, starting at zero.
+            self.decode_start_loc_buffer = (
+                torch.zeros_like(self.context_len_buffer)
+                if self.index_page_shards > 1
+                else torch.empty_like(self.context_len_buffer)
+            )
         self.attn_mask_builder = AttentionMaskBuilder(device) if _USE_ASCENDC_INDEX_SCORE_PREFILL else None
+
+    def _expand_index_block_table(self, table: torch.Tensor) -> torch.Tensor:
+        n = self.index_page_offsets.numel()
+        if n == 1:
+            return table
+        rows, cols = table.shape
+        if cols not in self.expanded_index_tables:
+            self.expanded_index_tables[cols] = table.new_empty(
+                (max(rows, self.vllm_config.scheduler_config.max_num_seqs), cols, n)
+            )
+        pages = self.expanded_index_tables[cols][:rows]
+        torch.add(self.index_page_offsets, table.unsqueeze(-1), alpha=n, out=pages)
+        return pages.flatten(1)
+
+    def _build_prefill_gather_metadata(
+        self, table: torch.Tensor, seq_lens_cpu: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build physical page IDs and restore logical order after rank-major gathering."""
+        counts = (seq_lens_cpu + self.block_size - 1) // self.block_size
+        width = int(counts.max()) if counts.numel() else 0
+        columns = torch.arange(width, device="cpu")
+        owner = columns % self.index_page_shards
+        local = columns // self.index_page_shards
+        # Size lists by logical position so shared physical IDs and a partial
+        # final page still give every rank the same collective count.
+        local_width = min(table.shape[1], (width + self.index_page_shards - 1) // self.index_page_shards)
+        rows = torch.arange(table.shape[0], device="cpu")[:, None]
+        global_columns = torch.arange(local_width, device="cpu") * self.index_page_shards + self.index_page_rank
+        valid = (global_columns < counts[:, None]).to(table.device, non_blocking=True)
+        gather_page_ids = torch.where(valid, table[:, :local_width], 0).clamp_min_(0).flatten().long()
+        gathered = (owner * table.shape[0] + rows) * local_width + local
+        gathered_block_table = torch.where(columns < counts[:, None], gathered, 0).to(
+            table.device, table.dtype, non_blocking=True
+        )
+        return gather_page_ids, gathered_block_table
 
     def build(
         self,
@@ -431,6 +534,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table = common_attn_metadata.block_table_tensor
+        group_slots = common_attn_metadata.slot_mapping
+        sharded = self.index_page_shards > 1
+        if sharded:
+            block_table = self._expand_index_block_table(block_table)
+        slot_mapping = self.index_slot_mapping[: group_slots.numel()] if sharded else group_slots
         qsl_cpu = common_attn_metadata.query_start_loc_cpu
 
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
@@ -446,8 +554,9 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             prefill_end = num_decodes + active_prefills
             prefill_query_lens_cpu = qsl_cpu[num_decodes + 1 : prefill_end + 1] - qsl_cpu[num_decodes:prefill_end]
             prefill_context_lens = self.context_len_buffer[num_decodes:prefill_end]
+            prefill_seq_lens_cpu = seq_lens[num_decodes:prefill_end].detach().cpu()
             prefill_context_lens.copy_(
-                (seq_lens[num_decodes:prefill_end].detach().cpu() - prefill_query_lens_cpu).to(
+                (prefill_seq_lens_cpu - prefill_query_lens_cpu).to(
                     device=self.context_len_buffer.device,
                     dtype=torch.int32,
                     non_blocking=True,
@@ -470,55 +579,98 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 num_decode_tokens,
                 out=cu_seqlens_q,
             )
+            gathered_block_table = block_table[num_decodes:prefill_end]
+            gather_page_ids = None
+            if sharded:
+                gather_page_ids, gathered_block_table = self._build_prefill_gather_metadata(
+                    gathered_block_table, prefill_seq_lens_cpu
+                )
             prefill_metadata = AscendMiniMaxM3IndexerPrefillMetadata(
                 cu_seqlens_q=cu_seqlens_q,
                 seq_lens=seq_lens[num_decodes:prefill_end],
                 context_lens=prefill_context_lens,
-                block_table=block_table[num_decodes:prefill_end],
+                block_table=gathered_block_table,
                 max_query_len=common_attn_metadata.max_query_len,
                 max_seq_len=common_attn_metadata.max_seq_len,
                 start_loc=prefill_start_loc,
+                gather_page_ids=gather_page_ids,
             )
 
         decode_metadata: AscendMiniMaxM3IndexerDecodeMetadata | None = None
         active_decodes = 0
+        if sharded:
+            self.local_page_limit_buffer.zero_()
         if num_decodes > 0:
-            qsl_cpu = common_attn_metadata.query_start_loc_cpu
             query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
             decode_query_len = int(query_lens_cpu[0].item())
             active_decodes = _active_decode_num_reqs(num_decodes, num_decode_tokens, decode_query_len)
             decode_context_lens = None
             decode_cu_seqlens_q = None
             decode_start_loc = None
-            if _USE_ASCENDC_INDEX_SCORE_DECODE:
+            decode_table = block_table[:active_decodes]
+            decode_seq_lens = seq_lens[:active_decodes]
+            local_seq_lens = None
+            local_page_limits = None
+            if _USE_ASCENDC_INDEX_SCORE_DECODE or sharded:
                 decode_context_lens = self.context_len_buffer[:active_decodes]
-                decode_context_lens.copy_(
-                    seq_lens[:active_decodes] - decode_query_len,
-                    non_blocking=True,
-                )
                 decode_cu_seqlens_q = query_start_loc[: active_decodes + 1].to(torch.int32)
+                decode_context_lens.copy_(decode_seq_lens - decode_query_len, non_blocking=True)
+            if sharded and active_decodes > 0:
+                assert decode_context_lens is not None
+                # A forced recent page need not participate in scoring; without
+                # forcing, retain its visible tokens for native local TopK.
+                local_seq_lens = self.local_seq_lens_buffer[:active_decodes]
+                if self.local_blocks:
+                    torch.sub(decode_seq_lens, 1, out=local_seq_lens)
+                    local_seq_lens.clamp_min_(0).div_(self.block_size, rounding_mode="floor").mul_(self.block_size)
+                else:
+                    local_seq_lens.copy_(decode_seq_lens)
+                # The elementwise conversion consumes the global lengths before
+                # overwriting them; only local lengths are live after this call.
+                build_local_key_lengths(
+                    local_seq_lens, local_seq_lens, self.index_page_shards, self.index_page_rank, self.block_size
+                )
+                tokens = active_decodes * decode_query_len
+                local_page_limits = self.local_page_limit_buffer[:tokens]
+                offset = self.index_query_offsets[:tokens] % decode_query_len
+                visible = (
+                    decode_context_lens.repeat_interleave(decode_query_len) + offset + self.block_size
+                ).clamp_min(0)
+                recent = (visible // self.block_size - self.local_blocks).clamp_min(0)
+                torch.div(
+                    recent + self.index_page_shards - 1 - self.index_page_rank,
+                    self.index_page_shards,
+                    rounding_mode="floor",
+                    out=local_page_limits,
+                )
+            if _USE_ASCENDC_INDEX_SCORE_DECODE:
                 assert self.decode_start_loc_buffer is not None
                 decode_start_loc = self.decode_start_loc_buffer[:active_decodes]
-                torch.div(
-                    decode_context_lens,
-                    self.block_size,
-                    rounding_mode="floor",
-                    out=decode_start_loc,
-                )
+                if not sharded:
+                    torch.div(
+                        decode_context_lens,
+                        self.block_size,
+                        rounding_mode="floor",
+                        out=decode_start_loc,
+                    )
             decode_metadata = AscendMiniMaxM3IndexerDecodeMetadata(
-                seq_lens=seq_lens[:active_decodes],
-                block_table=block_table[:active_decodes],
+                seq_lens=decode_seq_lens,
+                block_table=decode_table,
                 max_seq_len=common_attn_metadata.max_seq_len,
                 decode_query_len=decode_query_len,
                 cu_seqlens_q=decode_cu_seqlens_q,
                 context_lens=decode_context_lens,
                 start_loc=decode_start_loc,
+                local_seq_lens=local_seq_lens,
+                local_page_limits=local_page_limits,
             )
 
+        if sharded:
+            remap_index_slots(group_slots, slot_mapping, self.index_page_shards, self.index_page_rank)
         return AscendMiniMaxM3IndexerMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
-            slot_mapping=common_attn_metadata.slot_mapping,
+            slot_mapping=slot_mapping,
             num_actual_tokens=num_tokens,
             num_decodes=active_decodes,
             num_decode_tokens=num_decode_tokens,
@@ -567,12 +719,17 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         self.local_blocks = local_blocks
         self.num_index_heads = num_index_heads
         self.index_head_dim = index_head_dim
+        if get_indexer_cp_size(get_current_vllm_config()) > 1 and not _can_use_index_score_topk_fusion(
+            topk_blocks, use_v2=kv_cache_torch_dtype == torch.int8
+        ):
+            raise ValueError("Indexer CP requires CANN MsaIndexScore return_choice=2 support and aligned TopK")
         self.index_cache = AscendMiniMaxM3IndexerCache(
             head_dim=index_head_dim,
             prefix=f"{prefix}.index_cache",
             cache_config=cache_config,
             kv_cache_dtype=kv_cache_dtype,
             kv_cache_torch_dtype=kv_cache_torch_dtype,
+            local_blocks=local_blocks,
         )
 
     def forward(
@@ -607,7 +764,22 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
             d = index_md.decode
             assert d is not None
             decode_iq = iq[:num_decode_tokens]
-            if _USE_ASCENDC_INDEX_SCORE_DECODE:
+            if d.local_seq_lens is not None:
+                decode_topk, decode_select_num_idx = minimax_m3_index_decode_sharded(
+                    decode_iq,
+                    kv,
+                    d.block_table,
+                    d.local_seq_lens,
+                    d.cu_seqlens_q,
+                    d.seq_lens,
+                    d.decode_query_len,
+                    topk=self.topk_blocks,
+                    init_blocks=self.init_blocks,
+                    local_blocks=self.local_blocks,
+                    local_page_limits=d.local_page_limits,
+                    local_start_loc=cast(torch.Tensor, d.start_loc),
+                )
+            elif _USE_ASCENDC_INDEX_SCORE_DECODE:
                 decode_topk, decode_select_num_idx = minimax_m3_index_decode_ascendc(
                     decode_iq,
                     kv,
@@ -666,10 +838,20 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
         if index_md.num_prefills > 0:
             p = index_md.prefill
             assert p is not None
+            prefill_iq = iq[num_decode_tokens:]
+            prefill_kv = kv
+            if p.gather_page_ids is not None:
+                group = get_tp_group()
+                local_kv = kv[0] if isinstance(kv, (tuple, list)) else kv
+                prefill_kv = group.all_gather(local_kv.index_select(0, p.gather_page_ids), dim=0)
+                if local_kv.dtype == torch.int8:
+                    prefill_kv = (prefill_kv, group.all_gather(kv[1].index_select(0, p.gather_page_ids), dim=0))
+                first_head = group.rank_in_group * self.num_index_heads // group.world_size
+                prefill_iq = prefill_iq[:, first_head : first_head + self.num_kv_heads].contiguous()
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:
                 prefill_topk = minimax_m3_index_prefill_ascendc(
-                    iq[num_decode_tokens:],
-                    kv,
+                    prefill_iq,
+                    prefill_kv,
                     p.block_table,
                     p.cu_seqlens_q,
                     p.seq_lens,
@@ -684,8 +866,8 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 )
             else:
                 score = minimax_m3_index_score(
-                    iq[num_decode_tokens:],
-                    kv,
+                    prefill_iq,
+                    prefill_kv,
                     p.block_table,
                     p.cu_seqlens_q,
                     p.seq_lens,
@@ -1371,6 +1553,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         bias: bool = False,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        replicate_index_query: bool = False,
     ) -> None:
         assert total_num_index_heads == total_num_kv_heads, (
             "AscendMiniMaxM3QKVParallelLinearWithIndexer requires total_num_index_heads == total_num_kv_heads"
@@ -1391,7 +1575,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         else:
             self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
             self.num_kv_head_replicas = 1
-        self.num_index_heads = self.num_kv_heads
+        self.num_index_heads = self.total_num_index_heads if replicate_index_query else self.num_kv_heads
+        self.num_index_head_replicas = tp_size if replicate_index_query else self.num_kv_head_replicas
         # #63752: this class bypasses StackedColumnParallelLinear.__init__.
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
 
@@ -1461,6 +1646,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
             shard_size, shard_offset = adjust_block_scale_shard(weight_block_size, shard_size, shard_offset)
 
         num_heads = self.tp_size if loaded_shard_id == "index_k" else self.num_kv_head_replicas
+        if loaded_shard_id == "index_q":
+            num_heads = self.num_index_head_replicas
         param.load_qkv_weight(
             loaded_weight=loaded_weight,
             num_heads=num_heads,
@@ -1493,6 +1680,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
             shard_rank = self.tp_rank
         elif loaded_shard_id == "index_k":
             shard_rank = 0
+        elif loaded_shard_id == "index_q":
+            shard_rank = self.tp_rank // self.num_index_head_replicas
         else:
             shard_rank = self.tp_rank // self.num_kv_head_replicas
         loaded_weight = loaded_weight.narrow(output_dim, shard_rank * shard_size, shard_size)
@@ -1503,8 +1692,8 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
 class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
     """Merged [index_q | index_k] projection for M3 sparse layers.
 
-    index_q follows KV-head tensor parallel sharding. index_k is always
-    replicated, so every TP rank loads the first index_k shard.
+    With Indexer CP each rank loads all Index Q weights to score its own historical
+    Index K pages. The Index K projection weights are replicated in both modes.
     """
 
     def __init__(
@@ -1515,13 +1704,18 @@ class AscendMiniMaxM3IndexerLinear(AscendColumnParallelLinear):
         bias: bool = False,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        *,
+        replicate_index_query: bool = False,
     ) -> None:
         self.hidden_size = hidden_size
         self.total_num_index_heads = total_num_index_heads
         self.index_head_size = index_head_size
 
         tp_size = get_tensor_model_parallel_world_size()
-        if tp_size >= self.total_num_index_heads:
+        if replicate_index_query:
+            self.num_index_heads = self.total_num_index_heads
+            self.num_index_head_replicas = tp_size
+        elif tp_size >= self.total_num_index_heads:
             self.num_index_heads = 1
             self.num_index_head_replicas = divide(tp_size, self.total_num_index_heads)
         else:

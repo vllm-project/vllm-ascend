@@ -82,8 +82,8 @@ def validate_timeout_ms(value: Any) -> int:
         )
     if value > _MAX_SOCKOPT_MS:
         # Python ints are unbounded, but a deadline this large cannot be carried
-        # by the socket option and turns the bound back into an unbounded wait --
-        # the thing this parameter exists to prevent.
+        # by the socket option and would turn the bound back into an unbounded
+        # wait.
         raise ValueError(
             f"lookup_rpc_timeout_ms must not exceed {_MAX_SOCKOPT_MS} ms, got {value}; "
             "a value that cannot be honoured as a deadline is not accepted"

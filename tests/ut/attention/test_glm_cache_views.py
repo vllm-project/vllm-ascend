@@ -642,6 +642,7 @@ def _register_mooncake_worker(config, caches, monkeypatch, kvpp_size=1):
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp_size))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.dcp_size = 1
     worker.kv_cache_config = config
     worker.engine_id, worker.te_rpc_port = "test", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 4, "127.0.0.1", 5000

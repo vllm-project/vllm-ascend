@@ -24,7 +24,7 @@ from ctypes import addressof, c_ubyte, string_at
 from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, mock_open, patch
 from uuid import uuid4
 
 import numpy as np
@@ -1770,23 +1770,6 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
                 result = cls.find_all_discontinuous_hit_positions(exists, positions, 6, token_len, 16)
                 self.assertEqual(result, expected)
 
-    def test_find_all_continuous_hit_positions_all_one(self):
-        cls = self._make_worker_class()
-        arr = [[1, 1, 1], [1, 1, 1]]
-        result = cls.find_all_continuous_hit_positions(arr, [16, 32, 48], 3, 48, 16)
-        self.assertEqual(result, [16, 32, 48])
-
-    def test_find_all_continuous_hit_positions_first_pos(self):
-        cls = self._make_worker_class()
-        arr = [[0, 1], [1, 0]]
-        result = cls.find_all_continuous_hit_positions(arr, [16, 32], 2, 48, 16)
-        self.assertEqual(result, [])
-
-    def test_find_all_continuous_hit_positions_empty(self):
-        cls = self._make_worker_class()
-        result = cls.find_all_continuous_hit_positions([], [], 0, 48, 16)
-        self.assertEqual(result, [])
-
     def test_wait_for_layer_load_fallback_waits_for_reuse(self):
         cls = LayerwiseKVPoolWorker
         worker = cls.__new__(cls)
@@ -1806,44 +1789,22 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 
         worker.external_slot_release_waiter.assert_called_once_with(0)
 
-    def test_find_all_discontinuous_hit_positions_all_tp_hits(self):
-        cls = self._make_worker_class()
-        arr = [[0, 0, 1, 0, 0, 1], [0, 0, 1, 0, 0, 1]]
-        result = cls.find_all_discontinuous_hit_positions(arr, [16, 32, 48, 64, 80, 96], 6, 128, 16)
-        self.assertEqual(result, [48, 96])
-
-    def test_find_all_discontinuous_hit_positions_some_tp_hits(self):
-        cls = self._make_worker_class()
-        arr = [[0, 0, 1, 0, 0, 1], [0, 0, 1, 0, 0, 0]]
-        result = cls.find_all_discontinuous_hit_positions(arr, [16, 32, 48, 64, 80, 96], 6, 128, 16)
-        self.assertEqual(result, [48])
-
     def test_partial_prefill_block_index_boundaries(self):
         self.assertEqual(get_partial_block_index(20, 16, 1, True), 1)
         self.assertEqual(get_partial_block_index(32, 16, 1, True), 1)
         self.assertIsNone(get_partial_block_index(32, 16, 2, True))
         self.assertIsNone(get_partial_block_index(20, 16, 1, False))
 
-    def test_find_all_discontinuous_hit_positions_all_tp_hits_with_limits(self):
+    def test_max_intersection_hit_position(self):
         cls = self._make_worker_class()
-        arr = [[0, 0, 1, 0, 0, 1], [0, 0, 1, 0, 0, 1]]
-        result = cls.find_all_discontinuous_hit_positions(arr, [16, 32, 48, 64, 80, 96], 6, 64, 16)
-        self.assertEqual(result, [48])
-
-    def test_max_intersection_hit_position_single_group(self):
-        cls = self._make_worker_class()
-        hits = [[16, 32, 48]]
-        self.assertEqual(48, cls._max_intersection_hit_position(hits))
-
-    def test_max_intersection_hit_position_empty_group(self):
-        cls = self._make_worker_class()
-        hits: list[list[int]] = []
-        self.assertEqual(0, cls._max_intersection_hit_position(hits))
-
-    def test_max_intersection_hit_position_multi_group(self):
-        cls = self._make_worker_class()
-        hits = [[16, 32, 48], [32, 48], [16, 32], [32, 48, 64]]
-        self.assertEqual(32, cls._max_intersection_hit_position(hits))
+        cases = [
+            ("single group", [[16, 32, 48]], 48),
+            ("empty group", [], 0),
+            ("multi group", [[16, 32, 48], [32, 48], [16, 32], [32, 48, 64]], 32),
+        ]
+        for name, hits, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(expected, cls._max_intersection_hit_position(hits))
 
     def _make_sparse_swa_coordinator(self):
         import torch
@@ -2931,17 +2892,22 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         done_s, done_r = worker.get_finished(set(), meta)
         self.assertEqual(done_s, set())
 
-    def test_lookup_scheduler_all_cached(self):
-        worker = self._make_worker()
-        worker.m_store.exists.return_value = [1, 1]
-        result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, StoreLookupResult(32))
+    def test_lookup_scheduler_and_lookup_hits(self):
+        cases = [
+            ("all cached", [1, 1], StoreLookupResult(32), 32),
+            ("partial", [1, 0], StoreLookupResult(16), 16),
+        ]
+        for name, exists, expected_scheduler, expected_lookup in cases:
+            with self.subTest(name):
+                worker = self._make_worker()
+                worker.m_store.exists.return_value = exists
+                self.assertEqual(worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False), expected_scheduler)
+                self.assertEqual(worker.lookup(32, ["h0", "h1"], use_layerwise=False), expected_lookup)
 
-    def test_lookup_scheduler_partial(self):
-        worker = self._make_worker()
-        worker.m_store.exists.return_value = [1, 0]
-        result = worker.lookup_scheduler(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, StoreLookupResult(16))
+    # The exception path is covered by the two `*_without_logging_keys` cases
+    # below instead of a hits/errors parameter case: the worker re-raises so
+    # that the server can turn the failure into an error envelope, and those
+    # cases pin both that contract and the no-key-log rule.
 
     def test_lookup_scheduler_exception_propagates_without_logging_keys(self):
         worker = self._make_worker()
@@ -3001,18 +2967,6 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
 
         self.assertEqual(result, StoreLookupResult(16))
         self.assertNotIn(secret, "\n".join(logs.output))
-
-    def test_lookup_all_cached(self):
-        worker = self._make_worker()
-        worker.m_store.exists.return_value = [1, 1]
-        result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, 32)
-
-    def test_lookup_partial(self):
-        worker = self._make_worker()
-        worker.m_store.exists.return_value = [1, 0]
-        result = worker.lookup(32, ["h0", "h1"], use_layerwise=False)
-        self.assertEqual(result, 16)
 
     def test_lookup_exception_returns_zero_without_logging_keys(self):
         worker = self._make_worker()
@@ -4339,11 +4293,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(worker.layer_save_tasks[1], [])
 
     def test_partial_prefill_is_saved_and_loaded_for_reused_layer(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import (
-            pool_worker as _pool_worker,
-        )
-
-        self.assertIsNotNone(_pool_worker)
         worker = make_worker(self, extra_config={"backend": "memcache"}, use_layerwise=True)
         worker.layerwise_offload = True
         worker._reused_layers_by_group = {0: {1}}
@@ -4374,7 +4323,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([save_request])
         worker._process_save_for_layer_batch([save_request], 1)
 
-        self.assertIsNotNone(save_request.transfer.save_keys)
         assert save_request.transfer.save_keys is not None
         partial_key = save_request.transfer.save_keys[0]
         self.assertIn("@partial@r1@0@1@20@", partial_key)
@@ -4476,9 +4424,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             block_ids_np=np.asarray([7, 8], dtype=np.int64),
             block_ids_by_group_np=[np.asarray([7, 8], dtype=np.int64)],
         )
-        partial_key = worker._make_layerwise_partial_key(request, 0, 1, 20)
-        worker._snapshot_keys = {request.req_id: {0: {1: partial_key}}}
-
         partial_key = worker._make_layerwise_partial_key(request, 0, 1, 20)
         worker._reused_layers_by_group = {0: {1}}
         worker._snapshot_keys[request.req_id] = {0: {1: partial_key}}
@@ -5833,12 +5778,21 @@ class TestLazyInitGate(unittest.TestCase):
     PW = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
 
     def _run_init_backend(
-        self, use_compress: bool, use_sparse: bool, cache_dtype: str, architectures=None
+        self,
+        use_compress: bool,
+        use_sparse: bool,
+        cache_dtype: str,
+        architectures=None,
+        *,
+        role="kv_producer",
+        a5=False,
+        version="25.5.1",
     ) -> MagicMock:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
+        worker.kv_role = role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
         worker.hf_config = SimpleNamespace(architectures=architectures)
@@ -5847,47 +5801,62 @@ class TestLazyInitGate(unittest.TestCase):
         )
         backend_cls = MagicMock()
         fake_module = SimpleNamespace(Backend=backend_cls)
+        driver = mock_open(read_data=f"Innerversion=99.0.0\nVersion={version}\n")
+        if isinstance(version, Exception):
+            driver.side_effect = version
         with (
+            patch(self.PW + ".is_950", return_value=a5),
+            patch(self.PW + ".open", driver, create=True),
             patch(self.PW + ".backend_map", {"mooncake": {"path": "fake_backend", "name": "Backend"}}),
             patch(self.PW + ".importlib", SimpleNamespace(import_module=lambda _path: fake_module)),
         ):
             worker._init_backend(parallel_config=object(), extra_config={})
+        if a5:
+            driver.assert_not_called()
+        else:
+            driver.assert_called_once()
         return backend_cls
 
-    def test_dense_model_requests_eager_init(self):
-        backend_cls = self._run_init_backend(use_compress=False, use_sparse=False, cache_dtype="auto")
-        self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
+    def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
+        for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):
+            with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
+                self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
-    def test_compress_model_requests_lazy_init(self):
-        backend_cls = self._run_init_backend(use_compress=True, use_sparse=False, cache_dtype="auto")
-        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+    def test_a5_or_new_hdk_disables_lazy_init(self):
+        for a5, version in ((True, "25.5.1"), (False, "26.1.0"), (False, "26.10.0")):
+            with self.subTest(a5=a5, version=version):
+                backend = self._run_init_backend(True, False, "auto", role="kv_consumer", a5=a5, version=version)
+                self.assertFalse(backend.call_args.kwargs["lazy_init"])
 
-    def test_sparse_c8_model_requests_lazy_init(self):
-        backend_cls = self._run_init_backend(use_compress=False, use_sparse=True, cache_dtype="int8")
-        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+    def test_unknown_driver_keeps_model_gate(self):
+        for version in ("", OSError("driver unavailable")):
+            with self.subTest(version=version):
+                backend = self._run_init_backend(True, False, "auto", version=version)
+                self.assertTrue(backend.call_args.kwargs["lazy_init"])
 
-    def test_sparse_fp8_model_requests_lazy_init(self):
-        backend_cls = self._run_init_backend(use_compress=False, use_sparse=True, cache_dtype="fp8")
-        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
-
-    def test_sparse_non_c8_model_keeps_eager_init(self):
-        # Narrow gate: sparse alone (e.g. bf16 KV) does not reproduce the
-        # eager-setup failure, so it must not request the deferral.
-        backend_cls = self._run_init_backend(use_compress=False, use_sparse=True, cache_dtype="auto")
-        self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
-
-    def test_qwen_flash_next_requests_lazy_init_without_compression(self):
+    def test_lazy_init_gate(self):
+        cases: list[tuple[str, bool, bool, str, list[str] | None, bool]] = [
+            # (id, use_compress, use_sparse, cache_dtype, architectures, expected lazy_init)
+            ("dense model keeps eager init", False, False, "auto", None, False),
+            ("compressed model defers", True, False, "auto", None, True),
+            ("sparse packed-C8 int8 defers", False, True, "int8", None, True),
+            ("sparse packed-C8 fp8 defers", False, True, "fp8", None, True),
+            # Narrow gate: sparse alone (e.g. bf16 KV) does not reproduce the
+            # eager-setup failure, so it must not request the deferral.
+            ("sparse non-C8 keeps eager init", False, True, "auto", None, False),
+        ]
         for use_sparse, cache_dtype in ((False, "auto"), (True, "auto"), (True, "bfloat16")):
-            with self.subTest(use_sparse=use_sparse, cache_dtype=cache_dtype):
-                backend_cls = self._run_init_backend(
-                    use_compress=False,
-                    use_sparse=use_sparse,
-                    cache_dtype=cache_dtype,
-                    architectures=["Qwen4ExpForConditionalGeneration"],
+            cases.append(
+                (
+                    f"qwen flash next defers (sparse={use_sparse}, dtype={cache_dtype})",
+                    False,
+                    use_sparse,
+                    cache_dtype,
+                    ["Qwen4ExpForConditionalGeneration"],
+                    True,
                 )
-                self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
-
-    def test_architecture_match_is_exact(self):
+            )
+        # Architecture match is exact, including list membership.
         for architectures in (
             None,
             [],
@@ -5895,24 +5864,33 @@ class TestLazyInitGate(unittest.TestCase):
             ["Qwen4ExpForConditionalGenerationExtra"],
             ["LlamaForCausalLM"],
         ):
-            with self.subTest(architectures=architectures):
-                backend_cls = self._run_init_backend(False, True, "auto", architectures)
-                self.assertFalse(backend_cls.call_args.kwargs["lazy_init"])
-
-    def test_matching_architecture_in_list_requests_lazy_init(self):
-        backend_cls = self._run_init_backend(
-            False, False, "auto", ["OtherArchitecture", "Qwen4ExpForConditionalGeneration"]
+            cases.append((f"no lazy init for {architectures}", False, True, "auto", architectures, False))
+        cases.append(
+            (
+                "matching architecture inside a list defers",
+                False,
+                False,
+                "auto",
+                ["OtherArchitecture", "Qwen4ExpForConditionalGeneration"],
+                True,
+            )
         )
-        self.assertTrue(backend_cls.call_args.kwargs["lazy_init"])
+        for name, use_compress, use_sparse, cache_dtype, architectures, expected in cases:
+            with self.subTest(name):
+                backend_cls = self._run_init_backend(
+                    use_compress=use_compress,
+                    use_sparse=use_sparse,
+                    cache_dtype=cache_dtype,
+                    architectures=architectures,
+                )
+                self.assertEqual(backend_cls.call_args.kwargs["lazy_init"], expected)
 
 
 class TestWorkerLogsOmitKeyMaterial(unittest.TestCase):
-    """This task's contract is that block hashes never reach a log line. The
-    tp_mismatch get/put and backend-get debug lines used to echo `sample_keys`, so
-    each one is pinned here: the reachable path asserts it at the logger, the other
-    two sit behind so much transfer scaffolding that a behavioural probe would be a
-    mock maze -- those are pinned on the log format itself, which is exactly what a
-    regression would change."""
+    """Block hashes must never reach a log line: the tp_mismatch get/put and
+    backend-get debug lines used to echo `sample_keys`. The reachable path is
+    asserted at the logger; the other two are pinned on the log format itself,
+    because their transfer scaffolding would otherwise need a large mock setup."""
 
     SECRET = "sensitive-tpmismatch-key-0123456789ab"
 
@@ -5945,9 +5923,9 @@ class TestWorkerLogsOmitKeyMaterial(unittest.TestCase):
 
         # tests/ut/distributed/ascend_store/<this file> -> repo root
         repo = pathlib.Path(__file__).resolve().parents[4]
-        text = (repo / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_pool" / "ascend_store" / "pool_worker.py").read_text(
-            encoding="utf-8"
-        )
+        text = (
+            repo / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_pool" / "ascend_store" / "pool_worker.py"
+        ).read_text(encoding="utf-8")
         self.assertNotIn("sample_keys", text)
         self.assertNotIn("exists_sample", text)
         # The count-only fields must still be there, or the guard above is vacuous.

@@ -5,7 +5,7 @@
 Each failure case asserts three things together -- the value the scheduler sees,
 that the client survived, and that a fresh REQ was opened -- because a fail-open
 that silently retires the socket is indistinguishable at the scheduler from
-"the pool has nothing", which is exactly the failure mode this change removes.
+"the pool has nothing" -- the failure mode the deadline exists to prevent.
 """
 
 import errno
@@ -381,7 +381,7 @@ def test_client_close_is_idempotent(sockets):
 
 
 # --------------------------------------------------------------------------------------
-# Task 2: the server refuses malformed requests, with one versioned error each.
+# The server refuses malformed requests, with one versioned error each.
 # --------------------------------------------------------------------------------------
 
 REQUEST_CASES = [
@@ -577,22 +577,6 @@ def test_malformed_request_is_answered_once_and_the_loop_survives(sockets):
     assert server.running
 
 
-def test_unknown_message_type_gets_one_error_envelope(sockets):
-    server = build_server(sockets)
-    poller = poller_for([(sockets[0], 1)])
-    sockets[0].recv_multipart.return_value = [b"nonsense"]
-
-    server._serve_iteration(poller)
-
-    assert sockets[0].send_multipart.call_count == 1
-    assert server.envelopes[-1] == {
-        "version": 1,
-        "status": "error",
-        "code": "field_invalid",
-        "message": "unknown msg_type",
-    }
-
-
 @contextmanager
 def capture_lookup_logs(level):
     """Collect what lookup_key actually logs, with no dependence on log propagation.
@@ -620,8 +604,7 @@ def capture_lookup_logs(level):
         log.setLevel(previous)
 
 
-def test_unknown_msg_type_is_logged_by_length_and_redacted(sockets):
-    """Task 5's log whitelist covers this line too: a hash-shaped tag must not echo."""
+def test_unknown_msg_type_gets_one_redacted_error_envelope(sockets):
     server = build_server(sockets)
     poller = poller_for([(sockets[0], 1)])
     raw_tag = bytes.fromhex(HASH_HEX)
@@ -630,6 +613,13 @@ def test_unknown_msg_type_is_logged_by_length_and_redacted(sockets):
     with capture_lookup_logs(logging.WARNING) as records:
         server._serve_iteration(poller)
 
+    assert sockets[0].send_multipart.call_count == 1
+    assert server.envelopes[-1] == {
+        "version": 1,
+        "status": "error",
+        "code": "field_invalid",
+        "message": "unknown msg_type",
+    }
     text = "\n".join(r.getMessage() for r in records if "unknown msg_type" in r.getMessage())
     assert f"len={len(raw_tag)}" in text
     assert "<32-byte binary frame>" in text
@@ -705,18 +695,12 @@ def test_client_reset_after_the_budget_is_spent_reports_timeout(sockets):
     client.socket.recv.assert_not_called()
 
 
-def test_client_reset_honours_the_ok_byte(sockets):
+@pytest.mark.parametrize(("reply", "expected"), [(b"\x01", True), (b"\x00", False)])
+def test_client_reset_honours_the_reply_byte(sockets, reply, expected):
     client = build_client(sockets)
-    client.socket.recv.return_value = b"\x01"
-    assert client.reset() is True
+    client.socket.recv.return_value = reply
+    assert client.reset() is expected
     assert len(sockets) == 1
-    assert client.snapshot() == {}
-
-
-def test_client_reset_rejects_the_error_byte(sockets):
-    client = build_client(sockets)
-    client.socket.recv.return_value = b"\x00"
-    assert client.reset() is False
     assert client.snapshot() == {}
 
 
@@ -728,7 +712,7 @@ def test_reset_on_a_closed_client_is_false_without_touching_the_socket(sockets):
 
 
 # --------------------------------------------------------------------------------------
-# Task 5: counters per category, throttled warnings, no key material in logs.
+# Counters per category, throttled warnings, no key material in logs.
 # --------------------------------------------------------------------------------------
 
 
@@ -821,7 +805,7 @@ def test_server_error_message_carries_no_exception_payload(sockets):
 
 
 # --------------------------------------------------------------------------------------
-# Task 3 boundary: envelope validation is one function, tested standalone.
+# Envelope validation is one function, tested standalone.
 # --------------------------------------------------------------------------------------
 
 
@@ -1335,7 +1319,7 @@ def test_a_failed_rebuild_returns_zero_instead_of_reaching_the_scheduler(sockets
 def test_the_serving_loop_reopens_after_a_failed_rebuild(sockets, monkeypatch):
     """A poll fault rebuilds the REP. If that rebuild cannot open a handle, the loop must
     not settle into polling an empty poller -- the thread would stay alive while the
-    server went permanently deaf, which is the exact failure mode this change removes.
+    server went permanently deaf -- the failure mode the deadline exists to prevent.
     So the next iteration retries the open, and serves again once it succeeds."""
     server = build_server(sockets)
 

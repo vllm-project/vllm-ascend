@@ -51,6 +51,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
+    get_spec_dcp_size,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
@@ -606,7 +607,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
         kvpp_rank = self.pcp_rank * self.tp_size + self.tp_rank
         layer_names: list[str] = []
+        layer_dcp_sizes: list[int] = []
         layer_block_sizes: list[int] = []
+        layer_dcp_sharded: list[bool] = []
         group_indices: list[int] = []
         kv_caches_base_addr: list[list[int]] = []
         block_strides_per_layer: list[list[int]] = []
@@ -694,12 +697,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 layer_names.append(layer_name)
                 layer_block_size = spec.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
-                    # A replicated SFA indexer stores one physical kernel block
-                    # per DCP rank behind each scheduler block. Publish their
-                    # aggregate token span; replication size 1 deliberately
-                    # remains an ordinary DCP-sharded FA block.
+                    # Keep the scheduler span in the spec; publish rank-local tokens.
+                    layer_block_size //= spec.indexer_cp_size
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
+                layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size))
+                layer_dcp_sharded.append(spec.dcp_sharded)
                 group_indices.append(self.layer_name_to_group_index[layer_name])
                 kv_caches_base_addr.append(base_addrs)
                 block_strides_per_layer.append(block_strides)
@@ -721,6 +724,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             cp_kv_cache_interleave_size=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
             num_blocks=self.num_blocks,
             layer_names=layer_names,
+            layer_dcp_sizes=layer_dcp_sizes,
             layer_block_sizes=layer_block_sizes,
             group_indices=group_indices,
             kv_caches_base_addr=kv_caches_base_addr,
@@ -729,7 +733,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             block_shapes=block_shapes_per_layer,
             block_size_scales=block_size_scales_per_layer,
             indexer_replication_sizes=indexer_replication_sizes,
-            dcp_sharded=[self.kv_cache_specs[self.layer_name_to_spec_index[name]].dcp_sharded for name in layer_names],
+            dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
         )
