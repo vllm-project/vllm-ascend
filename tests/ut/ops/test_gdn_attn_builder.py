@@ -3191,3 +3191,111 @@ def test_host_fused_metadata_rotates_layout_ring_buffers_across_steps():
     assert layout0.data_ptr() != layout1.data_ptr()
     assert layout0[:, 0].tolist() == [0, -1]
     assert layout1[:, 0].tolist() == [-1, 0]
+
+
+class _FakeAsyncEvent:
+    def __init__(self) -> None:
+        self.ops: list[str] = []
+
+    def record(self, stream=None) -> None:
+        self.ops.append("record")
+
+    def synchronize(self) -> None:
+        self.ops.append("sync")
+
+
+def test_copy_sequence_indices_synchronizes_slot_event_on_wrap_and_skips_during_capture():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+    )
+    created_events: list[_FakeAsyncEvent] = []
+
+    def _make_event(_device):
+        ev = _FakeAsyncEvent()
+        created_events.append(ev)
+        return ev
+
+    capturing = False
+    ring_size = builder._ASYNC_H2D_RING_SIZE
+    with (
+        patch.object(builder, "_create_async_h2d_event", side_effect=_make_event),
+        patch.object(builder, "_current_device_stream", return_value=None),
+        patch.object(builder, "_is_device_stream_capturing", side_effect=lambda _d: capturing),
+    ):
+        for _ in range(ring_size):
+            builder._copy_sequence_indices_to_device(
+                torch.tensor([True, False], dtype=torch.bool),
+                num_spec_decodes=1,
+            )
+        assert len(created_events) == ring_size
+        assert all(ev.ops == ["record"] for ev in created_events)
+
+        # Wrapping back to slot 0 synchronizes its prior completion event before rewrite.
+        builder._copy_sequence_indices_to_device(
+            torch.tensor([False, True], dtype=torch.bool),
+            num_spec_decodes=1,
+        )
+        assert len(created_events) == ring_size
+        assert created_events[0].ops == ["record", "sync", "record"]
+
+        # Stream capture skips host sync/record without clearing pending tracking.
+        capturing = True
+        builder._copy_sequence_indices_to_device(
+            torch.tensor([True, True], dtype=torch.bool),
+            num_spec_decodes=2,
+        )
+        assert created_events[1].ops == ["record"]
+        assert builder._seq_idx_ring_pending[1] is True
+
+
+def test_host_fused_metadata_synchronizes_slot_event_on_wrap():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder._spec_conv_indices = torch.empty(builder.spec_sequence_masks.numel(), dtype=torch.int32)
+    accepted = torch.ones(2, dtype=torch.int32)
+    created_events: list[_FakeAsyncEvent] = []
+
+    def _make_event(_device):
+        ev = _FakeAsyncEvent()
+        created_events.append(ev)
+        return ev
+
+    ring_size = builder._ASYNC_H2D_RING_SIZE
+    common = create_common_attn_metadata(BatchSpec([32, 64], [4, 16]), 16, torch.device("cpu"))
+    with (
+        patch.object(ascend_gdn_attn_builder, "prepare_gdn"),
+        patch.object(builder, "_create_async_h2d_event", side_effect=_make_event),
+        patch.object(builder, "_current_device_stream", return_value=None),
+        patch.object(builder, "_is_device_stream_capturing", return_value=False),
+    ):
+        for _ in range(ring_size):
+            builder._build_fused_metadata(
+                common,
+                accepted,
+                torch.tensor([True, False], dtype=torch.bool),
+                1,
+                2,
+                (0, 1, 0, 16, 4, torch.tensor([0, 16], dtype=torch.int32)),
+            )
+        assert len(created_events) == ring_size
+        assert all(ev.ops == ["record"] for ev in created_events)
+
+        builder._build_fused_metadata(
+            common,
+            accepted,
+            torch.tensor([False, True], dtype=torch.bool),
+            1,
+            2,
+            (0, 1, 0, 16, 4, torch.tensor([0, 16], dtype=torch.int32)),
+        )
+        assert len(created_events) == ring_size
+        assert created_events[0].ops == ["record", "sync", "record"]
