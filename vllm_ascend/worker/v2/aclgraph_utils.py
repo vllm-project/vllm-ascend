@@ -18,7 +18,7 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -53,6 +53,9 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.flashinfer_qfa_graph import FlashInferQFAGraphPlans
 
 
 def collect_sorted_captured_token_sizes(capture_descs: dict) -> list[int]:
@@ -102,8 +105,27 @@ class AscendGraphManagerMixin:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config, key_fn=key_fn)
 
 
+class _FlashInferQFACaptureState:
+    """Bind fixed QFA buffers after upstream builds the capture inputs."""
+
+    def __init__(self, model_state: ModelState, plans: "FlashInferQFAGraphPlans") -> None:
+        self._model_state = model_state
+        self._plans = plans
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._model_state, name)
+
+    def prepare_attn(self, *args, for_capture: bool = False, **kwargs) -> dict[str, Any]:
+        metadata = self._model_state.prepare_attn(*args, for_capture=for_capture, **kwargs)
+        if for_capture:
+            self._plans.prepare_capture(metadata)
+        return metadata
+
+
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
+
+    _flashinfer_qfa_graph: "FlashInferQFAGraphPlans | None" = None
 
     def __init__(
         self,
@@ -155,6 +177,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
         try:
+            if self._flashinfer_qfa_graph is not None:
+                self._flashinfer_qfa_graph.refresh(desc, attn_metadata)
             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
             has_pending_engram = getattr(self.model_runner.model_state, "has_pending_engram", True)
             if prepare_engram is not None and has_pending_engram:
@@ -250,6 +274,15 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
+        if self.vllm_config.cache_config.cache_dtype == "mxfp4" and self._capture_descs.get(CUDAGraphMode.FULL):
+            from vllm_ascend.attention.flashinfer_qfa import metadata_supports_graph_capture
+            from vllm_ascend.attention.flashinfer_qfa_graph import FlashInferQFAGraphPlans
+
+            self._flashinfer_qfa_graph = FlashInferQFAGraphPlans(
+                self.vllm_config.compilation_config.static_forward_context,
+                metadata_in_graph=metadata_supports_graph_capture(),
+            )
+            model_state = cast(ModelState, _FlashInferQFACaptureState(model_state, self._flashinfer_qfa_graph))
         try:
             with communicator_switch():
                 return super().capture(
@@ -270,6 +303,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self._flashinfer_qfa_graph = None
 
 
 class ModelWithContext(nn.Module):

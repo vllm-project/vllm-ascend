@@ -8,6 +8,7 @@
 #include "utils.h"
 #include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
+#include "attention/mxfp4_fwht_qkv_cube_cache/mxfp4_fwht_qkv_cube_cache_torch_adpt.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -39,6 +40,18 @@
 
 namespace vllm_ascend {
 namespace meta {
+
+std::tuple<at::Tensor, at::Tensor> mxfp4_fwht_qkv_cube_cache_meta(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const c10::optional<at::Tensor>& vScales, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const c10::optional<at::Tensor>& vScaleCache, bool n2tgd, c10::string_view kv_layout,
+    const c10::optional<at::Tensor>&, bool write_v_scale) {
+  mxfp4::check_v_scale_args(vScales, vScaleCache, write_v_scale);
+  mxfp4::parse_cache_layout(kv_layout);
+  return mxfp4::make_qkv_cache_outputs(query, key, n2tgd);
+}
+
+void mxfp4_fwht_simd_out_meta(const at::Tensor&, const at::Tensor&, bool, const at::Tensor&) {}
 const int64_t INT4_NUMS_IN_INT32 = 8;
 constexpr int64_t DSA_SLOT_MAPPING_FLAT = 1;
 constexpr int64_t DSA_SLOT_MAPPING_BLOCK_OFFSET = 2;
@@ -1743,6 +1756,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Add_Rms_Norm_Bias
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
+    ops.impl("mxfp4_fwht_qkv_cube_cache", &vllm_ascend::meta::mxfp4_fwht_qkv_cube_cache_meta);
+    ops.impl("mxfp4_fwht_simd_out", &vllm_ascend::meta::mxfp4_fwht_simd_out_meta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);

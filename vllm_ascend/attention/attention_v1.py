@@ -257,17 +257,16 @@ class AscendMetadata:
     # prefill reshape_and_cache event
     reshape_cache_event: torch.npu.Event = None
 
-    # Per-step scratch for C8-MXFP (QFA) layers. The builder creates one
-    # AscendMetadata per step shared by all attention layers, so the QFA
-    # metadata operator output is computed once per step instead of once
-    # per layer. Key: layout_q_descale -> QFA metadata tensor, because that
-    # layout is what selects the prefill or decode kernel the plan is computed
-    # for. Only used on the eager path -- graph capture bypasses the cache so
-    # the metadata op executes inside the captured region.
+    # Matching MXFP attention layers share length tensors and a QFA schedule.
+    # FlashInfer full graphs bind buffers that the runner refreshes before replay.
     qfa_metadata_cache: dict = field(default_factory=dict)
     # Per-step scratch for the QFA INT8 backend, the same
     # step-cache pattern as qfa_metadata_cache.
     qfa_int8_step_cache: dict = field(default_factory=dict)
+    # One forward's QFA lengths and plans may be shared by cache groups.
+    # Slot-derived indices and caller output buffers remain layer local.
+    qfa_shared_metadata_cache: dict | None = None
+    flashinfer_qfa_out: dict[tuple, tuple[torch.Tensor, torch.Tensor]] | None = None
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
@@ -637,13 +636,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant, is_qfa_int8_kv_quant
+            from vllm_ascend.utils import is_mxfp_kv_quant, is_qfa_int8_kv_quant
 
-            # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
+            # MXFP4, MXFP8, and QFA-INT8 are switched on by --kv-cache-dtype, so
             # they must not be gated by the recipe-derived C8 flag.
             if (
                 not self.enable_c8_quant
-                and not is_c8_mxfp_kv_quant(self.vllm_config)
+                and not is_mxfp_kv_quant(self.vllm_config)
                 and not is_qfa_int8_kv_quant(self.vllm_config)
             ):
                 raise ValueError(

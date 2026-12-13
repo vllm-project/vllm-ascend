@@ -1740,6 +1740,25 @@ def is_hif8_c8_kv_quant(vllm_config: VllmConfig) -> bool:
     return cache_config is not None and cache_config.cache_dtype == HIF8_C8_KV_CACHE_DTYPE
 
 
+def is_mxfp_kv_quant(vllm_config: VllmConfig, kv_cache_spec=None) -> bool:
+    cache_config = getattr(vllm_config, "cache_config", None)
+    dtype = getattr(cache_config, "cache_dtype", None)
+    draft_dtype = getattr(getattr(vllm_config, "speculative_config", None), "kv_cache_dtype", None)
+    if getattr(kv_cache_spec, "is_draft", False):
+        dtype = draft_dtype or dtype
+    elif dtype == "mxfp4" and draft_dtype == "mxfp8" and getattr(kv_cache_spec, "dtype", None) == torch.float8_e4m3fn:
+        # Merged MXFP8 draft specs can lose is_draft but retain the E4M3 payload.
+        dtype = draft_dtype
+    if dtype not in ("mxfp8", "mxfp4"):
+        return False
+    # FullAttentionSpec.merge does not preserve the non-comparing is_draft
+    # tag. The physical dtype still distinguishes a BF16 draft from packed
+    # target storage after planner grouping.
+    spec_dtype = getattr(kv_cache_spec, "dtype", None)
+    packed_dtype = torch.uint8 if dtype == "mxfp4" else torch.float8_e4m3fn
+    return spec_dtype is None or spec_dtype == packed_dtype
+
+
 def refresh_block_size(vllm_config):
     """
     Refresh the block size in cache config.
@@ -1768,6 +1787,17 @@ def refresh_block_size(vllm_config):
     if is_c8_mxfp_kv_quant(vllm_config):
         # Preserve explicit sizes across the generic 128-token override below.
         # The loaded backends resolve the page size before cache planning.
+        return
+
+    if cache_config.cache_dtype == "mxfp4":
+        from vllm_ascend.attention.attention_c4_mxfp import AscendC4MXFPAttentionBackend
+
+        # Each packed scheduler page must contain whole QFA kernel blocks.
+        kernel_size = AscendC4MXFPAttentionBackend.get_supported_kernel_block_sizes()[0]
+        if cache_config.block_size % kernel_size:
+            if getattr(cache_config, "user_specified_block_size", False):
+                raise ValueError(f"MXFP4 requires --block-size to be a multiple of {kernel_size}.")
+            cache_config.block_size = kernel_size
         return
 
     if not scheduler_config or not model_config:

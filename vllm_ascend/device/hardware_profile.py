@@ -129,6 +129,8 @@ class HardwareCapability(Enum):
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
     CROSS_DP_HBM_ENGRAM = auto()
+    # Native Cube QKV rotation, MXFP4 quantization, and paged KV cache writes.
+    MXFP4_QKV_PREPARE = auto()
     # Prepare and reuse the fixed CANN GBSA schedule across supported M3 decode layers.
     # Callers must also check block size, dtype, and uniform query length.
     MINIMAX_M3_GBSA_METADATA_REUSE = auto()
@@ -573,6 +575,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
+                    HardwareCapability.MXFP4_QKV_PREPARE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
