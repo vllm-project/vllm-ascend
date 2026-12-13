@@ -796,6 +796,8 @@ def test_capacity_error_vs_completion_unknown_and_close_veto():
     with pytest.raises(ValueError):
         backend.put_checked(["bad"], [[ptr + 1000]], [[16]])
     assert backend._completion_unknown is False
+    backend.close()
+    assert not native.closed
 
     # Multi-replica -200 -> latches _completion_unknown and vetoes close/unregister/restore!
     backend_multi = _make_backend(native, replica_num=2)
@@ -808,9 +810,11 @@ def test_capacity_error_vs_completion_unknown_and_close_veto():
         backend_multi.restore_kv_caches,
         lambda: backend_multi.unregister_buffer_checked([ptr]),
         backend_multi.close,
+        backend_multi.release_for_recovery,
     ):
         with pytest.raises(TransferCompletionUnknown):
             op()
+    assert not native.closed
 
     # Hung send thread -> drain_with_timeout latches _completion_unknown and close() vetoes unregister!
     hung_native = FakeMooncakeNativeStore()
@@ -1767,6 +1771,7 @@ def _build_glm53_fixture(
     extra_recoverssm_records: bool = False,
     num_speculative_blocks: int = 0,
 ):
+    """Build rank-local MLA, compressed indexer and KDA views from the GLM-5.3 cache plan."""
     from dataclasses import replace
 
     import numpy as np

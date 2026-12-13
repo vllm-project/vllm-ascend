@@ -138,7 +138,12 @@ class Backend(ABC):
 
     def close(self) -> None:
         """Release backend resources after all store operations have stopped."""
-        return None
+        if self._completion_unknown:
+            raise TransferCompletionUnknown("Cannot close the store while transfer completion is unknown.")
+
+    def release_for_recovery(self) -> None:
+        """Release backend resources before an in-place worker recovery."""
+        self.close()
 
     def ensure_initialized(self) -> None:
         """Initialize the store if this backend supports lazy initialization."""

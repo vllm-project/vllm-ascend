@@ -459,11 +459,13 @@ class MooncakeBackend(Backend):
                 f"Mooncake {operation} refused because a prior transfer ended with unknown completion status."
             )
 
-    def close(self) -> None:
+    # Only in-place recovery needs native teardown. Normal shutdown leaves it
+    # to process exit to avoid unmapping fabric memory on an active device.
+    def release_for_recovery(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
         if getattr(self, "_completion_unknown", False):
             raise TransferCompletionUnknown(
-                "Mooncake close refused because a prior transfer ended with unknown completion status."
+                "Mooncake recovery refused because a prior transfer ended with unknown completion status."
             )
         with self._store_init_lock:
             if self.store is not None:
@@ -473,6 +475,8 @@ class MooncakeBackend(Backend):
                 self.store = None
                 self.local_seg = None
                 self._store_initialized = False
+                self._device_regions.clear()
+                self._released_regions.clear()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
