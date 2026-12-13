@@ -315,7 +315,7 @@ python -c "from cann_ops_nn import union_sparse_gen"
 !!! note "PLE host offload on current main"
     With `--engram-config '{"cpu_offload":true}'`, the Ascend PLE backend registers the BF16 embedding table with CANN and uses a Triton lookup to read it directly from host memory. The table requires sufficient host memory, Model Runner V2, and an embedding tensor parallel size equal to the model tensor parallel size (`ETP=TP`). PLE host offload does not require `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`.
 
-    With `dp_shared_memory=true`, eligible ranks on the same host share a table. They need a common IPC namespace and sufficient `/dev/shm` space. Ranks without a local sharing group use private host tables.
+    With `dp_shared_memory=true` (requires `data_parallel_size > 1` or `prefill_context_parallel_size > 1`), eligible ranks on the same host share a table. They need a common IPC namespace and sufficient `/dev/shm` space. Ranks without a local sharing group use private host tables.
 
     If an older image fails with `get_accelerator_view_from_cpu_tensor` unsupported on NPU, use a build that includes [the Ascend PLE host backend](https://github.com/vllm-project/vllm-ascend/pull/21751) and its matching vLLM revision. To keep the tables on the NPU, set both `cpu_offload` and `dp_shared_memory` to `false` and verify that the tables fit in device memory.
 
