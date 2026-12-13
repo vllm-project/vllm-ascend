@@ -376,7 +376,7 @@ def minimax_qknorm_rope_cache(
         key_cache.dtype == torch.float8_e4m3fn,
         index_cache.dtype == torch.float8_e4m3fn,
         query_fp8,
-        materialize_index_key,
+        MATERIALIZE_INDEX_KEY=materialize_index_key,
         FP8_E4M3_MAX=FP8_E4M3_MAX,
         INDEX_INT8=index_scale is not None,
         KV_INT8=k_scale is not None and v_scale is not None,
