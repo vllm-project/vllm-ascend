@@ -34,8 +34,6 @@ class DFlyAclGraphManager(CudaGraphManager):
             decode_request_sizes=decode_request_sizes,
         )
         self.speculator = speculator
-        # Keep target-derived hidden and top-k storage independent of draft outputs.
-        self.pool = torch.npu.graph_pool_handle()
 
     def capture(
         self,

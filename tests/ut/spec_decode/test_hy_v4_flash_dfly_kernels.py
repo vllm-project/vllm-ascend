@@ -7,7 +7,7 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.triton.hy_v4_flash import dfly as draft_ops
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import try_prepare_draft_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import try_prepare_draft_c8_metadata
 from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 pytestmark = pytest.mark.skipif(

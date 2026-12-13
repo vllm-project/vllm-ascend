@@ -17,7 +17,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
     gather_paged_field,
     rounded_add_rms_norm,
 )
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import try_prepare_draft_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import try_prepare_draft_c8_metadata
 
 pytestmark = pytest.mark.skipif(
     not HAS_TRITON or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),

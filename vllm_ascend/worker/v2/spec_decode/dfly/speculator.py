@@ -2,51 +2,36 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import copy
-from typing import Any, NamedTuple, cast
+from types import SimpleNamespace
+from typing import NamedTuple, cast
+from weakref import proxy
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
-from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.common.dfly_inputs import prepare_dfly_inputs
-from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs
-from vllm.triton_utils import HAS_TRITON
+from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs, HYV4DFlyQueryModel, HYV4DFlySpeculator
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft, target_attention_layers
-from vllm_ascend.ops.triton.hy_v4_flash.dfly import ATTENTION_BATCH_CHUNK
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import try_prepare_draft_c8_metadata
+from vllm_ascend.models.hy_v4_flash.dfly import (
+    CHECKPOINT_PREFIX,
+    MODEL_PREFIX,
+    FlashDFlyDraft,
+    FlashDFlyQueryAdapter,
+    target_attention_layers,
+)
+from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import try_prepare_draft_c8_metadata
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
+from .cache_config import prepare_scratch_storage
 
 logger = init_logger_ascend(__name__)
-
-
-def _get_kv_cache_pool_bytes_per_block(vllm_config, kv_cache_groups) -> int | None:
-    """Read the planner's block cost when the upstream builder API exposes it."""
-    try:
-        from vllm.v1.core import kv_cache_planning
-        from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    except ImportError:
-        return None
-
-    get_pool_bytes = getattr(kv_cache_planning, "_pool_bytes_per_block_from_builder", None)
-    if not callable(get_pool_bytes):
-        return None
-    builder = get_kv_cache_config_builder(vllm_config)
-    return get_pool_bytes(builder, vllm_config, kv_cache_groups)
 
 
 def draft_quant_config(config):
@@ -93,11 +78,30 @@ def build_reuse_indices(target_rows, anchor, width, window, active):
     return result.masked_fill(~active[:, None, None], -1)
 
 
-class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator):
+class _C8TargetReuse:
+    """Adapt upstream input preparation to the read-only Ascend C8 metadata."""
+
+    def __init__(self, speculator):
+        self.speculator = cast("AscendFlashDFlySpeculator", proxy(speculator))
+
+    def validate_storage(self):
+        self.speculator._init_attention_buffers()
+
+    def update_indices(self, active, source_rows, anchors, batch):
+        spec = self.speculator
+        spec._c8_metadata = spec._build_attention_state(
+            batch * spec.num_query_per_req, spec._num_target_reqs, spec._target_metadata
+        )
+
+
+class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     can_reuse_target_attn_metadata = False
 
     def __init__(self, vllm_config, device):
-        super().__init__(vllm_config, device)
+        # Upstream __init__ hard-codes CUDA KV dtype/connector validation,
+        # rejecting Ascend's `fp8` name. Keep backend construction local;
+        # propose, query preparation and the sampling loop use upstream methods.
+        DraftModelSpeculator.__init__(self, vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
         self.num_query_per_req = self.num_speculative_steps + 1
         self.offsets = torch.arange(self.num_query_per_req, device=device)
@@ -109,6 +113,12 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         self._draft_vllm_config.parallel_config.enable_expert_parallel = False
         self._draft_vllm_config.parallel_config.is_moe_model = False
         self._init_query_buffers()
+        self.reuse = _C8TargetReuse(self)
+        self._storage_validated = False
+        self._target_metadata = None
+        self._c8_metadata: dict[str, DFlyAttentionMetadata] = {}
+        self._real_num_reqs = None
+        self.query_model = None
 
     def _init_query_buffers(self):
         self.query_capacity = min(self.max_num_reqs, self.max_num_tokens // self.num_query_per_req)
@@ -140,12 +150,16 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         self._draft_vllm_config = config
         self.target, self.index_layers, self.kv_layers = target_attention_layers(target_model, draft.config)
         draft.bind_lm_head(self.target.lm_head)
+        self.query_model = HYV4DFlyQueryModel(
+            FlashDFlyQueryAdapter(draft, self.target), self.draft_tokens, self._sample_step
+        )
         for attn in set(self.index_layers):
             if attn.indexer is None:
                 raise ValueError("DFly target index must be produced by a sparse attention layer")
             attn.topk_snapshot = torch.empty(
                 (self.max_num_tokens, draft.config.target_index_topk), dtype=torch.int64, device=self.device
             )
+        prepare_scratch_storage(self.vllm_config, self.kv_layers, self.device)
         for layer, source in zip(draft.layers, self.kv_layers, strict=True):
             layer.self_attn.bind_target(source)
         logger.info(
@@ -155,96 +169,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             self.num_speculative_steps,
         )
         return draft
-
-    def reserve_kv_cache_memory(self, available_memory, get_groups):
-        """Reserve compact pages, collecting cache groups only when eligible."""
-        sources = set(self.kv_layers)
-        budget, scratch_pages = self._plan_paged_c8_cache(available_memory, get_groups, sources)
-        for source in sources:
-            if hasattr(source, "dfly_c8_scratch_pages"):
-                source.dfly_c8_scratch_pages = scratch_pages
-        return budget
-
-    def _plan_paged_c8_cache(self, available_memory, get_groups, sources):
-        cache_config = self.vllm_config.cache_config
-        # Imported KV bypasses the target write that maintains the compact pages.
-        # Layerwise reuse also requires KV transfer, so it cannot reserve these pages.
-        if self.vllm_config.kv_transfer_config is not None:
-            reason = "KV transfer is enabled. Use local KV to enable direct reads"
-        elif self.vllm_config.attention_config.hisparse_config is not None:
-            reason = "HiSparse uses a separate KV allocator"
-        elif cache_config.cache_dtype != "fp8":
-            reason = f"cache dtype is {cache_config.cache_dtype}. Direct reads require FP8 KV"
-        elif not is_950():
-            reason = "direct reads require Ascend 950"
-        elif not HAS_TRITON or not hasattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm"):
-            reason = "Triton or the QSFA custom operator is unavailable. Check the Ascend runtime build"
-        else:
-            reason = None
-        if reason:
-            logger.info_once("HY4 DFly paged C8 unavailable. %s. Falling back to gathered KV.", reason)
-            return available_memory, 0
-
-        kv_cache_groups = get_groups()
-        layout = cache_config.get_resolved_kv_cache_layout()
-        specs = {name: spec for group in kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
-        if (
-            not sources
-            or not all(source.layer_name in specs for source in sources)
-            or not layout.is_layer_compact
-            or not layout.is_block_compact
-            or not all(getattr(spec, "cache_dtype_str", None) == "hy4_packed" for spec in specs.values())
-            or KVPPConfig.from_vllm_config(self.vllm_config).size != 1
-            or not all(
-                source.kv_storage_width == C8_ROW_BYTES
-                and hasattr(source, "dfly_c8_scratch_pages")
-                and callable(getattr(source, "allocate_dfly_c8_cache", None))
-                and callable(getattr(source, "write_dfly_c8_cache", None))
-                for source in sources
-            )
-        ):
-            logger.info_once(
-                "HY4 DFly paged C8 cannot allocate compact HY4 pages with this KV layout. "
-                "Falling back to gathered KV. Direct reads require packed HY4 KV without KVPP."
-            )
-            return available_memory, 0
-
-        bytes_per_block = _get_kv_cache_pool_bytes_per_block(self.vllm_config, kv_cache_groups)
-        extra_page_bytes = sum(specs[source.layer_name].block_size * source.kv_storage_width for source in sources)
-        if bytes_per_block is None or bytes_per_block <= 0 or extra_page_bytes <= 0:
-            logger.warning_once(
-                "HY4 DFly paged C8 cannot determine the KV page cost. Falling back to gathered KV. "
-                "Check the vLLM KV planner and HY4 cache layout."
-            )
-            return available_memory, 0
-
-        scratch_pages = min(self.query_capacity, ATTENTION_BATCH_CHUNK)
-        if scratch_pages <= 0:
-            logger.info_once("HY4 DFly paged C8 has no draft query capacity. Falling back to gathered KV.")
-            return available_memory, 0
-        scratch_bytes = scratch_pages * extra_page_bytes
-        num_blocks = max(0, (available_memory - scratch_bytes) // (bytes_per_block + extra_page_bytes))
-
-        override = cache_config.num_gpu_blocks_override
-        # Preserve the requested context limit and the planner's reserved null block.
-        required = override if override is not None else 2
-        if override is None and self.vllm_config.model_config.original_max_model_len != -1:
-            required = 1 + sum(group.max_allocated_blocks_per_request(self.vllm_config) for group in kv_cache_groups)
-        if num_blocks < required:
-            logger.warning_once(
-                "HY4 DFly paged C8 can fit %d KV blocks but needs %d. Falling back to gathered KV. "
-                "Increase the KV cache budget or reduce the configured context or block override.",
-                num_blocks,
-                required,
-            )
-            return available_memory, 0
-        budget = available_memory if override is not None else num_blocks * bytes_per_block
-        logger.info_once(
-            "HY4 DFly paged C8 reserved compact KV for %d layers with %d scratch pages per layer.",
-            len(sources),
-            scratch_pages,
-        )
-        return budget, scratch_pages
 
     def set_attn(
         self,
@@ -342,56 +266,21 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             # Follow upstream HYV4 DFly: prepare an all-padding query and its
             # attention state OUTSIDE the graph. Only the query model is captured.
             self._prepare_query(None, 0, batch)
-            metadata = self._query_attention_state(desc, 0, None)
-            return lambda mode: self._run_query_model(desc.num_tokens, metadata, mode)
+            metadata, slots = self._query_attention_state(desc, None)
+            return lambda mode: self._run_query_model(desc.num_tokens, metadata, slots, mode)
 
         manager.capture(create_forward_fn)
 
-    def _prepare_query(self, inputs: DFlyProposeInputs | None, num_reqs: int, padded_batch: int) -> None:
-        buffers = self.input_buffers
-        if inputs is None:
-            # Capture and idle ranks use a masked query block without target rows.
-            inputs = DFlyProposeInputs(
-                buffers.query_start_loc,
-                buffers.positions,
-                self.idx_mapping,
-                self.source_rows,
-                self.source_rows,
-                self.draft_tokens,
-                self.target_hidden_states,
-                self.temperature,
-                self.seeds,
-            )
-        rope = getattr(self.model_state, "rope_state", None)
-        prepare_dfly_inputs(
-            input_ids=buffers.input_ids,
-            positions=buffers.positions,
-            is_padding=buffers.is_padding,
-            query_start_loc=buffers.query_start_loc,
-            seq_lens=buffers.seq_lens,
-            active=self.active_requests,
-            source_rows=self.source_rows,
-            anchors=self.anchors,
-            target_hidden_out=self.target_hidden_states,
-            mrope_positions=self.mrope_positions,
-            draft_idx_mapping=self.idx_mapping,
-            out_temperature=self.temperature,
-            out_seeds=self.seeds,
-            target_query_start_loc=inputs.query_start_loc,
-            target_positions=inputs.positions,
-            idx_mapping=inputs.idx_mapping,
-            num_sampled=inputs.num_sampled,
-            num_rejected=inputs.num_rejected,
-            last_sampled=inputs.last_sampled,
-            target_hidden=inputs.last_hidden_states,
-            mrope_delta=rope.prefill_delta.gpu if rope is not None else None,
-            temperature=inputs.temperature,
-            seeds=inputs.seeds,
-            max_model_len=self.max_model_len_gpu,
-            mask_token_id=self.model.config.mask_token_id,
-            query_width=self.num_query_per_req,
-            num_reqs=num_reqs,
-            padded_batch=padded_batch,
+    def _prepare_query(self, inputs, num_reqs, padded_batch, write_slots=False):
+        # C8 draft queries have no writable target KV slots. The reuse adapter
+        # builds C8/Top-K metadata after upstream has filled accepted query rows.
+        real = getattr(self, "_real_num_reqs", None)
+        self._num_target_reqs = num_reqs if real is None else min(num_reqs, real)
+        super()._prepare_query(
+            self._dummy_propose_inputs() if inputs is None else inputs,
+            self._num_target_reqs,
+            padded_batch,
+            write_slots=False,
         )
 
     def _init_attention_buffers(self):
@@ -416,7 +305,10 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             for _ in self.kv_layers
         )
 
-    def _query_attention_state(self, desc, num_reqs, target_metadata):
+    def _query_attention_state(self, desc, seq_lens_cpu_upper_bound):
+        return self._c8_metadata, None
+
+    def _build_attention_state(self, count, num_reqs, target_metadata):
         """Update persistent C8 metadata before either eager execution or replay.
 
         Unlike upstream MLA, DFlyAttention gathers history and concatenates
@@ -425,8 +317,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         are computed from these indices, not by a captured host max_seq_len.
         """
         self._init_attention_buffers()
-        batch = desc.num_tokens // self.num_query_per_req
-        positions = self.input_buffers.positions[: desc.num_tokens].view(batch, self.num_query_per_req)
+        batch = count // self.num_query_per_req
+        positions = self.input_buffers.positions[:count].view(batch, self.num_query_per_req)
         metadata = {}
         for layer, index, source, table, indices in zip(
             self.model.layers,
@@ -481,57 +373,31 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
             )
             indices[:num_reqs].copy_(selected)
 
-    def _run_query_model(self, count, metadata, cg_mode):
-        batch = count // self.num_query_per_req
-        ids = self.input_buffers.input_ids[:count].view(batch, self.num_query_per_req)
-        positions = (
-            self.input_buffers.positions[:count] if self.mrope_positions is None else self.mrope_positions[:, :count]
-        )
+    def _run_query_model(self, count, metadata, slots, cg_mode):
         saved_pad_size = getattr(self, "_lmhead_pad_size", None)
-        self._lmhead_pad_size = batch
+        self._lmhead_pad_size = count // self.num_query_per_req
         try:
             for layer in self.model.layers:
                 layer.self_attn.context = metadata[layer.self_attn.layer_name]
-            # C8 metadata is passed explicitly to DFlyAttention.context. It is
-            # not metadata for the generic Ascend attention backend.
-            with set_forward_context(
-                None,
-                self._draft_vllm_config,
-                num_tokens=count,
-                cudagraph_runtime_mode=cg_mode,
-                is_padding=self.input_buffers.is_padding[:count],
-            ):
-                self._draft_tokens(
-                    ids,
-                    positions,
-                    self.target_hidden_states[:batch],
-                    self.active_requests[:batch],
-                    self.draft_tokens[:batch],
-                )
+            # C8 metadata belongs to these layers, not the generic backend.
+            super()._run_query_model(count, None, None, cg_mode)
         finally:
             self._lmhead_pad_size = saved_pad_size
             for layer in self.model.layers:
                 layer.self_attn.context = None
 
-    def _draft_tokens(self, ids, positions, target_hidden, active, result):
-        embeddings = self.target.embed_input_ids(ids.flatten())
-        anchor_embeddings = embeddings[:: self.num_query_per_req]
-        anchor_embeddings.copy_(self.model.mtp_fusion(anchor_embeddings, target_hidden))
-        hidden = self.model(embeddings, positions).view(ids.shape[0], self.num_query_per_req, -1)
-        previous = ids[:, 0].contiguous()
-        for step in range(self.num_speculative_steps):
-            corrected = self.model.hidden_correction(hidden[:, step + 1], self.target.embed_input_ids(previous))
-            previous = self.sample_draft(
-                corrected,
-                self.anchors[: ids.shape[0]] + step,
-                self.idx_mapping[: ids.shape[0]],
-                self.temperature,
-                self.seeds,
-                self._step_cols[step],
-                self.draft_logits,
-                spec_step_idx=step,
-            )
-            result[:, step] = previous.masked_fill(~active, -1)
+    def _sample_step(self, step, hidden):
+        batch = hidden.shape[0]
+        return self.sample_draft(
+            hidden,
+            self.anchors[:batch] + step,
+            self.idx_mapping[:batch],
+            self.temperature,
+            self.seeds,
+            self._step_cols[step],
+            self.draft_logits,
+            spec_step_idx=step,
+        )
 
     def propose(
         self,
@@ -556,67 +422,89 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, DraftModelSpeculator
         batch = input_batch.num_reqs
         result = self.draft_tokens[:batch]
         sync_vocab = self._requires_dp_vocab_sync()
-        num_reqs = batch
-        padded_batch = batch
-        if sync_vocab:
-            # The target agreement carries the largest REAL request count,
-            # even for mixed prefill/decode batches. Its token count describes
-            # the target and cannot be reused for the DFly query block.
-            if dp_sync_state is not None and dp_sync_state.skip_drafts:
-                return result.fill_(-1)
-            padded_batch = self.query_capacity if dp_sync_state is None else dp_sync_state.num_reqs
-            # Idle dummy batches can be larger than the real DP request bound.
-            # They must join the same collectives without reading target data.
-            if dummy_run or num_speculative_tokens == 0:
-                num_reqs = 0
-        count = padded_batch * self.num_query_per_req
-        if padded_batch > self.query_capacity:
-            raise ValueError("DFly query block exceeds max_num_batched_tokens")
-        if padded_batch == 0 or (not sync_vocab and num_speculative_tokens == 0):
+        if not sync_vocab and (batch == 0 or num_speculative_tokens == 0):
             return result.fill_(-1)
-        if dummy_run:
-            # Memory profiling precedes KV allocation; keep its no-cache path.
-            if is_profile:
-                positions = self.offsets.repeat(padded_batch)
-                embeddings = self.target.embed_input_ids(positions)
-                target_config = self.vllm_config.model_config
-                if target_config.uses_mrope:
-                    positions = positions.expand(target_config.mrope_num_dims, count)
-                self.model(embeddings, positions)
-            if is_profile or not sync_vocab:
+        if dummy_run and is_profile:
+            # The target has no KV allocation during memory profiling.
+            if sync_vocab and dp_sync_state is not None and dp_sync_state.skip_drafts:
                 return result.fill_(-1)
-
-        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, count, padded_batch)
+            profile_batch = (
+                self.query_capacity
+                if sync_vocab and dp_sync_state is None
+                else (dp_sync_state.num_reqs if sync_vocab else min(batch, self.query_capacity))
+            )
+            count = profile_batch * self.num_query_per_req
+            if count == 0:
+                return result.fill_(-1)
+            positions = self.offsets.repeat(count // self.num_query_per_req)
+            if self.vllm_config.model_config.uses_mrope:
+                positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, count)
+            self.model(self.target.embed_input_ids(positions[0] if positions.ndim == 2 else positions), positions)
+            return result.fill_(-1)
+        if dummy_run and not sync_vocab:
+            return result.fill_(-1)
+        self._target_metadata = attn_metadata
+        self._real_num_reqs = batch
         manager = self.cudagraph_manager
-        if manager is not None and (not sync_vocab or dp_sync_state is not None):
-            # Every vocab-TP participant must replay the same bucket, including
-            # idle ranks. The target agreement provides their common bound.
-            desc = manager.dispatch(padded_batch, count, self.num_query_per_req, 0)
-        padded_batch = desc.num_tokens // self.num_query_per_req
-        inputs = (
-            DFlyProposeInputs(
-                input_batch.query_start_loc,
-                input_batch.positions,
-                input_batch.idx_mapping,
+        try:
+            if sync_vocab:
+                if dp_sync_state is not None and dp_sync_state.skip_drafts:
+                    return result.fill_(-1)
+                padded = self.query_capacity if dp_sync_state is None else dp_sync_state.num_reqs
+                if padded > self.query_capacity:
+                    raise ValueError("DFly query block exceeds max_num_batched_tokens")
+                self._real_num_reqs = 0 if dummy_run or num_speculative_tokens == 0 else batch
+                inputs = (
+                    self._dummy_propose_inputs()
+                    if not self._real_num_reqs
+                    else DFlyProposeInputs(
+                        input_batch.query_start_loc,
+                        input_batch.positions,
+                        input_batch.idx_mapping,
+                        num_sampled,
+                        num_rejected,
+                        last_sampled,
+                        last_hidden_states,
+                        temperature,
+                        seeds,
+                    )
+                )
+                input_batch = SimpleNamespace(
+                    num_reqs=padded,
+                    query_start_loc=inputs.query_start_loc,
+                    positions=inputs.positions,
+                    idx_mapping=inputs.idx_mapping,
+                    seq_lens_cpu_upper_bound=torch.zeros(padded, dtype=torch.int32),
+                )
+                num_sampled, num_rejected, last_sampled = inputs.num_sampled, inputs.num_rejected, inputs.last_sampled
+                last_hidden_states, temperature, seeds = inputs.last_hidden_states, inputs.temperature, inputs.seeds
+                dummy_run, num_speculative_tokens = False, None
+                if dp_sync_state is None:
+                    self.cudagraph_manager = None
+            if batch > self.query_capacity and not sync_vocab:
+                raise ValueError("DFly query block exceeds max_num_batched_tokens")
+            super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
                 num_sampled,
                 num_rejected,
                 last_sampled,
-                last_hidden_states,
+                next_prefill_tokens,
                 temperature,
                 seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=False,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
             )
-            if num_reqs
-            else None
-        )
-        self._prepare_query(inputs, num_reqs, padded_batch)
-        metadata = self._query_attention_state(desc, num_reqs, attn_metadata)
-        if desc.cg_mode == CUDAGraphMode.FULL:
-            cast(Any, manager).run_fullgraph(desc)
-            logger.info_once("FULL ACLGraph replay is active for HYV4 Flash DFly draft (%d requests).", padded_batch)
-        else:
-            self._run_query_model(desc.num_tokens, metadata, desc.cg_mode)
-        if sync_vocab and num_reqs == 0:
-            # Dummy target batches may exceed the draft span. Clear their whole
-            # result view as well as the inactive rows produced by the model.
-            result.fill_(-1)
-        return result
+            if sync_vocab and self._real_num_reqs == 0:
+                result.fill_(-1)
+            return result
+        finally:
+            self.cudagraph_manager = manager
+            self._real_num_reqs = None
