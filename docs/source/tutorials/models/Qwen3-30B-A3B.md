@@ -20,149 +20,106 @@ Please refer to the [Feature Guide](../../user_guide/feature_guide/index.md) for
 
 The following model variants are available. It is recommended to download the model weight to a shared directory accessible to all nodes.
 
-| Model                | Hardware Requirement                                                                             | Download                                                                 |
-| -------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
-| Qwen3-30B-A3B (BF16) | Atlas 800I A3 (64G, 1\~2 cards)<br>Atlas 800I A2 (64G, 2\~4 cards) | [Download](https://www.modelscope.cn/models/Qwen/Qwen3-30B-A3B)          |
-| Qwen3-30B-A3B-W8A8   | Atlas 800I A3 (64G, 1\~2 cards)<br>Atlas 800I A2 (64G, 2\~4 cards)                               | [Download](https://www.modelscope.cn/models/Eco-Tech/Qwen3-30B-A3B-w8a8) |
-| Eagle3 Draft Model   | NA                                                                                               | [Download](https://huggingface.co/AngelSlim/Qwen3-a3B_eagle3)            |
+| Model                | Hardware Requirement                                                 | Download                                                                 |
+| -------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Qwen3-30B-A3B (BF16) | Atlas 800I A3 (64GB, 1\~2 cards)<br>Atlas 800I A2 (64GB, 2\~4 cards) | [Hugging Face](https://huggingface.co/Qwen/Qwen3-30B-A3B) \| [ModelScope](https://www.modelscope.cn/models/Qwen/Qwen3-30B-A3B) |
+| Qwen3-30B-A3B-W8A8   | Atlas 800I A3 (64GB, 1\~2 cards)<br>Atlas 800I A2 (64GB, 2\~4 cards) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen3-30B-A3B-w8a8) |
+| Eagle3 Draft Model   | NA                                                                   | [Hugging Face](https://huggingface.co/AngelSlim/Qwen3-a3B_eagle3) |
+
+> The Qwen3-30B-A3B-W8A8 weight is currently published on ModelScope only, and the Eagle3 draft model on Hugging Face only, so no mirror link is provided for these two rows.
+>
+> **Path description**: Download the model weights to a directory of your choice and record it. In the deployment commands below, `your_model_path` and `your_eagle3_model_path` are placeholders: replace them with the directories recorded here.
+
+**Quantized Versions for Atlas 300I Duo:**
+
+| Model | Quantization | Hardware Requirement | Download |
+|-------|-------------|---------------------|----------|
+| Qwen3-30B-A3B-w8a8-QuaRot-310  | W8A8 | Atlas 300I Duo (TP2) | [Download](https://www.modelscope.cn/models/Eco-Tech/Qwen3-30B-A3B-w8a8-QuaRot-310) |
 
 These are the recommended numbers of cards, which can be adjusted according to the actual situation.
 
 If the W8A8 quantized weights are not available for direct download, you can obtain them by quantizing the BF16 model using **msmodelslim**. Refer to the [Quantization Guide](../../user_guide/feature_guide/quantization.md) for details. All model paths in this document should be adjusted to your actual local paths.
 
-:::{note}
-Qwen3-30B-A3B-W8A8 adopts a hybrid quantization strategy (ordered by model structure):
+!!! note
 
-- **Embedding layer**: BF16 (no quantization)
-- **Q/K normalization** (q_norm, k_norm): BF16
-- **Attention projections** (q/k/v/o_proj): Static W8A8 with pre-computed per-tensor scales
-- **MoE routing gate** (mlp.gate): BF16
-- **MoE expert projections** (gate/up/down_proj): Dynamic W8A8 where input scales are computed on-the-fly during inference
-:::
+    Qwen3-30B-A3B-W8A8 adopts a hybrid quantization strategy (ordered by model structure):
+
+    - **Embedding layer**: BF16 (no quantization)
+    - **Q/K normalization** (q_norm, k_norm): BF16
+    - **Attention projections** (q/k/v/o_proj): Static W8A8 with pre-computed per-tensor scales
+    - **MoE routing gate** (mlp.gate): BF16
+    - **MoE expert projections** (gate/up/down_proj): Dynamic W8A8 where input scales are computed on-the-fly during inference
 
 ## 4 Installation
 
 ### 4.1 Docker Image Installation
 
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 You can use the official all-in-one Docker image for Qwen3 MoE models.
 
-:::::{tab-set}
-:sync-group: hardware
+=== "A3 series"
 
-::::{tab-item} Atlas 800I A3
-:sync: a3
+    **Docker Run:**
 
-**Docker Pull:**
+    ```bash
 
-```{code-block} bash
-   :substitutions:
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
 
-docker pull quay.io/ascend/vllm-ascend:|vllm_ascend_version|-a3
-```
+    docker run \
+        -e ASCEND_VISIBLE_DEVICES=0-15 \
+        --name vllm-ascend-env \
+        --ipc host \
+        --net host \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -it -d $IMAGE bash
+    ```
 
-**Docker Run:**
+    !!! note
 
-```{code-block} bash
-   :substitutions:
+        A3 has 8 NPUs with a dual-die design, so `ASCEND_VISIBLE_DEVICES=0-15` selects all 16 DIE devices.
+        If you are on a shared machine, select only the devices you need, for example `ASCEND_VISIBLE_DEVICES=0-7` for NPU 0-3.
 
-export IMAGE=quay.io/ascend/vllm-ascend:|vllm_ascend_version|-a3
+=== "A2 series"
 
-docker run \
-    --name vllm-ascend-env \
-    --shm-size=128g \
-    --net=host \
-    --privileged=true \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci8 \
-    --device /dev/davinci9 \
-    --device /dev/davinci10 \
-    --device /dev/davinci11 \
-    --device /dev/davinci12 \
-    --device /dev/davinci13 \
-    --device /dev/davinci14 \
-    --device /dev/davinci15 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
-    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /usr/local/dcmi:/usr/local/dcmi \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
-    -v /usr/local/sbin:/usr/local/sbin \
-    -v /home:/home \
-    -v /data:/data \
-    -v /tmp:/tmp \
-    -v /mnt:/mnt \
-    -v /usr/share/zoneinfo/Asia/Shanghai:/etc/localtime \
-    -v /root:/host_root \
-    -it -d $IMAGE bash
-```
+    **Docker Run:**
 
-:::{note}
-A3 has 8 NPUs with dual-die design (16 chips total: `/dev/davinci[0-15]`).
-If you are on a shared machine, map only the chips you need (e.g., `/dev/davinci[0-7]` for NPU 0-3).
-:::
+    ```bash
 
-::::
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 
-::::{tab-item} Atlas 800I A2
-:sync: a2
+    docker run \
+        -e ASCEND_VISIBLE_DEVICES=0-7 \
+        --name vllm-ascend-env \
+        --ipc host \
+        --net host \
+        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+        -v /usr/local/sbin:/usr/local/sbin \
+        -it -d $IMAGE bash
+    ```
+=== "Atlas 300I Duo"
 
-**Docker Pull:**
+    **Docker Run:**
 
-```{code-block} bash
-   :substitutions:
+    ```bash
 
-docker pull quay.io/ascend/vllm-ascend:|vllm_ascend_version|
-```
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-310p
 
-**Docker Run:**
+    docker run --rm \
+        -e ASCEND_VISIBLE_DEVICES=0 \
+        --name vllm-ascend \
+        --shm-size=1g \
+        --net=host \
+        -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+        -v /root/.cache:/root/.cache \
+        -it $IMAGE bash
+    ```
 
-```{code-block} bash
-   :substitutions:
-
-export IMAGE=quay.io/ascend/vllm-ascend:|vllm_ascend_version|
-
-docker run \
-    --name vllm-ascend-env \
-    --shm-size=128g \
-    --net=host \
-    --privileged=true \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
-    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /usr/local/dcmi:/usr/local/dcmi \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
-    -v /usr/local/sbin:/usr/local/sbin \
-    -v /home:/home \
-    -v /data:/data \
-    -v /tmp:/tmp \
-    -v /mnt:/mnt \
-    -v /usr/share/zoneinfo/Asia/Shanghai:/etc/localtime \
-    -v /root:/host_root \
-    -it -d $IMAGE bash
-```
-
-::::
-
-:::::
+!!! tip
+    The mounts above are the minimum required for NPU driver access. Add additional `-v` mounts (e.g., model weight paths, datasets) as needed for your environment.
 
 The default workdir is `/workspace`. vLLM and vLLM-Ascend are installed as Python packages in site-packages.
 
@@ -171,7 +128,8 @@ The default workdir is `/workspace`. vLLM and vLLM-Ascend are installed as Pytho
 After starting the container, run the following command to verify the installation:
 
 ```bash
-docker ps | grep vllm-ascend-env
+# The A3/A2 tabs name the container vllm-ascend-env; the Atlas 300I Duo tab names it vllm-ascend.
+docker ps | grep vllm-ascend
 ```
 
 Expected result: The container is listed with status `Up`. You can also verify the vllm-ascend version inside the container:
@@ -188,19 +146,27 @@ If you prefer not to use the Docker image, you can build from source. Install vL
 
 1. Clone and install vLLM:
 
-   ```bash
-   git clone https://github.com/vllm-project/vllm.git
-   cd vllm
-   pip install -e .
-   ```
+    ```bash
+    git clone https://github.com/vllm-project/vllm.git
+    cd vllm
+    pip install -e .
+    ```
 
 2. Clone and install the vLLM-Ascend repository:
 
-   ```bash
-   git clone https://github.com/vllm-project/vllm-ascend.git
-   cd vllm-ascend
-   pip install -e .
-   ```
+    ```bash
+    git clone https://github.com/vllm-project/vllm-ascend.git
+    cd vllm-ascend
+    pip install -e .
+    ```
+
+!!! note
+
+    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM-Ascend on Atlas 300I Duo:
+
+    ```bash
+    pip uninstall -y triton-ascend triton
+    ```
 
 **Installation Verification:**
 
@@ -210,13 +176,13 @@ pip show vllm vllm-ascend
 
 Expected result: The version information for both packages is displayed, confirming a successful installation.
 
-:::{note}
-If deploying a multi-node environment, set up the environment on each node.
-:::
+!!! note
 
-For more details, please refer to the [Installation Guide](../../installation.md).
+    If deploying a multi-node environment, set up the environment on each node.
 
-## 5 Online Service Deployment
+For more details, please refer to the [Installation Guide](../../getting_started/installation.md).
+
+## 5 Online Service Deployment {: #5-online-service-deployment }
 
 ### 5.1 Single-Node Online Deployment
 
@@ -224,55 +190,93 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 
 > The following command is an example configuration. Adjust the parameters based on your actual scenario.
 
-**Atlas 800I A2/A3:**
+=== "Atlas 800I A2/A3"
 
-```bash
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export HCCL_OP_EXPANSION_MODE="AIV"  # not needed on A2
-export HCCL_BUFFSIZE=1024
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=1
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    ```bash
+    export HCCL_BUFFSIZE=1024
+    export HCCL_OP_EXPANSION_MODE="AIV"  # not needed on A2
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-vllm serve your_model_path \
-    --served-model-name qwen3 \
-    --trust-remote-code \
-    --max-num-seqs 100 \
-    --max-model-len 40960 \
-    --max-num-batched-tokens 16384 \
-    --tensor-parallel-size 4 \
-    --enable-expert-parallel \
-    --quantization ascend \
-    --distributed_executor_backend "mp" \
-    --no-enable-prefix-caching \
-    --async-scheduling \
-    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-    --additional-config '{"enable_flashcomm1": true, "weight_nz_mode": 2}' \
-    --gpu-memory-utilization 0.95 \
-    --port 8000 \
-    --speculative-config '{"method": "eagle3", "model": "your_eagle3_model_path", "draft_tensor_parallel_size": 1, "num_speculative_tokens": 3}'
-```
+    # Ensure the model path matches the directory recorded during download
+    vllm serve your_model_path \
+        --served-model-name qwen3 \
+        --trust-remote-code \
+        --max-num-seqs 100 \
+        --max-model-len 40960 \
+        --max-num-batched-tokens 16384 \
+        --tensor-parallel-size 4 \
+        --enable-expert-parallel \
+        --quantization ascend \
+        --distributed-executor-backend "mp" \
+        --no-enable-prefix-caching \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+        --additional-config '{"weight_nz_mode": 2}' \
+        --gpu-memory-utilization 0.95 \
+        --port 8000 \
+        --speculative-config '{"method": "eagle3", "model": "your_eagle3_model_path", "num_speculative_tokens": 3}'
+    ```
 
-:::{note}
+=== "Atlas 300I Duo"
 
-- `ASCEND_RT_VISIBLE_DEVICES`: must be set to the NPU chip IDs allocated to your environment (e.g., `0,1,2,3` for 4 chips).
-- `--port`: adjust to avoid conflicts with other services running on the same machine.
-- `--no-enable-prefix-caching`: disabled by default as prefix caching effectiveness for this model on Ascend NPUs has not been fully characterized. You can try enabling it to evaluate the cache hit rate for your workload.
-- `--quantization ascend`: required for W8A8 quantized models. Remove this parameter when using BF16 weights.
+    ```bash
+    export VLLM_USE_MODELSCOPE=True
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
 
-:::
+    # Ensure the model path matches the directory recorded during download
+    vllm serve your_model_path  \
+        --host 127.0.0.1 \
+        --port 8000 \
+        --tensor-parallel-size 2 \
+        --max-num-seqs 32 \
+        --served-model-name qwen3 \
+        --dtype float16 \
+        --quantization ascend \
+        --max-model-len 16384 \
+        --additional-config '{"ascend_compilation_config": {"fuse_norm_quant": false,"enable_npugraph_ex":false}}' \
+        --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,32]}' \
+        --no-enable-prefix-caching
+    ```
 
-:::{tip}
-For parameter details, refer to:
+    **Key parameters:**
 
-- [vLLM CLI documentation](https://docs.vllm.ai/en/stable/cli/) — standard serve parameters (`--host`, `--port`, `--max-model-len`, etc.)
-- [Environment Variables](../../user_guide/configuration/env_vars.md) — Ascend-specific environment variables (`HCCL_*`, etc.)
-- [Additional Configuration](../../user_guide/configuration/additional_config.md) — `--additional-config` format and options
-:::
+    - `--tensor-parallel-size 2` maps the model across two Atlas inference devices. Adjust it together with `ASCEND_RT_VISIBLE_DEVICES` according to the available devices and memory.
+    - `--dtype float16` is used for Atlas 300I Duo to match the Atlas inference execution path.
+    - `--max-model-len 16384` is intentionally conservative. On Atlas 300I Duo, large context lengths allocate large attention masks, so do not rely on automatic max-model-len detection.
+    - `--max-num-seqs 32` limits concurrent active requests to reduce KV cache and graph capture pressure on Atlas 300I Duo.
+    - `--gpu-memory-utilization` controls KV cache capacity. Reduce it if startup or runtime requests report OOM.
+    - `--additional-config '{"ascend_compilation_config": {"fuse_norm_quant": false, "enable_npugraph_ex": false}}'` disables norm-quant fusion and the `npugraph_ex` graph path, which are not used on the Atlas 300I Duo serving path.
+    - `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,32]}'` enables decode ACLGraph replay and explicitly limits capture sizes to the two batch sizes used by the Atlas 300I Duo example.
+    - `--no-enable-prefix-caching` is the default recommendation for this Atlas 300I Duo example to reduce memory pressure.
+    - `--quantization ascend` enables Ascend quantization for the W8A8 model. Remove this option when deploying the BF16 model.
+    - To enable MTP speculative decoding, use `--speculative-config '{"method": "mtp", "num_speculative_tokens": 1}'`. We recommend setting `num_speculative_tokens` to 1.
+
+!!! note
+
+    - `ASCEND_RT_VISIBLE_DEVICES`: must be set to the NPU chip IDs allocated to your environment (e.g., `0,1,2,3` for 4 chips).
+    - `--port`: adjust to avoid conflicts with other services running on the same machine.
+    - `--no-enable-prefix-caching`: disabled by default as prefix caching effectiveness for this model on Ascend NPUs has not been fully characterized. You can try enabling it to evaluate the cache hit rate for your workload.
+    - `--quantization ascend`: required for W8A8 quantized models. Remove this parameter when using BF16 weights.
+
+!!! tip
+
+    For parameter details, refer to:
+
+    - [vLLM CLI documentation](https://docs.vllm.ai/en/stable/cli/) — standard serve parameters (`--host`, `--port`, `--max-model-len`, etc.)
+    - [Environment Variables](../../user_guide/configuration/env_vars.md) — Ascend-specific environment variables (`HCCL_*`, etc.)
+    - [Additional Configuration](../../user_guide/configuration/additional_config.md) — `--additional-config` format and options
 
 **Service Verification:**
 
-After the service is started, verify it is running by sending a prompt. Refer to [Section 6](#6-functional-verification) for a usage example.
+After the service is started, check the health endpoint:
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+Expected result: HTTP 200 with an empty body. A request to `http://127.0.0.1:8000/v1/models` should return the served model name `qwen3`. For an end-to-end chat request, refer to [Section 6](#6-functional-verification).
+
+For troubleshooting, refer to [Section 10 FAQ](#10-faq) and the [Public FAQs](../../faqs.md).
 
 ## 6 Functional Verification
 
@@ -295,25 +299,25 @@ curl http://localhost:8000/v1/chat/completions \
     }'
 ```
 
-:::{note}
-Adjust the following fields based on your deployment:
+!!! note
 
-- **URL** (`http://localhost:8000`): Replace `localhost` and `8000` with your server IP and the `--port` value from the `vllm serve` command.
-- **`model`**: Must match the `--served-model-name` value from the `vllm serve` command (e.g., `qwen3`).
-:::
+    Adjust the following fields based on your deployment:
+
+    - **URL** (`http://localhost:8000`): Replace `localhost` and `8000` with your server IP and the `--port` value from the `vllm serve` command.
+    - **`model`**: Must match the `--served-model-name` value from the `vllm serve` command (e.g., `qwen3`).
 
 Expected result: HTTP 200 with a JSON response containing the `choices` field with generated text.
 
 ## 7 Accuracy Evaluation
 
-### Using AISBench
+### 7.1 Using AISBench
 
 For setup details, including installation, dataset download, and configuration, please refer to [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md).
 
 The following is an example configuration for the accuracy evaluation config file, demonstrated using the GSM8K dataset:
 
 ```python
-# Example configuration: benchmarks/ais_bench/benchmark/configs/models/vllm_api/vllm_api_general_chat.py
+# Example configuration: benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_general_chat.py
 from ais_bench.benchmark.models import VLLMCustomAPIChat
 
 models = [
@@ -358,13 +362,13 @@ The following table lists the `--datasets` parameter for each evaluation dataset
 
 For dataset preparation, please refer to the [AISBench Datasets Guide](https://github.com/AISBench/benchmark/blob/master/docs/source_zh_cn/get_started/datasets.md).
 
-:::{note}
-vLLM-Ascend also supports the following evaluation tools:
+!!! note
 
-- [lm_eval](../../developer_guide/evaluation/using_lm_eval.md)
-- [OpenCompass](../../developer_guide/evaluation/using_opencompass.md)
-- [EvalScope](../../developer_guide/evaluation/using_evalscope.md)
-:::
+    vLLM-Ascend also supports the following evaluation tools:
+
+    - [lm_eval](../../developer_guide/evaluation/using_lm_eval.md)
+    - [OpenCompass](../../developer_guide/evaluation/using_opencompass.md)
+    - [EvalScope](../../developer_guide/evaluation/using_evalscope.md)
 
 **Accuracy Results (Atlas 800I A3, vLLM-Ascend v0.22.1rc, W8A8):**
 
@@ -377,7 +381,7 @@ vLLM-Ascend also supports the following evaluation tools:
 
 ## 8 Performance Evaluation
 
-### Using AISBench
+### 8.1 Using AISBench
 
 For setup details, please refer to [Using AISBench for performance evaluation](../../developer_guide/evaluation/using_ais_bench.md#execute-performance-evaluation).
 
@@ -413,34 +417,24 @@ models = [
 
 > Key differences from the accuracy config: `stream=True`, `ignore_eos=True` (ensures output reaches `max_out_len` for consistent TPOT measurement), and `batch_size` controls concurrency.
 
-Then, configure the synthetic dataset distribution (`ais_bench/datasets/synthetic/synthetic_config.py`). Adjust the configuration based on your actual scenario. Note that random synthetic data is not suitable for benchmarking scenarios where prefix caching is enabled, as random inputs produce zero cache hit rate.
-
-```python
-synthetic_config = {
-    "Type": "string",
-    "RequestCount": 200,
-    "StringConfig": {
-        "Input": {
-            "Method": "uniform",
-            "Params": {"MinValue": 3500, "MaxValue": 3500}
-        },
-        "Output": {
-            "Method": "uniform",
-            "Params": {"MinValue": 1500, "MaxValue": 1500}
-        }
-    }
-}
-```
-
-Then run the performance evaluation:
+Then run the performance evaluation using the GSM8K dataset as an example. The GSM8K perf dataset sends real prompts, so record the request lengths together with the result when you compare runs.
 
 ```shell
-ais_bench --models vllm_api_stream_chat --datasets synthetic_gen --mode perf --debug
+ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf --debug --summarizer default_perf --mode perf
 ```
 
-> The `--models` value should match the `abbr` in your model config file. Use `--num-prompts` to limit the number of test requests.
+**Expected result:**
 
-### Using vLLM Benchmark
+AISBench prints one line per finished request and then a summary table. Check the following fields; the exact values depend on hardware, concurrency, and input/output lengths:
+
+- `Request throughput (req/s)`: completed requests per second.
+- `Output token throughput (tok/s)`: generated tokens per second.
+- `Mean TTFT (ms)` / `P99 TTFT (ms)`: time to first token, average and 99th percentile.
+- `Mean TPOT (ms)` / `P99 TPOT (ms)`: time per output token, average and 99th percentile.
+
+The detailed results are written under `outputs/` (or the directory given by `--work-dir`), including the per-request CSV and the summary JSON.
+
+### 8.2 Using vLLM Benchmark
 
 Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
@@ -452,7 +446,7 @@ vllm bench serve \
     --served-model-name qwen3 \
     --port 8000 \
     --dataset-name random \
-    --random-input 200 \
+    --random-input-len 200 \
     --random-output-len 2048 \
     --num-prompts 200 \
     --request-rate 1 \
@@ -461,6 +455,8 @@ vllm bench serve \
 ```
 
 ## 9 Performance Tuning
+
+Please refer to the [vLLM Serve](https://docs.vllm.ai/en/stable/cli/serve/), [vLLM Features](https://docs.vllm.ai/en/stable/features) and [vLLM Ascend Feature Matrix](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/support_matrix/feature_matrix.html) for key parameter descriptions.
 
 ### 9.1 Recommended Configurations
 
@@ -484,16 +480,14 @@ vllm bench serve \
 | Low Latency     | 2 (A3) | 4   | 37364         | 100          | Off       | On  | -            |
 | Long Context    | 2 (A3) | 4   | 131072        | 14           | Off       | On  | YaRN         |
 
-> For detailed parameter descriptions, please refer to the deployment examples in Section 5.
+> For detailed parameter descriptions, please refer to the deployment examples in [Section 5.1](#51-single-node-online-deployment).
 
 **Low Latency Configuration:**
 
 ```shell
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1024
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=1
+export HCCL_OP_EXPANSION_MODE="AIV"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
@@ -504,33 +498,30 @@ vllm serve your_model_path \
     --max-num-batched-tokens 16384 \
     --tensor-parallel-size 4 \
     --enable-expert-parallel \
-    --distributed_executor_backend "mp" \
+    --distributed-executor-backend "mp" \
     --no-enable-prefix-caching \
-    --async-scheduling \
     --quantization ascend \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-    --additional-config '{"enable_flashcomm1": true, "weight_nz_mode": 2}' \
+    --additional-config '{"weight_nz_mode": 2}' \
     --gpu-memory-utilization 0.95 \
     --port 8000 \
     --speculative-config '{"method": "eagle3","model": "your_eagle3_model_path", "num_speculative_tokens": 3}'
 ```
 
-:::{tip}
-Example AISBench settings for this configuration:
+!!! tip
 
-- `request_rate`: 0
-- `batch_size`: 32
-- Input/Output length: 2048/2048 or 3500/1500
-:::
+    Example AISBench settings for this configuration:
+
+    - `request_rate`: 0
+    - `batch_size`: 32
+    - Input/Output length: 2048/2048 or 3500/1500
 
 **High Throughput Configuration:**
 
 ```shell
-export ASCEND_RT_VISIBLE_DEVICES=0
-export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1024
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=1
+export HCCL_OP_EXPANSION_MODE="AIV"
+export ASCEND_RT_VISIBLE_DEVICES=0
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
@@ -540,9 +531,8 @@ vllm serve your_model_path \
     --max-model-len 37364 \
     --max-num-batched-tokens 16384 \
     --tensor-parallel-size 1 \
-    --distributed_executor_backend "mp" \
+    --distributed-executor-backend "mp" \
     --no-enable-prefix-caching \
-    --async-scheduling \
     --quantization ascend \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --additional-config '{"weight_nz_mode": 2}' \
@@ -551,22 +541,20 @@ vllm serve your_model_path \
     --speculative-config '{"method": "eagle3","model": "your_eagle3_model_path", "num_speculative_tokens": 3}'
 ```
 
-:::{tip}
-Example AISBench settings for this configuration:
+!!! tip
 
-- `request_rate`: 0
-- `batch_size`: 32
-- Input/Output length: 2048/2048 or 3500/1500
-:::
+    Example AISBench settings for this configuration:
+
+    - `request_rate`: 0
+    - `batch_size`: 32
+    - Input/Output length: 2048/2048 or 3500/1500
 
 **Long Context Configuration:**
 
 ```shell
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1024
-export OMP_PROC_BIND=false
-export OMP_NUM_THREADS=1
+export HCCL_OP_EXPANSION_MODE="AIV"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
@@ -577,31 +565,34 @@ vllm serve your_model_path \
     --max-num-batched-tokens 16384 \
     --tensor-parallel-size 4 \
     --enable-expert-parallel \
-    --distributed_executor_backend "mp" \
+    --distributed-executor-backend "mp" \
     --no-enable-prefix-caching \
-    --async-scheduling \
     --quantization ascend \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-    --additional-config '{"enable_flashcomm1": true, "weight_nz_mode": 2}' \
+    --additional-config '{"weight_nz_mode": 2}' \
     --gpu-memory-utilization 0.95 \
     --port 8000 \
     --speculative-config '{"method": "eagle3","model": "your_eagle3_model_path", "num_speculative_tokens": 3}' \
     --hf-overrides '{"rope_parameters": {"rope_type":"yarn","factor":4,"original_max_position_embeddings":32768}}'
 ```
 
-:::{tip}
-Example AISBench settings for this configuration:
+!!! tip
 
-- `request_rate`: 0
-- `batch_size`: 32
-- Input/Output length: 65536/1024 or 131072/1024
-:::
+    Example AISBench settings for this configuration:
+
+    - `request_rate`: 0
+    - `batch_size`: 32
+    - Input/Output length: 65536/1024 or 131072/1024
 
 ### 9.2 Tuning Guidelines
 
 Please refer to the [Public Performance Tuning Documentation](../../developer_guide/performance_and_debug/optimization_and_tuning.md) for tuning methods.
-Please refer to the [Feature Guide](../../user_guide/support_matrix/feature_matrix.md) for detailed feature descriptions.
+Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) for detailed feature descriptions.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQ](https://docs.vllm.ai/projects/ascend/en/latest/faqs.html). This chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

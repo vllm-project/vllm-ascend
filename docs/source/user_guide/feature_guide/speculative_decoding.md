@@ -1,340 +1,993 @@
 # Speculative Decoding Guide
 
+## Feature Introduction
+
 This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
 
-## Overview
+### Working Principle
 
-vLLM Ascend implements speculative decoding through a **proposer-verifier** architecture:
+vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for speculative decoding.
 
-1. **Proposer** (`vllm_ascend/spec_decode/`): Generates draft (speculative) tokens using various methods — from simple n-gram matching to neural-network-based draft models.
-2. **Rejection Sampler** (`vllm_ascend/sample/`): Verifies draft tokens against the target model's output, accepting matches and rejecting mismatches, with optional optimizations including [Block Verify and Entropy Verify](#block-verify-and-entropy-verify).
+1. The **Speculator** generates draft (speculative) tokens using various methods, from simple n-gram matching to neural-network-based draft models.
+2. The **Rejection Sampler** verifies draft tokens against the target model's output, accepting matches and rejecting mismatches, with optional block verification configured through `speculative_config.rejection_sample_method`.
 
-The following speculative decoding methods are supported:
+### Use Cases
 
-| Method | Description |
-| ------ | ----------- |
-| `ngram` | Match n-grams from the prompt |
-| `suffix` | Suffix-based pattern matching (requires Arctic Inference) |
-| `medusa` | Medusa heads embedded in the target model |
-| `eagle` | EAGLE-based draft model |
-| `eagle3` | EAGLE-3 based draft model |
-| `mtp` | Multi-Token Prediction with shared embedding head |
-| `dflash` | Draft-and-Flash with cross-attention |
-| `draft_model` | Generic external draft LLM |
-| `extract_hidden_states` | Extract hidden states for EAGLE training |
+| `method` | Draft source or purpose |
+| --- | --- |
+| [`ngram`](#n-gram) | Prompt n-gram matches on the NPU |
+| [`suffix`](#suffix-decoding) | Matches from request history and completed responses |
+| [`eagle`](#eagle) | A matching EAGLE checkpoint |
+| [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
+| [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
+| [`dspark`](#dspark) | A matching DSpark checkpoint |
+| [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
+| [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
 
-## Common Configuration
+### Constraints and Limitations
 
-All speculative decoding methods are configured through the `speculative_config` parameter when initializing the model or starting the server:
+See [DFlash](#dflash) for draft checkpoint and graph requirements, [Sampling Configuration](#sampling-configuration) for verification constraints, and [Other Speculative Decoding Settings](#other-speculative-decoding-settings) for deployment limits.
 
-- **`method`** (str, required): The speculative decoding method. Must be one of the supported method names listed in the table above.
-- **`num_speculative_tokens`** (int, required): Number of speculative tokens to generate per forward pass. Auto-filled from the draft model's `n_predict` config (e.g., MTP) or `suffix_decoding_max_tree_depth` (suffix method) when available.
-- **`model`** (str, optional): Path or HF repo ID for the draft model. Required for `eagle`, `eagle3`, `dflash`, `medusa`, and `draft_model`. Automatically resolved for `mtp` (reuses target model), `ngram`, `suffix`, and `extract_hidden_states`.
-- **`draft_tensor_parallel_size`** (int, optional): Tensor parallelism size for the draft model. Can only be `1` or the same as the target model's tensor parallel size.
-- **`disable_padded_drafter_batch`** (bool, default: `False`): Disable input padding for speculative decoding. If set to `True`, speculative input batches can contain sequences of different lengths, which may only be supported by certain attention backends. **Note:** Only effective with `eagle`, `eagle3`, `mtp`, `dflash`, `draft_model`, and `extract_hidden_states` methods.
+!!! warning
 
-**Offline inference** — pass `speculative_config` as a Python dict to `LLM()`:
+    In the rare cases where decode uses FIA with the TND layout, set `num_speculative_tokens` to at most `15`.
+
+## Feature Usage
+
+### Configuration Examples
+
+For offline inference, set `speculative_config` in `LLM()`. For online serving, pass the same
+settings as JSON to `vllm serve --speculative-config` (`-sc`). Each example below
+shows both forms. Use local checkpoint paths when you already have the weights.
+
+The examples use `K` for the draft length set by `num_speculative_tokens`.
+
+#### N-gram
+
+With `ngram`, set `prompt_lookup_min` and `prompt_lookup_max` to bound the
+n-gram lengths to search.
+
+**Offline inference**
 
 ```python
-from vllm import LLM
+from vllm import LLM, SamplingParams
 
 llm = LLM(
-    model="path/to/target/model",
+    model="Qwen/Qwen3-1.7B",
     speculative_config={
-        "method": "eagle3",
-        "model": "path/to/draft/model",
+        "method": "ngram",
         "num_speculative_tokens": 3,
+        "prompt_lookup_min": 2,
+        "prompt_lookup_max": 5,
     },
 )
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
 ```
 
-**Online serving** — pass `--speculative-config` (or `-sc`) as a JSON string:
+**Online serving**
 
 ```shell
-vllm serve path/to/target/model \
-  --speculative-config '{"method": "eagle3", "model": "path/to/draft/model", "num_speculative_tokens": 3}'
+vllm serve Qwen/Qwen3-1.7B \
+  --speculative-config '{"method":"ngram","num_speculative_tokens":3,"prompt_lookup_min":2,"prompt_lookup_max":5}'
 ```
 
-> [!NOTE]
-> On Ascend NPUs, the `npu_fused_infer_attention_score` operator supports a maximum of 16 tokens per decode round. Therefore, `(num_speculative_tokens + 1)` must be ≤ 15.
+#### Suffix Decoding
 
-## Speculating by matching n-grams in the prompt
+This NPU suffix decoding implementation is available only with Model Runner V2.
+It differs from the earlier Model Runner V1 CPU implementation based on Arctic
+Inference and does not require Arctic Inference.
 
-The following code configures vLLM Ascend to use speculative decoding where proposals are generated by matching n-grams in the prompt.
+Suffix decoding generates draft tokens by matching repeated token sequences,
+without loading an additional draft model. Like n-gram decoding, it searches
+within a request's prompt and generated output. It can also reuse completed
+responses from other requests and use frequency counts to choose continuations.
 
-- Offline inference
-
-    ```python
-    from vllm import LLM, SamplingParams
-
-    prompts = [
-        "The future of AI is",
-    ]
-    sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
-
-    llm = LLM(
-        model="meta-llama/Meta-Llama-3.1-8B-Instruct",
-        tensor_parallel_size=1,
-        speculative_config={
-            "method": "ngram",
-            "num_speculative_tokens": 5,
-            "prompt_lookup_max": 4,
-        },
-    )
-    outputs = llm.generate(prompts, sampling_params)
-
-    for output in outputs:
-        prompt = output.prompt
-        generated_text = output.outputs[0].text
-        print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-    ```
-
-## Speculating using EAGLE based draft models
-
-The following code configures vLLM Ascend to use speculative decoding where proposals are generated by an [EAGLE (Extrapolation Algorithm for Greater Language-model Efficiency)](https://arxiv.org/pdf/2401.15077) based draft model.
-
-In v0.12.0rc1 of vLLM Ascend, the async scheduler is more stable and ready to be enabled. We have adapted it to support EAGLE, and you can use it by setting `async_scheduling=True` as follows. If you encounter any issues, please feel free to open an issue on GitHub. As a workaround, you can disable this feature by unsetting `async_scheduling=True` when initializing the model.
+The following examples use `Qwen2.5-7B-Instruct` on one NPU. Replace
+`/path/to/Qwen2.5-7B-Instruct` with your local model directory. The examples use
+four draft tokens and a reduced corpus of 65,536 tokens for a small setup.
 
 - Offline inference
 
     ```python
+    import os
+
     from vllm import LLM, SamplingParams
-
-    prompts = [
-        "The future of AI is",
-    ]
-    sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
-
-    llm = LLM(
-        model="meta-llama/Meta-Llama-3.1-8B-Instruct",
-        tensor_parallel_size=4,
-        distributed_executor_backend="mp",
-        enforce_eager=True,
-        async_scheduling=True,
-        speculative_config={
-            "method": "eagle",
-            "model": "yuhuili/EAGLE-LLaMA3.1-Instruct-8B",
-            "draft_tensor_parallel_size": 1,
-            "num_speculative_tokens": 2,
-        },
-    )
-
-    outputs = llm.generate(prompts, sampling_params)
-
-    for output in outputs:
-        prompt = output.prompt
-        generated_text = output.outputs[0].text
-        print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-    ```
-
-A few important things to consider when using the EAGLE based draft models:
-
-1. The EAGLE draft models available in the [HF repository for EAGLE models](https://huggingface.co/yuhuili) should
-   be loaded and used directly by vLLM. This functionality was added in PR [#4893](https://github.com/vllm-project/vllm-ascend/pull/4893).
-   If you are using a vLLM version released before this pull request was merged, please update to a more recent version.
-
-2. The EAGLE based draft models need to be run without tensor parallelism
-   (i.e. draft_tensor_parallel_size is set to 1 in `speculative_config`), although
-   it is possible to run the main model using tensor parallelism (see example above).
-
-3. When using EAGLE-3 based draft model, option "method" must be set to "eagle3".
-   That is, to specify `"method": "eagle3"` in `speculative_config`.
-
-4. After enabling EAGLE, the main model needs to verify `(1 + K)` tokens generated by the main model and the draft model in one decoding process.
-   And the fullgraph mode will fix the number of tokens during the verification stage,
-   so `cudagraph_capture_sizes` must be a list of capture sizes, where each size is calculated as `n * (K + 1)` for each batch size `n` you want to support.
-   For instance, to support batch sizes from 1 to 4 with `num_speculative_tokens = 4`, `cudagraph_capture_sizes` should be set to `[5, 10, 15, 20]`.
-
-## Speculating using MTP
-
-MTP (Multi-Token Prediction) boosts inference performance by parallelizing the prediction of multiple tokens, shifting from single-token to multi-token generation. This approach significantly increases generation throughput and achieves multiplicative acceleration in inference speed — all without compromising output quality.
-
-- Online inference
-
-    ```shell
-    vllm serve /deepseek-ai/DeepSeek-V3.2-Exp-W8A8 \
-    --port 20004 \
-    --data-parallel-size 1 \
-    --tensor-parallel-size 16 \
-    --enable-expert-parallel \
-    --seed 1024 \
-    --served-model-name dsv3 \
-    --max-model-len 36768 \
-    --max-num-batched-tokens 5000 \
-    --max-num-seqs 10 \
-    --quantization ascend \
-    --trust-remote-code \
-    --gpu-memory-utilization 0.9 \
-    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-    --speculative-config '{"num_speculative_tokens": 2, "method":"mtp", "disable_padded_drafter_batch": false}'
-    ```
-
-> [!NOTE]
-> Due to the fact that only a single layer of weights is exposed in DeepSeek's MTP, accuracy and performance are not effectively guaranteed in scenarios where `num_speculative_tokens > 1` (especially ≥ 3).
->
-> In the fullgraph mode with `num_speculative_tokens > 1`, the capture size of each ACLGraph must be an integer multiple of `(num_speculative_tokens + 1)`.
-
-## Speculating using Suffix Decoding
-
-The following code configures vLLM to use speculative decoding where proposals are generated using Suffix Decoding [(SuffixDecoding: Extreme Speculative Decoding for Emerging AI Applications)](https://arxiv.org/abs/2411.04975).
-
-Like n-gram, Suffix Decoding can generate draft tokens by pattern-matching using the last `n` generated tokens. Unlike n-gram, Suffix Decoding (1) can pattern-match against both the prompt and previous generations, (2) uses frequency counts to propose the most likely continuations, and (3) speculates an adaptive number of tokens for each request at each iteration to get better acceptance rates.
-
-Suffix Decoding can achieve better performance for tasks with high repetition, such as code-editing, agentic loops (e.g. self-reflection, self-consistency), and RL rollouts.
-
-> [!NOTE]
-> Suffix Decoding requires Arctic Inference. You can install it with `pip install arctic-inference`.
-
-- Offline inference
-  
-  ```python
-    from vllm import LLM, SamplingParams
-
-    prompts = [
-        "The future of AI is",
-    ]
-    sampling_params = SamplingParams(temperature=0.8, top_p=0.95)
-
-    llm = LLM(
-        model="meta-llama/Meta-Llama-3.1-8B-Instruct",
-        tensor_parallel_size=1,
-        enforce_eager=True,
-        speculative_config={
-            "method": "suffix",
-            "num_speculative_tokens": 15,
-        },
-    )
-
-    outputs = llm.generate(prompts, sampling_params)
-
-    for output in outputs:
-        prompt = output.prompt
-        generated_text = output.outputs[0].text
-        print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-    ```
-
-## Extracting Hidden States
-
-The `extract_hidden_states` method is a special speculative decoding mode that does not perform actual speculation. Instead, it extracts hidden states from specified layers of the target model and saves them to disk. This is primarily used for collecting training data for EAGLE-style draft models.
-
-> [!NOTE]
-> This method produces only 1 output token per request. The primary output is the hidden states saved to disk, not the generated text.
-
-- Offline inference
-
-    ```python
-    import tempfile
-
-    from safetensors import safe_open
-    from vllm import LLM, SamplingParams
-
-
-    def main():
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            llm = LLM(
-                model="Qwen/Qwen3-8B",
-                tensor_parallel_size=1,
-                speculative_config={
-                    "method": "extract_hidden_states",
-                    "num_speculative_tokens": 1,
-                    "draft_model_config": {
-                        "hf_config": {
-                            # Layer indices to extract hidden states from
-                            "eagle_aux_hidden_state_layer_ids": [2, 18, 34],
-                        }
-                    },
-                },
-                kv_transfer_config={
-                    "kv_connector": "ExampleHiddenStatesConnector",
-                    "kv_role": "kv_producer",
-                    "kv_connector_extra_config": {
-                        "shared_storage_path": tmpdirname,
-                    },
-                },
-            )
-
-            prompts = ["Hello, how are you?", "What is machine learning?"]
-            sampling_params = SamplingParams(max_tokens=1)
-            outputs = llm.generate(prompts, sampling_params)
-
-            for output in outputs:
-                print("Prompt:", output.prompt)
-                print("Prompt token ids:", output.prompt_token_ids)
-
-                hidden_states_path = output.kv_transfer_params.get("hidden_states_path")
-                print("Hidden states saved to:", hidden_states_path)
-
-                with safe_open(hidden_states_path, "pt") as f:
-                    token_ids = f.get_tensor("token_ids")
-                    hidden_states = f.get_tensor("hidden_states")
-                    print("Shape:", hidden_states.shape)
-                    # Shape: (num_tokens, num_layers, hidden_size)
 
 
     if __name__ == "__main__":
-        main()
+        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+
+        llm = LLM(
+            model="/path/to/Qwen2.5-7B-Instruct",
+            tensor_parallel_size=1,
+            max_model_len=2048,
+            max_num_seqs=8,
+            max_num_batched_tokens=1024,
+            gpu_memory_utilization=0.5,
+            enforce_eager=True,
+            enable_prefix_caching=False,
+            speculative_config={
+                "method": "suffix",
+                "num_speculative_tokens": 4,
+                "suffix_decoding_corpus_tokens": 65536,
+            },
+        )
+        sampling_params = SamplingParams(temperature=0, max_tokens=128)
+        prompts = ["Continue the sequence: red blue green red blue green red blue"]
+
+        for output in llm.generate(prompts, sampling_params):
+            print(output.outputs[0].text)
     ```
-
-Key configuration parameters:
-
-1. **`num_speculative_tokens`**: Must be set to `1`. This method does not perform actual speculation, so the value is fixed.
-
-2. **`eagle_aux_hidden_state_layer_ids`**: List of layer indices from which to extract hidden states. For example, `[2, 18, 34]` extracts from layers 2, 18, and 34.
-
-3. **`kv_connector`**: Must be set to `"ExampleHiddenStatesConnector"` to enable saving hidden states to disk.
-
-4. **`kv_role`**: Must be set to `"kv_producer"` for the extraction mode.
-
-5. **`shared_storage_path`**: Directory where hidden states will be saved as `.safetensors` files (one per request).
-
-## Block Verify and Entropy Verify
-
-vLLM Ascend provides two optional optimizations for the rejection sampler in speculative decoding: **Block Verify** and **Entropy Verify**. These features trade a small amount of output precision for improved inference throughput.
-
-> [!WARNING]
-> Both Block Verify and Entropy Verify modify the token acceptance criteria and may cause minor precision degradation (e.g., slightly different output tokens compared to the standard rejection sampler). Evaluate the quality impact on your specific workload before enabling them in production.
-
-### Block Verify
-
-Block Verify evaluates all draft tokens as a block using cumulative probability products, rather than checking each token independently. This can improve the acceptance rate and reduce the overhead of rejection sampling, especially when `num_speculative_tokens >= 3`.
-
-### Entropy Verify
-
-Entropy Verify adjusts the acceptance threshold based on the entropy of the target distribution:
-
-- **High entropy** (uncertain distribution) → lower effective threshold → more tokens accepted
-- **Low entropy** (confident distribution) → higher effective threshold → stricter rejection
-
-This entropy-aware threshold is controlled by two parameters:
-
-- **`posterior_threshold`** (default: `0.95`, range: `(0, 1]`): The upper bound of the modified threshold. Even when entropy is very low, the effective threshold will not exceed this value.
-- **`posterior_alpha`** (default: `0.4`, range: `>= 0`): Controls how strongly entropy influences the threshold. A higher alpha makes the threshold more sensitive to entropy changes, resulting in a higher acceptance rate for speculative tokens but also greater precision loss. You need to tune this value based on your specific model and dataset. When alpha is `0`, entropy has no effect and the threshold equals `posterior_threshold`.
-
-### Usage
 
 - Online inference
 
     ```shell
-    vllm serve <model> --additional-config \
-        '{"rejection_sampler_config": {"enable_block_verify": true, \
-        "enable_entropy_verify": true, "posterior_threshold": 0.95, \
-        "posterior_alpha": 0.4}}'
+    export ASCEND_RT_VISIBLE_DEVICES=0
+
+    vllm serve /path/to/Qwen2.5-7B-Instruct \
+      --served-model-name qwen \
+      --tensor-parallel-size 1 \
+      --max-model-len 2048 \
+      --max-num-seqs 8 \
+      --max-num-batched-tokens 1024 \
+      --gpu-memory-utilization 0.5 \
+      --no-enable-prefix-caching \
+      --async-scheduling \
+      --enforce-eager \
+      --speculative-config '{"method":"suffix","num_speculative_tokens":4,"suffix_decoding_corpus_tokens":65536}'
     ```
 
-- Offline inference
+##### Configuration
 
-    ```python
-    llm = LLM(
-        model,
-        additional_config={
-            "rejection_sampler_config": {
-                "enable_block_verify": True,
-                "enable_entropy_verify": True,
-                "posterior_threshold": 0.95,
-                "posterior_alpha": 0.4,
-            }
+Set these options inside `speculative_config`:
+
+- **`num_speculative_tokens`**: Set explicitly. Number of draft slots per request
+  per step; the examples use `4`.
+- **`suffix_decoding_max_tree_depth`**: Default `24`. Maximum suffix match length.
+  A value of `1` uses request history only; corpus matching requires at least `2`.
+- **`suffix_decoding_corpus_tokens`**: Default `1048576`. Token capacity of the
+  shared corpus. Set to `0` to disable cross-request retrieval.
+- **`suffix_decoding_max_cached_requests`**: Default `10000`. Set to `0` to disable
+  the corpus. Positive values do not limit the number of cached requests in this
+  implementation.
+- **`enable_adaptive_verification`**: Default `false`. Supply per-slot acceptance
+  estimates for adaptive verification; see below for requirements.
+
+`suffix_decoding_max_spec_factor` and `suffix_decoding_min_token_prob` are
+upstream deprecated options and have no effect on this implementation.
+For common speculative decoding options, see [Common Configuration](#common-configuration).
+
+##### How it works
+
+Suffix decoding combines two sources of draft tokens:
+
+1. **Request history:** Search the request's own prompt and generated tokens for
+   the longest matching suffix, up to `suffix_decoding_max_tree_depth` tokens.
+2. **Shared corpus:** Store completed responses, together with up to three
+   preceding prompt tokens, in an NPU-resident ring buffer. Hash indexes based
+   on two-token and four-token contexts locate candidate positions. Matches
+   are extended, and prefix-consistent frequency voting selects continuations.
+
+##### Memory usage
+
+With the default capacity, corpus and index storage consume approximately
+**36 MiB** on the NPU. Suffix decoding also uses dense request token history:
+
+```text
+history bytes = max_num_seqs * max_model_len * 4
+```
+
+Scratch buffers require additional memory. These allocations are separate from
+the KV cache. Reducing `suffix_decoding_corpus_tokens` reduces corpus storage;
+reducing `max_num_seqs` or `max_model_len` reduces dense history storage.
+Disabling the corpus leaves request-local matching and its history allocation
+in place.
+
+##### Shared corpus and reproducibility
+
+!!! warning "The corpus is shared across requests"
+
+    Completed responses can be used by other requests, including requests with
+    different `cache_salt` values or LoRA adapters. Set
+    `suffix_decoding_corpus_tokens` to `0` where requests must not influence
+    each other's drafting.
+
+A fixed sampling seed alone does not make outputs reproducible with a shared
+corpus or adaptive verification. For reproducible seeded sampling, disable the
+corpus and leave adaptive verification off.
+
+##### Adaptive Verification with Suffix Decoding
+
+Adaptive verification is optional and disabled by default. It learns acceptance
+statistics by draft source, match length and draft position, then supplies
+per-slot confidence estimates to help select the verification budget.
+
+To enable it, add `"enable_adaptive_verification": true` to
+`speculative_config`. It requires full decode graphs and an Ascend target
+attention backend that supports variable query lengths; it cannot be combined
+with the eager examples above without changing the graph configuration.
+
+At higher concurrency, verifying every draft slot can increase compute cost.
+Evaluate latency and throughput with your workload before choosing the draft
+length and enabling adaptive verification. See the
+[upstream adaptive verification guide](https://github.com/vllm-project/vllm/blob/main/docs/features/speculative_decoding/adaptive_verification.md)
+for the general mechanism.
+
+#### EAGLE
+
+Set `method` to `eagle`, `model` to the matching draft checkpoint, and
+`draft_tensor_parallel_size` to 1. The example uses ModelScope checkpoints.
+
+**Offline inference**
+
+```python
+import os
+
+os.environ["VLLM_USE_MODELSCOPE"] = "True"
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="LLM-Research/Meta-Llama-3.1-8B-Instruct",
+    speculative_config={
+        "method": "eagle",
+        "model": "vllm-ascend/EAGLE-LLaMA3.1-Instruct-8B",
+        "num_speculative_tokens": 3,
+        "draft_tensor_parallel_size": 1,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+VLLM_USE_MODELSCOPE=True vllm serve LLM-Research/Meta-Llama-3.1-8B-Instruct \
+  --speculative-config '{
+    "method":"eagle",
+    "model":"vllm-ascend/EAGLE-LLaMA3.1-Instruct-8B",
+    "num_speculative_tokens":3,
+    "draft_tensor_parallel_size":1
+  }'
+```
+
+#### EAGLE-3
+
+Set `method` to `eagle3` and `model` to the matching draft checkpoint.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{"method":"eagle3","model":"RedHatAI/Qwen3-8B-speculator.eagle3","num_speculative_tokens":3}'
+```
+
+#### MTP
+
+Set `method` to `mtp`. For a target with built-in MTP weights, omit `model`
+from the speculative config.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.5-4B",
+    dtype="float16",
+    mamba_ssm_cache_dtype="float16",
+    max_model_len=4096,
+    speculative_config={
+        "method": "mtp",
+        "num_speculative_tokens": 1,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.5-4B \
+  --dtype float16 \
+  --mamba-ssm-cache-dtype float16 \
+  --max-model-len 4096 \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
+```
+
+For a target that uses an assistant, such as Gemma 4, set `model` in the
+speculative config to the matching assistant checkpoint. See the
+[Gemma 4 tutorial](../../tutorials/models/Gemma4.md) for deployment.
+
+!!! note "Single-layer MTP"
+
+    DeepSeek checkpoints with one MTP prediction layer reuse it for longer
+    drafts. Start with `K=1` and check accuracy and throughput before increasing it.
+
+#### DFlash
+
+Set `method` to `dflash` and `model` to a checkpoint trained for the target.
+The checkpoint's architecture selects the DFlash variant.
+
+##### DFlash2
+
+Use a `DFlash2DraftModel` checkpoint and the target's unquantized,
+full-vocabulary LM head. The checkpoint supplies the candidate selector
+settings and supported draft lengths.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.8-27B",
+    tensor_parallel_size=2,
+    max_model_len=2048,
+    enable_prefix_caching=False,
+    compilation_config={
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [8, 16],
+    },
+    speculative_config={
+        "method": "dflash",
+        "model": "z-lab/Qwen3.8-27B-DFlash2",
+        "num_speculative_tokens": 7,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --tensor-parallel-size 2 \
+  --max-model-len 2048 \
+  --no-enable-prefix-caching \
+  --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[8,16]}' \
+  --speculative-config '{"method":"dflash","model":"z-lab/Qwen3.8-27B-DFlash2","num_speculative_tokens":7}'
+```
+
+Full draft ACLGraph capture requires full decode ACLGraphs on the target and a
+draft attention backend that supports full graph capture for uniform decode batches.
+
+##### LiLiCorr
+
+Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
+trained block size minus one. Both plain and convolutional checkpoints support
+greedy and probabilistic drafting with standard TP.
+
+Set `"enforce_eager": true` in `speculative_config`.
+Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
+unsupported. Quantized draft weights require an Ascend-supported format.
+
+##### DSpine
+
+Use a matching `DSpineDraftModel` checkpoint and set `num_speculative_tokens`
+to the checkpoint block size minus one. Both Tencent and Speculators checkpoint
+layouts are supported.
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --language-model-only \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "tencent/Qwen3.8-27B-DSpine-b16",
+    "num_speculative_tokens": 15
+  }'
+```
+
+DSpine uses the target's tensor-parallel group and LM head. Draft sampling
+defaults to `greedy`. Set `draft_sample_method` to `probabilistic` for
+probabilistic proposals. A fixed seed can produce different drafts on Ascend
+and CUDA. Set `enable_adaptive_verification` to `true` to enable
+[adaptive verification](#adaptive-verification).
+
+Exact transition scoring requires an unquantized LM head and unquantized
+refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
+weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
+logits are unsupported. The DFlash restrictions on pipeline and context
+parallelism also apply.
+
+#### DSpark
+
+Set `method` to `dspark`, `model` to a matching draft checkpoint, and `K` to
+a length supported by that checkpoint. If an MLA draft uses BF16 while the
+target uses FP8 KV cache, set `"kv_cache_dtype":"bfloat16"` in
+`speculative_config`.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    compilation_config={
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+    },
+    speculative_config={
+        "method": "dspark",
+        "model": "deepseek-ai/dspark_qwen3_8b_block7",
+        "num_speculative_tokens": 7,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{"method":"dspark","model":"deepseek-ai/dspark_qwen3_8b_block7","num_speculative_tokens":7}'
+```
+
+On 950DT, GLM with a compatible GQA draft can use CANN FlashAttn.
+Compatible MLA drafts can use FlashMLA. Both paths require FP16 or BF16
+queries and an unquantized draft KV cache. FlashAttn pads 192-wide GQA heads
+to 256, using one third more draft KV cache memory for those heads. MLA
+drafts fall back to FIA if the FlashMLA query-head layout is unsupported.
+
+For per-request verification lengths, see [Adaptive Verification](#adaptive-verification).
+
+#### Standalone Draft Model
+
+Set `method` to `draft_model` and `model` to a compatible standalone draft.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    enforce_eager=True,
+    enable_prefix_caching=False,
+    speculative_config={
+        "method": "draft_model",
+        "model": "Qwen/Qwen3-0.6B",
+        "num_speculative_tokens": 3,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --enforce-eager \
+  --no-enable-prefix-caching \
+  --speculative-config '{"method":"draft_model","model":"Qwen/Qwen3-0.6B","num_speculative_tokens":3}'
+```
+
+#### Hidden State Extraction
+
+Use `extract_hidden_states` with `num_speculative_tokens=1` to collect training
+data for EAGLE-style drafts. Select layers with
+`draft_model_config.hf_config.eagle_aux_hidden_state_layer_ids` and use
+`ExampleHiddenStatesConnector` with `kv_role="kv_producer"`. The connector
+writes one `.safetensors` file per request to `shared_storage_path`. See the
+[upstream offline example](https://docs.vllm.ai/en/latest/features/speculative_decoding/extract_hidden_states/#offline-example).
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "extract_hidden_states",
+        "num_speculative_tokens": 1,
+        "draft_model_config": {
+            "hf_config": {
+                "eagle_aux_hidden_state_layer_ids": [2, 18, 34],
+            },
         },
-    )
-    ```
+    },
+    kv_transfer_config={
+        "kv_connector": "ExampleHiddenStatesConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+            "shared_storage_path": "/dev/shm/hidden_states",
+        },
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=1)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].kv_transfer_params["hidden_states_path"])
+```
 
-Both features can be enabled independently or together. When used together, the cumulative acceptance from Block Verify is combined with the entropy-adjusted threshold from Entropy Verify.
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method":"extract_hidden_states",
+    "num_speculative_tokens":1,
+    "draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":[2,18,34]}}
+  }' \
+  --kv-transfer-config '{
+    "kv_connector":"ExampleHiddenStatesConnector",
+    "kv_role":"kv_producer",
+    "kv_connector_extra_config":{"shared_storage_path":"/dev/shm/hidden_states"}
+  }'
+```
+
+!!! note
+
+    For prompt-only collection, request one output token with `max_tokens=1`.
+    The connector saves prompt hidden states by default. Set
+    `include_output_tokens` in the request's `kv_transfer_params` to collect
+    generated-token hidden states as well.
+
+### Sampling Configuration
+
+#### Draft Sampling
+
+Draft sampling is greedy by default. For drafters that support probabilistic
+sampling, add this to `speculative_config` to sample at the request temperature.
+
+```json
+{
+  "draft_sample_method": "probabilistic"
+}
+```
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "probabilistic",
+    },
+)
+sampling_params = SamplingParams(temperature=0.7, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method": "eagle3",
+    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens": 3,
+    "draft_sample_method": "probabilistic"
+  }'
+```
+
+#### Block Verification
+
+Add this to `speculative_config` to verify draft tokens as a block while
+preserving the target sampling distribution.
+
+```json
+{
+  "rejection_sample_method": "block"
+}
+```
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "rejection_sample_method": "block",
+    },
+)
+sampling_params = SamplingParams(temperature=0.7, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method": "eagle3",
+    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens": 3,
+    "rejection_sample_method": "block"
+  }'
+```
+
+Greedy requests retain greedy verification. Use Block Verification separately
+from Entropy Verify and synthetic rejection sampling.
+
+#### Entropy Verify
+
+Entropy Verify changes the acceptance threshold for
+non-greedy requests to improve throughput.
+
+Keep `rejection_sample_method` at its default, `"standard"`, and add this to
+`additional_config` (`--additional-config` for online serving).
+
+```json
+{
+  "rejection_sampler_config": {
+    "enable_entropy_verify": true
+  }
+}
+```
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "rejection_sample_method": "standard",
+    },
+    additional_config={
+        "rejection_sampler_config": {
+            "enable_entropy_verify": True,
+        },
+    },
+)
+sampling_params = SamplingParams(temperature=0.7, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method": "eagle3",
+    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens": 3,
+    "rejection_sample_method": "standard"
+  }' \
+  --additional-config '{
+    "rejection_sampler_config": {
+      "enable_entropy_verify": true
+    }
+  }'
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `posterior_threshold` | `0.95` | Caps the threshold. Valid range is `(0, 1]`. |
+| `posterior_alpha` | `0.4` | Controls the entropy adjustment. Use a nonnegative value or 0 for a fixed threshold. |
+
+The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
+using entropy computed after request sampling settings.
+
+!!! warning
+
+    Changing the acceptance threshold can change generated tokens. Evaluate
+    output quality on your workload before using Entropy Verify in production.
+
+#### Synthetic Rejection Sampling
+
+Set `"rejection_sample_method":"synthetic"` to
+benchmark the verifier at controlled acceptance rates.
+
+Set exactly one of these fields in `speculative_config`.
+
+- `synthetic_acceptance_rates` is a non-increasing list of `K` probabilities
+    in `[0, 1]`. The probability at position `i` covers accepting the prefix
+    through that position.
+- `synthetic_acceptance_length` is the target mean acceptance length in
+    `[1, K + 1]`.
+
+For `K=3`, add these fields to your existing `speculative_config`.
+
+```json
+{
+  "rejection_sample_method": "synthetic",
+  "synthetic_acceptance_rates": [0.9, 0.6, 0.3]
+}
+```
+
+To target the same mean acceptance length of `2.8`, use the following configuration.
+
+```json
+{
+  "rejection_sample_method": "synthetic",
+  "synthetic_acceptance_length": 2.8
+}
+```
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "rejection_sample_method": "synthetic",
+        "synthetic_acceptance_rates": [0.9, 0.6, 0.3],
+    },
+)
+sampling_params = SamplingParams(temperature=0.7, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method": "eagle3",
+    "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens": 3,
+    "rejection_sample_method": "synthetic",
+    "synthetic_acceptance_rates": [
+      0.9,
+      0.6,
+      0.3
+    ]
+  }'
+```
+
+!!! warning
+
+    Synthetic mode accepts draft tokens according to configured rates,
+    independently of the target distribution. Use it only for benchmarks and
+    validation.
+
+##### Ascend-specific Notes
+
+Ascend supports synthetic acceptance for both greedy and non-greedy
+requests. The NPU rejection kernel draws uniform values with FP32 Triton
+`tl.rand` and clamps them away from zero. The configuration fields match
+upstream vLLM.
+
+### Other Speculative Decoding Settings
+
+#### P/D Separation
+
+Set `num_speculative_tokens` on the prefill and decode roles when speculative decoding is enabled.
+
+- For hybrid Mamba models, set the same value on both roles.
+- For other models, set `1` on prefill and at least `1` on decode.
+
+See the [P/D deployment guide](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md) for role-specific serving and parallelism settings.
+
+#### Adaptive Verification
+
+With a DSpark checkpoint that has a confidence head, set
+`"enable_adaptive_verification":true` to select a verification length per
+request.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    compilation_config={
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+    },
+    speculative_config={
+        "method": "dspark",
+        "model": "deepseek-ai/dspark_qwen3_8b_block7",
+        "num_speculative_tokens": 7,
+        "enable_adaptive_verification": True,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{
+    "method":"dspark",
+    "model":"deepseek-ai/dspark_qwen3_8b_block7",
+    "num_speculative_tokens":7,
+    "enable_adaptive_verification":true
+  }'
+```
+
+!!! warning
+
+    Enable full decode ACLGraphs on the target. Fully eager and pure
+    `PIECEWISE` modes are unsupported, as are PP, PCP, DCP, and LoRA.
+    Commercial use is restricted.
+
+Compare fixed and adaptive verification at your serving concurrency.
+Adaptive verification can add latency in latency-sensitive or host-bound
+workloads. Gains can be limited when draft acceptance is already high.
+Check scheduled and admitted draft counts in DEBUG logs when diagnosing
+performance.
+
+##### Hybrid Gated DeltaNet Targets
+
+Adaptive verification on hybrid GDN targets requires triton-ascend and is
+unsupported on 310P. See the
+[upstream adaptive verification guide](https://docs.vllm.ai/en/latest/features/speculative_decoding/adaptive_verification/).
+
+#### RecoverSSM
+
+RecoverSSM reconstructs
+the accepted recurrent state from compact replay records during speculative
+decoding. This substantially reduces NPU memory use and can slightly speed up
+Mamba layers in compute-bound workloads. The examples below use
+Qwen3.6-35B-A3B with MTP.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.6-35B-A3B",
+    tensor_parallel_size=4,
+    dtype="bfloat16",
+    max_model_len=4096,
+    enable_prefix_caching=False,
+    mamba_cache_mode="none",
+    mamba_ssm_cache_dtype="float32",
+    use_replayssm=True,
+    speculative_config={
+        "method": "mtp",
+        "num_speculative_tokens": 4,
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.6-35B-A3B \
+  --tensor-parallel-size 4 \
+  --dtype bfloat16 \
+  --max-model-len 4096 \
+  --no-enable-prefix-caching \
+  --mamba-cache-mode none \
+  --mamba-ssm-cache-dtype float32 \
+  --use-replayssm \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
+```
+
+!!! warning
+
+    RecoverSSM is experimental. Validate accuracy and performance on your
+    workload before deployment. Enable speculative decoding and disable
+    stochastic rounding. With prefix caching, use Mamba cache mode `align`
+    and a block size of at least `K + 1`. Without prefix caching, use `none`.
+
+    For direct prefill/decode (P/D) transfer, use `MooncakePullConnector` or
+    `MooncakeConnectorV2`.
+    Enable RecoverSSM on both roles and match the model weights, speculative
+    method and window, draft checkpoint if used, prefix-caching settings,
+    state dtypes, and convolution layout.
+
+#### Dynamic Speculative Decoding
+
+Add `num_speculative_tokens_per_batch_size` to `speculative_config`.
+Each entry is an inclusive `[min_batch_size, max_batch_size, draft_length]`
+range. A draft length of 0 disables drafting for that range.
+
+The following settings use three, one, or zero draft tokens as the batch grows.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3-8B",
+    speculative_config={
+        "method": "eagle3",
+        "model": "RedHatAI/Qwen3-8B-speculator.eagle3",
+        "num_speculative_tokens": 3,
+        "num_speculative_tokens_per_batch_size": [
+            [1, 64, 3],
+            [65, 128, 1],
+            [129, 512, 0],
+        ],
+    },
+)
+sampling_params = SamplingParams(temperature=0.0, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3-8B \
+  --speculative-config '{
+    "method":"eagle3",
+    "model":"RedHatAI/Qwen3-8B-speculator.eagle3",
+    "num_speculative_tokens":3,
+    "num_speculative_tokens_per_batch_size":[[1,64,3],[65,128,1],[129,512,0]]
+  }'
+```
+
+Use DP=1 and DCP=1. With DP greater than 1, the engine falls back to a fixed
+draft length. Ascend rejects DCP greater than 1 when the dynamic schedule is
+active.
+
+### Verifying the Feature
+
+For online serving, check the draft-token counter before and after sending a generation request to the same server.
+
+```shell
+curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:spec_decode_num_draft_tokens_total'
+```
+
+An increase in the counter confirms that speculative decoding generated draft tokens.
+See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/#relationship-to-prometheus-metrics).
+
+## Configuration Parameters
+
+| Parameter | Type | Default | Required | Allowed values and meaning |
+| --- | --- | --- | --- | --- |
+| `method` | `str` | `None` | When the method cannot be inferred | Speculative decoding method. See [Use Cases](#use-cases) for supported methods. |
+| `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
+| `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
+| `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |

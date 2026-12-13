@@ -2,11 +2,11 @@
 
 Multi-node inference is suitable for scenarios where the model cannot be deployed on a single machine. In such cases, the model can be distributed using tensor parallelism or pipeline parallelism. The specific parallelism strategies will be covered in the following sections. To successfully deploy multi-node inference, the following three steps need to be completed:
 
-* **Verify Multi-Node Communication Environment**
+* **Verify Multi-node Communication Environment**
 * **Set Up and Start the Ray Cluster**
-* **Start the Online Inference Service on Multi-node**
+* **Start the Online Inference Service on Multi-node scenario**
 
-## Verify Multi-Node Communication Environment
+## Verify Multi-node Communication Environment
 
 ### Physical Layer Requirements
 
@@ -19,7 +19,7 @@ Execute the following commands on each node in sequence. The results must all be
 
 ```bash
  # Check the remote switch ports
- for i in {0..7}; do hccn_tool -i $i -lldp -g | grep Ifname; done 
+ for i in {0..7}; do hccn_tool -i $i -lldp -g | grep Ifname; done
  # Get the link status of the Ethernet ports (UP or DOWN)
  for i in {0..7}; do hccn_tool -i $i -link -g ; done
  # Check the network health status
@@ -53,60 +53,49 @@ hccn_tool -i 0 -ping -g address 10.20.0.20
 
 To ensure a consistent execution environment across all nodes, including the model path and Python environment, it is advised to use Docker images.
 
-For setting up a multi-node inference cluster with Ray, **containerized deployment** is the preferred approach. Containers should be started on both the primary and secondary nodes, with the `--net=host` option to enable proper network connectivity.
+For setting up a multi-node inference cluster with Ray, **containerized deployment** is the preferred approach. Containers should be started on both the head and worker nodes, with the `--net=host` option to enable proper network connectivity.
 
-Below is the example container setup command, which should be executed on **all nodes** :
+Below is the example container setup command, which should be executed on **all nodes**. It needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on every node and selects the eight NPUs with `ASCEND_VISIBLE_DEVICES`.
 
-```{code-block} bash
-   :substitutions:
+```bash
 # Update the vllm-ascend image
-export IMAGE=quay.nju.edu.cn/ascend/vllm-ascend:|vllm_ascend_version|
+export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 export NAME=vllm-ascend
 
 # Run the container using the defined variables
 # Note if you are running bridge network with docker, please expose available ports for multiple nodes communication in advance.
+# IMPORTANT: The cache directory mounted at /root/.cache must be a shared directory accessible by all nodes.
 docker run --rm \
 --name $NAME \
 --net=host \
 --shm-size=1g \
---device /dev/davinci0 \
---device /dev/davinci1 \
---device /dev/davinci2 \
---device /dev/davinci3 \
---device /dev/davinci4 \
---device /dev/davinci5 \
---device /dev/davinci6 \
---device /dev/davinci7 \
---device /dev/davinci_manager \
---device /dev/devmm_svm \
---device /dev/hisi_hdc \
--v /usr/local/dcmi:/usr/local/dcmi \
+-e ASCEND_VISIBLE_DEVICES=0-7 \
 -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
--v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
--v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
--v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
--v /etc/ascend_install.info:/etc/ascend_install.info \
-# IMPORTANT: This must be a shared directory accessible by all nodes
--v /path/to/shared/cache:/root/.cache \ 
+-v /path/to/shared/cache:/root/.cache \
 -it $IMAGE bash
 ```
 
 ### Start Ray Cluster
 
+!!! note
+
+    When starting a Ray cluster for multi-node inference, the environment variables on each node must be set **before** starting the Ray cluster for them to take effect.
+    Updating the environment variables requires restarting the Ray cluster.
+
 After setting up the containers and installing vllm-ascend on each node, follow the steps below to start the Ray cluster and execute inference tasks.
 
-Choose one machine as the primary node and the others as secondary nodes. Before proceeding, use `ip addr` to check your `nic_name` (network interface name).
+Choose one machine as the head node and the others as worker nodes. Before proceeding, use `ip addr` to check your `nic_name` (network interface name).
 
 Set the `ASCEND_RT_VISIBLE_DEVICES` environment variable to specify the NPU devices to use. For Ray versions above 2.1, also set the `RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES` variable to avoid device recognition issues.
 
-Below are the commands for the primary and secondary nodes:
+`--device-ids` does not select devices with the Ray executor; vLLM prints a
+warning and Ray placement groups control resource assignment. See
+[NPU Device Selection](../../user_guide/configuration/device_selection.md#ray)
+for the difference from multiprocessing launches.
 
-**Primary node**:
+Below are the commands for the head and worker nodes:
 
-:::{note}
-When starting a Ray cluster for multi-node inference, the environment variables on each node must be set **before** starting the Ray cluster for them to take effect.
-Updating the environment variables requires restarting the Ray cluster.
-:::
+**Head node**:
 
 ```shell
 # Head node
@@ -118,11 +107,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 ray start --head
 ```
 
-**Secondary node**:
-
-:::{note}
-When starting a Ray cluster for multi-node inference, the environment variables on each node must be set **before** starting the Ray cluster for them to take effect. Updating the environment variables requires restarting the Ray cluster.
-:::
+**Worker node**:
 
 ```shell
 # Worker node
@@ -136,15 +121,22 @@ ray start --address='{head_node_ip}:6379' --node-ip-address={local_ip}
 
 Once the cluster is started on multiple nodes, execute `ray status` and `ray list nodes` to verify the Ray cluster's status. You should see the correct number of nodes and NPUs listed.
 
-After Ray is successfully started, the following content will appear:\
-A local Ray instance has started successfully.\
-Dashboard URL: The access address for the Ray Dashboard (default: <http://localhost:8265>); Node status (CPU/memory resources, number of healthy nodes); Cluster connection address (used for adding multiple nodes).
+After Ray starts successfully, the output includes:
+
+```output
+A local Ray instance has started successfully.
+Dashboard URL: http://localhost:8265
+```
+
+* **Dashboard URL**: the Ray Dashboard address (default: <http://localhost:8265>)
+* **Node status**: CPU/memory resources and the number of healthy nodes
+* **Cluster connection address**: used to add more nodes
 
 ## Start the Online Inference Service on Multi-node scenario
 
 In the container, you can use vLLM as if all NPUs were on a single node. vLLM will utilize NPU resources across all nodes in the Ray cluster.
 
-**You only need to run the vllm command on one node.**
+**You only need to run the vLLM command on one node.**
 
 To set up parallelism, the common practice is to set the `tensor-parallel-size` to the number of NPUs per node, and the `pipeline-parallel-size` to the number of nodes.
 
@@ -187,7 +179,7 @@ curl http://localhost:8000/v1/completions \
     -d '{
         "model": "qwen",
         "prompt": "tell me how to sleep well",
-        "max_completion_tokens": 100,
+        "max_tokens": 100,
         "temperature": 0
     }'
 ```

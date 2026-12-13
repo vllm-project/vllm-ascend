@@ -1,0 +1,202 @@
+/**
+ * Copyright (c) 2026 Tianjin University, Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * the BSD 3-Clause License (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ */
+
+#ifndef CATLASS_GEMM_SCHEDULER_GDN_FWD_O_HPP
+#define CATLASS_GEMM_SCHEDULER_GDN_FWD_O_HPP
+
+// constexpr uint32_t PING_PONG_STAGES = 1;
+constexpr uint32_t PING_PONG_STAGES = 2;
+constexpr uint32_t BYTE_SIZE_16_BIT = 2;
+
+namespace Catlass::Gemm::Block {
+
+
+struct GDNFwdOOffsets {
+    uint64_t qkOffset;
+    uint64_t ovOffset;
+    uint64_t hOffset;
+    uint64_t gOffset;
+    uint32_t attnWorkOffset;
+    uint32_t hvWorkOffset;
+    bool isFinalState;
+    uint32_t blockTokens;
+    uint32_t vTileStart;
+    uint32_t vTileDim;
+    uint32_t batchIdx;
+    uint32_t headIdx;
+    uint32_t chunkIdx;
+
+};
+
+struct BlockSchedulerGdnFwdO {
+    uint32_t shapeBatch;
+    uint32_t seqlen;
+    uint32_t kNumHead;
+    uint32_t vNumHead;
+    uint32_t kHeadDim;
+    uint32_t vHeadDim;
+    uint32_t chunkSize;
+    uint32_t isVariedLen;
+    uint32_t tokenBatch;
+    uint32_t numChunks{0};
+    uint32_t vBlockSize{128};
+
+    uint32_t taskIdx;
+    uint32_t cubeCoreIdx;
+    uint32_t cubeCoreNum;
+    uint32_t vLoops;
+    uint32_t taskNum;
+    uint32_t headGroups;
+
+    bool isRunning;
+    bool processNewTask {true};
+    bool lastLoop {false};
+    GDNFwdOOffsets offsets[PING_PONG_STAGES];
+    int32_t currStage{PING_PONG_STAGES - 1};
+
+    uint32_t vIdx;
+    uint32_t batchIdx;
+    uint32_t baseHeadIdx;
+    uint32_t chunkIdx;
+    uint32_t headInnerIdx;
+    uint32_t vHeadIdx;
+    uint32_t kHeadIdx;
+    uint32_t shapeBatchIdx;
+    uint32_t tokenBatchIdx;
+    
+    uint32_t batchChunkIdx;
+    uint32_t batchChunkStartIdx;
+    uint32_t tokenOffset;
+    uint32_t batchChunks;
+    uint32_t batchTokens;
+
+    AscendC::GlobalTensor<int64_t> gmSeqlen;
+    AscendC::GlobalTensor<int64_t> gmChunkOffsets;
+
+    Arch::CrossCoreFlag cube1Done{3};
+    Arch::CrossCoreFlag vec1Done{4};
+    Arch::CrossCoreFlag cube2Done{5};
+    Arch::CrossCoreFlag cube3Done{6};
+    Arch::CrossCoreFlag vec2Done{7};
+
+    CATLASS_DEVICE
+    BlockSchedulerGdnFwdO() {}
+
+    CATLASS_DEVICE
+    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR tiling, uint32_t coreIdx, uint32_t coreNum) {
+        __gm__ ChunkFwdOVllmTilingData *__restrict gdnFwdOTilingData = reinterpret_cast<__gm__ ChunkFwdOVllmTilingData *__restrict>(tiling);
+        shapeBatch = gdnFwdOTilingData->shapeBatch;
+        seqlen = gdnFwdOTilingData->seqlen;
+        kNumHead = gdnFwdOTilingData->kNumHead;
+        vNumHead = gdnFwdOTilingData->vNumHead;
+        kHeadDim = gdnFwdOTilingData->kHeadDim;
+        vHeadDim = gdnFwdOTilingData->vHeadDim;
+        vBlockSize = gdnFwdOTilingData->vTileDim;
+        chunkSize = gdnFwdOTilingData->chunkSize;
+        isVariedLen = gdnFwdOTilingData->isVariedLen;
+        tokenBatch = gdnFwdOTilingData->tokenBatch;
+
+        gmSeqlen.SetGlobalBuffer((__gm__ int64_t *)cu_seqlens);
+        gmChunkOffsets.SetGlobalBuffer((__gm__ int64_t *)chunk_offsets);
+
+        if (isVariedLen) {
+            for (uint32_t b = 1; b <= tokenBatch; b++) {
+                numChunks += (gmSeqlen.GetValue(b) - gmSeqlen.GetValue(b - 1) + chunkSize - 1) / chunkSize;
+            }
+        } else {
+            numChunks = (seqlen + chunkSize - 1) / chunkSize;
+        }
+
+        cubeCoreIdx = coreIdx;
+        cubeCoreNum = coreNum;
+        vLoops = (vHeadDim + vBlockSize - 1) / vBlockSize;
+        taskNum = vLoops * shapeBatch * numChunks * vNumHead;
+        headGroups = vNumHead / kNumHead;
+        taskIdx = cubeCoreIdx;
+        isRunning = taskIdx < taskNum;
+
+    }
+
+    CATLASS_DEVICE
+    void InitTask() {
+        if (unlikely(taskIdx >= taskNum)) {
+            isRunning = false;
+            // Drain the prior stage without reading metadata for a nonexistent task.
+            currStage = (currStage + 1) % PING_PONG_STAGES;
+            return;
+        }
+        vIdx = taskIdx / (shapeBatch * numChunks * vNumHead);
+        shapeBatchIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead) / (numChunks * vNumHead);
+        chunkIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
+        vHeadIdx = taskIdx % vNumHead;
+        tokenBatchIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx) : 0;
+        batchChunkIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx + 1) : chunkIdx;
+        batchChunkStartIdx = chunkIdx - batchChunkIdx;
+        tokenOffset = isVariedLen ? gmSeqlen.GetValue(tokenBatchIdx) : 0;
+        batchTokens = isVariedLen ? (gmSeqlen.GetValue(tokenBatchIdx + 1) - tokenOffset) : seqlen;
+        kHeadIdx = vHeadIdx / headGroups;
+        uint64_t qkSeqBase = static_cast<uint64_t>(shapeBatchIdx) * kNumHead * seqlen
+            + static_cast<uint64_t>(kHeadIdx) * seqlen
+            + tokenOffset
+            + static_cast<uint64_t>(batchChunkIdx) * chunkSize;
+        uint64_t ovSeqBase = static_cast<uint64_t>(shapeBatchIdx) * vNumHead * seqlen
+            + static_cast<uint64_t>(vHeadIdx) * seqlen
+            + tokenOffset
+            + static_cast<uint64_t>(batchChunkIdx) * chunkSize;
+        offsets[currStage].qkOffset = qkSeqBase * kHeadDim;
+        offsets[currStage].ovOffset = ovSeqBase * vHeadDim;
+        offsets[currStage].hOffset = (
+            static_cast<uint64_t>(shapeBatchIdx) * vNumHead * numChunks
+            + static_cast<uint64_t>(vHeadIdx) * numChunks
+            + chunkIdx
+        ) * kHeadDim * vHeadDim;
+        offsets[currStage].gOffset = ovSeqBase;
+        offsets[currStage].attnWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * chunkSize;
+        offsets[currStage].hvWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * vHeadDim;
+        offsets[currStage].isFinalState = chunkIdx == (numChunks - 1) || (isVariedLen && gmChunkOffsets.GetValue(2 * chunkIdx + 3) == 0);
+        offsets[currStage].blockTokens = offsets[currStage].isFinalState ? (batchTokens - batchChunkIdx * chunkSize) : chunkSize;
+        offsets[currStage].vTileStart = vIdx * vBlockSize;
+        const uint32_t vRemaining = vHeadDim - offsets[currStage].vTileStart;
+        offsets[currStage].vTileDim = vRemaining < vBlockSize ? vRemaining : vBlockSize;
+        offsets[currStage].batchIdx = batchIdx; 
+        offsets[currStage].headIdx = vHeadIdx; 
+        offsets[currStage].chunkIdx = chunkIdx; 
+
+        taskIdx += cubeCoreNum;
+        
+        currStage = (currStage + 1) % PING_PONG_STAGES;
+    }
+
+
+};
+
+struct BlockSchedulerGdnFwdOCube : public BlockSchedulerGdnFwdO {
+    CATLASS_DEVICE
+    BlockSchedulerGdnFwdOCube() {}
+
+    CATLASS_DEVICE
+    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR tiling) {
+        BlockSchedulerGdnFwdO::Init(cu_seqlens, chunk_offsets, tiling, AscendC::GetBlockIdx(), AscendC::GetBlockNum());
+    }
+
+    CATLASS_DEVICE
+    GDNFwdOOffsets& GetCube1Offsets() {
+        return offsets[(currStage - 1) % PING_PONG_STAGES];
+    }
+
+    CATLASS_DEVICE
+    GDNFwdOOffsets& GetCube23Offsets() {
+        return offsets[(currStage - 2) % PING_PONG_STAGES];
+    }
+
+};
+
+}  // namespace Catlass::Gemm::Block
+
+#endif // CATLASS_GEMM_SCHEDULER_GDN_FWD_O_HPP

@@ -1,182 +1,231 @@
 import torch
-import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_gather,
+    get_pcp_group,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
-    tensor_model_parallel_reduce_scatter,
 )
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
 from vllm_ascend.ops.rotary_embedding import rope_forward_oot
 from vllm_ascend.ops.triton.muls_add import muls_add_triton
-from vllm_ascend.ops.weight_prefetch import maybe_npu_prefetch
-from vllm_ascend.utils import enable_sp_by_pass, is_vl_model, npu_stream_switch, prefetch_stream
 
 
-def _maybe_chunk_residual_impl(x: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+def _get_ep_local_sizes(dp_metadata, ep_group) -> list[int] | None:
+    """Return the SP token layout when the MoE runner installed it."""
+    if dp_metadata is None:
+        return None
+
     try:
-        get_forward_context()
-    except AssertionError:
-        return residual
+        local_sizes = dp_metadata.get_chunk_sizes_across_dp_rank()
+    except (AssertionError, AttributeError):
+        return None
 
-    if x.size(0) != residual.size(0):
-        pad_size = _EXTRA_CTX.pad_size
-        if pad_size > 0:
-            residual = F.pad(residual, (0, 0, 0, pad_size))
-        tp_size = get_tensor_model_parallel_world_size()
-        tp_rank = get_tensor_model_parallel_rank()
-        residual = torch.chunk(residual, tp_size, dim=0)[tp_rank]
+    if local_sizes is None:
+        return None
+    if len(local_sizes) != ep_group.world_size:
+        pcp_size = get_pcp_group().world_size
+        dp_size = get_dp_group().world_size
+        if len(local_sizes) * pcp_size != ep_group.world_size or len(local_sizes) % dp_size:
+            return None
+        sp_size = len(local_sizes) // dp_size
+        # Upstream describes DP x SP; EP ranks are ordered DP x PCP x TP.
+        local_sizes = [
+            size
+            for dp_rank in range(dp_size)
+            for _ in range(pcp_size)
+            for size in local_sizes[dp_rank * sp_size : (dp_rank + 1) * sp_size]
+        ]
+    return [int(size) for size in local_sizes]
 
-    return residual
 
-
-def _maybe_all_gather_and_maybe_unpad_impl(x: torch.Tensor, label: bool, is_ep_comm: bool = False) -> torch.Tensor:
-    try:
-        forward_context = get_forward_context()
-    except AssertionError:
+def _pad_to_ep_local_size(x: torch.Tensor, max_local_size: int) -> torch.Tensor:
+    """Make an EP all-gather input have the same first dimension on every rank."""
+    if x.shape[0] == max_local_size:
         return x
 
-    flash_comm_v1_enabled = _EXTRA_CTX.flash_comm_v1_enabled or (enable_sp_by_pass() and is_ep_comm)
-    if flash_comm_v1_enabled and label:
-        dp_metadata = forward_context.dp_metadata
-        if dp_metadata is None or not is_ep_comm:
-            x = tensor_model_parallel_all_gather(x, 0)
-            pad_size = _EXTRA_CTX.pad_size
-            if pad_size > 0:
-                x = x[:-pad_size]
+    padded = x.new_zeros((max_local_size, *x.shape[1:]))
+    copy_size = min(x.shape[0], max_local_size)
+    padded[:copy_size].copy_(x[:copy_size])
+    return padded
+
+
+def _maybe_all_gather_and_maybe_unpad_impl(x: torch.Tensor) -> torch.Tensor:
+    """EP communication only: EP all_gather followed by unpad according to the DP token distribution."""
+    input_tensor = x
+    forward_context = get_forward_context()
+    dp_metadata = forward_context.dp_metadata
+    ep_group = get_ep_group()
+    local_sizes = _get_ep_local_sizes(dp_metadata, ep_group)
+    if local_sizes is not None:
+        max_local_size = max(local_sizes)
+        # all_gather requires equal-length inputs on every rank: pad to
+        # max_local_size first, then trim back to each rank's real local size.
+        x = _pad_to_ep_local_size(x, max_local_size)
+    x = ep_group.all_gather(x, 0)
+    # Copy a single-rank result before any trimming, which can return a view of it.
+    if x is input_tensor:
+        x = x.clone(memory_format=torch.contiguous_format)
+    if dp_metadata is not None:
+        if local_sizes is not None:
+            # Uniform SP layout (ceil-div + repeat_interleave, the common
+            # SP-MoE case): every rank holds the same token count, so the
+            # gathered rows are already the global tokens in EP rank order
+            # and the re-assembly below would be an identity copy — run it
+            # only for genuinely uneven layouts.
+            if not all(size == local_sizes[0] for size in local_sizes):
+                max_local_size = max(local_sizes)
+                x = x.view(len(local_sizes), max_local_size, *x.shape[1:])
+                x = torch.cat([x[idx, :size] for idx, size in enumerate(local_sizes)], dim=0)
         else:
-            x = get_ep_group().all_gather(x, 0)
-            if enable_sp_by_pass():  # TODO: do unpad
-                return x
-            # unpad
-            num_tokens_across_dp_cpu = dp_metadata.num_tokens_across_dp_cpu
-            result = torch.empty((num_tokens_across_dp_cpu.sum(), *x.shape[1:]), device=x.device, dtype=x.dtype)
             dp_size = get_dp_group().world_size
-            x = x.view(dp_size, _EXTRA_CTX.padded_length, *x.shape[1:])
-            offset = 0
-            for idx in range(dp_size):
-                num_tokens_dp = num_tokens_across_dp_cpu[idx]
-                result[offset : offset + num_tokens_dp] = x[idx, :num_tokens_dp]
-                offset += num_tokens_dp
-            x = result
+            num_tokens_across_dp_cpu = dp_metadata.num_tokens_across_dp_cpu
+            if dp_size == 1:
+                # FlashComm topology (DP=1 + MoE sequence parallelism): the
+                # gathered tensor already holds the global tokens in EP rank
+                # order, so trimming the SP tail padding needs no copy.
+                x = x[: int(num_tokens_across_dp_cpu[0])]
+            else:
+                result = torch.empty((num_tokens_across_dp_cpu.sum(), *x.shape[1:]), device=x.device, dtype=x.dtype)
+                x = x.view(dp_size, _EXTRA_CTX.padded_length, *x.shape[1:])
+                offset = 0
+                for idx in range(dp_size):
+                    num_tokens_dp = int(num_tokens_across_dp_cpu[idx])
+                    result[offset : offset + num_tokens_dp] = x[idx, :num_tokens_dp]
+                    offset += num_tokens_dp
+                x = result
 
     return x
 
 
-def _maybe_pad_and_reduce_impl(x: torch.Tensor, is_ep_comm: bool = False) -> torch.Tensor:
-    try:
-        forward_context = get_forward_context()
-    except AssertionError:
-        return tensor_model_parallel_all_reduce(x)
-
-    flash_comm_v1_enabled = getattr(forward_context, "flash_comm_v1_enabled", False) or (
-        enable_sp_by_pass() and is_ep_comm
-    )
-
-    if not flash_comm_v1_enabled or (forward_context.is_draft_model and is_vl_model() and not is_ep_comm):
-        return tensor_model_parallel_all_reduce(x)
+def _maybe_pad_and_reduce(x: torch.Tensor) -> torch.Tensor:
+    """EP communication only: pad according to the DP token distribution, then EP reduce_scatter."""
+    forward_context = get_forward_context()
 
     dp_metadata = forward_context.dp_metadata
-    if dp_metadata is None or not is_ep_comm:
-        pad_size = _EXTRA_CTX.pad_size
-        if pad_size > 0:
-            x = F.pad(x, (0, 0, 0, pad_size))
-        return tensor_model_parallel_reduce_scatter(x, 0)
-    else:
-        if enable_sp_by_pass():
-            return get_ep_group().reduce_scatter(x.view(-1, *x.shape[1:]), 0)
-        # padding
-        dp_size = get_dp_group().world_size
-        num_tokens_across_dp_cpu = get_forward_context().dp_metadata.num_tokens_across_dp_cpu
-        padded_x = torch.empty((dp_size, _EXTRA_CTX.padded_length, *x.shape[1:]), device=x.device, dtype=x.dtype)
-        offset = 0
-        for idx in range(dp_size):
-            num_tokens_dp = num_tokens_across_dp_cpu[idx]
-            padded_x[idx, :num_tokens_dp] = x[offset : offset + num_tokens_dp]
-            offset += num_tokens_dp
+    if dp_metadata is None:
+        return get_ep_group().reduce_scatter(x, 0)
 
-        return get_ep_group().reduce_scatter(padded_x.view(-1, *x.shape[1:]), 0)
+    ep_group = get_ep_group()
+    local_sizes = _get_ep_local_sizes(dp_metadata, ep_group)
+    if local_sizes is not None:
+        # Non-uniform layout: pad each rank's shard to the common length
+        # before the collective, then trim the result back to this rank's
+        # original token count.
+        if not all(size == local_sizes[0] for size in local_sizes):
+            max_local_size = max(local_sizes)
+            padded_x = x.new_zeros((len(local_sizes), max_local_size, *x.shape[1:]))
+            offset = 0
+            for idx, size in enumerate(local_sizes):
+                padded_x[idx, :size] = x[offset : offset + size]
+                offset += size
+            reduced = ep_group.reduce_scatter(padded_x.view(-1, *x.shape[1:]), 0)
+            # The collective needs equal-sized chunks, while the next
+            # sequence-parallel layer expects this rank's original token count.
+            return reduced[: local_sizes[ep_group.rank_in_group]]
+        # Uniform SP layout: x is already the (world_size * max_local_size,
+        # ...) buffer that reduce_scatter consumes, and the per-rank trim
+        # above would be a no-op — skip the identity pad/rebuild.
+        return ep_group.reduce_scatter(x, 0)
+
+    # Pad each DP shard back to the common length before EP reduce-scatter.
+    dp_size = get_dp_group().world_size
+    num_tokens_across_dp_cpu = dp_metadata.num_tokens_across_dp_cpu
+    if dp_size == 1:
+        # FlashComm topology (DP=1 + MoE sequence parallelism): all ranks hold
+        # the same global token count, so only the SP tail needs padding
+        # instead of rebuilding the full padded buffer.
+        padded_length = _EXTRA_CTX.padded_length
+        if x.shape[0] != padded_length:
+            x = torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, padded_length - x.shape[0]))
+        return ep_group.reduce_scatter(x, 0)
+
+    padded_x = x.new_zeros((dp_size, _EXTRA_CTX.padded_length, *x.shape[1:]))
+    offset = 0
+    for idx in range(dp_size):
+        num_tokens_dp = int(num_tokens_across_dp_cpu[idx])
+        padded_x[idx, :num_tokens_dp] = x[offset : offset + num_tokens_dp]
+        offset += num_tokens_dp
+
+    return ep_group.reduce_scatter(padded_x.view(-1, *x.shape[1:]), 0)
 
 
-def _maybe_all_gather_and_maybe_unpad_fake(x: torch.Tensor, label: bool, is_ep_comm: bool = False) -> torch.Tensor:
-    if _EXTRA_CTX.flash_comm_v1_enabled and label:
+def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
+    output = _maybe_pad_and_reduce(x)
+    # The single-rank bypass can return x, so give the custom op an independent output.
+    return x.clone(memory_format=torch.contiguous_format) if output is x else output
+
+
+def _routed_output_is_reduced(layer_name: str) -> bool:
+    runner = get_forward_context().no_compile_layers[layer_name]
+    is_sequence_parallel = runner.moe_config.is_sequence_parallel
+    comm = get_moe_comm_type_for_layer(_EXTRA_CTX, layer_name)
+    return comm in {
+        MoECommType.MC2,
+        MoECommType.ALLTOALL,
+        MoECommType.FUSED_MC2,
+    } or (comm == MoECommType.ALLGATHER and is_sequence_parallel)
+
+
+def _tensor_model_parallel_all_reduce_inplace(tensor: torch.Tensor) -> None:
+    tp_group = get_tp_group()
+    if tp_group.world_size == 1:
+        return
+    comm = tp_group.device_communicator
+    if comm is None or getattr(comm, "quantized_ar", None) is not None:
+        reduced = tensor_model_parallel_all_reduce(tensor)
+        if reduced is not tensor:
+            tensor.copy_(reduced)
+        return
+    torch.distributed.all_reduce(tensor, group=tp_group.device_group)
+
+
+def _maybe_all_reduce_tensor_model_parallel_impl(
+    states: torch.Tensor,
+    layer_name: str,
+) -> None:
+    """Reduce routed output in place only if dispatch has not already reduced it."""
+    if _routed_output_is_reduced(layer_name):
+        return
+    _tensor_model_parallel_all_reduce_inplace(states)
+
+
+def _maybe_all_reduce_shared_expert_impl(
+    shared_output: torch.Tensor,
+    layer_name: str,
+) -> None:
+    """Reduce shared TP output in place when routed output is already reduced."""
+    if not _routed_output_is_reduced(layer_name):
+        return
+    _tensor_model_parallel_all_reduce_inplace(shared_output)
+
+
+def _maybe_all_gather_and_maybe_unpad_fake(x: torch.Tensor) -> torch.Tensor:
+    forward_context = get_forward_context()
+    ep_group = get_ep_group()
+    local_sizes = _get_ep_local_sizes(forward_context.dp_metadata, ep_group)
+    if local_sizes is not None:
+        return torch.empty((sum(local_sizes), *x.shape[1:]), device=x.device, dtype=x.dtype)
+
+    return torch.empty((x.shape[0] * ep_group.world_size, *x.shape[1:]), device=x.device, dtype=x.dtype)
+
+
+def _maybe_pad_and_reduce_fake(x: torch.Tensor) -> torch.Tensor:
+    forward_context = get_forward_context()
+    ep_group = get_ep_group()
+    local_sizes = _get_ep_local_sizes(forward_context.dp_metadata, ep_group)
+    if local_sizes is not None:
         return torch.empty(
-            (x.shape[0] * get_tensor_model_parallel_world_size(), *x.shape[1:]), device=x.device, dtype=x.dtype
+            (local_sizes[ep_group.rank_in_group], *x.shape[1:]),
+            device=x.device,
+            dtype=x.dtype,
         )
 
-    return x
-
-
-def _maybe_pad_and_reduce_fake(x: torch.Tensor, is_ep_comm: bool = False) -> torch.Tensor:
-    if _EXTRA_CTX.flash_comm_v1_enabled or enable_sp_by_pass():
-        return torch.empty(
-            (x.shape[0] // get_tensor_model_parallel_world_size(), *x.shape[1:]), device=x.device, dtype=x.dtype
-        )
-
-    return x
-
-
-def _prefetch_preprocess_impl(weight: torch.Tensor, start_flag: torch.Tensor, max_weight_size: int) -> None:
-    calculation_stream = torch_npu.npu.current_stream()
-    weight_prefetch_stream = prefetch_stream()
-    weight_prefetch_stream.wait_stream(calculation_stream)
-    with npu_stream_switch(weight_prefetch_stream):
-        maybe_npu_prefetch(inputs=weight, dependency=start_flag, max_size=max_weight_size)
-
-
-def _prefetch_preprocess_impl_fake(weight: torch.Tensor, start_flag: torch.Tensor, max_weight_size: int) -> None:
-    return
-
-
-def _prefetch_postprocess_impl(stop_flag: torch.Tensor) -> None:
-    calculation_stream = torch_npu.npu.current_stream()
-    weight_prefetch_stream = prefetch_stream()
-    calculation_stream.wait_stream(weight_prefetch_stream)
-
-
-def _prefetch_postprocess_impl_fake(stop_flag: torch.Tensor) -> None:
-    return
-
-
-def _maybe_all_reduce_tensor_model_parallel_impl(final_hidden_states: torch.Tensor) -> torch.Tensor:
-    moe_comm_type = _EXTRA_CTX.moe_comm_type
-    if (
-        moe_comm_type in {MoECommType.ALLTOALL, MoECommType.MC2, MoECommType.FUSED_MC2}
-        or _EXTRA_CTX.flash_comm_v1_enabled
-    ):
-        return final_hidden_states
-    else:
-        return tensor_model_parallel_all_reduce(final_hidden_states)
-
-
-def _matmul_and_reduce_impl(input_parallel: torch.Tensor, layer_name: str) -> torch.Tensor:
-    forward_context = get_forward_context()
-    self = forward_context.no_compile_layers[layer_name]
-    assert self.custom_op is not None
-    bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-    output = self.custom_op.matmul_and_reduce(input_parallel, bias_)
-
-    return output
-
-
-def _matmul_and_reduce_impl_fake(input_parallel: torch.Tensor, layer_name: str) -> torch.Tensor:
-    forward_context = get_forward_context()
-    self = forward_context.no_compile_layers[layer_name]
-    num_tokens = input_parallel.size(0)
-    if _EXTRA_CTX.flash_comm_v1_enabled:
-        num_tokens = num_tokens // self.tp_size
-    output = torch.empty(
-        size=(num_tokens, self.output_size_per_partition), device=input_parallel.device, dtype=input_parallel.dtype
-    )
-
-    return output
+    return torch.empty((x.shape[0] // ep_group.world_size, *x.shape[1:]), device=x.device, dtype=x.dtype)
 
 
 # TODO(Angazenn): The reason why we use a custom op to encapsulate npu_quantize
@@ -202,11 +251,20 @@ def _rope_forward_oot_impl_fake(
     query: torch.Tensor,
     key: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    head_dim: int,
+    head_size: int,
     rotary_dim: int,
     is_neox_style: bool = True,
+    offsets: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return query, key
+    if offsets is not None:
+        raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
+    if out_dtype is not None and out_dtype != torch.float8_e4m3fn:
+        raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
+    return (
+        torch.empty_like(query, dtype=out_dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(key, dtype=out_dtype, memory_format=torch.contiguous_format),
+    )
 
 
 def _muls_add_impl_fake(
@@ -216,14 +274,6 @@ def _muls_add_impl_fake(
 ) -> torch.Tensor:
     return torch.empty_like(x)
 
-
-direct_register_custom_op(
-    op_name="maybe_chunk_residual",
-    op_func=_maybe_chunk_residual_impl,
-    fake_impl=lambda x, residual: torch.empty_like(x),
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
 
 direct_register_custom_op(
     op_name="maybe_all_gather_and_maybe_unpad",
@@ -242,34 +292,18 @@ direct_register_custom_op(
 )
 
 direct_register_custom_op(
-    op_name="prefetch_preprocess",
-    op_func=_prefetch_preprocess_impl,
-    fake_impl=_prefetch_preprocess_impl_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-direct_register_custom_op(
-    op_name="prefetch_postprocess",
-    op_func=_prefetch_postprocess_impl,
-    fake_impl=_prefetch_postprocess_impl_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-direct_register_custom_op(
     op_name="maybe_all_reduce_tensor_model_parallel",
     op_func=_maybe_all_reduce_tensor_model_parallel_impl,
-    fake_impl=lambda x: x,
-    mutates_args=[],
+    fake_impl=lambda states, layer_name: None,
+    mutates_args=["states"],
     dispatch_key="PrivateUse1",
 )
 
 direct_register_custom_op(
-    op_name="matmul_and_reduce",
-    op_func=_matmul_and_reduce_impl,
-    fake_impl=_matmul_and_reduce_impl_fake,
-    mutates_args=[],
+    op_name="maybe_all_reduce_shared_expert",
+    op_func=_maybe_all_reduce_shared_expert_impl,
+    fake_impl=lambda shared_output, layer_name: None,
+    mutates_args=["shared_output"],
     dispatch_key="PrivateUse1",
 )
 

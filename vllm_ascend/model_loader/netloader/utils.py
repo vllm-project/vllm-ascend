@@ -16,20 +16,51 @@
 
 import os
 import socket
+from typing import Any
 
 import regex as re
 from vllm.logger import logger
 
+_DEFAULT_LOADER_EXTRA_KEYS = (
+    "enable_multithread_load",
+    "num_threads",
+    "enable_weights_track",
+)
 
-def find_free_port():
+
+def disk_fallback_loader_extra_config(existing_extra: Any) -> dict[str, Any]:
+    """Extra config DefaultModelLoader accepts on a local-disk fallback.
+
+    Netloader extras carry SOURCE / LISTEN_PORT, which DefaultModelLoader
+    rejects, so the fallback used to drop the whole dict and silently lose the
+    user's multithread-load settings. Keep the keys DefaultModelLoader knows
+    and drop the rest. Defaults are left to vLLM.
     """
-    Finds a free port on the local machine.
+    kept: dict[str, Any] = {}
+    if isinstance(existing_extra, dict):
+        for key in _DEFAULT_LOADER_EXTRA_KEYS:
+            if key in existing_extra:
+                kept[key] = existing_extra[key]
+    return kept
+
+
+def find_free_port(host: str = "127.0.0.1"):
+    """
+    Finds a TCP port that is free on ``host``.
+
+    The probe must use the same address the caller will later bind: a port
+    that is free on loopback can already be held on the node's non-loopback
+    address (or vice versa), which would make the later bind fail.
+
+    Parameters:
+    - host: Address to probe. Defaults to loopback for callers that bind
+      127.0.0.1; pass the listener address (e.g. the driver IP) otherwise.
 
     Returns:
     - A free port number.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
+        s.bind((host, 0))
         return s.getsockname()[1]
 
 

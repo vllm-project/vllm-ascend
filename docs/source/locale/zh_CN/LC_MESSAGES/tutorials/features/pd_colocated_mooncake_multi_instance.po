@@ -1,522 +1,382 @@
 # SOME DESCRIPTIVE TITLE.
-# Copyright (C) 2025, vllm-ascend team
-# This file is distributed under the same license as the vllm-ascend
-# package.
+# Copyright (C) 2026, vllm-ascend team
+# This file is distributed under the same license as the vllm-ascend package.
 # FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
 #
 msgid ""
 msgstr ""
-"Project-Id-Version: vllm-ascend \n"
+"Project-Id-Version: vllm-ascend\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-06-04 05:04+0000\n"
-"PO-Revision-Date: 2026-04-10 18:37+0800\n"
-"Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
-"Language: zh_CN\n"
+"POT-Creation-Date: 2026-07-08 14:01+0000\n"
+"PO-Revision-Date: 2026-07-08 14:01+0000\n"
+"Last-Translator: \n"
 "Language-Team: zh_CN <LL@li.org>\n"
-"Plural-Forms: nplurals=1; plural=0;\n"
+"Language: zh_CN\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"Generated-By: detect_po_changes.py\n"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:1
-msgid "PD-Colocated with Mooncake Multi-Instance"
-msgstr "基于 Mooncake 多实例的 PD 共置部署"
+msgid "# PD-Colocated with Mooncake Multi-Instance"
+msgstr "# 基于Mooncake多实例的PD共置部署"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:3
-msgid "Getting Started"
-msgstr "快速开始"
+msgid "## Getting Started"
+msgstr "## 快速开始"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:5
 msgid ""
-"vLLM-Ascend now supports PD-colocated deployment with Mooncake features. "
-"This guide provides step-by-step instructions to test these features with"
-" constrained resources."
-msgstr "vLLM-Ascend 现已支持基于 Mooncake 特性的 PD 共置部署。本指南提供逐步说明，指导如何在有限资源下测试这些特性。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:9
-msgid ""
-"Using the Qwen2.5-72B-Instruct model as an example, this guide "
-"demonstrates how to use vllm-ascend {{vllm_ascend_version}} (with vLLM "
-"{{vllm_version}}) on two Atlas 800T A2 nodes to deploy two vLLM "
-"instances. Each instance occupies 4 NPU cards and uses PD-colocated "
-"deployment."
+"Using the Qwen2.5-72B-Instruct model as an example, this guide demonstrates\n"
+"how to use vllm-ascend {{vllm_ascend_version}} (with vLLM {{vllm_version}}) on two Atlas 800T A2\n"
+"nodes to deploy two vLLM instances. Each instance occupies 4 NPU cards and\n"
+"uses PD-colocated deployment."
 msgstr ""
-"本指南以 Qwen2.5-72B-Instruct 模型为例，演示如何在两台 Atlas 800T A2 节点上使用 vllm-ascend "
-"{{vllm_ascend_version}}（配合 vLLM {{vllm_version}}）部署两个 vLLM 实例。每个实例占用 4 张 NPU 卡，并采用 PD 共置部署模式。"
+"以 Qwen2.5-72B-Instruct 模型为例，本指南演示如何在两台 Atlas 800T A2\n"
+"节点上使用 vllm-ascend {{vllm_ascend_version}}（基于 vLLM {{vllm_version}}）部署两个 vLLM 实例。\n"
+"每个实例占用 4 张 NPU 卡，并采用 PD 共置部署方式。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:14
-msgid "Verify Multi-Node Communication Environment"
-msgstr "验证多节点通信环境"
+msgid "## Verify Multi-Node Communication Environment"
+msgstr "## 验证多节点通信环境"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:16
-msgid "Physical Layer Requirements"
-msgstr "物理层要求"
+msgid "### Physical Layer Requirements"
+msgstr "### 物理层要求"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:18
 msgid ""
-"The two Atlas 800T A2 nodes must be physically interconnected via a RoCE "
-"network. Without RoCE interconnection, cross-node KV Cache access "
-"performance will be significantly degraded."
-msgstr "两台 Atlas 800T A2 节点必须通过 RoCE 网络进行物理互联。如果没有 RoCE 互联，跨节点 KV 缓存访问性能将显著下降。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:21
-msgid ""
-"All NPU cards must communicate properly. Intra-node communication uses "
-"HCCS, while inter-node communication uses the RoCE network."
-msgstr "所有 NPU 卡必须能够正常通信。节点内通信使用 HCCS，节点间通信使用 RoCE 网络。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:24
-msgid "Verification Process"
-msgstr "验证流程"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:26
-msgid ""
-"The following process serves as a reference example. Please modify "
-"parameters such as IP addresses according to your actual environment."
-msgstr "以下流程仅供参考。请根据实际环境修改 IP 地址等参数。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:29
-msgid "Single Node Verification:"
-msgstr "单节点验证："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:31
-msgid ""
-"Execute the following commands sequentially. The results must all be "
-"`success` and the status must be `UP`:"
-msgstr "依次执行以下命令。结果必须全部为 `success`，状态必须为 `UP`："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:47
-msgid "Check NPU HCCN Configuration:"
-msgstr "检查 NPU HCCN 配置："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:49
-msgid ""
-"Ensure that the hccn.conf file exists in the environment. If using "
-"Docker, mount it into the container."
-msgstr "确保环境中存在 hccn.conf 文件。如果使用 Docker，请将其挂载到容器中。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:56
-msgid "Get NPU IP Addresses:"
-msgstr "获取 NPU IP 地址："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:62
-msgid "Cross-Node PING Test:"
-msgstr "跨节点 PING 测试："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:70
-msgid "Check NPU TLS Configuration"
-msgstr "检查 NPU TLS 配置"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:77
-msgid "Run with Docker"
-msgstr "使用 Docker 运行"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:79
-msgid "Start a Docker container on each node."
-msgstr "在每个节点上启动 Docker 容器。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:112
-msgid "(Optional) Install Mooncake"
-msgstr "（可选）安装 Mooncake"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:114
-msgid ""
-"Mooncake is pre-installed and functional in the {{vllm_ascend_version}} "
-"image. The following installation steps are optional."
-msgstr "Mooncake 在 {{vllm_ascend_version}} 镜像中已预安装并可正常使用。以下安装步骤为可选操作。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:117
-msgid ""
-"Mooncake is the serving platform for Kimi, a leading LLM service provided"
-" by Moonshot AI. Installation and compilation guide: <https://github.com"
-"/kvcache-ai/Mooncake?tab=readme-ov-file#build-and-use-binaries>."
+"- The two Atlas 800T A2 nodes must be physically interconnected via a RoCE\n"
+"  network. Without RoCE interconnection, cross-node KV Cache access\n"
+"  performance will be significantly degraded.\n"
+"- All NPU cards must communicate properly. Intra-node communication uses HCCS,\n"
+"  while inter-node communication uses the RoCE network."
 msgstr ""
-"Mooncake 是 Moonshot AI 提供的领先大语言模型服务 Kimi "
-"的服务平台。安装与编译指南：<https://github.com/kvcache-ai/Mooncake?tab=readme-ov-file"
-"#build-and-use-binaries>。"
+"- 两台 Atlas 800T A2 节点必须通过 RoCE 网络进行物理互联。\n"
+"  若无 RoCE 互联，跨节点 KV Cache 访问性能将显著下降。\n"
+"- 所有 NPU 卡必须正常通信。节点内通信使用 HCCS，\n"
+"  节点间通信使用 RoCE 网络。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:121
+msgid "### Verification Process"
+msgstr "### 验证流程"
+
+msgid ""
+"The following process serves as a reference example. Please modify parameters\n"
+"such as IP addresses according to your actual environment."
+msgstr "以下流程作为参考示例。请根据实际环境修改 IP 地址等参数。"
+
+msgid "1. Single Node Verification:"
+msgstr "1. 单节点验证："
+
+msgid "2. Check NPU HCCN Configuration:"
+msgstr "2. 检查 NPU HCCN 配置："
+
+msgid "3. Get NPU IP Addresses:"
+msgstr "3. 获取 NPU IP 地址："
+
+msgid "4. Cross-Node PING Test:"
+msgstr "4. 跨节点 PING 测试："
+
+msgid "## Run with Docker"
+msgstr "## 使用 Docker 运行"
+
+msgid "## (Optional) Install Mooncake"
+msgstr "## （可选）安装 Mooncake"
+
+msgid ""
+"Mooncake is pre-installed and functional in the {{vllm_ascend_version}} image.\n"
+"The following installation steps are optional."
+msgstr ""
+"Mooncake 已在 {{vllm_ascend_version}} 镜像中预装并可正常使用。\n"
+"以下安装步骤为可选操作。"
+
 msgid "First, obtain the Mooncake project using the following command:"
 msgstr "首先，使用以下命令获取 Mooncake 项目："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:129
 msgid "Install MPI:"
 msgstr "安装 MPI："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:135
 msgid "Install the relevant dependencies (Go installation is not required):"
 msgstr "安装相关依赖（无需安装 Go）："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:141
 msgid "Compile and install:"
 msgstr "编译并安装："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:151
 msgid "After installation, verify that Mooncake is installed correctly:"
 msgstr "安装完成后，验证 Mooncake 是否正确安装："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:160
-msgid "Start Mooncake Master Service"
-msgstr "启动 Mooncake 主服务"
+msgid "## Start Mooncake Master Service"
+msgstr "## 启动 Mooncake Master 服务"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:162
 msgid ""
-"To start the Mooncake master service in one of the node containers, use "
-"the following command:"
-msgstr "要在其中一个节点容器中启动 Mooncake 主服务，请使用以下命令："
+"To start the Mooncake master service in one of the node containers, use the\n"
+"following command:"
+msgstr ""
+"要在某个节点容器中启动 Mooncake master 服务，请使用\n"
+"以下命令："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Parameter"
-msgstr "参数"
+msgid "## Create a Mooncake Configuration File Named mooncake.json"
+msgstr "## 创建名为 mooncake.json 的 Mooncake 配置文件"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Value"
-msgstr "值"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Explanation"
-msgstr "说明"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "port"
-msgstr "port"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "50088"
-msgstr "50088"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Port for the master service"
-msgstr "主服务的端口"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "eviction_high_watermark_ratio"
-msgstr "eviction_high_watermark_ratio"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "0.95"
-msgstr "0.95"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "High watermark ratio (95% threshold)"
-msgstr "高水位线比例（95% 阈值）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "eviction_ratio"
-msgstr "eviction_ratio"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "0.05"
-msgstr "0.05"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Percentage to evict when full (5%)"
-msgstr "存满时的淘汰比例（5%）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:179
-msgid "Create a Mooncake Configuration File Named mooncake.json"
-msgstr "创建名为 mooncake.json 的 Mooncake 配置文件"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:181
 msgid "The template for the mooncake.json file is as follows:"
 msgstr "mooncake.json 文件的模板如下："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "metadata_server"
-msgstr "metadata_server"
+msgid "## vLLM Instance Deployment"
+msgstr "## vLLM 实例部署"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "P2PHANDSHAKE"
-msgstr "P2PHANDSHAKE"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Point-to-point handshake mode"
-msgstr "点对点握手模式"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "protocol"
-msgstr "protocol"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "ascend"
-msgstr "ascend"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Ascend proprietary protocol"
-msgstr "Ascend 专有协议"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "master_server_address"
-msgstr "master_server_address"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "90.90.100.188:50088(for example)"
-msgstr "90.90.100.188:50088（示例）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Master server address"
-msgstr "主服务器地址"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "global_segment_size"
-msgstr "global_segment_size"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "107374182400"
-msgstr "107374182400"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Size per segment (100 GB)"
-msgstr "每段大小（100 GB）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:200
-msgid "vLLM Instance Deployment"
-msgstr "vLLM 实例部署"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:202
 msgid ""
-"Create containers on both Node 1 and Node 2, and launch the Qwen2.5-72B-"
-"Instruct model service in each to test the reusability and performance of"
-" cross-node, cross-instance KV Cache. Instance 1 utilizes NPU cards [0-3]"
-" on the first Atlas 800T A2 server, while Instance 2 utilizes cards [0-3]"
-" on the second server."
+"Create containers on both Node 1 and Node 2, and launch the\n"
+"Qwen2.5-72B-Instruct model service in each to test the reusability and\n"
+"performance of cross-node, cross-instance KV Cache. Instance 1 utilizes NPU\n"
+"cards [0-3] on the first Atlas 800T A2 server, while Instance 2 utilizes\n"
+"cards [0-3] on the second server."
 msgstr ""
-"在节点 1 和节点 2 上分别创建容器，并在每个容器中启动 Qwen2.5-72B-Instruct 模型服务，以测试跨节点、跨实例 KV "
-"缓存的复用性和性能。实例 1 使用第一台 Atlas 800T A2 服务器上的 NPU 卡 [0-3]，实例 2 使用第二台服务器上的 NPU "
-"卡 [0-3]。"
+"在节点 1 和节点 2 上分别创建容器，并在每个容器中启动\n"
+"Qwen2.5-72B-Instruct 模型服务，以测试跨节点、跨实例 KV Cache 的\n"
+"可复用性和性能。实例 1 使用第一台 Atlas 800T A2 服务器上的 NPU\n"
+"卡 [0-3]，实例 2 使用第二台服务器上的卡 [0-3]。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:208
-msgid "Deploy Instance 1"
-msgstr "部署实例 1"
+msgid "### Deploy Instance 1"
+msgstr "### 部署实例 1"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:210
 msgid ""
-"Replace file paths, host, and port parameters based on your actual "
-"environment configuration."
-msgstr "请根据实际环境配置替换文件路径、主机和端口参数。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:242
-msgid "Deploy Instance 2"
-msgstr "部署实例 2"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:244
-msgid ""
-"The deployment method for Instance 2 is identical to Instance 1. Simply "
-"modify the `--host` and `--port` parameters according to your Instance 2 "
+"Replace file paths, host, and port parameters based on your actual environment\n"
 "configuration."
-msgstr "实例 2 的部署方法与实例 1 相同。只需根据实例 2 的配置修改 `--host` 和 `--port` 参数即可。"
+msgstr "根据实际环境配置替换文件路径、host 和 port 参数。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:248
-msgid "Configuration Parameters"
-msgstr "配置参数"
+msgid "### Deploy Instance 2"
+msgstr "### 部署实例 2"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "kv_connector"
-msgstr "kv_connector"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "MooncakeConnectorStoreV1"
-msgstr "MooncakeConnectorStoreV1"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Use StoreV1 version"
-msgstr "使用 StoreV1 版本"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "kv_role"
-msgstr "kv_role"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "kv_both"
-msgstr "kv_both"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Enable both produce and consume"
-msgstr "同时启用生产和消费"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "use_layerwise"
-msgstr "use_layerwise"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "false"
-msgstr "false"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Transfer entire cache (see note)"
-msgstr "传输整个缓存（参见说明）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "mooncake_rpc_port"
-msgstr "mooncake_rpc_port"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "0"
-msgstr "0"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Automatic port assignment"
-msgstr "自动分配端口"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "load_async"
-msgstr "load_async"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "true"
-msgstr "true"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Enable asynchronous loading"
-msgstr "启用异步加载"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "register_buffer"
-msgstr "register_buffer"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Required for PD-colocated mode"
-msgstr "PD 共置模式下必需"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:259
-msgid "**Note on use_layerwise:**"
-msgstr "**关于 use_layerwise 的说明：**"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:261
 msgid ""
-"`false`: Transfer entire KV Cache (suitable for cross-node with "
-"sufficient bandwidth)"
-msgstr "`false`：传输整个 KV 缓存（适用于带宽充足的跨节点场景）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:263
-msgid ""
-"`true`: Layer-by-layer transfer (suitable for single-node memory "
-"constraints)"
-msgstr "`true`：逐层传输（适用于单节点内存受限场景）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:266
-msgid "Benchmark"
-msgstr "基准测试"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:268
-msgid ""
-"We recommend using the **AISBench** tool to assess performance. The test "
-"uses **Dataset A**, consisting of fully random data, with the following "
-"configuration:"
-msgstr "我们推荐使用 **AISBench** 工具评估性能。测试使用完全随机数据的**数据集 A**，配置如下："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:272
-msgid "Input/output tokens: 1024/10"
-msgstr "输入/输出 token：1024/10"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:273
-msgid "Total requests: 100"
-msgstr "总请求数：100"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:274
-msgid "Concurrency: 25"
-msgstr "并发数：25"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:276
-msgid "The test procedure consists of three steps:"
-msgstr "测试流程包含三个步骤："
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:278
-msgid "Step 1: Baseline (No Cache)"
-msgstr "步骤 1：基线（无缓存）"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:280
-msgid ""
-"Send Dataset A to Instance 1 on Node 1 and record the Time to First Token"
-" (TTFT) as **TTFT1**."
-msgstr "将数据集 A 发送到节点 1 上的实例 1，记录首 token 时间（TTFT）为 **TTFT1**。"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:283
-msgid "Preparation for Step 2"
-msgstr "步骤 2 的准备"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:285
-msgid ""
-"Before Step 2, send a fully random Dataset B to Instance 1. Due to the "
-"unified on-chip memory/DRAM KV Cache with LRU (Least Recently Used) "
-"eviction policy, Dataset B's cache evicts Dataset A's cache from on-chip "
-"memory, leaving Dataset A's cache only in Node 1's DRAM."
+"The deployment method for Instance 2 is identical to Instance 1. Simply\n"
+"modify the `--host` and `--port` parameters according to your Instance 2\n"
+"configuration."
 msgstr ""
-"在步骤 2 之前，将完全随机的数据集 B 发送到实例 1。由于采用 LRU（最近最少使用）淘汰策略的统一片上内存/DRAM KV 缓存，数据集 B"
-" 的缓存会将数据集 A 的缓存从片上内存中淘汰，使得数据集 A 的缓存仅保留在节点 1 的 DRAM 中。"
+"实例 2 的部署方法与实例 1 相同。只需根据实例 2 的配置\n"
+"修改 `--host` 和 `--port` 参数即可。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:290
-msgid "Step 2: Local DRAM Hit"
-msgstr "步骤 2：本地 DRAM 命中"
+msgid "### Configuration Parameters"
+msgstr "### 配置参数"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:292
+msgid "## Benchmark"
+msgstr "## 基准测试"
+
+msgid "### Step 1: Baseline (No Cache)"
+msgstr "### 步骤1：基准测试（无缓存）"
+
+msgid "### Preparation for Step 2"
+msgstr "### 步骤2准备"
+
+msgid "### Test Results"
+msgstr "### 测试结果"
+
 msgid ""
-"Send Dataset A to Instance 1 again to measure the performance when "
-"hitting the KV Cache in local DRAM. Record the TTFT as **TTFT2**."
-msgstr "再次将数据集 A 发送到实例 1，测量命中本地 DRAM 中 KV 缓存时的性能。记录 TTFT 为 **TTFT2**。"
+"| Parameter                     | Value | Explanation"
+"                           |"
+msgstr "| 参数 | 值 | 说明 |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:295
-msgid "Step 3: Cross-Node DRAM Hit"
-msgstr "步骤 3：跨节点 DRAM 命中"
-
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:297
 msgid ""
-"Send Dataset A to Instance 2. With the Mooncake KV Cache pool, this "
-"results in a cross-node KV Cache hit from Node 1's DRAM. Record the TTFT "
-"as **TTFT3**."
+"| Parameter   | Value                  | Explanation"
+"                           |"
+msgstr "| 参数 | 值 | 说明 |"
+
+msgid ""
+"| Parameter         | Value                 | Explanation"
+"                      |"
+msgstr "| 参数 | 值 | 说明 |"
+
+msgid ""
+"| metadata_server | P2PHANDSHAKE              | Point-to-point handshake "
+"mode  |"
 msgstr ""
-"将数据集 A 发送到实例 2。借助 Mooncake KV 缓存池，这将实现从节点 1 DRAM 的跨节点 KV 缓存命中。记录 TTFT 为 "
-"**TTFT3**。"
+"| metadata_server | P2PHANDSHAKE              | 点对点握手模式                  |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:301
-msgid "**Model Configuration**:"
-msgstr "**模型配置**："
+msgid ""
+"| protocol              | ascend              | Ascend proprietary protocol"
+"    |"
+msgstr ""
+"| protocol              | ascend              | Ascend 专有协议                 "
+"|"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:329
-msgid "**Performance Benchmarking Commands**:"
-msgstr "**性能基准测试命令**："
+msgid ""
+"| kv_connector      | MooncakeConnectorStoreV1 | Use StoreV1 version"
+"           |"
+msgstr ""
+"| kv_connector      | MooncakeConnectorStoreV1 | 使用 StoreV1 版本             |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md:337
-msgid "Test Results"
-msgstr "测试结果"
+msgid ""
+"| kv_role         | kv_both                | Enable both produce and consume"
+"  |"
+msgstr ""
+"| kv_role         | kv_both                | 同时启用生产和消费               |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Requests"
-msgstr "请求数"
+msgid ""
+"| use_layerwise     | false                | Transfer entire cache (see "
+"note) |"
+msgstr "| use_layerwise     | false                | 传输整个缓存（参见注释）         |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "Concur"
-msgstr "并发数"
+msgid ""
+"| load_async        | true                 | Enable asynchronous loading"
+"      |"
+msgstr ""
+"| load_async        | true                 | 启用异步加载                     |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "TTFT1 (ms)"
-msgstr "TTFT1（毫秒）"
+msgid ""
+"| register_buffer   | true                 | Required for PD-colocated mode"
+"   |"
+msgstr ""
+"| register_buffer   | true                 | PD 同地部署模式必需              |"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "TTFT2 (ms)"
-msgstr "TTFT2（毫秒）"
+msgid ""
+"Execute the following commands sequentially. The results must all be\n"
+"    `success` and the status must be `UP`:"
+msgstr ""
+"请按顺序执行以下命令。所有结果必须为\n"
+"    `success`，且状态必须为 `UP`："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "TTFT3 (ms)"
-msgstr "TTFT3（毫秒）"
+msgid ""
+"Ensure that the hccn.conf file exists in the environment. If using Docker,\n"
+"    mount it into the container."
+msgstr ""
+"请确保环境中存在 hccn.conf 文件。如果使用 Docker，\n"
+"    请将其挂载到容器中。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "100"
-msgstr "100"
+msgid ""
+"vllm-ascend now supports PD-colocated deployment with Mooncake features.\n"
+"This guide provides step-by-step instructions to test these features with\n"
+"constrained resources."
+msgstr ""
+"vllm-ascend 现已支持基于 Mooncake 特性的 PD 混部部署。\n"
+"本指南提供在资源受限条件下测试这些特性的分步操作说明。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "25"
-msgstr "25"
+msgid "5. Check NPU TLS Configuration:"
+msgstr "5. 检查 NPU TLS 配置："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "2322"
-msgstr "2322"
+msgid ""
+"Mooncake is the serving platform for Kimi, a leading LLM service provided by\n"
+"Moonshot AI. Installation and compilation guide: [Installation and compilation guide](https://github.com/kvcache-ai/Mooncake?tab=readme-ov-file#build-and-use-binaries)."
+msgstr ""
+"Mooncake 是 Kimi 的服务平台，Kimi 是 Moonshot AI 提供的一款领先的 LLM "
+"服务。安装与编译指南：[安装与编译指南](https://github.com/kvcache-ai/Mooncake?tab=readme-ov-"
+"file#build-and-use-binaries)。"
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "739"
-msgstr "739"
+msgid "Expected output path:"
+msgstr "预期输出路径："
 
-#: ../../source/tutorials/features/pd_colocated_mooncake_multi_instance.md
-msgid "948"
-msgstr "948"
+msgid "**Note on use_layerwise**:"
+msgstr "**关于 use_layerwise 的说明**："
+
+msgid ""
+"- `false`: Transfer entire KV Cache (suitable for cross-node with sufficient\n"
+"  bandwidth).\n"
+"- `true`: Layer-by-layer transfer (suitable for single-node memory\n"
+"  constraints)."
+msgstr ""
+"- `false`：传输整个 KV Cache（适用于带宽充足的跨节点场景）。\n"
+"- `true`：逐层传输（适用于单节点内存受限场景）。"
+
+msgid "| Requests | Concurrency | TTFT1 (ms) | TTFT2 (ms) | TTFT3 (ms) |"
+msgstr "| 请求数 | 并发数 | TTFT1 (ms) | TTFT2 (ms) | TTFT3 (ms) |"
+
+msgid ""
+"Start a Docker container on each node. The command needs [Ascend Docker "
+"Runtime](../../getting_started/installation.md#installation-ascend-docker-"
+"runtime) on the host and selects four NPUs with "
+"`ASCEND_VISIBLE_DEVICES=0-3`."
+msgstr ""
+"在每个节点上启动 Docker 容器。该命令需要宿主机上安装 [Ascend Docker "
+"Runtime](../../getting_started/installation.md#installation-ascend-docker-"
+"runtime)，并通过 `ASCEND_VISIBLE_DEVICES=0-3` 选择四个 NPU。"
+
+msgid ""
+"| master_server_address | `<your_server_ip>:50088` | Master server address |"
+msgstr "| master_server_address | `<your_server_ip>:50088` | 主服务器地址 |"
+
+msgid ""
+"This example uses AISBench 3.1.0 to measure time to first token (TTFT).\n"
+"Locate its streaming chat model configuration with\n"
+"`ais_bench --models vllm_api_stream_chat --search`.\n"
+"Set `path` to the Qwen2.5-72B-Instruct model directory, `model` to `qwen`,\n"
+"and `host_ip` and `host_port` to Instance 1. Set `batch_size=25`,\n"
+"`max_out_len=10`, and `generation_kwargs=dict(temperature=0, ignore_eos=True)`."
+msgstr ""
+"本示例使用 AISBench 3.1.0 测量首 token 时延（TTFT）。\n"
+"可通过\n"
+"`ais_bench --models vllm_api_stream_chat --search` 定位其流式聊天模型配置。\n"
+"将 `path` 设置为 Qwen2.5-72B-Instruct 模型目录，将 `model` 设置为 `qwen`，\n"
+"并将 `host_ip` 和 `host_port` 设置为实例 1。设置 `batch_size=25`、\n"
+"`max_out_len=10` 和 `generation_kwargs=dict(temperature=0, ignore_eos=True)`。"
+
+msgid ""
+"On the benchmark client, generate two JSONL files once. With the default\n"
+"AISBench QA prompt and Qwen2.5-72B-Instruct chat template, 988 random digits\n"
+"give 1,024 input tokens including formatting. If you change either template,\n"
+"adjust the digit count using the input token count reported by the service.\n"
+"Keep `dataset_a.jsonl` for all three measurements so they use identical prompts.\n"
+"Run the following block and the replay commands in the same Bash session."
+msgstr ""
+"在压测客户端上，一次性生成两个 JSONL 文件。使用默认的\n"
+"AISBench QA prompt 和 Qwen2.5-72B-Instruct 聊天模板时，988 个随机数字\n"
+"（含格式部分）可产生 1,024 个输入 token。如果更改其中任一模板，\n"
+"请根据服务报告的输入 token 数调整数字的个数。\n"
+"在全部三次测量中都保留 `dataset_a.jsonl`，以确保它们使用完全相同的 prompt。\n"
+"请在同一 Bash 会话中运行下面的代码块和回放命令。"
+
+msgid ""
+"Start with fresh instances and an empty Mooncake store so that A has no entries\n"
+"from an earlier run. Keep other traffic off the instances during the benchmark.\n"
+"Run `run_dataset dataset_a.jsonl` against Instance 1 and record **TTFT1**.\n"
+"Use the same TTFT statistic from the AISBench summary for each run."
+msgstr ""
+"请使用全新的实例和空的 Mooncake 存储启动，以确保 A 不包含\n"
+"来自此前运行的条目。压测期间请勿在实例上运行其他流量。\n"
+"对实例 1 运行 `run_dataset dataset_a.jsonl` 并记录 **TTFT1**。\n"
+"每次运行都使用 AISBench 摘要中相同的 TTFT 统计口径。"
+
+msgid ""
+"Run `run_dataset dataset_b.jsonl` against Instance 1. Size B so that its\n"
+"distinct KV blocks fill the device KV cache while the Mooncake store still\n"
+"has room for A and B. The 200 requests above are an example. Adjust the count\n"
+"using the device KV cache capacity in tokens from the vLLM startup log."
+msgstr ""
+"对实例 1 运行 `run_dataset dataset_b.jsonl`。调整 B 的规模，使其\n"
+"不同的 KV 块填满设备 KV 缓存，同时 Mooncake 存储仍\n"
+"有空间容纳 A 和 B。上面的 200 个请求仅为示例。请根据\n"
+"vLLM 启动日志中设备 KV 缓存的 token 容量调整该数量。"
+
+msgid "### Step 2: Replay on Instance 1 {id=\"step-2-local-dram-hit\"}"
+msgstr "### 步骤 2：在实例 1 上回放 {id=\"step-2-local-dram-hit\"}"
+
+msgid ""
+"Run `run_dataset dataset_a.jsonl` again against Instance 1 and record **TTFT2**.\n"
+"Compare the changes in `vllm:prefix_cache_hits_total` (device) and\n"
+"`vllm:external_prefix_cache_hits_total` (Mooncake) on its `/metrics` endpoint\n"
+"before and after this replay. Both counters count tokens. External hits should\n"
+"account for most of A's cacheable input tokens. If most hits still come from\n"
+"the device, repeat from the cold baseline with a larger B. If both counts are\n"
+"low, check whether A's blocks were stored and retained in Mooncake."
+msgstr ""
+"再次对实例 1 运行 `run_dataset dataset_a.jsonl` 并记录 **TTFT2**。\n"
+"对比本次回放前后其 `/metrics` 端点上\n"
+"`vllm:prefix_cache_hits_total`（设备）和\n"
+"`vllm:external_prefix_cache_hits_total`（Mooncake）的变化。\n"
+"两个计数器都以 token 计数。外部命中应\n"
+"占 A 可缓存输入 token 的大部分。如果大部分命中仍来自\n"
+"设备，请使用更大的 B 从冷基线重新开始。如果两个计数都\n"
+"很低，请检查 A 的块是否已存储并保留在 Mooncake 中。"
+
+msgid "### Step 3: Replay on Instance 2 {id=\"step-3-cross-node-dram-hit\"}"
+msgstr "### 步骤 3：在实例 2 上回放 {id=\"step-3-cross-node-dram-hit\"}"
+
+msgid ""
+"Set `host_ip` and `host_port` in the AISBench model configuration to Instance 2\n"
+"and run `run_dataset dataset_a.jsonl`. Record **TTFT3** and check the external\n"
+"prefix cache hit counter before and after this replay on Instance 2. Compare\n"
+"the increase with A's cacheable input tokens to see how much was reused\n"
+"through the connector. To attribute reads to Node 1's DRAM,\n"
+"verify that the Mooncake transfers read A's blocks from segments on Node 1."
+msgstr ""
+"将 AISBench 模型配置中的 `host_ip` 和 `host_port` 设置为实例 2，\n"
+"并运行 `run_dataset dataset_a.jsonl`。记录 **TTFT3**，并检查实例 2 上\n"
+"本次回放前后的外部前缀缓存命中计数器。将\n"
+"增量与 A 的可缓存输入 token 进行对比，以了解有多少内容通过连接器\n"
+"被复用。要将读操作归因到节点 1 的 DRAM，\n"
+"请确认 Mooncake 传输是从节点 1 上的段读取 A 的块。"
+
+msgid "The following TTFT values are from the original benchmark run."
+msgstr "以下 TTFT 值来自原始基准测试运行。"

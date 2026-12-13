@@ -1,15 +1,68 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import socket
 import time
+from typing import Any
 
 import msgspec
 import msgspec.msgpack
+import numpy as np
 import pytest
+import torch
 import zmq
 from vllm import LLM, SamplingParams, TokensPrompt
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import BlockStored, KVEventBatch
+from vllm.v1.kv_offload.base import CanonicalKVCacheRef, DevicePointers, TransferResult
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import SingleDirectionNPUOffloadingHandler
+from vllm_ascend.utils import enable_custom_op
+
+
+@pytest.mark.parametrize("store", [True, False], ids=["npu_to_cpu", "cpu_to_npu"])
+def test_partial_cpu_offload_copy(monkeypatch, store):
+    assert enable_custom_op()
+    page_bytes = 4096
+    host = torch.empty((2, page_bytes), dtype=torch.int8, pin_memory=True)
+    device = torch.empty_like(host, device="npu")
+    source, destination = (device, host) if store else (host, device)
+    source.fill_(1)
+    destination.zero_()
+    torch.npu.synchronize()
+    handler = SingleDirectionNPUOffloadingHandler(
+        [device], [host], 1, [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_bytes)]], npu_to_cpu=store
+    )
+    pointers = DevicePointers(
+        ptrs=np.array([row.data_ptr() for row in device], dtype=np.uint64),
+        sizes=np.full(2, page_bytes, dtype=np.uint64),
+        group_block_counts=(2,),
+        group_data_ref_counts=(1,),
+        block_indices=(0,),
+    )
+    blocks = CPULoadStoreSpec([0, 1])
+    src, dst = (pointers, blocks) if store else (blocks, pointers)
+    swap = torch.ops._C_ascend.swap_blocks_batch
+
+    def partial_copy(src_ptrs, dst_ptrs, sizes, direction):
+        swap(src_ptrs[:1], dst_ptrs[:1], sizes[:1], direction)
+        raise RuntimeError("injected failure after first copy")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.ops._C_ascend, "swap_blocks_batch", partial_copy)
+            assert handler.transfer_async(1, src, dst)
+        torch.npu.synchronize()
+        assert handler.get_finished() == [TransferResult(job_id=1, success=False)]
+        assert destination[0].cpu().eq(1).all()
+        assert destination[1].cpu().eq(0).all()
+
+        assert handler.transfer_async(2, src, dst)
+        handler.wait({2})
+        (result,) = handler.get_finished()
+        assert result.job_id == 2 and result.success
+        assert torch.equal(host, device.cpu())
+    finally:
+        handler.shutdown()
 
 
 class MockSubscriber:
@@ -28,7 +81,7 @@ class MockSubscriber:
         self.sub.setsockopt(zmq.SUBSCRIBE, self.topic_bytes)  # type: ignore
         self.sub.connect(endpoint)
 
-        self.decoder = msgspec.msgpack.Decoder(type=KVEventBatch)
+        self.decoder: msgspec.msgpack.Decoder[KVEventBatch] = msgspec.msgpack.Decoder(type=KVEventBatch)
 
     def get_new_cpu_stored_events(self) -> list[BlockStored]:
         cpu_stored_events: list[BlockStored] = []
@@ -59,7 +112,11 @@ class MockSubscriber:
         self.sub.close()
 
 
-def _latency_test(llm: LLM, subscriber: MockSubscriber):
+def _latency_test(
+    llm: LLM,
+    subscriber: MockSubscriber,
+    require_cpu_speedup: bool,
+) -> None:
     sampling_params = SamplingParams(max_tokens=1)
 
     num_times_cpu_better_than_cold = 0
@@ -73,15 +130,15 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber):
         prompts = [TokensPrompt(prompt_token_ids=prompt_token_ids)]
 
         # run generation - this should trigger saving KV cache
-        start_time = time.time()
+        start_time = time.perf_counter()
         llm.generate(prompts, sampling_params, use_tqdm=False)
-        cold_time = time.time() - start_time
+        cold_time = time.perf_counter() - start_time
         total_cold_time += cold_time
 
         # run generation again - should hit the GPU prefix cache
-        start_time = time.time()
+        start_time = time.perf_counter()
         llm.generate(prompts, sampling_params, use_tqdm=False)
-        gpu_hit_time = time.time() - start_time
+        gpu_hit_time = time.perf_counter() - start_time
         total_gpu_hit_time += gpu_hit_time
 
         # reset prefix cache to avoid GPU hit.
@@ -90,9 +147,9 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber):
         assert subscriber.get_new_cpu_stored_events()
 
         # run generation again - this should trigger loading from CPU
-        start_time = time.time()
+        start_time = time.perf_counter()
         llm.generate(prompts, sampling_params, use_tqdm=False)
-        cpu_hit_time = time.time() - start_time
+        cpu_hit_time = time.perf_counter() - start_time
         total_cpu_hit_time += cpu_hit_time
 
         if cpu_hit_time < cold_time:
@@ -103,53 +160,78 @@ def _latency_test(llm: LLM, subscriber: MockSubscriber):
     print(f"    GPU hit: {total_gpu_hit_time * 1000 / num_tests:.2f}ms")
     print(f"    CPU hit: {total_cpu_hit_time * 1000 / num_tests:.2f}ms")
 
-    assert num_times_cpu_better_than_cold >= 0.8 * num_tests
+    if require_cpu_speedup:
+        assert num_times_cpu_better_than_cold >= 0.8 * num_tests
 
 
-def _accuracy_test(llm: LLM, subscriber: MockSubscriber):
-    sampling_params = SamplingParams(max_tokens=1)
-    cpu_block_size = llm.llm_engine.vllm_config.kv_transfer_config.kv_connector_extra_config["block_size"]
+def _accuracy_test(llm: LLM, subscriber: MockSubscriber) -> None:
+    sampling_params = SamplingParams(max_tokens=5, temperature=0)
+    vllm_config = llm.llm_engine.vllm_config
+    extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+    cpu_block_size = extra_config.get("block_size")
+    if cpu_block_size is None:
+        cpu_block_size = extra_config["blocks_per_chunk"] * vllm_config.cache_config.block_size
 
     subscriber.get_new_cpu_stored_events()
 
-    # prepend prompt to be cpu block aligned
-    prompt = "Let's count to 10. One, two, three, four,"
-    while len(llm.generate(prompt, use_tqdm=False)[0].prompt_token_ids) % cpu_block_size != 0:
-        prompt = ". " + prompt
+    # Build a prompt containing one complete offload chunk plus a tail token.
+    # vLLM keeps the final prompt token for computation, so this shape ensures
+    # that the second generation restores a complete chunk from CPU.
+    tokenizer = llm.get_tokenizer()
+    prompt_token_ids = list(tokenizer.encode("Let's count to 10. One, two, three, four,"))
+    num_padding_tokens = (1 - len(prompt_token_ids)) % cpu_block_size
+    prompt_token_ids = [0] * num_padding_tokens + prompt_token_ids
+    prompts = [TokensPrompt(prompt_token_ids=prompt_token_ids)]
 
+    cold_output = llm.generate(prompts, sampling_params, use_tqdm=False)[0]
+    assert len(cold_output.prompt_token_ids) % cpu_block_size == 1
     assert subscriber.get_new_cpu_stored_events()
 
-    test_count = 100
-    success_count = 0
-    for i in range(test_count):
-        if llm.generate(prompt, sampling_params, use_tqdm=False)[0].outputs[0].text == " five":
-            success_count += 1
+    llm.reset_prefix_cache()
+    cpu_output = llm.generate(prompts, sampling_params, use_tqdm=False)[0]
 
-    assert success_count >= 0.5 * test_count
+    assert cpu_output.outputs[0].token_ids == cold_output.outputs[0].token_ids
 
 
-@pytest.mark.skip(reason="cpu offload connector is deprecated.")
-def test_cpu_offloading() -> None:
+@pytest.mark.parametrize("enable_tiering", [False, True])
+def test_cpu_offloading(tmp_path, enable_tiering: bool) -> None:
     """
-    Tests OffloadingConnector with CPUOffloadingSpec.
+    Tests the native CPU-only and multi-tier offloading specs.
     """
 
     # configure OffloadingConnector (spec_name=CPUOffloadingSpec by default)
+    extra_config: dict[str, Any] = {
+        # Keep CI host-memory and pinned-memory pressure bounded. The original
+        # CPU-only test already exercised eviction with a 1 GiB tier, which is
+        # also sufficient for validating the filesystem tiering path.
+        "cpu_bytes_to_use": 1 << 30,
+        # Match the established CPU-offloading workload. With the default
+        # 16-token GPU blocks this batches eight blocks into each CPU chunk,
+        # reducing scheduler and tier-manager overhead for long prompts.
+        "block_size": 128,
+        "spec_name": ("TieringOffloadingSpec" if enable_tiering else "CPUOffloadingSpec"),
+    }
+    if enable_tiering:
+        extra_config["secondary_tiers"] = [
+            {
+                "type": "fs",
+                "root_dir": str(tmp_path / "native_kv_offload"),
+            }
+        ]
+
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={
-            "num_cpu_blocks": 1000,
-            "block_size": 128,
-            "spec_name": "NPUOffloadingSpec",
-            "spec_module_path": "vllm_ascend.kv_offload.npu",
-        },
+        kv_connector_extra_config=extra_config,
     )
 
-    port: int
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("0.0.0.0", 0))
-        port = s.getsockname()[1]
+    # The publisher binds tcp://*:port, so let ZMQ itself allocate the port
+    # on all interfaces: a loopback-only probe could hand back a port that
+    # is already held on the node's other addresses, and the publisher bind
+    # would fail later.
+    with zmq.Context() as probe_ctx, probe_ctx.socket(zmq.PUB) as probe:  # type: ignore[attr-defined]
+        probe.bind("tcp://*:0")
+        port = int(probe.getsockopt_string(zmq.LAST_ENDPOINT).rsplit(":", 1)[1])  # type: ignore[attr-defined]
 
     events_endpoint = f"tcp://*:{port}"
     kv_events_config = KVEventsConfig(
@@ -170,7 +252,11 @@ def test_cpu_offloading() -> None:
     subscriber = MockSubscriber(events_endpoint, topic=kv_events_config.topic)
 
     try:
-        _latency_test(llm, subscriber)
+        # Tiering must use a shared mmap so the scheduler can move chunks to
+        # secondary tiers. Ascend cannot pin an arbitrary mmap, so only the
+        # CPU-only spec has the pinned-memory performance guarantee measured
+        # by this assertion. Both specs still execute the same load workload.
+        _latency_test(llm, subscriber, require_cpu_speedup=not enable_tiering)
         _accuracy_test(llm, subscriber)
     finally:
         subscriber.close()

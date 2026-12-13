@@ -15,27 +15,28 @@
 # limitations under the License.
 #
 import unittest
+from types import SimpleNamespace
 
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-import vllm_ascend.ops.fused_moe.moe_runtime_args as runtime_args
-from vllm_ascend.ops.fused_moe.moe_runtime_args import (
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
+from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
+from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     MoEAllGatherCombineMetadata,
     MoETokenDispatchOutput,
-    MoEWeights,
-    build_fused_experts_input,
-    build_mlp_compute_input,
     build_token_dispatch_input,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 
 MXFP4_TEST_DTYPE = getattr(torch, "float4_e2m1fn_x2", torch.float16)
+EXPECTED_DEFAULT_SWIGLUSTEP_LIMIT = 7.0
 
 
 def _get_test_mxfp_dtype(quant_type: QuantType) -> torch.dtype | None:
-    if quant_type == QuantType.MXFP8:
+    if quant_type == QuantType.W8A8MXFP:
         return torch.float8_e4m3fn
-    if quant_type == QuantType.MXFP4:
+    if quant_type == QuantType.W4A4MXFP:
         return MXFP4_TEST_DTYPE
     if quant_type == QuantType.W4A8MXFP:
         return torch.float8_e4m3fn
@@ -43,29 +44,87 @@ def _get_test_mxfp_dtype(quant_type: QuantType) -> torch.dtype | None:
 
 
 class TestMoERuntimeArgs(unittest.TestCase):
-    def test_runtime_args_facade_exports_public_contracts_and_builders(self):
-        expected_symbols = [
-            "MoEAllGatherCombineMetadata",
-            "MoEAllToAllCombineMetadata",
-            "MoEFusedExpertsInput",
-            "MoEMC2CombineMetadata",
-            "MoEMlpComputeInput",
-            "MoEPrepareOutput",
-            "MoEQuantParams",
-            "MoERoutingParams",
-            "MoETokenDispatchInput",
-            "MoETokenDispatchOutput",
-            "MoEWeights",
-            "TMoECombineMetadata",
-            "build_fused_experts_input",
-            "build_mlp_compute_input",
-            "build_token_dispatch_input",
-        ]
+    def test_build_mlp_compute_input_preserves_situ_parameters(self):
+        fused_experts_input = build_fused_experts_input(
+            hidden_states=torch.randn(2, 4),
+            topk_weights=torch.ones(2, 1),
+            topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+            w1=torch.randn(1, 4, 8),
+            w2=torch.randn(1, 8, 4),
+            quant_type=QuantType.NONE,
+            activation=MoEActivation.SITU,
+        )
+        token_dispatch_output = MoETokenDispatchOutput(
+            hidden_states=fused_experts_input.hidden_states,
+            group_list=torch.tensor([2], dtype=torch.int64),
+            group_list_type=1,
+            dynamic_scale=None,
+            combine_metadata=MoEAllGatherCombineMetadata(
+                topk_weights=fused_experts_input.topk_weights,
+                expanded_row_idx=torch.arange(2, dtype=torch.int32),
+                restore_shape=torch.Size([2, 4]),
+            ),
+        )
+        moe_config = SimpleNamespace(
+            activation=MoEActivation.SITU,
+            activation_situ_beta=4.0,
+            activation_situ_linear_beta=25.0,
+            swiglu_limit=None,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+        )
 
-        for symbol in expected_symbols:
-            with self.subTest(symbol=symbol):
-                self.assertTrue(hasattr(runtime_args, symbol))
-        self.assertFalse(hasattr(runtime_args, "MoEMxfpParams"))
+        mlp_compute_input = build_mlp_compute_input(
+            fused_experts_input=fused_experts_input,
+            token_dispatch_output=token_dispatch_output,
+            moe_config=moe_config,
+            use_fusion_ops=False,
+        )
+
+        self.assertEqual(mlp_compute_input.activation, MoEActivation.SITU)
+        self.assertEqual(mlp_compute_input.activation_situ_beta, 4.0)
+        self.assertEqual(mlp_compute_input.activation_situ_linear_beta, 25.0)
+
+    def test_build_mlp_compute_input_takes_swiglu_limits_from_the_executing_layer(self):
+        # Same-shaped layers share the communication object's moe_config, so both
+        # limits come from the executing layer. SWIGLUSTEP uses its default for None and 0.0.
+        # Only the plain limit falls back to the shared config.
+        hidden_states = torch.randn(2, 4)
+        token_dispatch_output = MoETokenDispatchOutput(
+            hidden_states=hidden_states,
+            group_list=torch.tensor([2], dtype=torch.int64),
+            group_list_type=1,
+            dynamic_scale=None,
+            combine_metadata=MoEAllGatherCombineMetadata(
+                topk_weights=torch.ones(2, 1),
+                expanded_row_idx=torch.arange(2, dtype=torch.int32),
+                restore_shape=torch.Size([2, 4]),
+            ),
+        )
+        shared_config = SimpleNamespace(swiglu_limit=4.0, activation_situ_beta=None, activation_situ_linear_beta=None)
+        for layer, expected in (
+            (SimpleNamespace(moe_config=SimpleNamespace(swiglu_limit=5.0)), (5.0, 5.0)),
+            (SimpleNamespace(moe_config=SimpleNamespace(swiglu_limit=None)), (0.0, EXPECTED_DEFAULT_SWIGLUSTEP_LIMIT)),
+            (SimpleNamespace(moe_config=SimpleNamespace(swiglu_limit=0.0)), (0.0, EXPECTED_DEFAULT_SWIGLUSTEP_LIMIT)),
+            (None, (4.0, EXPECTED_DEFAULT_SWIGLUSTEP_LIMIT)),
+        ):
+            with self.subTest(layer=layer):
+                fused_experts_input = build_fused_experts_input(
+                    hidden_states=hidden_states,
+                    topk_weights=torch.ones(2, 1),
+                    topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+                    w1=torch.randn(1, 4, 8),
+                    w2=torch.randn(1, 8, 4),
+                    layer=layer,
+                    quant_type=QuantType.NONE,
+                )
+                mlp_compute_input = build_mlp_compute_input(
+                    fused_experts_input=fused_experts_input,
+                    token_dispatch_output=token_dispatch_output,
+                    moe_config=shared_config,
+                    use_fusion_ops=False,
+                )
+                self.assertEqual((mlp_compute_input.swiglu_limit, mlp_compute_input.swiglustep_limit), expected)
 
     def test_build_fused_experts_input_preserves_runtime_semantics(self):
         for quant_type in (
@@ -73,8 +132,8 @@ class TestMoERuntimeArgs(unittest.TestCase):
             QuantType.W4A16,
             QuantType.W4A8,
             QuantType.W8A8,
-            QuantType.MXFP8,
-            QuantType.MXFP4,
+            QuantType.W8A8MXFP,
+            QuantType.W4A4MXFP,
             QuantType.W4A8MXFP,
         ):
             with self.subTest(quant_type=quant_type):
@@ -88,12 +147,10 @@ class TestMoERuntimeArgs(unittest.TestCase):
                     w1=torch.randn(2, 8, 16),
                     w2=torch.randn(2, 16, 8),
                     quant_type=quant_type,
-                    dynamic_eplb=True,
                     expert_map=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
                     global_redundant_expert_num=2,
                     mc2_mask=torch.tensor([True, False, True, False]),
                     apply_router_weight_on_input=True,
-                    log2phy=torch.tensor([3, 2, 1, 0], dtype=torch.int32),
                     pertoken_scale=torch.randn(4),
                     activation="gelu",
                     mxfp_act_quant_type=_get_test_mxfp_dtype(quant_type),
@@ -102,7 +159,6 @@ class TestMoERuntimeArgs(unittest.TestCase):
                 self.assertIs(fused_experts_input.hidden_states, hidden_states)
                 self.assertIs(fused_experts_input.topk_weights, topk_weights)
                 self.assertIs(fused_experts_input.topk_ids, topk_ids)
-                self.assertTrue(fused_experts_input.dynamic_eplb)
                 self.assertTrue(fused_experts_input.routing.apply_router_weight_on_input)
                 self.assertEqual(fused_experts_input.routing.global_redundant_expert_num, 2)
                 self.assertEqual(fused_experts_input.activation, "gelu")
@@ -125,7 +181,6 @@ class TestMoERuntimeArgs(unittest.TestCase):
             w1=w1,
             w2=w2,
             quant_type=QuantType.W8A8,
-            dynamic_eplb=False,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_scale_bias=w1_scale_bias,
@@ -152,23 +207,19 @@ class TestMoERuntimeArgs(unittest.TestCase):
             w1=torch.randn(1, 4, 8),
             w2=torch.randn(1, 8, 4),
             quant_type=QuantType.NONE,
-            dynamic_eplb=False,
         )
-        routed_topk_ids = torch.tensor([[3], [2]], dtype=torch.int32)
 
         token_dispatch_input = build_token_dispatch_input(
             fused_experts_input=fused_experts_input,
-            topk_ids=routed_topk_ids,
         )
 
         self.assertIs(token_dispatch_input.hidden_states, fused_experts_input.hidden_states)
         self.assertIs(token_dispatch_input.topk_weights, fused_experts_input.topk_weights)
         self.assertIs(token_dispatch_input.routing, fused_experts_input.routing)
         self.assertIs(token_dispatch_input.quant, fused_experts_input.quant)
-        self.assertIs(token_dispatch_input.topk_ids, routed_topk_ids)
 
     def test_build_fused_experts_input_requires_primitive_mxfp_params_for_mxfp_quant(self):
-        for quant_type in (QuantType.MXFP8, QuantType.MXFP4, QuantType.W4A8MXFP):
+        for quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP, QuantType.W4A8MXFP):
             with (
                 self.subTest(quant_type=quant_type),
                 self.assertRaisesRegex(ValueError, "primitive MXFP params are required"),
@@ -180,13 +231,12 @@ class TestMoERuntimeArgs(unittest.TestCase):
                     w1=torch.randn(2, 8, 16),
                     w2=torch.randn(2, 16, 8),
                     quant_type=quant_type,
-                    dynamic_eplb=False,
                 )
 
     def test_build_mlp_compute_input_derives_fusion_and_preserves_mxfp_params(self):
         for quant_type, expected_fusion in (
-            (QuantType.MXFP8, True),
-            (QuantType.MXFP4, True),
+            (QuantType.W8A8MXFP, True),
+            (QuantType.W4A4MXFP, True),
             (QuantType.W4A8MXFP, True),
         ):
             with self.subTest(quant_type=quant_type):
@@ -198,7 +248,6 @@ class TestMoERuntimeArgs(unittest.TestCase):
                     w1=torch.randn(2, 8, 16),
                     w2=torch.randn(2, 16, 8),
                     quant_type=quant_type,
-                    dynamic_eplb=False,
                     mxfp_act_quant_type=mxfp_dtype,
                     mxfp_weight_quant_type=mxfp_dtype,
                     mxfp_scale_dtype=torch.float32,
@@ -239,7 +288,7 @@ class TestMoERuntimeArgs(unittest.TestCase):
                 self.assertFalse(mlp_compute_input.quant.mxfp.use_bf16)
 
     def test_build_fused_experts_input_constructs_internal_mxfp_leaf_from_primitives(self):
-        for quant_type in (QuantType.MXFP8, QuantType.MXFP4):
+        for quant_type in (QuantType.W8A8MXFP, QuantType.W4A4MXFP):
             with self.subTest(quant_type=quant_type):
                 mxfp_dtype = _get_test_mxfp_dtype(quant_type)
                 fused_experts_input = build_fused_experts_input(
@@ -249,7 +298,6 @@ class TestMoERuntimeArgs(unittest.TestCase):
                     w1=torch.randn(2, 8, 16),
                     w2=torch.randn(2, 16, 8),
                     quant_type=quant_type,
-                    dynamic_eplb=False,
                     mxfp_act_quant_type=mxfp_dtype,
                     mxfp_weight_quant_type=mxfp_dtype,
                     mxfp_scale_dtype=torch.float32,

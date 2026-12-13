@@ -6,26 +6,19 @@ This document guides you to conduct accuracy testing using [AISBench](https://gi
 
 ### 1. Start the vLLM server
 
-You can run docker container to start the vLLM server on a single NPU:
+You can run Docker container to start the vLLM server on a single NPU:
 
-```{code-block} bash
-   :substitutions:
-# Update DEVICE according to your device (/dev/davinci[0-7])
-export DEVICE=/dev/davinci7
+The container needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host; it selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
+
+```bash
+# Update ASCEND_VISIBLE_DEVICES according to the NPU you want (/dev/davinci[0-7])
+export ASCEND_VISIBLE_DEVICES=7
 # Update the vllm-ascend image
-export IMAGE=quay.io/ascend/vllm-ascend:|vllm_ascend_version|
+export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 docker run --rm \
 --name vllm-ascend \
 --shm-size=1g \
---device $DEVICE \
---device /dev/davinci_manager \
---device /dev/devmm_svm \
---device /dev/hisi_hdc \
--v /usr/local/dcmi:/usr/local/dcmi \
--v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
--v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
--v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
--v /etc/ascend_install.info:/etc/ascend_install.info \
+-e ASCEND_VISIBLE_DEVICES \
 -v /root/.cache:/root/.cache \
 -p 8000:8000 \
 -e VLLM_USE_MODELSCOPE=True \
@@ -34,20 +27,19 @@ docker run --rm \
 /bin/bash
 ```
 
-Run the vLLM server in the docker.
+Run the vLLM server in the Docker.
 
-```{code-block} bash
-   :substitutions:
+```bash
 vllm serve Qwen/Qwen2.5-0.5B-Instruct --max-model-len 35000 &
 ```
 
-:::{note}
-`--max-model-len` should be greater than `35000`, this will be suitable for most datasets. Otherwise the accuracy evaluation may be affected.
-:::
+!!! note
+
+    `--max-model-len` should be greater than or equal to `35000`. This will be suitable for most datasets. Otherwise the accuracy evaluation may be affected.
 
 The vLLM server is started successfully, if you see logs as below:
 
-```shell
+```output
 INFO:     Started server process [9446]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -99,7 +91,7 @@ You can choose one or multiple datasets to execute accuracy evaluation.
 
     ```shell
     cd ais_bench/datasets
-    wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/mmlu.zip
+    wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/mmlu.zip
     unzip mmlu.zip
     rm mmlu.zip
     ```
@@ -108,7 +100,7 @@ You can choose one or multiple datasets to execute accuracy evaluation.
 
     ```shell
     cd ais_bench/datasets
-    wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip
+    wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gpqa.zip
     unzip gpqa.zip
     rm gpqa.zip
     ```
@@ -117,7 +109,7 @@ You can choose one or multiple datasets to execute accuracy evaluation.
 
     ```shell
     cd ais_bench/datasets
-    wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/math.zip
+    wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/math.zip
     unzip math.zip
     rm math.zip
     ```
@@ -126,8 +118,9 @@ You can choose one or multiple datasets to execute accuracy evaluation.
 
     ```shell
     cd ais_bench/datasets
-    git lfs install
-    git clone https://huggingface.co/datasets/livecodebench/code_generation_lite
+    # If HuggingFace is slow or unreachable, set HF_ENDPOINT to a mirror:
+    # export HF_ENDPOINT=https://hf-mirror.com
+    huggingface-cli download livecodebench/code_generation_lite --repo-type dataset --local-dir code_generation_lite
     ```
 
 6. `AIME 2024` dataset.
@@ -136,7 +129,7 @@ You can choose one or multiple datasets to execute accuracy evaluation.
     cd ais_bench/datasets
     mkdir aime/
     cd aime/
-    wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime.zip
+    wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/aime.zip
     unzip aime.zip
     rm aime.zip
     ```
@@ -145,14 +138,14 @@ You can choose one or multiple datasets to execute accuracy evaluation.
 
     ```shell
     cd ais_bench/datasets
-    wget http://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gsm8k.zip
+    wget https://opencompass.oss-cn-shanghai.aliyuncs.com/datasets/data/gsm8k.zip
     unzip gsm8k.zip
     rm gsm8k.zip
     ```
 
 #### Configuration
 
-Update the file `benchmark/ais_bench/benchmark/configs/models/vllm_api/vllm_api_general_chat.py`.
+Update the file `ais_bench/benchmark/configs/models/vllm_api/vllm_api_general_chat.py`.
 There are several arguments that you should update according to your environment.
 
 - `attr`: Identifier for the inference backend type, fixed as `service` (serving-based inference) or `local` (local model).
@@ -160,8 +153,8 @@ There are several arguments that you should update according to your environment
 - `abbr`: Unique identifier for a local task, used to distinguish between multiple tasks.
 - `path`: Update to your model weight path.
 - `model`: Update to your model name in vLLM.
-- `host_ip` and `host_port`: Update to your vLLM server ip and port.
-- `max_out_len`: Note `max_out_len` + LLM input length should be less than `max_model_len`(config in your vllm server), `32768` will be suitable for most datasets.
+- `host_ip` and `host_port`: Update to your vLLM server IP and port.
+- `max_out_len`: Note `max_out_len` + LLM input length should be less than `max_model_len` (config in your vLLM server); `32768` will be suitable for most datasets.
 - `batch_size`: Update according to your dataset.
 - `temperature`: Update inference argument.
 
@@ -224,7 +217,7 @@ ais_bench --models vllm_api_general_chat --datasets gsm8k_gen_0_shot_cot_chat_pr
 
 ```
 
-After each dataset execution, you can get the result from saved files such as `outputs/default/20250628_151326`, there is an example as follows:
+After each dataset execution, you can get the result from saved files such as `outputs/default/20250628_151326`. There is an example as follows:
 
 ```shell
 20250628_151326/
@@ -249,7 +242,7 @@ After each dataset execution, you can get the result from saved files such as `o
     └── summary_20250628_151326.txt # Final accuracy scores (in text format)
 ```
 
-#### Execute Performance Evaluation
+#### Execute Performance Evaluation {: #execute-performance-evaluation }
 
 Text-only benchmarks:
 
@@ -283,7 +276,7 @@ Multi-modal benchmarks (text + images):
 ais_bench --models vllm_api_stream_chat --datasets textvqa_gen_base64 --summarizer default_perf --mode perf
 ```
 
-After execution, you can get the result from saved files, there is an example as follows:
+After execution, you can get the result from saved files. There is an example as follows:
 
 ```shell
 20251031_070226/

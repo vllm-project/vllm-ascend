@@ -21,13 +21,17 @@ import contextlib
 import copy
 import functools
 import gc
+import hashlib
+import importlib
 import json
 import logging
 import multiprocessing
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -55,8 +59,11 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
+from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
+from tests.e2e.coverage_taxonomy import (
+    validate_coverage_marker,
+)
 from tests.e2e.model_utils import TokensTextLogprobs, TokensTextLogprobsPromptLogprobs
-from tests.e2e.nightly.multi_node.internal_dp.scripts.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
 from vllm_ascend.ascend_config import clear_ascend_config
 
 # TODO: remove this part after the patch merged into vllm, if
@@ -66,6 +73,142 @@ from vllm_ascend.utils import adapt_patch  # noqa E402
 
 adapt_patch(True)
 adapt_patch(False)
+
+# The NPU Triton kernel table is registered through the official dispatcher
+# by the NPUPlatform hook, not by adapt_patch anymore. Bare e2e tests (no
+# engine, so the hook never fires in-process) call the same hook here, so
+# in-process registration matches the engine across device families: the
+# hook installs the 310P sampler dispatch instead of the NPU Triton table
+# on 310P. Engine-based e2e still registers in its subprocess via the hook.
+from vllm.triton_utils import HAS_TRITON  # noqa E402
+from vllm_ascend.device.hardware_profile import (  # noqa E402
+    DeviceAdaptorFamily,
+    get_current_hardware_profile,
+)
+from vllm_ascend.platform import NPUPlatform  # noqa E402
+
+
+def _resolve_override_site(key: str) -> tuple[Any, str]:
+    """Return the (host, attribute) one table key targets.
+
+    Mirrors the dispatcher's key resolution: the last dotted segment is
+    the attribute name, and an uppercase module part names a class
+    mount (module path plus class).
+    """
+    module_part, attr = key.rsplit(".", 1)
+    parts = module_part.split(".")
+    if parts[-1][:1].isupper():
+        return getattr(importlib.import_module(".".join(parts[:-1])), parts[-1]), attr
+    return importlib.import_module(module_part), attr
+
+
+def _snapshot_override_originals() -> set[int] | None:
+    """Identity snapshot of the table's originals, taken before registration.
+
+    Returns None when the table is not going to be installed (310P family
+    or Triton-less), mirroring the platform hook's registration gates, or
+    when registration already ran in this process: spawned engine workers
+    import this conftest through their worker extension qualname, which
+    WorkerWrapperBase.init_worker resolves only after firing the platform
+    registration hook, so the table sites already hold the replacements
+    there. Sweeping for those post-swap values would flag this repo's own
+    raw-swapped kernels as survivors. Only ids are kept, so the snapshot
+    itself holds no originals alive.
+    """
+    if not HAS_TRITON or (get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY):
+        return None
+    # Imported here (not at module level) for the same reason as in the
+    # tripwire below: gated environments never pull the FLA/KDA chain.
+    from vllm_ascend.triton_kernel_overrides import (
+        TRITON_KERNEL_OVERRIDES,
+        kernels_registered,
+    )
+
+    if kernels_registered():
+        # Already registered through the platform hook; no pre-registration
+        # originals exist to sweep for, and the installed check below still
+        # runs in this process.
+        return None
+    original_ids: set[int] = set()
+    for key in TRITON_KERNEL_OVERRIDES:
+        host, attr = _resolve_override_site(key)
+        original_ids.add(id(getattr(host, attr)))
+    return original_ids
+
+
+def _assert_kernel_overrides_installed() -> None:
+    """Every table entry must be installed at its defining site."""
+    # Imported here (not at module level) so 310P and Triton-less
+    # environments never pull the override table and its FLA/KDA import
+    # chain; the platform hook gates registration the same way.
+    from vllm.triton_utils.dispatcher import KernelOverride
+
+    from vllm_ascend.triton_kernel_overrides import TRITON_KERNEL_OVERRIDES
+
+    for key, impl in TRITON_KERNEL_OVERRIDES.items():
+        host, attr = _resolve_override_site(key)
+        installed = getattr(host, attr)
+        if hasattr(impl, "arg_names"):
+            # Raw swap: the dispatcher installs the kernel directly, never
+            # wrapped, so the site must hold our kernel object.
+            assert installed is impl, f"{key}: raw-swap value not installed directly: {installed!r}"
+        else:
+            # Plain callable: the dispatcher wraps it in a KernelOverride.
+            assert isinstance(installed, KernelOverride) and installed.func is impl, (
+                f"{key}: no KernelOverride delegating to the impl: {installed!r}"
+            )
+
+
+def _assert_no_originals_remain(original_ids: set[int]) -> None:
+    """No module namespace may still hold a pre-registration original.
+
+    The rebind at registration time covers every reference that existed
+    then, and setattr covers imports made after registration, so any
+    surviving original means a rebind missed its site -- that is the
+    failure mode behind registration-order concerns. Only module-level
+    namespaces are checked; instance attributes (e.g. warmup owners)
+    are covered by the e2e warmup path. The dispatcher's registry keeps
+    its originals inside a dict value, not as a module attribute, so it
+    does not trip this check.
+    """
+    for module in list(sys.modules.values()):
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for attr, value in list(namespace.items()):
+            if id(value) in original_ids:
+                raise AssertionError(
+                    f"{getattr(module, '__name__', module)}.{attr} still holds a pre-registration original"
+                )
+
+
+_original_ids = _snapshot_override_originals()
+NPUPlatform.register_triton_kernel_overrides()
+
+# Routing tripwire over the whole override table: after registration,
+# every entry's defining-module attribute must carry our
+# implementation. Values that are themselves @triton.jit kernels are
+# swapped in directly (never wrapped), so the attribute must be our
+# kernel -- if not, a table value stopped being a Triton kernel and the
+# dispatcher silently wrapped it in KernelOverride instead. Plain
+# callables are wrapped, so the attribute must be a KernelOverride
+# delegating to our implementation (production resolves these names
+# through exactly those module attributes, see worker/v2/model_states/
+# mamba_hybrid.py for the precopy consumer). The no-originals sweep then
+# turns the ordering argument into a machine check: in this process the
+# conftest registers late (pytest has already imported most of the tree),
+# which is the worst case for stale references, and no module may hold
+# one after registration. Two skips: the 310P family never installs the
+# table (it gets the sampler dispatch instead), and a Triton-less
+# environment mirrors the platform hook's HAS_TRITON guard and skips
+# registration entirely. Spawned engine workers add a third, snapshot-only
+# skip: their init_worker fires the platform hook before resolving the
+# worker extension qualname that imports this conftest, so the snapshot is
+# None there and only the installed check runs.
+if HAS_TRITON and (get_current_hardware_profile().device_adaptor_family is not DeviceAdaptorFamily.COMPATIBILITY):
+    _assert_kernel_overrides_installed()
+    if _original_ids is not None:
+        _assert_no_originals_remain(_original_ids)
 
 from vllm.distributed.parallel_state import (  # noqa E402
     destroy_distributed_environment,
@@ -86,6 +229,20 @@ logger = logging.getLogger(__name__)
 
 _TEST_DIR = os.path.dirname(__file__)
 _LONG_PROMPTS = [os.path.join(_TEST_DIR, "prompts", "long_prompt.txt")]
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--msa-m3-sparse-backend",
+        action="store",
+        default=os.environ.get("MINIMAX_M3_SPARSE_BACKEND", "all"),
+        choices=("all", "triton", "torch_npu"),
+        help=(
+            "MiniMax M3 sparse-attention kernel backend for "
+            "test_minimax_m3_sparse_attn.py: all, triton reference, or msa_m3_npu (torch_npu)."
+        ),
+    )
+
 
 DISAGG_EPD_PROXY_SCRIPT = (
     Path(__file__).parent.parent.parent / "examples" / "disaggregated_encoder" / "disagg_epd_proxy.py"
@@ -186,6 +343,15 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
         torch.npu.reset_peak_memory_stats()
 
 
+class ModelName:
+    """Global model name enumeration class."""
+
+    QWEN3_06B = "Qwen/Qwen3-0.6B"
+    QWEN3_8B = "Qwen/Qwen3-8B"
+    QWEN3_30B_A3B = "Qwen/Qwen3-30B-A3B"
+    DEEPSEEK = "vllm-ascend/DeepSeek-V2-Lite-W8A8"
+
+
 class MooncakeLauncher:
     def __init__(
         self,
@@ -217,18 +383,23 @@ class MooncakeLauncher:
         mooncake_ld_path = "/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:"
         os.environ["LD_LIBRARY_PATH"] = mooncake_ld_path + curr_ld_path
         env = os.environ.copy()
-        self.process = subprocess.Popen(cmd, env=env)
+        self.process = subprocess.Popen(cmd, env=env, start_new_session=True)
         return self
 
     def __exit__(self, exc_type, exc, tb):
         if not self.process:
             return
         logger.info("Stopping mooncake server...")
-        self.process.terminate()
         try:
+            pgid = os.getpgid(self.process.pid)
+            os.killpg(pgid, signal.SIGTERM)
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.process.kill()
+            logger.warning("Mooncake server did not stop gracefully, force killing...")
+            os.killpg(pgid, signal.SIGKILL)
+            self.process.wait(timeout=5)
+        except ProcessLookupError:
+            pass
 
 
 class RemoteOpenAIServer:
@@ -367,7 +538,11 @@ class RemoteOpenAIServer:
         start = time.time()
         client = requests
 
-        ready = {node_ip: False for node_ip, _ in targets}
+        # Key by (node_ip, url): several servers may share one IP (e.g. the
+        # single-node PD/EPD modes start multiple engines on 127.0.0.1), so a
+        # plain-IP key would collapse their readiness state together and make
+        # the timeout message report an empty not-ready list.
+        ready = {(node_ip, url): False for node_ip, url in targets}
 
         last_log_time = 0.0
 
@@ -377,13 +552,13 @@ class RemoteOpenAIServer:
             should_log = (now - last_log_time) >= log_interval
 
             for node_ip, url in targets:
-                if ready[node_ip] and not always_check_nodes:
+                if ready[(node_ip, url)] and not always_check_nodes:
                     continue
 
                 try:
                     resp = client.get(url)
                     if resp.status_code == 200:
-                        ready[node_ip] = True
+                        ready[(node_ip, url)] = True
                         logger.info("[READY] Node %s: %s is ready.", node_ip, url)
                 except RequestException:
                     all_ready = False
@@ -403,7 +578,7 @@ class RemoteOpenAIServer:
                 break
 
             if now - start > timeout:
-                not_ready_nodes = [n for n, ok in ready.items() if not ok]
+                not_ready_nodes = [url for (_, url), ok in ready.items() if not ok]
                 self._terminate_server()
                 raise RuntimeError(
                     f"Timeout: these nodes did not become ready: {not_ready_nodes} in time: {timeout}s"
@@ -477,7 +652,9 @@ def _get_pd_server_required_devices(vllm_serve_args: list[str]) -> int:
         "--data-parallel-size-local" if "--data-parallel-size-local" in vllm_serve_args else "--data-parallel-size"
     )
     data_parallel_size = get_size(data_parallel_arg)
-    return tensor_parallel_size * data_parallel_size
+    pipeline_parallel_size = get_size("--pipeline-parallel-size")
+    prefill_context_parallel_size = get_size("--prefill-context-parallel-size")
+    return tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size * data_parallel_size
 
 
 class RemotePDServer(RemoteOpenAIServer):
@@ -486,7 +663,8 @@ class RemotePDServer(RemoteOpenAIServer):
         vllm_serve_args: list[str] | list[list[str]],
         server_host: str = "127.0.0.1",
         env_dict: dict[str, str] | None = None,
-        max_wait_seconds: float | None = 600,
+        env_dicts: list[dict[str, str]] | None = None,
+        max_wait_seconds: float | None = 2800,
     ) -> None:
         self._proc_list = []
 
@@ -512,8 +690,22 @@ class RemotePDServer(RemoteOpenAIServer):
                 ]
         else:
             raise RuntimeError("vllm_serves_args must be a list")
+        if env_dicts is not None:
+            if not isinstance(env_dicts, list) or not all(isinstance(item, dict) for item in env_dicts):
+                raise TypeError("env_dicts must be a list of dicts")
+            if len(env_dicts) != len(self.vllm_serve_args_list):
+                raise ValueError(
+                    f"env_dicts has {len(env_dicts)} entries, "
+                    f"but there are {len(self.vllm_serve_args_list)} vllm serve instances"
+                )
+        self.env_dicts = env_dicts
         serve_arg_cmd = ["vllm", "serve"]
         start_device_id = 0
+        visible_devices = self.env_dict.get(
+            "ASCEND_RT_VISIBLE_DEVICES",
+            os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
+        )
+        available_device_ids = visible_devices.split(",") if visible_devices else None
 
         for i, vllm_serve_arg in enumerate(self.vllm_serve_args_list):
             if "--port" not in vllm_serve_arg:
@@ -523,9 +715,19 @@ class RemotePDServer(RemoteOpenAIServer):
 
             required_devices = _get_pd_server_required_devices(vllm_serve_arg)
             server_env = copy.deepcopy(self.env_dict)
-            server_env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(
-                str(device_id) for device_id in range(start_device_id, start_device_id + required_devices)
-            )
+            if self.env_dicts is not None:
+                server_env.update(self.env_dicts[i])
+            end_device_id = start_device_id + required_devices
+            if available_device_ids is None:
+                assigned_device_ids = [str(device_id) for device_id in range(start_device_id, end_device_id)]
+            else:
+                assigned_device_ids = available_device_ids[start_device_id:end_device_id]
+                if len(assigned_device_ids) != required_devices:
+                    raise ValueError(
+                        f"PD servers require at least {end_device_id} visible devices, "
+                        f"but ASCEND_RT_VISIBLE_DEVICES={visible_devices!r}."
+                    )
+            server_env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(assigned_device_ids)
             start_device_id += required_devices
 
             vllm_serve_arg = [*serve_arg_cmd, *vllm_serve_arg]
@@ -797,6 +999,9 @@ class DisaggEpdProxy(RemoteEPDServer):
 _DP_RUNNER_START_TIMEOUT_SECONDS = 900.0
 _DP_RUNNER_REQUEST_TIMEOUT_SECONDS = 900.0
 _DP_RUNNER_SHUTDOWN_TIMEOUT_SECONDS = 30.0
+_DP_RUNNER_LOG_ECHO_INTERVAL_SECONDS = 10.0
+_DP_RUNNER_LOG_TAIL_LINES = 200
+_DP_RUNNER_LOG_TAIL_BYTES = 256 * 1024
 
 
 def _split_data_parallel_indices(num_items: int, dp_size: int) -> list[list[int]]:
@@ -852,8 +1057,26 @@ def _normalize_score_inputs(text_1: str | list[str], text_2: str | list[str]) ->
     return list(text_1), list(text_2)
 
 
-def _run_vllm_runner_dp_worker(conn, llm_kwargs: dict[str, Any], dp_rank: int, dp_size: int, master_port: int) -> None:
+def _run_vllm_runner_dp_worker(
+    conn,
+    llm_kwargs: dict[str, Any],
+    dp_rank: int,
+    dp_size: int,
+    master_port: int,
+    log_path: str | None = None,
+) -> None:
     llm = None
+    log_handle = None
+    if log_path:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        log_handle = open(log_path, "a", encoding="utf-8", errors="replace")  # noqa: SIM115 - closed in finally
+        # Redirect the worker and every vLLM child it spawns to a real file.
+        # A surviving child must never keep the CI `pytest | tee` stdout pipe open.
+        os.dup2(log_handle.fileno(), 1)
+        os.dup2(log_handle.fileno(), 2)
+        with contextlib.suppress(Exception):
+            sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
+            sys.stderr.reconfigure(line_buffering=True)  # type: ignore[union-attr]
     try:
         os.environ["VLLM_DP_RANK"] = str(dp_rank)
         os.environ["VLLM_DP_RANK_LOCAL"] = str(dp_rank)
@@ -861,6 +1084,31 @@ def _run_vllm_runner_dp_worker(conn, llm_kwargs: dict[str, Any], dp_rank: int, d
         os.environ["VLLM_DP_MASTER_IP"] = "127.0.0.1"
         os.environ["VLLM_DP_MASTER_PORT"] = str(master_port)
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+
+        import torch
+
+        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
+        full_device_ids: list[str] = [d for d in visible.split(",") if d]
+        if not full_device_ids:
+            full_device_ids = [str(i) for i in range(torch.npu.device_count())]
+
+        # Pass the full (un-sharded) device list for every backend. vLLM
+        # slices it per DP rank internally via assigned_physical_gpu_ids
+        # (see get_physical_gpu_ids_for_local_dp_rank).
+        llm_kwargs["device_ids"] = full_device_ids
+
+        # The Ray backend starts a node-local Ray instance per DP worker and
+        # binds its workers to the devices visible to that instance. Shard
+        # ASCEND_RT_VISIBLE_DEVICES per DP rank so each engine's Ray instance
+        # only sees its own slice; with the full list the independent Ray
+        # instances can bind workers of different DP ranks (or of several PP
+        # ranks) to the same physical NPU. The device_ids above stays the
+        # complete list, so vLLM's per-rank slicing does not rely on the env
+        # var.
+        if llm_kwargs.get("distributed_executor_backend") == "ray":
+            chunk = max(len(full_device_ids) // dp_size, 1)
+            start = dp_rank * chunk
+            os.environ["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(full_device_ids[start : start + chunk])
 
         llm = LLM(**llm_kwargs)
         conn.send({"status": "ready", "rank": dp_rank})
@@ -897,10 +1145,30 @@ def _run_vllm_runner_dp_worker(conn, llm_kwargs: dict[str, Any], dp_rank: int, d
             elif command == "score":
                 req_outputs = llm.score(request["text_1"], request["text_2"], *request["args"], **request["kwargs"])
                 result = [req_output.outputs.score for req_output in req_outputs]
+            elif command == "get_metrics":
+                # PromMetric objects are not picklable (they hold prometheus
+                # handles), so flatten to name -> value here.
+                result = {
+                    metric.name: float(metric.value)
+                    for metric in llm.get_metrics()
+                    if getattr(metric, "value", None) is not None
+                }
+            elif command == "get_acceptance":
+                # Vector metrics are not picklable either; reduce to the two
+                # scalars needed for per-position acceptance.
+                num_drafts = 0.0
+                accepted = [0.0] * request["num_speculative_tokens"]
+                for metric in llm.get_metrics():
+                    if metric.name == "vllm:spec_decode_num_drafts":
+                        num_drafts += float(metric.value)
+                    elif metric.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
+                        for position, value in enumerate(metric.values):
+                            accepted[position] += float(value)
+                result = {"num_drafts": num_drafts, "accepted": accepted}
             else:
                 raise ValueError(f"Unsupported data parallel command: {command}")
 
-            conn.send({"status": "ok", "rank": dp_rank, "indices": request["indices"], "result": result})
+            conn.send({"status": "ok", "rank": dp_rank, "indices": request.get("indices", []), "result": result})
     except Exception:
         with contextlib.suppress(Exception):
             conn.send({"status": "error", "rank": dp_rank, "traceback": traceback.format_exc()})
@@ -912,6 +1180,9 @@ def _run_vllm_runner_dp_worker(conn, llm_kwargs: dict[str, Any], dp_rank: int, d
         cleanup_dist_env_and_memory()
         with contextlib.suppress(Exception):
             conn.close()
+        if log_handle is not None:
+            with contextlib.suppress(Exception):
+                log_handle.close()
 
 
 class VllmRunner:
@@ -928,7 +1199,6 @@ class VllmRunner:
         tensor_parallel_size: int = 1,
         block_size: int = 16,
         enable_chunked_prefill: bool = True,
-        swap_space: int = 4,
         enforce_eager: bool | None = False,
         quantization: str | None = None,
         **kwargs,
@@ -945,7 +1215,6 @@ class VllmRunner:
             tokenizer_mode=tokenizer_mode,
             trust_remote_code=True,
             dtype=dtype,
-            swap_space=swap_space,
             enforce_eager=enforce_eager,
             disable_log_stats=disable_log_stats,
             tensor_parallel_size=tensor_parallel_size,
@@ -1127,13 +1396,239 @@ class VllmRunner:
         req_outputs = self.model.score(text_1, text_2, *args, **kwargs)
         return [req_output.outputs.score for req_output in req_outputs]
 
+    def get_metrics(self) -> dict[str, float]:
+        """Return engine metrics flattened to ``name -> value``.
+
+        PromMetric objects are not picklable and counters/gauges are all the
+        pool watch helpers need, so metrics without a ``value`` attribute
+        (histograms) are dropped. Requires ``disable_log_stats=False``;
+        ``LLM.get_metrics()`` asserts on disabled stats.
+        """
+        return {
+            metric.name: float(metric.value)
+            for metric in self.model.get_metrics()
+            if getattr(metric, "value", None) is not None
+        }
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        del self.model
-        clear_ascend_config()
-        cleanup_dist_env_and_memory()
+        try:
+            self.model.llm_engine.engine_core.shutdown()
+        finally:
+            del self.model
+            clear_ascend_config()
+            cleanup_dist_env_and_memory()
+
+
+class ModelCache:
+    """Model cache management class"""
+
+    def __init__(self):
+        self._cache: dict[str, VllmRunner] = {}
+
+    def close(self):
+        """Properly closing all resources (including terminating child processes)"""
+        if hasattr(self, "model") and self.model is not None:
+            try:
+                if hasattr(self.model, "llm_engine"):
+                    self.model.llm_engine.shutdown()
+
+                del self.model
+
+                import torch
+
+                torch.npu.empty_cache()
+
+                print("[INFO] VllmRunner closed successfully")
+            except Exception as e:
+                print(f"[WARNING] Error closing VllmRunner: {e}")
+
+    def _get_available_npu_memory(self) -> float:
+        """Obtain NPU Available Memory (GiB)"""
+        import torch
+
+        free, _ = torch.npu.mem_get_info()
+        return free / (1024**3)
+
+    def _wait_for_memory(self, required_gib: float, timeout_seconds: int = 30) -> bool:
+        """Wait until there is sufficient available memory."""
+        import time
+
+        start_time = time.time()
+        while time.time() - start_time < timeout_seconds:
+            available = self._get_available_npu_memory()
+            if available >= required_gib:
+                return True
+
+            print(f"[INFO] Waiting for NPU memory... Available: {available:.2f} GiB, Required: {required_gib:.2f} GiB")
+            time.sleep(2)
+
+        return False
+
+    def get_cache_key(self, model_config: dict[str, Any]) -> str:
+        """Generating a unique cache key.
+
+        Args:
+            model_config: Model Configuration Dictionary
+
+        Returns:
+            str: The only cache key
+        """
+        sorted_config = {k: v for k, v in sorted(model_config.items())}
+        config_str = json.dumps(sorted_config, sort_keys=True)
+        return hashlib.md5(config_str.encode()).hexdigest()
+
+    def get_or_create(self, model_config: dict[str, Any]) -> "VllmRunner":
+        """Obtain or create a model instance
+
+        Args:
+            model_config: Model Configuration
+
+        Returns:
+            VllmRunner: Model Instance
+        """
+        """Obtain or create a model instance (with full memory management)"""
+
+        cache_key = self.get_cache_key(model_config)
+
+        if cache_key in self._cache:
+            print(f"[INFO] Reusing cached model instance for: {model_config['model_name']}")
+            return self._cache[cache_key]
+
+        gpu_memory_utilization = model_config.get("gpu_memory_utilization", 0.9)
+        free_memory_bytes, total_memory_bytes = torch.npu.mem_get_info()
+        gib = 1024**3
+        available_memory_gib = free_memory_bytes / gib
+        required_memory_gib = (total_memory_bytes / gib) * gpu_memory_utilization
+
+        print(
+            f"[DEBUG] Creating new model - Available: {available_memory_gib:.2f} GiB, "
+            f"Required: {required_memory_gib:.2f} GiB"
+        )
+
+        if available_memory_gib < required_memory_gib:
+            print("[WARNING] Insufficient memory! Cleaning oldest cache entries...")
+
+            self.clear()
+
+            wait_count = 0
+            max_wait = 10
+
+            while available_memory_gib < required_memory_gib and wait_count < max_wait:
+                time.sleep(3)
+                free_memory_bytes, _ = torch.npu.mem_get_info()
+                available_memory_gib = free_memory_bytes / (1024**3)
+                print(f"[INFO] Waiting for memory... Available: {available_memory_gib:.2f} GiB")
+                wait_count += 1
+
+            if available_memory_gib < required_memory_gib:
+                raise RuntimeError(
+                    f"Failed to get enough NPU memory! "
+                    f"Available: {available_memory_gib:.2f} GiB, "
+                    f"Required: {required_memory_gib:.2f} GiB."
+                )
+        if cache_key not in self._cache:
+            runner = VllmRunner(
+                model_name=model_config["model_name"],
+                quantization=model_config.get("quantization"),
+                max_model_len=model_config.get("max_model_len", 1024),
+                dtype=model_config.get("dtype", "bfloat16"),
+                gpu_memory_utilization=model_config.get("gpu_memory_utilization", 0.9),
+                enable_prefix_caching=model_config.get("enable_prefix_caching", False),
+                max_num_seqs=model_config.get("max_num_seqs", 64),
+                tensor_parallel_size=model_config.get("tensor_parallel_size", 1),
+                distributed_executor_backend=model_config.get("distributed_executor_backend", "mp"),
+                compilation_config=model_config.get(
+                    "compilation_config",
+                    {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 32, 64]},
+                ),
+                **model_config.get("extra_kwargs", {}),
+            )
+            self._cache[cache_key] = runner
+            print(f"Created new model instance for: {model_config['model_name']}")
+        else:
+            print(f"Reusing existing model instance for: {model_config['model_name']}")
+        return self._cache[cache_key]
+
+    def clear(self):
+        """Clearing All Cached Model Instances"""
+        import gc
+
+        for cache_key in list(self._cache.keys()):
+            runner = self._cache[cache_key]
+
+            try:
+                if hasattr(runner, "model"):
+                    del runner.model
+                del self._cache[cache_key]
+                del runner
+
+            except Exception as e:
+                print(f"[WARNING] Error clearing runner {cache_key}: {e}")
+
+        gc.collect()
+        torch.npu.empty_cache()
+        time.sleep(3)
+
+        self._cache.clear()
+        print("[INFO] Model cache cleared")
+
+
+model_cache = ModelCache()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def cleanup_model_cache():
+    """Clearing the Model Cache After the Test Session Ends"""
+    yield
+    model_cache.clear()
+
+
+@pytest.fixture(scope="function")
+def vllm_runner(request):
+    """Obtain or create a model instance based on the model configuration.
+
+    Args:
+        request: pytest request object
+
+    Yields:
+        VllmRunner: Model Instance
+    """
+
+    print(f"[DEBUG] Test name: {request.node.name}")
+    print(f"[DEBUG] All markers on test: {list(request.node.iter_markers())}")
+
+    model_marker = request.node.get_closest_marker("model")
+
+    if model_marker is None:
+        raise ValueError("Test must have @pytest.mark.model decorator")
+
+    model_config = model_marker.kwargs
+    print(f"[DEBUG] Final model_config: {model_config}")
+
+    if model_marker:
+        model_config = model_marker.kwargs
+    else:
+        model_config = {
+            "model_name": "Qwen/Qwen3-0.6B",
+            "quantization": None,
+            "max_model_len": 1024,
+            "dtype": "auto",
+            "gpu_memory_utilization": 0.9,
+            "enable_prefix_caching": False,
+        }
+
+    print(f"[DEBUG] vllm_runner fixture - model_config: {model_config}")
+
+    try:
+        runner = model_cache.get_or_create(model_config)
+    except Exception as e:
+        print(f"[ERROR] Failed to create model instance with config: {model_config}")
+        print(f"[ERROR] Exception: {type(e).__name__}: {e}")
+        raise
+    yield runner
 
 
 class DPVllmRunner(VllmRunner):
@@ -1150,7 +1645,6 @@ class DPVllmRunner(VllmRunner):
         tensor_parallel_size: int = 1,
         block_size: int = 16,
         enable_chunked_prefill: bool = True,
-        swap_space: int = 4,
         enforce_eager: bool | None = False,
         quantization: str | None = None,
         data_parallel_size: int = 2,
@@ -1173,7 +1667,6 @@ class DPVllmRunner(VllmRunner):
             tokenizer_mode=tokenizer_mode,
             trust_remote_code=True,
             dtype=dtype,
-            swap_space=swap_space,
             enforce_eager=enforce_eager,
             disable_log_stats=disable_log_stats,
             tensor_parallel_size=tensor_parallel_size,
@@ -1184,12 +1677,64 @@ class DPVllmRunner(VllmRunner):
             **kwargs,
         )
 
+        self._dp_log_dir = (
+            Path(tempfile.gettempdir()) / "vllm_dp_runner" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+        )
+        self._dp_log_dir.mkdir(parents=True, exist_ok=True)
+        self._dp_log_files: list[Path] = []
+        self._dp_echo_offsets: dict[Path, int] = {}
+        self._dp_echo_stop = threading.Event()
+        self._dp_echo_thread: threading.Thread | None = None
+
         cleanup_dist_env_and_memory()
         self._start_data_parallel_workers(llm_kwargs)
 
     @property
     def model(self) -> LLM:
         raise RuntimeError("Direct access to `runner.model` is not supported by `DPVllmRunner`.")
+
+    def get_metrics(self) -> dict[str, float]:
+        """Aggregate engine metrics across DP ranks.
+
+        Returns ``name -> value`` with counters/gauges summed over ranks, which
+        is what pool-hit assertions need when a prompt is served by one rank.
+        Requires ``disable_log_stats=False``.
+        """
+        merged: dict[str, float] = {}
+        for rank, conn in enumerate(self._dp_parent_conns):
+            conn.send({"command": "get_metrics"})
+            if not conn.poll(self._dp_request_timeout):
+                raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `get_metrics`")
+            message = conn.recv()
+            if message["status"] != "ok":
+                raise RuntimeError(
+                    f"Data parallel worker {rank} failed during `get_metrics`:\n"
+                    f"{message.get('traceback', 'unknown error')}"
+                )
+            for name, value in message["result"].items():
+                merged[name] = merged.get(name, 0.0) + float(value)
+        return merged
+
+    def get_acceptance(self, num_speculative_tokens: int) -> list[float]:
+        """Aggregate spec-decode acceptance per draft position across DP ranks."""
+        total_drafts = 0.0
+        accepted = [0.0] * num_speculative_tokens
+        for rank, conn in enumerate(self._dp_parent_conns):
+            conn.send({"command": "get_acceptance", "num_speculative_tokens": num_speculative_tokens})
+            if not conn.poll(self._dp_request_timeout):
+                raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to finish `get_acceptance`")
+            message = conn.recv()
+            if message["status"] != "ok":
+                raise RuntimeError(
+                    f"Data parallel worker {rank} failed during `get_acceptance`:\n"
+                    f"{message.get('traceback', 'unknown error')}"
+                )
+            total_drafts += float(message["result"]["num_drafts"])
+            for position, value in enumerate(message["result"]["accepted"]):
+                accepted[position] += float(value)
+        if total_drafts <= 0:
+            return []
+        return [value / total_drafts for value in accepted]
 
     def _start_data_parallel_workers(self, llm_kwargs: dict[str, Any]) -> None:
         ctx = multiprocessing.get_context("spawn")
@@ -1198,20 +1743,27 @@ class DPVllmRunner(VllmRunner):
         try:
             for dp_rank in range(self._dp_size):
                 parent_conn, child_conn = ctx.Pipe()
+                log_file = self._dp_log_dir / f"rank-{dp_rank}.log"
                 proc = ctx.Process(
                     target=_run_vllm_runner_dp_worker,
-                    args=(child_conn, llm_kwargs, dp_rank, self._dp_size, master_port),
+                    args=(child_conn, llm_kwargs, dp_rank, self._dp_size, master_port, str(log_file)),
                 )
                 proc.start()
                 child_conn.close()
                 self._dp_parent_conns.append(parent_conn)
                 self._dp_processes.append(proc)
+                self._dp_log_files.append(log_file)
+
+            print(f"[dp_runner] per-rank engine logs: {self._dp_log_dir}", flush=True)
+            self._start_log_echo()
 
             for rank, conn in enumerate(self._dp_parent_conns):
                 if not conn.poll(self._dp_start_timeout):
+                    self._dump_rank_log(rank)
                     raise TimeoutError(f"Timed out waiting for data parallel worker {rank} to start")
                 message = conn.recv()
                 if message["status"] != "ready":
+                    self._dump_rank_log(rank)
                     raise RuntimeError(
                         f"Failed to start data parallel worker {rank}:\n{message.get('traceback', 'unknown error')}"
                     )
@@ -1219,16 +1771,107 @@ class DPVllmRunner(VllmRunner):
             self._stop_data_parallel_workers()
             raise
 
+    def _start_log_echo(self) -> None:
+        if self._dp_echo_thread is not None:
+            return
+        self._dp_echo_stop.clear()
+        thread = threading.Thread(target=self._log_echo_loop, name="dp-rank-log-echo", daemon=True)
+        thread.start()
+        self._dp_echo_thread = thread
+
+    def _stop_log_echo(self) -> None:
+        self._dp_echo_stop.set()
+        thread = self._dp_echo_thread
+        if thread is not None:
+            thread.join(timeout=5)
+        self._dp_echo_thread = None
+
+    def _log_echo_loop(self) -> None:
+        while not self._dp_echo_stop.wait(_DP_RUNNER_LOG_ECHO_INTERVAL_SECONDS):
+            with contextlib.suppress(Exception):
+                self._echo_rank_logs_once()
+
+    def _echo_rank_logs_once(self) -> None:
+        """Print newly written DP rank log lines to stdout (CI visibility)."""
+        for rank, log_file in enumerate(self._dp_log_files):
+            try:
+                offset = self._dp_echo_offsets.get(log_file, 0)
+                with log_file.open("rb") as handle:
+                    handle.seek(offset)
+                    chunk = handle.read()
+            except OSError:
+                continue
+            if not chunk:
+                continue
+            cut = chunk.rfind(b"\n")
+            if cut < 0:
+                continue
+            complete = chunk[: cut + 1]
+            self._dp_echo_offsets[log_file] = offset + len(complete)
+            for line in complete.decode("utf-8", "replace").splitlines():
+                print(f"[dp{rank}] {line}", flush=True)
+
+    @staticmethod
+    def _read_log_tail(log_file: Path, max_lines: int = _DP_RUNNER_LOG_TAIL_LINES) -> str:
+        if max_lines <= 0:
+            return ""
+        try:
+            with log_file.open("rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(size - _DP_RUNNER_LOG_TAIL_BYTES, 0))
+                content = handle.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+        return "\n".join(f"    {line}" for line in content.splitlines()[-max_lines:])
+
+    def _dump_rank_log(self, rank: int) -> None:
+        if rank < 0 or rank >= len(self._dp_log_files):
+            return
+        log_file = self._dp_log_files[rank]
+        print(f"[dp{rank}] engine log tail ({log_file}):", flush=True)
+        print(self._read_log_tail(log_file), flush=True)
+
+    @staticmethod
+    def _terminate_data_parallel_process(proc: Any) -> None:
+        """Terminate one DP worker and the whole vLLM process tree below it."""
+        try:
+            parent = psutil.Process(proc.pid)
+        except psutil.NoSuchProcess:
+            proc.join(timeout=1)
+            return
+        children: list[Any] = []
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            children = parent.children(recursive=True)
+        for child in children:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                child.terminate()
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            parent.terminate()
+        gone, alive = psutil.wait_procs([parent, *children], timeout=_DP_RUNNER_SHUTDOWN_TIMEOUT_SECONDS)
+        del gone
+        for child in alive:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                child.kill()
+        if alive:
+            psutil.wait_procs(alive, timeout=5)
+        proc.join(timeout=5)
+
     def _stop_data_parallel_workers(self) -> None:
         for conn in self._dp_parent_conns:
             with contextlib.suppress(Exception):
                 conn.send({"command": "shutdown"})
 
         for proc in self._dp_processes:
-            proc.join(timeout=_DP_RUNNER_SHUTDOWN_TIMEOUT_SECONDS)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=5)
+            if not proc.is_alive():
+                proc.join(timeout=1)
+                continue
+            print(f"[dp_runner] stopping data parallel worker pid={proc.pid}", flush=True)
+            self._terminate_data_parallel_process(proc)
+
+        with contextlib.suppress(Exception):
+            self._echo_rank_logs_once()
+        self._stop_log_echo()
 
         for conn in self._dp_parent_conns:
             with contextlib.suppress(Exception):
@@ -1658,6 +2301,51 @@ def qwen35_text_lora_files():
     return snapshot_download(repo_id="vllm-ascend/qwen35-4b-text-only-sql-lora")
 
 
+@pytest.fixture(scope="session")
+def qwen3moe_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen3-moe-text2sql-spider")
+
+
+@pytest.fixture(scope="session")
+def olmoe_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/olmoe-instruct-text2sql-spider")
+
+
+@pytest.fixture(scope="session")
+def qwen2vl_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen2-vl-lora-pokemon")
+
+
+@pytest.fixture(scope="session")
+def qwen25vl_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen25-vl-lora-pokemon")
+
+
+@pytest.fixture(scope="session")
+def qwen25vl_vision_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen2.5-3b-vl-lora-vision-connector")
+
+
+@pytest.fixture(scope="session")
+def qwen3vl_vision_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen3-4b-vl-lora-vision-connector")
+
+
+@pytest.fixture(scope="session")
+def qwen2vl_language_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen2vl-flickr-lora-language")
+
+
+@pytest.fixture(scope="session")
+def qwen2vl_vision_tower_connector_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen2vl-flickr-lora-tower-connector")
+
+
+@pytest.fixture(scope="session")
+def qwen2vl_vision_tower_lora_files():
+    return snapshot_download(repo_id="vllm-ascend/qwen2vl-flickr-lora-tower")
+
+
 def qwen_prompt(questions: list[str]) -> list[str]:
     placeholder = "<|image_pad|>"
     return [
@@ -1671,7 +2359,9 @@ def qwen_prompt(questions: list[str]) -> list[str]:
 
 
 def hunyuan_prompt(questions: list[str]) -> list[str]:
-    placeholder = "<｜hy_place▁holder▁no▁100｜><｜hy_place▁holder▁no▁102｜><｜hy_place▁holder▁no▁101｜>"  # noqa: E501
+    image_token = "<｜hy_place▁holder▁no▁102｜>"
+    # vLLM PR #49691 matches the complete image placeholder.
+    placeholder = f"<｜hy_place▁holder▁no▁100｜>{image_token}<｜hy_place▁holder▁no▁101｜>"
     return [f"<｜hy_begin▁of▁sentence｜>{placeholder}{question}<｜hy_User｜>" for question in questions]
 
 
@@ -1686,9 +2376,11 @@ PROMPT_CONFIGS = {
         },
     },
     "hunyuan-vl": {
-        "model": "Tencent-Hunyuan/HunyuanOCR",
+        "model": "vllm-ascend/HunyuanOCR",
         "prompt_fn": hunyuan_prompt,
         "mm_processor_kwargs": {},
+        "skip": "HunyuanVL is not supported by the pinned vLLM versions "
+        "(upstream vllm-project/vllm#53272 removed native Hunyuan V1/VL).",
     },
 }
 
@@ -1699,3 +2391,40 @@ def vl_config(request):
     if "skip" in config:
         pytest.skip(config["skip"])
     return config
+
+
+# ---------------------------------------------------------------------------
+# E2E coverage marker enforcement
+# ---------------------------------------------------------------------------
+# Values used in @pytest.mark.e2e_coverage(...) must come from the shared
+# taxonomy in tests/e2e/coverage_taxonomy.py. This hook enforces that at
+# collection time so a typo / invented value fails loudly and locally
+# (pytest reports an ERROR for that item). Unmarked tests are NOT enforced
+# here — the migration to e2e_coverage is still in progress, so tests
+# without the marker are allowed during the transition.
+#
+# The CI LINT job additionally fails on out-of-taxonomy values via
+# .github/workflows/scripts/coverage.py; this hook is the local, fast
+# feedback path for developers running pytest directly.
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        marker = item.get_closest_marker("e2e_coverage")
+        if marker is None:
+            continue  # migration period: unmarked tests are allowed
+
+        # marker.kwargs: {dim: raw_str}  (e.g. {"arch": "dense",
+        # "feature": "lora,mtp"}). split_multi turns each value into its
+        # constituent tokens; validate_coverage_marker checks every token
+        # against the taxonomy and reports missing required dims.
+        raw_coverage = {dim: str(val) for dim, val in marker.kwargs.items()}
+        problems = validate_coverage_marker(raw_coverage)
+        if not problems:
+            continue
+
+        loc = item.nodeid
+        detail = "; ".join(problems)
+        raise pytest.CollectError(
+            f"\n[e2e_coverage marker invalid] {loc}\n  {detail}\n"
+            "  Values must come from tests/e2e/coverage_taxonomy.py "
+            "(ALLOWED_VALUES). Fix the marker or update the taxonomy."
+        )
