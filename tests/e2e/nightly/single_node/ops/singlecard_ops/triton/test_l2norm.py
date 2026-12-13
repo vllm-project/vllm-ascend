@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.fla.l2norm import l2norm_fwd
+from vllm_ascend.ops.triton.kda.l2norm import l2norm_fwd as kda_l2norm_fwd
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 
@@ -42,3 +43,18 @@ def test_l2norm(B: int, T: int, H: int, D: int, dtype: torch.dtype):
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize(("width", "use_tiled_kernel"), [(7, True), (8, False)])
+def test_kda_l2norm_padded_rows(width, use_tiled_kernel):
+    init_device_properties_triton()
+    storage = torch.arange(1, 31, dtype=torch.float32).reshape(3, 10)
+    values = storage.to("npu")[:, :width]
+    assert values.stride() == (10, 1)
+    actual = kda_l2norm_fwd(values, use_tiled_kernel=use_tiled_kernel)
+    rows = storage[:, :width]
+    expected = rows * torch.rsqrt(rows.square().sum(dim=-1, keepdim=True) + 1e-6)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=3e-4, atol=1e-3)
