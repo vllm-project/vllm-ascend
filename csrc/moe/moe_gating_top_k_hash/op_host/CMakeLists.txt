@@ -53,6 +53,13 @@ if (BUILD_OPEN_PROJECT)
                 -mllvm -cce-aicore-hoist-movemask=false
                 --op_relocatable_kernel_binary=true
     )
+    # The option parser takes a full SoC name and maps it to the whole
+    # ascend910_93 family. A2 shares the ISA but does not use these keys.
+    add_ops_compile_options(
+        OP_NAME MoeGatingTopKHash
+        COMPUTE_UNIT ascend910_9382
+        OPTIONS -DMOE_GATING_TOP_K_HASH_A3_EPLB=1
+    )
 endif()
 
 if(NOT BUILD_OPS_RTY_KERNEL)

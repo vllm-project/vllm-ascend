@@ -60,6 +60,19 @@ TILING_DATA_FIELD_DEF(int64_t, calTmpBufUbSize);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash, MoeGatingTopKHashTilingData)
 
+BEGIN_TILING_DATA_DEF(MoeGatingTopKHashA3EplbTilingData)
+TILING_DATA_FIELD_DEF(int32_t, row_count);
+TILING_DATA_FIELD_DEF(int32_t, routing_table_rows);
+TILING_DATA_FIELD_DEF(int32_t, norm_type);
+TILING_DATA_FIELD_DEF(int32_t, tile_rows);
+END_TILING_DATA_DEF;
+REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash_7, MoeGatingTopKHashA3EplbTilingData)
+REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash_8, MoeGatingTopKHashA3EplbTilingData)
+REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash_9, MoeGatingTopKHashA3EplbTilingData)
+REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash_10, MoeGatingTopKHashA3EplbTilingData)
+REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash_11, MoeGatingTopKHashA3EplbTilingData)
+REGISTER_TILING_DATA_CLASS(MoeGatingTopKHash_12, MoeGatingTopKHashA3EplbTilingData)
+
 BEGIN_TILING_DATA_DEF(MoeGatingTopKHashRegbaseTilingData)
 TILING_DATA_FIELD_DEF(int64_t, needCoreNum);
 TILING_DATA_FIELD_DEF(int64_t, rowCount);
