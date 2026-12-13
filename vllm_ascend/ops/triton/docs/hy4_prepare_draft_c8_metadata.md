@@ -28,7 +28,7 @@ Buffer capacities, external device compatibility and output width are checked wi
 
 ## Test Cases
 
-One padded B32 execution with 31 real requests, Q6/K1024/window128 and strided snapshots/tables. The attention metadata builder invokes the production kernel; exact CPU indices, page tables, positions, inactive rows and padding are checked. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
+One padded B32 execution with 31 real requests, Q6/K1024/window128 and strided snapshots/tables. The test directly calls the public operator entry and requires a True result, so a tensor fallback cannot satisfy the kernel check. Exact CPU indices, page tables, inactive rows and padding are checked. The canonical numerical test runs on an A5 NPU. CPU unit tests retain the metadata builder's integration behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_prepare_draft_c8_metadata.py::test_target_reuse_metadata_updates_and_clears_padding
