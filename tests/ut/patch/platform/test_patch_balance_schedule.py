@@ -67,7 +67,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import create_request, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 from vllm_ascend.utils import vllm_version_is

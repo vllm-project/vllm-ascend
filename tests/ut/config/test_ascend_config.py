@@ -759,6 +759,36 @@ class TestAscendConfig(TestBase):
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_accepts_synthetic_rank_skew(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.model_config.is_moe = True
+        config.parallel_config.enable_expert_parallel = True
+        config.additional_config = {"enable_force_eplb": True, "force_eplb_peak_to_mean": 1.5}
+
+        self.assertEqual(init_ascend_config(config).force_eplb_peak_to_mean, 1.5)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_rejects_invalid_synthetic_rank_skew(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        for value in (0.9, float("inf"), float("nan"), "1.5", True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "force_eplb_peak_to_mean"):
+                config.additional_config = {"enable_force_eplb": True, "force_eplb_peak_to_mean": value}
+                init_ascend_config(config)
+
+        config.additional_config = {"force_eplb_peak_to_mean": 1.5}
+        with self.assertRaisesRegex(ValueError, "requires enable_force_eplb=true"):
+            init_ascend_config(config)
+
+        config.model_config.is_moe = True
+        config.parallel_config.enable_expert_parallel = True
+        config.parallel_config.enable_eplb = True
+        config.additional_config["enable_force_eplb"] = True
+        with self.assertRaisesRegex(ValueError, "requires linear expert placement without EPLB"):
+            init_ascend_config(config)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_enable_force_eplb_logs_production_warning(self, mock_fix_incompatible_config):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {"enable_force_eplb": True}

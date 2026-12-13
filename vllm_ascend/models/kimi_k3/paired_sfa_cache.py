@@ -66,7 +66,7 @@ def _validate_paired_sfa_pages(specs) -> None:
         raise ValueError("Paired SFA recurrent pages must match the main MLA page size.")
 
 
-def _draft_specs_share_block_table(specs):
+def _draft_specs_share_block_table(specs, *, layer_configs=None):
     """Check allocation policies as well as physical block geometry."""
     if UniformTypeKVCacheSpecs.from_specs(specs) is None:
         return False
@@ -75,12 +75,14 @@ def _draft_specs_share_block_table(specs):
     return can_share_block_table(
         {
             name: KVCacheLayerConfig(manager_config=legacy_manager_config(spec), spec=spec)
+            if layer_configs is None
+            else replace(layer_configs[name], spec=spec)
             for name, spec in specs.items()
         }
     )
 
 
-def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blocks=True):
+def _paired_sfa_sliding_draft_groups(target_groups, draft, *, layer_configs=None, resize_manager_blocks=True):
     """Size native GQA window pages against the settled target/state page.
 
     Keep the backend-selected block as the kernel quantum. A larger manager
@@ -89,6 +91,8 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blo
     their K/V planes to the target's packed MLA geometry.
     Mooncake peers must keep the native block quantum: their local target
     pages can differ with PCP/DCP, but SWA transfer requires equal blocks.
+    With native layer configs, group by the original manager policies and
+    preserve the backend-selected block size.
     """
     _, _, _, _, target_page, _, _ = _layout(target_groups)
     target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
@@ -108,7 +112,7 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blo
             )
             resized = replace(native, block_size=kernel_block * ratio)
         for bucket in buckets:
-            if _draft_specs_share_block_table({**bucket, name: resized}):
+            if _draft_specs_share_block_table({**bucket, name: resized}, layer_configs=layer_configs):
                 bucket[name] = resized
                 break
         else:
@@ -139,12 +143,10 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     windowed, separate, shared_draft = {}, {}, {}
     for name, spec in sorted(draft.items(), key=lambda item: extract_layer_index(item[0])):
         if (
-            layer_configs is None
-            and isinstance(spec, SlidingWindowSpec)
+            isinstance(spec, SlidingWindowSpec)
             and not isinstance(spec, SlidingWindowMLASpec)
             and spec.tokens_per_state == 1
         ):
-            # Only spec-owned GQA windows allow manager-block resizing.
             windowed[name] = spec
         elif isinstance(spec, SlidingWindowSpec) or spec.dcp_sharded != full.kv_cache_spec.dcp_sharded:
             # Windows and different sharding need independent block tables.
@@ -156,7 +158,9 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
             _paired_sfa_sliding_draft_groups(
                 groups,
                 windowed,
-                resize_manager_blocks=not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
+                layer_configs=layer_configs,
+                resize_manager_blocks=layer_configs is None
+                and not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
             )
         )
     if separate:

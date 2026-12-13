@@ -377,13 +377,16 @@ class DeepGemmExperts:
                 image_token_mask=image_token_mask if image_bias is not None else None,
                 out=(routed_ids, routed_weights),
             )
-            if get_ascend_config().enable_force_eplb:
+            ascend_config = get_ascend_config()
+            if ascend_config.enable_force_eplb:
                 # Profiling only. Keep the real gate weights and replace expert IDs
                 # in the symmetric input used by the immediately following dispatch.
-                balanced_ids = get_force_eplb_topk(routed_ids, self.num_logical_experts)
-                if balanced_ids is None:
+                synthetic_ids = get_force_eplb_topk(
+                    routed_ids, self.num_logical_experts, peak_to_mean=ascend_config.force_eplb_peak_to_mean
+                )
+                if synthetic_ids is None:
                     raise RuntimeError("Force EPLB requires the active MoE communication context")
-                routed_ids.copy_(balanced_ids)
+                routed_ids.copy_(synthetic_ids)
             if layer.router.eplb_state is not None:
                 # MRV2 updates this table in place after migration.
                 table = layer.router.eplb_state.expert_replica_routing_table

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch_npu  # noqa: F401
+from vllm import envs as envs_vllm
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -490,8 +491,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
 
     @staticmethod
-    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
-        """Describe single-head NHD as byte-equivalent HND without changing the cache."""
+    def _get_transfer_block_shape(
+        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None
+    ) -> tuple[int, ...]:
+        """Use the resolved head axis for HND and normalize byte-equivalent single-head NHD."""
         shape = tuple(cache.shape[1:])
         if (
             not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
@@ -516,6 +519,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape
         if len(shape) != 3:
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
+        # A scale page can have as many groups as heads. Use the layout to disambiguate,
+        # but keep the byte-equivalent single-head NHD views handled below.
+        if heads > 1 and kv_cache_layout in ("LBHNC", "HND", "BLHNC"):
+            if shape[0] != heads:
+                raise ValueError(f"MooncakeConnector HND block shape {shape} does not match {heads} KV heads.")
+            if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):
+                raise ValueError("MooncakeConnector requires contiguous, non-overlapping HND pages.")
+            return shape
         if shape[0] == shape[1] == heads and heads > 1:
             raise ValueError(f"MooncakeConnector cannot distinguish HND from NHD for {shape} with {heads} KV heads.")
         if shape[0] == heads:
@@ -604,6 +615,13 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
         configured_layer_names: set[str] = set()
+        # Prefer the allocator's resolved layout over the environment requested at startup.
+        layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
+        if layout is None:
+            layout = getattr(getattr(self.vllm_config, "cache_config", None), "kv_cache_layout", None)
+        if layout is None:
+            layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+        layout_name = getattr(layout, "name", layout)
 
         for tensor_config in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(tensor_config):
@@ -666,7 +684,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache)
+                        block_shape = self._get_transfer_block_shape(spec, cache, layout_name)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)

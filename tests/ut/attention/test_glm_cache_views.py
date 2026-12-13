@@ -687,7 +687,7 @@ def test_mooncake_exports_per_component_addresses_for_glm(connector, monkeypatch
 @pytest.mark.parametrize("li_c4", [False, True], ids=["li_c8", "li_c4"])
 @pytest.mark.parametrize("decode_blocks", [1, 3], ids=["single_block_decode", "multi_block_decode"])
 def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, decode_blocks):
-    from tests.ut.kv_offload.mooncake_v2.helpers import make_pp_metadata
+    from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 
