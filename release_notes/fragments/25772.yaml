@@ -1,0 +1,4 @@
+pr: 25772
+entries:
+  - category: performance
+    text: Kimi K3.1 DFlash2 FULL draft replay now refreshes FlashMLA decode metadata inside the ACL graph instead of running a per-propose host attention-metadata build, reducing draft proposal overhead when speculative decoding runs with full decode-only graphs. No configuration change is required.

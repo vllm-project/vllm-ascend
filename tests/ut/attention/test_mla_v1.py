@@ -1007,6 +1007,37 @@ class TestAscendMLAMetadataBuilder(TestBase):
             self.assertEqual(builder.block_size, mock_vllm_config.cache_config.block_size)
             self.assertEqual(builder.chunked_prefill_enabled, mock_vllm_config.scheduler_config.enable_chunked_prefill)
 
+    def test_supports_draft_decode_metadata_update_gating(self):
+        mock_vllm_config = MagicMock()
+        mock_vllm_config.model_config.max_model_len = 1024
+        mock_vllm_config.model_config.get_head_size.return_value = 64
+        mock_vllm_config.model_config.dtype = torch.float16
+        mock_vllm_config.model_config.hf_text_config = SimpleNamespace(qk_rope_head_dim=64, mla_use_nope=False)
+        mock_vllm_config.cache_config.block_size = 16
+        mock_vllm_config.scheduler_config.max_num_seqs = 4
+        mock_vllm_config.scheduler_config.enable_chunked_prefill = False
+        mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
+        mock_vllm_config.parallel_config.decode_context_parallel_size = 1
+        mock_vllm_config.speculative_config = None
+        mock_vllm_config.compilation_config.static_forward_context = {
+            "self_attn": SimpleNamespace(
+                impl=SimpleNamespace(use_mla_rope=True, use_flashmla=False, use_quant_flashmla=False)
+            ),
+        }
+
+        for use_flashmla, dcp_size, expected in ((False, 1, False), (True, 1, True), (True, 2, False)):
+            with self.subTest(use_flashmla=use_flashmla, dcp_size=dcp_size):
+                impl = mock_vllm_config.compilation_config.static_forward_context["self_attn"].impl
+                impl.use_flashmla = use_flashmla
+                flashmla_state = SimpleNamespace(dcp_size=dcp_size)
+                with patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=MagicMock()):
+                    with patch(
+                        "vllm_ascend.attention.mla_v1.FlashMLAMetadataBuilder", return_value=flashmla_state
+                    ):
+                        with patch("vllm_ascend.attention.mla_v1.AttentionMaskBuilder"):
+                            builder = AscendMLAMetadataBuilder(None, ["self_attn"], mock_vllm_config, "cpu")
+                self.assertEqual(builder.supports_draft_decode_metadata_update, expected)
+
     def test_metadata_builder_uses_layer_rope_mode(self):
         mock_vllm_config = MagicMock()
         mock_vllm_config.model_config.max_model_len = 1024

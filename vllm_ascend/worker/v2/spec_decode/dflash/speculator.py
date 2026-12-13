@@ -243,6 +243,18 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
 
+    def _prepare_graph_forward(self, num_reqs: int, attn_metadata: dict[str, Any] | None) -> None:
+        # The Ascend capture path fills positions with a throwaway zeros
+        # tensor, but the in-graph rope refresh must read the live input
+        # buffer on every replay. Repoint it before the update ops are
+        # recorded.
+        if attn_metadata is not None:
+            for metadata in attn_metadata.values():
+                flash = getattr(metadata, "external_flashmla", None)
+                if flash is not None and flash.replay_state is not None:
+                    flash.replay_state.positions = self.input_buffers.positions
+        super()._prepare_graph_forward(num_reqs, attn_metadata)
+
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
@@ -323,6 +335,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 for group in groups
                 if not windowed_flashmla_layers.isdisjoint(group.layer_names)
             )
+        if self._windowed_flashmla_builders:
+            # FULL replay refreshes windowed FlashMLA metadata inside the
+            # graph; the band Q limit must recompute from live positions.
+            for builder in self._windowed_flashmla_builders:
+                builder.set_draft_band_source(self.sample_pos, self.num_speculative_steps, self.max_model_len)
         install_ascend_dflash_input_preparation()
         self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
             self.attn_groups, inspect_mla_builders=inspect_mla_builders

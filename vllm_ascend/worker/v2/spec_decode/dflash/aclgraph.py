@@ -94,8 +94,11 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
-            # Length preparation and FlashAttn tiling run inside the graph,
+        backends = self.speculator.attn_backends.values()
+        if all(backend is AscendFlashAttentionBackend for backend in backends) or getattr(
+            self.speculator, "supports_decode_metadata_update", False
+        ):
+            # Length preparation and attention tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
         attn_backend = next(iter(self.speculator.attn_backends.values()))

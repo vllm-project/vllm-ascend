@@ -159,6 +159,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
 
+    def _prepare_graph_forward(self, num_reqs: int, attn_metadata: dict[str, Any] | None) -> None:
+        # The Ascend capture path fills positions with a throwaway zeros
+        # tensor, but the in-graph rope refresh must read the live input
+        # buffer on every replay. Repoint it before the update ops are
+        # recorded.
+        if attn_metadata is not None:
+            for metadata in attn_metadata.values():
+                flash = getattr(metadata, "external_flashmla", None)
+                if flash is not None and flash.replay_state is not None:
+                    flash.replay_state.positions = self.input_buffers.positions
+        super()._prepare_graph_forward(num_reqs, attn_metadata)
+
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
         """Return the loaded draft's actual layer-to-cache-group mapping."""
