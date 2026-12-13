@@ -20,3 +20,5 @@ entries:
       Uniform replays gather rotary embeddings directly into graph buffers
       when the cache layout and dtype match. Single-group graphs without
       host update tasks also skip rebuilding per-layer attention metadata.
+      For small A3 windowed MLA batches with eight query tokens per request,
+      BF16 two-tap convolutions now load one coefficient per 16 channels.

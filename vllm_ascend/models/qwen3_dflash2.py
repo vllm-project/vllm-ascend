@@ -37,6 +37,7 @@ from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
+from vllm_ascend.ops.triton.spec_decode.dflash_grouped_conv import dflash_two_tap_conv
 from vllm_ascend.ops.vocab_parallel_embedding import (
     VocabParallelMode,
     gather_lm_head_hidden_states,
@@ -48,8 +49,22 @@ _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+    use_a3_two_tap = False
+
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        base = self.base_kernel[side]
+        if (
+            self.use_a3_two_tap
+            and not torch.compiler.is_compiling()
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype == delta.dtype == base.dtype == torch.bfloat16
+            and hidden_states.shape[0] in (8, 16)
+            and hidden_states.is_contiguous()
+            and base.is_contiguous()
+            and delta.stride()[1:] == (self.num_groups, 1)
+        ):
+            return dflash_two_tap_conv(hidden_states, delta, base, self.block_size)
+        return dflash2_grouped_conv(hidden_states, delta, base, self.block_size, self.group_size)
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -378,6 +393,17 @@ class DFlash2Qwen3MLADecoderLayer(DFlash2Qwen3DecoderLayer):
             eps=config.rms_norm_eps,
         )
         self._init_convs(vllm_config, config, quant_config, prefix)
+        conv = self.attention_conv
+        if (
+            uniform_causal
+            and getattr(self.self_attn.impl, "use_a3_mla_sink", False)
+            and config.hidden_size >= 4096
+            and config.hidden_size % 1024 == 0
+            and conv.taps == 2
+            and conv.group_size == 16
+            and conv.block_size == 8
+        ):
+            self.attention_conv.use_a3_two_tap = self.mlp_conv.use_a3_two_tap = True
 
 
 def _can_project_context_kv_only(attn: AscendKimiMLAAttention) -> bool:

@@ -58,7 +58,7 @@ def build_mla_layer(monkeypatch):
         config = SimpleNamespace(
             rope_parameters={"rope_type": "default"},
             max_position_embeddings=4096,
-            hidden_size=8,
+            hidden_size=fields.pop("hidden_size", 8),
             intermediate_size=16,
             hidden_act="silu",
             rms_norm_eps=1e-6,
@@ -109,6 +109,29 @@ def test_mla_layer_attention_settings(
     assert attention.non_causal_multi_token_decode is needs_non_causal
     draft = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
     assert dflash2.DFlash2Qwen3ForCausalLM.get_draft_attn_causal(draft) == [causal]
+
+
+@pytest.mark.parametrize(
+    "sink,hidden,group,enabled",
+    [(True, 7168, 16, True), (False, 7168, 16, False), (True, 4096, 32, False), (True, 4608, 16, False)],
+)
+def test_window_conv_selection(build_mla_layer, monkeypatch, sink, hidden, group, enabled):
+    class Conv(nn.Module):
+        use_a3_two_tap = False
+
+        def __init__(self, taps, group_size, block_size, **kwargs):
+            super().__init__()
+            self.taps, self.group_size, self.block_size = taps, group_size, block_size
+
+    monkeypatch.setattr(dflash2, "DFlashGroupedConv", Conv)
+    monkeypatch.setattr(
+        kimi_k3.AscendKimiMLAAttention, "impl", property(lambda self: SimpleNamespace(use_a3_mla_sink=sink))
+    )
+    layer = build_mla_layer(
+        hidden_size=hidden, dflash_config={"conv_group_size": group}, layer_types=[_SLIDING] * 2, sliding_window=1024
+    )
+    assert layer.attention_conv.use_a3_two_tap is enabled
+    assert layer.mlp_conv.use_a3_two_tap is enabled
 
 
 @pytest.mark.parametrize("draft_dcp", [1, 16], ids=["windowed", "full_attention"])
