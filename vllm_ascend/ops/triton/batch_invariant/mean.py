@@ -97,8 +97,8 @@ def mean_dim(
             dtype = torch.float32
         else:
             dtype = input_.dtype
-    # Convert input to appropriate dtype if needed
-    if input_.dtype != dtype:
+    # Convert non-floating-point inputs to target dtype; floating-point inputs are promoted in-kernel
+    if input_.dtype != dtype and not input_.is_floating_point():
         input_ = input_.to(dtype)
 
     # Get input shape and strides
