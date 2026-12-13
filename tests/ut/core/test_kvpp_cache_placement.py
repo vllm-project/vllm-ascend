@@ -5,7 +5,9 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 import torch
-from vllm.config import KVTransferConfig
+from vllm.config import CacheConfig, KVTransferConfig, set_current_vllm_config
+from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionLayer
 
 from tests.ut.kvpp_utils import (
     indexer_name,
@@ -36,6 +38,8 @@ class TestKVPPLayout(TestCase):
                     if not mtp:
                         del specs[layer_name(17)]
                         config.speculative_config = None
+                        placement.register_kvpp_draft_layers(config, None, specs, is_last_pp_rank=True)
+                        self.assertEqual(placement.find_draft_layers(config, specs), set())
                     KVPPConfig.from_vllm_config(config).validate(config)
                     plan = placement.create_kvpp_cache_allocation_plan(config, specs, 0)
                     reverse = placement.create_kvpp_cache_allocation_plan(
@@ -67,6 +71,23 @@ class TestKVPPLayout(TestCase):
                 offsets, nbytes = placement.build_kvpp_layer_layout(tuple(pair), actual, 3)
                 self.assertEqual(offsets, dict(zip(pair, layout)))
                 self.assertEqual(nbytes, total)
+
+    def test_mla_dimensions_follow_the_registered_layer_type(self):
+        config, specs, layers = make_attention_cache_case(False)
+        config.compilation_config.static_forward_context = layers
+        config.cache_config = CacheConfig(block_size=16, cache_dtype="bfloat16")
+        main = layer_name(9)
+        spec = specs[main]
+        with set_current_vllm_config(config):
+            CacheOnlyAttentionLayer(1, spec.head_size, prefix="hidden")
+            DeepseekV32IndexerCache(spec.head_size, spec.dtype, "indexer", config.cache_config)
+        for name, expected in ((main, (8, 4)), ("hidden", (12, 12)), ("indexer", None)):
+            with self.subTest(name=name):
+                if expected is None:
+                    with self.assertRaisesRegex(TypeError, "Unsupported KVPP attention layer: indexer"):
+                        placement.get_kvpp_attention_kv_dims(config, name, spec)
+                else:
+                    self.assertEqual(placement.get_kvpp_attention_kv_dims(config, name, spec), expected)
 
     def test_quantized_mla_uses_recipe_and_unquantized_indexer_has_no_scale(self):
         config, specs, layers = make_attention_cache_case(False)

@@ -84,16 +84,17 @@ class TestCommonCP(unittest.TestCase):
                 patch.object(common_cp, "get_pcp_group", return_value=group(pcp)),
             ):
                 builder, impl = DCPMetadataBuilderMixin(), DCPImplMixin()
-            self.assertEqual((builder.dcp_size, builder.dcp_rank), (dcp, dcp - 1))
-            self.assertIs(impl.dcp_device_group, dcp_group.device_group if dcp > 1 else None)
-            for dim, size in ((0, dcp), (1, tp)):
-                result = impl._dcp_all_gather_fragments(*fragments, dim=dim)
-                for actual, part in zip(result, fragments, strict=True):
-                    torch.testing.assert_close(actual, torch.cat([part + 100 * i for i in range(size)], dim=dim))
-                if dim == 1:
-                    local = impl._local_decode_query(*result, num_heads=2)
-                    for actual, part in zip(local, fragments, strict=True):
-                        torch.testing.assert_close(actual, part + 100 * (tp - 1))
+                self.assertEqual((builder.dcp_size, builder.dcp_rank), (dcp, dcp - 1))
+                self.assertIs(impl.dcp_device_group, dcp_group.device_group if dcp > 1 else None)
+                self.assertEqual(impl._dcp_all_gather_fragments(dim=0), ())
+                for dim, size in ((0, dcp), (1, tp)):
+                    result = impl._dcp_all_gather_fragments(*fragments, dim=dim)
+                    for actual, part in zip(result, fragments, strict=True):
+                        torch.testing.assert_close(actual, torch.cat([part + 100 * i for i in range(size)], dim=dim))
+                    if dim == 1:
+                        local = impl._local_decode_query(*result, num_heads=2)
+                        for actual, part in zip(local, fragments, strict=True):
+                            torch.testing.assert_close(actual, part + 100 * (tp - 1))
 
 
 class TestDCPQReplicationConfig(unittest.TestCase):
