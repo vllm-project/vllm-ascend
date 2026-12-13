@@ -1,0 +1,4 @@
+pr: 25907
+entries:
+  - category: bugfix
+    text: Kimi C8 sparse attention on A3 now preserves Top-K order when physical KV pages move, preventing page placement from changing the reduction order.
