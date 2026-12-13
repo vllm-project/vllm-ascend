@@ -250,7 +250,6 @@ class WorkerSentinel(GPUWorkerSentinel):
             return self._repair_non_kv_fault(store, dp_rank, local_size, rank_key, members, timeout)
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        # Non-KV repair takes precedence over graph-recovery support checks.
         support_store = torch.distributed.PrefixStore("graph_support/", store)
         try:
             validate_graph_recovery(params.get("dead_dp_ranks", ()))
