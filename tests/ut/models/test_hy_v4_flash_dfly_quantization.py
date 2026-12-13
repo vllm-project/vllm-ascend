@@ -2,12 +2,18 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers import PretrainedConfig
 from vllm.config import LoadConfig
 
 from vllm_ascend.quantization.configs.modelslim_config import get_quant_type_for_layer
-from vllm_ascend.worker.v2.spec_decode.dfly.speculator import draft_quant_config
+from vllm_ascend.utils import vllm_version_is
+
+pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
+
+if not vllm_version_is("0.34.0"):
+    from vllm_ascend.worker.v2.spec_decode.dfly.speculator import draft_quant_config
 
 
 def _draft_config(path, hf, quantization):
