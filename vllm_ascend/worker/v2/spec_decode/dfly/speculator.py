@@ -10,7 +10,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs, HYV4DFlyQueryModel, HYV4DFlySpeculator
+from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlyQueryModel, HYV4DFlySpeculator
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
@@ -70,6 +70,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
 
     def _init_query_buffers(self):
         self.query_capacity = min(self.max_num_reqs, self.max_num_tokens // self.num_query_per_req)
+        # C8 metadata uses device-side lengths. Upstream still expects a host input.
+        self._proposal_seq_lens = torch.zeros(self.query_capacity, dtype=torch.int32, device="cpu")
         self.target_hidden_states = torch.zeros(
             (self.query_capacity, self.hidden_size), dtype=self.dtype, device=self.device
         )
@@ -225,16 +227,83 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         return self.reuse.metadata, None
 
     @contextmanager
-    def _proposal_context(self, num_reqs, target_metadata, *, eager):
+    def _proposal_context(
+        self, input_batch, attn_metadata, *, dp_sync_state, dummy_run, is_profile, num_speculative_tokens, **inputs
+    ):
+        result = self.draft_tokens[: input_batch.num_reqs]
+        participation = self._draft_participation(
+            input_batch.num_reqs,
+            self.query_capacity,
+            dp_sync_state,
+            num_speculative_tokens,
+            dummy_run=dummy_run,
+            is_profile=is_profile,
+        )
+        if participation.skip_drafts:
+            yield result.fill_(-1), None
+            return
+        if dummy_run and is_profile:
+            # Target KV is not allocated during memory profiling.
+            self._profile_query_model(participation.num_reqs)
+            yield result.fill_(-1), None
+            return
+
         previous = self._real_num_reqs, self.cudagraph_manager
-        self._real_num_reqs = num_reqs
-        if eager:
-            self.cudagraph_manager = None
+        self._real_num_reqs = participation.local_num_reqs
         try:
-            with self.reuse.use_target_metadata(target_metadata):
-                yield
+            if self._requires_dp_vocab_sync():
+                if dp_sync_state is None or dp_sync_state is not self._coordinated_draft_dp_sync:
+                    # The fallback vote agreed on participation and rows, but
+                    # did not negotiate a graph mode.
+                    dp_sync_state = None
+                    self.cudagraph_manager = None
+                query_inputs = input_batch
+                if not participation.local_num_reqs:
+                    query_inputs = self._dummy_propose_inputs()
+                    inputs.update(
+                        num_sampled=query_inputs.num_sampled,
+                        num_rejected=query_inputs.num_rejected,
+                        last_sampled=query_inputs.last_sampled,
+                        last_hidden_states=query_inputs.last_hidden_states,
+                        temperature=query_inputs.temperature,
+                        seeds=query_inputs.seeds,
+                    )
+                input_batch = SimpleNamespace(
+                    num_reqs=participation.num_reqs,
+                    query_start_loc=query_inputs.query_start_loc,
+                    positions=query_inputs.positions,
+                    idx_mapping=query_inputs.idx_mapping,
+                    seq_lens_cpu_upper_bound=self._proposal_seq_lens[: participation.num_reqs],
+                )
+                dummy_run, num_speculative_tokens = False, None
+
+            with self.reuse.use_target_metadata(attn_metadata):
+                yield (
+                    result,
+                    dict(
+                        inputs,
+                        input_batch=input_batch,
+                        attn_metadata=attn_metadata,
+                        dp_sync_state=dp_sync_state,
+                        dummy_run=dummy_run,
+                        skip_attn_for_dummy_run=False,
+                        is_profile=is_profile,
+                        num_speculative_tokens=num_speculative_tokens,
+                    ),
+                )
+            if not participation.local_num_reqs:
+                result.fill_(-1)
         finally:
             self._real_num_reqs, self.cudagraph_manager = previous
+
+    def _profile_query_model(self, batch):
+        if batch == 0:
+            return
+        positions = self.offsets.repeat(batch)
+        if self.vllm_config.model_config.uses_mrope:
+            positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, -1)
+        token_ids = positions[0] if positions.ndim == 2 else positions
+        self.model(self.target.embed_input_ids(token_ids), positions)
 
     @contextmanager
     def _query_context(self, count, metadata):
@@ -288,79 +357,24 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         is_profile=False,
         num_speculative_tokens=None,
     ):
-        batch = input_batch.num_reqs
-        result = self.draft_tokens[:batch]
-        participation = self._draft_participation(
-            batch,
-            self.query_capacity,
-            dp_sync_state,
-            num_speculative_tokens,
+        with self._proposal_context(
+            input_batch,
+            attn_metadata,
+            dp_sync_state=dp_sync_state,
             dummy_run=dummy_run,
             is_profile=is_profile,
-        )
-        if participation.skip_drafts:
-            return result.fill_(-1)
-        if dummy_run and is_profile:
-            # Target KV is not allocated during memory profiling.
-            count = participation.num_reqs * self.num_query_per_req
-            positions = self.offsets.repeat(participation.num_reqs)
-            if self.vllm_config.model_config.uses_mrope:
-                positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, count)
-            self.model(self.target.embed_input_ids(positions[0] if positions.ndim == 2 else positions), positions)
-            return result.fill_(-1)
-
-        with self._proposal_context(
-            participation.local_num_reqs,
-            attn_metadata,
-            eager=self._requires_dp_vocab_sync() and dp_sync_state is None,
-        ):
-            if self._requires_dp_vocab_sync():
-                # Only DFly's query-input representation is local. Participation
-                # and the shared execution bound are decided by the mixin.
-                inputs = (
-                    self._dummy_propose_inputs()
-                    if not participation.local_num_reqs
-                    else DFlyProposeInputs(
-                        input_batch.query_start_loc,
-                        input_batch.positions,
-                        input_batch.idx_mapping,
-                        num_sampled,
-                        num_rejected,
-                        last_sampled,
-                        last_hidden_states,
-                        temperature,
-                        seeds,
-                    )
-                )
-                input_batch = SimpleNamespace(
-                    num_reqs=participation.num_reqs,
-                    query_start_loc=inputs.query_start_loc,
-                    positions=inputs.positions,
-                    idx_mapping=inputs.idx_mapping,
-                    seq_lens_cpu_upper_bound=torch.zeros(participation.num_reqs, dtype=torch.int32),
-                )
-                num_sampled, num_rejected, last_sampled = inputs.num_sampled, inputs.num_rejected, inputs.last_sampled
-                last_hidden_states, temperature, seeds = inputs.last_hidden_states, inputs.temperature, inputs.seeds
-                dummy_run, num_speculative_tokens = False, None
-            super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                dp_sync_state=dp_sync_state,
-                dummy_run=dummy_run,
-                skip_attn_for_dummy_run=False,
-                mm_inputs=mm_inputs,
-                is_profile=is_profile,
-                num_speculative_tokens=num_speculative_tokens,
-            )
-            if not participation.local_num_reqs:
-                result.fill_(-1)
-            return result
+            num_speculative_tokens=num_speculative_tokens,
+            last_hidden_states=last_hidden_states,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+            last_sampled=last_sampled,
+            temperature=temperature,
+            seeds=seeds,
+            slot_mappings=slot_mappings,
+            aux_hidden_states=aux_hidden_states,
+            next_prefill_tokens=next_prefill_tokens,
+            mm_inputs=mm_inputs,
+        ) as (result, prepared):
+            if prepared is not None:
+                super().propose(**prepared)
+        return result

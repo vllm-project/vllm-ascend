@@ -10,8 +10,9 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash.draft_paged_c8_attention import ATTENTION_BATCH_CHUNK
 from vllm_ascend.ops.triton.hy_v4_flash.prepare_draft_c8_metadata import try_prepare_draft_c8_metadata
+from vllm_ascend.utils import vllm_version_is
 
-from .cache_config import mirror_specs
+from .cache_config import mirror_specs, uses_c8_mirror
 
 
 class DFlyAttentionMetadata(NamedTuple):
@@ -157,8 +158,17 @@ def prepare_scratch_storage(config, sources, device):
     Explicit KV budgets retain Core semantics: fixed workspaces are model memory,
     while the KV budget covers target pages and their per-block mirrors.
     """
+    if not uses_c8_mirror(config):
+        return
     sources = {source.layer_name: source for source in sources}
-    specs = {name: source.get_kv_cache_spec(config) for name, source in sources.items()}
+    if vllm_version_is("0.34.0"):
+        specs = {name: source.get_kv_cache_spec(config) for name, source in sources.items()}
+    else:
+        specs = {
+            name: layer_config.spec
+            for name, source in sources.items()
+            if (layer_config := source.get_kv_cache_config(config)) is not None
+        }
     mirrors = mirror_specs(config, specs)
     width = config.speculative_config.num_speculative_tokens + 1
     pages = min(
