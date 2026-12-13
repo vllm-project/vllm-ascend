@@ -173,3 +173,74 @@ def test_failed_snapshot_drain_keeps_policy_disabled(runner):
     with pytest.raises(RuntimeError, match="D2H failed"):
         runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is False
+
+
+def _make_dflash_backend(module_name: str, cls_name: str):
+    class _Backend:
+        @classmethod
+        def full_cls_name(cls) -> tuple[str, str]:
+            return (module_name, cls_name)
+
+    return _Backend
+
+
+@pytest.mark.parametrize("spec_kind", ["dflash", "dflash2"])
+@pytest.mark.parametrize(
+    "draft_backend_id",
+    [
+        ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"),
+        ("vllm_ascend.attention.fa_v1", "AscendFlashAttentionBackend"),
+    ],
+)
+def test_dflash_device_tiling_draft_enables_policy(runner, spec_kind, draft_backend_id):
+    from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+
+    spec_cls = AscendDFlash2Speculator if spec_kind == "dflash2" else AscendDFlashSpeculator
+    draft_backend = _make_dflash_backend(*draft_backend_id)
+    draft_names = {"model.draft.layers.0.self_attn.attn", "model.draft.layers.1.self_attn.attn"}
+    draft_group = NS(
+        backend=draft_backend,
+        layer_names=sorted(draft_names),
+        get_metadata_builder=lambda _: object(),
+    )
+    draft = object.__new__(spec_cls)
+    draft.attn_groups = [[draft_group]]
+    draft.draft_attn_layer_names = draft_names
+    runner.speculator = draft
+    runner.attn_groups = [runner.attn_groups[0], [draft_group]]
+
+    runner.model_state.initialize_spec_cpu_length_sync(runner)
+    assert runner.model_state.can_skip_spec_cpu_length_sync() is True
+
+
+@pytest.mark.parametrize("fault", ["fia_draft", "mixed_draft_group", "sparse_offload", "dcp", "pcp", "lilicorr"])
+def test_dflash_unsupported_guards_keep_exact_lengths(runner, fault):
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
+    from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
+
+    fa3_backend = _make_dflash_backend("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+    fia_backend = _make_dflash_backend("vllm_ascend.attention.attention_v1", "AscendAttentionBackend")
+    draft_names = {"model.draft.layers.0.self_attn.attn"}
+    draft_group = NS(
+        backend=fia_backend if fault == "fia_draft" else fa3_backend,
+        layer_names=(
+            ["model.draft.layers.0.self_attn.attn", "model.layers.3.self_attn.attn"]
+            if fault == "mixed_draft_group"
+            else sorted(draft_names)
+        ),
+        get_metadata_builder=lambda _: object(),
+    )
+    draft = object.__new__(AscendLiLiCorrSpeculator if fault == "lilicorr" else AscendDFlash2Speculator)
+    draft.attn_groups = [[draft_group]]
+    draft.draft_attn_layer_names = draft_names
+    runner.speculator = draft
+    runner.attn_groups = [runner.attn_groups[0], [draft_group]]
+    if fault == "sparse_offload":
+        runner.ascend_config.sparse_kv_offload_config.enabled = True
+    elif fault == "dcp":
+        runner.parallel_config.decode_context_parallel_size = 2
+    elif fault == "pcp":
+        runner.parallel_config.prefill_context_parallel_size = 2
+
+    assert policy.can_skip_qwen_cpu_length_sync(runner) is False

@@ -44,12 +44,16 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendQSAImpl,
             AscendQSAMetadataBuilder,
         )
+        from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+        from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
+        is_mtp = type(runner.speculator) is AscendMTPSpeculator
+        is_dflash = type(runner.speculator) in (AscendDFlashSpeculator, AscendDFlash2Speculator)
         if (
             type(state) is not AscendQwen4ExpModelState
-            or type(runner.speculator) is not AscendMTPSpeculator
+            or not (is_mtp or is_dflash)
             or runner.model_config.architecture
             not in (
                 "Qwen4ExpForCausalLM",
@@ -93,25 +97,46 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNFusedAttentionBackend: (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder),
             PleShortConvAttentionBackend: (PleShortConvAttentionMetadataBuilder,),
         }
+        draft_layer_names = getattr(runner.speculator, "draft_attn_layer_names", ()) if is_dflash else ()
         target_pairs = tuple(
             (group.backend, type(group.get_metadata_builder(0)))
             for cache_groups in runner.attn_groups
             for group in cache_groups
+            if not (
+                draft_layer_names
+                and (layer_names := getattr(group, "layer_names", None))
+                and all(name in draft_layer_names for name in layer_names)
+            )
         )
         draft_pairs = tuple(
             (group.backend, type(group.get_metadata_builder(0)))
             for cache_groups in runner.speculator.attn_groups
             for group in cache_groups
         )
-        return (
+        target_ok = (
             bool(target_pairs)
             and bool(draft_pairs)
-            and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
+            and all(builder in allowed_builders.get(backend, ()) for backend, builder in target_pairs)
             and any(backend is AscendQSABackend for backend, _ in target_pairs)
+            and AscendQSABackend.get_impl_cls() is AscendQSAImpl
+        )
+        if not target_ok:
+            return False
+        if is_dflash:
+            return all(
+                callable(getattr(backend, "full_cls_name", None))
+                and backend.full_cls_name()
+                in (
+                    ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"),
+                    ("vllm_ascend.attention.fa_v1", "AscendFlashAttentionBackend"),
+                )
+                for backend, _ in draft_pairs
+            )
+        return (
+            all(builder in allowed_builders.get(backend, ()) for backend, builder in draft_pairs)
             and any(backend is AscendQSABackend for backend, _ in draft_pairs)
             and runner.speculator.attn_architecture == "QSA"
             and runner.speculator.attn_backend is AscendQSABackend
-            and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:
         # Optional capability inspection must not make an otherwise supported
