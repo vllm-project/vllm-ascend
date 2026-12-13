@@ -1,0 +1,4 @@
+pr: 25908
+entries:
+  - category: performance
+    text: Small A3 decode batches spend less time sorting BF16 sharded indexer candidates when the local token IDs fit in 14 bits.
