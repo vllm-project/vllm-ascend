@@ -1,0 +1,10 @@
+pr: 25700
+entries:
+  - category: performance
+    text: >-
+      Optimized the fused `npu_rms_norm_cast` operator on Atlas A2 and A3 with
+      double-buffered pipelining and hazard-free vector reduction, achieving
+      1.80x-2.22x speedup over the previous fused kernel (1.37x-2.04x over
+      unfused `npu_rms_norm` + cast) on multi-row FP16/BF16 workloads up to
+      hidden size 8192 in Atlas A2 Cold-L2 benchmarks.
+    hardware: [A2, A3]
