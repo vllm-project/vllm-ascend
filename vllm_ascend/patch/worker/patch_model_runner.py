@@ -4,12 +4,13 @@
 from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -34,6 +35,13 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
+
+
+def _legacy_sliding_window_reach(spec: KVCacheSpec) -> int:
+    # KPool keeps its ring in column zero for the lifetime of the request.
+    if isinstance(spec, SlidingWindowSpec) and not is_circular_kv_cache_spec(spec):
+        return spec.num_retained_tokens
+    return 0
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -83,9 +91,7 @@ def initialize_kv_cache(
         layer_spec = spec.first_spec if isinstance(spec, upstream.UniformTypeKVCacheSpecs) else spec
         slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
         dcp_sharded.append(spec.dcp_sharded)
-        sliding_window_reach.append(
-            layer_spec.num_retained_tokens if isinstance(layer_spec, upstream.SlidingWindowSpec) else 0
-        )
+        sliding_window_reach.append(_legacy_sliding_window_reach(layer_spec))
         # Let each cache type account for CP. Attention KV is DCP-sharded,
         # while Mamba/GDN recurrent state is replicated across DCP ranks.
         max_num_blocks = spec.max_num_blocks_per_req(self.vllm_config, block_table_max_model_len)
