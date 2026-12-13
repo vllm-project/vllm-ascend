@@ -25,6 +25,7 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.cache_slots import cache_slots
 from vllm_ascend.ops.triton.hy_v4_flash.dequantize_c8_rows import dequantize_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.draft_c8_attention import FP8, draft_c8_attention
@@ -148,6 +149,9 @@ class DFlyAttention(nn.Module):
         self.register_buffer("_decode_key_projection", None, persistent=False)
         self.register_buffer("_decode_value_projection", None, persistent=False)
         self.fuse_swa_q_norm = is_950() and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
+        self.fuse_output_gate = is_950() and HAS_TRITON and vllm_config.model_config.dtype == torch.bfloat16
+        if self.fuse_output_gate:
+            register_flash_attention_gate_warmup(vllm_config.model_config.dtype, self.local_heads * self.v_dim)
         self.target_attention = cast(ref[DFlyTargetAttention], None)
         self.context = None
         self._decode_index_constants = {}
@@ -190,7 +194,13 @@ class DFlyAttention(nn.Module):
         q_rope = q_rope.view(-1, self.local_heads, self.rope_dim)
         output = hidden_states.new_zeros((hidden_states.shape[0], self.local_heads * self.v_dim))
         self._forward_paged(hidden_states, None, q_nope, q_rope, latent, k_rope, positions, output)
-        output = output * self.linear_gate(hidden_states)[0].sigmoid()
+        gate = self.linear_gate(hidden_states)[0]
+        if self.fuse_output_gate and output.device.type == "npu":
+            # output is fresh local storage; the public fusion preserves the
+            # BF16 sigmoid boundary while removing its temporary and a launch.
+            flash_attention_gate(output, gate)
+        else:
+            output = output * gate.sigmoid()
         output = self.o_proj(output)[0]
         return self.post_proj_norm(output) if self.post_proj_norm is not None else output
 
