@@ -126,6 +126,40 @@ def test_pipeline_projection_retains_only_local_slot_cost():
     assert paired_sfa_pool_bytes(projected) == 6 * (1007616 + 202752)
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires native KV cache manager configs")
+def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    config = make_config()
+    config.model_config.max_model_len = 8192
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    inputs = make_layer_cache_configs(make_specs())
+    layout = kvi.AttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, page_size_padded=1536 * 656
+    )
+    names = [f"model.layers.{index}.attn" for index in range(93, 96)]
+    for name, lookahead in zip(names, (4, 4, 5), strict=True):
+        manager = DFlashSlidingWindowManager.config(
+            sliding_window=2048, num_speculative_tokens=3, num_lookahead_tokens=lookahead
+        )
+        layer = kvi.KVCacheLayerConfig(manager, layout, is_draft=True)
+        inputs[name] = replace(layer, spec=bridge_attention_layout(layer))
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, inputs)
+    assert [group.layer_names for group in groups[4:]] == [names[:2], names[2:]]
+    assert [group.manager_config for group in groups[4:]] == [
+        inputs[names[0]].manager_config,
+        inputs[names[2]].manager_config,
+    ]
+
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=12)
+    regions = plan.kv_cache_tensors[-len(names) :]
+    page_bytes = 2 * 128 * 64 * torch.bfloat16.itemsize
+    assert [region.layers for region in regions] == [[name] for name in names]
+    assert [region.block_stride for region in regions] == [page_bytes] * len(names)
+
+
 def test_dspark_preserves_target_recurrent_budget_and_order():
     config = make_config()
     config.model_config.max_model_len = 8192

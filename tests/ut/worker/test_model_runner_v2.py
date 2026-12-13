@@ -43,6 +43,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
 
 
@@ -131,7 +132,9 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config: base_can_skip)
+    monkeypatch.setattr(
+        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+    )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
@@ -550,11 +553,36 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
     mock_execute_model.assert_called_once()
+
+
+def test_shared_vocab_drafter_forces_and_marks_real_dp_coordination():
+    runner = _make_runner(need_timing=False)
+    participant = LmheadTPDraftSamplingMixin()
+    participant._requires_dp_vocab_sync = lambda: True
+    participant._coordinated_draft_dp_sync = object()
+    runner.speculator = participant
+    sync = SimpleNamespace(num_reqs=8, skip_drafts=False)
+    scheduler = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    def forward(*args, **kwargs):
+        assert participant._coordinated_draft_dp_sync is None
+        runner.execute_model_state = SimpleNamespace(dp_sync_state=sync)
+
+    with (
+        patch.object(GPUModelRunner, "execute_model", side_effect=forward),
+        patch("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group", return_value=True),
+        patch("vllm_ascend.worker.v2.model_runner.requires_lmhead_dp_sync", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.skip_dp_coordination") as skip,
+    ):
+        runner.execute_model(scheduler)
+    skip.assert_not_called()
+    assert participant._coordinated_draft_dp_sync is sync
 
 
 def test_full_decode_only_keeps_graph_descriptor_request_count():
@@ -735,7 +763,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
 
 
@@ -1370,7 +1398,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
@@ -2539,7 +2567,7 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
 
     entry = runner._c8_mxfp_v_scale_caches[0]
     num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
+    with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
@@ -3518,3 +3546,29 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
             runner.shutdown()
         assert first.close_host_offload.call_count == 2
         assert runner._shared_engram_shutdown_pending == []
+
+
+def test_supports_v2_triton_warmup():
+    """The two V2 Triton warmup skip conditions live on NPUModelRunner.
+
+    Moving them here keeps the pre-capture call site from reaching into the
+    runner's private ``_finegrained_tp_requires_graph`` flag.
+    """
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    runner = object.__new__(NPUModelRunner)
+    cases = (
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+    )
+    for lmhead_tp, finegrained_graph, expected in cases:
+        runner._finegrained_tp_requires_graph = finegrained_graph
+        with patch(
+            "vllm_ascend.worker.v2.model_runner.lmhead_tp_enable",
+            return_value=lmhead_tp,
+        ):
+            assert runner.supports_v2_triton_warmup() is expected, (
+                f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
+            )

@@ -962,7 +962,7 @@ class NPUModelRunner(GPUModelRunner):
         # should_skip_allreduce_across_dp_group in a future refactor.
         draft_participant = get_dp_draft_participant(self.speculator)
         skip_dp_metadata_sync = (
-            should_skip_allreduce_across_dp_group(self.vllm_config)
+            should_skip_allreduce_across_dp_group(self.vllm_config, includes_draft_vote=True)
             and not requires_lmhead_dp_sync(self.vllm_config)
             and draft_participant is None
         )
@@ -1154,6 +1154,17 @@ class NPUModelRunner(GPUModelRunner):
                 "batch, a request-arrival step misclassified as prefill, or a full prefill "
                 "scheduled locally — a request sent directly to the decode node)."
             )
+
+    def supports_v2_triton_warmup(self) -> bool:
+        """Whether the upstream generic Triton warmup can run on this runner.
+
+        Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
+        serve, and fine-grained TP must dispatch through a captured graph, so a
+        plain dummy forward would not exercise the same path.
+        """
+        if lmhead_tp_enable():
+            return False
+        return not self._finegrained_tp_requires_graph
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
