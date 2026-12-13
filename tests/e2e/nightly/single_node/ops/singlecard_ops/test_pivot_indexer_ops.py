@@ -248,5 +248,55 @@ def test_refine_argument_validation():
             layout_query="BSND",
             layout_key="PA_BSND",
             sparse_count=REFINE_COUNT,
+        )
+
+
+def test_long_history_non_identity_block_table_reuse_and_refine():
+    """Verify >4096-token history, partial tail groups, and reversed block_table."""
+    require_pivot_ops()
+    block_size = 128
+    kv_len = 4224  # > 4096, exercises grouped reuse and real top-2048 eviction
+    q_len = 5  # group_size=4 -> 1 full group + 1 partial tail group of size 1
+    num_blocks = kv_len // block_size
+    torch.manual_seed(7)
+    key = torch.randn(num_blocks, block_size, 1, 16, dtype=torch.bfloat16)
+    query = torch.randn(q_len, 1, 16, dtype=torch.bfloat16)
+    weights = torch.ones(q_len, 1, dtype=torch.float32)
+    # Non-identity reversed physical block table
+    block_table = torch.arange(num_blocks - 1, -1, -1, dtype=torch.int32).unsqueeze(0)
+
+    coarse, aslk = torch.ops._C_ascend.npu_indexer_coarse_screen(
+        query.npu(),
+        weights.npu(),
+        key.npu(),
+        actual_seq_lengths_query=torch.tensor([q_len], dtype=torch.int32, device="npu"),
+        actual_seq_lengths_key=torch.tensor([kv_len], dtype=torch.int32, device="npu"),
+        block_table=block_table.npu(),
+        coarse_count=COARSE_COUNT,
+        has_window=1,
+        group_size=4,
+        proxy_mode=1,
+        is_modify_localwindow=False,
+    )
+    assert coarse.shape == (q_len, COARSE_COUNT)
+    refined = torch.ops._C_ascend.npu_indexer_refine(
+        query.npu(),
+        key.npu(),
+        weights.npu(),
+        coarse,
+        sequence_lengths=torch.tensor([kv_len - 1, kv_len], dtype=torch.int32, device="npu"),
+        actual_seq_lengths_query=torch.tensor([4, q_len], dtype=torch.int32, device="npu"),
+        actual_seq_lengths_key=aslk,
+        block_table=torch.cat([block_table, block_table], dim=0).npu(),
+        layout_query="TND",
+        layout_key="PA_BSND",
+        sparse_count=REFINE_COUNT,
+        window_size=4,
+    )
+    assert refined.shape == (q_len, 1, REFINE_COUNT)
+    for row in range(q_len):
+        ids = valid_ids(refined[row, 0], REFINE_COUNT)
+        assert len(ids) == REFINE_COUNT
+        assert max(ids) < kv_len
             window_size=2,
         )

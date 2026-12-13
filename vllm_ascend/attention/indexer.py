@@ -1210,7 +1210,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
-            return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+            return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale, q_li_shape_ori)
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
@@ -1952,6 +1952,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         pivot_prefill = None
         pivot_enabled = (
             self.pivot_config.enabled
+            and not getattr(envs, "VLLM_BATCH_INVARIANT", False)
             and not self.use_sharded_dcp
             and kv_gather_block_ids is None
             and not is_pcp_sharded
@@ -1979,6 +1980,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                     block_table,
                     num_decode_tokens,
                     group_size=self.pivot_config.prefill_group_size,
+                    reuse=self.pivot_config.mode == "reuse",
+                    cum_cpu=getattr(common_attn_metadata, "query_start_loc_cpu", None),
+                    seq_lens_cpu=getattr(common_attn_metadata, "seq_lens_cpu", None),
                 )
 
         metadata = AscendSFAIndexerMetadata(

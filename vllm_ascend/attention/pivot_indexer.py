@@ -96,42 +96,78 @@ def _request_counts(cum: torch.Tensor) -> torch.Tensor:
     return (cum - starts).to(torch.int64)
 
 
-def build_prefill_geometry(cum, seq_lens, block_table, D, *, group_size):
+def build_prefill_geometry(
+    cum,
+    seq_lens,
+    block_table,
+    D,
+    *,
+    group_size,
+    reuse: bool = False,
+    cum_cpu=None,
+    seq_lens_cpu=None,
+):
     """Build positional groups for the prefill tail once per metadata step."""
     if group_size == 0:
         return None
     g = group_size
-    # Use the block table's device for all tensors passed to the indexer ops.
     device = block_table.device
-    cum = cum.to(device=device, non_blocking=True)
-    seq_lens = seq_lens.to(device=device, non_blocking=True)
-    pre_req = cum > D
-    R_pre = int(pre_req.sum())
-    if R_pre == 0:
+
+    # Compute request counts and group sizes on CPU to avoid per-step D2H syncs.
+    cum_host = cum_cpu.to(dtype=torch.int64) if cum_cpu is not None else cum.detach().to(device="cpu", dtype=torch.int64)
+    seq_host = seq_lens_cpu.to(dtype=torch.int64) if seq_lens_cpu is not None else seq_lens.detach().to(device="cpu", dtype=torch.int64)
+    if cum_host.shape[0] > seq_host.shape[0]:
+        # query_start_loc_cpu has length num_reqs + 1 (leading 0); slice ends.
+        cum_host = cum_host[1 : seq_host.shape[0] + 1]
+
+    pre_req_host = cum_host > D
+    if not bool(pre_req_host.any()):
         return None
-    tail_cum = cum[pre_req] - D
-    tail_q = _request_counts(tail_cum)
-    n_r = (tail_q + g - 1) // g
-    P = int(n_r.sum())
+    tail_cum_host = cum_host[pre_req_host] - D
+    starts_host = torch.cat([torch.zeros(1, dtype=torch.int64), tail_cum_host[:-1]])
+    tail_q_host = tail_cum_host - starts_host
+    n_r_host = (tail_q_host + g - 1) // g
+    P = int(n_r_host.sum().item())
     if P == 0:
         return None
-    group_sizes = torch.full((P,), g, dtype=torch.int64, device=device)
-    nonempty = n_r > 0
-    group_sizes[n_r.cumsum(0)[nonempty] - 1] = (tail_q - (n_r - 1) * g)[nonempty]
-    req_base = n_r.cumsum(0) - n_r
-    request_seq_lens = seq_lens[pre_req]
+    N_tail = int(tail_cum_host[-1].item())
+
+    pre_req = pre_req_host.to(device=device, non_blocking=True)
+    request_query_ends = tail_cum_host.to(device=device, dtype=torch.int32, non_blocking=True)
+    request_seq_lens = seq_host[pre_req_host].to(device=device, dtype=torch.int32, non_blocking=True)
     request_block_table = block_table[pre_req]
-    L_r = request_seq_lens - tail_q
-    group_j = torch.arange(P, device=device) - torch.repeat_interleave(req_base, n_r)
-    group_start = torch.repeat_interleave(L_r, n_r) + group_j * g
+
+    if reuse:
+        return SimpleNamespace(
+            g=g,
+            N_tail=N_tail,
+            aslq_refine=None,
+            sequence_lengths=None,
+            group_bt=None,
+            request_query_ends=request_query_ends,
+            request_seq_lens=request_seq_lens,
+            request_block_table=request_block_table,
+        )
+
+    group_sizes_host = torch.full((P,), g, dtype=torch.int64)
+    nonempty = n_r_host > 0
+    group_sizes_host[n_r_host.cumsum(0)[nonempty] - 1] = (tail_q_host - (n_r_host - 1) * g)[nonempty]
+    req_base_host = n_r_host.cumsum(0) - n_r_host
+    L_r_host = seq_host[pre_req_host] - tail_q_host
+    group_j_host = torch.arange(P, dtype=torch.int64) - torch.repeat_interleave(req_base_host, n_r_host)
+    group_start_host = torch.repeat_interleave(L_r_host, n_r_host) + group_j_host * g
+
+    n_r = n_r_host.to(device=device, non_blocking=True)
+    aslq_refine = group_sizes_host.cumsum(0).to(device=device, dtype=torch.int32, non_blocking=True)
+    sequence_lengths = (group_start_host + group_sizes_host).to(device=device, dtype=torch.int32, non_blocking=True)
     return SimpleNamespace(
         g=g,
-        N_tail=int(tail_cum[-1]),
-        aslq_refine=group_sizes.cumsum(0).to(torch.int32),
-        sequence_lengths=(group_start + group_sizes).to(torch.int32),
+        N_tail=N_tail,
+        aslq_refine=aslq_refine,
+        sequence_lengths=sequence_lengths,
         group_bt=request_block_table.repeat_interleave(n_r, dim=0),
-        request_query_ends=tail_cum.to(torch.int32),
-        request_seq_lens=request_seq_lens.to(torch.int32),
+        request_query_ends=request_query_ends,
+        request_seq_lens=request_seq_lens,
         request_block_table=request_block_table,
     )
 
@@ -387,7 +423,7 @@ def _native_indexer_segment(
     )
 
 
-def _native_topk(q_li, q_li_scale, weights, indexer, metadata):
+def _native_topk(q_li, q_li_scale, weights, indexer, metadata, q_li_shape_ori=None):
     """Whole-batch native selection: the selector fallback, bypassing topk_selector to avoid recursion."""
     from vllm_ascend.attention.indexer import INDEXER_K_CACHE_SLOT, INDEXER_SCALE_CACHE_SLOT
     from vllm_ascend.device.device_op import DeviceOperator
@@ -396,7 +432,7 @@ def _native_topk(q_li, q_li_scale, weights, indexer, metadata):
     return DeviceOperator.indexer_select_post_process(
         q_li,
         q_li_scale,
-        None,
+        q_li_shape_ori,
         weights,
         kv_cache,
         INDEXER_K_CACHE_SLOT,
@@ -411,7 +447,7 @@ def _native_topk(q_li, q_li_scale, weights, indexer, metadata):
     )
 
 
-def pivot_topk_selector(q_li, weights, indexer, metadata, q_li_scale):
+def pivot_topk_selector(q_li, weights, indexer, metadata, q_li_scale, q_li_shape_ori=None):
     """PIVOT selector attached to AscendSFAIndexerMetadata.topk_selector.
 
     The indexer returns directly when a topk_selector is present and never
@@ -419,18 +455,22 @@ def pivot_topk_selector(q_li, weights, indexer, metadata, q_li_scale):
     _native_topk explicitly, exactly once. Eager and graph paths share this
     function and never mutate metadata fields.
     """
+    from vllm_ascend import envs
+
     pivot_config = metadata.pivot_config
     if (
         q_li_scale is not None
         or getattr(indexer, "enable_sparse_li_c8", False)
         or getattr(indexer, "enable_sparse_li_c4", False)
+        or getattr(indexer, "topk_tokens", 2048) != 2048
+        or getattr(envs, "VLLM_BATCH_INVARIANT", False)
         or pivot_config is None
         or not pivot_config.enabled
         # The builder normally skips installing the selector for sharded/gather
         # batches; keep this guard so other metadata paths cannot bypass it.
         or getattr(metadata, "kv_gather_block_ids", None) is not None
     ):
-        return _native_topk(q_li, q_li_scale, weights, indexer, metadata)
+        return _native_topk(q_li, q_li_scale, weights, indexer, metadata, q_li_shape_ori=q_li_shape_ori)
 
     kv_cache = indexer.k_cache.kv_cache
     indices = select_pivot(
@@ -443,7 +483,7 @@ def pivot_topk_selector(q_li, weights, indexer, metadata, q_li_scale):
         metadata.seq_lens,
     )
     if indices is None:
-        return _native_topk(q_li, q_li_scale, weights, indexer, metadata)
+        return _native_topk(q_li, q_li_scale, weights, indexer, metadata, q_li_shape_ori=q_li_shape_ori)
     return indices
 
 

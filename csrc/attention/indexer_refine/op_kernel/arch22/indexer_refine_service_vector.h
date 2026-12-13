@@ -820,14 +820,6 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
         const bool useVecSlotLookup =
             blkPow2 && (maxBlk > 0U) && (subRows >= 64ULL) &&
             (3U * subAligned + maxBlkAligned <= reduceInt32Cap);
-        const bool dPow2 = (d != 0U) && ((d & (d - 1U)) == 0U);
-        uint32_t dShift = 0U;
-        if (dPow2) {
-            while ((1U << dShift) < d) {
-                dShift++;
-            }
-        }
-        const bool useVecElemOff = dPow2 && (static_cast<uint64_t>(maxBlk) * blkSize * d <= 0x7FFFFFFFULL);
         LocalTensor<int32_t> slotUb;
         if (useVecSlotLookup) {
             LocalTensor<int32_t> scratchI32 = reduceOutBuf_.Get<int32_t>();
@@ -869,10 +861,6 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
             Add<int32_t>(candsUb, candsUb, offUb, subAligned);
             PipeBarrier<PIPE_V>();
             Maxs<int32_t>(slotUb, candsUb, 0, subAligned);
-            if (useVecElemOff) {
-                PipeBarrier<PIPE_V>();
-                ShiftLeft<int32_t>(slotUb, slotUb, static_cast<int32_t>(dShift), subAligned);
-            }
             SetFlag<HardEvent::V_S>(EVENT_ID6);
             WaitFlag<HardEvent::V_S>(EVENT_ID6);
         }
@@ -902,39 +890,21 @@ IndexerRefineServiceVector<LIT>::PrestageKeys(const IndexerRefineCommon::RunInfo
             if (useVecSlotLookup) {
                 uint64_t j = 0ULL;
                 const uint32_t rBase = static_cast<uint32_t>(r);
-                if (useVecElemOff) {
-                    for (; j + 3ULL < n; j += 4ULL) {
-                        const uint32_t idx = rBase + static_cast<uint32_t>(j);
-                        const uint32_t off0 = static_cast<uint32_t>(slotUb.GetValue(idx + 0U));
-                        const uint32_t off1 = static_cast<uint32_t>(slotUb.GetValue(idx + 1U));
-                        const uint32_t off2 = static_cast<uint32_t>(slotUb.GetValue(idx + 2U));
-                        const uint32_t off3 = static_cast<uint32_t>(slotUb.GetValue(idx + 3U));
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 0ULL) * d], paKeyGm_[off0], d);
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 1ULL) * d], paKeyGm_[off1], d);
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 2ULL) * d], paKeyGm_[off2], d);
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 3ULL) * d], paKeyGm_[off3], d);
-                    }
-                    for (; j < n; ++j) {
-                        const uint32_t off = static_cast<uint32_t>(slotUb.GetValue(rBase + static_cast<uint32_t>(j)));
-                        DataCopy(ubSlot[static_cast<uint32_t>(j) * d], paKeyGm_[off], d);
-                    }
-                } else {
-                    for (; j + 3ULL < n; j += 4ULL) {
-                        const uint32_t idx = rBase + static_cast<uint32_t>(j);
-                        const uint64_t slot0 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 0U)));
-                        const uint64_t slot1 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 1U)));
-                        const uint64_t slot2 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 2U)));
-                        const uint64_t slot3 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 3U)));
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 0ULL) * d], paKeyGm_[slot0 * d], d);
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 1ULL) * d], paKeyGm_[slot1 * d], d);
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 2ULL) * d], paKeyGm_[slot2 * d], d);
-                        DataCopy(ubSlot[static_cast<uint32_t>(j + 3ULL) * d], paKeyGm_[slot3 * d], d);
-                    }
-                    for (; j < n; ++j) {
-                        const uint64_t slot = static_cast<uint64_t>(
-                            static_cast<uint32_t>(slotUb.GetValue(rBase + static_cast<uint32_t>(j))));
-                        DataCopy(ubSlot[static_cast<uint32_t>(j) * d], paKeyGm_[slot * d], d);
-                    }
+                for (; j + 3ULL < n; j += 4ULL) {
+                    const uint32_t idx = rBase + static_cast<uint32_t>(j);
+                    const uint64_t slot0 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 0U)));
+                    const uint64_t slot1 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 1U)));
+                    const uint64_t slot2 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 2U)));
+                    const uint64_t slot3 = static_cast<uint64_t>(static_cast<uint32_t>(slotUb.GetValue(idx + 3U)));
+                    DataCopy(ubSlot[static_cast<uint32_t>(j + 0ULL) * d], paKeyGm_[slot0 * d], d);
+                    DataCopy(ubSlot[static_cast<uint32_t>(j + 1ULL) * d], paKeyGm_[slot1 * d], d);
+                    DataCopy(ubSlot[static_cast<uint32_t>(j + 2ULL) * d], paKeyGm_[slot2 * d], d);
+                    DataCopy(ubSlot[static_cast<uint32_t>(j + 3ULL) * d], paKeyGm_[slot3 * d], d);
+                }
+                for (; j < n; ++j) {
+                    const uint64_t slot = static_cast<uint64_t>(
+                        static_cast<uint32_t>(slotUb.GetValue(rBase + static_cast<uint32_t>(j))));
+                    DataCopy(ubSlot[static_cast<uint32_t>(j) * d], paKeyGm_[slot * d], d);
                 }
             } else if (!blkPow2) {
                 for (uint64_t j = 0ULL; j < n; ++j) {

@@ -278,6 +278,7 @@ def _eval_gate(is_pcp_sharded, enabled=True, use_sharded_dcp=False, gather=None)
     sentinel = object()
     namespace = {
         "self": SimpleNamespace(use_sharded_dcp=use_sharded_dcp, pivot_config=PivotConfig(enabled=enabled)),
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "kv_gather_block_ids": gather,
         "is_pcp_sharded": is_pcp_sharded,
         "pivot_topk_selector": sentinel,
@@ -456,6 +457,57 @@ class TestWeightedReuse(unittest.TestCase):
         torch.testing.assert_close(
             self.state.pool_query(queries, torch.tensor([4, 8]), torch.tensor([8192, 8192])), queries
         )
+
+    def test_c8_fallback_forwards_q_li_shape_ori(self):
+        recorded = {}
+
+        def fake(*args, **kwargs):
+            recorded["q_li_shape_ori"] = args[2]
+            return "native"
+
+        indexer_stub = types.ModuleType("vllm_ascend.attention.indexer")
+        indexer_stub.INDEXER_K_CACHE_SLOT = 0
+        indexer_stub.INDEXER_SCALE_CACHE_SLOT = 1
+        device_op_stub = types.ModuleType("vllm_ascend.device.device_op")
+        device_op_stub.DeviceOperator = SimpleNamespace(indexer_select_post_process=fake)
+        indexer = _FakeIndexer()
+        indexer.enable_sparse_li_c8 = True
+        ori_shape = (4, 1, 8)
+        with mock.patch.dict(
+            sys.modules,
+            {"vllm_ascend.attention.indexer": indexer_stub, "vllm_ascend.device.device_op": device_op_stub},
+        ):
+            out = pivot_indexer.pivot_topk_selector(
+                torch.zeros(4, 8), torch.zeros(4, 1, 8), indexer, _metadata(), torch.zeros(4, 1), ori_shape
+            )
+        self.assertEqual(out, "native")
+        self.assertEqual(recorded["q_li_shape_ori"], ori_shape)
+
+    def test_non_2048_topk_uses_native_once(self):
+        indexer = _FakeIndexer()
+        indexer.topk_tokens = 1024
+        result, sentinel, calls = _call(indexer=indexer)
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(calls), 1)
+
+    def test_batch_invariant_uses_native_once(self):
+        from vllm_ascend import envs
+
+        with mock.patch.object(envs, "VLLM_BATCH_INVARIANT", True, create=True):
+            result, sentinel, calls = _call()
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(calls), 1)
+
+    def test_reuse_prefill_geometry_skips_group_bt(self):
+        cum = torch.tensor([5, 9], dtype=torch.int32)
+        seq_lens = torch.tensor([10, 12], dtype=torch.int32)
+        bt = torch.arange(8, dtype=torch.int32).view(2, 4)
+        geo = pivot_indexer.build_prefill_geometry(cum, seq_lens, bt, 0, group_size=4, reuse=True)
+        self.assertIsNotNone(geo)
+        self.assertIsNone(geo.group_bt)
+        self.assertIsNone(geo.aslq_refine)
+        self.assertIsNone(geo.sequence_lengths)
+        self.assertEqual(geo.N_tail, 9)
 
 
 if __name__ == "__main__":
