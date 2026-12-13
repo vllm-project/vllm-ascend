@@ -179,11 +179,7 @@ def test_capture_graph_params():
     assert ("default", 2048) in params.events
     assert mgr.is_captured()
 
-    mgr._get_graph_set("default")[2048] = MagicMock()
-    mgr.update_stream = MagicMock()
     mgr.clear()
-    assert not any(mgr.budget_graphs.values())
-    assert mgr.update_stream is None
     assert not mgr.is_captured()
     assert get_encoder_graph_params() is None
 

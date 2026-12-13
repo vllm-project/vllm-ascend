@@ -14,33 +14,30 @@ from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeup
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 
 
-def validate_graph_recovery(dead_dp_ranks) -> None:
+def validate_graph_recovery(worker, dead_dp_ranks) -> None:
     """Reject unsupported recovery before transfers or communicator teardown."""
     if dead_dp_ranks:
         # MC2 must retain the original EP slots, but dead ranks cannot join its rebuild.
         raise RuntimeError("Retry recovery after scale-down requires engine restart")
 
-
-def _get_encoder_graph_manager(runner):
-    if runner.model_state.supports_mm_inputs:
-        return runner.model_state.encoder_runner.cudagraph_manager
-    return None
+    runner = worker.model_runner
+    if runner.model_state.supports_mm_inputs and runner.model_state.encoder_runner.has_cudagraph():
+        raise RuntimeError("Retry recovery does not support encoder graphs yet")
 
 
 @torch.inference_mode()
 def recover_acl_graphs(worker, request_id: str) -> None:
     """Rebuild MC2 and recapture ACL graphs after a coordinated worker retry."""
-    validate_graph_recovery(get_dp_group().dead_dp_ranks)
+    validate_graph_recovery(worker, get_dp_group().dead_dp_ranks)
     runner = worker.model_runner
-    encoder_manager = _get_encoder_graph_manager(runner)
-    if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE and encoder_manager is None:
+    if runner.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
         with set_current_vllm_config(runner.vllm_config):
             _rebuild_mc2_after_recovery(worker, request_id)
         return
-    _recover_v2_graphs(worker, request_id, encoder_manager)
+    _recover_v2_graphs(worker, request_id)
 
 
-def _recover_v2_graphs(worker, request_id: str, encoder_manager) -> None:
+def _recover_v2_graphs(worker, request_id: str) -> None:
     """Rebuild the original V2 capture plan, retaining replay checks for uniform decode plans."""
     runner = worker.model_runner
     graph_manager = runner.cudagraph_manager
@@ -60,9 +57,6 @@ def _recover_v2_graphs(worker, request_id: str, encoder_manager) -> None:
     logger.info("[FT] Invalidating V2 ACL graphs during retry: request_id=%s rank=%s", request_id, worker.rank)
     with set_current_vllm_config(runner.vllm_config):
         torch.npu.synchronize()
-        if encoder_manager is not None:
-            encoder_keys = {path: set(graphs) for path, graphs in encoder_manager.budget_graphs.items()}
-            encoder_manager.clear()
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
         # sleep() alone does not release breakable PIECEWISE graphs.
         graph_manager.release_graphs()
@@ -85,10 +79,6 @@ def _recover_v2_graphs(worker, request_id: str, encoder_manager) -> None:
         try:
             runner.capture_model()
             torch.npu.synchronize()
-            if encoder_manager is not None:
-                rebuilt_keys = {path: set(graphs) for path, graphs in encoder_manager.budget_graphs.items()}
-                if rebuilt_keys != encoder_keys or not encoder_manager.is_captured():
-                    raise RuntimeError("Retry recovery did not rebuild the original encoder graphs")
             rebuilt = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
             if rebuilt != descriptors or (descriptors and not graph_manager._graphs_captured):
                 raise RuntimeError("Retry recovery did not rebuild the original V2 capture plan")

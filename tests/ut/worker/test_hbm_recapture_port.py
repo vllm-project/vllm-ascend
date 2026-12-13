@@ -43,7 +43,6 @@ def recovery():
         [
             "recover_acl_graphs",
             "_recover_v2_graphs",
-            "_get_encoder_graph_manager",
             "validate_graph_recovery",
             "_iter_speculator_graph_managers",
         ],
@@ -299,7 +298,7 @@ def test_retry_classification_controls_teardown(retry_worker, decision):
     if decision in ("normal", "kv"):
         assert prepare(sentinel, request) == (local_kv, None)
         assert sentinel._prepare_retry_transfers.call_args.args[-1] is local_kv
-        ns["validate_graph_recovery"].assert_called_once_with([1])
+        ns["validate_graph_recovery"].assert_called_once_with(sentinel.worker, [1])
         assert ns["_agree_retry"].call_count == 2
     elif decision == "peer_non_kv":
         result = prepare(sentinel, request)
@@ -364,47 +363,13 @@ def test_scaled_down_recovery_rejected_before_teardown(recovery):
 
 
 @pytest.mark.parametrize("mode", [MODES.NONE, MODES.FULL])
-@pytest.mark.parametrize("missing_graph", [False, True])
-def test_encoder_recapture(recovery, mode, missing_graph):
+def test_encoder_recovery_rejected_before_teardown(recovery, mode):
     ns, worker, events = recovery
-    runner = worker.model_runner
-    runner.compilation_config.cudagraph_mode = mode
-    if mode == MODES.NONE:
-        runner.cudagraph_manager._capture_descs = {}
-    keys = {"image": {8, 16}, "video": {(8, (2,))}}
-    encoder = NS(
-        budget_graphs={path: dict.fromkeys(budgets, object()) for path, budgets in keys.items()},
-        graph_pool=object(),
-        update_stream=object(),
-    )
-    runner.model_state = NS(supports_mm_inputs=True, encoder_runner=NS(cudagraph_manager=encoder))
-
-    def clear():
-        events.append("encoder_clear")
-        encoder.budget_graphs = {path: {} for path in keys}
-        encoder.graph_pool = encoder.update_stream = None
-
-    def capture():
-        assert encoder.graph_pool is encoder.update_stream is None
-        assert all(not graphs for graphs in encoder.budget_graphs.values())
-        decoder_capture()
-        encoder.graph_pool = object()
-        encoder.budget_graphs = {path: dict.fromkeys(budgets, object()) for path, budgets in keys.items()}
-        if missing_graph:
-            encoder.budget_graphs["image"].pop(8)
-
-    encoder.clear = Mock(side_effect=clear)
-    encoder.is_captured = lambda: encoder.graph_pool is not None
-    decoder_capture = runner.capture_model.side_effect
-    runner.capture_model.side_effect = capture
-    if missing_graph:
-        with pytest.raises(RuntimeError, match="original encoder graphs"):
-            ns["recover_acl_graphs"](worker, "round")
-    else:
-        for _ in range(2):
-            ns["recover_acl_graphs"](worker, "round")
-        assert encoder.clear.call_count == 2
-    assert events.index("encoder_clear") < events.index("mc2") < events.index("pool") < events.index("capture")
+    worker.model_runner.compilation_config.cudagraph_mode = mode
+    worker.model_runner.model_state = NS(supports_mm_inputs=True, encoder_runner=NS(has_cudagraph=lambda: True))
+    with pytest.raises(RuntimeError, match="does not support encoder graphs"):
+        ns["recover_acl_graphs"](worker, "round")
+    assert events == []
 
 
 def test_recapture_releases_and_renews_speculator_draft_graphs(recovery):

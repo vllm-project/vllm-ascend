@@ -164,7 +164,7 @@ def test_non_kv_dp_exits_only_after_all_workers_repair():
         assert [future.result() for future in futures] == ["exit", "exit", "quarantined", "quarantined"]
 
 
-@pytest.mark.parametrize("fault", ["normal", "kv", "non_kv"])
+@pytest.mark.parametrize("fault", ["normal", "kv", "non_kv", "encoder"])
 def test_graph_support_vote_follows_classification(agree, fault):
     prepare = load_method(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_agree_retry_and_release_transfers"
@@ -176,7 +176,7 @@ def test_graph_support_vote_follows_classification(agree, fault):
     def classify(_, device):
         if fault == "non_kv" and device.index == 1:
             raise non_kv()
-        return fault != "normal"
+        return fault in ("kv", "non_kv")
 
     check = Mock(side_effect=validate)
     prepare.__globals__.update(
@@ -194,7 +194,13 @@ def test_graph_support_vote_follows_classification(agree, fault):
         NS(
             worker=NS(
                 rank=rank,
-                model_runner=NS(kv_caches=[]),
+                model_runner=NS(
+                    kv_caches=[],
+                    model_state=NS(
+                        supports_mm_inputs=fault == "encoder" and rank == 0,
+                        encoder_runner=NS(has_cudagraph=lambda: True),
+                    ),
+                ),
                 parallel_config=NS(world_size=2, fault_tolerance_config=NS(engine_recovery_timeout_sec=2)),
             ),
             device=NS(index=rank),
@@ -213,7 +219,7 @@ def test_graph_support_vote_follows_classification(agree, fault):
                 dp_master_ip="127.0.0.1",
                 recovery_store_port=1234,
                 abort=True,
-                dead_dp_ranks=[1] if rank == 0 else [],
+                dead_dp_ranks=[1] if rank == 0 and fault != "encoder" else [],
             ),
         )
         for rank in range(2)
@@ -224,7 +230,7 @@ def test_graph_support_vote_follows_classification(agree, fault):
             if fault == "non_kv":
                 assert future.result() == "repaired"
             else:
-                with pytest.raises(RuntimeError, match="scale-down"):
+                with pytest.raises(RuntimeError, match="encoder graphs" if fault == "encoder" else "scale-down"):
                     future.result()
     assert check.call_count == (0 if fault == "non_kv" else 2)
     for worker in workers:

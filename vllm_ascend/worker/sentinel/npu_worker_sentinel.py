@@ -252,7 +252,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
         support_store = torch.distributed.PrefixStore("graph_support/", store)
         try:
-            validate_graph_recovery(params.get("dead_dp_ranks", ()))
+            validate_graph_recovery(self.worker, params.get("dead_dp_ranks", ()))
         except Exception as exc:
             support_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
