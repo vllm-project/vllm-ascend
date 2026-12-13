@@ -1,0 +1,4 @@
+pr: 25912
+entries:
+  - category: bugfix
+    text: Kimi speculative decoding on A3 now reads the committed recurrent state when a verification step shrinks near the context limit.
