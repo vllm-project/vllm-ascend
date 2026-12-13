@@ -21,6 +21,7 @@ from vllm_ascend.ops.triton.hy_v4_flash import prepare_draft_c8_metadata as meta
 from vllm_ascend.ops.triton.hy_v4_flash import prepare_paged_c8_metadata as paged_ops
 from vllm_ascend.ops.triton.hy_v4_flash import rounded_add_rms_norm as norm_ops
 from vllm_ascend.ops.triton.hy_v4_flash.compact_draft_c8_rows import compact_draft_c8_rows
+from vllm_ascend.ops.triton.linearnorm import fused_eh_norm as shared_norm_ops
 from vllm_ascend.worker.v2.spec_decode.dfly import cache_config as cache_plan
 
 
@@ -62,7 +63,7 @@ def test_metadata_rejection_preserves_outputs(monkeypatch, invalid):
 @pytest.mark.parametrize(
     "module,kernel,grid,output_width",
     [
-        (dual_ops, "_dual_rms_concat_kernel", (2, 2), 16),
+        (shared_norm_ops, "_fused_eh_norm_kernel", (2,), 16),
         (gate_ops, "_gated_residual_kernel", (1,), 8),
         (norm_ops, "_rounded_add_rms_kernel", (2,), 8),
     ],
@@ -74,8 +75,8 @@ def test_fusion_allocations_and_shape_rejection(monkeypatch, host_triton, module
     monkeypatch.setattr(module, kernel, {grid: Mock()})
     hidden = torch.zeros(2, 16)[:, ::2]
     norm = SimpleNamespace(weight=torch.ones(8), variance_epsilon=1e-6)
-    if module is dual_ops:
-        invoke = lambda other: module.dual_rms_concat(hidden, other, norm, norm)
+    if module is shared_norm_ops:
+        invoke = lambda other: dual_ops.dual_rms_concat(hidden, other, norm, norm)
     elif module is gate_ops:
         invoke = lambda other: module.gated_residual(hidden, other, torch.ones(8))
     else:

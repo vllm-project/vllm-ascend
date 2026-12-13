@@ -25,7 +25,9 @@ def test_dual_rms_concat_preserves_rounding_and_inputs(batch, dtype, strided):
     hidden, residual, weight, _ = norm_inputs(batch, dtype, strided)
     h, r, w = (t.cpu() for t in (hidden, residual, weight))
     norm = SimpleNamespace(weight=weight, variance_epsilon=1e-6)
-    expected = torch.cat((rms_reference(h, w), rms_reference(r, w)), -1)
-    assert_float_close(dual_rms_concat(hidden, residual, norm, norm), expected)
+    other = SimpleNamespace(weight=weight, variance_epsilon=1e-3)
+    other_rms = r.float() * torch.rsqrt(r.float().square().mean(-1, keepdim=True) + other.variance_epsilon)
+    expected = torch.cat((rms_reference(h, w), (other_rms * w.float()).to(w.dtype)), -1)
+    assert_float_close(dual_rms_concat(hidden, residual, norm, other), expected)
     for actual, original in zip((hidden, residual, weight), (h, r, w)):
         torch.testing.assert_close(actual.cpu(), original, rtol=0, atol=0)
