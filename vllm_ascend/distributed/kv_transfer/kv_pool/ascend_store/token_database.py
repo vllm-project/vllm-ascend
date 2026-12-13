@@ -156,6 +156,7 @@ class ChunkedTokenDatabase:
         group_num_layers: dict[int, int] | None = None,
         group_layer_cache_entry_offsets: dict[int, list[int]] | None = None,
         group_cache_entry_segments: dict[int, list[tuple[int, int]]] | None = None,
+        coalesce_groups: set[int] | None = None,
     ) -> None:
         if cache_role == "state":
             # Keep the interface for future explicit state groups, but this
@@ -174,6 +175,7 @@ class ChunkedTokenDatabase:
                 group_block_size = self.get_block_size(group_id)
                 descriptors: list[tuple[int, int]] = []
                 sizes: list[int] = []
+                coalesce = coalesce_groups is not None and group_id in coalesce_groups
                 if lengths:
                     for index, base_addr in enumerate(addresses):
                         segment_index, segment_count = segments[index] if segments else (0, 1)
@@ -183,8 +185,15 @@ class ChunkedTokenDatabase:
                             continue
                         entry = index % len(lengths)
                         overlap = min(segment_tokens, group_block_size - segment_start)
+                        length = lengths[entry] * overlap // segment_tokens
+                        # Preserve byte order and adjacency for every physical block.
+                        if coalesce and descriptors:
+                            prev_addr, prev_stride = descriptors[-1]
+                            if prev_stride == strides[entry] and prev_addr + sizes[-1] == base_addr:
+                                sizes[-1] += length
+                                continue
                         descriptors.append((base_addr, strides[entry]))
-                        sizes.append(lengths[entry] * overlap // segment_tokens)
+                        sizes.append(length)
                 layouts[group_id] = (tuple(descriptors), tuple(sizes))
 
             self.group_kv_caches_base_addr = group_kv_caches_base_addr
