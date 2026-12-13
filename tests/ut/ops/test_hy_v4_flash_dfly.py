@@ -12,9 +12,20 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash import draft_c8_attention as attention_ops
 from vllm_ascend.ops.triton.hy_v4_flash.mla_attention_probs import mla_attention_probs
 from vllm_ascend.ops.triton.hy_v4_flash.rounded_add_rms_norm import draft_add_rms_norm
+from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 
 
 class TestDFlyHostOps(unittest.TestCase):
+    def test_shared_fusions_handle_empty_batches_and_reject_mismatched_shapes(self):
+        hidden = torch.empty(0, 16, dtype=torch.bfloat16)
+        weight = torch.ones(16, dtype=hidden.dtype)
+        normalized, residual = rounded_add_rms_norm(hidden, hidden, weight, 1e-6)
+        for result in (normalized, residual):
+            self.assertEqual(result.shape, hidden.shape)
+            self.assertEqual(result.dtype, hidden.dtype)
+        with self.assertRaises(ValueError):
+            rounded_add_rms_norm(hidden, hidden[:, :8], weight, 1e-6)
+
     def test_residual_fallback_preserves_inputs_and_rounding(self):
         dtype = torch.bfloat16
         torch.manual_seed(1024)

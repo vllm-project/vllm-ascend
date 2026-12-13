@@ -90,7 +90,7 @@ configuration rather than the runner input or sampling interface.
 | [hy_v4_flash/mla_attention_probs.py](hy_v4_flash/mla_attention_probs.py) | HY4 DFly (CANN/Torch adapter; no Triton kernel) |
 | [hy_v4_flash/prepare_draft_c8_metadata.py](hy_v4_flash/prepare_draft_c8_metadata.py) | HY4 DFly; [operator contract](docs/hy4_prepare_draft_c8_metadata.md) |
 | [hy_v4_flash/prepare_paged_c8_metadata.py](hy_v4_flash/prepare_paged_c8_metadata.py) | HY4 DFly; [operator contract](docs/hy4_prepare_paged_c8_metadata.md) |
-| [hy_v4_flash/rounded_add_rms_norm.py](hy_v4_flash/rounded_add_rms_norm.py) | HY4 DFly; [operator contract](docs/hy4_rounded_add_rms_norm.md) |
+| [hy_v4_flash/rounded_add_rms_norm.py](hy_v4_flash/rounded_add_rms_norm.py) | HY4 adapter to [shared Add/RMSNorm](docs/fused_add_rms_norm_cast.md); no local kernel |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |
