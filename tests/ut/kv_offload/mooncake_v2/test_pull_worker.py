@@ -1305,6 +1305,126 @@ def test_recoverssm_pcp8_producer_reassembles_all_cache_contents_on_tp1_consumer
         assert torch.all(cache[0] == -1) and torch.all(cache[2] == -1)
 
 
+@pytest.mark.parametrize(
+    ("conv_shape", "state_alignment", "expected_offsets"),
+    [
+        # GLM-5.3-Flash KDA under TP16: (3, 1536) + (4, 128, 128) bf16 fill a 140288-byte page exactly.
+        ((3, 1536), 1, [0, 9216]),
+        # A padded conv state keeps its alignment inside the raw page; the peer tensors stay unpadded.
+        ((3, 17), 64, [0, 128]),
+    ],
+)
+def test_raw_hisparse_page_pulls_each_state_from_plain_peer_tensors(
+    conv_shape: tuple[int, int], state_alignment: int, expected_offsets: list[int]
+) -> None:
+    """HiSparse binds a recurrent layer to one raw int8 page; a plain peer publishes one tensor per state."""
+    shapes = (conv_shape, (4, 128, 128))
+    dtypes = (torch.bfloat16, torch.bfloat16)
+    component_bytes = [
+        torch.empty(shape, dtype=dtype).numel() * torch.empty((), dtype=dtype).element_size()
+        for shape, dtype in zip(shapes, dtypes)
+    ]
+    page_bytes = expected_offsets[-1] + component_bytes[-1]
+    raw_pages = torch.full((4, 1, 1, page_bytes), -1, dtype=torch.int8)
+    peer_caches = [
+        torch.arange(3 * torch.empty(shape, dtype=dtype).numel()).remainder(200).reshape(3, *shape).to(dtype)
+        for shape, dtype in zip(shapes, dtypes)
+    ]
+    thread = make_thread(
+        kv_caches_base_addr=[[raw_pages.data_ptr()]],
+        block_shapes=[[(1, 1, page_bytes)]],
+        block_strides=[[raw_pages.stride(0)]],
+        block_lens=[[page_bytes]],
+    )
+    remote = make_pp_metadata(
+        block_shapes=[[tuple(cache.shape[1:]) for cache in peer_caches]],
+        block_strides=[[cache.stride(0) * cache.element_size() for cache in peer_caches]],
+        block_lens=[[cache[0].numel() * cache.element_size() for cache in peer_caches]],
+        pcp_tp_base_addrs={0: {0: [[cache.data_ptr() for cache in peer_caches]]}},
+    )
+    spec = replace(
+        make_mamba_spec(),
+        shapes=shapes,
+        dtypes=dtypes,
+        state_alignment=state_alignment,
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    src: list[int] = []
+    dst: list[int] = []
+    lengths: list[int] = []
+    thread._append_mamba_transfer_addresses(
+        spec, 0, 0, 1, {(0, 0): [("request", [1, 3], [2, 0])]}, remote, src, dst, lengths
+    )
+    assert lengths == [length for length in component_bytes for _ in range(2)]
+    block_pairs = ((1, 2), (3, 0))
+    assert src == [
+        raw_pages.data_ptr() + local_block * raw_pages.stride(0) + offset
+        for offset in expected_offsets
+        for local_block, _ in block_pairs
+    ]
+    assert dst == [
+        cache.data_ptr() + remote_block * cache.stride(0) * cache.element_size()
+        for cache in peer_caches
+        for _, remote_block in block_pairs
+    ]
+
+    local_bytes = raw_pages.view(torch.uint8).reshape(-1)
+    for local_addr, remote_addr, length in zip(src, dst, lengths, strict=True):
+        remote_cache = next(
+            cache
+            for cache in peer_caches
+            if cache.data_ptr() <= remote_addr < cache.data_ptr() + cache.numel() * cache.element_size()
+        )
+        remote_bytes = remote_cache.view(torch.uint8).reshape(-1)
+        remote_offset = remote_addr - remote_cache.data_ptr()
+        local_bytes[local_addr - raw_pages.data_ptr() : local_addr - raw_pages.data_ptr() + length].copy_(
+            remote_bytes[remote_offset : remote_offset + length]
+        )
+    for local_block, remote_block in ((1, 2), (3, 0)):
+        page = raw_pages[local_block].view(torch.uint8).reshape(-1)
+        for offset, cache in zip(expected_offsets, peer_caches, strict=True):
+            expected = cache[remote_block].reshape(-1).view(torch.uint8)
+            torch.testing.assert_close(page[offset : offset + expected.numel()], expected, atol=0, rtol=0)
+    untouched = raw_pages[0].view(torch.uint8).reshape(-1)
+    assert torch.all(untouched == 255) and torch.all(raw_pages[2].view(torch.uint8) == 255)
+
+
+@pytest.mark.parametrize(
+    ("peer_shapes", "message"),
+    [
+        # One peer tensor cannot hold both states: the generic count check reports it.
+        (((3, 1536),), "count mismatch"),
+        (((3, 1536), (4, 128, 127)), "state size mismatch"),
+    ],
+)
+def test_raw_hisparse_page_rejects_mismatched_plain_peer_layout(
+    peer_shapes: tuple[tuple[int, ...], ...], message: str
+) -> None:
+    page_bytes = 140288
+    raw_pages = torch.zeros((4, 1, 1, page_bytes), dtype=torch.int8)
+    peer_caches = [torch.zeros((3, *shape), dtype=torch.bfloat16) for shape in peer_shapes]
+    thread = make_thread(
+        kv_caches_base_addr=[[raw_pages.data_ptr()]],
+        block_shapes=[[(1, 1, page_bytes)]],
+        block_strides=[[raw_pages.stride(0)]],
+        block_lens=[[page_bytes]],
+    )
+    remote = make_pp_metadata(
+        block_shapes=[[tuple(cache.shape[1:]) for cache in peer_caches]],
+        block_strides=[[cache.stride(0) * cache.element_size() for cache in peer_caches]],
+        block_lens=[[cache[0].numel() * cache.element_size() for cache in peer_caches]],
+        pcp_tp_base_addrs={0: {0: [[cache.data_ptr() for cache in peer_caches]]}},
+    )
+    spec = replace(
+        make_mamba_spec(),
+        shapes=((3, 1536), (4, 128, 128)),
+        dtypes=(torch.bfloat16, torch.bfloat16),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    with pytest.raises(ValueError, match=message):
+        thread._append_mamba_transfer_addresses(spec, 0, 0, 1, {(0, 0): [("request", [1], [2])]}, remote, [], [], [])
+
+
 def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
     thread = make_thread(engine=MagicMock())
     post_read = MagicMock()

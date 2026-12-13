@@ -21,6 +21,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.logger import logger
+from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
@@ -122,6 +123,48 @@ class MooncakeTransferAddressMixin:
     block_strides: list[list[int]]
     block_lens: list[list[int]]
 
+    def _raw_page_component_views(
+        self,
+        spec: MambaSpec,
+        local_layer_index: int,
+        remote_base_addrs: list[int],
+        remote_shapes: list[tuple[int, ...]],
+        remote_lens: list[int],
+    ) -> tuple[list[int], list[tuple[int, ...]], list[int], list[int]]:
+        """Address each state inside one raw recurrent page as the peer publishes it.
+
+        Core HiSparse binds recurrent layers to raw ``[B, 1, 1, C]`` int8 pages whose
+        bytes hold the states packed in ``spec.shapes`` order, while a plain peer
+        publishes one tensor per state. Keep the peer's component split and resolve
+        every state to its byte offset inside the local page.
+        """
+        local_base = self.kv_caches_base_addr[local_layer_index][0]
+        local_stride = self.block_strides[local_layer_index][0]
+        local_len = self.block_lens[local_layer_index][0]
+        if not (len(remote_base_addrs) == len(remote_shapes) == len(remote_lens) == len(spec.dtypes)):
+            raise ValueError(
+                f"Mooncake raw Mamba page for layer {self.layer_names[local_layer_index]!r} needs one peer "
+                f"component per state: remote_bases={len(remote_base_addrs)}, remote_shapes={len(remote_shapes)}, "
+                f"remote_lens={len(remote_lens)}, dtypes={len(spec.dtypes)}"
+            )
+        base_addrs: list[int] = []
+        offset = 0
+        for shape, dtype, remote_len in zip(spec.shapes, spec.dtypes, remote_lens, strict=True):
+            state_bytes = math.prod(shape) * torch.tensor([], dtype=dtype).element_size()
+            if remote_len != state_bytes:
+                raise ValueError(
+                    f"Mooncake raw Mamba page state size mismatch for layer "
+                    f"{self.layer_names[local_layer_index]!r}: peer={remote_len}, state={state_bytes} bytes"
+                )
+            base_addrs.append(local_base + offset)
+            offset += round_up(state_bytes, spec.state_alignment)
+        if offset > local_len:
+            raise ValueError(
+                f"Mooncake raw Mamba page is too small for layer {self.layer_names[local_layer_index]!r}: "
+                f"page={local_len}, states={offset} bytes"
+            )
+        return base_addrs, list(remote_shapes), [local_stride] * len(base_addrs), list(remote_lens)
+
     def _append_mamba_transfer_addresses(
         self,
         spec: MambaSpec,
@@ -164,6 +207,16 @@ class MooncakeTransferAddressMixin:
             remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
             local_shapes = self.block_shapes[local_layer_index]
             remote_shapes = remote_metadata.block_shapes[remote_layer_index]
+            local_strides = self.block_strides[local_layer_index]
+            local_lens = self.block_lens[local_layer_index]
+            if len(local_base_addrs) == 1 and len(remote_base_addrs) > 1:
+                local_base_addrs, local_shapes, local_strides, local_lens = self._raw_page_component_views(
+                    spec,
+                    local_layer_index,
+                    remote_base_addrs,
+                    remote_shapes,
+                    remote_metadata.block_lens[remote_layer_index],
+                )
             if not (
                 len(local_base_addrs)
                 == len(remote_base_addrs)
@@ -172,13 +225,20 @@ class MooncakeTransferAddressMixin:
                 == len(spec.dtypes)
             ):
                 raise ValueError(
-                    f"Mooncake Mamba cache metadata count mismatch for layer {self.layer_names[local_layer_index]!r}"
+                    f"Mooncake Mamba cache metadata count mismatch for layer "
+                    f"{self.layer_names[local_layer_index]!r}: local_bases={len(local_base_addrs)}, "
+                    f"remote_bases={len(remote_base_addrs)}, local_shapes={len(local_shapes)}, "
+                    f"remote_shapes={len(remote_shapes)}, dtypes={len(spec.dtypes)}, "
+                    f"local_shapes_detail={local_shapes}, remote_shapes_detail={remote_shapes}, "
+                    f"local_lens={local_lens}, "
+                    f"remote_lens={remote_metadata.block_lens[remote_layer_index]}, "
+                    f"tp_replicated={tp_replicated}, local_size={local_size}, remote_size={remote_size}"
                 )
 
             for cache_index, (local_base_addr, remote_base_addr) in enumerate(zip(local_base_addrs, remote_base_addrs)):
-                local_block_stride = self.block_strides[local_layer_index][cache_index]
+                local_block_stride = local_strides[cache_index]
                 remote_block_stride = remote_metadata.block_strides[remote_layer_index][cache_index]
-                local_block_len = self.block_lens[local_layer_index][cache_index]
+                local_block_len = local_lens[cache_index]
                 remote_block_len = remote_metadata.block_lens[remote_layer_index][cache_index]
                 local_shape = local_shapes[cache_index]
                 remote_shape = remote_shapes[cache_index]

@@ -1,0 +1,7 @@
+# Placeholder PR number: renamed to <PR number>.yaml once the pull request exists.
+pr: 5
+entries:
+  - category: bugfix
+    text: In a prefill/decode disaggregated deployment of GLM-5.3-Flash with HiSparse Decode, every request failed on import with a "Mooncake Mamba cache metadata" count mismatch when the Prefill engine was a plain engine that publishes one tensor per recurrent state. The Decode engine now maps each of those tensors to its state inside the local page.
+    model: glm-5.3-flash
+    hardware: [A3]
