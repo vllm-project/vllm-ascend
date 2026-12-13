@@ -366,6 +366,16 @@ def _rearrange_decode_qkv(
     )
 
 
+def prepare_gdn_prefill_workspaces(layers, device):
+    """Prepare bound adapters inside memory profiling, including explicit KV budgets."""
+    prepared = set()
+    for layer in layers.values():
+        adapter = getattr(layer, "_prefill_adapter", None)
+        if adapter is not None and id(adapter) not in prepared:
+            adapter.prepare_workspace(device)
+            prepared.add(id(adapter))
+
+
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
@@ -546,6 +556,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
+        adapter = getattr(self, "_prefill_adapter", None)
+        skip_output_zero = adapter is not None and adapter.can_skip_output_zero(
+            self, get_forward_context().attn_metadata, pcp_group, num_tokens
+        )
         core_attn_out = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
@@ -571,9 +585,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     and mixed_qkvz.dtype == hidden_states.dtype
                     and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
                 ):
-                    mixed_qkv, z, b, a, core_attn_out = fused_gdn_prepare(
-                        mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
-                    )
+                    if skip_output_zero:
+                        mixed_qkv, z, b, a, core_attn_out = fused_gdn_prepare(
+                            mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim, zero_output=False
+                        )
+                    else:
+                        mixed_qkv, z, b, a, core_attn_out = fused_gdn_prepare(
+                            mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                        )
                 else:
                     mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
                     z = z.reshape(z.size(0), -1, self.head_v_dim)
@@ -597,23 +616,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
-        # Note: we should not use torch.empty here like other attention backends,
-        # see discussions in https://github.com/vllm-project/vllm/pull/28182
+        # Keep zero initialization unless the eager adapter proves full writes;
+        # generic/padded paths retain the contract from vllm/pull/28182.
         if core_attn_out is None:
-            core_attn_out = torch.zeros(
+            allocate = torch.empty if skip_output_zero else torch.zeros
+            core_attn_out = allocate(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
 
-        torch.ops.vllm.qwen_gdn_attention_core(
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            self.prefix,
-            False,
-        )
+        adapter = getattr(self, "_prefill_adapter", None)
+        fused_prefill = adapter is not None and adapter.can_run(self, get_forward_context().attn_metadata, pcp_group)
+        norm_fused = False
+        if fused_prefill:
+            # The eager call preserves the KV connector hooks inside _forward_core.
+            norm_fused = self._forward_core(mixed_qkv, b, a, core_attn_out, fused_z=z)
+        else:
+            torch.ops.vllm.qwen_gdn_attention_core(
+                mixed_qkv,
+                b,
+                a,
+                core_attn_out,
+                self.prefix,
+                False,
+            )
 
         # ============================================================
         # Part 3: Output Projection
@@ -621,8 +648,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         z_shape_og = z.shape
         # Reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
+        if not norm_fused:
+            z = z.reshape(-1, z.shape[-1])
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
         out, _ = self.out_proj(core_attn_out)
@@ -638,6 +666,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
+        fused_z: torch.Tensor | None = None,
     ):
         """
         Core attention computation (called by custom op).
@@ -649,7 +678,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             ensure_gdn_checkpoint_workspace(self, mixed_qkv)
 
         if attn_metadata is None:
-            # V1 profile run
+            # Profile before the no-metadata early return; do not launch a kernel.
+            adapter = getattr(self, "_prefill_adapter", None)
+            if adapter is not None:
+                adapter.prepare_workspace(mixed_qkv.device)
             return
         head_sharded_pcp = hasattr(getattr(self, "out_proj", None), "pcp_group")
         if head_sharded_pcp and self.prefix not in attn_metadata:
@@ -674,6 +706,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
         num_actual_tokens = attn_metadata.num_actual_tokens
+        direct_output = False
+        norm_fused = False
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
@@ -1136,17 +1170,36 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta_fla = beta_fla.index_select(1, non_spec_token_indx)
                     if split_non_spec:
                         beta_fla = beta_fla[:, num_decode_tokens:]
-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_fla,
-                    initial_state=initial_state,
-                    scale=key_non_spec.shape[-1] ** -0.5,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    fused_fwd=fla_gdn_prefill_op,
-                )
+                fused_result = None
+                adapter = getattr(self, "_prefill_adapter", None)
+                if fused_z is not None and adapter is not None:
+                    fused_result = adapter.try_prefill(
+                        self,
+                        query_non_spec,
+                        key_non_spec,
+                        value_non_spec,
+                        g_non_spec,
+                        beta_fla,
+                        initial_state,
+                        attn_metadata.non_spec_prefill_metadata.chunk,
+                        core_attn_out[:num_actual_tokens],
+                        fused_z[:num_actual_tokens],
+                    )
+                if fused_result is not None:
+                    core_attn_out_non_spec, last_recurrent_state, norm_fused = fused_result
+                    direct_output = True
+                else:
+                    (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
+                        q=query_non_spec,
+                        k=key_non_spec,
+                        v=value_non_spec,
+                        g=g_non_spec,
+                        beta=beta_fla,
+                        initial_state=initial_state,
+                        scale=key_non_spec.shape[-1] ** -0.5,
+                        prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+                        fused_fwd=fla_gdn_prefill_op,
+                    )
                 scatter_ssm_states_(
                     ssm_state,
                     prefill_state_indices,
@@ -1252,6 +1305,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
         elif has_spec_decode:
             core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
-        else:
+        elif not direct_output:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
         maybe_save_kv_layer_to_connector(self.prefix, [])
+        return norm_fused

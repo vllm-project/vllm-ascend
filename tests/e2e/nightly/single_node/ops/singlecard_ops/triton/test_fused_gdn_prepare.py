@@ -316,3 +316,20 @@ def test_registered_warmup_variants_cover_real_npu_launches(tp):
         assert len(compiled) == warmed
     finally:
         triton.knobs.compilation.listener = previous
+
+
+@pytest.mark.parametrize("tokens", [1, 65, 8192])
+def test_no_zero_variant_preserves_output_until_consumer(tokens):
+    from vllm_ascend.ops.triton.fla.fused_gdn_prepare import GdnPrepareKernel
+
+    width, heads, dim = 5120, 24, 128
+    x = torch.randn((tokens, width + heads * dim), dtype=torch.bfloat16, device="npu")
+    ba = torch.randn((tokens, 2 * heads), dtype=torch.bfloat16, device="npu")
+    qkv = torch.empty((tokens, width), dtype=x.dtype, device=x.device)
+    b = torch.empty((tokens, heads), dtype=ba.dtype, device=ba.device)
+    a = torch.empty_like(b)
+    core = torch.full((tokens, heads, dim), 7, dtype=x.dtype, device=x.device)
+    GdnPrepareKernel()(qkv, b, a, core, x, ba, tokens, width, heads, heads * dim, zero_output=False)
+    assert torch.equal(core, torch.full_like(core, 7))
+    assert torch.equal(qkv, x[:, :width])
+    assert torch.equal(b, ba[:, :heads]) and torch.equal(a, ba[:, heads:])
