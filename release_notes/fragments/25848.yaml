@@ -1,0 +1,8 @@
+pr: 25848
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6 models with compatible ModelSlim checkpoints can use MXFP4 C4A4 grouped-query attention
+      on Ascend 950 with FlashInfer Ascend QFA and `--kv-cache-dtype mxfp4`. Set
+      `mxfp4_static_v_scale` to `true` in `--additional-config` to read per-channel V scales
+      directly from each layer. Paged V scales remain the default.
