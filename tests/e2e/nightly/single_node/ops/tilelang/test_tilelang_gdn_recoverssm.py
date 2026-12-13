@@ -23,13 +23,9 @@ def test_verify_padded_requests(state_dtype):
         model_inputs,
         npu_device,
     )
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import verify
 
     device = npu_device()
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("requires an A5 NPU")
 
     offsets = [0, 3, 3, 5]
     pages = [2, 0, 1]
@@ -78,13 +74,9 @@ def test_gate_parameter_conversion_in_kernel(state_dtype):
         model_inputs,
         npu_device,
     )
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import verify
 
     device = npu_device()
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("requires an A5 NPU")
     inputs = list(model_inputs(device, 8, 4, 12, 128, 128))
     inputs[0] = inputs[0].bfloat16()
     inputs[3] = inputs[3].bfloat16()
@@ -113,13 +105,9 @@ def test_strided_qkv_and_non_divisible_56aiv_28aic_caps():
         cpu_reference,
         npu_device,
     )
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import verify
 
     device = npu_device()
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("requires an A5 NPU")
     torch.manual_seed(20261208)
     batch, hk, hv, window = 10, 8, 24, 4
     lengths = [4, 2, 4, 1, 3, 4, 2]

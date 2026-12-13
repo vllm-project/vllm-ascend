@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal
 
@@ -14,6 +14,10 @@ import torch
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 HEAD_DIM = 128
+REPLAY_DIM = 2 * HEAD_DIM + 1
+# Validated operator domain, independent of the four-step Cube specialization.
+MAX_GQA_RATIO = 16
+MAX_WINDOW = 32
 DEFAULT_CUBE_BLOCKS = 32
 DEFAULT_VECTOR_BLOCKS = 64
 StateDtypeName = Literal["bfloat16", "float32"]
@@ -29,9 +33,9 @@ def validate_geometry(
 ) -> None:
     if (key_dim, value_dim) != (HEAD_DIM, HEAD_DIM):
         raise ValueError("TileLang GDN requires K=V=128")
-    if hk < 1 or hv < 1 or hv % hk or hv // hk > 16:
+    if hk < 1 or hv < 1 or hv % hk or hv // hk > MAX_GQA_RATIO:
         raise ValueError("TileLang GDN requires integral GQA in [1, 16]")
-    if state_dtype not in ("bfloat16", "float32") or not 1 <= window <= 32:
+    if state_dtype not in ("bfloat16", "float32") or not 1 <= window <= MAX_WINDOW:
         raise ValueError("TileLang GDN requires BF16/FP32 state and window in [1, 32]")
 
 
@@ -51,7 +55,8 @@ class GDNRecoverSSMContract:
 class GDNRecoverSSMKernelSet:
     contract: GDNRecoverSSMContract
     verify: Callable[..., torch.Tensor]
-    bind_commit: Callable[..., Callable[..., None]]
+    prepare_commit: Callable[..., Any]
+    commit: Callable[..., None]
     register_warmup: Callable[..., None]
 
 
@@ -76,23 +81,31 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         PlanJitKernel,
         PlanKey,
         StateCommitJitKernel,
-        StateCommitKey,
-        bind_commit,
-        static_state_parts_per_task,
+        commit,
+        commit_keys,
+        plan_grid_blocks,
+        prepare_commit,
     )
-    from .compact import CompactJitKernel, CompactKey
-    from .verify import FusedVerifyJitKernel, FusedVerifyKey, SimtVerifyJitKernel, SimtVerifyKey, verify
+    from .compact import CompactJitKernel
+    from .verify import (
+        ChunkedVerifyJitKernel,
+        ChunkedVerifyKey,
+        RecurrentVerifyJitKernel,
+        RecurrentVerifyKey,
+        supports_chunked_verify,
+        verify,
+    )
 
-    fused_kernel = FusedVerifyJitKernel()
-    simt_kernel = SimtVerifyJitKernel()
+    chunked_kernel = ChunkedVerifyJitKernel()
+    recurrent_kernel = RecurrentVerifyJitKernel()
     plan_kernel = PlanJitKernel()
     state_kernel = StateCommitJitKernel()
     compact_kernel = CompactJitKernel()
     generic_kernel = GenericCommitJitKernel()
 
     verify_kwargs: dict[str, Any] = {
-        "fused_kernel": fused_kernel,
-        "simt_kernel": simt_kernel,
+        "chunked_kernel": chunked_kernel,
+        "recurrent_kernel": recurrent_kernel,
     }
     commit_kwargs: dict[str, Any] = {
         "plan_jit": plan_kernel,
@@ -107,7 +120,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         commit_kwargs["block_cap"] = contract.max_vector_blocks
 
     bound_verify: Callable[..., torch.Tensor] = partial(verify, **verify_kwargs)
-    bound_commit: Callable[..., Callable[..., None]] = partial(bind_commit, **commit_kwargs)
+    worker_commit = partial(commit, **commit_kwargs)
 
     def register_warmup(
         *,
@@ -122,7 +135,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         num_layers: int,
         capacity: int,
         align: bool,
-        block_table_widths: Sequence[int] = (),
+        checkpoint_offset: int = 0,
         block_sizes: Sequence[int] = (),
         index_dtype: torch.dtype = torch.int32,
         scale: float | None = None,
@@ -148,18 +161,10 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             ((packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1)),
             ((hk * HEAD_DIM, HEAD_DIM, 1), (hk * HEAD_DIM, HEAD_DIM, 1), (hv * HEAD_DIM, HEAD_DIM, 1)),
         )
-        use_fused = (
-            window == 4
-            and state_dt == "bfloat16"
-            and hv // hk <= 4
-            and checkpoint_stride[-2:] == (HEAD_DIM, 1)
-            and checkpoint_stride[0] % HEAD_DIM == 0
-            and checkpoint_stride[1] == HEAD_DIM * HEAD_DIM
-        )
-        if use_fused:
-            fused_kernel.register_warmup(
+        if supports_chunked_verify(window, state_dt, hv // hk, checkpoint_stride, checkpoint_offset):
+            chunked_kernel.register_warmup(
                 [
-                    FusedVerifyKey(
+                    ChunkedVerifyKey(
                         al_dt,
                         bias_dt,
                         "int32",
@@ -188,57 +193,58 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
                     for qs, ks, vs in qkv_layouts
                 ]
             )
-        else:
-            simt_dtypes = (
-                al_dt,
-                "bfloat16",
-                "bfloat16",
-                bias_dt,
-                "bfloat16",
-                "bfloat16",
-                "bfloat16",
-                state_dt,
-                "float32",
-                "int32",
-                idx_dt,
-                "bfloat16",
-            )
-            simt_kernel.register_warmup(
-                [
-                    SimtVerifyKey(
-                        simt_dtypes,
-                        (
-                            (1,),
-                            (hv, 1),
-                            (hv, 1),
-                            (1,),
-                            qs,
-                            ks,
-                            vs,
-                            tuple(checkpoint_stride),
-                            tuple(replay_stride),
-                            (1,),
-                            (1,),
-                            (hv * HEAD_DIM, HEAD_DIM, 1),
-                        ),
-                        hk,
-                        hv,
-                        window,
-                        8,
-                        block_cap,
-                        bool(use_qk_l2norm_in_kernel),
-                        scale_val,
-                        float(softplus_beta),
-                        float(softplus_threshold),
-                    )
-                    for qs, ks, vs in qkv_layouts
-                ]
-            )
+        # Even compatible caches can receive offset Q/K views during replay.
+        # Warm the recurrent fallback before graph capture as well.
+        recurrent_dtypes = (
+            al_dt,
+            "bfloat16",
+            "bfloat16",
+            bias_dt,
+            "bfloat16",
+            "bfloat16",
+            "bfloat16",
+            state_dt,
+            "float32",
+            "int32",
+            idx_dt,
+            "bfloat16",
+        )
+        recurrent_kernel.register_warmup(
+            [
+                RecurrentVerifyKey(
+                    recurrent_dtypes,
+                    (
+                        (1,),
+                        (hv, 1),
+                        (hv, 1),
+                        (1,),
+                        qs,
+                        ks,
+                        vs,
+                        tuple(checkpoint_stride),
+                        tuple(replay_stride),
+                        (1,),
+                        (1,),
+                        (hv * HEAD_DIM, HEAD_DIM, 1),
+                    ),
+                    hk,
+                    hv,
+                    window,
+                    8,
+                    block_cap,
+                    bool(use_qk_l2norm_in_kernel),
+                    scale_val,
+                    float(softplus_beta),
+                    float(softplus_threshold),
+                )
+                for qs, ks, vs in qkv_layouts
+            ]
+        )
 
         # Plan warmup across unique block sizes and mapping modes.
         # Table width and row stride are runtime T.int32 scalars so sliced
         # block_table views share one compiled Plan kernel without misses.
-        grid_blocks = max(1, min((capacity + 31) // 32, block_cap))
+        grid_blocks = plan_grid_blocks(capacity, block_cap)
         unique_block_sizes = list(dict.fromkeys(block_sizes)) if align else [1]
         tbl_dt = "int32" if align else idx_dt
         plan_kernel.register_warmup(
@@ -262,75 +268,35 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         # Commit / Compact warmup.
         ss_inner = (checkpoint_stride[1], checkpoint_stride[2], checkpoint_stride[3])
         rs_inner = (replay_stride[1], replay_stride[2], replay_stride[3])
-        if window > 4 or state_dt != "bfloat16" or ss_inner[-2:] != (HEAD_DIM, 1) or rs_inner[-1] != 1:
-            value_tile = 64 if window <= 4 else 32
-            effective_cap = block_cap if window <= 4 else max(block_cap, 128)
-            generic_kernel.register_warmup(
-                [
-                    GenericCommitKey(
-                        num_layers,
-                        hv,
-                        window,
-                        conv_channels,
-                        conv_history_len,
-                        capacity,
-                        (1,),
-                        idx_dt,
-                        state_dt,
-                        conv_dt,
-                        ss_inner,
-                        rs_inner,
-                        align,
-                        conv_flag,
-                        effective_cap,
-                        value_tile,
-                    )
-                    for conv_flag in (False, True)
-                ]
-            )
+        compact_key, state_key = commit_keys(
+            num_layers=num_layers,
+            hv=hv,
+            spec_query_len=window,
+            channels=conv_channels,
+            history_len=conv_history_len,
+            capacity=capacity,
+            index_stride=(1,),
+            index_dtype=idx_dt,
+            state_dtype=state_dt,
+            conv_dtype=conv_dt,
+            ss=ss_inner,
+            rs=rs_inner,
+            align=align,
+            commit_conv=True,
+            block_cap=block_cap,
+            conv_dim_stride=conv_shared_dim_stride,
+        )
+        if isinstance(state_key, GenericCommitKey):
+            generic_kernel.register_warmup([replace(state_key, conv=False), state_key])
         else:
-            compact_kernel.register_warmup(
-                [
-                    CompactKey(
-                        num_layers,
-                        hv,
-                        window,
-                        conv_channels,
-                        conv_history_len,
-                        capacity,
-                        (1,),
-                        idx_dt,
-                        conv_dt,
-                        align,
-                        block_cap,
-                        conv_shared_dim_stride,
-                    )
-                ]
-            )
-            parts_per_task = static_state_parts_per_task(num_layers, hv, 128, block_cap)
-            state_kernel.register_warmup(
-                [
-                    StateCommitKey(
-                        num_layers,
-                        hv,
-                        window,
-                        capacity,
-                        (1,),
-                        idx_dt,
-                        state_dt,
-                        ss_inner,
-                        rs_inner,
-                        align,
-                        block_cap,
-                        128,
-                        parts_per_task,
-                    )
-                ]
-            )
+            if compact_key is not None:
+                compact_kernel.register_warmup([compact_key])
+            state_kernel.register_warmup([state_key])
 
     return GDNRecoverSSMKernelSet(
         contract=contract,
         verify=bound_verify,
-        bind_commit=bound_commit,
+        prepare_commit=prepare_commit,
+        commit=worker_commit,
         register_warmup=register_warmup,
     )

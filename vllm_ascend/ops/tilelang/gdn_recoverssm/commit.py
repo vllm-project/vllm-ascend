@@ -3,14 +3,15 @@
 # mypy: disable-error-code="valid-type"
 """Tensor-only acceptance planning and state/convolution commit."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import lru_cache
 from typing import Any
 
 import torch
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 
+from . import DEFAULT_VECTOR_BLOCKS, HEAD_DIM
 from ._jit import (
     _CommitTableJitKernel,
     _GDNTileLangJitKernel,
@@ -22,8 +23,14 @@ from ._jit import (
 )
 from .compact import CompactJitKernel, CompactKey
 
-# Block zero is the reserved vLLM Mamba null page.
-NULL_BLOCK_ID = 0
+# The SIMD path unrolls at most four records. Longer windows use the generic kernel.
+_SIMD_MAX_WINDOW = 4
+_PLAN_THREADS = 32
+_LONG_WINDOW_MIN_BLOCKS = 128
+
+
+def plan_grid_blocks(capacity: int, block_cap: int) -> int:
+    return max(1, min((capacity + _PLAN_THREADS - 1) // _PLAN_THREADS, block_cap))
 
 
 def static_state_parts_per_task(
@@ -34,7 +41,7 @@ def static_state_parts_per_task(
     group_limit: int = 4,
 ) -> int:
     """Choose a static head-group size independent of runtime batch size."""
-    parts = hv * (128 // value_tile)
+    parts = hv * (HEAD_DIM // value_tile)
     target_blocks = min(cap, layers * parts) if cap else layers * parts
     parts_per_task = 1
     for group in range(2, min(group_limit, parts) + 1):
@@ -92,6 +99,87 @@ class GenericCommitKey:
     block_cap: int
     value_tile: int
     threads: int = 512
+
+
+def commit_keys(
+    *,
+    num_layers: int,
+    hv: int,
+    spec_query_len: int,
+    channels: int,
+    history_len: int,
+    capacity: int,
+    index_stride: tuple[int, ...],
+    index_dtype: str,
+    state_dtype: str,
+    conv_dtype: str,
+    ss: tuple[int, int, int],
+    rs: tuple[int, int, int],
+    align: bool,
+    commit_conv: bool,
+    block_cap: int,
+    conv_dim_stride: int | None,
+) -> tuple[CompactKey | None, StateCommitKey | GenericCommitKey]:
+    """Build the same static keys for warmup and launch, without request data."""
+    long_window = spec_query_len > _SIMD_MAX_WINDOW
+    if long_window or state_dtype != "bfloat16" or ss[-2:] != (HEAD_DIM, 1) or rs[-1] != 1:
+        value_tile = 32 if long_window else 64
+        effective_cap = max(block_cap, _LONG_WINDOW_MIN_BLOCKS) if long_window else block_cap
+        generic_key = GenericCommitKey(
+            num_layers,
+            hv,
+            spec_query_len,
+            channels,
+            history_len,
+            capacity,
+            index_stride,
+            index_dtype,
+            state_dtype,
+            conv_dtype,
+            ss,
+            rs,
+            align,
+            commit_conv,
+            effective_cap,
+            value_tile,
+        )
+        return None, generic_key
+
+    compact_key = None
+    if commit_conv:
+        compact_key = CompactKey(
+            num_layers,
+            hv,
+            spec_query_len,
+            channels,
+            history_len,
+            capacity,
+            index_stride,
+            index_dtype,
+            conv_dtype,
+            align,
+            block_cap,
+            conv_dim_stride,
+        )
+
+    value_tile = HEAD_DIM
+    parts_per_task = static_state_parts_per_task(num_layers, hv, value_tile, block_cap)
+    state_key = StateCommitKey(
+        num_layers,
+        hv,
+        spec_query_len,
+        capacity,
+        index_stride,
+        index_dtype,
+        state_dtype,
+        ss,
+        rs,
+        align,
+        block_cap,
+        value_tile,
+        parts_per_task,
+    )
+    return compact_key, state_key
 
 
 def _make_plan_jit() -> Any:
@@ -505,7 +593,26 @@ def _default_commit_kernels(
     return PlanJitKernel(), StateCommitJitKernel(), CompactJitKernel(), GenericCommitJitKernel()
 
 
+@dataclass(frozen=True)
+class CommitDescriptors:
+    """Static tensor views and layout for a group. Owns no dispatch callbacks."""
+
+    plan: torch.Tensor
+    state_table: torch.Tensor
+    conv_table: torch.Tensor
+    capacity: int
+    pages: int
+    hv: int
+    num_layers: int
+    spec_query_len: int
+    channels: int
+    history_len: int
+    conv_dim_stride: int | None
+    state_layout: tuple[str, str, tuple[int, int, int], tuple[int, int, int]]
+
+
 def commit(
+    descriptors: CommitDescriptors,
     accepted: torch.Tensor,
     indices: torch.Tensor,
     offsets: torch.Tensor,
@@ -515,19 +622,7 @@ def commit(
     block_size: int | None = None,
     commit_conv: bool = True,
     *,
-    plan: torch.Tensor,
-    state_table: torch.Tensor,
-    conv_table: torch.Tensor,
-    capacity: int,
-    pages: int,
-    hv: int,
-    num_layers: int,
-    spec_query_len: int,
-    channels: int,
-    history_len: int,
-    conv_dim_stride: int | None,
-    state_layout: tuple[str, str, tuple[int, int, int], tuple[int, int, int]],
-    block_cap: int = 64,
+    block_cap: int = DEFAULT_VECTOR_BLOCKS,
     plan_jit: PlanJitKernel | None = None,
     state_jit: StateCommitJitKernel | None = None,
     compact_jit: CompactJitKernel | None = None,
@@ -536,6 +631,18 @@ def commit(
     batch = indices.numel()
     if not batch:
         return
+    plan = descriptors.plan
+    state_table = descriptors.state_table
+    conv_table = descriptors.conv_table
+    capacity = descriptors.capacity
+    pages = descriptors.pages
+    hv = descriptors.hv
+    num_layers = descriptors.num_layers
+    spec_query_len = descriptors.spec_query_len
+    channels = descriptors.channels
+    history_len = descriptors.history_len
+    conv_dim_stride = descriptors.conv_dim_stride
+    state_layout = descriptors.state_layout
     if plan_jit is None or state_jit is None or compact_jit is None or generic_jit is None:
         d_plan, d_state, d_compact, d_generic = _default_commit_kernels(device_index_for(plan))
         plan_jit = plan_jit or d_plan
@@ -553,8 +660,8 @@ def commit(
     )
     desc = tuple(tensor_layout(t) for t in args)
     _, strides, dtypes = zip(*desc)
-    grid_blocks = max(1, min((capacity + 31) // 32, block_cap))
-    width = table.shape[1] if align and table is not None else 1
+    grid_blocks = plan_grid_blocks(capacity, block_cap)
+    width = table.shape[1] if table is not None else 1
     table_stride0 = int(strides[4][0]) if align else 1
     table_col_stride = int(strides[4][-1]) if align else 1
     plan_key = PlanKey(
@@ -573,68 +680,33 @@ def commit(
 
     state_dtype, conv_dtype, ss, rs = state_layout
     _, index_stride, index_dtype = desc[1]
-    if spec_query_len > 4 or state_dtype != "bfloat16" or ss[-2:] != (128, 1) or rs[-1] != 1:
-        value_tile = 64 if spec_query_len <= 4 else 32
-        effective_cap = block_cap if spec_query_len <= 4 else max(block_cap, 128)
-        generic_key = GenericCommitKey(
-            num_layers,
-            hv,
-            spec_query_len,
-            channels,
-            history_len,
-            capacity,
-            index_stride,
-            index_dtype,
-            state_dtype,
-            conv_dtype,
-            ss,
-            rs,
-            align,
-            commit_conv,
-            effective_cap,
-            value_tile,
-        )
-        generic_jit(generic_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
-        return
-
-    if commit_conv:
-        compact_key = CompactKey(
-            num_layers,
-            hv,
-            spec_query_len,
-            channels,
-            history_len,
-            capacity,
-            index_stride,
-            index_dtype,
-            conv_dtype,
-            align,
-            block_cap,
-            conv_dim_stride,
-        )
-        compact_jit(compact_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
-
-    value_tile = 128
-    parts_per_task = static_state_parts_per_task(num_layers, hv, value_tile, block_cap)
-    state_key = StateCommitKey(
-        num_layers,
-        hv,
-        spec_query_len,
-        capacity,
-        index_stride,
-        index_dtype,
-        state_dtype,
-        ss,
-        rs,
-        align,
-        block_cap,
-        value_tile,
-        parts_per_task,
+    compact_key, state_key = commit_keys(
+        num_layers=num_layers,
+        hv=hv,
+        spec_query_len=spec_query_len,
+        channels=channels,
+        history_len=history_len,
+        capacity=capacity,
+        index_stride=index_stride,
+        index_dtype=index_dtype,
+        state_dtype=state_dtype,
+        conv_dtype=conv_dtype,
+        ss=ss,
+        rs=rs,
+        align=align,
+        commit_conv=commit_conv,
+        block_cap=block_cap,
+        conv_dim_stride=conv_dim_stride,
     )
+    if isinstance(state_key, GenericCommitKey):
+        generic_jit(state_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
+        return
+    if compact_key is not None:
+        compact_jit(compact_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
     state_jit(state_key, state_table, conv_table, flat_inputs[1], plan, batch, pages)
 
 
-def bind_commit(
+def prepare_commit(
     *,
     plan: torch.Tensor,
     state_table: torch.Tensor,
@@ -645,16 +717,8 @@ def bind_commit(
     window: int,
     history: int,
     conv_dim_stride: int | None = None,
-    block_cap: int = 64,
-    plan_jit: PlanJitKernel | None = None,
-    state_jit: StateCommitJitKernel | None = None,
-    compact_jit: CompactJitKernel | None = None,
-    generic_jit: GenericCommitJitKernel | None = None,
-) -> Callable[..., None]:
-    if block_cap < 1:
-        raise ValueError("invalid block_cap")
-    return partial(
-        commit,
+) -> CommitDescriptors:
+    return CommitDescriptors(
         plan=plan.reshape(-1),
         state_table=state_table.reshape(-1),
         conv_table=conv_table.reshape(-1),
@@ -666,11 +730,6 @@ def bind_commit(
         channels=conv.shape[1],
         history_len=history,
         conv_dim_stride=conv_dim_stride,
-        block_cap=block_cap,
-        plan_jit=plan_jit,
-        state_jit=state_jit,
-        compact_jit=compact_jit,
-        generic_jit=generic_jit,
         state_layout=(
             dtype_name(checkpoint.dtype),
             dtype_name(conv.dtype),

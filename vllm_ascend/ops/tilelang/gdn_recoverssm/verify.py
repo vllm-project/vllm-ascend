@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # mypy: disable-error-code="valid-type"
-"""Fused BF16 and general SIMT GDN verification."""
+"""Chunked verify and recurrent verify for GDN."""
 
 import math
 from collections.abc import Mapping
@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 
+from . import DEFAULT_CUBE_BLOCKS, DEFAULT_VECTOR_BLOCKS, HEAD_DIM, MAX_GQA_RATIO, MAX_WINDOW, REPLAY_DIM
 from ._jit import (
     _GDNTileLangJitKernel,
     device_index_for,
@@ -20,14 +21,14 @@ from ._jit import (
     torch_dtype_from_name,
 )
 
-
-def layout(t: torch.Tensor) -> tuple[int, tuple[int, ...], str]:
-    # Cache immutable metadata only. Base address and storage offset remain per-call.
-    return tensor_layout(t)
+_CHUNKED_WINDOW = 4
+_VECTOR_THREADS = 256
+_VALUE_ROWS_PER_SID = HEAD_DIM // 2
+_BF16_ALIGNMENT = 32 // 2  # 32 bytes, expressed in BF16 elements.
 
 
 @dataclass(frozen=True)
-class FusedVerifyKey:
+class ChunkedVerifyKey:
     al_dtype: str
     bias_dtype: str
     off_dtype: str
@@ -55,7 +56,7 @@ class FusedVerifyKey:
 
 
 @dataclass(frozen=True)
-class SimtVerifyKey:
+class RecurrentVerifyKey:
     dtypes: tuple[str, ...]
     strides: tuple[tuple[int, ...], ...]
     hk: int
@@ -69,14 +70,14 @@ class SimtVerifyKey:
     threshold: float
 
 
-def _make_fused_verify_jit() -> Any:
+def _make_chunked_verify_jit() -> Any:
     import tilelang
     import tilelang.ascend.language as T
     from tilelang.ascend.language.kernel import get_thread_binding
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
-    def gdn_recoverssm_verify_fused(
-        A, G, B, Bias, Q, K, V, S, R, Off, PageIds, Out, rows: T.int32, pages: T.int32, *, key: FusedVerifyKey
+    def gdn_recoverssm_verify_chunked(
+        A, G, B, Bias, Q, K, V, S, R, Off, PageIds, Out, rows: T.int32, pages: T.int32, *, key: ChunkedVerifyKey
     ):
         hk = key.hk
         hv = key.hv
@@ -259,10 +260,10 @@ def _make_fused_verify_jit() -> Any:
                                         0.0, "bfloat16"
                                     )
 
-    return gdn_recoverssm_verify_fused
+    return gdn_recoverssm_verify_chunked
 
 
-def _make_simt_verify_jit() -> Any:
+def _make_recurrent_verify_jit() -> Any:
     import tilelang
     import tilelang.ascend.language as T
     from tilelang.ascend.language.kernel import get_thread_binding
@@ -274,8 +275,8 @@ def _make_simt_verify_jit() -> Any:
             x[0] = x[0] + T.call_extern("float32", "__shfl_xor", x[0], 1 << j, 32)
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
-    def gdn_recoverssm_verify_simt(
-        A, G, B, Bias, Q, K, V, S, R, Off, Id, Out, rows: T.int32, pages: T.int32, *, key: SimtVerifyKey
+    def gdn_recoverssm_verify_recurrent(
+        A, G, B, Bias, Q, K, V, S, R, Off, Id, Out, rows: T.int32, pages: T.int32, *, key: RecurrentVerifyKey
     ):
         dtypes = key.dtypes
         al, ga, gb, bias, qs, ks, vs, ss, rs, starts, indices, os = key.strides
@@ -383,16 +384,16 @@ def _make_simt_verify_jit() -> Any:
                                 for pos in T.serial(end - begin):
                                     Out[(begin + pos) * os[0] + h * os[1] + vr * os[2]] = T.cast(0.0, "bfloat16")
 
-    return gdn_recoverssm_verify_simt
+    return gdn_recoverssm_verify_recurrent
 
 
-class FusedVerifyJitKernel(_GDNTileLangJitKernel[FusedVerifyKey]):
-    """AscendTileLangJitKernel wrapper for AIC+AIV fused BF16 GDN verification."""
+class ChunkedVerifyJitKernel(_GDNTileLangJitKernel[ChunkedVerifyKey]):
+    """AscendTileLangJitKernel wrapper for chunked verify using a fused Cube/SIMT kernel."""
 
     def _build_jit(self) -> Any:
-        return _make_fused_verify_jit()
+        return _make_chunked_verify_jit()
 
-    def warmup_inputs(self, compile_key: FusedVerifyKey) -> dict[str, Any]:
+    def warmup_inputs(self, compile_key: ChunkedVerifyKey) -> dict[str, Any]:
         return {
             "compile_key": compile_key,
             "tensors": (
@@ -415,32 +416,32 @@ class FusedVerifyJitKernel(_GDNTileLangJitKernel[FusedVerifyKey]):
 
     @kernel_launcher
     def __call__(
-        self, compile_key: FusedVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int
+        self, compile_key: ChunkedVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int
     ) -> tuple[tuple[()], tuple[Any, ...], Mapping[str, Any]]:
         return (), (*tensors, rows, pages), {"key": compile_key}
 
 
-class SimtVerifyJitKernel(_GDNTileLangJitKernel[SimtVerifyKey]):
-    """AscendTileLangJitKernel wrapper for general SIMT GDN verification."""
+class RecurrentVerifyJitKernel(_GDNTileLangJitKernel[RecurrentVerifyKey]):
+    """AscendTileLangJitKernel wrapper for recurrent verify using SIMT."""
 
     def _build_jit(self) -> Any:
-        return _make_simt_verify_jit()
+        return _make_recurrent_verify_jit()
 
-    def warmup_inputs(self, compile_key: SimtVerifyKey) -> dict[str, Any]:
+    def warmup_inputs(self, compile_key: RecurrentVerifyKey) -> dict[str, Any]:
         tensors = tuple(make_tilelang_warmup_tensor(torch_dtype_from_name(dt), 16) for dt in compile_key.dtypes)
         return {"compile_key": compile_key, "tensors": tensors, "rows": 1, "pages": 2}
 
     @kernel_launcher
     def __call__(
-        self, compile_key: SimtVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int
+        self, compile_key: RecurrentVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int
     ) -> tuple[tuple[()], tuple[Any, ...], Mapping[str, Any]]:
         return (), (*tensors, rows, pages), {"key": compile_key}
 
 
 @lru_cache(maxsize=16)
-def _default_verify_kernels(device_index: int) -> tuple[FusedVerifyJitKernel, SimtVerifyJitKernel]:
+def _default_verify_kernels(device_index: int) -> tuple[ChunkedVerifyJitKernel, RecurrentVerifyJitKernel]:
     del device_index
-    return FusedVerifyJitKernel(), SimtVerifyJitKernel()
+    return ChunkedVerifyJitKernel(), RecurrentVerifyJitKernel()
 
 
 def prepare(
@@ -462,23 +463,26 @@ def prepare(
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
     tile_v: int = 8,
-    block_cap: int = 64,
-    shaped_qk: bool = False,
+    block_cap: int = DEFAULT_VECTOR_BLOCKS,
 ) -> tuple[torch.Tensor, tuple[Any, ...], tuple[torch.Tensor, ...]]:
-    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != 128 or k.shape != q.shape:
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != HEAD_DIM or k.shape != q.shape:
         raise ValueError("Q/K must have shape [1,T,HK,128]")
-    if v.ndim != 4 or v.shape[:2] != q.shape[:2] or v.shape[-1] != 128:
+    if v.ndim != 4 or v.shape[:2] != q.shape[:2] or v.shape[-1] != HEAD_DIM:
         raise ValueError("V must have shape [1,T,HV,128]")
     _, tokens, hk, _ = q.shape
     hv = v.shape[2]
+    if checkpoint_state.ndim != 4:
+        raise ValueError("expected a four-dimensional checkpoint")
     pages = checkpoint_state.shape[0]
-    if not (hk and hv and hv % hk == 0 and hv // hk <= 16 and 1 <= spec_query_len <= 32):
+    if tokens and not pages:
+        raise ValueError("nonempty GDN Verify requires a checkpoint page")
+    if not (hk and hv and hv % hk == 0 and hv // hk <= MAX_GQA_RATIO and 1 <= spec_query_len <= MAX_WINDOW):
         raise ValueError("invalid GQA ratio or speculative window")
-    if checkpoint_state.shape != (pages, hv, 128, 128) or replay_cache.shape != (
+    if checkpoint_state.shape != (pages, hv, HEAD_DIM, HEAD_DIM) or replay_cache.shape != (
         pages,
         hv,
         spec_query_len,
-        257,
+        REPLAY_DIM,
     ):
         raise ValueError("invalid checkpoint or replay shape")
     if query_start_loc.shape != (state_indices.numel() + 1,) or state_indices.ndim != 1:
@@ -499,7 +503,7 @@ def prepare(
         raise TypeError("invalid checkpoint, replay or gate parameter dtype")
     if any(t.dtype not in (torch.int32, torch.int64) for t in (query_start_loc, state_indices)):
         raise TypeError("metadata must use INT32 or INT64")
-    scale_val = 128**-0.5 if scale is None else float(scale)
+    scale_val = HEAD_DIM**-0.5 if scale is None else float(scale)
     if softplus_beta <= 0 or not all(map(math.isfinite, (softplus_beta, softplus_threshold, scale_val))):
         raise ValueError("invalid softplus or scale")
     if out is None:
@@ -524,7 +528,7 @@ def prepare(
     )
     if any(t.device != q.device for t in args):
         raise ValueError("all inputs must share a device")
-    desc = tuple(layout(t) for t in args)
+    desc = tuple(tensor_layout(t) for t in args)
     config = (
         desc,
         state_indices.numel(),
@@ -539,26 +543,41 @@ def prepare(
         float(softplus_beta),
         float(softplus_threshold),
     )
-    flat = tuple(t if (shaped_qk and i in (4, 5)) else flatten_strided(t) for i, t in enumerate(args))
-    return out, config, flat
+    return out, config, args
 
 
-def _use_mixed_verify(q: torch.Tensor, k: torch.Tensor, checkpoint: torch.Tensor, spec_query_len: int) -> bool:
+@lru_cache(maxsize=128)
+def supports_chunked_verify(
+    window: int, state_dtype: str, heads_per_key: int, checkpoint_stride: tuple[int, ...], checkpoint_offset: int
+) -> bool:
+    """Validate one immutable cache layout for both registration and execution."""
+    # Four K and four Q rows are copied twice into the 16-row Cube operand.
+    # Each of 256 vector threads owns one of 64 rows per value head.
+    if window != _CHUNKED_WINDOW or state_dtype != "bfloat16" or heads_per_key > _VECTOR_THREADS // _VALUE_ROWS_PER_SID:
+        return False
+    # The kernel addresses a page in 128-element rows and packs heads densely.
+    page, head, value, key = checkpoint_stride
     return (
-        spec_query_len == 4
-        and checkpoint.dtype == torch.bfloat16
-        and q.ndim == k.ndim == checkpoint.ndim == 4
-        and q.shape[2] > 0
-        and checkpoint.shape[1] // q.shape[2] <= 4
-        and checkpoint.stride()[-2:] == (128, 1)
-        and checkpoint.stride(0) % 128 == 0
-        and checkpoint.stride(1) == 16384
-        and checkpoint.storage_offset() % 16 == 0
-        and all(
-            t.stride(-1) == 1 and t.storage_offset() % 16 == 0 and t.stride(1) % 16 == 0 and t.stride(2) % 16 == 0
-            for t in (q, k)
-        )
+        page % HEAD_DIM == 0
+        and (head, value, key) == (HEAD_DIM * HEAD_DIM, HEAD_DIM, 1)
+        and checkpoint_offset % _BF16_ALIGNMENT == 0
     )
+
+
+def _aligned_qk(tensor: torch.Tensor) -> bool:
+    # Cube copies contiguous BF16 rows with 32-byte aligned starts.
+    _, token, head, dim = tensor.stride()
+    return (
+        dim == 1
+        and token % _BF16_ALIGNMENT == 0
+        and head % _BF16_ALIGNMENT == 0
+        and tensor.storage_offset() % _BF16_ALIGNMENT == 0
+    )
+
+
+def _use_chunked_verify(q: torch.Tensor, k: torch.Tensor) -> bool:
+    """Only Q/K views vary between calls for a compatible cache."""
+    return _aligned_qk(q) and _aligned_qk(k)
 
 
 def verify(
@@ -570,27 +589,30 @@ def verify(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    cube_block_cap: int = 32,
-    fused_kernel: FusedVerifyJitKernel | None = None,
-    simt_kernel: SimtVerifyJitKernel | None = None,
+    cube_block_cap: int = DEFAULT_CUBE_BLOCKS,
+    chunked_kernel: ChunkedVerifyJitKernel | None = None,
+    recurrent_kernel: RecurrentVerifyJitKernel | None = None,
     **kwargs: Any,
 ) -> torch.Tensor:
     if cube_block_cap < 1:
         raise ValueError("invalid cube_block_cap")
-    mixed = _use_mixed_verify(q, k, kwargs["checkpoint_state"], kwargs["spec_query_len"])
-    out, config, inputs = prepare(A_log, a, b, dt_bias, q, k, v, shaped_qk=mixed, **kwargs)
+    out, config, inputs = prepare(A_log, a, b, dt_bias, q, k, v, **kwargs)
     if out.device.type != "npu":
         raise ValueError("TileLang Verify requires Ascend NPU tensors")
     if not out.numel():
         return out
     desc, rows, hk, hv, pages, window, tile_v, block_cap, normalize, scale, sp_beta, threshold = config
-    if fused_kernel is None or simt_kernel is None:
-        default_fused, default_simt = _default_verify_kernels(device_index_for(out))
-        fused_kernel = fused_kernel or default_fused
-        simt_kernel = simt_kernel or default_simt
-    if mixed:
+    if chunked_kernel is None or recurrent_kernel is None:
+        default_chunked, default_recurrent = _default_verify_kernels(device_index_for(out))
+        chunked_kernel = chunked_kernel or default_chunked
+        recurrent_kernel = recurrent_kernel or default_recurrent
+    _, checkpoint_stride, state_dtype = desc[7]
+    supported = supports_chunked_verify(
+        window, state_dtype, hv // hk, checkpoint_stride, inputs[7].storage_offset() % _BF16_ALIGNMENT
+    )
+    if supported and _use_chunked_verify(q, k):
         al, ga, gb, bias, qs, ks, vs, ss0, rs, off, ids, os = desc
-        fused_key = FusedVerifyKey(
+        chunked_key = ChunkedVerifyKey(
             al[2],
             bias[2],
             off[2],
@@ -616,21 +638,23 @@ def verify(
             sp_beta,
             threshold,
         )
-        fused_kernel(fused_key, (*inputs[:7], inputs[7].reshape(-1, 128), *inputs[8:]), rows, pages)
+        # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
+        tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))
+        chunked_kernel(chunked_key, (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:]), rows, pages)
     else:
         _, strides, dtypes = zip(*desc)
-        simt_key = SimtVerifyKey(
+        recurrent_key = RecurrentVerifyKey(
             tuple(dtypes),
             tuple(strides),
             hk,
             hv,
             window,
             tile_v,
-            block_cap if block_cap > 0 else 64,
+            block_cap if block_cap > 0 else DEFAULT_VECTOR_BLOCKS,
             normalize,
             scale,
             sp_beta,
             threshold,
         )
-        simt_kernel(simt_key, inputs, rows, pages)
+        recurrent_kernel(recurrent_key, tuple(flatten_strided(t) for t in inputs), rows, pages)
     return out
