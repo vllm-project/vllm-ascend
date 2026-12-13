@@ -403,6 +403,9 @@ def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_
             assert index_scale.dtype == torch.float16
         elif name.endswith(".swa_cache"):
             assert tensor.shape[-1] == 512 and tensor.dtype == torch.bfloat16
+        elif int8_long_kv and name.endswith(".compressor.state_cache"):
+            # Both local pooling and PCP tail writes use the dense C2 ring layout.
+            assert tensor.squeeze(-2).is_contiguous()
 
 
 def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):

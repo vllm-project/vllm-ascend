@@ -66,6 +66,7 @@ def test_layer_packed_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
 
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
+    config.cache_config.block_size = 128
     config.parallel_config.prefill_context_parallel_size = 4
     config.parallel_config.tensor_parallel_size = 2
     enabled = AscendConfig(
@@ -80,7 +81,7 @@ def test_layer_packed_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
             enabled.derive_and_validate(config)
 
 
-def test_layer_packed_kv_rejects_unsupported_model_and_devices():
+def test_layer_packed_kv_rejects_unsupported_config():
     import pytest
 
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
@@ -99,6 +100,12 @@ def test_layer_packed_kv_rejects_unsupported_model_and_devices():
             pytest.raises(ValueError, match="requires an Ascend A2 or A3 device"),
         ):
             enabled.derive_and_validate(config)
+
+    config.cache_config.block_size = 256
+    with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
+        with pytest.raises(ValueError, match="dsv41_int8_long_kv requires --block-size <= 128, got 256"):
+            enabled.derive_and_validate(config)
+        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
 
 
 def test_shared_engram_config_schema():

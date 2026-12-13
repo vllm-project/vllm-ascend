@@ -957,6 +957,9 @@ class AscendConfig:
                 raise ValueError("dsv41_int8_long_kv requires a DeepSeek V4.1 model.")
             if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
                 raise ValueError("dsv41_int8_long_kv requires an Ascend A2 or A3 device.")
+            # Larger BF16 SWA pages would introduce gaps between the 128 KiB C2 rings.
+            if vc.cache_config.block_size > 128:
+                raise ValueError(f"dsv41_int8_long_kv requires --block-size <= 128, got {vc.cache_config.block_size}.")
             parallel = vc.parallel_config
             if (
                 parallel.pipeline_parallel_size != 1

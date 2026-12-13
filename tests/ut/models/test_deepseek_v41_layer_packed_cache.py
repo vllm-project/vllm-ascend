@@ -408,36 +408,6 @@ def test_four_pcp_replicas_restore_and_store_g64_in_their_packed_slots(monkeypat
         assert torch.equal(backing, expected)
 
 
-def test_pcp_ring_launcher_uses_worker_view_stride(monkeypatch):
-    from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
-    from vllm_ascend.models.deepseek_v41 import cache_config
-    from vllm_ascend.ops.triton.compressor import compressor_triton
-
-    register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
-    cfg = make_cache_config(4, block_size=256, layer_packed=True)
-    _, views = allocate_cache_views(cfg)
-    ring = views["model.layers.2.self_attn.compressor.state_cache"].squeeze(-2)
-    assert ring.stride(0) == 2 * ring[0].numel()
-    empty = torch.empty(0, 512)
-    controls = torch.zeros(5, 1, dtype=torch.int32)
-    out = torch.empty(0, 512, dtype=torch.bfloat16)
-    assert (
-        compressor_triton.compressor_from_projected(
-            empty, empty, ring, controls, out, max_query_len=0, num_cores=1, prev_rows=None, prev_row_indices=None
-        )
-        is out
-    )
-    calls = []
-    monkeypatch.setattr(
-        compressor_triton, "_write_pcp_ring_rows_kernel", {(1,): lambda *args, **kwargs: calls.append(kwargs)}
-    )
-    idx = torch.tensor([0])
-    compressor_triton.write_pcp_ring_rows(torch.zeros(1, 1024), ring, controls, idx, idx, idx)
-    assert calls[0]["PAGE_STRIDE"] == ring.stride(0)
-
-
 def test_h8_smoke_maps_long_and_swa_rows_into_the_shared_pool(monkeypatch):
     from tests.deepseek_v41_utils import pack_test_caches
     from vllm_ascend.models.deepseek_v41 import cache_config
