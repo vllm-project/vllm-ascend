@@ -119,7 +119,9 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
     )
     impl.hisparse_cache = SimpleNamespace(
         source_block_table=torch.zeros((3, 1), dtype=torch.int32),
+        host_block_table=torch.zeros((3, 1), dtype=torch.int32),
         swap_in=lambda *args, **kwargs: physical_decode,
+        resolve_residency=lambda *args, **kwargs: physical_decode,
         runtime=SimpleNamespace(
             host_cache=slab.view(-1, 656),
             cache_ops=SimpleNamespace(
@@ -128,7 +130,7 @@ def test_cold_mixed_prefill_masks_padded_topk_during_capture():
             ),
         ),
     )
-    impl._attention_physical = read_physical_indices
+    impl._attention_physical = read_physical_indices  # type: ignore[method-assign]
 
     query = torch.empty((num_input_tokens, 12, 512), dtype=torch.bfloat16)
     query_tail = torch.empty((num_input_tokens, 12, 64), dtype=torch.bfloat16)

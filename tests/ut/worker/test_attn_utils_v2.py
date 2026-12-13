@@ -761,8 +761,8 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
 
     blocked_spec = replace(spec, indexes_kv_by_block_stride=True)
     assert not blocked_spec.supports_single_raw_backing
-    assert not replace(spec, tokens_per_state=2).supports_single_raw_backing
-    assert not replace(spec, model_version="deepseek_v4").supports_single_raw_backing
+    assert not replace(spec, tokens_per_state=2).supports_single_raw_backing  # type: ignore[call-arg]
+    assert not replace(spec, model_version="deepseek_v4").supports_single_raw_backing  # type: ignore[call-arg]
     assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, blocked_spec)
 
 
@@ -1812,7 +1812,7 @@ def test_v2_fused_offload_splits_target_and_draft_metadata_in_one_sfa_group(for_
         def __init__(self):
             self.calls = []
 
-        def build(self, common_prefix_len, common_attn_metadata, **kwargs):
+        def build(self, common_prefix_len, common_attn_metadata, **kwargs):  # type: ignore[override]
             self.calls.append(common_attn_metadata)
             return SimpleNamespace(common=common_attn_metadata)
 
@@ -1907,7 +1907,7 @@ def test_v2_fused_offload_prepares_request_ownership_and_restores_tails(monkeypa
     )
     block_table = torch.zeros((1, 1), dtype=torch.int32)
     result = state.prepare_attn(
-        batch,
+        batch,  # type: ignore[arg-type]
         CUDAGraphMode.NONE,
         (block_table,),
         torch.zeros((1, 1), dtype=torch.int32),
@@ -2250,7 +2250,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
         model_state.vllm_config = SimpleNamespace(
             parallel_config=parallel_config,
         )
-        model_state.pcp_manager = pcp_manager
+        model_state.pcp_manager = pcp_manager  # type: ignore[assignment]
         input_batch = SimpleNamespace(
             num_reqs=2,
             num_reqs_after_padding=4,
@@ -2269,7 +2269,7 @@ def test_mrv2_builds_shared_dsa_metadata_for_each_execution_mode(
             attn_state=None,
         )
         metadata = model_state.prepare_attn(
-            input_batch=input_batch,
+            input_batch=input_batch,  # type: ignore[arg-type]
             cudagraph_mode=cudagraph_mode,
             block_tables=block_tables,
             slot_mappings=slot_mappings,
@@ -2473,7 +2473,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
         slot_mappings=(torch.zeros(1, dtype=torch.int64),),
         kv_cache_config=kv_cache_config,
         is_prefilling=is_prefilling,
-        pcp_context=pcp_context,
+        pcp_context=pcp_context,  # type: ignore[arg-type]
         seq_lens_np=np.array([1], dtype=np.int32),
         positions=torch.tensor([0], dtype=torch.int64),
         for_cudagraph_capture=for_cudagraph_capture,
@@ -2744,13 +2744,15 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
         )
     assert caches["alias"] is caches[layer_name]
     if hybrid_backing:
-        assert indexer_k.data_ptr() == raw[layer_name].data_ptr()
+        assert indexer_k.data_ptr() == raw[layer_name].data_ptr()  # type: ignore[union-attr]
         if scale_dim:
             key_page_bytes = raw_k.numel() // (num_blocks * kernel_parts * dcp_size)
-            assert parts[1].data_ptr() == raw[layer_name].data_ptr() + key_page_bytes
+            assert parts[1].data_ptr() == raw[layer_name].data_ptr() + key_page_bytes  # type: ignore[union-attr]
             assert parts[1].dtype == scale_dtype
             row_bytes = spec.page_size_bytes // (spec.block_size * dcp_size)
-            main = raw[layer_name].view(num_blocks, spec.block_size * dcp_size, 1, row_bytes)
+            main = raw[layer_name].view(  # type: ignore[union-attr]
+                num_blocks, spec.block_size * dcp_size, 1, row_bytes
+            )
             main_spec = AscendMLAAttentionSpec(
                 block_size=spec.block_size * dcp_size, num_kv_heads=1, head_size=row_bytes, dtype=torch.int8
             )
@@ -2770,12 +2772,12 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
             # Use the real zeroer's address table and verify that recycling
             # scheduler block 1 never clears the neighboring live block 0.
             backing = raw[layer_name]
-            backing.fill_(23)
+            backing.fill_(23)  # type: ignore[union-attr]
             for component in zeroer._zeroers:
                 addresses, strides, spans, *_ = component._meta
                 for address, stride, span in zip(addresses.tolist(), strides.tolist(), spans.tolist()):
-                    offset = address - backing.data_ptr() + stride * 4
-                    backing[offset : offset + span * 4].zero_()
+                    offset = address - backing.data_ptr() + stride * 4  # type: ignore[union-attr]
+                    backing[offset : offset + span * 4].zero_()  # type: ignore[union-attr]
             assert torch.all(backing[: spec.page_size_bytes] == 23)
             assert torch.all(backing[spec.page_size_bytes :] == 0)
 
@@ -2798,8 +2800,10 @@ def test_sparse_hybrid_page_alignment_preserves_native_component_pages(indexer_d
     # PR4's paired planner aligns recurrent states to main pages separately.
     # Enlarging token blocks to equalize MLA/indexer bytes changes ownership.
     assert specs == original
-    assert specs["main"].page_size_bytes == 147456
-    assert specs["indexer"].page_size_bytes == (32768 if indexer_scale_dim == 0 else 16640)
+    assert specs["main"].page_size_bytes == 147456  # type: ignore[attr-defined]
+    assert specs["indexer"].page_size_bytes == (  # type: ignore[attr-defined]
+        32768 if indexer_scale_dim == 0 else 16640
+    )
 
 
 def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
@@ -3256,7 +3260,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
         dtypes=(dtype, torch.float32),
     )
     page_bytes = max(mla_spec.page_size_bytes, mamba_spec.page_size_bytes) + page_padding_bytes
-    mla_spec = replace(mla_spec, page_size_padded=page_bytes)
+    mla_spec = replace(mla_spec, page_size_padded=page_bytes)  # type: ignore[call-arg]
     mamba_spec = replace(mamba_spec, page_size_padded=page_bytes)
     layer_bytes = num_blocks * page_bytes
     backing_bytes = raw_offset_bytes + layer_bytes + guard_bytes
@@ -3537,13 +3541,13 @@ def test_step5_align_hybrid_attention_page_sizes_excludes_sparse_summary_layers(
 
     # Dense layers still align: the sliding-window page doubles its block
     # to reach the main page.
-    assert specs["model.layers.1.self_attn"].block_size == 2 * STEP5_BLOCK
-    assert specs["model.layers.1.self_attn"].real_page_size_bytes == STEP5_MAIN_PAGE
-    assert specs[STEP5_L0].block_size == STEP5_BLOCK
+    assert specs["model.layers.1.self_attn"].block_size == 2 * STEP5_BLOCK  # type: ignore[attr-defined]
+    assert specs["model.layers.1.self_attn"].real_page_size_bytes == STEP5_MAIN_PAGE  # type: ignore[attr-defined]
+    assert specs[STEP5_L0].block_size == STEP5_BLOCK  # type: ignore[attr-defined]
     # The auxiliary summary page is left exactly as the planner wrote it.
     assert specs[STEP5_SUMMARY] is summary_before
-    assert specs[STEP5_SUMMARY].block_size == STEP5_BLOCK
-    assert specs[STEP5_SUMMARY].real_page_size_bytes == 4096
+    assert specs[STEP5_SUMMARY].block_size == STEP5_BLOCK  # type: ignore[attr-defined]
+    assert specs[STEP5_SUMMARY].real_page_size_bytes == 4096  # type: ignore[attr-defined]
 
 
 def test_step5_align_hybrid_attention_page_sizes_rejects_incompatible_dense_kv_ratio() -> None:
@@ -3997,7 +4001,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     import math
 
     from vllm.config.attention import HiSparseConfig
-    from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX
     from vllm.v1.kv_cache_interface import SparseCacheRole
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -4008,8 +4011,20 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     from vllm_ascend.utils import vllm_version_is
 
     if vllm_version_is("0.34.0"):
+        from vllm.v1.hisparse.layout import (  # type: ignore[import-not-found]
+            HISPARSE_HOT_SUFFIX,
+            HISPARSE_RESIDENT_SUFFIX,
+        )
+
+        hisparse_device_suffix = HISPARSE_RESIDENT_SUFFIX
         from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
     else:
+        from vllm.v1.hisparse.layout import (  # type: ignore[import-not-found]
+            HISPARSE_DEVICE_SUFFIX,
+            HISPARSE_HOT_SUFFIX,
+        )
+
+        hisparse_device_suffix = HISPARSE_DEVICE_SUFFIX
         from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
         from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
 
@@ -4072,7 +4087,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     if not vllm_version_is("0.34.0"):
         assert {name: lc.spec for name, lc in resolved_configs.items()} == specs
     hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
-    resident_name = f"layer_0.self_attn{HISPARSE_RESIDENT_SUFFIX}"
+    resident_name = f"layer_0.self_attn{hisparse_device_suffix}"
     assert set(specs) == {"layer_0.self_attn", "layer_0.indexer", hot_name, resident_name}
 
     src = specs["layer_0.self_attn"]

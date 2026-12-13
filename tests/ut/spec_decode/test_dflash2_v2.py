@@ -110,11 +110,13 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
 
     target_config = SimpleNamespace(
         runner_type="generate",
+        dtype=torch.bfloat16,
         hf_text_config=SimpleNamespace(model_type=target_model_type),
         hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"] if device == "A3" else []),
     )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
+        dtype=torch.bfloat16,
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
     )
     spec = SimpleNamespace(

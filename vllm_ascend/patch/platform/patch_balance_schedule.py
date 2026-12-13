@@ -302,7 +302,9 @@ class BalanceScheduler(Scheduler):
                     )
 
             # A partial prefill must leave enough known tokens for all draft modules.
-            num_new_tokens = self._reserve_prefill_lookahead(request, request.num_computed_tokens, num_new_tokens)
+            # vLLM main renamed the lookahead clip; 0.34.0 keeps the old name.
+            _clip_prefill = "_reserve_prefill_lookahead" if vllm_version_is("0.34.0") else "_clip_prefill_chunk_end"
+            num_new_tokens = getattr(self, _clip_prefill)(request, request.num_computed_tokens, num_new_tokens)
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -705,7 +707,10 @@ class BalanceScheduler(Scheduler):
                                 publication_inputs=publication_inputs,
                             )
 
-                    num_new_tokens = self._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+                    _clip_prefill = (
+                        "_reserve_prefill_lookahead" if vllm_version_is("0.34.0") else "_clip_prefill_chunk_end"
+                    )
+                    num_new_tokens = getattr(self, _clip_prefill)(request, num_computed_tokens, num_new_tokens)
                     if (
                         request.has_encoder_inputs
                         and not self.scheduler_config.enable_chunked_prefill

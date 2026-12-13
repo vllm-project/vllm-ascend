@@ -552,11 +552,13 @@
 #   1. `vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor`
 #    Why:
 #       The upstream UVA helper supports CUDA, ROCm, and XPU, but not NPU.
-#       Qwen4Exp Engram imports that common helper for its host-resident table.
+#       Qwen4Exp Engram uses it for its host-resident table. Upstream main now
+#       dispatches through `current_platform.get_accelerator_view_from_cpu_tensor`.
 #    How:
-#       Replace the common helper during the Ascend platform patch phase with
-#       an NPU implementation backed by `_C_ascend.get_npu_view_from_cpu_tensor`.
-#       Model code then uses the normal upstream import without a model-local
+#       Replace the common helper, and the platform entry point that upstream
+#       main calls, during the Ascend platform patch phase with an NPU
+#       implementation backed by `_C_ascend.get_npu_view_from_cpu_tensor`.
+#       Model code then uses the normal upstream call without a model-local
 #       rebinding.
 #    Related PR (if no, explain why):
 #       Pending upstream vLLM support; requested in review of vllm-ascend #20311.
@@ -1121,6 +1123,18 @@
 #       or falls back to an independent NPU tensor with explicit dirty-row
 #       copying. It exposes `.cpu` / `.np` / `.uva()` to mimic the upstream
 #       `UvaBuffer` interface.
+#    Future Plan:
+#       Remove this patch when NPU supports UVA natively.
+#
+#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState.use_uva`
+#    Why:
+#       Upstream treats pinned host memory as device-addressable wherever pin
+#       memory is available. Ascend only maps pinned memory for NPU reads when
+#       it is explicitly enabled, so the prompt-embeds overlay kernel would
+#       otherwise load from an unmapped host pointer and fault.
+#    How：
+#       Gate `use_uva` on Ascend's own UVA availability check so the state
+#       falls back to the explicit H2D copy path when UVA is not enabled.
 #    Future Plan:
 #       Remove this patch when NPU supports UVA natively.
 #

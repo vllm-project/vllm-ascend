@@ -447,6 +447,12 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             # uses a separate RecoverSSM kernel for validated speculative config.
             if beta_scale == 1.0 and _uses_gdn_recoverssm(vllm_config):
                 return None
+            # Main now allows native GDN ReplaySSM with speculative decoding, but
+            # Ascend's overridden forward has no gdn_replayssm_verify / ring
+            # tracker path, so keep the release pin's standard-decode-only
+            # boundary; spec decode stays on the RecoverSSM kernel above.
+            if beta_scale == 1.0 and vllm_config.num_speculative_tokens > 0:
+                return "does not support speculative decoding on Ascend"
             return _gdn_replayssm_unsupported_reason(vllm_config, beta_scale)
 
         _GDN_PATCH_TARGET._replayssm_unsupported_reason = staticmethod(_ascend_gdn_replayssm_unsupported_reason)

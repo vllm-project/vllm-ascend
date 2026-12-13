@@ -24,9 +24,10 @@ def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant
     group = SimpleNamespace(world_size=pp_size, is_first_rank=pp_rank == 0, is_last_rank=pp_rank == pp_size - 1)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
     # vLLM main gates on in_single_pp_stage(); v0.34.0 reads the PP group size.
+    # The current main pin removed the PP gate from maybe_share_target_embed.
     if hasattr(eagle_utils, "in_single_pp_stage"):
         monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: pp_size > 1)
-    else:
+    elif hasattr(eagle_utils, "get_pp_group"):
         monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
     hf_config = SimpleNamespace(
         model_type="glm_moe_dsa",
@@ -47,6 +48,13 @@ def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant
             uses_target_hidden_states=True,
             draft_model_config=SimpleNamespace(may_use_target_embed=True),
         ),
+    )
+    # Main resolves the draft class to decide target-embed reuse; the fake
+    # draft config has no registry entry, so stub the class lookup. Release
+    # reads `may_use_target_embed` and never calls this.
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.get_model_cls",
+        lambda _mc: type("_Draft", (), {"has_own_embed_tokens": False}),
     )
     initial = torch.nn.Embedding(65, 2) if group.is_first_rank or existing else PPMissingLayer()
 

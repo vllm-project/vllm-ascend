@@ -248,7 +248,9 @@ def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse)
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.m_store = _DirectStore() if direct else Mock()
     worker.use_hybrid = True
-    worker._transfer_layout = SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None
+    worker._transfer_layout = (
+        SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None  # type: ignore[assignment]
+    )
     slab = aligned_tensor(2 * SLAB_ALIGNMENT)
     first, second = slab[13:30], slab[SLAB_ALIGNMENT + 29 : SLAB_ALIGNMENT + 63]
     regions: dict[int, tuple[int, int]] = {}
@@ -272,7 +274,7 @@ def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse)
 def test_direct_registration_rejects_padding_outside_storage(trim_start, trim_end):
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.m_store = _DirectStore()
-    worker._transfer_layout = object()
+    worker._transfer_layout = object()  # type: ignore[assignment]
     slab = aligned_tensor(SLAB_ALIGNMENT)
     start = slab.storage_offset()
     # set_ retains precisely the sliced owner, as in the Runner's device layout.
@@ -338,7 +340,10 @@ def test_hisparse_groups_register_with_independent_host_blocks(
         load_config=SimpleNamespace(load_format="auto"),
         speculative_config=None,
     )
-    specs = {source_name: replace(source_spec, cache_role=SparseCacheRole.SPARSE), indexer_name: indexer_spec}
+    specs = {
+        source_name: replace(source_spec, cache_role=SparseCacheRole.SPARSE),  # type: ignore[call-arg]
+        indexer_name: indexer_spec,
+    }
     if vllm_version_is("0.34.0"):
         groups = get_hisparse_kv_cache_groups(config, specs)
         assert groups is not None
@@ -470,11 +475,11 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     worker.kv_cache_config.kv_cache_tensors[1].block_stride += 512
     assert pool_key() != original_key
     worker.kv_cache_config.kv_cache_tensors[1].block_stride -= 512
-    replacement = replace(indexer_spec, block_size=64)
+    replacement = replace(indexer_spec, block_size=64)  # type: ignore[call-arg]
     if vllm_version_is("0.34.0"):
         spec = groups[1].kv_cache_spec
         groups[1].kv_cache_spec = (
-            replace(spec, block_size=64, kv_cache_specs={indexer_name: replacement})
+            replace(spec, block_size=64, kv_cache_specs={indexer_name: replacement})  # type: ignore[call-arg]
             if isinstance(spec, UniformTypeKVCacheSpecs)
             else replacement
         )
@@ -529,10 +534,10 @@ def test_register_hisparse_views_requires_sized_host_pool():
     if vllm_version_is("0.34.0"):
         source = KVCacheGroupSpec(["source"], spec, host_resident=True, role=KVCacheGroupRole.HISPARSE_SOURCE)
     else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager  # type: ignore[import-not-found]
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        source = KVCacheGroup.from_layers({"source": HiSparseSourceManager.layer_config(spec)}, host_resident=True)
+        source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.use_recoverssm = False
     worker.kv_cache_config = KVCacheConfig(1, [], [source])
