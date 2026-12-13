@@ -22,4 +22,4 @@ upstream_torch_utils.get_accelerator_view_from_cpu_tensor = get_npu_view_from_cp
 if not vllm_version_is("0.34.0"):
     # vLLM main dispatches UVA views through the platform object; write to the
     # instance dict so the platform's inherited classmethod does not shadow it.
-    vllm_platforms.current_platform.__dict__["get_accelerator_view_from_cpu_tensor"] = get_npu_view_from_cpu_tensor
+    vllm_platforms.current_platform.get_accelerator_view_from_cpu_tensor = get_npu_view_from_cpu_tensor

@@ -80,7 +80,10 @@ from typing import Any
 # before the e2e conftest's pre-registration identity snapshot runs; a lazy
 # import would allocate `_registry` after the snapshot and let its id collide
 # with a freed snapshot temporary.
-import vllm.triton_utils.dispatcher as triton_dispatcher
+try:
+    import vllm.triton_utils.dispatcher as triton_dispatcher
+except ImportError:
+    triton_dispatcher = None
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.ops.triton.apply_grammar_bitmask import apply_grammar_bitmask_npu
@@ -291,6 +294,8 @@ def register_triton_kernels() -> None:
             **overrides,
             "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p": apply_top_k_top_p,
         }
+    if triton_dispatcher is None:
+        raise ImportError("The installed vLLM version does not support the Triton kernel dispatcher.")
     # Call through the module so tests can monkeypatch the dispatcher hook.
     triton_dispatcher.register_kernels(overrides)
     logger.info(

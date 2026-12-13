@@ -758,6 +758,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
+            assert cache is not None, "hisparse_cache must be initialized when num_decode > 0"
             if vllm_version_is("0.34.0"):
                 source_block_table = cache.source_block_table
                 resolve_residency = cache.swap_in
