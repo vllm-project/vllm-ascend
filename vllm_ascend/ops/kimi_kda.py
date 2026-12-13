@@ -872,6 +872,32 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         *,
         num_accepted_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # A short Kimi verification can follow a longer accepted prefix. On
+        # A3, recurrent_kda can miss an initial slot past the current query
+        # width even though the state table still covers the previous step.
+        # Rebase only the recurrence input. Convolution has already consumed
+        # the original offset, and the output must keep the original slots.
+        if (
+            num_accepted_tokens is not None
+            and state_indices.ndim == 2
+            and state_indices.shape[0] == 1
+            and num_accepted_tokens.numel() == 1
+            and q.shape[0] == 1
+            and 0 < q.shape[1] < state_indices.shape[1]
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            width = state_indices.shape[1]
+            count = num_accepted_tokens.reshape(1)
+            col = (count.to(torch.int64) - 1).clamp(0, width - 1)
+            src = state_indices[0].index_select(0, col)
+            dst = state_indices[:, 0]
+            move = (count > q.shape[1]) & (count <= width) & (src > 0) & (dst > 0)
+            state_copy = self._ascend_kda_state_copy
+            if state_copy is None:
+                raise RuntimeError("Short KDA verification requires an initialized state copy plan")
+            selected = state_copy.gather(recurrent_state, torch.where(move, src, -1), None)
+            state_copy.scatter(recurrent_state, selected, torch.where(move, dst, -1))
+            num_accepted_tokens = torch.where(move, 1, count).view_as(num_accepted_tokens)
         return run_recurrent_kda(
             q,
             k,

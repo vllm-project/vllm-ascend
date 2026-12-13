@@ -1146,3 +1146,38 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
+
+
+@pytest.mark.parametrize("query_len,accepted", [(2, 3), (1, 8), (4, 4), (2, 1), (8, 8), (2, 0), (2, 9)])
+def test_short_kda_reads_previous_committed_slot(monkeypatch, query_len, accepted):
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.gate_lower_bound = None
+    attention.A_log, attention.dt_bias = torch.zeros(1), torch.zeros(128)
+    slots = torch.tensor([[13, 57, 53, 52, 51, 50, 49, 35]], dtype=torch.int32)
+    count = torch.tensor([accepted], dtype=torch.int32)
+    state = torch.arange(60, dtype=torch.float32).reshape(60, 1, 1, 1)
+    expected = state.clone()
+    move = query_len < accepted <= slots.shape[1]
+    if move:
+        expected[13] = expected[slots[0, accepted - 1]]
+
+    def gather(pool, indices, flags):
+        return pool[indices.clamp_min(0).long()].clone()
+
+    def scatter(pool, data, indices):
+        valid = indices >= 0
+        pool[indices[valid].long()] = data[valid]
+
+    attention._ascend_kda_state_copy = SimpleNamespace(gather=gather, scatter=scatter)
+    monkeypatch.setattr(projection_module, "get_ascend_device_type", lambda: projection_module.AscendDeviceType.A3)
+    recurrent = MagicMock()
+    monkeypatch.setattr(projection_module, "run_recurrent_kda", recurrent)
+    q = torch.ones(1, query_len, 1, 128, dtype=torch.bfloat16)
+    starts = torch.tensor([0, query_len], dtype=torch.int32)
+    attention._run_recurrent(q, q, q, q, q[..., 0], state, starts, slots, num_accepted_tokens=count)
+
+    assert recurrent.call_args.args[7] is slots
+    assert recurrent.call_args.kwargs["num_accepted_tokens"].tolist() == [1 if move else accepted]
+    assert count.tolist() == [accepted]
+    assert torch.equal(state, expected)
