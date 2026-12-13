@@ -1,0 +1,7 @@
+pr: 25868
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend, Gloo groups for CPU communication could use the default timeout
+      even when users set `--cpu-distributed-timeout-seconds`. These groups now
+      honor the configured timeout, including longer waits for slow startup.
