@@ -32,7 +32,7 @@ import aiohttp
 import uvicorn
 from aiohttp import ClientResponse
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 ###############################################################################
@@ -469,7 +469,7 @@ class DecodeStreamingResponse(StreamingResponse):
             self.upstream.release()
 
 
-async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> StreamingResponse:
+async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) -> Response:
     try:
         if has_mm_input(req_data):
 
@@ -489,10 +489,8 @@ async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) ->
             upstream = await decode_session.post(
                 f"{d_url}/v1/chat/completions", json=req_data, headers={"x-request-id": req_id}
             )
-            if upstream.status >= 400:
+            if upstream.status >= 500:
                 try:
-                    if upstream.status < 500:
-                        raise HTTPException(status_code=upstream.status, detail=await upstream.text())
                     upstream.raise_for_status()
                 finally:
                     upstream.release()
@@ -501,6 +499,14 @@ async def forward_stream(req_data: dict, req_id: str, p_url: str, d_url: str) ->
         # Resolve upstream status before Starlette sends the SSE headers.
         # Once a decoder accepts, its body belongs to this single request.
         upstream = await non_stream_retry_wrap(open_decode)
+        if upstream.status >= 400:
+            try:
+                headers = {
+                    name: upstream.headers[name] for name in ("Content-Type", "Retry-After") if name in upstream.headers
+                }
+                return Response(content=await upstream.read(), status_code=upstream.status, headers=headers)
+            finally:
+                upstream.release()
         return DecodeStreamingResponse(upstream)
 
     except HTTPException:

@@ -58,7 +58,28 @@ async def test_decode_rejection_before_stream_headers(monkeypatch):
     async with decoder(monkeypatch, serve) as client:
         result = await client.post("/v1/chat/completions", json={"stream": True})
         assert result.status_code == 400
-        assert result.json()["detail"] == "prompt too long"
+        assert result.content == b"prompt too long"
+        assert result.headers["content-type"].startswith("text/plain")
+        assert "retry-after" not in result.headers
+        assert attempts == 1
+
+
+async def test_decode_rate_limit_preserves_error_and_retry_after(monkeypatch):
+    attempts = 0
+    payload = b'{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}'
+
+    async def serve(request):
+        nonlocal attempts
+        attempts += 1
+        return web.Response(status=429, body=payload, content_type="application/json", headers={"Retry-After": "10"})
+
+    async with decoder(monkeypatch, serve) as client:
+        result = await client.post("/v1/chat/completions", json={"stream": True})
+        assert result.status_code == 429
+        assert result.content == payload
+        assert result.json()["error"]["code"] == "rate_limit_exceeded"
+        assert result.headers["content-type"] == "application/json"
+        assert result.headers["retry-after"] == "10"
         assert attempts == 1
 
 
