@@ -870,7 +870,7 @@ def auth_headers(request_id: str) -> dict[str, str]:
 
 def decode_payload(req_data: dict, image_grids: list | None) -> dict:
     """Copy only rewritten messages. Keep raw media for P and recompute."""
-    if not isinstance(image_grids, list) or not image_grids or req_data.get("model") != "qwen3.6-35b":
+    if not isinstance(image_grids, list) or not image_grids:
         return req_data
     parts = [p for m in req_data.get("messages", []) if isinstance(m.get("content"), list) for p in m["content"]]
     if any(p.get("type") not in {"text", "image_url"} for p in parts):
@@ -916,7 +916,7 @@ def build_prefill_request(req_data: dict) -> dict:
         "remote_host": None,
         "remote_port": None,
     }
-    if get_global_args().enable_image_grid_forwarding and req_data.get("model") == "qwen3.6-35b":
+    if get_global_args().enable_image_grid_forwarding:
         payload["kv_transfer_params"]["return_image_grids"] = True
     payload["stream"] = False
     payload["max_tokens"] = 1

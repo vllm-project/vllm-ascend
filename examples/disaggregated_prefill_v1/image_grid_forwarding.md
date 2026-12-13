@@ -12,10 +12,11 @@ original images to decode, even if prefill returns unsolicited grid metadata.
 The grid-specific rejection retry is also inactive in this mode; ordinary
 HTTP error handling and recomputation retain their original behavior.
 
-The current proxy integration targets requests served as `qwen3.6-35b`, using
-the Qwen3-VL image processor. The decode KV consumer must accept
-`image_embeds` with `image_grid_thw` and omitted embedding tensors. Other
-served names use the original payload.
+The proxy does not restrict the model's served name. The image processor and
+decode KV consumer must support `image_embeds` with `image_grid_thw` and omitted
+embedding tensors. This path was validated with Qwen3.6 served as
+`qwen3.6-35b`, using the Qwen3-VL image processor; removing the name restriction
+does not establish compatibility with other model architectures.
 
 ## Deployment
 
@@ -43,7 +44,7 @@ metadata-only input support. All decode backends behind this proxy must support
 that input before enabling the option. The option does not probe backend
 capabilities. Remove it and restart the proxy to restore original-image forwarding.
 
-When enabled for the supported served name, the proxy sets
+When enabled, the proxy sets
 `return_image_grids: true` in the prefill request's
 `kv_transfer_params`. On successful prefill completion, the Mooncake connector
 reads each image's `image_grid_thw` from `request.mm_features` and adds

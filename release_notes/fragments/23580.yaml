@@ -2,13 +2,13 @@ pr: 23580
 entries:
   - category: performance
     text: >-
-      Added optional image-grid forwarding for Qwen3.6 requests served as
-      qwen3.6-35b through the PD example proxy with
+      Added optional image-grid forwarding through the PD example proxy with
       --enable-image-grid-forwarding, avoiding repeated image decoding
       and pixel preprocessing on decode. This uses Mooncake Connector metadata
       from prefill and requires a compatible metadata-capable KV consumer. Requests
       with unavailable or invalid grid metadata continue using original images.
       The option is disabled by default; without it, requests retain the
-      original-image flow.
+      original-image flow. Forwarding is not restricted by the model's served
+      name; the image processor must support the image_grid_thw metadata format.
     model: qwen3.6
     hardware: [A5]
