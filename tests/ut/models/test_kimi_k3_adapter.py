@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -11,6 +12,7 @@ from torch import nn
 from vllm.config import CUDAGraphMode
 
 import vllm_ascend.attention.mla_v1 as mla_v1
+from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.models import quarot_utils
@@ -1039,3 +1041,47 @@ def test_kimi_mla_attention_kv_cache_is_assignable():
     attn.kv_cache = replacement
 
     assert inner.kv_cache is replacement
+
+
+@pytest.mark.parametrize("factor,with_adapter", [(32, True), (1, True), (32, False)])
+def test_kimi_yarn_updates_a3_mla_scale(monkeypatch, factor, with_adapter):
+    base = 192**-0.5
+    original = A3MLAAdapter(A3MLAConfig(num_heads=8, softmax_scale=base), MagicMock(), MagicMock())
+    impl = SimpleNamespace(scale=base)
+    if with_adapter:
+        impl.a3_mla_adapter = original
+
+    def init_upstream(self, **kwargs):
+        nn.Module.__init__(self)
+        self.scaling = base
+        self.mla_attn = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl))
+
+    monkeypatch.setattr(kimi_k3.UpstreamKimiMLAAttention, "__init__", init_upstream)
+    monkeypatch.setattr(kimi_k3, "get_rope", MagicMock())
+    layer = kimi_k3.AscendKimiMLAAttention(
+        config=SimpleNamespace(
+            rope_parameters={"rope_type": "yarn", "factor": factor, "mscale_all_dim": 1.0},
+            max_position_embeddings=131072,
+        ),
+        hidden_size=1024,
+        num_heads=8,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        q_lora_rank=512,
+        kv_lora_rank=512,
+        use_output_gate=False,
+        use_rope=True,
+    )
+    expected = base * (1 + 0.1 * math.log(factor)) ** 2
+    assert layer._attention_layer.scale == pytest.approx(expected)
+    assert impl.scale == pytest.approx(expected)
+    if with_adapter:
+        adapter = impl.a3_mla_adapter
+        assert adapter.config.softmax_scale == impl.scale
+        assert original.config.softmax_scale == base
+        assert adapter.attention_op is original.attention_op
+        assert adapter.metadata_op is original.metadata_op
+        assert (adapter is original) == (factor == 1)
+    else:
+        assert not hasattr(impl, "a3_mla_adapter")
