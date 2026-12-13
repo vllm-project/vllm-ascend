@@ -16,7 +16,7 @@ def gather_logprobs(
 ) -> LogprobsTensors:
     token_ids_i64 = token_ids.to(torch.int64).view(-1, 1)
     token_logprobs = logprobs.gather(-1, token_ids_i64)
-    token_ranks = (logprobs > token_logprobs).sum(dim=-1).to(torch.int32)
+    token_ranks = (logprobs >= token_logprobs).sum(dim=-1).to(torch.int32)
     if num_logprobs > 0:
         topk_logprobs, topk_indices = torch.topk(logprobs, num_logprobs, dim=-1)
         indices = torch.cat((token_ids_i64.to(torch.int32), topk_indices.to(torch.int32)), dim=1)
