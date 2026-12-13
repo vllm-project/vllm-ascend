@@ -17,6 +17,8 @@ from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack
     [
         (1, 1, 2048, 2048, torch.bfloat16, 0, False),
         (3, 17, 31, 33, torch.float32, None, False),
+        (16, 8, 2048, 2048, torch.bfloat16, 0, True),
+        (16, 8, 2048, 2048, torch.float32, 8, False),
         (16, 48, 2048, 2048, torch.float32, 15, False),
         (17, 49, 2048, 2048, torch.bfloat16, 16, False),
         (8, 65, 2048, 2051, torch.float32, None, False),
@@ -292,3 +294,25 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         check(topk)
     finally:
         graph.reset()
+
+
+def test_owner_prefix_crosses_partial_and_full_tiles():
+    """Exercise zero, partial and all-better peer tiles, including the final tile."""
+    torch.npu.set_device(0)
+    world, rows, topk, interleave = 16, 8, 2048, 768
+    shape = (world, rows, topk)
+    ids = torch.full(shape, -1, dtype=torch.int32)
+    scores = torch.full(shape, -torch.inf, dtype=torch.float32)
+    local = torch.arange(topk, dtype=torch.int32)
+    owner, peer = 15, 0
+    ids[owner] = local_to_global(local, world, owner, interleave)
+    scores[owner].fill_(1.0)
+    ids[peer] = local_to_global(local, world, peer, interleave)
+    ahead = torch.tensor([0, 1, 127, 128, 129, 1920, 2047, 2048])
+    scores[peer] = torch.where(local < ahead[:, None], 2.0, 0.0)
+    packed = torch.stack((ids, scores.view(torch.int32)), dim=-1).reshape(world * rows, topk, 2).npu()
+    actual = merge_packed_candidates(
+        packed, rows, world, topk, local_rank=owner, interleave=interleave, presorted=True, owner_sharded=True
+    )
+    expected = torch.where(local < topk - ahead[:, None], local, -1)
+    assert torch.equal(actual.cpu()[:, 0], expected)

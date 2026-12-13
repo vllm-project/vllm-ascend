@@ -5,6 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.sparse_index_remap import _sort
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -264,7 +265,7 @@ def _merge_owner_prefix(
         peer_id = tl.load(packed + (peer_rank * ROWS + row) * K * 2, head_mask, -1).to(tl.float32)
         peer_score = tl.load(packed + (peer_rank * ROWS + row) * K * 2 + 1, head_mask, 0).to(tl.float32, bitcast=True)
         peer_valid = (peer_id >= 0) & (tl.abs(peer_score) < float("inf"))
-        if WORLD <= 24:
+        if WORLD <= 24 and not (WORLD == 16 and TILE == 128 and INTERLEAVE == 768):
             # A sorted peer with an invalid head has no valid candidates.
             # Bits 0 through 23 sum to at most 2**24 - 1, so FP32 is exact.
             # Bit 24 plus bit 0 would round, so larger groups scan all peers.
@@ -281,31 +282,57 @@ def _merge_owner_prefix(
         pivot = tl.where(skewed, 0, tl.minimum(tl.full((), K // WORLD, tl.int32), upper - 1))
         # Three interpolation probes are followed by enough bisections for
         # every possible boundary. Estimates affect work only, never selection.
+        if WORLD == 16 and TILE == 128 and INTERLEAVE == 768:
+            # Each tile of a sorted peer has exactly one ordered upper endpoint.
+            end_col = (tl.arange(0, K // TILE) + 1) * TILE - 1
+            peer_base = (ranks * ROWS + row) * (2 * K)
+            endpoints = packed + peer_base[:, None] + end_col[None, :] * 2
+            end_ids = tl.load(endpoints).to(tl.float32)
+            end_scores = tl.load(endpoints + 1).to(tl.float32, bitcast=True)
+            end_valid = (end_ids >= 0) & (tl.abs(end_scores) < float("inf"))
         iteration = tl.full((), 0, tl.int32)
         while (lower < upper) & (iteration < LOG_BLOCK + 4):
             pivot_id = tl.load(own + pivot * 2).to(tl.float32)
             pivot_score = tl.load(own + pivot * 2 + 1).to(tl.float32, bitcast=True)
             pivot_valid = (pivot_id >= 0) & (tl.abs(pivot_score) < float("inf"))
-            count = pivot.to(tl.float32)
-            for rank in range(WORLD):
-                visit_peer = rank != OWNER
-                if WORLD <= 24:
-                    visit_peer = (active_peers & (1 << rank)) != 0
-                if visit_peer:
-                    start = tl.full((), 0, tl.int32)
-                    amount = tl.full((), TILE, tl.float32)
-                    # Sorted peers cannot have a better candidate after
-                    # the first tile containing any non-better candidate.
-                    while (start < K) & (amount == TILE):
-                        pair = tl.load(packed + (rank * ROWS + row) * K * 2 + start * 2 + lanes)
-                        raw_ids, bits = tl.split(tl.reshape(pair, (TILE, 2)))
-                        ids = raw_ids.to(tl.float32)
-                        scores = bits.to(tl.float32, bitcast=True)
-                        valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
-                        better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
-                        amount = tl.sum(better.to(tl.float32), 0)
-                        count += amount
-                        start += TILE
+            if WORLD == 16 and TILE == 128 and INTERLEAVE == 768:
+                # A full tile is better iff its last candidate precedes the pivot.
+                ahead = end_valid & ((end_scores > pivot_score) | ((end_scores == pivot_score) & (end_ids < pivot_id)))
+                n_full = tl.sum(ahead.to(tl.float32), 1).to(tl.int32)
+                offset = n_full * TILE
+                # A completely better peer needs no residual tile. Clamp the
+                # address even for the lanes masked out in the final reduction.
+                ptrs = packed + (peer_base + 2 * tl.minimum(offset, K - TILE))[:, None] + lanes[None, :]
+                pair = tl.load(ptrs)
+                raw_ids, bits = tl.split(tl.reshape(pair, (WORLD, TILE, 2)))
+                ids = raw_ids.to(tl.float32)
+                scores = bits.to(tl.float32, bitcast=True)
+                valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
+                residual = tl.sum(better.to(tl.float32), 1)
+                per_peer = offset.to(tl.float32) + tl.where(offset < K, residual, 0.0)
+                count = pivot.to(tl.float32) + tl.sum(tl.where(ranks == OWNER, 0.0, per_peer), 0)
+            else:
+                count = pivot.to(tl.float32)
+                for rank in range(WORLD):
+                    visit_peer = rank != OWNER
+                    if WORLD <= 24:
+                        visit_peer = (active_peers & (1 << rank)) != 0
+                    if visit_peer:
+                        start = tl.full((), 0, tl.int32)
+                        amount = tl.full((), TILE, tl.float32)
+                        # Sorted peers cannot have a better candidate after
+                        # the first tile containing any non-better candidate.
+                        while (start < K) & (amount == TILE):
+                            pair = tl.load(packed + (rank * ROWS + row) * K * 2 + start * 2 + lanes)
+                            raw_ids, bits = tl.split(tl.reshape(pair, (TILE, 2)))
+                            ids = raw_ids.to(tl.float32)
+                            scores = bits.to(tl.float32, bitcast=True)
+                            valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
+                            better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
+                            amount = tl.sum(better.to(tl.float32), 0)
+                            count += amount
+                            start += TILE
             selected = pivot_valid & (count < K)
             # Let S be the number of better peer entries. Monotonicity
             # makes K-S an upper bound after a selected pivot, or a lower
@@ -645,6 +672,15 @@ def merge_packed_candidates(
             and local_k == topk
         ):
             tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
+            # Restrict endpoint counting to the measured A3 decode layout.
+            # Other owner merges retain their current tile size and traversal.
+            if (
+                world_size == 16
+                and rows == 8
+                and interleave == 768
+                and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            ):
+                tile = 128
             _merge_owner_prefix[(programs,)](
                 packed,
                 output,
