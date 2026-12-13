@@ -10,11 +10,9 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
-from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import (
-    draft_paged_c8_attention,
-    merge_paged_c8_partitions,
-    prepare_paged_c8_metadata,
-)
+from vllm_ascend.ops.triton.hy_v4_flash.draft_paged_c8_attention import draft_paged_c8_attention
+from vllm_ascend.ops.triton.hy_v4_flash.merge_paged_c8_partitions import merge_paged_c8_partitions
+from vllm_ascend.ops.triton.hy_v4_flash.prepare_paged_c8_metadata import prepare_paged_c8_metadata
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(

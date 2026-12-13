@@ -25,21 +25,17 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
-    ATTENTION_BATCH_CHUNK,
-    FP8,
-    cache_slots,
-    dequantize_c8_rows,
-    draft_add_rms_norm,
-    draft_c8_attention,
-    draft_swiglu_quant,
-    dual_rms_concat,
-    gated_residual,
-    gather_paged_field,
-    head_bmm,
-    mla_attention_probs,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import draft_paged_c8_attention
+from vllm_ascend.ops.triton.hy_v4_flash.cache_slots import cache_slots
+from vllm_ascend.ops.triton.hy_v4_flash.dequantize_c8_rows import dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.draft_c8_attention import FP8, draft_c8_attention
+from vllm_ascend.ops.triton.hy_v4_flash.draft_paged_c8_attention import ATTENTION_BATCH_CHUNK, draft_paged_c8_attention
+from vllm_ascend.ops.triton.hy_v4_flash.draft_swiglu_quant import draft_swiglu_quant
+from vllm_ascend.ops.triton.hy_v4_flash.dual_rms_concat import dual_rms_concat
+from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
+from vllm_ascend.ops.triton.hy_v4_flash.head_bmm import head_bmm
+from vllm_ascend.ops.triton.hy_v4_flash.mla_attention_probs import mla_attention_probs
+from vllm_ascend.ops.triton.hy_v4_flash.rounded_add_rms_norm import draft_add_rms_norm
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 

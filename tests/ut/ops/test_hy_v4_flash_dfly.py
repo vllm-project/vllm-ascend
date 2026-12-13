@@ -9,7 +9,10 @@ from unittest.mock import patch
 import torch
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash import dfly
+from vllm_ascend.ops.triton.hy_v4_flash import draft_c8_attention as attention_ops
+from vllm_ascend.ops.triton.hy_v4_flash.head_bmm import head_bmm
+from vllm_ascend.ops.triton.hy_v4_flash.mla_attention_probs import mla_attention_probs
+from vllm_ascend.ops.triton.hy_v4_flash.rounded_add_rms_norm import draft_add_rms_norm
 
 
 class TestDFlyHostOps(unittest.TestCase):
@@ -21,7 +24,7 @@ class TestDFlyHostOps(unittest.TestCase):
                 norm = torch.nn.RMSNorm(16, eps=1e-6, dtype=dtype)
                 before = hidden.clone(), residual.clone()
                 expected = (hidden.float() + residual.float()).to(dtype)
-                normalized, updated = dfly.draft_add_rms_norm(hidden, residual, norm)
+                normalized, updated = draft_add_rms_norm(hidden, residual, norm)
                 torch.testing.assert_close(updated, expected, rtol=0, atol=0)
                 torch.testing.assert_close(normalized, norm(expected))
                 self.assertNotEqual(updated.data_ptr(), hidden.data_ptr())
@@ -33,14 +36,14 @@ class TestDFlyHostOps(unittest.TestCase):
         tokens = torch.randn(7, 3, 16)[..., ::2]
         weight = torch.randn(3, 8, 5)
         expected = torch.stack([tokens[:, head] @ weight[head] for head in range(3)], dim=1)
-        torch.testing.assert_close(dfly.head_bmm(tokens, weight), expected)
+        torch.testing.assert_close(head_bmm(tokens, weight), expected)
 
     def test_attention_mask_and_sink_include_empty_requests(self):
         torch.manual_seed(1024)
         query, latent = torch.randn(3, 2, 4), torch.randn(3, 5, 4)
         selected = torch.tensor([[0, -1, 2, -1, 4], [-1] * 5, [0, 1, 2, 3, 4]])
         sink = torch.tensor([-2.0, 2.0])
-        actual = dfly.mla_attention_probs(query, latent, selected, sink, 0.5)
+        actual = mla_attention_probs(query, latent, selected, sink, 0.5)
         for request in range(3):
             valid = selected[request] >= 0
             logits = query[request] @ latent[request, valid].T * 0.5
@@ -49,7 +52,7 @@ class TestDFlyHostOps(unittest.TestCase):
             self.assertTrue(actual[request, :, ~valid].eq(0).all())
         # Masked cache bytes cannot affect attention, including the empty row.
         changed = latent.masked_fill((selected < 0)[..., None], 1000)
-        torch.testing.assert_close(dfly.mla_attention_probs(query, changed, selected, sink, 0.5), actual)
+        torch.testing.assert_close(mla_attention_probs(query, changed, selected, sink, 0.5), actual)
 
     def test_gathered_c8_layouts_keep_padding_and_inactive_queries(self):
         batch, queries, candidates = 2, 3, 7
@@ -86,11 +89,13 @@ class TestDFlyHostOps(unittest.TestCase):
                 # padding, page tables, layout conversion and masking run on CPU.
                 host_triton = SimpleNamespace(cdiv=lambda size, block: (size + block - 1) // block)
                 with (
-                    patch.object(dfly, "triton", host_triton),
-                    patch.object(dfly, "compact_draft_c8_rows", return_value=(rows, indices, lengths, active)),
-                    patch.object(dfly, "c8_sparse_attention", side_effect=attend),
+                    patch.object(attention_ops, "triton", host_triton),
+                    patch.object(attention_ops, "compact_draft_c8_rows", return_value=(rows, indices, lengths, active)),
+                    patch.object(attention_ops, "c8_sparse_attention", side_effect=attend),
                 ):
-                    actual = dfly.draft_c8_attention(query, rows, selected, torch.zeros(1), 0.5, block_size=block_size)
+                    actual = attention_ops.draft_c8_attention(
+                        query, rows, selected, torch.zeros(1), 0.5, block_size=block_size
+                    )
                 torch.testing.assert_close(actual, query.masked_fill(~active[:, None, None], 0), rtol=0, atol=0)
                 torch.testing.assert_close(rows, original, rtol=0, atol=0)
 

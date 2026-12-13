@@ -112,25 +112,6 @@ def make_speculator(capacity=3):
     return spec
 
 
-@pytest.mark.parametrize("table_field", ["block_table", "block_table_tensor"])
-def test_query_state_accepts_target_and_common_attention_metadata(table_field):
-    spec = make_speculator()
-    spec.active_requests[:2] = True
-    spec.source_rows[:2] = torch.tensor([1, 0])
-    spec.anchors[:2] = torch.tensor([8, 4])
-    table = torch.arange(48, dtype=torch.int32).view(3, 16)
-    desc = BatchExecutionDescriptor(num_tokens=18, num_reqs=3, cg_mode=CUDAGraphMode.FULL)
-    metadata = {"target.0": SimpleNamespace(**{table_field: table})}
-    actual = spec._build_attention_state(desc.num_tokens, 2, metadata)["draft.0"]
-    torch.testing.assert_close(actual.block_table[:2], table[:2])
-    assert actual.block_table[2].eq(0).all()
-    expected = dfly_speculator.build_reuse_indices(
-        spec.index_layers[0].topk_snapshot[spec.source_rows[:2]], spec.anchors[:2], 6, 2, spec.active_requests[:2]
-    )
-    torch.testing.assert_close(actual.indices[:2], expected)
-    assert actual.indices[2].eq(-1).all()
-
-
 def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch):
     target = make_speculator()
     draft_model_config = SimpleNamespace(name="draft")
@@ -235,14 +216,34 @@ def target_inputs(spec, batch):
     )
 
 
-def test_c8_metadata_buffers_survive_batch_shrink_and_keep_padding_invalid():
+def run_propose(spec, batch, **options):
+    inputs = dict.fromkeys(
+        (
+            "attn_metadata",
+            "slot_mappings",
+            "last_hidden_states",
+            "aux_hidden_states",
+            "num_sampled",
+            "num_rejected",
+            "last_sampled",
+            "next_prefill_tokens",
+            "temperature",
+            "seeds",
+        )
+    )
+    inputs.update(options)
+    return spec.propose(batch, **inputs)
+
+
+@pytest.mark.parametrize("table_field", ["block_table", "block_table_tensor"])
+def test_c8_metadata_buffers_survive_batch_shrink_and_keep_padding_invalid(table_field):
     spec = make_speculator(4)
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 24, 4)
     captured = spec._build_attention_state(desc.num_tokens, 0, None)["draft.0"]
     pointers = (captured.block_table.data_ptr(), captured.indices.data_ptr(), captured.query_positions.data_ptr())
     for batch, page in [(4, 7), (1, 11), (3, 19)]:
         inputs = target_inputs(spec, batch)
-        target = {"target.0": SimpleNamespace(block_table=torch.full((batch, 16), page, dtype=torch.int32))}
+        target = {"target.0": SimpleNamespace(**{table_field: torch.full((batch, 16), page, dtype=torch.int32)})}
         spec._target_metadata = target
         spec._prepare_query(inputs, batch, 4)
         current = spec._build_attention_state(desc.num_tokens, batch, target)["draft.0"]
@@ -355,18 +356,16 @@ def test_propose_prepares_current_inputs_before_execution(monkeypatch, fullgraph
             dispatch=lambda *args, **kwargs: desc,
             run_fullgraph=lambda desc: check(desc.num_tokens, metadata, None, desc.cg_mode),
         )
-    spec.propose(
+    run_propose(
+        spec,
         batch,
-        target,
-        None,
-        inputs.last_hidden_states,
-        None,
-        inputs.num_sampled,
-        inputs.num_rejected,
-        inputs.last_sampled,
-        None,
-        spec.temperature,
-        spec.seeds,
+        attn_metadata=target,
+        last_hidden_states=inputs.last_hidden_states,
+        num_sampled=inputs.num_sampled,
+        num_rejected=inputs.num_rejected,
+        last_sampled=inputs.last_sampled,
+        temperature=spec.temperature,
+        seeds=spec.seeds,
     )
     assert seen == [CUDAGraphMode.FULL if fullgraph else CUDAGraphMode.NONE]
 
@@ -397,27 +396,14 @@ def test_query_model_installs_and_clears_context_on_failure(monkeypatch):
 def test_propose_rejects_query_block_beyond_capacity():
     spec = make_speculator()
     with pytest.raises(ValueError, match="exceeds"):
-        spec.propose(SimpleNamespace(num_reqs=4), None, None, None, None, None, None, None, None, None, None)
+        run_propose(spec, SimpleNamespace(num_reqs=4))
 
 
 @pytest.mark.parametrize("batch,num_speculative_tokens", [(0, None), (2, 0)])
 def test_empty_or_disabled_drafting_does_not_read_inputs(batch, num_speculative_tokens):
     spec = make_speculator()
     spec.draft_tokens.fill_(42)
-    result = spec.propose(
-        SimpleNamespace(num_reqs=batch),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        num_speculative_tokens=num_speculative_tokens,
-    )
+    result = run_propose(spec, SimpleNamespace(num_reqs=batch), num_speculative_tokens=num_speculative_tokens)
     assert result.shape == (batch, 5)
     assert result.eq(-1).all()
 
@@ -433,21 +419,7 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding(sync_vocab, b
     observed = []
     spec.target.embed_input_ids = lambda ids: torch.zeros(ids.numel(), spec.hidden_size)
     spec.model.forward = lambda embeddings, positions: observed.append(positions.shape)
-    result = spec.propose(
-        SimpleNamespace(num_reqs=batch),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        dummy_run=True,
-        is_profile=True,
-    )
+    result = run_propose(spec, SimpleNamespace(num_reqs=batch), dummy_run=True, is_profile=True)
     expected_batch = spec.query_capacity if sync_vocab else batch
     assert observed == ([torch.Size([3, expected_batch * 6])] if expected_batch else [])
     assert result.eq(-1).all()
@@ -463,18 +435,11 @@ def test_idle_vocab_replica_uses_the_same_draft_bucket_and_masks_output(mode):
     desc = BatchExecutionDescriptor(mode, 24, 4)
     spec.cudagraph_manager.dispatch.return_value = desc
 
-    result = spec.propose(
-        input_batch=SimpleNamespace(num_reqs=1),
+    result = run_propose(
+        spec,
+        SimpleNamespace(num_reqs=1),
         attn_metadata={},
         slot_mappings={},
-        last_hidden_states=None,
-        aux_hidden_states=None,
-        num_sampled=None,
-        num_rejected=None,
-        last_sampled=None,
-        next_prefill_tokens=None,
-        temperature=None,
-        seeds=None,
         dp_sync_state=SimpleNamespace(num_reqs=4, skip_drafts=False),
         dummy_run=True,
         num_speculative_tokens=0,

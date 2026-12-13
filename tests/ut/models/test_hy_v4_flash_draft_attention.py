@@ -9,7 +9,7 @@ import torch
 
 from vllm_ascend.models.hy_v4_flash import dfly
 from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention, target_attention_layers
-from vllm_ascend.ops.triton.hy_v4_flash.dfly import dequantize_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.dequantize_c8_rows import dequantize_c8_rows
 
 
 @pytest.mark.parametrize("batch", [1, 10, 16, 32])
