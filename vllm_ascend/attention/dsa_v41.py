@@ -1377,7 +1377,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
-        in_graph_native = self._device_metadata_in_graph and not self._uses_a5_packed_cache
+        in_graph_native = not self._uses_a5_packed_cache and self._device_metadata_in_graph
         compressed = req.cache_kind in {"long_kv", "index_k"}
         if req.is_compressor_state:
             # State writes use ring ownership metadata; this buffer stays PAD.
