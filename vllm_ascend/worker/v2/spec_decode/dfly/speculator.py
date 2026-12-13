@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
 
@@ -223,18 +224,36 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     def _query_attention_state(self, desc, seq_lens_cpu_upper_bound):
         return self.reuse.metadata, None
 
-    def _run_query_model(self, count, metadata, slots, cg_mode):
-        saved_pad_size = getattr(self, "_lmhead_pad_size", None)
+    @contextmanager
+    def _proposal_context(self, num_reqs, target_metadata, *, eager):
+        previous = self._real_num_reqs, self.cudagraph_manager
+        self._real_num_reqs = num_reqs
+        if eager:
+            self.cudagraph_manager = None
+        try:
+            with self.reuse.use_target_metadata(target_metadata):
+                yield
+        finally:
+            self._real_num_reqs, self.cudagraph_manager = previous
+
+    @contextmanager
+    def _query_context(self, count, metadata):
+        previous_pad = getattr(self, "_lmhead_pad_size", None)
+        contexts = [(layer.self_attn, layer.self_attn.context) for layer in self.model.layers]
         self._lmhead_pad_size = count // self.num_query_per_req
         try:
-            for layer in self.model.layers:
-                layer.self_attn.context = metadata[layer.self_attn.layer_name]
-            # C8 metadata belongs to these layers, not the generic backend.
-            super()._run_query_model(count, None, None, cg_mode)
+            for attention, _ in contexts:
+                attention.context = metadata[attention.layer_name]
+            yield
         finally:
-            self._lmhead_pad_size = saved_pad_size
-            for layer in self.model.layers:
-                layer.self_attn.context = None
+            self._lmhead_pad_size = previous_pad
+            for attention, previous in contexts:
+                attention.context = previous
+
+    def _run_query_model(self, count, metadata, slots, cg_mode):
+        with self._query_context(count, metadata):
+            # The per-layer adapter consumes metadata through its context.
+            super()._run_query_model(count, None, None, cg_mode)
 
     def _sample_step(self, step, hidden):
         batch = hidden.shape[0]
@@ -290,9 +309,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             self.model(self.target.embed_input_ids(positions[0] if positions.ndim == 2 else positions), positions)
             return result.fill_(-1)
 
-        self._real_num_reqs = participation.local_num_reqs
-        manager = self.cudagraph_manager
-        try:
+        with self._proposal_context(
+            participation.local_num_reqs,
+            attn_metadata,
+            eager=self._requires_dp_vocab_sync() and dp_sync_state is None,
+        ):
             if self._requires_dp_vocab_sync():
                 # Only DFly's query-input representation is local. Participation
                 # and the shared execution bound are decided by the mixin.
@@ -321,31 +342,25 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 num_sampled, num_rejected, last_sampled = inputs.num_sampled, inputs.num_rejected, inputs.last_sampled
                 last_hidden_states, temperature, seeds = inputs.last_hidden_states, inputs.temperature, inputs.seeds
                 dummy_run, num_speculative_tokens = False, None
-                if dp_sync_state is None:
-                    self.cudagraph_manager = None
-            with self.reuse.use_target_metadata(attn_metadata):
-                super().propose(
-                    input_batch,
-                    attn_metadata,
-                    slot_mappings,
-                    last_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
-                    last_sampled,
-                    next_prefill_tokens,
-                    temperature,
-                    seeds,
-                    dp_sync_state=dp_sync_state,
-                    dummy_run=dummy_run,
-                    skip_attn_for_dummy_run=False,
-                    mm_inputs=mm_inputs,
-                    is_profile=is_profile,
-                    num_speculative_tokens=num_speculative_tokens,
-                )
+            super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=False,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
             if not participation.local_num_reqs:
                 result.fill_(-1)
             return result
-        finally:
-            self.cudagraph_manager = manager
-            self._real_num_reqs = None

@@ -327,6 +327,9 @@ def test_propose_refreshes_captured_inputs_before_replay():
 
 def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
     spec = make_speculator()
+    prior_context = object()
+    spec.model.layers[0].self_attn.context = prior_context
+    spec._real_num_reqs, spec._lmhead_pad_size = 3, 17
     inputs = target_inputs(spec, 1)
     target = {"target.0": SimpleNamespace(block_table=torch.ones(1, 16, dtype=torch.int32))}
     batch = SimpleNamespace(
@@ -344,6 +347,7 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
 
     def fail(**kwargs):
         assert spec.model.layers[0].self_attn.context is spec.reuse.metadata["draft.0"]
+        assert spec._real_num_reqs == 1 and spec._lmhead_pad_size == 1
         raise RuntimeError("query failed")
 
     monkeypatch.setattr(upstream_dfly, "set_forward_context", context)
@@ -360,9 +364,9 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
             temperature=spec.temperature,
             seeds=spec.seeds,
         )
-    assert spec.model.layers[0].self_attn.context is None
-    assert spec.reuse.target_metadata is None and spec._real_num_reqs is None
-    assert spec.cudagraph_manager is None and spec._lmhead_pad_size is None
+    assert spec.model.layers[0].self_attn.context is prior_context
+    assert spec.reuse.target_metadata is None and spec._real_num_reqs == 3
+    assert spec.cudagraph_manager is None and spec._lmhead_pad_size == 17
 
 
 def test_memory_profile_keeps_mrope_shape_before_attention_binding():
