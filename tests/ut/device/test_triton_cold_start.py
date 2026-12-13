@@ -110,78 +110,50 @@ def make_native_model():
     return NativeModel
 
 
-@pytest.mark.parametrize("blocked_first", [False, True])
-def test_cold_model_config_keeps_native_choice_in_mixed_list(monkeypatch, tmp_path, cold_registry, blocked_first):
+@pytest.mark.parametrize("selection", ["native-first", "triton-first", "native-override"])
+def test_cold_model_config_selects_native_through_worker_loading(monkeypatch, tmp_path, cold_registry, selection):
     from vllm.model_executor.model_loader.utils import _get_model_architecture
 
     from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
 
     NativeModel = make_native_model()
 
-    # Real vLLM metadata, with a CPU-only model standing in for the native module.
     info = cold_registry._ModelInfo.from_model_cls(NativeModel)
-    assert info.is_text_generation_model
     native_entry = cold_registry.ModelRegistry.models["Qwen2ForCausalLM"]
-    entries = []
-
-    def inspect_native(entry):
-        assert entry is native_entry, "Triton-only candidate reached its module inspector"
-        entries.append(entry)
-        return info
-
-    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "inspect_model_cls", inspect_native)
-    architectures = ["Qwen2ForCausalLM", "Qwen4ExpForCausalLM"]
-    if blocked_first:
-        architectures.reverse()
-    config = make_model_config(tmp_path, architectures)
-
-    assert config.architecture == "Qwen2ForCausalLM"
-    assert entries
-    # The late platform check must validate the selected architecture, even
-    # though both candidates remain in the HF configuration.
-    validate_model_triton_compatibility(config)
-
-    loaded = []
-
-    def load_native(entry):
-        assert entry is native_entry, "Triton-only candidate reached its module loader"
-        loaded.append(entry)
-        return NativeModel
-
-    monkeypatch.setattr(cold_registry._LazyRegisteredModel, "load_model_cls", load_native)
-    assert _get_model_architecture(config) == (NativeModel, "Qwen2ForCausalLM")
-    assert loaded == [native_entry]
-
-
-def test_cold_native_override_through_worker_loading(monkeypatch, tmp_path, cold_registry):
-    from vllm.model_executor.model_loader.utils import _get_model_architecture
-
-    from vllm_ascend.device.triton_gate import validate_model_triton_compatibility
-
-    NativeModel = make_native_model()
-    info = cold_registry._ModelInfo.from_model_cls(NativeModel)
-    inspected, loaded = [], []
     target_module = "test_native_override_" + tmp_path.name.replace("-", "_")
+    inspected, loaded = [], []
+
+    def check_entry(entry):
+        if selection == "native-override":
+            assert (entry.module_name, entry.class_name) == (target_module, "NativeModel")
+        else:
+            assert entry is native_entry, "Triton-only candidate reached its module hook"
 
     def inspect_native(entry):
-        assert (entry.module_name, entry.class_name) == (target_module, "NativeModel")
+        check_entry(entry)
         inspected.append(entry)
         return info
 
     def load_native(entry):
-        assert (entry.module_name, entry.class_name) == (target_module, "NativeModel")
+        check_entry(entry)
         loaded.append(entry)
         return NativeModel
 
     monkeypatch.setattr(cold_registry._LazyRegisteredModel, "inspect_model_cls", inspect_native)
     monkeypatch.setattr(cold_registry._LazyRegisteredModel, "load_model_cls", load_native)
-    config = make_model_config(
-        tmp_path,
-        ["Qwen4ExpForCausalLM"],
-        model_class_overrides={"Qwen4ExpForCausalLM": f"{target_module}:NativeModel"},
-    )
-    assert config.architecture == "Qwen4ExpForCausalLM"
+    architectures = ["Qwen2ForCausalLM", "Qwen4ExpForCausalLM"]
+    overrides = {}
+    if selection == "triton-first":
+        architectures.reverse()
+    elif selection == "native-override":
+        architectures = ["Qwen4ExpForCausalLM"]
+        overrides = {architectures[0]: f"{target_module}:NativeModel"}
+    config = make_model_config(tmp_path, architectures, model_class_overrides=overrides)
+
+    selected = "Qwen4ExpForCausalLM" if overrides else "Qwen2ForCausalLM"
+    assert config.architecture == selected
+    # Validate the selection without changing the original HF candidate list.
     validate_model_triton_compatibility(config)
-    assert _get_model_architecture(config) == (NativeModel, "Qwen4ExpForCausalLM")
+    assert _get_model_architecture(config) == (NativeModel, selected)
     assert inspected
-    assert loaded == [config.registry.models["Qwen4ExpForCausalLM"]]
+    assert loaded == [config.registry.models[selected]]
