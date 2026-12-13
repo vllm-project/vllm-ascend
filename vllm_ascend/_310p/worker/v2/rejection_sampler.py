@@ -14,7 +14,6 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
-from vllm_ascend._310p.worker.v2.sample.logprob import gather_logprobs
 from vllm_ascend._310p.worker.v2.sample.rejection_greedy import (
     rejection_greedy_sample_pytorch,
     rejection_greedy_sample_spec_len_1_pytorch,
@@ -126,9 +125,10 @@ class RejectionSampler310V2(RejectionSampler):
         rows = torch.tensor(row_indices, device=logits.device, dtype=torch.int64)
         tokens = torch.tensor(token_ids, device=logits.device, dtype=torch.int32)
         raw = torch.log_softmax(logits.index_select(0, rows), dim=-1, dtype=torch.float32)
-        return gather_logprobs(raw, max_num_logprobs, tokens)._replace(
-            cu_num_generated_tokens=cu_num_generated_tokens,
+        result = self.sampler._gather_logprobs(
+            raw, max_num_logprobs, tokens, idx_mapping_np[:num_reqs], cu_num_generated_tokens=cu_num_generated_tokens
         )
+        return result._replace(cu_num_generated_tokens=cu_num_generated_tokens)
 
     def __call__(
         self,

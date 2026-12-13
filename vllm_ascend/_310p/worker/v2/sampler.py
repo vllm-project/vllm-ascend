@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.sampling_params import _MAX_TEMP, SamplingParams
+from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -129,6 +130,8 @@ class Ascend310PSampler:
         self._use_bad_words = np.zeros(max_num_reqs, dtype=bool)
         self._bad_words_token_ids: dict[int, list[list[int]]] = {}
         self._num_logprobs = np.full(max_num_reqs, fill_value=_NO_LOGPROBS, dtype=np.int32)
+        self._logprob_token_ids: dict[int, list[int]] = {}
+        self._staged_logprob_ids: torch.Tensor | None = None
         self._seeds_set = np.zeros(max_num_reqs, dtype=bool)
         # Source generators keyed by req_idx (request-owned device RNG).
         self._source_generators: dict[int, torch.Generator] = {}
@@ -208,7 +211,13 @@ class Ascend310PSampler:
             self._bad_words_token_ids.pop(req_idx, None)
             self._use_bad_words[req_idx] = False
 
-        logprobs = sampling_params.logprobs
+        if sampling_params.logprob_token_ids:
+            self._logprob_token_ids[req_idx] = list(sampling_params.logprob_token_ids)
+            # Custom IDs replace top-k. Still request the sampled token and its rank.
+            logprobs = 0
+        else:
+            self._logprob_token_ids.pop(req_idx, None)
+            logprobs = sampling_params.logprobs
         self._num_logprobs[req_idx] = _NO_LOGPROBS if logprobs is None else int(logprobs)
 
         seed = getattr(sampling_params, "seed", None)
@@ -249,6 +258,14 @@ class Ascend310PSampler:
         self.sampling_states.top_k.gpu.copy_(self.top_k_cpu, non_blocking=True)
         self.sampling_states.top_p.gpu.copy_(self.top_p_cpu, non_blocking=True)
         self._copy_postprocess_params_to_device()
+        if self._logprob_token_ids:
+            width = max(map(len, self._logprob_token_ids.values()))
+            ids = np.full((self.max_num_reqs, width), -1, dtype=np.int32)
+            for slot, token_ids in self._logprob_token_ids.items():
+                ids[slot, : len(token_ids)] = token_ids
+            self._staged_logprob_ids = torch.from_numpy(ids).to(self.device, non_blocking=True)
+        else:
+            self._staged_logprob_ids = None
         self._sampling_state_dirty = False
 
     def _maybe_bind_vocab_size(self, vocab_size: int) -> None:
@@ -287,6 +304,46 @@ class Ascend310PSampler:
             return self.vocab_size
         max_num_logprobs = int(vals.max(initial=_NO_LOGPROBS))
         return None if max_num_logprobs == _NO_LOGPROBS else max_num_logprobs
+
+    def _gather_logprobs(
+        self,
+        logprobs: torch.Tensor,
+        num_logprobs: int,
+        sampled: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        expanded_idx_mapping: torch.Tensor | None = None,
+        cu_num_generated_tokens: list[int] | None = None,
+    ) -> LogprobsTensors:
+        result = gather_logprobs(logprobs, num_logprobs, sampled)
+        if self._staged_logprob_ids is None:
+            return result
+
+        width = max((len(self._logprob_token_ids.get(int(i), ())) for i in idx_mapping_np), default=0)
+        if not width:
+            return result
+        if cu_num_generated_tokens is not None:
+            # MTP returns only emitted rows. Prefill can emit none, while accepted drafts add rows.
+            slots = np.repeat(idx_mapping_np, np.diff(cu_num_generated_tokens))
+            expanded_idx_mapping = torch.from_numpy(slots).to(self.device, non_blocking=True)
+        assert expanded_idx_mapping is not None
+        custom = self._staged_logprob_ids[expanded_idx_mapping, :width]
+        use_custom = custom[:, :1] >= 0
+        valid_ids = custom.clamp_min(0)
+        scores = logprobs.gather(1, valid_ids.long()).masked_fill(custom < 0, float("-inf"))
+
+        # Preserve the sampled token in column zero and top-k for ordinary rows.
+        indices, values = result.logprob_token_ids, result.logprobs
+        if width > num_logprobs:
+            pad = (0, width - num_logprobs)
+            indices = torch.nn.functional.pad(indices, pad)
+            values = torch.nn.functional.pad(values, pad, value=float("-inf"))
+        elif width < num_logprobs:
+            indices[:, 1 + width :].masked_fill_(use_custom, 0)
+            values[:, 1 + width :].masked_fill_(use_custom, float("-inf"))
+        cols = slice(1, 1 + width)
+        indices[:, cols] = torch.where(use_custom, valid_ids, indices[:, cols])
+        values[:, cols] = torch.where(use_custom, scores, values[:, cols])
+        return result._replace(logprob_token_ids=indices, logprobs=values)
 
     def _apply_penalties(
         self,
@@ -435,7 +492,9 @@ class Ascend310PSampler:
             num_sampled = input_batch.seq_lens.new_ones(num_reqs)
             logprobs_tensors = None
             if raw_logprobs is not None:
-                logprobs_tensors = gather_logprobs(raw_logprobs, max_num_logprobs, sampled)
+                logprobs_tensors = self._gather_logprobs(
+                    raw_logprobs, max_num_logprobs, sampled, idx_mapping_np, expanded_idx_mapping
+                )
             return SamplerOutput(
                 sampled_token_ids=sampled.view(-1, 1),
                 logprobs_tensors=logprobs_tensors,
@@ -470,7 +529,9 @@ class Ascend310PSampler:
 
         logprobs_tensors = None
         if raw_logprobs is not None:
-            logprobs_tensors = gather_logprobs(raw_logprobs, max_num_logprobs, sampled)
+            logprobs_tensors = self._gather_logprobs(
+                raw_logprobs, max_num_logprobs, sampled, idx_mapping_np, expanded_idx_mapping
+            )
 
         num_sampled = input_batch.seq_lens.new_ones(num_reqs)
         sampled_2d = sampled.view(-1, 1)
