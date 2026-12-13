@@ -8,15 +8,21 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
-from vllm.models.hy_v4.common import dfly_speculator as upstream_dfly
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
-from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
-from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
-from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
-from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
+from vllm_ascend.utils import vllm_version_is
+
+pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
+
+if not vllm_version_is("0.34.0"):
+    from vllm.models.hy_v4.common import dfly_speculator as upstream_dfly
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
+
+    from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
+    from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+    from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
+    from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
+    from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
 
 
 @pytest.fixture(autouse=True)

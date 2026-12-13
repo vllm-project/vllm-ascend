@@ -7,9 +7,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_ascend.models.hy_v4_flash import dfly
-from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention, target_attention_layers
 from vllm_ascend.ops.triton.hy_v4_flash.dequantize_c8_rows import dequantize_c8_rows
+from vllm_ascend.utils import vllm_version_is
+
+pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
+
+if not vllm_version_is("0.34.0"):
+    from vllm_ascend.models.hy_v4_flash import dfly
+    from vllm_ascend.models.hy_v4_flash.dfly import DFlyAttention, target_attention_layers
 
 
 @pytest.mark.parametrize("batch", [1, 10, 16, 32])
