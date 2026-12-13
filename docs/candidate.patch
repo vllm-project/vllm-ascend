@@ -1,0 +1,37 @@
+# =============================================================================
+# 历史基线候选补丁（910B2 配套 vllm-ascend 历史基线）
+#
+# 警告：本片段对应老基线代码结构，不能直接 `git apply` 到当前 main 分支。
+# 已在 main 上核对：req_stats / local_hit_tokens / total_computed_tokens /
+# has_external_tokens / has_new_scheduled_tokens / num_new_blocks /
+# external_blocks 等字段在当前 dyntra_lb_scheduler.py 中均不存在，
+# 准入块数估算委托上游 allocate_slots，调度器侧不持有 num_new_blocks。
+#
+# 用途：留档线上已验证修复的改动思路；迁移到其他基线前，须按 README.md
+# 第 10 节重新映射真实类名/字段并补 UT。
+# =============================================================================
+
+--- a/vllm_ascend/core/dyntra_lb_scheduler.py
++++ b/vllm_ascend/core/dyntra_lb_scheduler.py
+@@ -1120,12 +1120,20 @@ class DynTraLBScheduler(Scheduler):
+             local_hit_tokens = req_stats.local_hit_tokens
+             total_computed_tokens = req_stats.total_computed_tokens
+             has_external_tokens = (total_computed_tokens > local_hit_tokens)
++            has_new_scheduled_tokens = (request.num_computed_tokens == 0)
+ 
+-            if has_external_tokens:
+-                # Old bug: fixed +1 block for external KV
+-                num_new_blocks += 1
++            # Fix: only apply external KV block allocation for new scheduled request with real external hit
++            if has_external_tokens and has_new_scheduled_tokens:
++                external_tokens = total_computed_tokens - local_hit_tokens
++                external_blocks = (external_tokens + self.block_size - 1) // self.block_size
++                num_new_blocks += external_blocks
++                logger.debug(
++                    f"[ExternalKV-Adjust] req_id={request.request_id}, "
++                    f"local_hit={local_hit_tokens}, total_computed={total_computed_tokens}, "
++                    f"external_tokens={external_tokens}, external_blocks={external_blocks}"
++                )
+ 
+             # 后续原有slot准入逻辑不变
+             need_blocks = num_new_blocks
