@@ -26,6 +26,8 @@ import torch
 import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
 
+from vllm_ascend.utils import vllm_version_is
+
 
 def check_triton_ascend_version_valid() -> bool:
     """
@@ -266,3 +268,18 @@ def _copy_chunks_to_uva(self, chunks: Sequence, n: int) -> torch.Tensor:
 
 
 vllm.v1.worker.gpu.buffer_utils.UvaBufferPool.copy_chunks_to_uva = _copy_chunks_to_uva  # type: ignore
+
+
+if not vllm_version_is("0.34.0"):
+    # vLLM main lets PromptEmbedsState keep user embeddings in pinned host
+    # memory and read them directly from the NPU when its own
+    # ``is_uva_available`` reports UVA support. On Ascend that is only true
+    # with ``pinned_mem_register:True`` and a compatible triton-ascend, which
+    # is exactly the gate this module uses; vLLM's generic check only tests
+    # pinned memory and would otherwise hand host pointers to NPU kernels.
+    # Bind the stricter gate so prompt embeddings fall back to device copies.
+    import vllm.utils.platform_utils as _vllm_platform_utils
+    import vllm.v1.worker.gpu.model_states.prompt_embeds as _vllm_prompt_embeds
+
+    _vllm_platform_utils.__dict__["is_uva_available"] = is_uva_available
+    _vllm_prompt_embeds.__dict__["is_uva_available"] = is_uva_available

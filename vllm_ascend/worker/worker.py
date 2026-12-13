@@ -1213,9 +1213,26 @@ class NPUWorker(GPUWorker):
                 warmup_headroom = 16 << 30  # bytes; transient plus a margin
                 free_bytes = torch.npu.mem_get_info()[0]
                 original_max_num_tokens = self.model_runner.max_num_tokens
+                warmup_max_num_tokens = original_max_num_tokens
                 if free_bytes < warmup_headroom:
                     scale = max(free_bytes, 0) / float(warmup_headroom)
-                    self.model_runner.max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                    warmup_max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                if vllm_version_is("0.34.0") and self.vllm_config.parallel_config.pipeline_parallel_size > 1:
+                    # vLLM 0.34.0 sizes its synthetic warmup batch from
+                    # max_num_tokens on every PP rank and requires the stages to
+                    # build the same batch. Free memory is rank-local, so a
+                    # scaled budget would make the stages disagree and the
+                    # non-first stage's intermediate-tensor copy would fault on
+                    # the shorter received batch. Agree on the smallest budget.
+                    warmup_budget = torch.tensor([warmup_max_num_tokens], dtype=torch.int32)
+                    torch.distributed.all_reduce(
+                        warmup_budget,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=get_pp_group().cpu_group,
+                    )
+                    warmup_max_num_tokens = max(1, int(warmup_budget.item()))
+                if warmup_max_num_tokens != original_max_num_tokens:
+                    self.model_runner.max_num_tokens = warmup_max_num_tokens
                     logger.info(
                         "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
                         free_bytes / (1 << 30),
