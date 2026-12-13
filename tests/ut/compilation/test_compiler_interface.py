@@ -170,8 +170,8 @@ def test_legacy_handle_resolves_the_current_artifact(tmp_path, monkeypatch):
     signed_code = "arg0_1, = args\n# signed snapshot"
     signed_path.write_text(signed_code, encoding="utf-8")
     backend = ModuleType("npugraph_ex.npu_fx_compiler")
-    backend._CompiledFxArtifacts = SimpleNamespace
-    backend._CompiledFxGraph = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
+    backend.__dict__["_CompiledFxArtifacts"] = SimpleNamespace
+    backend.__dict__["_CompiledFxGraph"] = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
     monkeypatch.setitem(sys.modules, backend.__name__, backend)
     graph = torch.fx.symbolic_trace(lambda x: (x,))
 
@@ -186,8 +186,8 @@ def test_none_path_handle_recovers_artifact_from_cache_dir(tmp_path, monkeypatch
     signed_code = "arg0_1, = args\n# recovered snapshot"
     (tmp_path / f"{key}_aot_v1_{_artifact_signature(inputs)}").write_text(signed_code, encoding="utf-8")
     backend = ModuleType("npugraph_ex.npu_fx_compiler")
-    backend._CompiledFxArtifacts = SimpleNamespace
-    backend._CompiledFxGraph = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
+    backend.__dict__["_CompiledFxArtifacts"] = SimpleNamespace
+    backend.__dict__["_CompiledFxGraph"] = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
     monkeypatch.setitem(sys.modules, backend.__name__, backend)
     graph = torch.fx.symbolic_trace(lambda x: (x,))
 
@@ -292,8 +292,8 @@ def _prepare_load_fallback(tmp_path, monkeypatch, py_code, load_artifacts):
     key = "subgraph_0"
     (tmp_path / f"{key}_aot_v1_{_artifact_signature(inputs)}").write_text(py_code, encoding="utf-8")
     backend = ModuleType("npugraph_ex.npu_fx_compiler")
-    backend._CompiledFxArtifacts = SimpleNamespace
-    backend._CompiledFxGraph = SimpleNamespace(load_artifacts=load_artifacts)
+    backend.__dict__["_CompiledFxArtifacts"] = SimpleNamespace
+    backend.__dict__["_CompiledFxGraph"] = SimpleNamespace(load_artifacts=load_artifacts)
     monkeypatch.setitem(sys.modules, backend.__name__, backend)
     sentinel = object()
     calls = []
