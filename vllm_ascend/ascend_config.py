@@ -857,9 +857,12 @@ class AscendConfig:
                 not is_950()
                 or architecture != "GlmMoeDsaForCausalLM"
                 # The EP group spans DP*PCP*TP ranks laid out as DP chunks of
-                # PCP*TP ranks (one contiguous chunk per DP replica); PCP*TP
-                # must be whole UB domains for the domain exchange to line up.
-                or (parallel.prefill_context_parallel_size * parallel.tensor_parallel_size) % 4
+                # PCP*TP ranks. A PCP*TP chunk of whole UB domains is the
+                # classic shape (TP4xDP2 / TP4xDP4); chunk-1 layouts such as
+                # TP1xDP8 are also accepted as long as the whole EP group is a
+                # multiple of four, so UB domains cut across DP chunks on
+                # contiguous physical ranks.
+                or (parallel.data_parallel_size * parallel.prefill_context_parallel_size * parallel.tensor_parallel_size) % 4
                 or not parallel.enable_expert_parallel
                 or parallel.expert_placement_strategy != "linear"
                 or self.enable_fused_mc2
@@ -868,8 +871,8 @@ class AscendConfig:
             ):
                 raise ValueError(
                     "GLM-5.3 grouped domain EP requires GlmMoeDsaForCausalLM on 950PR, "
-                    "a PCP*TP chunk size that is a multiple of 4, linear EP, "
-                    "flat MC2 and no LoRA."
+                    "an EP group size that is a multiple of 4, linear EP, "
+                    "moe_comm_method='auto', flat MC2 and no LoRA."
                 )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
