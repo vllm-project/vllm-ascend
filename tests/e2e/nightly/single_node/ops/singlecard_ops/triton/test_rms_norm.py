@@ -90,6 +90,33 @@ def test_triton_q_rms_fp16_no_overflow():
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_triton_q_rms_sliced_non_contiguous_input(dtype):
+    # A Q view sliced from a wider projection preserves a padded row stride after
+    # view(total_batch, dim), while torch.empty_like(q) allocates a compact output.
+    torch.manual_seed(0)
+    packed = torch.randn((64, 1, 768), dtype=torch.float32, device=DEVICE).to(dtype)
+    q_sliced = packed[..., :512]
+    assert q_sliced.view(-1, 512).stride(0) == 768
+
+    actual = triton_q_rms(q_sliced, 1e-6)
+    expected = rms_norm_ref(q_sliced.contiguous(), 1e-6)
+    rtol, atol = TOLERANCES[dtype]
+
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(
+        actual.float().cpu(),
+        expected.float().cpu(),
+        rtol=rtol,
+        atol=atol,
+    )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 def test_triton_q_rms_rejects_unsupported_dim():
     q = torch.empty((1, 1, 2049), dtype=torch.float16, device=DEVICE)
 
