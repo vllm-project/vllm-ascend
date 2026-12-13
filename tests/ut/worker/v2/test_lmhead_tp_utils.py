@@ -393,12 +393,13 @@ def test_uncoordinated_state_cannot_skip_an_idle_draft_rank(monkeypatch):
     uncoordinated = SimpleNamespace(num_reqs=0, skip_drafts=True)
 
     def coordinate(votes):
-        assert votes[:, 3].tolist() == [0, 1]
-        votes.copy_(torch.tensor([[8, 4, 2, 0], [0, 0, 0, 1]], dtype=torch.int32))
+        assert votes.device.type == "cpu" and votes[:, 3].tolist() == [0, 1]
+        votes.copy_(torch.tensor([[8, 4, 2, 0], [0, 0, 0, 1]], dtype=torch.int32, device="cpu"))
 
     group = SimpleNamespace(world_size=4, rank_in_group=3, cpu_all_reduce_=MagicMock(side_effect=coordinate))
     monkeypatch.setattr(lmhead_tp_utils, "get_dp_group", lambda: group)
-    decision = spec._draft_participation(0, 8, uncoordinated, 0)
+    with torch.device("meta"):
+        decision = spec._draft_participation(0, 8, uncoordinated, 0)
     assert decision == lmhead_tp_utils.DraftParticipation(8, 0, False)
     group.cpu_all_reduce_.assert_called_once()
 
