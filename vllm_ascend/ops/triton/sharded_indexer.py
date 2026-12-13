@@ -516,6 +516,56 @@ def _sort_local_candidates(indices, scores, visible_lengths=None):
     return torch.gather(sorted_keys, -1, score_order), ordered_scores
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _pack_bf16_local14(
+    indices,
+    scores,
+    packed,
+    visible_lengths,
+    rows,
+    K: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    INTERLEAVE: tl.constexpr,
+):
+    """Exact BF16 descending, then 14-bit local ID ascending for a DCP owner."""
+    row = tl.program_id(0)
+    col = row * K + tl.arange(0, K)
+    active = _candidate_row_valid(visible_lengths, row, rows)
+    local = tl.load(indices + col, active, -1)
+    score = tl.load(scores + col, active, 0.0)
+    bits = score.to(tl.int16, bitcast=True).to(tl.int32)
+    mag = bits & 0x7FFF
+    sign = bits < 0
+    valid = (local >= 0) & (mag < 0x7F80)
+
+    # Map finite scores to [-32639,32639] in descending order. Give
+    # +/-0 two adjacent buckets, interleaving by ID before the sign bit.
+    order = tl.where(sign, mag, -mag)
+    # An even bias leaves the low 15 bits free at zero. The smallest
+    # finite key is (bias - 32639) << 14, above the FP32 subnormal range.
+    bias: tl.constexpr = (1 << 15) + (1 << 9)
+    high = order + bias + (order > 0).to(tl.int32)
+    low = tl.where(mag == 0, local * 2 + sign.to(tl.int32), local)
+    # The bias makes all keys positive normal FP32 bit patterns, including
+    # the invalid sentinel. Sorting the keys directly avoids a gather.
+    key = tl.where(valid, (high << 14) | low, 0x60000000)
+    keys = _sort(key.to(tl.float32, bitcast=True), descending=False).to(tl.int32, bitcast=True)
+
+    bucket = (keys >> 14) - bias
+    payload = keys & 0x3FFF
+    zero = (bucket == 0) | (bucket == 1)
+    local_id = tl.where(zero, (keys & 0x7FFF) >> 1, payload)
+    negative = (bucket > 1) | (zero & ((payload & 1) != 0))
+    abs_bits = tl.where(bucket > 0, bucket - 1, -bucket)
+    out_bits = (abs_bits | (negative.to(tl.int32) << 15)) << 16
+    gid = local_id + ((local_id // INTERLEAVE) * (WORLD - 1) + RANK) * INTERLEAVE
+    keep = keys != 0x60000000
+    # -0x00800000 is the signed INT32 bit pattern for FP32 -inf.
+    pairs = tl.join(tl.where(keep, gid, -1), tl.where(keep, out_bits, -0x00800000))
+    tl.store(packed + row * (2 * K) + tl.arange(0, 2 * K), tl.reshape(pairs, (2 * K,)))
+
+
 def pack_local_candidates(
     indices,
     scores,
@@ -525,6 +575,7 @@ def pack_local_candidates(
     *,
     sort_candidates=False,
     fuse_sort=False,
+    max_local_tokens: int | None = None,
     visible_lengths=None,
 ):
     """Pack local candidates as global INT32 IDs and FP32 score-bit pairs.
@@ -535,7 +586,9 @@ def pack_local_candidates(
     applies to token IDs before global mapping, not candidate-array positions.
     Callers must ensure this bound; it is not validated by the wrapper.
     Sorting orders scores descending, then IDs ascending. ``fuse_sort`` permits
-    fused sorting for workloads that meet the occupancy and merge-work gates.
+    fused sorting. For native QLI with unique valid IDs, callers may provide
+    max_local_tokens as a tighter exclusive upper bound on every local ID.
+    None keeps the general sorting path.
     ``visible_lengths`` defaults to None. If supplied, it is a contiguous
     INT32 tensor of shape [rows] or [rows, 1] on the candidate device.
     Zero denotes padding or an empty local prefix. Pack masks those rows
@@ -556,6 +609,31 @@ def pack_local_candidates(
     packed = torch.empty((rows, topk, 2), dtype=torch.int32, device=indices.device)
     if rows:
         if sort_candidates and fuse_sort and topk == MAX_FUSED_TOPK:
+            # Small decode batches cannot amortize the general radix sort.
+            # Use only host metadata to prove that every local ID fits.
+            if (
+                rows <= 8
+                and max_local_tokens is not None
+                and 0 < max_local_tokens <= 1 << 14
+                and scores.dtype == torch.bfloat16
+                and indices.dtype == torch.int32
+                and indices.shape == scores.shape == (rows, 1, topk)
+                and indices.is_contiguous()
+                and scores.is_contiguous()
+            ):
+                _pack_bf16_local14[(rows,)](
+                    indices,
+                    scores,
+                    packed,
+                    visible_lengths,
+                    rows,
+                    topk,
+                    world_size,
+                    rank,
+                    interleave,
+                    multibuffer=False,
+                )
+                return packed
             init_device_properties_triton()
             cores = get_vectorcore_num()
             log_block = MAX_FUSED_TOPK.bit_length() - 1
@@ -563,7 +641,7 @@ def pack_local_candidates(
             serial_merge_levels = (world_size - 1) * log_block
             # The A3/A5 sweep finds that fused sorting needs both row
             # occupancy and enough downstream merge work to pay off.
-            # Small workloads retain native preparation but still use the
+            # Remaining small workloads use native preparation and the
             # exact owner-prefix merge. No device-model whitelist is needed.
             if rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels:
                 _pack_sorted_candidates[(min(rows, cores),)](
