@@ -47,6 +47,7 @@ MOCK_PREFILL_PORT = _worker_port(19001)
 MOCK_DECODE_PORT = _worker_port(19002)
 PROXY_PORT = _worker_port(19080)
 MODEL = "test-model"
+ALTERNATE_MODEL = "another-test-model"
 
 
 # --------------------------------------------------------------------------- #
@@ -338,7 +339,6 @@ def proxy_server(request):
 def _image_request() -> dict:
     return {
         **_chat_req(),
-        "model": "qwen3.6-35b",
         "messages": [
             {
                 "role": "user",
@@ -441,7 +441,7 @@ def test_grid_rejection_reprefills_original_images(proxy_server):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("model", ["qwen3.6-35b", MODEL])
+@pytest.mark.parametrize("model", [MODEL, ALTERNATE_MODEL])
 def test_image_grid_forwarding_disabled_by_default(proxy_server, stream, model):
     # Even unsolicited metadata must not enable request rewriting.
     grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
@@ -487,13 +487,13 @@ def test_enabled_image_grids_accept_other_served_names(proxy_server):
     grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
     _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids)])
     _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [_sse("answer"), DONE]}])
-    original = {**_image_request(), "model": MODEL}
+    original = {**_image_request(), "model": ALTERNATE_MODEL}
     assert _post(proxy_server, original)[0] == 200
     prefill = _received(MOCK_PREFILL_PORT)[0]["body"]
     decode = _received(MOCK_DECODE_PORT)[0]["body"]
     assert prefill["kv_transfer_params"]["return_image_grids"] is True
     assert prefill["messages"] == original["messages"]
-    assert prefill["model"] == decode["model"] == MODEL
+    assert prefill["model"] == decode["model"] == ALTERNATE_MODEL
     assert decode["messages"][0]["content"][1] == {
         "type": "image_embeds",
         "uuid": "pd-grid-v1:first",
