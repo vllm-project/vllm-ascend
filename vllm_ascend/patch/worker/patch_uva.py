@@ -260,8 +260,16 @@ vllm.v1.worker.gpu.buffer_utils.UvaBuffer = UvaBufferWrapper
 
 
 def _prompt_embeds_device_readable(self, tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    # PromptEmbedsState writes raw data_ptr() values into its kernel's pointer
-    # table. A pinned CPU tensor may lack a valid NPU address.
+    if self.use_uva and is_uva_available():
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        if not (tensor.is_pinned() and tensor.dtype == dtype and tensor.is_contiguous()):
+            tensor = torch.empty(tensor.shape, dtype=dtype, device="cpu", pin_memory=True).copy_(tensor)
+        # PromptEmbedsState stores data_ptr() in the kernel's pointer table.
+        # Only the mapped view provides a device address for pinned host data.
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(tensor)
+        if view is not None:
+            return view
     return async_tensor_h2d(tensor, device=self.device, dtype=dtype).contiguous()
 
 
