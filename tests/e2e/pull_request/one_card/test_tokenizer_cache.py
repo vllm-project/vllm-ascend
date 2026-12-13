@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """E2E and token-id parity tests for the segment-level tokenizer cache."""
 
+import contextlib
 import json
 import os
 
 import pytest
 import requests
 from transformers import AutoTokenizer
+from vllm.config import ModelConfig
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.conftest import RemoteOpenAIServer, wait_until_npu_memory_free
@@ -81,6 +83,23 @@ def _collect_token_ids(server, prompts):
     return plain, chat
 
 
+class _LoggedServer(RemoteOpenAIServer):
+    def __init__(self, model, args, port, log_file):
+        self.log_file = log_file
+        super().__init__(
+            model,
+            vllm_serve_args=args,
+            env_dict={"VLLM_LOGGING_LEVEL": "INFO"},
+            server_host="127.0.0.1",
+            server_port=port,
+            auto_port=False,
+        )
+
+    def _start_server(self, model, server_cmd, env_dict):
+        with contextlib.redirect_stdout(self.log_file), contextlib.redirect_stderr(self.log_file):
+            super()._start_server(model, server_cmd, env_dict)
+
+
 @pytest.mark.e2e_model(MODEL_NAME)
 @pytest.mark.e2e_coverage(
     arch="dense",
@@ -92,11 +111,12 @@ def _collect_token_ids(server, prompts):
     graph_mode="eager",
 )
 @wait_until_npu_memory_free()
-def test_cache_does_not_change_served_token_ids():
+def test_cache_does_not_change_served_token_ids(tmp_path):
     tok = AutoTokenizer.from_pretrained(MODEL_NAME, trust_remote_code=True)
     prompts = _transcripts(tok)
     prompts.append(prompts[-1] + "\n\nSummarize the API above in one sentence.")
     results = []
+    native_cache = "tokenizer_cache_gb" in ModelConfig.__dataclass_fields__
     for cache_gb in (0, 1):
         port = get_open_port()
         args = [
@@ -108,10 +128,16 @@ def test_cache_does_not_change_served_token_ids():
             "--additional-config",
             json.dumps({"tokenizer_cache_gb": cache_gb}),
         ]
-        with RemoteOpenAIServer(
-            MODEL_NAME, vllm_serve_args=args, server_host="127.0.0.1", server_port=port, auto_port=False
-        ) as srv:
+        log_path = tmp_path / f"server_cache_{cache_gb}.log"
+        with log_path.open("w") as log_file, _LoggedServer(MODEL_NAME, args, port, log_file) as srv:
             results.append(_collect_token_ids(srv, prompts))
+        log_text = log_path.read_text(errors="replace")
+        if cache_gb == 0:
+            assert "Incremental tokenizer cache enabled" not in log_text
+        elif not native_cache:
+            assert "Incremental tokenizer cache enabled" in log_text, log_text[-2000:]
+            assert "Incremental tokenizer cache: chat fast path armed." in log_text, log_text[-2000:]
+            assert "Incremental tokenizer cache: first segment cache hit recorded." in log_text, log_text[-2000:]
     (off_ids, off_chat), (on_ids, on_chat) = results
     assert on_ids == off_ids and on_chat == off_chat
     assert off_ids == [list(tok(p, add_special_tokens=False)["input_ids"]) for p in prompts]

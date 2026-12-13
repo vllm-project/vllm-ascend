@@ -75,12 +75,37 @@ def test_split_encode_reuse_eviction_and_concurrency():
     assert all(got == expected[i % 4] for i, got in enumerate(res))
 
 
+def test_stat_acquires_cache_lock(monkeypatch):
+    _, cache = _build()
+    cache.encode(f"a{_END}b{_END}")
+    real_lock = cache._lock
+    enters = 0
+
+    class _TrackingLock:
+        def __enter__(self):
+            nonlocal enters
+            real_lock.acquire()
+            enters += 1
+            return self
+
+        def __exit__(self, *args):
+            real_lock.release()
+
+    monkeypatch.setattr(cache, "_lock", _TrackingLock())
+    info = cache.stat()
+    assert enters == 1 and info == tc.CacheInfo(hits=0, total=2)
+    assert not real_lock.locked()
+
+
 @pytest.mark.parametrize("bad", [-1, float("nan"), float("inf"), True, False])
-def test_disable_boundaries_and_invalid_budgets(bad):
+def test_invalid_budgets(bad):
     with pytest.raises(ValueError, match="finite number >= 0"):
         tc.IncrementalTokenizerCache(_FakeTokenizer(), bad)
     with pytest.raises(ValueError, match="finite number >= 0"):
         tc._renderer_capacity_gb(SimpleNamespace(additional_config={"tokenizer_cache_gb": bad}))
+
+
+def test_disable_boundaries_and_bos_eligibility():
     for kw in ({"added": ()}, {"always_bos": True}, {"fail": True}):
         _, c = _build(**kw)
         assert not c.enabled and not c.is_eligible(add_special_tokens=False) and c.disabled_reason is not None

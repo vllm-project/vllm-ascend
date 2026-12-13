@@ -337,9 +337,12 @@ class IncrementalTokenizerCache:
         own ``stat`` only sees lookups that succeeded - it cannot observe a
         miss, so its ``hit_ratio`` is always ``1.0``.
         """
+        with self._lock:
+            hits = self._segment_hits
+            misses = self._segment_misses
         return CacheInfo(
-            hits=self._segment_hits,
-            total=self._segment_hits + self._segment_misses,
+            hits=hits,
+            total=hits + misses,
         )
 
     def is_eligible(self, *, add_special_tokens: bool) -> bool:
@@ -361,12 +364,16 @@ class IncrementalTokenizerCache:
         """
         token_ids: list[int] = []
         for segment in self._split(text):
+            first_hit = False
             with self._lock:
                 cached = self._cache.get(segment)
                 if cached is not None:
                     self._segment_hits += 1
+                    first_hit = self._segment_hits == 1
                 else:
                     self._segment_misses += 1
+            if first_hit:
+                logger.info("Incremental tokenizer cache: first segment cache hit recorded.")
             if cached is not None:
                 token_ids.extend(cached)
                 continue
@@ -613,6 +620,11 @@ def _legacy_tokenizer_supported(tokenizer) -> bool:
 
     if not isinstance(tokenizer, TokenizersBackend):
         return False
+    # With split_special_tokens=True, special-token strings are tokenized as
+    # ordinary text and can merge with adjacent bytes across segment cuts.
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if getattr(tokenizer, "split_special_tokens", False) or getattr(backend, "encode_special_tokens", False):
+        return False
     # HF's own pool delegates to unchanged copies of the input tokenizer.
     from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
 
@@ -714,14 +726,11 @@ def _wrap_tokenize_prompt(renderer_cls: type[Any]) -> None:
         else:
             return original(self, prompt, params)
 
-        if (
-            not isinstance(prompt_text, str)
-            or self._wants_offsets(prompt_dict, params)
-            or (
-                getattr(params, "needs_detokenization", False)
-                and getattr(params, "truncate_prompt_tokens", None) is not None
-            )
-        ):
+        has_trunc_side = getattr(params, "truncation_side", None) is not None
+        need_side_mask = has_trunc_side and getattr(params, "add_special_tokens", False)
+        need_mask = getattr(params, "needs_detokenization", False) or need_side_mask
+        want_mask = getattr(params, "truncate_prompt_tokens", None) is not None and need_mask
+        if not isinstance(prompt_text, str) or self._wants_offsets(prompt_dict, params) or want_mask:
             return original(self, prompt, params)
 
         kwargs = params.get_encode_kwargs()

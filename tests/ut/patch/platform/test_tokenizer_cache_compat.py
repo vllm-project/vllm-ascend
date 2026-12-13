@@ -135,6 +135,22 @@ def test_guards_and_fallback_boundaries(cache_patch, env):
         assert got == tok.encode("zzzzzzpost", add_special_tokens=False)
         native = getattr(cs_r, "_tokenizer_cache", None)
         assert cache_patch._cache_for(cs_r.tokenizer) is None and (native is None or not native.enabled)
+        # Added token `<d>` sits outside _MAX_PROBE_TOKENS=3; split_special_tokens=True
+        # lets `<d>` merge with the trailing `>` so the eligibility gate must reject it.
+        sb = Tokenizer(models.BPE())
+        sb.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        sb.train_from_iterator(
+            ["<d>>"] * 50,
+            trainers.BpeTrainer(vocab_size=280, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()),
+        )
+        sb.add_special_tokens(["<a>", "<b>", "<c>", "<d>"])
+        split_tok = TokenizersBackend(tokenizer_object=sb, split_special_tokens=True)
+        assert not cache_patch._legacy_tokenizer_supported(split_tok)
+        split_r = hf_mod.HfRenderer(_cfg(model_dir, 1), split_tok)
+        stack.callback(split_r.shutdown)
+        assert cache_patch._cache_for(split_r.tokenizer) is None
+        split_ids = split_r._tokenize_prompt({"prompt": "<d>>"}, tpar)["prompt_token_ids"]
+        assert split_ids == split_tok.encode("<d>>", add_special_tokens=False)
 
 
 def test_tokenize_prompt_hits_cache_without_chat_prewarm(cache_patch, env):
