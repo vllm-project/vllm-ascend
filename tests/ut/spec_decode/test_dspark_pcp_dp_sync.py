@@ -199,7 +199,8 @@ def test_dspark_syncs_finished_proposals_once_across_runner_versions(monkeypatch
 
 
 @pytest.mark.parametrize("has_base_metadata", [False, True])
-def test_dspark_idle_dp_keeps_draft_sync_and_skips_flashmla_attention(monkeypatch, has_base_metadata):
+@pytest.mark.parametrize("idle_dp", [False, True])
+def test_dspark_draft_metadata_preserves_base_and_marks_idle_dp(monkeypatch, has_base_metadata, idle_dp):
     spec = object.__new__(module.AscendDSparkSpeculator)
     spec.pcp_manager = None
     spec.attn_architecture = "MLA"
@@ -207,7 +208,7 @@ def test_dspark_idle_dp_keeps_draft_sync_and_skips_flashmla_attention(monkeypatc
     spec.input_buffers = SimpleNamespace(positions=torch.arange(2))
     spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
     spec.model_state = object.__new__(AscendModelState)
-    spec.model_state.is_runtime_idle_dp_run = True
+    spec.model_state.is_runtime_idle_dp_run = idle_dp
     monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
     monkeypatch.setattr(module, "lmhead_tp_enable", lambda: True)
     sync = DPSyncState(
@@ -228,10 +229,15 @@ def test_dspark_idle_dp_keeps_draft_sync_and_skips_flashmla_attention(monkeypatc
 
     def build_draft_metadata(*, model_specific_attn_metadata=None, **kwargs):
         common = SimpleNamespace(num_reqs=1, seq_lens=torch.tensor([2]), slot_mapping=torch.full((2,), -1))
-        assert model_specific_attn_metadata is not None
-        common_extra = model_specific_attn_metadata.get_extra_common_attn_kwargs(0, 1)
-        assert common_extra == ({"base_common": True} if has_base_metadata else {})
-        extra = model_specific_attn_metadata.get_extra_attn_kwargs(builder, 1)
+        if not idle_dp:
+            assert model_specific_attn_metadata is base_metadata
+        if model_specific_attn_metadata is None:
+            assert not idle_dp
+            extra = {}
+        else:
+            common_extra = model_specific_attn_metadata.get_extra_common_attn_kwargs(0, 1)
+            assert common_extra == ({"base_common": True} if has_base_metadata else {})
+            extra = model_specific_attn_metadata.get_extra_attn_kwargs(builder, 1)
         assert extra.get("base_layer", False) == has_base_metadata
         metadata = builder.build(0, common, common_v41_batch_metadata={"batch": None, "request_counts": {}}, **extra)
         return {"draft": metadata}
@@ -269,7 +275,9 @@ def test_dspark_idle_dp_keeps_draft_sync_and_skips_flashmla_attention(monkeypatc
         dummy_run=True,
         num_speculative_tokens=0,
     )
-    assert metadata["draft"].is_runtime_idle_dp is True
+    assert metadata["draft"].is_runtime_idle_dp is idle_dp
+    if not idle_dp:
+        return
 
     impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
     impl._get_layer_metadata = Mock(return_value=SimpleNamespace(swa=metadata["draft"]))

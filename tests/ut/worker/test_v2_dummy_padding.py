@@ -1,4 +1,4 @@
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, call, patch
@@ -245,6 +245,58 @@ def test_nested_dummy_runs_restore_outer_query_tokens(buffers, runner, inner_mod
     with patch.object(GPUModelRunner, "_dummy_run", side_effect=execute_dummy):
         runner._dummy_run(2)
     assert buffers.dummy_num_tokens == 7
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_piecewise_dummy_uses_upstream_draft_budget(buffers, runner, fail):
+    runner.max_model_len = 64
+    runner.speculator = SimpleNamespace(num_query_per_req=2)
+    runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1)
+    runner.num_speculative_steps = 1
+    runner.kv_connector = Mock()
+    runner.kvpp = Mock()
+    runner.is_first_pp_rank = True
+    runner.is_last_pp_rank = False
+    runner.lora_config = None
+    runner.maybe_dummy_run_with_lora = Mock(return_value=nullcontext())
+    runner.model_state = SimpleNamespace(is_runtime_idle_dp_run=False)
+    recording = False
+
+    @contextmanager
+    def record_idle_work():
+        nonlocal recording
+        recording = True
+        try:
+            yield
+        finally:
+            recording = False
+
+    runner.eplb.idle_dummy_recording.side_effect = record_idle_work
+    runner.eplb.suppress.return_value = nullcontext()
+
+    def execute_model(scheduler_output, **kwargs):
+        assert scheduler_output.total_num_scheduled_tokens == 48
+        assert runner.model_state.is_runtime_idle_dp_run and recording
+        batch = AscendInputBatch.make_dummy(16, 48, buffers)
+        assert batch.num_tokens == 48
+        if fail:
+            raise RuntimeError("dummy forward failed")
+
+    # Exercise upstream scheduling and Ascend's execute_model, stubbing the forward.
+    with (
+        patch.object(GPUModelRunner, "execute_model", side_effect=execute_model) as forward,
+        patch("vllm_ascend.worker.v2.model_runner.has_kv_transfer_group", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group", return_value=False),
+        patch("vllm_ascend.worker.v2.model_runner.d2h_retire"),
+        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        pytest.raises(RuntimeError, match="dummy forward failed") if fail else nullcontext(),
+    ):
+        runner._dummy_run(64, is_idle_dp=True)
+    forward.assert_called_once()
+    assert buffers.dummy_num_tokens is None
+    assert not runner.model_state.is_runtime_idle_dp_run
+    assert not recording
 
 
 @pytest.mark.parametrize("num_tokens,uniform_decode", [(1, False), (1, True), (6, True), (16, False)])

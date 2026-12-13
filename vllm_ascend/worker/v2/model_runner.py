@@ -965,7 +965,13 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            buffers = getattr(self, "input_buffers", None)
+            previous_dummy_tokens = (
+                buffers.dummy_num_tokens if dummy_run and isinstance(buffers, AscendInputBuffers) else None
+            )
             try:
+                if buffers is not None and previous_dummy_tokens is not None:
+                    buffers.dummy_num_tokens = scheduler_output.total_num_scheduled_tokens
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -978,6 +984,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if buffers is not None and previous_dummy_tokens is not None:
+                    buffers.dummy_num_tokens = previous_dummy_tokens
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1576,8 +1584,7 @@ class NPUModelRunner(GPUModelRunner):
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
-        keep_eplb_recording = bool(kwargs.pop("keep_eplb_recording", False))
-        recording_ctx = self.eplb.idle_dummy_recording() if keep_eplb_recording else nullcontext()
+        recording_ctx = self.eplb.idle_dummy_recording() if is_idle_dp else nullcontext()
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.

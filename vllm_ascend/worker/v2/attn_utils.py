@@ -2147,6 +2147,8 @@ def build_attn_metadata_factory(
     attn_state=None,
     parallel_config=None,
     offload_kwargs=None,
+    transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
+    | None = None,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2168,6 +2170,10 @@ def build_attn_metadata_factory(
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
+        if transform_model_metadata is not None:
+            kwargs["model_specific_attn_metadata"] = transform_model_metadata(
+                kwargs.get("model_specific_attn_metadata")
+            )
         return raw(*args, **kwargs)
 
     try:
