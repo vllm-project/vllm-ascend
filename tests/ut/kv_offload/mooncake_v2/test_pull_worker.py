@@ -745,6 +745,31 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
     assert result == [(0, [10, 11], [20, 21])]
 
 
+def test_swa_pull_with_unequal_logical_pages() -> None:
+    result = make_thread()._compute_group_block_ids(
+        "request",
+        [[0]],
+        1,
+        0,
+        local_block_size=16,
+        remote_block_size=8,
+        local_group_block_ids=[7, 13],
+        local_full_group_block_ids=[0, 7, 13],
+        remote_group_block_ids=[11, 0, 17, 23],
+        local_num_prompt_tokens=44,
+        remote_num_prompt_tokens=43,
+        num_computed_tokens=21,
+        local_block_size_scale=4,
+        remote_block_size_scale=2,
+        spec=make_sliding_spec(16),
+        selection_index=0,
+        remote_interleave_size=4,
+    )
+
+    # Pull returns D's physical blocks first, paired with the resident blocks on P.
+    assert result == [(0, [29, 52, 53, 54], [23, 34, 35, 46])]
+
+
 @pytest.mark.parametrize(
     "remote_prompt_len,local_prompt_len,remote_start,unhashed_start,scale",
     [

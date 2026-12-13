@@ -7,14 +7,16 @@ IDs from the same pool and may alias main-page physical slots. Token ownership
 never depends on the relative byte sizes of the two attention components.
 Full-attention DSpark shares block IDs when its sharding matches the target.
 Sliding-window drafts retain separate ownership and unpadded dense pages.
-Spec-owned GQA drafts may enlarge manager blocks within the target page.
+PP prefill can trade larger draft pages for fewer shared block IDs.
 """
 
 from dataclasses import replace
 from math import gcd
 
 from vllm.config import VllmConfig
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -65,8 +67,8 @@ def _paired_sfa_sliding_draft_groups(target_groups, draft, *, resize_manager_blo
     block must divide every target block so prefix/scheduler alignment does
     not grow. Draft layers retain their own dense backing, without padding
     their K/V planes to the target's packed MLA geometry.
-    Mooncake peers must keep the native block quantum: their local target
-    pages can differ with PCP/DCP, but SWA transfer requires equal blocks.
+    Mooncake transfers the native kernel blocks, so peers can retain different
+    manager blocks when PCP/DCP changes their target page geometry.
     """
     _, _, _, _, target_page, _, _ = _layout(target_groups)
     target_alignment = gcd(*(group.kv_cache_spec.block_size for group in target_groups))
@@ -127,13 +129,11 @@ def paired_sfa_cache_groups(config, specs):
         else:
             shared_draft[name] = spec
     if windowed:
-        groups.extend(
-            _paired_sfa_sliding_draft_groups(
-                groups,
-                windowed,
-                resize_manager_blocks=not uses_mooncake_connector(getattr(config, "kv_transfer_config", None)),
-            )
+        # A fixed pool cannot trade fewer block IDs for larger Mooncake draft pages.
+        fixed_mooncake_pool = config.cache_config.num_gpu_blocks_override is not None and uses_mooncake_connector(
+            getattr(config, "kv_transfer_config", None)
         )
+        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed, resize_manager_blocks=not fixed_mooncake_pool))
     if separate:
         uniform_draft = UniformTypeKVCacheSpecs.from_specs(separate)
         if uniform_draft is None:
@@ -145,6 +145,8 @@ def paired_sfa_cache_groups(config, specs):
                 is_eagle_group=any(getattr(spec, "non_causal_multi_token_decode", False) for spec in separate.values()),
             )
         )
+    if len(windowed) == len(draft):
+        return _size_pp_prefill_window(config, groups, windowed)
     if not shared_draft:
         return groups
     # UniformType retains each layer's dtype/layout/non-causal flags while
@@ -229,6 +231,82 @@ def paired_sfa_pool_bytes(groups):
     # Every pool ID still reserves independent target/indexer/draft storage.
     draft_bytes = sum(spec.page_size_bytes for spec in _draft_layer_specs(groups).values())
     return slots * main_page + len(indexer) * indexer_page + draft_bytes
+
+
+def _pp_target_bytes(config: VllmConfig, groups: list[KVCacheGroupSpec]) -> list[int]:
+    """Project the global target layout onto the PP stages before memory profiling."""
+    pp = config.parallel_config.pipeline_parallel_size
+    num_layers = config.model_config.get_total_num_hidden_layers()
+    indices = {name: extract_layer_index(name) for group in groups for name in group.layer_names}
+    costs = []
+    for stage in range(pp):
+        start, end = get_pp_indices(num_layers, stage, pp)
+        local = [
+            replace(group, layer_names=[name for name in group.layer_names if start <= indices[name] < end])
+            for group in groups
+        ]
+        costs.append(paired_sfa_pool_bytes(local))
+    return costs
+
+
+def _size_pp_prefill_window(
+    config: VllmConfig, groups: list[KVCacheGroupSpec], draft: dict[str, KVCacheSpec]
+) -> list[KVCacheGroupSpec]:
+    """Minimize the largest per-stage byte requirement for one full request.
+
+    All groups draw IDs from the same pool. Only the final stage stores the
+    draft, but every stage reserves its own target bytes for every draft ID.
+    The planner measures free memory after grouping and still applies the
+    smallest actual worker capacity when it constructs the pool.
+    """
+    transfer = getattr(config, "kv_transfer_config", None)
+    if (
+        transfer is None
+        or getattr(config.parallel_config, "pipeline_parallel_size", 1) <= 1
+        or not transfer.is_kv_producer
+        or transfer.is_kv_consumer
+        or not transfer.has_connector("MooncakeConnectorV2")
+        or config.cache_config.num_gpu_blocks_override is not None
+        or len(groups[-1].layer_names) != len(draft)
+        or any(spec.dcp_sharded for spec in draft.values())
+    ):
+        return groups
+
+    target = groups[:-1]
+    alignment = gcd(*(g.kv_cache_spec.block_size for g in target))
+    kernel = next(iter(draft.values())).block_size
+    if alignment % kernel or any(spec.block_size != kernel for spec in draft.values()):
+        return groups
+
+    target_costs = _pp_target_bytes(config, target)
+    full = target[0].kv_cache_spec
+    assert isinstance(full, UniformTypeKVCacheSpecs)
+    target_ids = full.max_memory_usage_pages(config)
+    for group in target[1:]:
+        spec = group.kv_cache_spec
+        target_ids += cdiv(spec.max_memory_usage_bytes(config), spec.page_size_bytes)
+
+    # Replicated drafts do not follow the target's DCP interleave. Preserve
+    # kernel, scheduler and prefix-hit alignment for their manager pages.
+    prefix = config.cache_config.prefix_match_unit or 1
+    largest_target = max(target_costs)
+    best_cost = None
+    best = groups[-1]
+    for size in range(kernel, alignment + 1, kernel):
+        if alignment % size or size % prefix:
+            continue
+        resized = {name: replace(spec, block_size=size, page_size_padded=None) for name, spec in draft.items()}
+        window = UniformTypeKVCacheSpecs.from_specs(resized)
+        if window is None:
+            continue
+        draft_bytes = sum(spec.page_size_bytes for spec in resized.values())
+        peak = max(largest_target, target_costs[-1] + draft_bytes)
+        # Include the null block held by the shared pool.
+        cost = peak * (target_ids + window.max_memory_usage_pages(config) + 1)
+        if best_cost is None or cost < best_cost:
+            best_cost = cost
+            best = replace(groups[-1], kv_cache_spec=window)
+    return [*target, best]
 
 
 def paired_sfa_cache_config(
