@@ -1,8 +1,0 @@
-pr: 25914
-entries:
-  - category: bugfix
-    text: >-
-      Fixed a startup crash when running MiniMax-M3 models with INT8 C8 KV cache
-      quantization enabled: the fused QK-norm/RoPE Triton kernel launch passed a
-      boolean flag into a mismatched constexpr slot, so every serving launch failed
-      with "dynamic_func() got multiple values for argument 'INDEX_INT8'".
