@@ -11,10 +11,9 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 
-def mirror_specs(config, specs):
-    """Select local packed target layers using the upstream draft mapping."""
+def uses_c8_mirror(config):
+    """Return whether this deployment can own a local packed C8 mirror."""
     speculative = config.speculative_config
-    layout = config.cache_config.get_resolved_kv_cache_layout()
     if (
         speculative is None
         or speculative.method != "dfly"
@@ -22,12 +21,15 @@ def mirror_specs(config, specs):
         or config.attention_config.hisparse_config is not None
         or config.cache_config.cache_dtype != "fp8"
         or not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
-        or not layout.is_layer_compact
-        or not layout.is_block_compact
-        or KVPPConfig.from_vllm_config(config).size != 1
-        or not specs
     ):
-        return {}
+        return False
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    return layout.is_layer_compact and layout.is_block_compact and KVPPConfig.from_vllm_config(config).size == 1
+
+
+def mirror_specs(config, specs):
+    """Select the packed target layers referenced by the draft."""
+    speculative = config.speculative_config
     layers = set(speculative.draft_model_config.hf_text_config.target_kv_layers)
     return {
         name: spec
@@ -41,6 +43,8 @@ class DFlyKVCacheConfigBuilder(AscendKVCacheConfigBuilder):
     """Keep Core's admission/override rules and declare extra device backings."""
 
     def _get_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
+        if not uses_c8_mirror(vllm_config):
+            return super()._get_pool_bytes_per_block(vllm_config, kv_cache_groups)
         specs = {name: spec for group in kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
         mirrors = mirror_specs(vllm_config, specs)
         if not mirrors:

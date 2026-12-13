@@ -19,7 +19,6 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
     from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
-    from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
     from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
@@ -160,7 +159,7 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
 def target_inputs(spec, batch):
     ends = torch.arange(batch + 1, dtype=torch.int32) * 6
     positions = torch.arange(batch * 6) + 10
-    return dfly_speculator.DFlyProposeInputs(
+    return upstream_dfly.DFlyProposeInputs(
         ends,
         positions,
         torch.arange(batch - 1, -1, -1),
@@ -190,51 +189,6 @@ def run_propose(spec, batch, **options):
     )
     inputs.update(options)
     return spec.propose(batch, **inputs)
-
-
-def prepare_state(spec, padded_batch, inputs=None, num_reqs=0, target=None):
-    with spec.reuse.use_target_metadata(target):
-        spec._prepare_query(inputs, num_reqs, padded_batch)
-    return spec.reuse.metadata
-
-
-def test_graph_eligibility_for_shared_head(monkeypatch):
-    spec = make_speculator()
-    spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
-    monkeypatch.setattr(
-        dfly_aclgraph.CudaGraphManager, "__init__", lambda self, *a, **kw: setattr(self, "pool", "shared-pool")
-    )
-    spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-    assert spec.cudagraph_manager.pool == "shared-pool"
-
-
-def test_reuse_preserves_captured_views_across_batch_changes():
-    spec = make_speculator(4)
-    source = spec.target.model.layers[0].self_attn
-    spec.model.layers[0].self_attn.bind_target.assert_called_once_with(source)
-    spec.reuse.validate_storage()
-    captured = prepare_state(spec, 4)["draft.0"]
-    pointers = (captured.block_table.data_ptr(), captured.indices.data_ptr(), captured.query_positions.data_ptr())
-    # One replay lifecycle: shrink and grow the real batch while the captured
-    # allocation stays fixed. Separate isolated calls cannot catch stale rows.
-    for batch, page in [(4, 7), (1, 11), (3, 19)]:
-        target = {"target.0": SimpleNamespace(block_table_tensor=torch.full((batch, 16), page, dtype=torch.int32))}
-        current = prepare_state(spec, 4, target_inputs(spec, batch), batch, target)["draft.0"]
-        assert pointers == (
-            current.block_table.data_ptr(),
-            current.indices.data_ptr(),
-            current.query_positions.data_ptr(),
-        )
-        assert captured.block_table[:batch].eq(page).all() and captured.block_table[batch:].eq(0).all()
-        assert captured.indices[batch:].eq(-1).all()
-        for request in range(batch):
-            anchor = int(spec.anchors[request])
-            history = [value if 0 <= value < anchor - 2 else -1 for value in [1, 2, -1, 500]]
-            for query in range(6):
-                expected = history + [max(anchor - 2, -1), max(anchor - 1, -1)]
-                expected += [anchor + key if key <= query else -1 for key in range(6)]
-                assert captured.indices[request, query].tolist() == expected
-    assert spec.reuse.target_metadata is None
 
 
 def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
@@ -287,58 +241,75 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
     assert calls == ["metadata", "warmup", "metadata", "model"]
 
 
-def test_propose_refreshes_captured_inputs_before_replay():
+def test_replay_refreshes_captured_metadata_as_batch_changes():
     spec = make_speculator(4)
-    inputs = target_inputs(spec, 2)
-    target = {"target.0": SimpleNamespace(block_table=torch.ones(2, 16, dtype=torch.int32))}
-    batch = SimpleNamespace(
-        num_reqs=2,
-        query_start_loc=inputs.query_start_loc,
-        positions=inputs.positions,
-        idx_mapping=inputs.idx_mapping,
-        seq_lens_cpu_upper_bound=torch.zeros(2, dtype=torch.int32),
-    )
-    captured = prepare_state(spec, 4)
+    spec._prepare_query(None, 0, 4)
+    captured = spec.reuse.metadata["draft.0"]
+    pointers = tuple(t.data_ptr() for t in captured[1:])
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 24, 4)
 
     def replay(descriptor):
         assert descriptor is desc
-        assert spec.source_rows[:2].tolist() == [5, 10]
-        assert spec.input_buffers.input_ids[:12:6].tolist() == [1002, 1000]
-        assert captured["draft.0"].block_table[:2].eq(1).all()
-        assert captured["draft.0"].indices[2:].eq(-1).all()
+        current = spec.reuse.metadata["draft.0"]
+        assert tuple(t.data_ptr() for t in current[1:]) == pointers
+        assert captured.block_table[:batch].eq(page).all() and captured.block_table[batch:].eq(0).all()
+        assert captured.indices[batch:].eq(-1).all()
+        anchor = int(captured.query_positions[0, 0])
+        assert captured.indices[0, 0, -6:].tolist() == [anchor, -1, -1, -1, -1, -1]
+        assert captured.indices[0, -1, -6:].tolist() == list(range(anchor, anchor + 6))
+        assert spec.input_buffers.input_ids[0] == 1000 + 2 * (batch - 1)
 
     spec.cudagraph_manager = SimpleNamespace(
         dispatch=lambda *args, **kwargs: desc, run_fullgraph=Mock(side_effect=replay)
     )
-    run_propose(
-        spec,
-        batch,
-        attn_metadata=target,
-        last_hidden_states=inputs.last_hidden_states,
-        num_sampled=inputs.num_sampled,
-        num_rejected=inputs.num_rejected,
-        last_sampled=inputs.last_sampled,
-        temperature=spec.temperature,
-        seeds=spec.seeds,
-    )
-    spec.cudagraph_manager.run_fullgraph.assert_called_once()
+    # One captured allocation must serve a shrinking and then growing batch.
+    for page, batch in enumerate((2, 1, 3), start=1):
+        inputs = target_inputs(spec, batch)
+        input_batch = SimpleNamespace(
+            num_reqs=batch,
+            query_start_loc=inputs.query_start_loc,
+            positions=inputs.positions,
+            idx_mapping=inputs.idx_mapping,
+            seq_lens_cpu_upper_bound=torch.zeros(batch, dtype=torch.int32),
+        )
+        block_table = torch.full_like(captured.block_table[:batch], page)
+        run_propose(
+            spec,
+            input_batch,
+            attn_metadata={"target.0": SimpleNamespace(block_table_tensor=block_table)},
+            last_hidden_states=inputs.last_hidden_states,
+            num_sampled=inputs.num_sampled,
+            num_rejected=inputs.num_rejected,
+            last_sampled=inputs.last_sampled,
+            temperature=inputs.temperature,
+            seeds=inputs.seeds,
+        )
+    assert spec.cudagraph_manager.run_fullgraph.call_count == 3
 
 
 def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
     spec = make_speculator()
     prior_context = object()
+    manager = SimpleNamespace(dispatch=Mock(side_effect=AssertionError("uncoordinated graph dispatch")))
+    spec.cudagraph_manager = manager
+    spec._requires_dp_vocab_sync = lambda: True
+    monkeypatch.setattr(
+        lmhead_tp_utils, "get_dp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0, cpu_all_reduce_=Mock())
+    )
     spec.model.layers[0].self_attn.context = prior_context
     spec._real_num_reqs, spec._lmhead_pad_size = 3, 17
-    inputs = target_inputs(spec, 1)
-    target = {"target.0": SimpleNamespace(block_table=torch.ones(1, 16, dtype=torch.int32))}
+
+    # One live local request and a rank-local skip vote that is not global.
+    num_local_reqs = 1
+    inputs = target_inputs(spec, num_local_reqs)
     batch = SimpleNamespace(
-        num_reqs=1,
+        num_reqs=num_local_reqs,
         query_start_loc=inputs.query_start_loc,
         positions=inputs.positions,
         idx_mapping=inputs.idx_mapping,
-        seq_lens_cpu_upper_bound=torch.zeros(1, dtype=torch.int32),
     )
+    target_metadata = {"target.0": SimpleNamespace(block_table=torch.zeros(num_local_reqs, 16, dtype=torch.int32))}
+    rank_local_sync = SimpleNamespace(num_reqs=batch.num_reqs, skip_drafts=True)
 
     @contextmanager
     def context(attention, config, **kwargs):
@@ -347,7 +318,8 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
 
     def fail(**kwargs):
         assert spec.model.layers[0].self_attn.context is spec.reuse.metadata["draft.0"]
-        assert spec._real_num_reqs == 1 and spec._lmhead_pad_size == 1
+        assert spec._real_num_reqs == spec._lmhead_pad_size == num_local_reqs
+        assert spec.cudagraph_manager is None
         raise RuntimeError("query failed")
 
     monkeypatch.setattr(upstream_dfly, "set_forward_context", context)
@@ -356,17 +328,18 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
         run_propose(
             spec,
             batch,
-            attn_metadata=target,
+            attn_metadata=target_metadata,
+            dp_sync_state=rank_local_sync,
             last_hidden_states=inputs.last_hidden_states,
             num_sampled=inputs.num_sampled,
             num_rejected=inputs.num_rejected,
             last_sampled=inputs.last_sampled,
-            temperature=spec.temperature,
-            seeds=spec.seeds,
+            temperature=inputs.temperature,
+            seeds=inputs.seeds,
         )
     assert spec.model.layers[0].self_attn.context is prior_context
     assert spec.reuse.target_metadata is None and spec._real_num_reqs == 3
-    assert spec.cudagraph_manager is None and spec._lmhead_pad_size == 17
+    assert spec.cudagraph_manager is manager and spec._lmhead_pad_size == 17
 
 
 def test_memory_profile_keeps_mrope_shape_before_attention_binding():

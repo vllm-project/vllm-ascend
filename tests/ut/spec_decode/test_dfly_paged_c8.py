@@ -41,11 +41,20 @@ def test_builder_accounts_mirror_and_fixed_scratch_physically(monkeypatch):
     monkeypatch.setattr(cache_plan.AscendKVCacheConfigBuilder, "_get_pool_bytes_per_block", lambda *_: 64000)
     source = SimpleNamespace(
         layer_name=name,
-        get_kv_cache_spec=lambda _: spec,
         allocate_dfly_c8_cache=lambda *_: None,
         dfly_c8_scratch_pages=0,
         dfly_c8_cache=None,
     )
+    # Imported KV bypasses the local mirror and never queries the source's cache API.
+    config.kv_transfer_config = object()
+    attention_metadata.prepare_scratch_storage(config, [source], torch.device("cpu"))
+    assert source.dfly_c8_cache is None
+    config.kv_transfer_config = None
+
+    if vllm_version_is("0.34.0"):
+        source.get_kv_cache_spec = lambda _: spec
+    else:
+        source.get_kv_cache_config = lambda _: SimpleNamespace(spec=spec)
     attention_metadata.prepare_scratch_storage(config, [source, source], torch.device("cpu"))
     per_block = cache_plan.DFlyKVCacheConfigBuilder()._get_pool_bytes_per_block(config, [object()])
     assert source.dfly_c8_scratch_pages == 8
