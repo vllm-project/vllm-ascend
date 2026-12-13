@@ -9,6 +9,7 @@ import scipy.linalg  # type: ignore
 import torch
 import torch.nn.functional as F
 import torch_npu
+import vllm.envs as envs_vllm
 from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
@@ -1952,7 +1953,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         pivot_prefill = None
         pivot_enabled = (
             self.pivot_config.enabled
-            and not getattr(envs, "VLLM_BATCH_INVARIANT", False)
+            and not getattr(envs_vllm, "VLLM_BATCH_INVARIANT", False)
             and not self.use_sharded_dcp
             and kv_gather_block_ids is None
             and not is_pcp_sharded

@@ -455,7 +455,7 @@ def pivot_topk_selector(q_li, weights, indexer, metadata, q_li_scale, q_li_shape
     _native_topk explicitly, exactly once. Eager and graph paths share this
     function and never mutate metadata fields.
     """
-    from vllm_ascend import envs
+    import vllm.envs as envs_vllm
 
     pivot_config = metadata.pivot_config
     if (
@@ -463,7 +463,7 @@ def pivot_topk_selector(q_li, weights, indexer, metadata, q_li_scale, q_li_shape
         or getattr(indexer, "enable_sparse_li_c8", False)
         or getattr(indexer, "enable_sparse_li_c4", False)
         or getattr(indexer, "topk_tokens", 2048) != 2048
-        or getattr(envs, "VLLM_BATCH_INVARIANT", False)
+        or getattr(envs_vllm, "VLLM_BATCH_INVARIANT", False)
         or pivot_config is None
         or not pivot_config.enabled
         # The builder normally skips installing the selector for sharded/gather

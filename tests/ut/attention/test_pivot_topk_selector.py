@@ -12,9 +12,11 @@ import copy
 import inspect
 import pathlib
 import sys
+import textwrap
 import types
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -67,6 +69,30 @@ def _indexer_cache_slot_constants():
                 if isinstance(target, ast.Name):
                     values[target.id] = node.value.value
     return values["INDEXER_K_CACHE_SLOT"], values["INDEXER_SCALE_CACHE_SLOT"]
+
+
+def _real_indexer_select_post_process(torch_npu_stub):
+    """Compile the production ``indexer_select_post_process`` body.
+
+    The CPU gate environment cannot import ``device_op`` for real, so the
+    function is lifted out of the production source and executed with only the
+    globals its C8 branch needs. The branch that runs (asserts, shape views,
+    quantized lightning-indexer call) is therefore production code, not a stub.
+    """
+    source_text = _DEVICE_OP_SOURCE.read_text(encoding="utf-8")
+    tree = ast.parse(source_text)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "indexer_select_post_process":
+            segment = ast.get_source_segment(source_text, node)
+            namespace: dict = {
+                "torch": torch,
+                "Any": Any,
+                "INT64_MAX": 2**63 - 1,
+                "torch_npu": torch_npu_stub,
+            }
+            exec(compile(textwrap.dedent(segment), "<device_op_c8>", "exec"), namespace)
+            return namespace["indexer_select_post_process"]
+    raise AssertionError("indexer_select_post_process is missing from device_op.py")
 
 
 def _topk_selector_gate():
@@ -271,6 +297,150 @@ class TestPivotTopkSelector(unittest.TestCase):
             self.assertIsNone(bound.arguments["q_li_shape_ori"])
             self.assertEqual(bound.arguments["topk"], indexer.topk_tokens)
 
+    def test_c8_fallback_forwards_q_li_shape_ori(self):
+        recorded = {}
+
+        def fake(*args, **kwargs):
+            recorded["q_li_shape_ori"] = args[2]
+            return "native"
+
+        indexer_stub = types.ModuleType("vllm_ascend.attention.indexer")
+        indexer_stub.INDEXER_K_CACHE_SLOT = 0
+        indexer_stub.INDEXER_SCALE_CACHE_SLOT = 1
+        device_op_stub = types.ModuleType("vllm_ascend.device.device_op")
+        device_op_stub.DeviceOperator = SimpleNamespace(indexer_select_post_process=fake)
+        indexer = _FakeIndexer()
+        indexer.enable_sparse_li_c8 = True
+        ori_shape = (4, 1, 8)
+        with mock.patch.dict(
+            sys.modules,
+            {"vllm_ascend.attention.indexer": indexer_stub, "vllm_ascend.device.device_op": device_op_stub},
+        ):
+            out = pivot_indexer.pivot_topk_selector(
+                torch.zeros(4, 8), torch.zeros(4, 1, 8), indexer, _metadata(), torch.zeros(4, 1), ori_shape
+            )
+        self.assertEqual(out, "native")
+        self.assertEqual(recorded["q_li_shape_ori"], ori_shape)
+
+    def test_c8_fallback_runs_real_device_operator_branch(self):
+        """The C8 rejection path must satisfy the real DeviceOperator contract:
+        a non-None q_li_shape_ori, a (k, scale) cache pair, and F16 weights."""
+        calls = {}
+
+        def fake_quant_lightning_indexer(**kwargs):
+            calls.update(kwargs)
+            return torch.zeros(4, 1, 2048, dtype=torch.int32)
+
+        real = _real_indexer_select_post_process(
+            SimpleNamespace(npu_quant_lightning_indexer=fake_quant_lightning_indexer)
+        )
+        indexer_stub = types.ModuleType("vllm_ascend.attention.indexer")
+        indexer_stub.INDEXER_K_CACHE_SLOT = 0
+        indexer_stub.INDEXER_SCALE_CACHE_SLOT = 1
+        device_op_stub = types.ModuleType("vllm_ascend.device.device_op")
+        device_op_stub.DeviceOperator = SimpleNamespace(indexer_select_post_process=real)
+        indexer = _FakeIndexer()
+        indexer.enable_sparse_li_c8 = True
+        indexer.k_cache.kv_cache = (
+            torch.zeros(2, 4, 1, 8),
+            torch.zeros(2, 4, 1, 8),
+        )
+        ori_shape = (2, 4, 8)
+        with mock.patch.dict(
+            sys.modules,
+            {"vllm_ascend.attention.indexer": indexer_stub, "vllm_ascend.device.device_op": device_op_stub},
+        ):
+            out = pivot_indexer.pivot_topk_selector(
+                torch.zeros(8, 8),
+                torch.zeros(8, 8),
+                indexer,
+                _metadata(),
+                torch.zeros(2, 4),
+                ori_shape,
+            )
+        self.assertEqual(out.shape, (4, 1, 2048))
+        self.assertEqual(calls["query"].shape, ori_shape)
+        self.assertEqual(calls["query_dequant_scale"].shape, (2, 4))
+        self.assertEqual(calls["key_dequant_scale"].shape, (2, 4, 8))
+        self.assertEqual(calls["block_table"].shape, (2, 2))
+        self.assertEqual(calls["weights"].dtype, torch.float16)
+        self.assertEqual(calls["sparse_count"], 2048)
+        self.assertEqual(calls["layout_query"], "TND")
+
+    def test_non_2048_topk_uses_native_once(self):
+        indexer = _FakeIndexer()
+        indexer.topk_tokens = 1024
+        result, sentinel, calls = _call(indexer=indexer)
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(calls), 1)
+
+    def test_batch_invariant_uses_native_once(self):
+        import vllm.envs as envs_vllm
+
+        with mock.patch.object(envs_vllm, "VLLM_BATCH_INVARIANT", True, create=True):
+            result, sentinel, calls = _call()
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(calls), 1)
+
+    def test_prefill_only_batch_still_uses_pivot(self):
+        """With decode disabled the prefill tail must still take the PIVOT path."""
+        expected = torch.arange(8, dtype=torch.int32).view(8, 1, 1)
+        metadata = _metadata(
+            num_actual_tokens=8,
+            num_decode_tokens=0,
+            num_decodes=0,
+            pivot_decode_g=None,
+            pivot_config=PivotConfig(enabled=True, enable_decode=False, prefill_group_size=4),
+        )
+        native_calls = []
+
+        def native(*args, **kwargs):
+            native_calls.append(args)
+            return None
+
+        with (
+            mock.patch.object(pivot_indexer, "_native_topk", native),
+            mock.patch.object(pivot_indexer.PivotIndexer, "select_topk_prefill", return_value=expected),
+        ):
+            result = pivot_indexer.pivot_topk_selector(
+                torch.zeros(8, 1, 8), torch.zeros(8, 1, 8), _FakeIndexer(), metadata, None
+            )
+        self.assertIs(result, expected)
+        self.assertEqual(native_calls, [])
+
+    def test_decode_only_batch_still_uses_pivot(self):
+        """With prefill grouping off the decode segment must still use PIVOT."""
+        expected = torch.arange(4, dtype=torch.int32).view(4, 1, 1)
+        metadata = _metadata(pivot_config=PivotConfig(enabled=True, prefill_group_size=0))
+        native_calls = []
+
+        def native(*args, **kwargs):
+            native_calls.append(args)
+            return None
+
+        with (
+            mock.patch.object(pivot_indexer, "_native_topk", native),
+            mock.patch.object(pivot_indexer.PivotIndexer, "select_topk", return_value=expected),
+        ):
+            result = pivot_indexer.pivot_topk_selector(
+                torch.zeros(4, 1, 8), torch.zeros(4, 1, 8), _FakeIndexer(), metadata, None
+            )
+        self.assertIs(result, expected)
+        self.assertEqual(native_calls, [])
+
+    def test_mixed_batch_non_2048_topk_uses_native_once(self):
+        """A mixed decode+prefill batch with a non-2048 budget rejects as a whole."""
+        indexer = _FakeIndexer()
+        indexer.topk_tokens = 1024
+        metadata = _metadata(
+            num_actual_tokens=8,
+            num_decode_tokens=4,
+            pivot_config=PivotConfig(enabled=True, prefill_group_size=4),
+        )
+        result, sentinel, calls = _call(indexer=indexer, metadata=metadata)
+        self.assertIs(result, sentinel)
+        self.assertEqual(len(calls), 1)
+
 
 def _eval_gate(is_pcp_sharded, enabled=True, use_sharded_dcp=False, gather=None):
     """Evaluate the builder's inline gate expression with the given batch flags."""
@@ -278,7 +448,7 @@ def _eval_gate(is_pcp_sharded, enabled=True, use_sharded_dcp=False, gather=None)
     sentinel = object()
     namespace = {
         "self": SimpleNamespace(use_sharded_dcp=use_sharded_dcp, pivot_config=PivotConfig(enabled=enabled)),
-        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
+        "envs_vllm": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         "kv_gather_block_ids": gather,
         "is_pcp_sharded": is_pcp_sharded,
         "pivot_topk_selector": sentinel,
@@ -354,6 +524,17 @@ class TestPivotConfigAndPrefill(unittest.TestCase):
                 with self.subTest(tensor=name):
                     self.assertEqual(value.device, block_table.device)
                     self.assertEqual(value.dtype, torch.int32)
+
+    def test_reuse_prefill_geometry_skips_group_bt(self):
+        cum = torch.tensor([5, 9], dtype=torch.int32)
+        seq_lens = torch.tensor([10, 12], dtype=torch.int32)
+        bt = torch.arange(8, dtype=torch.int32).view(2, 4)
+        geo = pivot_indexer.build_prefill_geometry(cum, seq_lens, bt, 0, group_size=4, reuse=True)
+        self.assertIsNotNone(geo)
+        self.assertIsNone(geo.group_bt)
+        self.assertIsNone(geo.aslq_refine)
+        self.assertIsNone(geo.sequence_lengths)
+        self.assertEqual(geo.N_tail, 9)
 
 
 class TestWeightedReuse(unittest.TestCase):
@@ -457,57 +638,6 @@ class TestWeightedReuse(unittest.TestCase):
         torch.testing.assert_close(
             self.state.pool_query(queries, torch.tensor([4, 8]), torch.tensor([8192, 8192])), queries
         )
-
-    def test_c8_fallback_forwards_q_li_shape_ori(self):
-        recorded = {}
-
-        def fake(*args, **kwargs):
-            recorded["q_li_shape_ori"] = args[2]
-            return "native"
-
-        indexer_stub = types.ModuleType("vllm_ascend.attention.indexer")
-        indexer_stub.INDEXER_K_CACHE_SLOT = 0
-        indexer_stub.INDEXER_SCALE_CACHE_SLOT = 1
-        device_op_stub = types.ModuleType("vllm_ascend.device.device_op")
-        device_op_stub.DeviceOperator = SimpleNamespace(indexer_select_post_process=fake)
-        indexer = _FakeIndexer()
-        indexer.enable_sparse_li_c8 = True
-        ori_shape = (4, 1, 8)
-        with mock.patch.dict(
-            sys.modules,
-            {"vllm_ascend.attention.indexer": indexer_stub, "vllm_ascend.device.device_op": device_op_stub},
-        ):
-            out = pivot_indexer.pivot_topk_selector(
-                torch.zeros(4, 8), torch.zeros(4, 1, 8), indexer, _metadata(), torch.zeros(4, 1), ori_shape
-            )
-        self.assertEqual(out, "native")
-        self.assertEqual(recorded["q_li_shape_ori"], ori_shape)
-
-    def test_non_2048_topk_uses_native_once(self):
-        indexer = _FakeIndexer()
-        indexer.topk_tokens = 1024
-        result, sentinel, calls = _call(indexer=indexer)
-        self.assertIs(result, sentinel)
-        self.assertEqual(len(calls), 1)
-
-    def test_batch_invariant_uses_native_once(self):
-        from vllm_ascend import envs
-
-        with mock.patch.object(envs, "VLLM_BATCH_INVARIANT", True, create=True):
-            result, sentinel, calls = _call()
-        self.assertIs(result, sentinel)
-        self.assertEqual(len(calls), 1)
-
-    def test_reuse_prefill_geometry_skips_group_bt(self):
-        cum = torch.tensor([5, 9], dtype=torch.int32)
-        seq_lens = torch.tensor([10, 12], dtype=torch.int32)
-        bt = torch.arange(8, dtype=torch.int32).view(2, 4)
-        geo = pivot_indexer.build_prefill_geometry(cum, seq_lens, bt, 0, group_size=4, reuse=True)
-        self.assertIsNotNone(geo)
-        self.assertIsNone(geo.group_bt)
-        self.assertIsNone(geo.aslq_refine)
-        self.assertIsNone(geo.sequence_lengths)
-        self.assertEqual(geo.N_tail, 9)
 
 
 if __name__ == "__main__":

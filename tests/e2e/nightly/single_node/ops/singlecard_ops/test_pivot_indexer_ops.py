@@ -22,14 +22,19 @@ entries of each row: for grouped refine rows that is the retained history plus
 the group's newly visible window keys, and for reuse rows it is the keys
 visible to that raw token, capped at the budget.
 
-Every case uses an identity page table, so KV positions coincide with physical
-token slots, and every batch is short enough that the documented geometry alone
-determines the expected selection. That keeps the checks independent of the
-emission order and of the scoring tie-break. Coverage: grouped refine and
-reuse rows, FP16 and BF16 activations, FP32 and activation-dtype weights, the
-``-1`` padding contract, the ``aslk`` validity contract, determinism, and the
-argument validation of both schemas. The tensors use binary fractions so the
-expected arithmetic stays exact in every supported dtype.
+The short cases use an identity page table, so KV positions coincide with
+physical token slots, and every batch is short enough that the documented
+geometry alone determines the expected selection. The long-history cases use a
+reversed page table and a strictly monotone score distribution, and compare
+both coarse and refine output against an independent PyTorch reference across
+the 4095/4096 boundary, a partial tail group (``q_len=5, g=4``), and the
+grouped reuse path with real top-2048 eviction. That keeps the checks
+independent of the emission order and of the scoring tie-break. Coverage:
+grouped refine and reuse rows, FP16 and BF16 activations, FP32 and
+activation-dtype weights, the ``-1`` padding contract, the ``aslk`` validity
+contract, determinism, and the argument validation of both schemas. The tensors
+use binary fractions or small integers so the expected arithmetic stays exact
+in every supported dtype.
 """
 
 import pytest
@@ -251,52 +256,184 @@ def test_refine_argument_validation():
         )
 
 
-def test_long_history_non_identity_block_table_reuse_and_refine():
-    """Verify >4096-token history, partial tail groups, and reversed block_table."""
-    require_pivot_ops()
-    block_size = 128
-    kv_len = 4224  # > 4096, exercises grouped reuse and real top-2048 eviction
-    q_len = 5  # group_size=4 -> 1 full group + 1 partial tail group of size 1
-    num_blocks = kv_len // block_size
-    torch.manual_seed(7)
-    key = torch.randn(num_blocks, block_size, 1, 16, dtype=torch.bfloat16)
-    query = torch.randn(q_len, 1, 16, dtype=torch.bfloat16)
-    weights = torch.ones(q_len, 1, dtype=torch.float32)
-    # Non-identity reversed physical block table
-    block_table = torch.arange(num_blocks - 1, -1, -1, dtype=torch.int32).unsqueeze(0)
+LONG_HISTORY_QUERY = 5
+LONG_HISTORY_GROUP = 4
+SCORE_SCALE = HEAD_DIM
 
-    coarse, aslk = torch.ops._C_ascend.npu_indexer_coarse_screen(
-        query.npu(),
-        weights.npu(),
-        key.npu(),
-        actual_seq_lengths_query=torch.tensor([q_len], dtype=torch.int32, device="npu"),
-        actual_seq_lengths_key=torch.tensor([kv_len], dtype=torch.int32, device="npu"),
-        block_table=block_table.npu(),
+
+def _position_scores(positions: torch.Tensor) -> torch.Tensor:
+    """Strictly increasing integer value of each logical KV position.
+
+    Scores stay far below ``2 ** 24`` so every product and sum is exact in
+    FP32, which makes the ranking independent of accumulation order.
+    """
+    return SCORE_SCALE * (positions % SCORE_SCALE) + positions // SCORE_SCALE
+
+
+def make_long_history_inputs(key_len: int, query_len: int = LONG_HISTORY_QUERY) -> dict:
+    """Inputs whose PIVOT score grows strictly with the logical KV position.
+
+    Only the first query head carries signal: ``query[t, 0, 0] = (t + 1) *
+    128`` and ``query[t, 0, 1] = t + 1`` against ``key[p, 0, 0] = p // 128`` and
+    ``key[p, 0, 1] = p % 128``. The weighted head sum therefore equals
+    ``(t + 1) * p`` for every token ``t``, so the top-k selection is an
+    unambiguous function of the position and cannot be satisfied by an
+    accidental tie-break. The page table is reversed: logical page ``p`` maps
+    to physical page ``pages - 1 - p``, so a position-blind implementation
+    would select physical slots instead.
+    """
+    pages = (key_len + PAGE_SIZE - 1) // PAGE_SIZE
+    positions = torch.arange(pages * PAGE_SIZE, dtype=torch.int64)
+    key = torch.zeros(pages * PAGE_SIZE, 1, HEAD_DIM, dtype=torch.bfloat16)
+    key[:, 0, 0] = (positions // SCORE_SCALE).to(torch.bfloat16)
+    key[:, 0, 1] = (positions % SCORE_SCALE).to(torch.bfloat16)
+    key = key.view(pages, PAGE_SIZE, 1, HEAD_DIM).flip(0).contiguous()
+    tokens = torch.arange(1, query_len + 1, dtype=torch.int64)
+    query = torch.zeros(query_len, NUM_HEADS, HEAD_DIM, dtype=torch.bfloat16)
+    query[:, 0, 0] = (tokens * SCORE_SCALE).to(torch.bfloat16)
+    query[:, 0, 1] = tokens.to(torch.bfloat16)
+    return {
+        "query": query,
+        "weights": torch.ones(query_len, NUM_HEADS, dtype=torch.float32),
+        "key": key,
+        "block_table": torch.arange(pages - 1, -1, -1, dtype=torch.int32).view(1, pages),
+        "query_ends": torch.tensor([query_len], dtype=torch.int32),
+        "key_lengths": torch.tensor([key_len], dtype=torch.int32),
+    }
+
+
+def group_geometry(key_len: int, query_len: int, group_size: int):
+    """Group end offsets and the KV horizon visible at each group's last query."""
+    ends: list[int] = []
+    horizons: list[int] = []
+    for start in range(0, query_len, group_size):
+        count = min(group_size, query_len - start)
+        ends.append(start + count)
+        horizons.append(key_len - query_len + start + count)
+    return ends, horizons
+
+
+def reference_reuse_rows(key_len: int, query_len: int, group_size: int, budget: int) -> list[list[int]]:
+    """Grouped reuse rows: top-``budget`` history of the group, with the tail of
+    each raw token's row replaced by the keys that token alone can see."""
+    rows: list[list[int]] = []
+    for start in range(0, query_len, group_size):
+        copies = min(group_size, query_len - start)
+        visible = key_len - query_len + start + 1
+        history = list(range(max(visible - budget, 0), visible))[::-1]
+        for token in range(copies):
+            row = history[:]
+            for extra in range(token):
+                row[budget - token + extra] = visible + extra
+            rows.append(sorted(row))
+    return rows
+
+
+def reference_grouped_candidates(key_len: int, query_len: int, group_size: int, budget: int) -> list[list[int]]:
+    """Grouped coarse rows: ranked history, its local window union, and the
+    group's own ``count`` new keys, evicting the lowest non-window history."""
+    groups: list[list[int]] = []
+    for start in range(0, query_len, group_size):
+        count = min(group_size, query_len - start)
+        horizon = key_len - query_len + start + count
+        upper = horizon - count
+        low = max(upper - budget, 0)
+        history = list(range(low, upper))[::-1]
+        window_start = max(upper - (group_size - 1), 0)
+        retained = set(range(low, upper))
+        missing = [pos for pos in range(window_start, upper) if pos not in retained]
+        remove = len(history) + count + len(missing) - budget
+        cut = len(history)
+        while remove > 0:
+            cut -= 1
+            if history[cut] < window_start:
+                remove -= 1
+        kept = history[:cut] + [pos for pos in history[cut:] if pos >= window_start]
+        kept += list(range(upper, horizon))
+        kept += missing
+        groups.append(kept)
+    return groups
+
+
+def reference_refine_rows(candidates: list[list[int]], key_len: int, query_len: int,
+                          group_size: int, sparse: int) -> list[list[int]]:
+    """Per-token refine rows: the highest-scoring causally visible candidates."""
+    rows: list[list[int]] = []
+    for token in range(query_len):
+        horizon = key_len - query_len + token + 1
+        visible = [pos for pos in candidates[token // group_size] if pos < horizon]
+        rows.append(sorted(sorted(visible, reverse=True)[:sparse]))
+    return rows
+
+
+@pytest.mark.parametrize("key_len", [4224, 4608])
+def test_reuse_grouped_path_selects_all_high_score_keys(key_len):
+    """Above 4095 historical keys the reuse route ranks group means and then
+    expands one row per raw token. The row must keep every high-score key and
+    the reversed page table must not leak physical slots."""
+    require_pivot_ops()
+    inputs = make_long_history_inputs(key_len)
+    candidates, aslk = run_coarse_screen(inputs, group_size=LONG_HISTORY_GROUP,
+                                         coarse_count=COARSE_COUNT, reuse=True)
+    expected_rows = reference_reuse_rows(key_len, LONG_HISTORY_QUERY, LONG_HISTORY_GROUP, COARSE_COUNT)
+    expected_aslk = [min(key_len - LONG_HISTORY_QUERY + token + 1, COARSE_COUNT)
+                     for token in range(LONG_HISTORY_QUERY)]
+    assert candidates.shape == (LONG_HISTORY_QUERY, COARSE_COUNT)
+    assert aslk.tolist() == expected_aslk
+    for token in range(LONG_HISTORY_QUERY):
+        assert sorted(valid_ids(candidates[token], COARSE_COUNT)) == expected_rows[token], (
+            f"token {token}: reuse row diverged from the grouped reference")
+
+
+@pytest.mark.parametrize("key_len", [4094, 4095, 4096, 4224])
+def test_refine_grouped_path_matches_reference_across_boundary(key_len):
+    """Coarse grouping and refine stay exact across the 4095/4096 boundary:
+    the history prefix, the partial tail group (q_len=5, g=4) and the refine
+    top-2048 must match the independent grouped reference."""
+    require_pivot_ops()
+    inputs = make_long_history_inputs(key_len)
+    ends, horizons = group_geometry(key_len, LONG_HISTORY_QUERY, LONG_HISTORY_GROUP)
+    # One page-table row per group, mirroring the production group geometry.
+    group_table = inputs["block_table"].repeat(len(ends), 1)
+    candidates, aslk = torch.ops._C_ascend.npu_indexer_coarse_screen(
+        inputs["query"].npu(),
+        inputs["weights"].npu(),
+        inputs["key"].npu(),
+        actual_seq_lengths_query=torch.tensor(ends, dtype=torch.int32).npu(),
+        actual_seq_lengths_key=torch.tensor(horizons, dtype=torch.int32).npu(),
+        block_table=group_table.npu(),
         coarse_count=COARSE_COUNT,
         has_window=1,
-        group_size=4,
+        group_size=LONG_HISTORY_GROUP,
         proxy_mode=1,
         is_modify_localwindow=False,
     )
-    assert coarse.shape == (q_len, COARSE_COUNT)
+    torch.npu.synchronize()
+    expected_candidates = reference_grouped_candidates(key_len, LONG_HISTORY_QUERY, LONG_HISTORY_GROUP, COARSE_COUNT)
+    assert candidates.shape == (len(ends), COARSE_COUNT)
+    assert aslk.tolist() == [len(row) for row in expected_candidates]
+    for group, expected in enumerate(expected_candidates):
+        assert sorted(valid_ids(candidates[group], COARSE_COUNT)) == sorted(expected), (
+            f"group {group}: coarse row diverged from the grouped reference")
+
     refined = torch.ops._C_ascend.npu_indexer_refine(
-        query.npu(),
-        key.npu(),
-        weights.npu(),
-        coarse,
-        sequence_lengths=torch.tensor([kv_len - 1, kv_len], dtype=torch.int32, device="npu"),
-        actual_seq_lengths_query=torch.tensor([4, q_len], dtype=torch.int32, device="npu"),
-        actual_seq_lengths_key=aslk,
-        block_table=torch.cat([block_table, block_table], dim=0).npu(),
+        inputs["query"].npu(),
+        inputs["key"].npu(),
+        inputs["weights"].npu(),
+        candidates.npu(),
+        sequence_lengths=torch.tensor(horizons, dtype=torch.int32).npu(),
+        actual_seq_lengths_query=torch.tensor(ends, dtype=torch.int32).npu(),
+        actual_seq_lengths_key=aslk.npu(),
+        block_table=group_table.npu(),
         layout_query="TND",
         layout_key="PA_BSND",
         sparse_count=REFINE_COUNT,
-        window_size=4,
+        window_size=LONG_HISTORY_GROUP,
     )
-    assert refined.shape == (q_len, 1, REFINE_COUNT)
-    for row in range(q_len):
-        ids = valid_ids(refined[row, 0], REFINE_COUNT)
-        assert len(ids) == REFINE_COUNT
-        assert max(ids) < kv_len
-            window_size=2,
-        )
+    torch.npu.synchronize()
+    expected_rows = reference_refine_rows(expected_candidates, key_len, LONG_HISTORY_QUERY,
+                                          LONG_HISTORY_GROUP, REFINE_COUNT)
+    assert refined.shape == (LONG_HISTORY_QUERY, 1, REFINE_COUNT)
+    for token in range(LONG_HISTORY_QUERY):
+        assert sorted(valid_ids(refined[token, 0], REFINE_COUNT)) == expected_rows[token], (
+            f"token {token}: refine row diverged from the exact per-query reference")

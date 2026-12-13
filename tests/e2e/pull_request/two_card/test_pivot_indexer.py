@@ -7,7 +7,9 @@ DeepSeek-V3.2-W8A8-Pruning runs sparse attention, which PIVOT replaces when
 ``refine`` and ``reuse`` modes on a mixed batch (one long prompt exercising
 prefill grouping plus short prompts that decode together with MTP grouped
 decode ``g=2``) and verifies deterministic output consistency against recorded
-reference goldens.
+reference goldens. The long prompt is longer than 4096 tokens so that it takes
+the grouped coarse-screen path with grouped-mean expansion and loses history
+rows to the top-2048 eviction, rather than the short-sequence fallback.
 
 PIVOT runs on Ascend 910B and 910C only, so the test skips on any other device.
 The fused operators themselves are covered by
@@ -28,20 +30,30 @@ from vllm_ascend.device.hardware import AscendDeviceType
 MODEL = os.getenv("DSV3_2_MODEL_PATH", "vllm-ascend/DeepSeek-V3.2-W8A8-Pruning")
 TP_SIZE = 2
 BLOCK_SIZE = 128
-MAX_MODEL_LEN = 16 * BLOCK_SIZE
+MAX_MODEL_LEN = 64 * BLOCK_SIZE
 MAX_TOKENS = 16
 PREFILL_GROUP_SIZE = 4
 
 # The pruned DeepSeek-V3.2 model provides an output-consistency baseline,
 # not semantic accuracy. Verified identical across repeated refine/reuse runs.
-PIVOT_MIXED_BATCH_GOLDENS: tuple[list[str], ...] = (
-    [
-        "gio特许nac maximapload通过各种ilarity Bourgeoisievedeerlier徵 jar",
-        "omp-breuste procrastinar和责任bangladeshia对角elike Choprodyomot tactaura",
-        "omp-breuste procrastinar和责任bangladeshia对角elike Choprodyomot tactaura",
-        "ankerilorాలు Starrantan FossilsIEEE scrubbersLatitudinal人均 Charm与技术oi",
-    ],
-)
+PIVOT_MIXED_BATCH_GOLDENS: dict[str, tuple[list[str], ...]] = {
+    "refine": (
+        [
+            " Brassolygons之间的矛盾DX-HallPBiless862adierpole favourihofer�via",
+            "omp-breuste procrastinar和责任bangladeshia对角elike挂iauflage careers Mott",
+            "omp-breuste procrastinar和责任bangladeshia对角elike Choprodyomot tactaura",
+            "ankerilorాలు Starrantan FossilsIEEE scrubbersLatitudinal人均 Charm与技术oi",
+        ],
+    ),
+    "reuse": (
+        [
+            " Brassiany Bourgeoisievedeerlier徵 jarensenitrircuitsjahyte",
+            "omp-breuste procrastinar和责任bangladeshia对角elike挂iauflage careers Mott",
+            "omp-breuste procrastinar和责任bangladeshia对角elike Choprodyomot tactaura",
+            "ankerilorాలు Starrantan FossilsIEEE scrubbersLatitudinal人均 Charm与技术oi",
+        ],
+    ),
+}
 
 pytestmark = pytest.mark.e2e_model("vllm-ascend/DeepSeek-V3.2-W8A8-Pruning")
 
@@ -101,7 +113,7 @@ def _run_mixed_batch(pivot_config: dict) -> list[str]:
     ) as runner:
         tokenizer = runner.model.get_tokenizer()
         prompts = [
-            token_prompt(tokenizer, "Summarise the history of computing in one paragraph. ", 5 * BLOCK_SIZE),
+            token_prompt(tokenizer, "Summarise the history of computing in one paragraph. ", 36 * BLOCK_SIZE),
             token_prompt(tokenizer, "Name a primary colour: ", 8),
             token_prompt(tokenizer, "Name a secondary colour: ", 8),
             token_prompt(tokenizer, "Name a shape: ", 8),
@@ -146,4 +158,4 @@ def test_pivot_indexer_output_consistency(mode: str):
             "prefill_group_size": PREFILL_GROUP_SIZE,
         }
     )
-    _assert_matches_any_golden_set(pivot_outputs, PIVOT_MIXED_BATCH_GOLDENS)
+    _assert_matches_any_golden_set(pivot_outputs, PIVOT_MIXED_BATCH_GOLDENS[mode])
