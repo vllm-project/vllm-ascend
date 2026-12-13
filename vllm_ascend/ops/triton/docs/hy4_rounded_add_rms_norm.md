@@ -22,11 +22,11 @@ The public Triton entry requires matching shapes; model construction owns norm-w
 ## Origin and Differences
 
 - **Origin**: HY4 Flash DFly adaptation from #24524, split into #25715.
-- **Differences**: The HY4 wrapper delegates to `step5/fused_add_rms_norm.py::rounded_add_rms_norm`; its private Triton kernel is removed. The shared kernel adds a compile-time rounded-residual mode and input strides. HY4 retains the BF16 addition boundary and disabled FP fusion. Step5 keeps its existing FP32 residual, output cast, grid and compiler defaults. Continuous columns use the shared singleton-row reduction; strided columns retain a 1D reduction. Width and epsilon remain compile-time constants in the HY4 entry. On Ascend950DT, matched graph microbenchmarks at H4096/B1,8,16,32/Q6 improved contiguous operator latency by 7.5%–14.4% and strided latency by 3.3%–5.3%, with reference accuracy checks passing. This is operator-only evidence, not model throughput or accuracy qualification. There is no standalone warmup registration; runtime/dummy/capture share the wrapper.
+- **Differences**: The HY4 wrapper delegates to `step5/fused_add_rms_norm.py::rounded_add_rms_norm`; its private Triton kernel is removed. The shared kernel adds a compile-time rounded-residual mode and input strides. HY4 retains the BF16 addition boundary and disabled FP fusion. Step5 keeps its existing FP32 residual, output cast, grid and compiler defaults. Both contiguous and strided columns retain HY4's original 1D reduction order. Width and epsilon remain compile-time constants in the HY4 entry. The faster singleton-row reduction is retained only for the existing Step5 entry; applying it to HY4 changes a few BF16 outputs by one ULP and was rejected. There is no standalone warmup registration; runtime/dummy/capture share the wrapper.
 
 ## Test Cases
 
-One BF16 B32/Q6 case with strided inputs, exact residual values, RMS reference tolerances and no input mutation. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
+One BF16 B32/Q6 case with strided inputs, exact residual values, RMS reference tolerances and no input mutation. The same case checks bitwise layout invariance after making inputs contiguous, catching changes in reduction rounding. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_rounded_add_rms_norm.py::test_add_rms_preserves_rounding_and_inputs

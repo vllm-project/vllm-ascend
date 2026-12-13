@@ -44,11 +44,10 @@ def _fused_add_rms_norm_cast_kernel(
         weight = weight + 1.0
 
     # Retain the singleton row dimension so the RMS reduction returns a [1] tensor.
-    # A 1D reduction lowered to scalar extraction and rebroadcast on Ascend 950DT.
-    # Strided columns instead need 1D gathers: the 2D gather is much slower.
-    STRIDED_COLUMNS: tl.constexpr = ROUND_RESIDUAL and (X_COL_STRIDE != 1 or RESIDUAL_COL_STRIDE != 1)
-    cols = offset_d if STRIDED_COLUMNS else offset_d[None, :]
-    mask = mask_d if STRIDED_COLUMNS else mask_d[None, :]
+    # Step5 keeps its faster singleton-row reduction. The rounded entry retains
+    # HY4's 1D reduction order, including on contiguous input, to preserve rounding.
+    cols = offset_d if ROUND_RESIDUAL else offset_d[None, :]
+    mask = mask_d if ROUND_RESIDUAL else mask_d[None, :]
     for index in tl.range(start_row, end_row):
         row = core_id if ROUND_RESIDUAL else index
         offset = row * hidden_size + cols
@@ -62,9 +61,9 @@ def _fused_add_rms_norm_cast_kernel(
                 values = values.to(x_ptr.dtype.element_ty).to(tl.float32)
             tl.store(residual_out_ptr + offset, values, mask=mask)
 
-        variance = tl.sum(values * values, axis=0 if STRIDED_COLUMNS else 1) / hidden_size
+        variance = tl.sum(values * values, axis=0 if ROUND_RESIDUAL else 1) / hidden_size
         rstd = tl.rsqrt(variance + eps)
-        if STRIDED_COLUMNS:
+        if ROUND_RESIDUAL:
             out = values * rstd * weight
         else:
             out = values * rstd[:, None] * weight[None, :]

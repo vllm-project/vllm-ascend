@@ -85,8 +85,9 @@ entry only. The existing Step5 entry and eligibility checks retain their
 original behavior. Empty row batches do not launch a kernel.
 
 The new entry adds a rounded-residual constexpr, four stride constexprs, and
-compile-time width/epsilon matching the previous HY4 kernel. Continuous columns
-keep the singleton-row reduction; strided columns use 1D gathers and reduction.
+compile-time width/epsilon matching the previous HY4 kernel. The rounded entry
+retains HY4's 1D reduction order on both contiguous and strided columns; the
+Step5 entry keeps its original singleton-row reduction.
 Existing calls use the original contiguous, unrounded specialization; dtype,
 strides and rounded-mode changes require a new compiled artifact. Runtime and
 graph capture use the same public wrapper.
