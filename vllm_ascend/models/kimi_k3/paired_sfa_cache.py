@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.cache_config import make_kimi_cache_groups
+from vllm_ascend.utils import uses_mooncake_connector
 
 
 def _draft_layer_specs(groups):
@@ -128,7 +129,11 @@ def paired_sfa_cache_groups(config, specs):
         else:
             shared_draft[name] = spec
     if windowed:
-        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed))
+        # A fixed pool cannot trade fewer block IDs for larger Mooncake draft pages.
+        fixed_mooncake_pool = config.cache_config.num_gpu_blocks_override is not None and uses_mooncake_connector(
+            getattr(config, "kv_transfer_config", None)
+        )
+        groups.extend(_paired_sfa_sliding_draft_groups(groups, windowed, resize_manager_blocks=not fixed_mooncake_pool))
     if separate:
         uniform_draft = UniformTypeKVCacheSpecs.from_specs(separate)
         if uniform_draft is None:
@@ -281,15 +286,14 @@ def _size_pp_prefill_window(
         spec = group.kv_cache_spec
         target_ids += cdiv(spec.max_memory_usage_bytes(config), spec.page_size_bytes)
 
-    # Mooncake exchanges kernel pages. Preserve the scheduler's common
-    # alignment and any explicit prefix-hit or context-parallel granularity.
+    # Replicated drafts do not follow the target's DCP interleave. Preserve
+    # kernel, scheduler and prefix-hit alignment for their manager pages.
     prefix = config.cache_config.prefix_match_unit or 1
-    interleave = config.parallel_config.cp_kv_cache_interleave_size
     largest_target = max(target_costs)
     best_cost = None
     best = groups[-1]
     for size in range(kernel, alignment + 1, kernel):
-        if alignment % size or size % prefix or size % interleave:
+        if alignment % size or size % prefix:
             continue
         resized = {name: replace(spec, block_size=size, page_size_padded=None) for name, spec in draft.items()}
         window = UniformTypeKVCacheSpecs.from_specs(resized)
