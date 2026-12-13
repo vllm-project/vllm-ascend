@@ -18,9 +18,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
-import pytest
 import torch
 import torch.nn as nn
 
@@ -118,29 +115,6 @@ class TestFlatGatherEquivalence:
         sin_base = rope.get_cos_and_sin_mla(positions, use_cache=True)[1].clone()
         assert torch.equal(cos_fast, cos_base)
         assert torch.equal(sin_fast, sin_base)
-
-
-@pytest.mark.parametrize("interleaved", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_draft_rope_writes_retained_buffers(monkeypatch, interleaved, dtype):
-    monkeypatch.setattr(rope, "_cos_mla", None)
-    _register_interleaved(monkeypatch, _make_cache())
-    if not interleaved:
-        rope._record_cos_and_sin_cache(_make_cache(seed=1), _make_cache(seed=2))
-    cos = torch.zeros((4, 1, 1, ROTARY_DIM), dtype=dtype)
-    sin = torch.zeros_like(cos)
-    addresses = cos.data_ptr(), sin.data_ptr()
-    for positions in (torch.tensor([0, 5, 5, 63]), torch.tensor([63, 9, 1, 0])):
-        expected = rope.get_cos_and_sin_mla(positions)
-        with patch.object(torch, "index_select", wraps=torch.index_select) as gather:
-            direct = rope.try_gather_mla_rope_into(positions, cos, sin)
-        assert (cos.data_ptr(), sin.data_ptr()) == addresses
-        if dtype == torch.bfloat16:
-            assert direct and torch.equal(cos, expected[0]) and torch.equal(sin, expected[1])
-            assert [call.kwargs["out"].data_ptr() for call in gather.call_args_list] == list(addresses)
-        else:
-            assert not direct and not cos.any() and not sin.any()
-            gather.assert_not_called()
 
 
 class TestRegistrationOverride:

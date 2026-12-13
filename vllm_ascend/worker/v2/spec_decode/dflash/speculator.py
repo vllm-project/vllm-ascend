@@ -23,8 +23,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -179,25 +177,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 first_positions = self.sample_pos[: num_reqs * stride : stride] - 1
                 for builder in self._windowed_flashmla_builders:
                     stack.enter_context(builder.limit_query_positions(first_positions, self.max_model_len))
-            elif (
-                use_band
-                and self.use_a3_mla_sink
-                and batch_desc.cg_mode == CUDAGraphMode.FULL
-                and self.draft_max_seq_len < self.max_model_len
-                and num_reqs == num_reqs_padded
-                and num_tokens == num_reqs * step
-            ):
-                # prepare_dflash_inputs writes a full query block per request.
-                # Below the model limit every row owns a visible causal key.
-                for builder in self._windowed_flashmla_builders:
-                    stack.enter_context(builder.uniform_window_queries(num_reqs, num_tokens))
-                if dcp_local_seq_lens is None and self._refresh_a3_window_graph(
-                    batch_desc, num_reqs, query_start_loc_np, causal
-                ):
-                    # This capture has no host update tasks. The graph reads
-                    # the refreshed tensors directly, with no per-layer dict.
-                    self.draft_graph_replay_metadata = {}
-                    return self.draft_graph_replay_metadata
             if use_fia or use_band:
                 stack.enter_context(
                     build_attn_metadata_factory(
@@ -227,48 +206,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         if batch_desc.cg_mode == CUDAGraphMode.FULL and attn_metadata is not None:
             self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
-
-    def _refresh_a3_window_graph(
-        self,
-        batch_desc: BatchExecutionDescriptor,
-        num_reqs: int,
-        query_start_loc_np: np.ndarray,
-        causal: bool | Mapping[int, bool],
-    ) -> bool:
-        """Refresh one uniform A3 draft group without rebuilding host metadata for every layer."""
-        manager = getattr(self, "query_cudagraph_manager", None)
-        graph = manager.graphs.get(batch_desc) if manager is not None else None
-        if not isinstance(graph, UpdatableGraph) or graph.tasks or len(self.draft_kv_cache_group_ids) != 1:
-            return False
-        gid = self.draft_kv_cache_group_ids[0]
-        groups = self.attn_groups[gid]
-        group_causal = causal if isinstance(causal, bool) else causal.get(gid, True)
-        if not group_causal or len(groups) != 1 or groups[0].backend is not AscendMLABackend:
-            return False
-        group = groups[0]
-        builder = self._windowed_flashmla_builders[0]
-        if group.get_metadata_builder(0).flashmla_state is not builder:
-            return False
-        tokens = batch_desc.num_tokens
-        # Expand fresh manager pages exactly as AttentionGroup.build_metadata
-        # does. Block IDs can change even when the captured shape is fixed.
-        table = group.map_to_kernel_block_table(self.block_tables.input_block_tables[gid][:num_reqs])
-        common = AscendCommonAttentionMetadata(
-            query_start_loc=self.input_buffers.query_start_loc[: num_reqs + 1],
-            query_start_loc_cpu=torch.from_numpy(query_start_loc_np),
-            seq_lens=self.input_buffers.seq_lens[:num_reqs],
-            num_reqs=num_reqs,
-            num_actual_tokens=tokens,
-            num_input_tokens=tokens,
-            max_query_len=self.num_query_per_req,
-            max_seq_len=self.draft_max_seq_len,
-            block_table_tensor=table,
-            slot_mapping=self.block_tables.slot_mappings[gid, :tokens],
-            positions=self.input_buffers.positions[:tokens],
-            causal=True,
-        )
-        builder.build(common, num_reqs, tokens, False)
-        return True
 
     def _split_window_query_padding(self, attn_metadata, valid_queries: list[int]) -> None:
         """Give FIA the valid query prefix and a separate zero-KV sequence for its padding."""

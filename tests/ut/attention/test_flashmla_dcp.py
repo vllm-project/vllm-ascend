@@ -177,7 +177,7 @@ def runtime(monkeypatch):
         values = positions[:, None, None, None].expand(-1, 1, 1, 64).to(torch.bfloat16)
         return values, -values
 
-    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope, try_gather_mla_rope_into=None)
+    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope)
     load("vllm_ascend.attention.a3_mla_sink", "vllm_ascend/attention/a3_mla_sink.py")
     api = load("vllm_ascend.attention.flashmla", "vllm_ascend/attention/flashmla.py")
 

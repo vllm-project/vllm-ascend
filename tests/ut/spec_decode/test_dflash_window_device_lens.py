@@ -15,7 +15,6 @@ branch.
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -29,7 +28,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLADecodeMetadata, AscendMLAImpl, AscendMLAMetadata
-from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
 
@@ -313,15 +311,7 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
         yield
         bounds.pop()
 
-    @contextmanager
-    def uniform_window_queries(reqs, tokens):
-        bounds.append((reqs, tokens))
-        yield
-        bounds.pop()
-
-    spec._windowed_flashmla_builders = (
-        SimpleNamespace(limit_query_positions=limit_query_positions, uniform_window_queries=uniform_window_queries),
-    )
+    spec._windowed_flashmla_builders = (SimpleNamespace(limit_query_positions=limit_query_positions),)
     spec.num_speculative_steps = 7
     spec.sample_pos = torch.zeros(28, dtype=torch.int64)
     spec.sample_pos[::7] = torch.tensor([4093, 4097, 2041, 0])
@@ -338,15 +328,10 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
     monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream_build)
     monkeypatch.setattr(dflash_speculator_module, "prepare_draft_fia_lengths", lambda *_a, **_kw: pytest.fail("D2H"))
 
-    for max_len, rows, expected in [
-        (4095, 3, [(3, 24)] if a3_sink else []),
-        (4095, 4, []),
-        (4096, 3, [([4092, 4096, 2040], 4096)]),
-        (4096, 4, [([4090, 4096, 2040], 4096)]),
-    ]:
+    for max_len, expected in [(4095, []), (4096, [([4092, 4096, 2040], 4096)]), (4096, [([4090, 4096, 2040], 4096)])]:
         spec.draft_max_seq_len = max_len
         metadata = spec._build_uniform_attn_metadata(
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=rows * 8, num_reqs=rows),
+            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4),
             num_reqs=3,
             num_query_per_req=8,
             seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
@@ -358,61 +343,5 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
         assert spec.draft_graph_replay_metadata is metadata
         assert metadata["draft.0"].decode.actual_seq_lengths_q is None
         assert not bounds
-        if max_len == 4096:
+        if expected:
             spec.sample_pos[0] -= 2
-
-
-def test_a3_window_replay_maps_current_pages_only_for_device_only_graphs(monkeypatch):
-    spec = _spec([100, 0])
-    spec.use_a3_mla_sink = True
-    spec.draft_max_seq_len = 108
-    spec.input_buffers.query_start_loc = torch.tensor([0, 8, 8], dtype=torch.int32)
-    spec.draft_kv_cache_group_ids = [1]
-    spec.block_tables = SimpleNamespace(
-        input_block_tables=[None, torch.tensor([[3], [0]], dtype=torch.int32)],
-        slot_mappings=torch.arange(32).view(2, 16),
-    )
-    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=1)
-    graph = MagicMock(spec=UpdatableGraph)
-    graph.tasks = []
-    spec.query_cudagraph_manager = SimpleNamespace(graphs={desc: graph})
-    builder = SimpleNamespace(build=MagicMock(), uniform_window_queries=lambda *_: nullcontext())
-    spec._windowed_flashmla_builders = (builder,)
-    group = SimpleNamespace(
-        backend=AscendMLABackend,
-        get_metadata_builder=lambda _: SimpleNamespace(flashmla_state=builder),
-        map_to_kernel_block_table=lambda pages: pages * 6 + torch.arange(6, dtype=torch.int32),
-    )
-    spec.attn_groups = [[], [group]]
-    monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
-    monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    _capture_factory(monkeypatch, [])
-    fallback = {"draft.0": SimpleNamespace(external_flashmla=object())}
-    upstream = MagicMock(return_value=fallback)
-    monkeypatch.setattr(DFlashSpeculator, "_build_attn_metadata", upstream)
-
-    def refresh():
-        return spec._build_uniform_attn_metadata(
-            batch_desc=desc,
-            num_reqs=1,
-            num_query_per_req=8,
-            seq_lens_cpu_upper_bound=spec.input_buffers.seq_lens,
-            step=8,
-            causal={1: True},
-        )
-
-    for page in (3, 7):
-        spec.block_tables.input_block_tables[1][0, 0] = page
-        assert refresh() == spec.draft_graph_replay_metadata == {}
-        common, reqs, tokens, prefill = builder.build.call_args.args
-        assert (reqs, tokens, prefill) == (1, 8, False)
-        assert common.block_table_tensor.tolist() == [list(range(page * 6, page * 6 + 6))]
-        assert common.slot_mapping.tolist() == list(range(16, 24))
-        assert common.seq_lens.tolist() == [100]
-    upstream.assert_not_called()
-    graph.tasks = [object()]
-    assert refresh() is fallback
-    graph.tasks = []
-    spec.attn_groups[1].append(group)
-    assert refresh() is fallback
-    assert builder.build.call_count == 2
