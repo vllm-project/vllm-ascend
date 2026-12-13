@@ -329,6 +329,26 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
 
 
+def test_memfabric_layout_validation_accepts_hybrid_state_groups():
+    cache = NS(
+        hisparse_host_num_blocks=32,
+        kv_cache_groups=[
+            NS(enable_kv_transfer=True, host_resident=True, role="hisparse_source"),
+            NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer"),
+            NS(enable_kv_transfer=True, host_resident=False, role="default"),
+        ],
+    )
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    cache.kv_cache_groups.append(NS(enable_kv_transfer=False, host_resident=False, role="default"))
+    validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    cache.kv_cache_groups[-1] = NS(enable_kv_transfer=True, host_resident=True, role="default")
+    with pytest.raises(ValueError, match="transfer groups"):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    cache.kv_cache_groups[-1] = NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer")
+    with pytest.raises(ValueError, match="transfer groups"):
+        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+
 @pytest.mark.parametrize(
     "extra,protocol,server_role",
     [

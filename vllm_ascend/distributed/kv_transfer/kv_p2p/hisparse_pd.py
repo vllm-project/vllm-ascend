@@ -603,7 +603,14 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+        # Hybrid SFA models (e.g. GLM-5.3-Flash) append recurrent (KDA) groups after the
+        # Host Source and NPU Indexer groups; they keep the ordinary Mooncake transfer path.
+        if (
+            len(transferable) < 2
+            or not transferable[0].host_resident
+            or transferable[1].role != "hisparse_indexer"
+            or any(group.host_resident or group.role != "default" for group in transferable[2:])
+        ):
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")

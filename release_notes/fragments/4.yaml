@@ -1,0 +1,7 @@
+# Placeholder PR number: renamed to <PR number>.yaml once the pull request exists.
+pr: 4
+entries:
+  - category: bugfix
+    text: A HiSparse Decode engine of a hybrid model whose recurrent state lives in further KV cache groups failed at startup with "Mooncake memfabric requires Host Source and NPU Indexer to be the first two transferable groups" when it paired HiSparseConnector with MooncakeConnectorV2. The layout check now allows further transferable groups that are ordinary device-resident groups.
+    model: glm-5.3-flash
+    hardware: [A3]
