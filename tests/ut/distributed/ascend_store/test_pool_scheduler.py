@@ -2232,47 +2232,36 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
         delay, extra = scheduler.request_finished_all_groups(request, ([1, 2],))
         self.assertFalse(delay)
 
-    def test_no_tracker(self):
-        scheduler = self._make_scheduler()
-        request = MagicMock()
-        request.request_id = "r_nonexist"
-        delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
-        self.assertFalse(delay)
-
-    def test_tracker_not_saved(self):
-        scheduler = self._make_scheduler()
+    def test_tracker_branches_do_not_delay(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
-        for request_id, add_tracker in [("missing", False), ("r1", True)]:
-            with self.subTest(request_id=request_id):
+        cases: tuple[tuple[str, RequestTracker | None, list[int]], ...] = (
+            # (description, tracker, blocks)
+            ("missing tracker", None, [1, 2]),
+            (
+                "tracker without saved tokens",
+                RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=0),
+                [1, 2],
+            ),
+            (
+                "saved tokens free immediately",
+                RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32),
+                [1, 2],
+            ),
+            (
+                "saved tokens with empty blocks",
+                RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32),
+                [],
+            ),
+        )
+        for desc, tracker, blocks in cases:
+            with self.subTest(case=desc):
                 scheduler = self._make_scheduler()
-                if add_tracker:
-                    scheduler._request_trackers["r1"] = RequestTracker(
-                        "r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=0
-                    )
-                request = MagicMock(request_id=request_id)
-                delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
+                if tracker is not None:
+                    scheduler._request_trackers["r1"] = tracker
+                request = MagicMock(request_id="r1" if tracker is not None else "r_nonexist")
+                delay, _ = scheduler.request_finished_all_groups(request, (blocks,))
                 self.assertFalse(delay)
-
-    def test_free_immediately_with_blocks(self):
-        scheduler = self._make_scheduler()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
-
-        scheduler._request_trackers["r1"] = RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32)
-        request = MagicMock()
-        request.request_id = "r1"
-        delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
-        self.assertFalse(delay)
-
-    def test_no_delay_empty_blocks(self):
-        scheduler = self._make_scheduler()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
-
-        scheduler._request_trackers["r1"] = RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32)
-        request = MagicMock()
-        request.request_id = "r1"
-        delay, _ = scheduler.request_finished_all_groups(request, ([],))
-        self.assertFalse(delay)
 
 
 class TestKVPoolSchedulerMambaGroups(unittest.TestCase):

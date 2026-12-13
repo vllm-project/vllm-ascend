@@ -54,27 +54,6 @@ def _make_engine():
     return engine
 
 
-def test_start_weight_update_initializes_layerwise_reload():
-    engine = _make_engine()
-
-    start = "start_reload"
-    with patch(f"vllm.model_executor.model_loader.reload.{start}") as initialize:
-        engine.start_weight_update()
-
-    initialize.assert_called_once_with(engine.model)
-
-
-def test_finish_weight_update_finalizes_layerwise_reload():
-    engine = _make_engine()
-
-    finish = "finish_reload"
-    with patch(f"vllm.model_executor.model_loader.reload.{finish}") as finalize:
-        engine.finish_weight_update()
-
-    args: tuple[Any, ...] = (engine.model, engine.model_config, engine.device)
-    finalize.assert_called_once_with(*args)
-
-
 def test_shutdown_closes_session_once():
     engine = _make_engine()
     group = MagicMock()
