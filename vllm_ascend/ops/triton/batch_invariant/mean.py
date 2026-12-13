@@ -58,8 +58,8 @@ def mean_kernel(
         # Calculate input indices
         input_idx = m_idx * input_stride0 + n_offsets * input_stride1 + k_idx * input_stride2
         # Load and accumulate
-        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0)
-        acc += tl.sum(vals)
+        vals = tl.load(input_ptr + input_idx, mask=mask, other=0.0).to(tl.float32)
+        acc += tl.sum(vals, axis=0)
 
     # Compute mean and store
     mean_val = acc / N
@@ -71,7 +71,7 @@ def mean_dim(
     input_: torch.Tensor,
     dim: int,
     keepdim: bool = False,
-    dtype: torch.dtype = torch.float16,
+    dtype: torch.dtype | None = torch.float16,
 ) -> torch.Tensor:
     """
     Triton implementation of torch.mean with single dimension reduction.
@@ -158,11 +158,11 @@ def mean_batch_invariant(
     input_: torch.Tensor,
     dim: list[int],
     keepdim: bool = False,
-    dtype: torch.dtype = torch.float16,
+    dtype: torch.dtype | None = None,
 ):
     assert dtype is None or dtype == torch.float32, f"unsupported dtype: {dtype}"
     if len(dim) == 1:
-        return mean_dim(input_, dim[0], keepdim=keepdim)
+        return mean_dim(input_, dim[0], keepdim=keepdim, dtype=dtype)
     else:
         assert input_.dtype in {torch.float16, torch.bfloat16, torch.float32}, "only float types supported for now"
         if len(dim) == 0:
@@ -170,4 +170,5 @@ def mean_batch_invariant(
         n_elems = 1
         for d in dim:
             n_elems *= input_.shape[d]
-        return torch.sum(input_, dim=dim, keepdim=keepdim, dtype=torch.float32).to(dtype or input_.dtype) / n_elems
+        total = torch.sum(input_, dim=dim, keepdim=keepdim, dtype=torch.float32)
+        return (total / n_elems).to(dtype or input_.dtype)

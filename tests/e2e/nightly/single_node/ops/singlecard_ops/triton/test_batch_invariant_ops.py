@@ -286,6 +286,26 @@ def test_mean_batch_invariant_multiple_dims(dtype, keepdim):
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
+def test_mean_batch_invariant_single_dim_dtype():
+    values = torch.tensor([[1.0, 2.0]], device=DEVICE, dtype=torch.float32)
+    expected = values.cpu().mean(dim=1)
+    torch.testing.assert_close(mean_batch_invariant(values, dim=[1]).cpu(), expected)
+    torch.testing.assert_close(mean_batch_invariant(values.half(), dim=[1], dtype=torch.float32).cpu(), expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@pytest.mark.parametrize(("shape", "dim"), [((1, 17), [1]), ((1, 2, 4), [1, 2])])
+def test_mean_batch_invariant_fp16_overflow(shape, dim):
+    values = torch.full(shape, 10000.0, dtype=torch.float16, device=DEVICE)
+    actual = mean_batch_invariant(values, dim=dim, dtype=None)
+    torch.testing.assert_close(actual.cpu(), torch.tensor([10000.0], dtype=torch.float16), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 def test_softmax_batch_invariant_honors_float32_dtype():
     """A requested FP32 output must not be silently cast back to BF16."""
     torch.manual_seed(SEED)
