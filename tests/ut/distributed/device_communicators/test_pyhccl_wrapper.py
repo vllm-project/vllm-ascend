@@ -125,21 +125,24 @@ class TestHCLLLibrary(TestBase):
                 "HcclAllReduce",
                 (buffer_type(), buffer_type(), 10, hcclDataType_t(1), hcclRedOp_t(0), comm, stream),
                 None,
-                lambda result: self.assertEqual(result, 0),
+                # hcclAllReduce returns None; the status goes through HCCL_CHECK.
+                lambda result: self.assertIsNone(result),
             ),
             (
                 "hcclBroadcast",
                 "HcclBroadcast",
                 (buffer_type(), 10, 1, 0, comm, stream),
                 None,
-                lambda result: self.assertEqual(result, 0),
+                # hcclBroadcast returns None; the status goes through HCCL_CHECK.
+                lambda result: self.assertIsNone(result),
             ),
             (
                 "hcclCommDestroy",
                 "HcclCommDestroy",
                 (comm,),
                 lambda native: native.assert_called_once_with(comm),
-                lambda result: self.assertEqual(result, 0),
+                # hcclCommDestroy returns None; the status goes through HCCL_CHECK.
+                lambda result: self.assertIsNone(result),
             ),
         ]
         for method, symbol, args, check_args, check_result in cases:
