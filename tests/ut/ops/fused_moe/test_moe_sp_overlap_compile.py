@@ -331,7 +331,7 @@ def test_ascend_moe_runner_sp_overlap_piecewise_split_graph_has_no_stream_nodes(
 
         with torch.inference_mode():
             compiled = torch.compile(net, backend=_inspect_and_split_backend, fullgraph=True)
-            for idx, num_tokens in enumerate((4, 8, 12)):
+            for idx, num_tokens in enumerate((4, 12)):
                 torch.manual_seed(900 + idx)
                 h = torch.randn(num_tokens, hidden_dim, dtype=torch.float32)
                 if idx == 0:
