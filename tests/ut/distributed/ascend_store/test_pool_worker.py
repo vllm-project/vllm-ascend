@@ -24,7 +24,7 @@ from ctypes import addressof, c_ubyte, string_at
 from dataclasses import replace
 from itertools import product
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, mock_open, patch
 from uuid import uuid4
 
 import numpy as np
@@ -5707,12 +5707,21 @@ class TestLazyInitGate(unittest.TestCase):
     PW = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
 
     def _run_init_backend(
-        self, use_compress: bool, use_sparse: bool, cache_dtype: str, architectures=None
+        self,
+        use_compress: bool,
+        use_sparse: bool,
+        cache_dtype: str,
+        architectures=None,
+        *,
+        role="kv_producer",
+        a5=False,
+        version="25.5.1",
     ) -> MagicMock:
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
+        worker.kv_role = role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
         worker.hf_config = SimpleNamespace(architectures=architectures)
@@ -5721,12 +5730,38 @@ class TestLazyInitGate(unittest.TestCase):
         )
         backend_cls = MagicMock()
         fake_module = SimpleNamespace(Backend=backend_cls)
+        driver = mock_open(read_data=f"Innerversion=99.0.0\nVersion={version}\n")
+        if isinstance(version, Exception):
+            driver.side_effect = version
         with (
+            patch(self.PW + ".is_950", return_value=a5),
+            patch(self.PW + ".open", driver, create=True),
             patch(self.PW + ".backend_map", {"mooncake": {"path": "fake_backend", "name": "Backend"}}),
             patch(self.PW + ".importlib", SimpleNamespace(import_module=lambda _path: fake_module)),
         ):
             worker._init_backend(parallel_config=object(), extra_config={})
+        if a5:
+            driver.assert_not_called()
+        else:
+            driver.assert_called_once()
         return backend_cls
+
+    def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
+        for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):
+            with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
+                self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
+
+    def test_a5_or_new_hdk_disables_lazy_init(self):
+        for a5, version in ((True, "25.5.1"), (False, "26.1.0"), (False, "26.10.0")):
+            with self.subTest(a5=a5, version=version):
+                backend = self._run_init_backend(True, False, "auto", role="kv_consumer", a5=a5, version=version)
+                self.assertFalse(backend.call_args.kwargs["lazy_init"])
+
+    def test_unknown_driver_keeps_model_gate(self):
+        for version in ("", OSError("driver unavailable")):
+            with self.subTest(version=version):
+                backend = self._run_init_backend(True, False, "auto", version=version)
+                self.assertTrue(backend.call_args.kwargs["lazy_init"])
 
     def test_lazy_init_gate(self):
         cases: list[tuple[str, bool, bool, str, list[str] | None, bool]] = [
