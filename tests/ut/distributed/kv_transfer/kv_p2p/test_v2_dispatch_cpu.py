@@ -142,8 +142,13 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
     block_ids = ([2, 3], [8, 9])
     empty = SimpleNamespace(get_block_ids=lambda: ([], []))
     blocks = SimpleNamespace(get_block_ids=lambda: block_ids, new_empty=lambda: empty)
-    multi = SimpleNamespace(_requests_to_connector={"p": chosen}, _connectors=[Mock(), push])
-    scope = execute("ascend_multi_connector.py", {}, owner="AscendMultiConnector", method="update_state_after_alloc")
+    multi = SimpleNamespace(_range_load=False, _requests_to_connector={"p": chosen}, _connectors=[Mock(), push])
+    scope = execute(
+        "ascend_multi_connector.py",
+        {"vllm_version_is": vllm_version_is},
+        owner="AscendMultiConnector",
+        method="update_state_after_alloc",
+    )
     scope["update_state_after_alloc"](multi, request, blocks, num_external_tokens)
     assert scheduler._reqs_need_send_layerwise["p"][1] == block_ids
     metadata = execute(
