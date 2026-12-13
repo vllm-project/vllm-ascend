@@ -61,6 +61,7 @@ import vllm.v1.core.sched.scheduler as _upstream_sched_mod
 import vllm.v1.engine.core as _upstream_engine_mod
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine.core import DPEngineCoreProc as _UpstreamDPEngineCoreProc
 from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -1302,3 +1303,46 @@ def test_balance_schedule_forwards_uses_mrope_to_new_request_data():
 
     spy.assert_called_once()
     assert spy.call_args.kwargs["uses_mrope"] is True
+
+
+@pytest.mark.parametrize(
+    "secondary_blocks,cacheable,diverged,reconcile",
+    [
+        (77, True, True, True),  # 77 blocks cannot cover the 160-block aligned prefix.
+        (0, True, True, True),
+        (170, True, True, False),  # Only recurrent state is missing.
+        (0, False, True, False),
+        (170, True, False, False),
+    ],
+)
+def test_connector_checks_second_full_attention_group(secondary_blocks, cacheable, diverged, reconcile):
+    scheduler = object.__new__(BalanceScheduler)
+    scheduler.connector = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
+    cache = scheduler.kv_cache_manager = MagicMock()
+
+    def dense_manager(size, prefix_cacheable=True):
+        manager = MagicMock(spec=FullAttentionManager)
+        manager.block_size = size
+        manager.kv_cache_spec = SimpleNamespace(prefix_cacheable=prefix_cacheable)
+        return manager
+
+    cache.coordinator.single_type_managers = [
+        dense_manager(12288),
+        SimpleNamespace(block_size=768),
+        dense_manager(768, cacheable),
+    ]
+    blocks = SimpleNamespace(blocks=([1] * 11, [], [2] * secondary_blocks))
+    original = (blocks, 130560, 0, diverged)
+    cache.get_computed_blocks_for_connector.return_value = original
+    common = SimpleNamespace(blocks=([1] * 4, [], [2] * 64))
+    cache.get_computed_blocks.return_value = (common, 49152, 128)
+    request = MagicMock()
+    result = scheduler._get_local_prefix_cache_hit(request, 131159)
+    cache.get_computed_blocks_for_connector.assert_called_once_with(request, 131159)
+    if reconcile:
+        cache.get_computed_blocks.assert_called_once_with(request, 131159)
+        assert result == (common, 49152, 128, False)
+    else:
+        cache.get_computed_blocks.assert_not_called()
+        assert result is original
+    assert len(blocks.blocks[2]) == secondary_blocks

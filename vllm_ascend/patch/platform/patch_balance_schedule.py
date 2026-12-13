@@ -70,6 +70,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import EngineCoreEventType
 from vllm.v1.engine.core import DPEngineCoreProc
 from vllm.v1.request import Request, RequestStatus
@@ -127,6 +128,27 @@ class BalanceScheduler(Scheduler):
                 torch.tensor([0], dtype=torch.int, device="cpu")
                 for _ in range(self.vllm_config.parallel_config.data_parallel_size)
             ]
+
+    def _get_local_prefix_cache_hit(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> tuple[KVCacheBlocks, int, int, bool]:
+        result = super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        blocks, num_local, _, diverged = result
+        if not diverged or not num_local:
+            return result
+
+        # The connector lookup uses the first full-attention group as its
+        # reference. A second MLA group may have evicted part of that prefix.
+        # A suffix transfer can restore Mamba state but cannot fill this gap.
+        cache = self.kv_cache_manager
+        for manager, hit in zip(cache.coordinator.single_type_managers, blocks.blocks, strict=True):
+            if (
+                isinstance(manager, FullAttentionManager)
+                and manager.kv_cache_spec.prefix_cacheable
+                and len(hit) * manager.block_size < num_local
+            ):
+                return (*cache.get_computed_blocks(request, max_cache_hit_length), False)
+        return result
 
     def balance_gather(self):
         """All-gather per-rank running counts into ``self.balance_queue``.
