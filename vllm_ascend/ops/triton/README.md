@@ -82,7 +82,7 @@ configuration rather than the runner input or sampling interface.
 | [hy_v4_flash/draft_c8_attention.py](hy_v4_flash/draft_c8_attention.py) | HY4 DFly (CANN/Torch adapter; no Triton kernel) |
 | [hy_v4_flash/draft_paged_c8_attention.py](hy_v4_flash/draft_paged_c8_attention.py) | HY4 DFly (CANN/Torch adapter; no Triton kernel) |
 | [hy_v4_flash/draft_swiglu_quant.py](hy_v4_flash/draft_swiglu_quant.py) | HY4 DFly (CANN/Torch adapter; no Triton kernel) |
-| [hy_v4_flash/dual_rms_concat.py](hy_v4_flash/dual_rms_concat.py) | HY4 DFly; [operator contract](docs/hy4_dual_rms_concat.md) |
+| [hy_v4_flash/dual_rms_concat.py](hy_v4_flash/dual_rms_concat.py) | HY4 DFly adapter to [shared RMSNorm concatenation](docs/fused_eh_norm.md); no local kernel |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | HY4 DFly; [operator contract](docs/hy4_gather_paged_field.md) |
 | [hy_v4_flash/head_bmm.py](hy_v4_flash/head_bmm.py) | HY4 DFly (CANN/Torch adapter; no Triton kernel) |
