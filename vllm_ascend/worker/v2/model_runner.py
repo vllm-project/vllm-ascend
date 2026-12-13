@@ -632,8 +632,9 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
-        if self._target_sampling_graph_runner is not None:
-            self._target_sampling_graph_runner.destroy()
+        target_sampling_graph_runner = getattr(self, "_target_sampling_graph_runner", None)
+        if target_sampling_graph_runner is not None:
+            target_sampling_graph_runner.destroy()
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
@@ -841,8 +842,9 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(zeroer, C8KVBlockZeroer):
             zeroer.entries.clear()
             self.kv_block_zeroer = zeroer.delegate
-        if self._target_sampling_graph_runner is not None:
-            self._target_sampling_graph_runner.destroy()
+        target_sampling_graph_runner = getattr(self, "_target_sampling_graph_runner", None)
+        if target_sampling_graph_runner is not None:
+            target_sampling_graph_runner.destroy()
         self._shared_engram_shutdown_pending = shared_embeddings
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
@@ -945,9 +947,11 @@ class NPUModelRunner(GPUModelRunner):
             or not self.cudagraph_manager.needs_capture()
         ):
             return 0
-        if self._target_sampling_graph_runner is None:
-            self._target_sampling_graph_runner = TargetSamplingAclGraphRunner(self)
-        return self._target_sampling_graph_runner.capture(self, profile_only=profile_only)
+        target_sampling_graph_runner = getattr(self, "_target_sampling_graph_runner", None)
+        if target_sampling_graph_runner is None:
+            target_sampling_graph_runner = TargetSamplingAclGraphRunner(self)
+            self._target_sampling_graph_runner = target_sampling_graph_runner
+        return target_sampling_graph_runner.capture(self, profile_only=profile_only)
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1491,10 +1495,9 @@ class NPUModelRunner(GPUModelRunner):
         the eager or lmhead-TP path.
         """
         if not lmhead_tp_enable():
-            if self._target_sampling_graph_runner is not None:
-                graph_output = self._target_sampling_graph_runner.try_replay(
-                    self, hidden_states, input_batch, grammar_output
-                )
+            target_sampling_graph_runner = getattr(self, "_target_sampling_graph_runner", None)
+            if target_sampling_graph_runner is not None:
+                graph_output = target_sampling_graph_runner.try_replay(self, hidden_states, input_batch, grammar_output)
                 if graph_output is not None:
                     return graph_output
             return super().sample(hidden_states, input_batch, grammar_output)

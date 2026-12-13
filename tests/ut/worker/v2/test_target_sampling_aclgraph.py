@@ -347,3 +347,24 @@ def test_shutdown_and_tp_capture_failure(monkeypatch: pytest.MonkeyPatch, rt: An
     with pytest.raises(RuntimeError, match="unsupported op"):
         r2.capture(mr2)
     assert not r2.is_captured
+
+
+def test_bare_runner_guards_missing_target_sampling_attr(monkeypatch: pytest.MonkeyPatch, rt: Any):
+    monkeypatch.delattr(NPUModelRunner, "_target_sampling_graph_runner", raising=False)
+    bare = NPUModelRunner.__new__(NPUModelRunner)
+    comp_cfg = NS(enable_static_kernel=False, enable_npugraph_ex=False)
+    bare.ascend_config = NS(ascend_compilation_config=comp_cfg)  # type: ignore[assignment]
+    events: list[str] = []
+    monkeypatch.setattr("vllm_ascend.distributed.expert_transfer.expert_offload_utils.shutdown", lambda _r: None)
+    monkeypatch.setattr("vllm.v1.worker.gpu.model_runner.GPUModelRunner.shutdown", lambda _s: events.append("super"))
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr("vllm.v1.worker.gpu.model_runner.GPUModelRunner.sample", lambda _s, _h, _b, _g: "eager")
+
+    bare.shutdown()
+    assert events == ["super"]
+    assert bare.sample(None, None, None) == "eager"
+
+    mr_cap, _ = _make_runner()
+    del mr_cap._target_sampling_graph_runner
+    assert mr_cap._capture_target_sampling_graphs() >= 0
+    assert mr_cap._target_sampling_graph_runner is not None and mr_cap._target_sampling_graph_runner.is_captured
