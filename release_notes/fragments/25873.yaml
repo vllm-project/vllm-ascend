@@ -1,0 +1,4 @@
+pr: 25873
+entries:
+  - category: bugfix
+    text: On vLLM 0.34.0, GLM-5.3-Flash decode now retains each request's KeyPool history when gathering block tables, preventing reads from the shared padding page.
