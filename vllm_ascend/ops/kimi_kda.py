@@ -584,6 +584,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         packed_qkv_beta = None
         received_for_conv = None
         qkv_beta_ready = None
+        exchange_work = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
@@ -591,11 +592,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
+            elif self._packed_conv_eligible and not get_mrv2_in_profile_run():
+                # Match the all_to_all_single layout. Keep both buffers on main
+                # and join the process-group work before consuming the output.
+                received = torch.empty_like(packed_qkv_beta)
+                exchange_work = torch.distributed.all_to_all_single(
+                    received, packed_qkv_beta, group=layout.group.device_group, async_op=True
+                )
         gate = self.g_proj(gate_hidden)[0]
         if gate_layout.group is not None:
             gate = gate.contiguous()
         if packed_qkv_beta is not None:
-            if qkv_beta_ready is not None:
+            if exchange_work is not None:
+                exchange_work.wait()
+            elif qkv_beta_ready is not None:
                 with npu_stream_switch(aux):
                     aux.wait_event(qkv_beta_ready)
                     packed_qkv_beta.record_stream(aux)
