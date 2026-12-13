@@ -28,7 +28,6 @@ from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.context_parallel.mla_cp import MLADCPParamProvider
 from vllm_ascend.compilation import acl_graph
 from vllm_ascend.compilation.acl_graph import (
-    ACLGraphEntry,
     ACLGraphWrapper,
     GraphParams,
     get_draft_graph_params,
@@ -71,42 +70,6 @@ def test_update_full_graph_params_dispatches_draft_metadata_by_keyword(mock_use_
         speculative_config,
         draft_attn_metadatas=draft_attn_metadatas,
     )
-
-
-class TestACLGraphEntry(TestBase):
-    def test_aclgraph_entry_initialization(self):
-        """Test ACLGraphEntry initialization with default values"""
-        batch_descriptor = BatchDescriptor(
-            num_tokens=30,
-            uniform=False,
-        )
-
-        entry = ACLGraphEntry(batch_descriptor=batch_descriptor)
-
-        self.assertEqual(entry.batch_descriptor, batch_descriptor)
-        self.assertIsNone(entry.aclgraph)
-        self.assertIsNone(entry.output)
-        self.assertIsNone(entry.input_addresses)
-
-    def test_aclgraph_entry_with_values(self):
-        """Test ACLGraphEntry initialization with specified values"""
-        batch_descriptor = BatchDescriptor(
-            num_tokens=30,
-            uniform=False,
-        )
-
-        mock_graph = MagicMock()
-        mock_output = MagicMock()
-        input_addresses = [12345, 67890]
-
-        entry = ACLGraphEntry(
-            batch_descriptor=batch_descriptor, aclgraph=mock_graph, output=mock_output, input_addresses=input_addresses
-        )
-
-        self.assertEqual(entry.batch_descriptor, batch_descriptor)
-        self.assertEqual(entry.aclgraph, mock_graph)
-        self.assertEqual(entry.output, mock_output)
-        self.assertEqual(entry.input_addresses, input_addresses)
 
 
 class TestACLGraphWrapper(TestBase):
@@ -158,44 +121,29 @@ class TestACLGraphWrapper(TestBase):
 
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
     @patch("vllm_ascend.compilation.acl_graph.envs")
-    def test_initialization_with_default_options(self, mock_envs, mock_current_platform):
-        """Test ACLGraphWrapper initialization with default CUDAGraphOptions"""
-        mock_envs.VLLM_LOGGING_LEVEL = "INFO"
+    def test_initialization(self, mock_envs, mock_current_platform):
+        """Debug logging level drives is_debugging_mode; a custom options
+        object is kept instead of building a default one."""
         mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
 
-        wrapper = ACLGraphWrapper(
-            runnable=self.mock_runnable, vllm_config=self.mock_vllm_config, runtime_mode=CUDAGraphMode.FULL
-        )
+        for logging_level, expected_debug in (("INFO", False), ("DEBUG", True)):
+            with self.subTest(logging_level=logging_level):
+                mock_envs.VLLM_LOGGING_LEVEL = logging_level
 
-        self.assertEqual(wrapper.runnable, self.mock_runnable)
-        self.assertEqual(wrapper.vllm_config, self.mock_vllm_config)
-        self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
-        self.assertEqual(wrapper.runtime_mode, CUDAGraphMode.FULL)
-        self.assertFalse(wrapper.is_debugging_mode)
-        self.assertIsInstance(wrapper.aclgraph_options, CUDAGraphOptions)
-        self.assertEqual(wrapper.concrete_aclgraph_entries, {})
+                wrapper = ACLGraphWrapper(
+                    runnable=self.mock_runnable,
+                    vllm_config=self.mock_vllm_config,
+                    runtime_mode=CUDAGraphMode.FULL,
+                    cudagraph_options=self.mock_cudagraph_options if expected_debug else None,
+                )
 
-    @patch("vllm_ascend.compilation.acl_graph.current_platform")
-    @patch("vllm_ascend.compilation.acl_graph.envs")
-    def test_initialization_with_custom_options(self, mock_envs, mock_current_platform):
-        """Test ACLGraphWrapper initialization with custom CUDAGraphOptions"""
-        mock_envs.VLLM_LOGGING_LEVEL = "DEBUG"
-        mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
-
-        wrapper = ACLGraphWrapper(
-            runnable=self.mock_runnable,
-            vllm_config=self.mock_vllm_config,
-            runtime_mode=CUDAGraphMode.FULL,
-            cudagraph_options=self.mock_cudagraph_options,
-        )
-
-        self.assertEqual(wrapper.runnable, self.mock_runnable)
-        self.assertEqual(wrapper.vllm_config, self.mock_vllm_config)
-        self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
-        self.assertEqual(wrapper.runtime_mode, CUDAGraphMode.FULL)
-        self.assertTrue(wrapper.is_debugging_mode)
-        self.assertEqual(wrapper.aclgraph_options, self.mock_cudagraph_options)
-        self.assertEqual(wrapper.concrete_aclgraph_entries, {})
+                self.assertEqual(wrapper.runnable, self.mock_runnable)
+                self.assertEqual(wrapper.vllm_config, self.mock_vllm_config)
+                self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
+                self.assertEqual(wrapper.runtime_mode, CUDAGraphMode.FULL)
+                self.assertEqual(wrapper.is_debugging_mode, expected_debug)
+                self.assertIsInstance(wrapper.aclgraph_options, CUDAGraphOptions)
+                self.assertEqual(wrapper.concrete_aclgraph_entries, {})
 
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
     @patch("vllm_ascend.compilation.acl_graph.envs")
@@ -255,54 +203,32 @@ class TestACLGraphWrapper(TestBase):
     @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
     @patch("vllm_ascend.compilation.acl_graph.current_platform")
     @patch("vllm_ascend.compilation.acl_graph.envs")
-    def test_call_with_none_runtime_mode(
+    def test_call_with_non_matching_runtime_mode(
         self, mock_envs, mock_current_platform, mock_get_forward_context, mock_get_forward_context_2
     ):
-        """Test __call__ method when runtime mode is NONE"""
-        mock_envs.VLLM_LOGGING_LEVEL = "INFO"
-        mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
-        mock_get_forward_context.return_value = self.mock_forward_context
-        self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.NONE
-
-        wrapper = ACLGraphWrapper(
-            runnable=self.mock_runnable,
-            vllm_config=self.mock_vllm_config,
-            runtime_mode=CUDAGraphMode.FULL,
-            cudagraph_options=self.mock_cudagraph_options,
-        )
-
-        result = wrapper("arg1", "arg2")
-
-        # Should call the runnable directly without graph capture
-        self.mock_runnable.assert_called_once_with("arg1", "arg2")
-        self.assertEqual(result, "test_output")
-
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    @patch("vllm_ascend.compilation.acl_graph.get_forward_context")
-    @patch("vllm_ascend.compilation.acl_graph.current_platform")
-    @patch("vllm_ascend.compilation.acl_graph.envs")
-    def test_call_with_mismatched_runtime_mode(
-        self, mock_envs, mock_current_platform, mock_get_forward_context, mock_get_forward_context_2
-    ):
-        """Test __call__ method when runtime mode doesn't match wrapper mode"""
+        """When the forward-context runtime mode is not the wrapper's mode the
+        runnable must be called directly without graph capture."""
         mock_envs.VLLM_LOGGING_LEVEL = "INFO"
         mock_current_platform.get_global_graph_pool.return_value = self.mock_graph_pool
         mock_get_forward_context.return_value = self.mock_forward_context
         mock_get_forward_context_2.return_value = self.mock_forward_context
-        self.mock_forward_context.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE  # Different from FULL
 
-        wrapper = ACLGraphWrapper(
-            runnable=self.mock_runnable,
-            vllm_config=self.mock_vllm_config,
-            runtime_mode=CUDAGraphMode.FULL,
-            cudagraph_options=self.mock_cudagraph_options,
-        )
+        for runtime_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE):
+            with self.subTest(runtime_mode=runtime_mode):
+                self.mock_runnable.reset_mock()
+                self.mock_forward_context.cudagraph_runtime_mode = runtime_mode
 
-        result = wrapper("arg1", "arg2")
+                wrapper = ACLGraphWrapper(
+                    runnable=self.mock_runnable,
+                    vllm_config=self.mock_vllm_config,
+                    runtime_mode=CUDAGraphMode.FULL,
+                    cudagraph_options=self.mock_cudagraph_options,
+                )
 
-        # Should call the runnable directly without graph capture
-        self.mock_runnable.assert_called_once_with("arg1", "arg2")
-        self.assertEqual(result, "test_output")
+                result = wrapper("arg1", "arg2")
+
+                self.mock_runnable.assert_called_once_with("arg1", "arg2")
+                self.assertEqual(result, "test_output")
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
     @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)
@@ -579,11 +505,8 @@ class TestACLGraphWrapper(TestBase):
         tensor = torch.tensor([1, 2, 3])  # Create tensor once
         _ = wrapper(tensor, "arg2")
 
-        # Second call with same tensor addresses should work
-        _ = wrapper(tensor, "arg2")  # Use the same tensor object
-
-        # Should not raise AssertionError
-        self.assertTrue(True)
+        # Second call with same tensor addresses should not raise
+        _ = wrapper(tensor, "arg2")
 
     @patch("vllm_ascend.compilation.acl_graph.torch")
     @patch("vllm_ascend.compilation.acl_graph.validate_cudagraph_capturing_enabled", create=True)

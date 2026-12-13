@@ -144,6 +144,10 @@ jobs:
       # release branch.
       cpu_ut_versions: ${{ steps.vllm.outputs.cpu_ut_versions }}
       src: ${{ steps.filter.outputs.src }}
+      # src minus tests/ut/**: decides whether the PR needs E2E (a
+      # run-enabling label) before it can merge. UT-only PRs merge on the
+      # unlabeled path once pre-commit, the recommendation, and cpu-ut pass.
+      non_ut_src: ${{ steps.filter.outputs.non_ut_src }}
       ci_pipeline_logic: ${{ steps.filter.outputs.ci_pipeline_logic }}
       ci_pipeline_config: ${{ steps.filter.outputs.ci_pipeline_config }}
       # Paths the coverage recommender does not map onto CPU UT, plus csrc/.
@@ -310,6 +314,31 @@ jobs:
               # PRs keep the recommendation.
               # test_selector.py is listed under src instead: a label is
               # required, and ready-precise keeps the precise path.
+            # src without tests/ut/**: this is the single source of truth for
+            # "does this PR need E2E before merge". A PR whose only src paths
+            # are unit tests still runs its changed UT files through the
+            # unlabeled recommendation + cpu-ut, but never needs a
+            # run-enabling label, because it cannot affect NPU behavior.
+            non_ut_src:
+              - 'vllm_ascend/**'
+              - 'setup.py'
+              - 'csrc/**'
+              - 'packages.txt'
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'pyproject.toml'
+              - 'cmake/**'
+              - '!tests/ut/**'
+              - 'CMakeLists.txt'
+              - 'tests/e2e/pull_request/**'
+              - 'tests/e2e/*.py'
+              - 'tests/e2e/*.sh'
+              - 'tools/**'
+              - '!tools/tests/**'
+              - '!**/*.md'
+              - '!vllm_ascend/patch/__init__.py'
+              - '!tools/collect_contributors.py'
+              - '.github/workflows/scripts/test_selector.py'
             # Two tiers: logic forces MODE=all; config avoids it.
             # Pure data files in config are also in WAIVABLE_GITHUB_PATHS
             # (revert_waiver.py) so config-only revert PRs keep skip_ci.
@@ -1215,7 +1244,7 @@ jobs:
           HAS_TESTS_A5="${{ needs.select-tests.outputs.has_tests_a5 == 'true' }}"
           # Path categories from the pre-commit paths-filter, read once so the
           # cpu-ut check and the select-tests skip branch below share them.
-          SRC_FILTER="${{ needs.pre-commit.outputs.src }}"
+          NON_UT_SRC_FILTER="${{ needs.pre-commit.outputs.non_ut_src }}"
           CI_PIPELINE_LOGIC_FILTER="${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
           UT_RELEVANT="${{ needs.pre-commit.outputs.ut_relevant }}"
           HAS_UT="${{ needs.select-tests.outputs.has_ut }}"
@@ -1226,6 +1255,7 @@ jobs:
           echo "has_ut: ${HAS_UT}"
           echo "ut_relevant: ${UT_RELEVANT}"
           echo "src filter: ${{ needs.pre-commit.outputs.src }}"
+          echo "non_ut_src filter: ${{ needs.pre-commit.outputs.non_ut_src }}"
           echo "ci_pipeline_logic filter: ${{ needs.pre-commit.outputs.ci_pipeline_logic }}"
           echo "ci_pipeline_config filter: ${{ needs.pre-commit.outputs.ci_pipeline_config }}"
           echo "vllm target: ${{ needs.pre-commit.outputs.target }} (ref: ${{ needs.pre-commit.outputs.vllm_ref }})"
@@ -1269,12 +1299,12 @@ jobs:
           if [ "${PRE_COMMIT_RESULT}" = "success" ]; then
             if [ "${SELECT_TESTS_RESULT}" = "skipped" ]; then
               # select-tests runs for ready-precise, main2main, and unlabeled
-              # PRs. A skip here is ready-a5 alone. Docs-only skips pass;
-              # source changes still need a run-enabling label.
-              if [ "${SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_LOGIC_FILTER}" != "true" ]; then
-                echo "::notice::No source paths changed; precision tests are not required for this PR."
+              # PRs. A skip here is ready-a5 alone. Docs-only and UT-only PRs
+              # pass; non-UT source changes still need a run-enabling label.
+              if [ "${NON_UT_SRC_FILTER}" != "true" ] && [ "${CI_PIPELINE_LOGIC_FILTER}" != "true" ]; then
+                echo "::notice::No non-UT source paths changed; precision tests are not required for this PR."
               else
-                add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
+                add "This PR touches source code (non_ut_src=${NON_UT_SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
               fi
             elif [ "${SELECT_TESTS_RESULT}" != "success" ]; then
               # Passed through an environment variable, not interpolated into
@@ -1303,11 +1333,13 @@ jobs:
 
               # Unlabeled runs already executed the recommendation and CPU UT.
               # E2E is skipped on purpose. Do not exit here: the reasons above
-              # still aggregate. Source and CI-pipeline changes still cannot
-              # merge until a label actually runs E2E.
+              # still aggregate. Non-UT source and CI-pipeline changes still
+              # cannot merge until a label actually runs E2E. UT-only PRs pass
+              # here: they cannot change NPU behavior, so the changed UT files
+              # running in cpu-ut is enough.
               if [ "${HAS_MAIN2MAIN_LABEL}" != "true" ] && [ "${HAS_READY_LABEL}" != "true" ]; then
-                if [ "${SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
-                  add "This PR touches source code (src=${SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
+                if [ "${NON_UT_SRC_FILTER}" = "true" ] || [ "${CI_PIPELINE_LOGIC_FILTER}" = "true" ]; then
+                  add "This PR touches source code (non_ut_src=${NON_UT_SRC_FILTER}, ci_pipeline_logic=${CI_PIPELINE_LOGIC_FILTER}), so precision/full tests are required before merge. Recommended tests and CPU UT already ran; E2E did not. Fix: a maintainer adds the 'ready-precise' label; the workflow reruns automatically once the label is added."
                 else
                   echo "::notice::No run-enabling label; recommended tests and CPU UT ran, E2E was not executed."
                 fi
