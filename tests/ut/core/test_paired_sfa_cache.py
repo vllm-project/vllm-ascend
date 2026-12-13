@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
 from vllm_ascend.core import kv_cache_config_builder
@@ -430,6 +431,47 @@ def test_window_layers_use_dense_regions_in_one_shared_pool():
         assert (tensor.offset, tensor.block_stride, tensor.layer_stride) == (cursor, page, page * 65)
         cursor += tensor.layer_stride
     assert cursor == plan.kv_cache_tensors[0].size
+
+
+@pytest.mark.parametrize(
+    "batch,partition,prefix,expected",
+    [
+        (12288, "24,24,24,21", None, 512),
+        (24576, "24,24,24,21", None, 768),
+        (12288, "24,24,24,21", 384, 384),
+        # A target-heavy first stage must also back every ID used by the draft.
+        (12288, "60,12,12,9", None, 768),
+    ],
+)
+def test_pp_prefill_gqa_uses_window_budget_and_local_pool_cost(monkeypatch, batch, partition, prefix, expected):
+    config, target, draft = _window_case(1536, dcp=8, extra_retained_tokens=0)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    config.model_config.get_total_num_hidden_layers = lambda: 93
+    config.model_config.max_model_len = 1 << 20
+    config.parallel_config.pipeline_parallel_size = 4
+    config.parallel_config.cp_kv_cache_interleave_size = 128
+    config.cache_config.prefix_match_unit = prefix
+    config.max_in_flight_tokens = 5 * batch
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_producer",
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}]},
+    )
+    drafts = {f"model.layers.{i}.attn": draft for i in range(93, 98)}
+    groups = paired_sfa_cache_groups(config, target | drafts)
+    assert groups[:-1] == paired_sfa_cache_groups(config, target)
+    assert groups[-1].kv_cache_spec.kv_cache_specs == {name: replace(draft, block_size=expected) for name in drafts}
+    assert draft.block_size == 128
+
+
+@pytest.mark.parametrize("role,override", [("kv_consumer", None), ("kv_both", None), ("kv_producer", 500)])
+def test_pp_prefill_gqa_preserves_other_roles_and_explicit_pool_sizes(role, override):
+    config, target, draft = _window_case(1536, dcp=8)
+    config.parallel_config.pipeline_parallel_size = 4
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role)
+    config.cache_config.num_gpu_blocks_override = override
+    groups = paired_sfa_cache_groups(config, target | {"model.layers.93.attn": draft})
+    assert groups[-1].kv_cache_spec.block_size == draft.block_size
 
 
 def test_mooncake_gqa_pool_covers_eight_128k_requests(record_property):
