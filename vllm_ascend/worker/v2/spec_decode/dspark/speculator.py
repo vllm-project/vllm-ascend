@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, cast
 
 import numpy as np
@@ -41,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
+    _BUILD_ATTN_METADATA_MODULE,
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
 )
@@ -54,6 +56,27 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
     build_dspark_draft_config,
     prepare_replicated_draft_profile_inputs,
 )
+
+
+@contextmanager
+def _idle_dp_attn_metadata(model_state):
+    if not getattr(model_state, "is_runtime_idle_dp_run", False):
+        yield
+        return
+
+    build = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
+
+    def build_with_idle_dp(*args, **kwargs):
+        kwargs["model_specific_attn_metadata"] = model_state.with_idle_dp_attn_metadata(
+            kwargs.get("model_specific_attn_metadata")
+        )
+        return build(*args, **kwargs)
+
+    try:
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_with_idle_dp
+        yield
+    finally:
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build
 
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
@@ -311,6 +334,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
             ),
+            _idle_dp_attn_metadata(getattr(self, "model_state", None)),
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs=num_reqs,

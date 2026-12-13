@@ -142,7 +142,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
-    skip_ring_state_update,
 )
 
 if not vllm_version_is("0.34.0"):
@@ -162,7 +161,6 @@ from vllm_ascend.worker.v2.utils import (
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -1450,18 +1448,17 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(
-            input_batch,
-            valid_state_slots=valid_state_slots,
-        )
-        prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
-        return block_tables, slot_mappings
+        block_tables, slot_mappings = super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
+        return block_tables, self._maybe_extend_slot_mappings(input_batch, slot_mappings)
 
     def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        if input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The parent already filled the entire persistent slot buffer.
-            slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
+        num_tokens_padded = input_batch.num_tokens_after_padding
+        if num_tokens_padded > input_batch.num_tokens:
+            pcp_size = self.pcp_manager.pcp_world_size if self.pcp_manager is not None else 1
+            if slot_mappings.shape[-1] < num_tokens_padded * pcp_size:
+                # Extend the view through the provider that owns its persistent buffer.
+                provider = self.pcp_manager or self.block_tables
+                return provider.get_dummy_slot_mappings(num_tokens_padded)
         return slot_mappings
 
     def _lmhead_tp_max_num_logits(self) -> int:
@@ -1547,6 +1544,19 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    @contextmanager
+    def _runtime_idle_dp_context(self, enabled: bool):
+        model_state = getattr(self, "model_state", None)
+        if model_state is None:
+            yield
+            return
+        previous = getattr(model_state, "is_runtime_idle_dp_run", False)
+        model_state.is_runtime_idle_dp_run = enabled
+        try:
+            yield
+        finally:
+            model_state.is_runtime_idle_dp_run = previous
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1557,12 +1567,12 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
@@ -1582,7 +1592,7 @@ class NPUModelRunner(GPUModelRunner):
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            skip_ring_state_update(skip_ring),
+            self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):

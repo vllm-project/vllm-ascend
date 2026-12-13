@@ -1,7 +1,7 @@
 from contextlib import AbstractContextManager, nullcontext
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 import pytest
@@ -334,7 +334,8 @@ def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
     runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if vllm_version_is("0.34.0") else 2)
-    runner.block_tables.get_dummy_slot_mappings.assert_called_once_with(2 if vllm_version_is("0.34.0") else 16)
+    expected_slot_calls = [call(2), call(16)] if vllm_version_is("0.34.0") else [call(16)]
+    assert runner.block_tables.get_dummy_slot_mappings.call_args_list == expected_slot_calls
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])

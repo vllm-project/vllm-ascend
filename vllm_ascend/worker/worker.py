@@ -1604,7 +1604,8 @@ class NPUWorker(GPUWorker):
             self.model_runner._dummy_run(
                 num_tokens,
                 uniform_decode=True,
-                skip_gdn_state_update=True,
+                is_idle_dp=True,
+                num_active_loras=0,
                 keep_eplb_recording=True,
                 **({} if vllm_version_is("0.34.0") else {"allow_skip_drafts": True}),
             )
@@ -1617,7 +1618,6 @@ class NPUWorker(GPUWorker):
                     self.model_runner.decode_query_len,
                     uniform_decode=True,
                     num_active_loras=0,
-                    skip_gdn_state_update=True,
                     skip_eplb=True,
                 )
             self.synchronize_device()
