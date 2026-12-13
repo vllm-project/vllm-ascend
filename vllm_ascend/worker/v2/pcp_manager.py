@@ -295,15 +295,12 @@ class AscendPCPManager(PCPManager):
         num_chunks = 2 * pcp_size
         tail_index = pcp_size - 1 - rank
         replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        replicated_ordinal = 0
         for req_idx, num_tokens in enumerate(num_scheduled_tokens):
             query_len = int(num_tokens)
             if query_len == 0:
                 continue
             if replicated[req_idx]:
-                if not self.shard_decode_requests or replicated_ordinal % pcp_size == rank:
-                    yield req_idx, 0, query_len
-                replicated_ordinal += 1
+                yield req_idx, 0, query_len
                 continue
 
             head_len = (query_len + num_chunks - 1) // num_chunks
