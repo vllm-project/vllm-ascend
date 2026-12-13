@@ -6,3 +6,9 @@ entries:
       MooncakeConnectorV2 now sizes GQA DSpark cache blocks for the prefill
       batch and pipeline partition. This can reduce the KV memory needed for
       long prompts without changing launch options.
+  - category: bugfix
+    text: >-
+      Kimi K3.1 prefill with FP8 KV cache and DCP now accepts a kernel-aligned
+      `--cp-kv-cache-interleave-size` that divides `--block-size` when
+      `MultiConnector` combines `MooncakeConnectorV2` with `AscendStoreConnector`
+      using the `memcache` backend.

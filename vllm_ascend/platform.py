@@ -62,6 +62,7 @@ from vllm_ascend.utils import (
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
+    uses_ascend_store_memcache,
     vllm_version_is,
 )
 
@@ -1945,11 +1946,19 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
 
 def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
     transfer_config = vllm_config.kv_transfer_config
+    if (
+        getattr(vllm_config.model_config, "architecture", None) != "KimiK31ForConditionalGeneration"
+        or vllm_config.cache_config.cache_dtype != "fp8"
+        or transfer_config is None
+    ):
+        return False
+    if transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        return True
+    # With Memcache pooling, Mooncake still transfers Kimi KV in kernel blocks.
     return (
-        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and vllm_config.cache_config.cache_dtype == "fp8"
-        and transfer_config is not None
-        and transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
+        transfer_config.kv_connector == "MultiConnector"
+        and transfer_config.has_connector("MooncakeConnectorV2")
+        and uses_ascend_store_memcache(transfer_config)
     )
 
 
