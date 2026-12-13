@@ -4182,7 +4182,8 @@ class MooncakeConnectorWorker:
                     prefill_tp_size,
                 )
             elif (
-                self.dcp_size == meta.remote_pcp_size == 1
+                prefill_tp_size != self._prefill_tp_size
+                and self.dcp_size == meta.remote_pcp_size == 1
                 and not self._is_hma_required
                 and not any(is_dcp_replicated_attention_group(spec) for spec, _ in self.kv_group2layeridx.values())
             ):
@@ -4267,7 +4268,8 @@ class MooncakeConnectorWorker:
     def _get_tp_num_need_pulls(self, prefill_tp_size: int | None) -> int:
         if prefill_tp_size is None:
             prefill_tp_size = self._prefill_tp_size
-        validate_remote_prefill_tp_size(prefill_tp_size, self._decode_tp_size)
+        if self.dcp_size == 1:
+            validate_remote_prefill_tp_size(prefill_tp_size, self._decode_tp_size)
 
         if prefill_tp_size == self._prefill_tp_size:
             return self.tp_num_need_pulls

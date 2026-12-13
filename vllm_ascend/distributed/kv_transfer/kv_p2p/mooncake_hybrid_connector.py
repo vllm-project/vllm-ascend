@@ -2071,14 +2071,16 @@ class MooncakeConnectorWorker:
             prefill_pp_size: int = remote_pp_size if remote_pp_size is not None else self._prefill_pp_size
             tp_num_need_pulls = self._get_tp_num_need_pulls(prefill_tp_size)
             remote_req_id = meta.remote_request_id
-            remote_port_send_num = self._get_remote_port_send_num_for_req(
-                remote_req_id,
-                meta.remote_port,
-                meta.remote_host,
-                meta.remote_multi_nodes_meta_mapping,
-                prefill_tp_size,
-                prefill_pp_size,
-            )
+            remote_port_send_num = None
+            if prefill_tp_size != self._prefill_tp_size and meta.remote_pcp_size == 1:
+                remote_port_send_num = self._get_remote_port_send_num_for_req(
+                    remote_req_id,
+                    meta.remote_port,
+                    meta.remote_host,
+                    meta.remote_multi_nodes_meta_mapping,
+                    prefill_tp_size,
+                    prefill_pp_size,
+                )
 
             # PCP selects a complete replica; TP offsets and group block IDs stay unchanged.
             pcp_offset = self._get_selected_pcp_rank(remote_req_id, meta.remote_pcp_size) * prefill_tp_size

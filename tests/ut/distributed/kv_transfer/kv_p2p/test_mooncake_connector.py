@@ -2923,7 +2923,7 @@ class TestMooncakeConnectorScheduler(unittest.TestCase):
 
     def test_request_finished_returns_remote_topology_metadata(self):
         self.scheduler.group_transfer_info = [
-            types.SimpleNamespace(tokens_per_block=16, blocks_per_window=0, is_state_group=False)
+            GroupTransferInfo(tokens_per_block=16, blocks_per_window=0, is_state_group=False)
         ]
         request = MockRequest(
             "req1",
@@ -3443,7 +3443,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                 self.vllm_config.kv_transfer_config.get_from_extra_config.side_effect = parallel.get
                 with (
                     patch.object(module.global_te, "get_transfer_engine") as backend,
-                    self.assertRaises(AssertionError),
+                    self.assertRaisesRegex(ValueError, rf"Missing: {role}\.{field}"),
                 ):
                     MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
                 backend.assert_not_called()
@@ -3453,7 +3453,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         # Existing V1 constraints, not new compatibility rules invented by UT.
         cases = (
             (2, 4, 1, 1, 1, ValueError, "prefill_tp_size"),
-            (2, 2, 2, 1, 1, AssertionError, "decode pp size must be 1"),
+            (2, 2, 2, 1, 1, ValueError, "decode pp size must be 1"),
             (2, 2, 1, 2, 2, AssertionError, "pp and pcp cannot open in same time"),
         )
         for prefill_tp, decode_tp, decode_pp, local_pp, local_pcp, error, message in cases:
@@ -4316,6 +4316,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             GroupTransferInfo(8, 2, False),
         ]
         producer.dcp_size = producer.pcp_size = producer.tp_size = 1
+        producer.dp_size = producer.pp_size = 1
         producer.engine_id = "producer"
         producer.side_channel_host = "127.0.0.1"
         producer.side_channel_port = 9000
@@ -4697,6 +4698,52 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
                     expected_group_ids={0, 1},
                     expected_finishes={0: worker._prefill_pp_size, 1: worker._prefill_pp_size},
                 )
+
+    def test_start_load_kv_counts_inferred_prefill_sources(self):
+        # Each decoder knows only its local TP until it receives the request.
+        case = dict(
+            use_mla=True,
+            num_key_value_heads=1,
+            prefill_tp_size=4,
+            decode_tp_size=4,
+            prefill_pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+        )
+        metadata = MooncakeConnectorMetadata()
+        metadata.add_new_req(
+            request_id="decode",
+            local_block_ids=([20, 21], [40, 41]),
+            num_external_tokens=32,
+            kv_transfer_params=dict(
+                remote_request_id="prefill",
+                remote_engine_id="producer",
+                remote_host="prefill-host",
+                remote_port=31000,
+                remote_pcp_size=1,
+                remote_dcp_size=1,
+                remote_ptp_size=8,
+                remote_block_ids=([10, 11], [30, 31]),
+                remote_block_size=16,
+                num_prompt_blocks=2,
+            ),
+        )
+        metadata.reqs_in_batch = {"decode"}
+        pulls = []
+        for rank in range(4):
+            decoder = self._build_worker_for_pd_case(case, rank)
+            decoder.enable_sfa_dcp_replicated_indexer = False
+            decoder.kv_recv_thread = MagicMock()
+            decoder.start_load_kv(metadata)
+            decoder.kv_recv_thread.add_request.assert_called_once()
+            pulls.append(decoder.kv_recv_thread.add_request.call_args.kwargs)
+        sources = {pull["remote_handshake_port"] for pull in pulls}
+        self.assertEqual(len(sources), 4)
+        for pull in pulls:
+            counts = pull["remote_port_send_num"]
+            self.assertEqual(set(counts), set(range(31000, 31008)))
+            self.assertEqual({port for port, info in counts.items() if info["num"] == 1}, sources)
+            self.assertEqual(sum(info["num"] for info in counts.values()), 4)
 
     def test_start_load_kv_replica_routing_and_completion(self):
         """D pulls and P completion tracking must agree across layouts and batches."""
@@ -5110,7 +5157,7 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
             3: [6, 7],
         }
         worker._get_hybrid_remote_rank_group_pulls = MagicMock(
-            side_effect=lambda _req_id, _prefill_tp_size, decode_tp_rank: (
+            side_effect=lambda _req_id, _prefill_tp_size, decode_tp_rank, _prefill_pp_size: (
                 ranks_by_decode_tp[decode_tp_rank],
                 {},
             )
