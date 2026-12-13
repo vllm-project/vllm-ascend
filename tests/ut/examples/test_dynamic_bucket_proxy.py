@@ -7,8 +7,9 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "dynamic_bucket_load_balancer"
+# The proxy also imports its sibling dynamic_bucket_load_balancer by name.
 with patch.object(sys, "path", [str(EXAMPLE), *sys.path]):
-    import hybrid_proxy_server as proxy
+    from examples.dynamic_bucket_load_balancer import hybrid_proxy_server as proxy
 
 
 class DynamicBucketProxyTests(IsolatedAsyncioTestCase):
