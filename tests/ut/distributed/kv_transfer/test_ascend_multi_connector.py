@@ -298,6 +298,7 @@ def test_dspark_producer_does_not_skip_aux_states_on_repeated_prefix(cached_pref
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._requires_full_dspark_prompt = True
     connector._connectors = [SimpleNamespace(has_preempted_request=MagicMock(return_value=False))]
+    connector._range_load = False
     connector._requests_to_connector = {}
     request = SimpleNamespace(request_id="repeated-prefix", num_tokens=19043)
     with patch.object(MultiConnector, "get_num_new_matched_tokens", return_value=(cached_prefix, True)) as parent:
@@ -334,6 +335,7 @@ def test_dspark_complete_prefix_provider_enables_only_its_lookup():
     with patch.object(MultiConnector, "__init__", return_value=None):
         connector = AscendMultiConnector.__new__(AscendMultiConnector)
         connector._connectors = [target_only, joint_store]
+        connector._range_load = False
         connector._requests_to_connector = {}
         AscendMultiConnector.__init__(connector, config, object(), None)
 
@@ -357,6 +359,7 @@ def test_dspark_missing_joint_prefix_does_not_fall_back_to_target_only_hit(hit):
     connector._requires_full_dspark_prompt = False
     connector._dspark_prefix_provider_index = 1
     connector._connectors = [target_only, joint_store]
+    connector._range_load = False
     connector._requests_to_connector = {}
     request = SimpleNamespace(request_id="incomplete-prefix")
     with patch.object(MultiConnector, "get_num_new_matched_tokens") as parent:
@@ -374,10 +377,12 @@ def test_nested_dspark_prefix_provider_keeps_exact_metadata_route():
     )
     nested = AscendMultiConnector.__new__(AscendMultiConnector)
     nested._connectors = [SimpleNamespace(), store]
+    nested._range_load = False
     nested._requests_to_connector = {}
     nested._requires_full_dspark_prompt = True
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [nested, SimpleNamespace()]
+    connector._range_load = False
     connector._requests_to_connector = {}
     connector._requires_full_dspark_prompt = True
 
@@ -407,6 +412,7 @@ def test_legacy_prefix_lookup_and_preempted_connector_priority_are_unchanged():
     connector._requires_full_dspark_prompt = False
     child = SimpleNamespace(has_preempted_request=MagicMock(return_value=False))
     connector._connectors = [child]
+    connector._range_load = False
     connector._requests_to_connector = {}
     request = SimpleNamespace(request_id="legacy")
     with patch.object(MultiConnector, "get_num_new_matched_tokens", return_value=(17920, True)) as parent:
@@ -474,12 +480,34 @@ def _make_connector(*, requires_full_blocks: bool = False):
     )
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Range loading was introduced by vLLM #54240")
+def test_range_load_retains_exclusive_provider_and_async_completion():
+    chosen, sibling = _make_connector(), _make_connector()
+    chosen.get_num_new_matched_tokens = MagicMock(return_value=(32, True))
+    chosen.get_loaded_kv_cache_group_ids_for_prefix = MagicMock(return_value=(0,))
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._range_load = True
+    connector._load_plans = {}
+    connector._async_load_connectors_to_send = {}
+    connector._connectors = [sibling, chosen]
+    connector._dspark_prefix_provider_index = 1
+    request = SimpleNamespace(request_id="range")
+    blocks = _FakeBlocks()
+    assert connector.get_num_new_matched_tokens(request, 16) == (32, True)
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 48) == (0,)
+    connector.update_state_after_alloc(request, blocks, 32)
+    chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    sibling.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert connector._async_load_connectors_to_send == {"range": (1,)}
+
+
 def test_update_state_after_alloc_forwards_full_blocks_to_observer():
     chosen = _make_connector()
     full_blocks_observer = _make_connector(requires_full_blocks=True)
     unrelated = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, full_blocks_observer, unrelated]
+    connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     blocks = _FakeBlocks()
@@ -502,6 +530,7 @@ def test_update_state_after_alloc_forwards_observer_without_chosen_connector():
     full_blocks_observer = _make_connector(requires_full_blocks=True)
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [full_blocks_observer]
+    connector._range_load = False
     connector._requests_to_connector = {}
     connector._requires_full_dspark_prompt = True
     request = SimpleNamespace(request_id="req-0")
@@ -539,6 +568,7 @@ def test_layerwise_store_does_not_receive_sibling_hit_length():
     chosen = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, store]
+    connector._range_load = False
     connector._requests_to_connector = {request.request_id: 0}
 
     connector.update_state_after_alloc(request, blocks, num_external_tokens=32)
@@ -581,6 +611,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     chosen = _make_connector()
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._connectors = [chosen, sibling]
+    connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
     request = SimpleNamespace(request_id="req-0")
     if not vllm_version_is("0.34.0"):
