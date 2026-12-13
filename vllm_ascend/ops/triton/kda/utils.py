@@ -49,12 +49,10 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
     return wrapper
 
 
-@tensor_cache
 def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return cu_seqlens[1:] - cu_seqlens[:-1]
 
 
-@tensor_cache
 def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
     chunk_counts = triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()
     chunks = [torch.arange(n, dtype=torch.int64) for n in chunk_counts if n > 0]
@@ -66,7 +64,6 @@ def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torc
     return torch.stack([seq_ids, indices], 1).to(cu_seqlens)
 
 
-@tensor_cache
 def prepare_chunk_offsets(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
     return torch.cat([cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]).cumsum(-1)
 

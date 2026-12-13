@@ -21,7 +21,7 @@ from vllm_ascend.ops import kda_checkpoint
 from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention
 from vllm_ascend.ops.triton.kda import chunk_delta_h
 from vllm_ascend.ops.triton.kda import kda as kda_triton
-from vllm_ascend.ops.triton.kda.utils import prepare_chunk_indices
+from vllm_ascend.ops.triton.kda.utils import prepare_chunk_indices, prepare_chunk_offsets, prepare_lens
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -73,7 +73,7 @@ def _vllm_cfg(
 def test_kda_checkpoint_opt_in_and_spec_cleanup() -> None:
     assert kda_checkpoint.supports_kda_prefill_checkpoint(_vllm_cfg(), head_dim=128, conv_size=4, local_num_heads=4)
     assert kda_checkpoint.supports_kda_prefill_checkpoint(
-        _vllm_cfg(opt_in=" TRUE "), head_dim=128, conv_size=4, local_num_heads=4
+        _vllm_cfg(opt_in="TRUE"), head_dim=128, conv_size=4, local_num_heads=4
     )
     no_parallel = _vllm_cfg()
     no_parallel.parallel_config = None
@@ -418,6 +418,37 @@ def test_prepare_chunk_indices_with_zero_length_segments() -> None:
     cu_empty = torch.tensor([0, 0, 0], dtype=torch.int32)
     idx_empty = prepare_chunk_indices(cu_empty, 64)
     assert idx_empty.dtype == torch.int32 and tuple(idx_empty.shape) == (0, 2)
+
+
+def test_prepare_chunk_helpers_reflect_inplace_cu_seqlens_mutation() -> None:
+    cu = torch.tensor([0, 64, 64, 128], dtype=torch.int64)
+    cu_id = id(cu)
+
+    assert prepare_lens(cu).tolist() == [64, 0, 64]
+    assert prepare_chunk_indices(cu, 64).tolist() == [[0, 0], [2, 0]]
+    assert prepare_chunk_offsets(cu, 64).tolist() == [0, 1, 1, 2]
+
+    cu.copy_(torch.tensor([0, 0, 64, 128], dtype=torch.int64))
+    assert id(cu) == cu_id
+    assert prepare_lens(cu).tolist() == [0, 64, 64]
+    assert prepare_chunk_indices(cu, 64).tolist() == [[1, 0], [2, 0]]
+    assert prepare_chunk_offsets(cu, 64).tolist() == [0, 0, 1, 2]
+
+    cu.copy_(torch.tensor([0, 0, 0, 0], dtype=torch.int64))
+    assert id(cu) == cu_id
+    assert prepare_lens(cu).tolist() == [0, 0, 0]
+    assert tuple(prepare_chunk_indices(cu, 64).shape) == (0, 2)
+    assert prepare_chunk_offsets(cu, 64).tolist() == [0, 0, 0, 0]
+
+
+def test_kda_checkpoint_opt_in_bool_parsing() -> None:
+    for truthy in (True, 1, "true", "TRUE", "1", "yes", "on"):
+        assert kda_checkpoint._kda_internal_prefill_checkpoints_enabled(_vllm_cfg(opt_in=truthy)) is True
+    for falsy in (None, False, 0, "false", "0", "no", "off"):
+        assert kda_checkpoint._kda_internal_prefill_checkpoints_enabled(_vllm_cfg(opt_in=falsy)) is False
+    for invalid in ("invalid", 2):
+        with pytest.raises(ValueError, match="kda_internal_prefill_checkpoints must be a boolean"):
+            kda_checkpoint._kda_internal_prefill_checkpoints_enabled(_vllm_cfg(opt_in=invalid))
 
 
 def test_npu_worker_propagates_cache_alignment_to_checkpoint_builder() -> None:

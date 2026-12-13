@@ -1322,6 +1322,8 @@ def chunk_kda_fwd(
     chunk_size = FLA_CHUNK_SIZE
     chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_chunk64
     chunk_offsets_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_offsets_chunk64
+    if cu_seqlens is not None and chunk_indices_chunk64 is None:
+        chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens, chunk_size)
     g = chunk_local_cumsum(
         g,
         chunk_size=chunk_size,

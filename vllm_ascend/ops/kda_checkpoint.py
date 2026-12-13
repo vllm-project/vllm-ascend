@@ -59,16 +59,18 @@ def _supports_checkpoint_boundary_policy(vllm_config: Any) -> bool:
 
 def _kda_internal_prefill_checkpoints_enabled(vllm_config: Any) -> bool:
     """Return whether KDA internal prefill checkpoints are opted in."""
-    try:
-        from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.ascend_config import get_ascend_config, validate_additional_config_bool
 
+    try:
         return bool(get_ascend_config().kda_internal_prefill_checkpoints)
     except RuntimeError:
         additional = getattr(vllm_config, "additional_config", None)
         if not isinstance(additional, dict):
             return False
-        val = additional.get("kda_internal_prefill_checkpoints", False)
-        return val is True or (isinstance(val, str) and val.strip().lower() == "true")
+        return validate_additional_config_bool(
+            additional.get("kda_internal_prefill_checkpoints", False),
+            "additional_config.kda_internal_prefill_checkpoints",
+        )
 
 
 def supports_kda_prefill_checkpoint(
