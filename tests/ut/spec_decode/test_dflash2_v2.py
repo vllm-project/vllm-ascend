@@ -94,7 +94,11 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
     from vllm_ascend import platform
     from vllm_ascend.device.hardware_profile import AttentionBackendFamily
 
-    target_config = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"))
+    target_config = SimpleNamespace(
+        runner_type="generate",
+        hf_config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]),
+        hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"),
+    )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
@@ -192,6 +196,7 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     num_query = 6
     layer_names = ["draft.layers.0", "draft.layers.1"]
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.model_config = SimpleNamespace(runner_type="generate")
     builder.attn_mask_builder = SimpleNamespace(get_splitfuse_attn_mask=lambda: None)
     kv_spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)

@@ -69,6 +69,7 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
     rejected = torch.tensor([0, 2, 0], dtype=torch.int32, device=device)
     mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8, device=device), diagonal=1)
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.model_config = SimpleNamespace(runner_type="draft")
     builder.num_heads, builder.num_kv_heads, builder.head_size = 8, 1, physical_dim
     builder.sliding_window, builder.layout_kv = window, layout
