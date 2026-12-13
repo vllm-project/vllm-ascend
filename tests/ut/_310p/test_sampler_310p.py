@@ -168,6 +168,28 @@ def test_sampler_returns_requested_logprob_token_ids_until_slot_reuse() -> None:
     assert reused.logprob_token_ids.tolist() == [[1, 1, 2]]
 
 
+def test_sampler_logprob_token_ids_skip_padding_and_inactive_slots() -> None:
+    sampler = Ascend310PSampler(max_num_reqs=2, device="cpu", vocab_size=4)
+    _add_request(sampler, 0, 1, SamplingParams(temperature=0, logprobs=1))
+    _add_request(sampler, 1, 1, SamplingParams(temperature=0, logprob_token_ids=[2, 0]))
+    sampler.apply_staged_writes()
+    logits = torch.tensor([[1.0, 5.0, 2.0, 0.0]])
+    ordinary = sampler(logits, _make_sampler_batch()).logprobs_tensors
+    assert ordinary is not None
+    assert ordinary.logprob_token_ids.tolist() == [[1, 1]]
+
+    # A padding row must not inherit the IDs requested by the last slot.
+    mapped = sampler._gather_logprobs(
+        logits.repeat(2, 1).log_softmax(-1),
+        1,
+        torch.tensor([1, 1], dtype=torch.int32),
+        np.array([1, -1], dtype=np.int32),
+        torch.tensor([1, -1], dtype=torch.int32),
+    )
+    assert mapped.logprob_token_ids.tolist() == [[1, 2, 0], [1, 1, 0]]
+    assert torch.isneginf(mapped.logprobs[1, 2])
+
+
 def test_rejection_logprob_token_ids_follow_emitted_rows() -> None:
     sampler = Ascend310PSampler(max_num_reqs=3, device="cpu", vocab_size=4)
     _add_request(sampler, 0, 1, SamplingParams(temperature=0))

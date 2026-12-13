@@ -131,6 +131,8 @@ class Ascend310PSampler:
         self._bad_words_token_ids: dict[int, list[list[int]]] = {}
         self._num_logprobs = np.full(max_num_reqs, fill_value=_NO_LOGPROBS, dtype=np.int32)
         self._logprob_token_ids: dict[int, list[int]] = {}
+        # Reserve the last row for the -1 padding index, never a live request.
+        self._num_logprob_token_ids = np.zeros(max_num_reqs + 1, dtype=np.int32)
         self._staged_logprob_ids: torch.Tensor | None = None
         self._seeds_set = np.zeros(max_num_reqs, dtype=bool)
         # Source generators keyed by req_idx (request-owned device RNG).
@@ -211,6 +213,7 @@ class Ascend310PSampler:
             self._bad_words_token_ids.pop(req_idx, None)
             self._use_bad_words[req_idx] = False
 
+        self._num_logprob_token_ids[req_idx] = len(sampling_params.logprob_token_ids or ())
         if sampling_params.logprob_token_ids:
             self._logprob_token_ids[req_idx] = list(sampling_params.logprob_token_ids)
             # Custom IDs replace top-k. Still request the sampled token and its rank.
@@ -259,8 +262,8 @@ class Ascend310PSampler:
         self.sampling_states.top_p.gpu.copy_(self.top_p_cpu, non_blocking=True)
         self._copy_postprocess_params_to_device()
         if self._logprob_token_ids:
-            width = max(map(len, self._logprob_token_ids.values()))
-            ids = np.full((self.max_num_reqs, width), -1, dtype=np.int32)
+            width = int(self._num_logprob_token_ids.max())
+            ids = np.full((self.max_num_reqs + 1, width), -1, dtype=np.int32)
             for slot, token_ids in self._logprob_token_ids.items():
                 ids[slot, : len(token_ids)] = token_ids
             self._staged_logprob_ids = torch.from_numpy(ids).to(self.device, non_blocking=True)
@@ -318,7 +321,7 @@ class Ascend310PSampler:
         if self._staged_logprob_ids is None:
             return result
 
-        width = max((len(self._logprob_token_ids.get(int(i), ())) for i in idx_mapping_np), default=0)
+        width = int(self._num_logprob_token_ids[idx_mapping_np].max(initial=0))
         if not width:
             return result
         if cu_num_generated_tokens is not None:
