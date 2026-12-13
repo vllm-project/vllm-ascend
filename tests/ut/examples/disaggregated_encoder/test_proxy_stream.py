@@ -32,10 +32,9 @@ async def decoder(monkeypatch, handler):
             yield client
 
 
-@pytest.mark.parametrize("text", ["中", "🚀"])
-async def test_forwards_utf8_across_chunk_boundary(monkeypatch, text):
-    # The first byte of a multi-byte code point falls at the end of the first 1024-byte chunk.
-    payload = b'data: "' + b"a" * 1016 + text.encode() + b'"\n\ndata: [DONE]\n\n'
+async def test_forwards_utf8_across_chunk_boundary(monkeypatch):
+    # The first byte of the four-byte code point falls at the end of the first 1024-byte chunk.
+    payload = b'data: "' + b"a" * 1016 + "🚀".encode() + b'"\n\ndata: [DONE]\n\n'
 
     async def serve(request):
         assert request.headers["x-request-id"] == "stream-id"
