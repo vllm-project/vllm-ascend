@@ -1,4 +1,5 @@
 import math
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -401,6 +402,26 @@ def _select_fused_or_capacity_moe_comm_method(
 
     if num_tokens is None or num_tokens <= mc2_tokens_capacity:
         return MoECommType.MC2
+
+    # When EP world size <= top_k (e.g. EP=4 top_k=8 or EP=8 top_k=10),
+    # AllGather (especially with pre-AG INT8 dynamic quantization) transfers
+    # far fewer bytes than AllToAllV dispatch+combine on large prefills.
+    draft_config = None
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_config = getattr(speculative_config, "draft_model_config", None)
+    model_config = draft_config if draft_config is not None else vllm_config.model_config
+    text_config = model_config.hf_text_config
+    num_experts_per_tok = getattr(
+        text_config,
+        "num_experts_per_tok",
+        getattr(text_config, "num_experts_per_token", None) or getattr(text_config, "top_k_experts", 1),
+    )
+    ep_world_size = (
+        vllm_config.parallel_config.world_size_across_dp // vllm_config.parallel_config.pipeline_parallel_size
+    )
+    if ep_world_size <= num_experts_per_tok and os.environ.get("VLLM_ASCEND_FORCE_PREFILL_ALLTOALL", "0") != "1":
+        return MoECommType.ALLGATHER
 
     return MoECommType.ALLTOALL
 
