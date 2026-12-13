@@ -517,7 +517,9 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
         tilelang_prefill=None,
         prefill_query_start_loc=None,
         output_buffer=None,
+        allow_chunk32=False,
     ):
+        assert not allow_chunk32
         events.append("state_write")
         calls.append("prefill")
         assert tilelang_prefill is layer.tilelang_kda_prefill
@@ -599,53 +601,57 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
 
 
 @pytest.mark.parametrize(
-    ("allow_output_alias", "pad", "strided", "direct_write", "tilelang_admitted"),
+    ("allow_output_alias", "pad", "strided", "direct_write", "tilelang_admitted", "decode_tokens"),
     [
-        (False, 0, False, True, False),
-        (True, 0, False, True, True),
-        (True, 1, False, True, True),
-        (True, 1, False, False, True),
-        (True, 0, True, False, True),
-        (True, 0, False, False, False),
+        (False, 0, False, True, False, 0),
+        (True, 0, False, True, True, 0),
+        (True, 1, False, True, True, 0),
+        (True, 1, False, False, True, 0),
+        (True, 0, True, False, True, 0),
+        (True, 0, False, False, False, 0),
+        (True, 1, False, True, True, 2),
+        (True, 0, False, False, True, 2),
     ],
 )
-def test_pure_glm_prefill_qkv_layout_and_output(
-    monkeypatch, allow_output_alias, pad, strided, direct_write, tilelang_admitted
+def test_glm_prefill_qkv_layout_and_output(
+    monkeypatch, allow_output_alias, pad, strided, direct_write, tilelang_admitted, decode_tokens
 ):
+    """Check that grouped QKV stays contiguous and prefill writes only its scheduled rows."""
     heads, dim, tokens = 2, 128, 5
     width = heads * dim
     metadata = Mock(spec=model_kda.GDNAttentionMetadata)
     metadata.num_actual_tokens = tokens
-    metadata.num_spec_decodes = metadata.num_decodes = metadata.num_decode_tokens = 0
+    metadata.num_spec_decodes = 0
+    metadata.num_decodes = metadata.num_decode_tokens = decode_tokens
     metadata.num_prefills = 1
-    offsets = (0, tokens if tilelang_admitted else tokens + 1)
+    offsets = (0, tokens - decode_tokens if tilelang_admitted else tokens + 1)
     metadata.kda_prefill_query_start_loc = torch.tensor(offsets, dtype=torch.int32)
+    metadata.non_spec_query_start_loc = torch.tensor([*range(decode_tokens + 1), tokens], dtype=torch.int32)
     metadata.non_spec_prefill_metadata = SimpleNamespace(
-        causal_conv1d=Mock(),
+        causal_conv1d=SimpleNamespace(
+            query_start_loc=metadata.non_spec_query_start_loc,
+            cache_indices=torch.arange(decode_tokens + 1, dtype=torch.int32),
+            initial_state_mode=None,
+        ),
         chunk=SimpleNamespace(
             cu_seqlens_host=offsets,
             cu_seqlens_kern=None,
         ),
     )
-    for field in (
-        "non_spec_query_start_loc",
-        "non_spec_state_indices_tensor",
-        "spec_query_start_loc",
-        "spec_state_indices_tensor",
-        "spec_token_indx",
-        "non_spec_token_indx",
-        "num_accepted_tokens",
-        "kda_prefill_state_indices",
-        "kda_prefill_has_initial_state",
-    ):
-        setattr(metadata, field, None)
+    metadata.non_spec_state_indices_tensor = metadata.non_spec_prefill_metadata.causal_conv1d.cache_indices
+    metadata.spec_query_start_loc = metadata.spec_state_indices_tensor = None
+    metadata.spec_token_indx = metadata.non_spec_token_indx = metadata.num_accepted_tokens = None
+    metadata.kda_prefill_state_indices = metadata.non_spec_state_indices_tensor[decode_tokens:]
+    metadata.kda_prefill_has_initial_state = torch.tensor([False])
+    metadata.kda_strided_prefill_chunk_size = None if decode_tokens or strided else 64
     layer = SimpleNamespace(
         prefix="layer",
         local_num_heads=heads,
         head_dim=dim,
         local_projection_size=width,
         tilelang_kda_prefill=Mock(),
-        kv_cache=(Mock(), Mock()),
+        tilelang_kda_conv=Mock(),
+        kv_cache=(torch.empty(decode_tokens + 1, 3, 3 * width), Mock()),
         kda_lower_bound=-5.0,
         _conv_state_dim_first=False,
         _merged_conv_weight=Mock(),
@@ -656,21 +662,37 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", Mock())
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", Mock())
     conv = torch.arange((tokens + 1) * (3 * width + 8)).reshape(tokens + 1, -1)[1:, : 3 * width]
-    monkeypatch.setattr(model_kda, "causal_conv1d", Mock(return_value=conv))
+    conv_output = conv.reshape(tokens, 3, width).transpose(0, 1).contiguous() if tilelang_admitted else conv
+    try_strided_conv = tilelang_admitted and metadata.kda_strided_prefill_chunk_size is not None
+    use_strided_conv = try_strided_conv and not pad
+    layer.tilelang_kda_conv.return_value = conv_output if use_strided_conv else None
+    conv_fn = Mock(return_value=conv_output)
+    monkeypatch.setattr("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_fn", conv_fn)
     result = torch.arange(tokens * width).reshape(1, tokens, heads, dim).float()
     if strided:
         result = result.transpose(1, 3).contiguous().transpose(1, 3)
     destination = torch.full((1, tokens + pad, heads, dim), float("nan"))
     version = destination._version
+    monkeypatch.setattr(model_kda, "recurrent_kda", Mock(return_value=result[:, :decode_tokens]))
 
-    def prefill(*args, tilelang_prefill, prefill_query_start_loc, output_buffer):
+    def prefill(*args, tilelang_prefill, prefill_query_start_loc, output_buffer, allow_chunk32):
+        assert not allow_chunk32
         assert prefill_query_start_loc is (metadata.kda_prefill_query_start_loc if tilelang_admitted else None)
-        assert output_buffer.data_ptr() == destination.data_ptr()
-        assert output_buffer.shape == result.shape
+        if tilelang_admitted:
+            assert args[4].is_contiguous()
+        if decode_tokens:
+            decode_beta = model_kda.recurrent_kda.call_args.args[4]
+            assert decode_beta.is_contiguous()
+            assert decode_beta.untyped_storage().data_ptr() == args[4].untyped_storage().data_ptr()
+            torch.testing.assert_close(decode_beta, result[:, :decode_tokens, :, 0])
+            torch.testing.assert_close(args[4], result[:, decode_tokens:, :, 0])
+        assert output_buffer.data_ptr() == destination[:, decode_tokens:].data_ptr()
+        expected = result[:, decode_tokens:] if decode_tokens else result
+        assert output_buffer.shape == expected.shape
         if direct_write:
-            output_buffer.copy_(result)
+            output_buffer.copy_(expected)
             return output_buffer
-        return result
+        return expected
 
     chunk = Mock(side_effect=prefill)
     monkeypatch.setattr(model_kda, "chunk_kda", chunk)
@@ -679,8 +701,8 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     )
     if direct_write:
         assert output is destination
-        assert destination._version == version + 1
-    elif allow_output_alias and not pad and not strided:
+        assert destination._version == version + 1 + int(decode_tokens > 0)
+    elif allow_output_alias and not decode_tokens and not pad and not strided:
         assert output is result
         assert torch.isnan(destination).all()
     else:
@@ -689,15 +711,27 @@ def test_pure_glm_prefill_qkv_layout_and_output(
     assert torch.isnan(destination[:, tokens:]).all()
     model_kda.maybe_save_kv_layer_to_connector.assert_called_once_with("layer", [])
     assert chunk.call_args.kwargs["tilelang_prefill"] is (layer.tilelang_kda_prefill if tilelang_admitted else None)
-    if tilelang_admitted:
-        assert len({tensor.untyped_storage().data_ptr() for tensor in chunk.call_args.args[:3]}) == 1
-    for actual, expected in zip(chunk.call_args.args[:3], conv.split(width, dim=-1), strict=True):
+    if try_strided_conv:
+        layer.tilelang_kda_conv.assert_called_once()
+        x, weight, state, has_state, offsets, slots = layer.tilelang_kda_conv.call_args.args
+        assert x.data_ptr() == conv.data_ptr() and x.stride() == conv.stride()
+        assert weight is layer._merged_conv_weight and state is layer.kv_cache[0]
+        assert has_state is metadata.kda_prefill_has_initial_state
+        assert offsets is metadata.kda_prefill_query_start_loc and slots is metadata.kda_prefill_state_indices
+    else:
+        layer.tilelang_kda_conv.assert_not_called()
+    if use_strided_conv:
+        conv_fn.assert_not_called()
+    else:
+        assert conv_fn.call_args.kwargs["head_num"] == (3 if tilelang_admitted else 0)
+    for actual, expected in zip(chunk.call_args.args[:3], conv[decode_tokens:].split(width, dim=-1), strict=True):
         if tilelang_admitted:
+            assert actual.untyped_storage().data_ptr() == conv_output.untyped_storage().data_ptr()
             assert actual.is_contiguous()
         else:
             assert actual.data_ptr() == expected.data_ptr()
             assert actual.stride(1) == conv.stride(0)
-        torch.testing.assert_close(actual, expected.reshape(1, tokens, heads, dim))
+        torch.testing.assert_close(actual, expected.reshape(1, tokens - decode_tokens, heads, dim))
 
 
 @pytest.mark.parametrize(("width", "num_spec"), [(1, 0), (5, 0), (3, 3)])

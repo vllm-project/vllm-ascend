@@ -351,6 +351,8 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
         offsets = torch.tensor(starts, dtype=torch.int32)
         metadata = buffers.prepare(
             SimpleNamespace(
+                num_decodes=0,
+                num_spec_decodes=0,
                 prefill_query_start_loc=offsets.to(device),
                 prefill_state_indices=torch.tensor(slots, dtype=torch.int32, device=device),
                 prefill_has_initial_state=torch.tensor(flags, device=device),

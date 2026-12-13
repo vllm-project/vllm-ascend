@@ -1,10 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import lru_cache
+from itertools import pairwise
+
 import torch
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
+from vllm_ascend.models.glm5next.ops.kda import KDA_FUSED_CHUNK_SIZE
+from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
+
+_CHUNK32_MIN_TOKENS = 16 * 1024
+_CHUNK32_MAX_SEQS = 16
+_CHUNK32_MAX_SEQ_FRACTION = 0.75
+
+
+@lru_cache(maxsize=16)
+def kda_host_chunk_indices(offsets: tuple[int, ...], chunk_size: int) -> tuple[int, ...]:
+    """Build flat (sequence, chunk) pairs from compact offsets for CANN."""
+    indices = []
+    for sequence, (start, end) in enumerate(pairwise(offsets)):
+        count = cdiv(end - start, chunk_size)
+        pairs = [sequence] * (2 * count)
+        pairs[1::2] = range(count)
+        indices.extend(pairs)
+    return tuple(indices)
+
+
+def _strided_prefill_chunk_size(metadata, offsets: tuple[int, ...]) -> int | None:
+    if (
+        not offsets
+        or getattr(metadata, "pcp_context", None) is not None
+        or metadata.num_decodes
+        or metadata.num_spec_decodes
+    ):
+        return None
+    # Staging VK pages only pays off with enough parallel work across sequences.
+    if (
+        offsets[-1] >= _CHUNK32_MIN_TOKENS
+        and 2 <= len(offsets) - 1 <= _CHUNK32_MAX_SEQS
+        and max(end - start for start, end in pairwise(offsets)) <= offsets[-1] * _CHUNK32_MAX_SEQ_FRACTION
+    ):
+        return KDA_FUSED_CHUNK_SIZE
+    return KDA_CHUNK_SIZE
 
 
 class Glm5NextKDAPrefillBuffers:
@@ -29,15 +69,16 @@ class Glm5NextKDAPrefillBuffers:
 
         chunk = prefill.chunk
         compact_offsets = chunk.cu_seqlens_kern
+        active_offsets = compact_offsets if compact_offsets is not None else chunk.cu_seqlens_host
+        chunk_size = _strided_prefill_chunk_size(metadata, active_offsets)
+        metadata.kda_strided_prefill_chunk_size = chunk_size
+        if chunk_size == KDA_FUSED_CHUNK_SIZE and chunk.chunk_indices_chunk32_host is None:
+            chunk.chunk_indices_chunk32_host = kda_host_chunk_indices(active_offsets, chunk_size)
         rows = None
         if compact_offsets is None:
             offsets = self._copy_prefix(self.offsets, metadata.prefill_query_start_loc)
         else:
-            active_rows = tuple(
-                row
-                for row, (start, end) in enumerate(zip(chunk.cu_seqlens_host, chunk.cu_seqlens_host[1:]))
-                if end > start
-            )
+            active_rows = tuple(row for row, (start, end) in enumerate(pairwise(chunk.cu_seqlens_host)) if end > start)
             offset_count = len(compact_offsets)
             packed = torch.tensor(
                 (*compact_offsets, *active_rows),

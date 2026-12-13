@@ -10,9 +10,11 @@ import torch
 
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
+from vllm_ascend.models.glm5next.gdn_metadata import kda_host_chunk_indices
 
 
-def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch, state_dtype):
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
     from vllm.v1.worker.utils import clear_layer_kv_caches
 
@@ -26,14 +28,15 @@ def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
     layer.local_num_heads, layer.head_dim = 8, 128
     shape = (2, 8, 128, 128)
     stride = 8 * 128**2 + 128
-    state = torch.empty_strided(shape, (stride, 128**2, 128, 1), dtype=torch.float32)
-    cache = (None, state)
+    state = torch.empty_strided(shape, (stride, 128**2, 128, 1), dtype=state_dtype)
+    cache = (torch.empty(2, 3, 8 * 128 * 3, dtype=torch.bfloat16), state)
     profiling_cache = (None, torch.empty(shape, dtype=torch.float32))
+    layer.pcp_size, layer.projection_tp = 2, None
     registry = JitWarmupRegistry(SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=True)))
     kernel = object()
     launch = object()
 
-    def register(device, heads, head_dim, state_stride, dtype):
+    def register(device, heads, head_dim, state_stride, dtype, cache_dtype):
         assert layer.kv_cache is cache
         JitWarmupRegistry.register(kernel, state_stride)
         return launch
@@ -56,9 +59,10 @@ def test_glm_cache_binding_registers_only_the_serving_layout(monkeypatch):
         assert len(registry) == 0
         bind_kv_cache_to_layers({"kda": cache}, layers)
 
-    register_warmup.assert_called_once_with(state.device, 8, 128, stride, torch.bfloat16)
+    register_warmup.assert_called_once_with(state.device, 8, 128, stride, torch.bfloat16, state_dtype)
     assert registry._registrations[kernel] == [((stride,), {})]
     assert layer.tilelang_kda_prefill is launch
+    assert layer.tilelang_kda_conv is None
 
     clear_layer_kv_caches([layer])
     assert layer.kv_cache == []
@@ -186,17 +190,17 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
     ("route", "compact"), [("direct", False), ("direct", True), ("unwarmed", True), ("native", False)]
 )
 def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact):
-    tokens, heads, dim = 129, 8, 128
+    tokens, heads, dim = 4096, 8, 128
     q = torch.ones(1, tokens, heads, dim, dtype=torch.bfloat16)
     raw_beta = torch.zeros(q.shape[:-1], dtype=torch.bfloat16)
     state = torch.full((3, heads, dim, dim), 3, dtype=torch.float32)
-    offsets = (0, 64, tokens)
+    offsets = (0, 1, tokens)
     slots = torch.tensor([2, 0], dtype=torch.int32)
     has_state = torch.tensor([True, False])
     metadata = SimpleNamespace(
-        cu_seqlens_host=(0, 64, 64, tokens) if compact else offsets,
+        cu_seqlens_host=(0, 1, 1, tokens) if compact else offsets,
         cu_seqlens_kern=offsets if compact else None,
-        chunk_indices_chunk64_host=(0, 0, 1, 0, 1, 1),
+        chunk_indices_chunk64_host=kda_host_chunk_indices(offsets, 64),
     )
     query_start_loc = torch.tensor(offsets, dtype=torch.int32)
     output_buffer = torch.empty_like(q)
@@ -269,3 +273,38 @@ def test_prefill_dispatch_preserves_glm_state_slots(monkeypatch, route, compact)
     assert out is (output_buffer if route == "direct" else q)
     torch.testing.assert_close(out, q)
     torch.testing.assert_close(state[:, 0, 0, 0], torch.tensor([7.0, 3.0, 7.0]))
+
+
+@pytest.mark.parametrize(("tokens", "chunk_size"), [(4096, 64), (16384, 32)])
+def test_fused_prefill_uses_compact_slots_and_raw_beta(monkeypatch, tokens, chunk_size):
+    q = torch.empty(1, tokens, 16, 128, device="meta", dtype=torch.bfloat16)
+    beta = torch.empty(q.shape[:-1], device="meta", dtype=q.dtype)
+    slots = torch.tensor([2, 1], dtype=torch.int32)
+    state = torch.full((4, 16, 128, 128), 3.0)
+    offsets = (0, tokens // 2, tokens)
+    indices = kda_host_chunk_indices(offsets, chunk_size)
+    metadata = SimpleNamespace(
+        cu_seqlens_host=(0, tokens // 2, tokens // 2, tokens),
+        cu_seqlens_kern=offsets,
+        chunk_indices_chunk32_host=indices if chunk_size == 32 else None,
+        chunk_indices_chunk64_host=kda_host_chunk_indices(offsets, 64),
+    )
+    fused = MagicMock(return_value=(q, torch.stack([state[0] + 1, state[0] + 2])))
+    monkeypatch.setattr(kda, "chunk_kda_fwd", fused)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    direct = MagicMock(return_value=q)
+    flags = torch.tensor([True, False])
+    args = (q, q, q, q, beta, state, slots, flags, metadata, torch.zeros(16), torch.zeros(2048), -5.0)
+    cu_offsets = torch.tensor(offsets, dtype=torch.int32)
+    kda.chunk_kda(*args, tilelang_prefill=direct, prefill_query_start_loc=cu_offsets, allow_chunk32=chunk_size == 32)
+    direct.assert_not_called()
+    fused_args, kwargs = fused.call_args
+    assert fused_args[4] is beta and fused_args[6] == chunk_size
+    assert kwargs["cu_seqlens"] is offsets and kwargs["chunk_indices"] is indices
+    assert kwargs["state_v_first"] and kwargs["use_beta_sigmoid_in_kernel"] and kwargs["use_qk_l2norm_in_kernel"]
+    torch.testing.assert_close(kwargs["initial_state"][:, 0, 0, 0], torch.tensor([3.0, 0.0]))
+    torch.testing.assert_close(state[:, 0, 0, 0], torch.tensor([3.0, 5.0, 4.0, 3.0]))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    kda.chunk_kda(*args, tilelang_prefill=direct, prefill_query_start_loc=cu_offsets, allow_chunk32=chunk_size == 32)
+    direct.assert_called_once()
+    fused.assert_called_once()

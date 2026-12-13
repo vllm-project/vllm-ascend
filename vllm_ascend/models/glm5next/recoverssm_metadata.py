@@ -4,7 +4,6 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import lru_cache
 
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
@@ -27,19 +26,9 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_non_spec_chunked_prefill_metadata,
     _compact_empty_segments,
 )
-from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers, kda_host_chunk_indices
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
-from vllm_ascend.ops.triton.fla.utils import prepare_chunk_indices
-
-
-@lru_cache(maxsize=16)
-def _kda_host_chunk_indices(offsets: tuple[int, ...]) -> tuple[int, ...]:
-    # PCP cache groups often build the same chunk schedule in a single step.
-    if len(offsets) < 2:
-        return ()
-    starts = torch.tensor(offsets, dtype=torch.int64, device="cpu")
-    return tuple(prepare_chunk_indices(starts, KDA_CHUNK_SIZE).reshape(-1).tolist())
 
 
 @contextmanager
@@ -240,10 +229,11 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         if any(end <= start for start, end in zip(offsets, offsets[1:])):
             compact, _, _ = _compact_empty_segments(offsets, None)
             compact_offsets = tuple(compact)
+        active_offsets = compact_offsets if compact_offsets is not None else offsets
         return GDNChunkedPrefillMetadata(
             cu_seqlens_host=offsets,
             cu_seqlens_kern=compact_offsets,
-            chunk_indices_chunk64_host=_kda_host_chunk_indices(offsets),
+            chunk_indices_chunk64_host=kda_host_chunk_indices(active_offsets, KDA_CHUNK_SIZE),
             chunk_indices_chunk64=None,
             chunk_offsets_chunk64=None,
             update_chunk_offsets_chunk64=None,

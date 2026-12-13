@@ -10,6 +10,7 @@ import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
@@ -377,10 +378,11 @@ def test_glm_recoverssm_prefill_preserves_host_chunk_plan(offsets):
 
 def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
     builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
-    starts = torch.tensor([0, 8192, 16384], dtype=torch.int32)
-    states = torch.arange(2, dtype=torch.int32)
+    buffers = Glm5NextKDAPrefillBuffers(3, torch.device("cpu"))
 
-    def build():
+    def build(offsets):
+        starts = torch.tensor(offsets, dtype=torch.int32)
+        states = torch.arange(len(offsets) - 1, dtype=torch.int32)
         current = starts.clone()
         metadata = SimpleNamespace(
             num_spec_decodes=0,
@@ -393,13 +395,21 @@ def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
         common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current)
         chunk = builder._build_prefill_chunk_metadata(common, metadata, None)
         assert metadata.prefill_query_start_loc is current
-        assert chunk.chunk_indices_chunk32_host is None
-        return chunk
+        metadata.non_spec_prefill_metadata = SimpleNamespace(chunk=chunk)
+        buffers.prepare(metadata)
+        return (
+            chunk.chunk_indices_chunk64_host,
+            chunk.chunk_indices_chunk32_host,
+            metadata.kda_strided_prefill_chunk_size,
+        )
 
-    first = build()
-    second = build()
-    assert first.chunk_indices_chunk64_host is second.chunk_indices_chunk64_host
-    starts[1] += 64
-    changed = build()
-    assert first.chunk_indices_chunk64_host[256:258] == (1, 0)
-    assert changed.chunk_indices_chunk64_host[256:258] == (0, 128)
+    first64, first32, size = build((0, 8192, 16384))
+    compact64, compact32, compact_size = build((0, 8192, 8192, 16384))
+    assert size == compact_size == 32
+    assert compact64 is first64 and compact32 is first32
+    assert first64[256:258] == first32[512:514] == (1, 0)
+    changed64, changed32, _ = build((0, 8193, 16384))
+    assert changed64[256:260] == (0, 128, 1, 0)
+    assert changed32[512:516] == (0, 256, 1, 0)
+    for offsets in ((0, 65), (0, 2048, 4096), (0, 8192), (0, 16384), (0, 64, 16384)):
+        assert build(offsets)[1:] == (None, 64)

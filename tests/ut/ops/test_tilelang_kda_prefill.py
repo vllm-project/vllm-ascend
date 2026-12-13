@@ -58,7 +58,7 @@ def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, jit_runti
     npu, jit = jit_runtime
     device = torch.device("privateuseone:0")
     prefill = kda_prefill.ChunkKdaPrefill(device)
-    compiled_args = [(8, 32, 32, 131200), (8, 32, 128, 131200), (8, 28, 64, 131200), (8, 28, 128, 131200)]
+    compiled_args = [(8, cores, tile, 131200, "float32") for cores, tile in ((32, 64), (32, 128), (28, 64), (28, 128))]
     caller = get_ident()
 
     def compile_kernel(*args):
@@ -69,16 +69,17 @@ def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, jit_runti
     registry = JitWarmupRegistry(None)
     with registry.activate():
         for cores in (32, 28, 32):
-            prefill.register_warmup(heads=8, cores=cores, state_stride=131200)
+            prefill.register_warmup(heads=8, cores=cores, state_stride=131200, state_dtype="float32")
     registry.warmup()
     assert [call.args for call in jit.compile.call_args_list] == compiled_args
     assert list(jit._kernel_cache) == compiled_args
     jit.assert_not_called()
 
     npu.is_current_stream_capturing.return_value = True
-    key = prefill.dispatch(heads=8, cores=32, state_stride=131200, prefer_full_tile=False)
+    key = prefill.dispatch(heads=8, cores=32, state_stride=131200, state_dtype="float32", prefer_full_tile=False)
     assert prefill._warmed_recurrence(key) is jit._kernel_cache[compiled_args[0]]
     assert prefill._warmed_recurrence(key._replace(state_stride=131328)) is None
+    assert prefill._warmed_recurrence(key._replace(state_dtype="bfloat16")) is None
     assert prefill._warmed_recurrence(key._replace(cores=30)) is None
     npu.current_device.return_value = 1
     with pytest.raises(RuntimeError, match="each NPU worker device"):
@@ -89,7 +90,7 @@ def test_warmup_and_runtime_share_native_recurrence_cache(kda_prefill, jit_runti
 
 @pytest.mark.parametrize(
     ("cores", "heads", "tiles"),
-    [(28, 8, (64, 128)), (32, 8, (32, 128)), (28, 16, (128,)), (0, 8, ())],
+    [(28, 8, (64, 128)), (32, 4, (32, 128)), (32, 8, (64, 128)), (28, 16, (128,)), (0, 8, ())],
 )
 def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, cores, heads, tiles):
     device = Mock(type="npu", index=0)
@@ -99,12 +100,17 @@ def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, co
     monkeypatch.setattr(kda_prefill, "_prefill_for_device", lambda _: owner)
     state_stride = (heads * 128 + 1) * 128
     assert kda_prefill.register_kda_prefill_warmup(device, heads, 128, None, torch.bfloat16) is None
-    prefill = kda_prefill.register_kda_prefill_warmup(device, heads, 128, state_stride, torch.bfloat16)
+    register = kda_prefill.register_kda_prefill_warmup
+    assert register(device, heads, 128, state_stride + 8, torch.bfloat16, torch.bfloat16) is None
+    assert register(device, heads, 128, state_stride, torch.bfloat16, torch.float16) is None
+    prefill = register(device, heads, 128, state_stride, torch.bfloat16, torch.bfloat16)
     assert prefill == (owner.prefill if tiles else None)
     if tiles:
-        owner.register_warmup.assert_called_once_with(heads=heads, cores=cores, state_stride=state_stride)
+        owner.register_warmup.assert_called_once_with(
+            heads=heads, cores=cores, state_stride=state_stride, state_dtype="bfloat16"
+        )
         keys = owner.get_warmup_keys(**owner.register_warmup.call_args.kwargs)
-        assert keys == [kda_prefill._RecurrenceKey(heads, cores, tile, state_stride) for tile in tiles]
+        assert keys == [kda_prefill._RecurrenceKey(heads, cores, tile, state_stride, "bfloat16") for tile in tiles]
     else:
         owner.register_warmup.assert_not_called()
 
@@ -112,13 +118,20 @@ def test_registration_scales_with_device_cube_cores(kda_prefill, monkeypatch, co
 @pytest.mark.parametrize(
     ("cores", "heads", "lengths", "warmed_tiles", "expected_tiles", "has_chunk_indices", "strided"),
     [
-        (32, 8, (64, 31, 129), (32, 128), (32,), True, True),
+        (32, 8, (4096, 4096), (64, 128), (64,), True, True),
+        (32, 8, (64, 31, 129), (64, 128), (128,), True, True),
+        (32, 16, (2048, 14_336), (64, 128), (64,), True, False),
+        (32, 16, (64, 16_256, 64), (64, 128), (64,), True, False),
+        (32, 16, (1,) * 63 + (15_376,), (64, 128), (128,), True, False),
         (28, 8, (64, 31, 129, 17), (64, 128), (128,), True, False),
         (28, 8, (64, 31, 129, 17), (64,), (128, 64), True, True),
         (28, 16, (65,), (), (), False, True),
     ],
 )
+@pytest.mark.parametrize(("state_dtype", "cache_type"), [(torch.float32, "float32"), (torch.bfloat16, "bfloat16")])
 def test_direct_state_selects_warmed_recurrence(
+    state_dtype,
+    cache_type,
     kda_prefill,
     monkeypatch,
     jit_runtime,
@@ -153,12 +166,11 @@ def test_direct_state_selects_warmed_recurrence(
             device=device,
             shape=tensor.shape,
             dtype=dtype,
-            contiguous=Mock(return_value=tensor.contiguous()),
         )
 
     q = npu_tensor((1, offsets[-1], heads, dim), torch.bfloat16, strided=strided)
     beta = npu_tensor(q.shape[:-1], torch.bfloat16, strided=strided)
-    cache = npu_tensor((sequences, heads, dim, dim), torch.float32)
+    cache = npu_tensor((sequences, heads, dim, dim), state_dtype)
     slots = npu_tensor((sequences,), torch.int32)
     has_state = npu_tensor((sequences,), torch.bool)
     a_log = torch.arange(heads, dtype=torch.float32)[:, None]
@@ -169,7 +181,7 @@ def test_direct_state_selects_warmed_recurrence(
     g = npu_tensor(w.shape, torch.float32)
     aqk = npu_tensor((1, heads, offsets[-1], 64), torch.bfloat16)
     recurrence = Mock()
-    jit._kernel_cache.update({(heads, cores, tile, cache.stride(0)): recurrence for tile in warmed_tiles})
+    jit._kernel_cache.update({(heads, cores, tile, cache.stride(0), cache_type): recurrence for tile in warmed_tiles})
     prefill = kda_prefill.ChunkKdaPrefill(device)
     cann_prepare = Mock(return_value=(g, aqk, None, w, u, None, kg, qg, *([None] * 5)))
     monkeypatch.setattr(kda_prefill, "_cube_core_count", lambda _: cores)
@@ -193,24 +205,22 @@ def test_direct_state_selects_warmed_recurrence(
         cu_tokens=cu_tokens if warmed_tiles else None,
     )
     keys = [call.args for call in jit.func.parse_args.call_args_list]
-    expected = [(heads, cores, tile, cache.stride(0)) for tile in expected_tiles]
+    expected = [(heads, cores, tile, cache.stride(0), cache_type) for tile in expected_tiles]
     assert keys == expected
     jit.compile.assert_not_called()
     if warmed_tiles:
         cann_prepare.assert_called_once()
         args, kwargs = cann_prepare.call_args
-        assert all(arg is q.contiguous.return_value and arg.is_contiguous() for arg in args[:4])
-        assert args[4] is beta.contiguous.return_value and args[4].is_contiguous()
+        assert all(arg is q for arg in args[:4])
+        assert args[4] is beta
         assert args[5:] == (dim**-0.5, 64)
         flat_a_log = kwargs.pop("A_log")
-        contiguous_bias = kwargs.pop("dt_bias")
-        assert flat_a_log.is_contiguous() and contiguous_bias.is_contiguous()
+        assert kwargs.pop("dt_bias") is bias
         torch.testing.assert_close(flat_a_log, a_log.flatten())
-        torch.testing.assert_close(contiguous_bias, bias)
         assert kwargs == {
             "layout": "BSND",
-            "cu_seqlens": None if sequences == 1 else list(offsets),
-            "chunk_indices": None if sequences == 1 else list(chunk_indices_host),
+            "cu_seqlens": None if sequences == 1 else offsets,
+            "chunk_indices": None if sequences == 1 else chunk_indices_host,
             "safe_gate": True,
             "lower_bound": -5.0,
             "use_gate_in_kernel": True,

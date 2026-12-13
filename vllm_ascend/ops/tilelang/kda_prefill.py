@@ -12,6 +12,7 @@ import tilelang.ascend.language as T
 import torch
 from fla_npu.ops.ascendc import npu_chunk_kda_fwd_prepare
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ops.kda import KDA_CHUNK_SIZE
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
@@ -22,9 +23,10 @@ from vllm_ascend.ops.tilelang.kda_prefill_policy import KDA_PREFILL_HEADS, use_t
 
 _VALUE_TILE = 32
 _MEDIUM_VALUE_TILE = 64
-_SMALL_HEAD_THRESHOLD = 8
+_SMALL_HEAD_THRESHOLD = 4
 _MEDIUM_HEAD_COUNT = 16
-_STATE_STRIDE_ALIGNMENT = 8
+_DOMINANT_CHUNK_FRACTION = 0.8
+_STATE_ALIGNMENT_BYTES = 32
 _SIMD_WIDTH = KDA_CHUNK_SIZE
 _VECTOR_SUBCORES = 2
 _FIXPIPE_UNIT_FLAG = 3
@@ -35,12 +37,23 @@ class _RecurrenceKey(NamedTuple):
     cores: int
     value_tile: int
     state_stride: int
+    state_dtype: str
+
+
+def _state_type(dtype: torch.dtype, stride: int | None) -> str | None:
+    if (
+        dtype not in (torch.float32, torch.bfloat16)
+        or stride is None
+        or stride * dtype.itemsize % _STATE_ALIGNMENT_BYTES
+    ):
+        return None
+    return "bfloat16" if dtype == torch.bfloat16 else "float32"
 
 
 def _direct_value_tile(heads: int, cores: int) -> int:
     if heads <= _SMALL_HEAD_THRESHOLD:
         value_tile = _VALUE_TILE
-    elif heads == _MEDIUM_HEAD_COUNT:
+    elif heads <= _MEDIUM_HEAD_COUNT:
         value_tile = _MEDIUM_VALUE_TILE
     else:
         return _HEAD_DIM
@@ -55,7 +68,8 @@ def _direct_value_tile(heads: int, cores: int) -> int:
     execution_backend="tvm_ffi",
     pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True},
 )
-def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
+def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int, state_dtype: str):
+    bf16_cache = state_dtype == "bfloat16"
     state_pages = T.dynamic("state_pages")
     tokens = T.dynamic("tokens")
     sequences = T.dynamic("sequences")
@@ -82,9 +96,20 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
         T.dual_copy(scratch[:tail_rows, :], target)
 
     @T.macro
+    def cast_state(state, state_bf16, rounding):
+        with T.SimdVF():
+            for i in T.Serial(half):
+                for j in T.Unroll(dim // simd_width):
+                    x = T.simd.vld(state[i, j * simd_width])
+                    T.simd.vsts(
+                        state_bf16[i, j * simd_width],
+                        T.simd.vcvt(x, "bfloat16", round=rounding, sat=False),
+                        dist="PK_B32",
+                        extent=simd_width,
+                    )
+
+    @T.macro
     def project_state(
-        state,
-        state_bf16,
         state_bf16_l1,
         log_decay,
         decay,
@@ -95,20 +120,10 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
     ):
         T.copy(state_projection_rhs, projection_rhs_l0)
         with T.SimdVF():
-            for i in T.Serial(half):
-                for j in T.Unroll(dim // simd_width):
-                    x = T.simd.vld(state[i, j * simd_width])
-                    T.simd.vsts(
-                        state_bf16[i, j * simd_width],
-                        T.simd.vcvt(x, "bfloat16", round="ROUND_A", sat=False),
-                        dist="PK_B32",
-                        extent=simd_width,
-                    )
             for j in T.Unroll(dim // simd_width):
                 x = T.simd.vmuls(T.simd.vld(log_decay[j * simd_width]), T.float32(ln2))
                 T.simd.vsts(decay[j * simd_width], T.simd.vexp(x, precision="ftz_true"))
 
-        T.dual_copy(state_bf16[:half, :], state_bf16_l1)
         T.copy(state_bf16_l1, state_l0)
         T.gemm(
             projection_rhs_l0,
@@ -122,6 +137,7 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
     @T.macro
     def recurrence_step(
         state,
+        state_bf16,
         state_l0,
         projection,
         u,
@@ -171,7 +187,6 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
             unit_flag_ctrl=_FIXPIPE_UNIT_FLAG,
         )
         T.gemm(aqk_l0, correction_b, output_acc, clear_accum=False, unit_flag_ctrl=_FIXPIPE_UNIT_FLAG)
-        T.dual_copy(output_acc, vector_fp32, unit_flag_ctrl=_FIXPIPE_UNIT_FLAG)
         T.dual_copy(update, updated, unit_flag_ctrl=_FIXPIPE_UNIT_FLAG)
         with T.SimdVF():
             for i in T.Serial(half):
@@ -179,16 +194,15 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                     x = T.simd.vld(state[i, j * simd_width])
                     d = T.simd.vld(decay[j * simd_width])
                     add = T.simd.vld(updated[i, j * simd_width])
-                    T.simd.vsts(state[i, j * simd_width], T.simd.vadd(T.simd.vmul(x, d), add))
-                tile_row = i * simd_width // half
-                tile_col = i * simd_width % half
-                z = T.simd.vld(vector_fp32[tile_row, tile_col])
-                T.simd.vsts(
-                    vector_bf16[tile_row, tile_col],
-                    T.simd.vcvt(z, "bfloat16"),
-                    dist="PK_B32",
-                    extent=simd_width,
-                )
+                    # Keep the FP32 recurrence and build the next Cube operand from the same register.
+                    next_state = T.simd.vadd(T.simd.vmul(x, d), add)
+                    T.simd.vsts(state[i, j * simd_width], next_state)
+                    T.simd.vsts(
+                        state_bf16[i, j * simd_width],
+                        T.simd.vcvt(next_state, "bfloat16", round="ROUND_A", sat=False),
+                        dist="PK_B32",
+                        extent=simd_width,
+                    )
 
     @T.prim_func
     def kda_chunk64_prefill_recurrence(
@@ -198,7 +212,7 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
         QG_batch: T.Tensor((1, heads, tokens, dim), "bfloat16"),
         G_batch: T.Tensor((1, heads, tokens, dim), "float32"),
         AQK_batch: T.Tensor((1, heads, tokens, chunk_size), "bfloat16"),
-        Cache: T.StridedTensor((state_pages, width, dim), (state_stride, dim, 1), "float32"),
+        Cache: T.StridedTensor((state_pages, width, dim), (state_stride, dim, 1), state_dtype),
         CuTokens: T.Tensor((sequences + 1,), "int32"),
         Slots: T.Tensor((sequences,), "int32"),
         HasState: T.Tensor((sequences,), "bool"),
@@ -254,13 +268,26 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                     page = Slots[sequence]
                     T.assume(page >= 0 and page < state_pages)
                     if HasState[sequence]:
-                        T.dual_copy(Cache[page, state_row : state_row + value_tile, :], state)
+                        if bf16_cache:
+                            T.dual_copy(Cache[page, state_row : state_row + value_tile, :], state_bf16[:half, :])
+                            with T.SimdVF():
+                                for i in T.Serial(half):
+                                    for j in T.Unroll(dim // simd_width):
+                                        value = T.simd.vld(state_bf16[i, j * simd_width], dist="UNPK_B16")
+                                        T.simd.vsts(state[i, j * simd_width], T.simd.vcvt(value, "float32"))
+                        else:
+                            T.dual_copy(Cache[page, state_row : state_row + value_tile, :], state)
+                            cast_state(state, state_bf16, "ROUND_A")
                     else:
                         with T.SimdVF():
                             zero = T.simd.vdup(T.float32(0), "float32")
+                            zero_bf16 = T.simd.vcvt(zero, "bfloat16", sat=False)
                             for i in T.Serial(half):
                                 for j in T.Unroll(dim // simd_width):
                                     T.simd.vsts(state[i, j * simd_width], zero)
+                                    T.simd.vsts(
+                                        state_bf16[i, j * simd_width], zero_bf16, dist="PK_B32", extent=simd_width
+                                    )
 
                     token_start = CuTokens[sequence]
                     token_end = CuTokens[sequence + 1]
@@ -275,9 +302,8 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                         T.copy(G[head, row + chunk_size - 1, :], log_decay)
                         T.copy(W[head, row : row + chunk_size, :], state_projection_rhs)
                         T.copy(QG[head, row : row + chunk_size, :], qg)
+                        T.dual_copy(state_bf16[:half, :], state_bf16_l1)
                         project_state(
-                            state,
-                            state_bf16,
                             state_bf16_l1,
                             log_decay,
                             decay,
@@ -290,6 +316,7 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                         T.copy(AQK[head, row : row + chunk_size, :], aqk)
                         recurrence_step(
                             state,
+                            state_bf16,
                             state_l0,
                             projection,
                             u,
@@ -309,7 +336,11 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                             vector_fp32,
                             vector_bf16,
                         )
-                        T.copy(vector_bf16, Out[row : row + chunk_size, head, value_start : value_start + half])
+                        T.copy(
+                            output_acc,
+                            Out[row : row + chunk_size, head, value_offset : value_offset + value_tile],
+                            unit_flag_ctrl=_FIXPIPE_UNIT_FLAG,
+                        )
 
                     if tail > 0:
                         row = token_start + full_chunks * chunk_size
@@ -328,11 +359,10 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                         tail_start = sid * tail_rows
                         tail_row = row + T.min(tail_start, tail - 1)
                         tail_live = T.min(T.max(tail - tail_start, 0), tail_rows)
+                        T.dual_copy(state_bf16[:half, :], state_bf16_l1)
                         stage_tail(W, state_bf16, state_projection_rhs, head, tail_row, tail_live, dim)
                         stage_tail(QG, state_bf16, qg, head, tail_row, tail_live, dim)
                         project_state(
-                            state,
-                            state_bf16,
                             state_bf16_l1,
                             log_decay,
                             decay,
@@ -345,6 +375,7 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                         stage_tail(AQK, tail_aqk, aqk, head, tail_row, tail_live, chunk_size)
                         recurrence_step(
                             state,
+                            state_bf16,
                             state_l0,
                             projection,
                             u,
@@ -364,8 +395,25 @@ def _recurrence(heads: int, cores: int, value_tile: int, state_stride: int):
                             vector_fp32,
                             vector_bf16,
                         )
+                        T.dual_copy(output_acc, vector_fp32, unit_flag_ctrl=_FIXPIPE_UNIT_FLAG)
+                        with T.SimdVF():
+                            for i in T.Serial(half):
+                                tile_row = i * simd_width // half
+                                tile_col = i * simd_width % half
+                                z = T.simd.vld(vector_fp32[tile_row, tile_col])
+                                T.simd.vsts(
+                                    vector_bf16[tile_row, tile_col],
+                                    T.simd.vcvt(z, "bfloat16"),
+                                    dist="PK_B32",
+                                    extent=simd_width,
+                                )
                         T.copy(vector_bf16[:tail, :], Out[row : row + tail, head, value_start : value_start + half])
-                    T.dual_copy(state, Cache[page, state_row : state_row + value_tile, :])
+                    if bf16_cache:
+                        # Cache writes use round-to-nearest-even, unlike the Cube projection.
+                        cast_state(state, state_bf16, "ROUND_R")
+                        T.dual_copy(state_bf16[:half, :], Cache[page, state_row : state_row + value_tile, :])
+                    else:
+                        T.dual_copy(state, Cache[page, state_row : state_row + value_tile, :])
 
     return kda_chunk64_prefill_recurrence
 
@@ -394,21 +442,21 @@ def _is_device_vector(tensor, *, device, dtype, size):
 def _prepare_with_cann(q, k, v, raw_gate, beta, a_log, dt_bias, lower_bound, cu_seqlens_host, chunk_indices_host):
     single_request = len(cu_seqlens_host) == 2
     g, aqk, _, w, u, _, kg, qg_scaled, *_ = npu_chunk_kda_fwd_prepare(
-        q.contiguous(),
-        k.contiguous(),
-        v.contiguous(),
-        raw_gate.contiguous(),
-        beta.contiguous(),
+        q,
+        k,
+        v,
+        raw_gate,
+        beta,
         q.shape[-1] ** -0.5,
         KDA_CHUNK_SIZE,
         layout="BSND",
-        cu_seqlens=None if single_request else list(cu_seqlens_host),
-        chunk_indices=None if single_request else list(chunk_indices_host),
+        cu_seqlens=None if single_request else cu_seqlens_host,
+        chunk_indices=None if single_request else chunk_indices_host,
         safe_gate=True,
         lower_bound=lower_bound,
         use_gate_in_kernel=True,
-        A_log=a_log.reshape(-1).contiguous(),
-        dt_bias=dt_bias.contiguous(),
+        A_log=a_log.reshape(-1),
+        dt_bias=dt_bias,
         use_qk_l2norm_in_kernel=True,
         use_beta_sigmoid_in_kernel=True,
         backward_mode="none",
@@ -426,17 +474,20 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
         self.device = device
         self._device_index = device.index
 
-    def dispatch(self, *, heads: int, cores: int, state_stride: int, prefer_full_tile: bool) -> _RecurrenceKey:
+    def dispatch(
+        self, *, heads: int, cores: int, state_stride: int, state_dtype: str, prefer_full_tile: bool
+    ) -> _RecurrenceKey:
         return self.CompileKey(
             heads=heads,
             cores=cores,
             value_tile=_HEAD_DIM if prefer_full_tile else _direct_value_tile(heads, cores),
             state_stride=state_stride,
+            state_dtype=state_dtype,
         )
 
-    def get_warmup_keys(self, *, heads: int, cores: int, state_stride: int) -> list[_RecurrenceKey]:
+    def get_warmup_keys(self, *, heads: int, cores: int, state_stride: int, state_dtype: str) -> list[_RecurrenceKey]:
         return self._trace_dispatch(self.dispatch)(
-            heads=heads, cores=cores, state_stride=state_stride, prefer_full_tile=(False, True)
+            heads=heads, cores=cores, state_stride=state_stride, state_dtype=state_dtype, prefer_full_tile=(False, True)
         )
 
     def warmup_inputs(self, compile_key: _RecurrenceKey) -> dict[str, _RecurrenceKey]:
@@ -491,24 +542,33 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
             or raw_gate.shape != q.shape
             or beta.shape != q.shape[:-1]
             or any(x.device != q.device for x in (k, v, raw_gate, beta, cache))
-            or cache.dtype != torch.float32
             or cache.dim() != 4
             or cache.shape[1:] != (heads, dim, dim)
             or cache.stride()[1:] != (dim * dim, dim, 1)
-            or cache.stride(0) % _STATE_STRIDE_ALIGNMENT
             or lower_bound is None
         ):
             return None
 
+        state_stride = cache.stride(0)
+        state_dtype = _state_type(cache.dtype, state_stride)
+        if state_dtype is None:
+            return None
         sequences = len(cu_seqlens_host) - 1
-        dispatch_inputs = dict(heads=heads, cores=cores, state_stride=cache.stride(0))
-        prefer_full_tile = sequences * heads >= cores
+        dispatch_inputs = dict(heads=heads, cores=cores, state_stride=state_stride, state_dtype=state_dtype)
+        # Prefer the narrower tile only while the batch fits in one wave.
+        value_tile = _direct_value_tile(heads, cores)
+        prefer_full_tile = sequences * heads * (_HEAD_DIM // value_tile) > cores
+        if prefer_full_tile and value_tile < _HEAD_DIM and chunk_indices_host:
+            # A dominant request must own the middle (sequence, chunk) pair in the host schedule.
+            num_chunks = len(chunk_indices_host) // 2
+            sequence = chunk_indices_host[2 * (num_chunks // 2)]
+            length = cu_seqlens_host[sequence + 1] - cu_seqlens_host[sequence]
+            prefer_full_tile = cdiv(length, KDA_CHUNK_SIZE) < num_chunks * _DOMINANT_CHUNK_FRACTION
         key = self.dispatch(**dispatch_inputs, prefer_full_tile=prefer_full_tile)
         recurrence = self._warmed_recurrence(key)
-        if recurrence is None and prefer_full_tile:
+        if recurrence is None and prefer_full_tile and value_tile < _HEAD_DIM:
             default_key = self.dispatch(**dispatch_inputs, prefer_full_tile=False)
-            if default_key != key:
-                recurrence = self._warmed_recurrence(default_key)
+            recurrence = self._warmed_recurrence(default_key)
         if recurrence is None:
             return None
 
@@ -559,12 +619,15 @@ def _prefill_for_device(device: torch.device) -> ChunkKdaPrefill:
     return ChunkKdaPrefill(device)
 
 
-def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected_dtype) -> Callable | None:
+def register_kda_prefill_warmup(
+    device, heads, head_dim, state_stride, projected_dtype, state_dtype=torch.float32
+) -> Callable | None:
+    cache_type = _state_type(state_dtype, state_stride)
     if (
         device.type != "npu"
         or head_dim != _HEAD_DIM
         or heads not in KDA_PREFILL_HEADS
-        or state_stride is None
+        or cache_type is None
         or projected_dtype != torch.bfloat16
     ):
         return None
@@ -572,5 +635,5 @@ def register_kda_prefill_warmup(device, heads, head_dim, state_stride, projected
     if cores <= 0:
         return None
     prefill = _prefill_for_device(device)
-    prefill.register_warmup(heads=heads, cores=cores, state_stride=state_stride)
+    prefill.register_warmup(heads=heads, cores=cores, state_stride=state_stride, state_dtype=cache_type)
     return prefill.prefill
