@@ -29,5 +29,5 @@ Matching input shapes; model construction supplies matching norm weights/dtypes.
 H4096, Q6, B1/B32, BF16 contiguous/strided plus FP16 and FP32; independent CPU RMS reference and unchanged inputs. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy_v4_flash_dfly.py::test_draft_norm_fusions_preserve_rounding_and_inputs
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_dual_rms_concat.py::test_dual_rms_concat_preserves_rounding_and_inputs
 ```
