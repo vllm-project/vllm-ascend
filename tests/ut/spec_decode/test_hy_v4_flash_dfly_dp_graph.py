@@ -19,6 +19,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
     from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
+    from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
     from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
@@ -44,16 +45,6 @@ def cpu_query_inputs(monkeypatch):
             k["positions"][span] = offsets + (anchor if active else 0)
             k["is_padding"][span] = not active
             k["active"][request], k["source_rows"][request], k["anchors"][request] = bool(active), source, anchor
-            k["draft_idx_mapping"][request] = state if active else -1
-            k["seq_lens"][request] = (anchor if active else 0) + width
-            k["target_hidden_out"][request] = k["target_hidden"][source] if real else 0
-            if real:
-                k["out_temperature"][state] = k["temperature"][state]
-                k["out_seeds"][state] = k["seeds"][state]
-            if k["mrope_positions"] is not None:
-                delta = k["mrope_delta"][state] if real else 0
-                k["mrope_positions"][:, span] = k["positions"][span] + delta if active else 0
-        k["query_start_loc"][: batch + 1] = torch.arange(batch + 1) * width
 
     monkeypatch.setattr(upstream_dfly, "prepare_dfly_inputs", prepare)
     monkeypatch.setattr(target_reuse, "prepare_scratch_storage", lambda *args: None)
@@ -230,7 +221,7 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
     monkeypatch.setattr(dfly_aclgraph, "model_capture_wrapper", lambda *args: nullcontext())
     monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "capture", capture)
     monkeypatch.setattr(torch.npu, "Stream", lambda *, device: "vocab-capture-stream", raising=False)
-    spec._requires_dp_vocab_sync = lambda: True
+    spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
     spec.reuse.builder.build = metadata
     spec._run_query_model = model
     manager = object.__new__(dfly_aclgraph.DFlyAclGraphManager)
@@ -254,6 +245,9 @@ def test_replay_refreshes_captured_metadata_as_batch_changes():
         assert tuple(t.data_ptr() for t in current[1:]) == pointers
         assert captured.block_table[:batch].eq(page).all() and captured.block_table[batch:].eq(0).all()
         assert captured.indices[batch:].eq(-1).all()
+        selected_rows = inputs.query_start_loc[1:] - inputs.num_rejected - 1
+        expected_history = snapshot[selected_rows, 0]
+        assert captured.indices[:batch, :, 0].eq(expected_history[:, None]).all()
         anchor = int(captured.query_positions[0, 0])
         assert captured.indices[0, 0, -6:].tolist() == [anchor, -1, -1, -1, -1, -1]
         assert captured.indices[0, -1, -6:].tolist() == list(range(anchor, anchor + 6))
@@ -272,6 +266,10 @@ def test_replay_refreshes_captured_metadata_as_batch_changes():
             idx_mapping=inputs.idx_mapping,
             seq_lens_cpu_upper_bound=torch.zeros(batch, dtype=torch.int32),
         )
+        source = spec.reuse.index_layers[0]
+        snapshot = source.topk_snapshot.clone()
+        snapshot[:, 0] = (torch.arange(snapshot.shape[0]) + page) % 7
+        source.topk_snapshot = snapshot
         block_table = torch.full_like(captured.block_table[:batch], page)
         run_propose(
             spec,
@@ -292,7 +290,7 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
     prior_context = object()
     manager = SimpleNamespace(dispatch=Mock(side_effect=AssertionError("uncoordinated graph dispatch")))
     spec.cudagraph_manager = manager
-    spec._requires_dp_vocab_sync = lambda: True
+    spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
     monkeypatch.setattr(
         lmhead_tp_utils, "get_dp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0, cpu_all_reduce_=Mock())
     )
@@ -346,7 +344,7 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
     spec = make_speculator()
     spec.vllm_config.model_config.uses_mrope = True
     spec.vllm_config.model_config.mrope_num_dims = 3
-    spec._requires_dp_vocab_sync = lambda: True
+    spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
     seen = []
     spec.target.embed_input_ids = lambda ids: torch.zeros(ids.numel(), spec.hidden_size)
     spec.model.forward = lambda embeddings, positions: seen.append(positions.shape)
@@ -357,7 +355,7 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
 
 def test_idle_rank_joins_the_shared_draft_graph_with_masked_rows():
     spec = make_speculator(8)
-    spec._requires_dp_vocab_sync = lambda: True
+    spec.target.model.embed_tokens.token_exchange_group = SimpleNamespace(world_size=4)
     spec._query_attention_state = Mock(return_value=({}, None))
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 8)
     spec.cudagraph_manager = SimpleNamespace(dispatch=Mock(return_value=desc), run_fullgraph=Mock())
@@ -392,7 +390,6 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     spec.temperature = torch.zeros(2)
     spec.seeds = torch.zeros(2, dtype=torch.int64)
     spec.target = torch.nn.Module()
-    spec.target.lm_head = torch.nn.Linear(1, 2)
     spec.target.embed_input_ids = lambda ids: ids.float().unsqueeze(1)
     spec.model = object.__new__(FlashDFlyDraft)
     torch.nn.Module.__init__(spec.model)
@@ -404,10 +401,10 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     spec.model.layers = torch.nn.ModuleList([Layer()])
     spec.model.norm = torch.nn.Identity()
     spec.model.query_width = 3
-    spec.model.mtp_fusion = lambda embeddings, hidden: embeddings
-    spec.model.hidden_correction = lambda hidden, previous: hidden
-    spec.model.bind_lm_head(spec.target.lm_head)
-    spec.model.compute_logits = Mock(side_effect=lambda hidden: torch.cat((-hidden, hidden), dim=1))
+    monkeypatch.setattr(spec.model, "mtp_fusion", lambda embeddings, hidden: embeddings, raising=False)
+    monkeypatch.setattr(spec.model, "hidden_correction", lambda hidden, previous: hidden, raising=False)
+    logits = Mock(side_effect=lambda hidden: torch.cat((-hidden, hidden), dim=1))
+    monkeypatch.setattr(spec.model, "compute_logits", logits)
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: True)
     monkeypatch.setattr(upstream_speculator, "greedy_argmax", lambda logits: logits.argmax(dim=-1))
 
@@ -420,4 +417,4 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
 
     assert result.tolist() == [[1, 1], [-1, -1]]
     assert all(module is not spec.target for module in query.modules())
-    assert [call.args[0].shape for call in spec.model.compute_logits.call_args_list] == [(3, 1), (3, 1)]
+    assert [call.args[0].shape for call in logits.call_args_list] == [(3, 1), (3, 1)]

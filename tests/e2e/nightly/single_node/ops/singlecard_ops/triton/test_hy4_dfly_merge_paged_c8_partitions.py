@@ -22,8 +22,7 @@ def test_partition_merge_matches_stable_softmax():
     sinks[0] = -torch.inf
     context = torch.randn(2, count, heads, value_dim, generator=rng).bfloat16()
     sums = torch.ones_like(maximum)
-    maximum[0, 0, 0], sums[0, 0, 1] = -torch.inf, 0
-    context[0, 0, :2] = torch.nan
+    sums[1].fill_(4)
     # One mixed batch covers finite, empty and nonfinite partition statistics.
     maximum[0, 0, 0] = -torch.inf
     sums[0, 0, 1] = 0
@@ -37,7 +36,7 @@ def test_partition_merge_matches_stable_softmax():
     )
     sinks = torch.where(live_queries[:count, None], sinks, 0)
     valid = (sums > 0) & torch.isfinite(maximum) & live_queries.view(2, count, 1)
-    logits = torch.cat((maximum.masked_fill(~valid, -torch.inf), sinks[None]))
+    logits = torch.cat(((maximum + sums.log()).masked_fill(~valid, -torch.inf), sinks[None]))
     safe_context = context.float().masked_fill(~valid[..., None], 0)
     reference = (logits.softmax(0)[:2, ..., None] * safe_context).sum(0).bfloat16()
     torch.testing.assert_close(output.cpu(), reference, atol=2**-6, rtol=2**-6)

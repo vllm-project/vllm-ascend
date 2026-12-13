@@ -16,7 +16,6 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.hy_v4.nvidia.dfly import HYV4DFlyForCausalLM, HYV4DFlyFusion, HYV4DFlyHiddenCorrection
-from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer
 from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -230,7 +229,7 @@ class DFlyAttention(nn.Module):
         q_rope, k_rope = self.rotary_emb(positions, q_rope.flatten(1).contiguous(), rope.contiguous())
         q_rope = q_rope.view(-1, self.local_heads, self.rope_dim)
         output = hidden_states.new_zeros((hidden_states.shape[0], self.local_heads * self.v_dim))
-        self._forward_paged(hidden_states, None, q_nope, q_rope, latent, k_rope, positions, output)
+        self._forward_paged(q_nope, q_rope, latent, k_rope, output)
         gate = self.linear_gate(hidden_states)[0]
         if self.fuse_output_gate and output.device.type == "npu":
             # output is fresh local storage; the public fusion preserves the
@@ -327,7 +326,7 @@ class DFlyAttention(nn.Module):
         # part of draft weight traversal and post-processing.
         self.target_attention = ref(source)
 
-    def _forward_paged(self, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False):
+    def _forward_paged(self, q_nope, q_pe, kv_c, k_pe, out):
         if self.context is None:
             return out
         block_size, block_table, indices, query_positions = self.context
@@ -407,19 +406,7 @@ class DFlyAttention(nn.Module):
             local = row_offsets + offsets
             draft_rows = flat_query_kv.index_select(0, local.flatten()).reshape_as(rows)
             rows = torch.where(is_query[..., None], draft_rows, rows)
-            if not (
-                is_950() and query.device.type == "npu" and rows.dtype == torch.uint8 and rows.shape[-1] == C8_ROW_BYTES
-            ):
-                self._attend(query[tokens], selected.flatten(0, 1), rows.flatten(0, 1), wv, out[tokens])
-                continue
-            context = draft_c8_attention(
-                query[tokens],
-                rows.flatten(0, 1),
-                selected.flatten(0, 1),
-                self.learnable_sink_param,
-                self.scale,
-            )
-            out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
+            self._attend(query[tokens], selected.flatten(0, 1), rows.flatten(0, 1), wv, out[tokens])
         return out
 
 
@@ -451,19 +438,18 @@ class DFlyFeedForward(HYV4FeedForward):
         return self.down_proj(PreparedLinearInput(quantized, scale, gate_up.dtype))[0]
 
 
-class DFlyLayer(HYV4DecoderLayer):
+class DFlyLayer(nn.Module):
     def __init__(self, vllm_config, config, index):
-        nn.Module.__init__(self)
+        super().__init__()
         prefix = f"{MODEL_PREFIX}.layers.{index}"
         hidden = config.hidden_size
         eps = config.rms_norm_eps
-        self.enable_ihc = False
         self.input_layernorm = RMSNorm(hidden, eps)
         self.post_attention_layernorm = RMSNorm(hidden, eps)
         self.self_attn = DFlyAttention(vllm_config, config, index, f"{prefix}.self_attn")
         self.mlp = cast(nn.Module, None)
 
-    def _forward_normal(self, positions, hidden_states, residual):
+    def forward(self, positions, hidden_states, residual):
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
