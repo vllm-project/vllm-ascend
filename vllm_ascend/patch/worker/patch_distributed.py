@@ -174,7 +174,11 @@ class GroupCoordinatorPatch(GroupCoordinator):
             elif self.backend == "hccl" and self.rank in ranks:
                 self._unshared_hccl_groups.append(device_group)
 
-            cpu_group = torch.distributed.new_group(ranks, backend="gloo") if create_cpu_group else None
+            cpu_group = (
+                torch.distributed.new_group(ranks, backend="gloo", timeout=self.cpu_timeout)
+                if create_cpu_group
+                else None
+            )
             if self.rank in ranks:
                 if create_cpu_group:
                     self.ranks = ranks
