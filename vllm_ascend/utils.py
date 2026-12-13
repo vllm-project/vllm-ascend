@@ -766,6 +766,11 @@ def enable_custom_op():
         # isort: on
         _CUSTOM_OP_ENABLED = True
     except ImportError as e:
+        # A CPU-only environment (CPU UTs, a wheel imported without an NPU
+        # present) never has the compiled extension, and that is expected:
+        # report it at info level there instead of warning on every import.
+        npu_available = bool(getattr(torch, "npu", None)) and torch.npu.is_available()
+        level = logger.warning if npu_available else logger.debug
         # Prefer the extension's rpath for vendor op_api loading. Only fall back
         # to mutating LD_LIBRARY_PATH when the import proves it is still needed.
         if (not torch.compiler.is_compiling()) and "libcust_opapi.so" in str(e):
@@ -777,14 +782,14 @@ def enable_custom_op():
                 _CUSTOM_OP_ENABLED = True
             except ImportError:
                 _CUSTOM_OP_ENABLED = False
-                logger.warning(
+                level(
                     "Failed to register custom ops, all custom ops will be disabled. "
                     "The custom ops library might not be installed or the environment is not configured correctly. "
                     "Please check the custom ops installation and environment variables."
                 )
         else:
             _CUSTOM_OP_ENABLED = False
-            logger.warning(
+            level(
                 "Failed to register custom ops, all custom ops will be disabled. "
                 "error=%s. "
                 "The custom ops library might not be installed or the environment is not configured correctly. "
