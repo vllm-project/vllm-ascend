@@ -1927,7 +1927,10 @@ public:
         params.src0RepeatStride = 8;
         params.src1RepeatStride = 8;
 
-        const int32_t tilesPerRow = topk / eTile;
+        // The last tile of a row may be partial (topk need not be a multiple of eTile). Its lanes at or
+        // past topk are filled with -1 so they behave exactly like an invalid token, and only the real
+        // lanes are written back (the row-major outputs have no room for padding columns).
+        const int32_t tilesPerRow = (topk + eTile - 1) / eTile;
         static constexpr event_t kInEv[2] = {EVENT_ID0, EVENT_ID1};
         static constexpr event_t kOutEv[2] = {EVENT_ID2, EVENT_ID3};
 
@@ -1953,13 +1956,21 @@ public:
                 if (ti + 1 < tilesPerRow) {
                     if (ti >= 1) WaitFlag<HardEvent::MTE3_MTE2>(kOutEv[nxt]);
                     const int32_t nb = (ti + 1) * eTile;
+                    const int32_t nn = topk - nb < eTile ? topk - nb : eTile;
+                    if (nn < eTile) {
+                        Sync<HardEvent::MTE3_V>();
+                        if (!allResidentFast) Duplicate(stageBufs[nxt], int32_t(-1), eTile);
+                        Duplicate(devBufs[nxt], int32_t(-1), eTile);
+                        PipeBarrier<PIPE_V>();
+                        Sync<HardEvent::V_MTE2>();
+                    }
                     if (!allResidentFast) {
                         DataCopyPad(stageBufs[nxt], stageG[int64_t(row) * topk + nb],
-                                    DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
+                                    DataCopyExtParams{1, uint32_t(nn * sizeof(int32_t)), 0, 0, 0},
                                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     }
                     DataCopyPad(devBufs[nxt], devInG[int64_t(row) * attentionStride + nb],
-                                DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0},
+                                DataCopyExtParams{1, uint32_t(nn * sizeof(int32_t)), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                     SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
                 }
@@ -2035,9 +2046,10 @@ public:
                 const int32_t kept = MapAttentionTileVec(
                     resBufs[cur], curDev, coldPos5, coldHost5, scratch5, zeros5, minusOne5,
                     vMask5, vCapMask5, params, compact, gap, maxValidPage, int32_t(attentionCapacity), eTile);
+                const int32_t tn = topk - base < eTile ? topk - base : eTile;
                 Sync<HardEvent::V_MTE3>();
                 DataCopyPad(devOutG[int64_t(row) * topk + base], curDev,
-                            DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0});
+                            DataCopyExtParams{1, uint32_t(tn * sizeof(int32_t)), 0, 0, 0});
                 if (compact) {
                     if (kept > 0) {
                         DataCopyPad(attnOutG[int64_t(row) * attentionStride + compactCount], resBufs[cur],
@@ -2045,7 +2057,7 @@ public:
                     }
                 } else {
                     DataCopyPad(attnOutG[int64_t(row) * attentionStride + base], resBufs[cur],
-                                DataCopyExtParams{1, uint32_t(eTile * sizeof(int32_t)), 0, 0, 0});
+                                DataCopyExtParams{1, uint32_t(tn * sizeof(int32_t)), 0, 0, 0});
                 }
                 compactCount += kept;
                 if (ti + 1 == tilesPerRow && compact && compactCount < topk) {
@@ -2160,8 +2172,16 @@ public:
         constexpr int32_t p1Tile = 512;
         constexpr int32_t p1MaskHalf = p1Tile / 16;
         constexpr int32_t p1MaskWords = p1MaskHalf / 2;
-        const int32_t tilesPerRow = topk / p1Tile;
+        // Rows may end with a partial tile (topk need not be a multiple of p1Tile).
+        const int32_t tilesPerRow = (topk + p1Tile - 1) / p1Tile;
+        const int32_t tailElems = topk % p1Tile;
         const int32_t myTiles = tEnd - tStart;
+        const int32_t topkV = topk;
+        // Number of real (non-padding) lanes in the tile that starts at column `tileBase` of a row.
+        auto TileLen = [topkV](int32_t tileBase) __aicore__ -> int32_t {
+            const int32_t remaining = topkV - tileBase;
+            return remaining < p1Tile ? remaining : p1Tile;
+        };
 
         auto srcPages = values.ReinterpretCast<int32_t>();
         auto resPages = keys[0];
@@ -2170,6 +2190,7 @@ public:
         auto vValidD = extra[2 * p1MaskWords].ReinterpretCast<uint8_t>();
         auto vCold = extra[3 * p1MaskWords].ReinterpretCast<uint8_t>();
         auto vTmpM = extra[6 * p1MaskWords].ReinterpretCast<uint8_t>();
+        auto vTail = extra[7 * p1MaskWords].ReinterpretCast<uint8_t>();
 
         LocalTensor<int32_t> tokenBufs[2] = {order[0 * p1Tile], order[1 * p1Tile]};
         LocalTensor<int32_t> hostBufs[2] = {order[2 * p1Tile], order[3 * p1Tile]};
@@ -2187,6 +2208,13 @@ public:
         Duplicate(lower5, int32_t(-1), p1Tile);
         Duplicate(upper5, p1Cols * 128 - 1, p1Tile);
         Duplicate(zeros5, int32_t(0), p1Tile);
+        if (tailElems != 0) {
+            // vTail[i] = (i < tailElems): the padding lanes of a partial tile are replaced by -1 (no token).
+            CreateVecIndex(w5, int32_t(0), uint32_t(p1Tile));
+            Cast(floats, w5, RoundMode::CAST_NONE, p1Tile);
+            PipeBarrier<PIPE_V>();
+            CompareScalar(vTail, floats, static_cast<float>(tailElems), CMPMODE::LT, p1Tile);
+        }
         PipeBarrier<PIPE_V>();
         Sync<HardEvent::V_MTE2>();
 
@@ -2226,7 +2254,7 @@ public:
         const int32_t r0 = first + tStart / tilesPerRow;
         const int32_t b0 = (tStart % tilesPerRow) * p1Tile;
         DataCopyPad(tokenBufs[0], logicalG[int64_t(r0) * logicalStride + b0],
-                    DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(TileLen(b0) * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_V>(kInEv[0]);
 
@@ -2243,7 +2271,7 @@ public:
                 const int32_t nRow = first + nTile / tilesPerRow;
                 const int32_t nBase = (nTile % tilesPerRow) * p1Tile;
                 DataCopyPad(tokenBufs[nxt], logicalG[int64_t(nRow) * logicalStride + nBase],
-                            DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyExtParams{1, uint32_t(TileLen(nBase) * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
             }
@@ -2252,12 +2280,22 @@ public:
             auto curHost = hostBufs[cur];
             auto curDev = devBufs[cur];
             auto curStage = stageBufs[cur];
+            const int32_t n = TileLen(base);
+            auto tok = curTok;
 
-            Max(w0, curTok, zeros5, p1Tile);
-            Min(w1, curTok, upper5, p1Tile);
+            if (n < p1Tile) {
+                // Padding lanes hold stale data from the previous tile: turn them into "no token" (-1).
+                Select(w5.ReinterpretCast<float>(), vTail, curTok.ReinterpretCast<float>(),
+                       lower5.ReinterpretCast<float>(), SELMODE::VSEL_TENSOR_TENSOR_MODE, p1Tile);
+                PipeBarrier<PIPE_V>();
+                tok = w5;
+            }
+
+            Max(w0, tok, zeros5, p1Tile);
+            Min(w1, tok, upper5, p1Tile);
             PipeBarrier<PIPE_V>();
-            Sub(w2, curTok, w0, p1Tile);
-            Sub(w1, curTok, w1, p1Tile);
+            Sub(w2, tok, w0, p1Tile);
+            Sub(w1, tok, w1, p1Tile);
             PipeBarrier<PIPE_V>();
             Or(w2.ReinterpretCast<uint16_t>(), w2.ReinterpretCast<uint16_t>(),
                w1.ReinterpretCast<uint16_t>(), p1Tile * 2);
@@ -2303,10 +2341,10 @@ public:
 
             Sync<HardEvent::V_MTE3>();
             const int64_t rowOff = int64_t(row) * topk + base;
-            DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
-            DataCopyPad(devG[int64_t(row) * devStride + base], curDev,
-                        DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
-            DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, uint32_t(p1Tile * sizeof(int32_t)), 0, 0, 0});
+            const uint32_t outBytes = uint32_t(n * sizeof(int32_t));
+            DataCopyPad(hostG[rowOff], curHost, DataCopyExtParams{1, outBytes, 0, 0, 0});
+            DataCopyPad(devG[int64_t(row) * devStride + base], curDev, DataCopyExtParams{1, outBytes, 0, 0, 0});
+            DataCopyPad(stageG[rowOff], curStage, DataCopyExtParams{1, outBytes, 0, 0, 0});
             SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
             outBusy[cur] = true;
         }
@@ -2325,8 +2363,9 @@ public:
         const int32_t chunk = use1024 ? 1024 : 512;
         const int32_t maskHalf = chunk / 16;
         const int32_t maskWords = maskHalf / 2;
-        const int32_t totalElems = (end - first) * topk;
-        const int32_t numChunks = totalElems / chunk;
+        const int64_t totalElems = (int64_t(end) - first) * topk;
+        const int32_t numChunks = int32_t((totalElems + chunk - 1) / chunk);
+        const int32_t lastElems = int32_t(totalElems - int64_t(numChunks - 1) * chunk);
         const int32_t row0Chunks = topk / chunk;
         const int64_t grpBase = int64_t(first) * topk;
         const int32_t hSize = hashSize;
@@ -2374,8 +2413,14 @@ public:
         static constexpr event_t kOutEv[2] = {EVENT_ID2, EVENT_ID3};
         bool outBusy[2] = {false, false};
 
+        // The group range [first * topk, end * topk) is walked in flat chunks, so the last chunk can be
+        // partial when topk is not a multiple of `chunk`. Its padding lanes are set to -1 (not a cold token).
+        const int32_t firstElems = numChunks == 1 ? lastElems : chunk;
+        if (firstElems < chunk) Duplicate(inBufs[0], int32_t(-1), chunk);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_MTE2>();
         DataCopyPad(inBufs[0], stageG[grpBase],
-                    DataCopyExtParams{1, uint32_t(chunk * sizeof(int32_t)), 0, 0, 0},
+                    DataCopyExtParams{1, uint32_t(firstElems * sizeof(int32_t)), 0, 0, 0},
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         SetFlag<HardEvent::MTE2_V>(kInEv[0]);
 
@@ -2386,8 +2431,15 @@ public:
             const int64_t cOff = grpBase + int64_t(c) * chunk;
             if (c + 1 < numChunks) {
                 if (c >= 1) WaitFlag<HardEvent::V_MTE2>(kInEv[nxt]);
+                const int32_t nextElems = c + 2 == numChunks ? lastElems : chunk;
+                if (nextElems < chunk) {
+                    Sync<HardEvent::V_MTE2>();
+                    Duplicate(inBufs[nxt], int32_t(-1), chunk);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_MTE2>();
+                }
                 DataCopyPad(inBufs[nxt], stageG[cOff + chunk],
-                            DataCopyExtParams{1, uint32_t(chunk * sizeof(int32_t)), 0, 0, 0},
+                            DataCopyExtParams{1, uint32_t(nextElems * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 SetFlag<HardEvent::MTE2_V>(kInEv[nxt]);
             }
@@ -2465,7 +2517,8 @@ public:
                 }
             }
             Sync<HardEvent::V_MTE3>();
-            DataCopyPad(stageG[cOff], curOut, DataCopyExtParams{1, uint32_t(chunk * sizeof(int32_t)), 0, 0, 0});
+            const int32_t outElems = c + 1 == numChunks ? lastElems : chunk;
+            DataCopyPad(stageG[cOff], curOut, DataCopyExtParams{1, uint32_t(outElems * sizeof(int32_t)), 0, 0, 0});
             SetFlag<HardEvent::MTE3_V>(kOutEv[cur]);
             outBusy[cur] = true;
         }
@@ -3547,7 +3600,7 @@ public:
             d.pointers[19] + wsKeysBytes + wsValuesBytes + wsOrderedBytes + wsBitmapBytes));
         int32_t coldCntSub = 0;
         if (groupActive) {
-            const int32_t totalTiles = (end - first) * (topk / 512);
+            const int32_t totalTiles = (end - first) * ((topk + 511) / 512);
             const int32_t tStart = (sub * totalTiles) / k;
             const int32_t tEnd = ((sub + 1) * totalTiles) / k;
             coldCntSub = TranslateTiles512Vec(tStart, tEnd, p1Cols);
@@ -3827,7 +3880,7 @@ public:
         globalLru.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(d.pointers[7]));
 
         // PHASE 1A: Shared 512-wide double-buffered page-table translation
-        references = TranslateTiles512Vec(0, groupRows * (topk / 512), p1Cols);
+        references = TranslateTiles512Vec(0, groupRows * ((topk + 511) / 512), p1Cols);
         Sync<HardEvent::MTE3_MTE2>();
         if (references == 0) {
             auto dummyEv = order.ReinterpretCast<int16_t>();
