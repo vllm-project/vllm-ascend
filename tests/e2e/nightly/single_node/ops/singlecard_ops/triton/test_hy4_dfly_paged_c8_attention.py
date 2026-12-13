@@ -9,7 +9,7 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
-from vllm_ascend.models.hy_v4_flash.dfly_attention import draft_paged_c8_attention
+from vllm_ascend.models.hy_v4_flash.dfly_attention import draft_c8_attention, draft_paged_c8_attention
 from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -77,6 +77,12 @@ def test_paged_qsfa_matches_dense_attention_with_one_sink():
     expected = torch.stack(reference)
     torch.testing.assert_close(actual.cpu().float(), expected, atol=2**-6, rtol=2**-6)
     assert (actual.cpu().float() - expected).abs().max() <= 1
+    # Imported KV uses compacted shared history instead of the local mirror.
+    history_rows = rows[selected[0, 0, :128].clamp_min(0)]
+    staged = torch.cat((history_rows, rows[history:]))[None]
+    gathered = draft_c8_attention(query, staged, selected, sinks, scale, block_size=block_size)
+    torch.testing.assert_close(gathered.cpu().float(), expected, atol=2**-6, rtol=2**-6)
+    assert (gathered.cpu().float() - expected).abs().max() <= 1
     torch.testing.assert_close(cache[: 2 * block_size], original, rtol=0, atol=0)
     scratch = cache[2 * block_size : 2 * block_size + queries]
     torch.testing.assert_close(scratch, rows[history:], rtol=0, atol=0)

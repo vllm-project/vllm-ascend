@@ -12,8 +12,7 @@
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `rows` | Input | [B,K,656] packed rows | uint8 | ND |
-| `selected` | Input | [B,K] or [B,Q,K], negative candidates are invalid | integer | ND |
-| `share_history` | Attribute | Share the final query history per request | bool | N/A |
+| `selected` | Input | [B,Q,K], negative candidates are invalid | integer | ND |
 | `packed, indices, lengths, active` | Output | Fresh rows; [B*Q,1,1,K] indices; [B*Q] lengths/live | uint8/int32/bool | ND |
 
 ## Constraints
@@ -23,7 +22,7 @@ Query width must fit in the candidate width. Shared history requires the callerâ
 ## Origin and Differences
 
 - **Origin**: HY4 Flash DFly adaptation from #24524, split into #25715.
-- **Differences**: This reorganization moves the existing implementation into its own operator module. Arithmetic, rounding, tiling, specialization controls and launch options are unchanged. Moving source modules may invalidate old JIT artifacts once. There is no standalone warmup registration; runtime/dummy/capture share the wrapper.
+- **Differences**: Only the shared-history mode is retained: the unreachable per-query mode and its constexpr are removed. Shared-history arithmetic, rounding, tiling and launch geometry remain unchanged. Moving source modules may invalidate old JIT artifacts once. There is no standalone warmup registration; runtime/dummy/capture share the wrapper.
 
 ## Test Cases
 

@@ -47,7 +47,7 @@ def test_paged_c8_tiles_requests_without_gathering_history(monkeypatch):
 
     monkeypatch.setattr(dfly, "draft_paged_c8_attention", attend)
     out = torch.empty(batch * width, 1)
-    layer._forward_paged(None, None, None, None, query, query, positions, out)
+    layer._forward_paged(None, None, query, query, out)
     torch.testing.assert_close(out, query.flatten(1))
     assert seen == [min(8, batch - first) for first in range(0, batch, 8)]
 
@@ -90,7 +90,7 @@ def test_draft_attention_substitutes_causal_query_rows():
     kv_c = torch.randn(batch * width, latent, generator=generator)
     k_pe = torch.randn(batch * width, rope, generator=generator)
     output = torch.empty(batch * width, heads * value)
-    assert layer._forward_paged(None, None, q_nope, q_pe, kv_c, k_pe, positions, output) is output
+    assert layer._forward_paged(q_nope, q_pe, kv_c, k_pe, output) is output
 
     # Build dense causal histories independently of the paged reader and draft
     # substitution: stale target-cache rows at query positions must be ignored.
@@ -114,9 +114,13 @@ def test_draft_c8_codec_uses_shared_packer_without_changing_bytes(monkeypatch):
     layer = DFlyAttention.__new__(DFlyAttention)
     torch.nn.Module.__init__(layer)
     layer.use_fp8_cache = True
-    payload = torch.arange(512).remainder(8).to(torch.float8_e4m3fn).repeat(2, 1).unsqueeze(1)
-    scales = torch.tensor([1.0, 2.0, 4.0, 8.0]).repeat(2, 1).unsqueeze(1)
-    rope = torch.arange(64, dtype=torch.bfloat16).repeat(2, 1)
+    payload = (
+        torch.stack((torch.arange(512).remainder(8), -torch.arange(512).remainder(4)))
+        .to(torch.float8_e4m3fn)
+        .unsqueeze(1)
+    )
+    scales = torch.tensor([[1.0, 2.0, 4.0, 8.0], [0.5, 1.0, 2.0, 4.0]]).unsqueeze(1)
+    rope = torch.stack((torch.arange(64), -torch.arange(64) - 1)).bfloat16()
     monkeypatch.setattr(layer, "_quantize_c8", lambda latent: (payload, scales))
     packed = layer._pack_kv(torch.empty(2, 512), rope)
     assert packed.dtype == torch.uint8 and packed.shape == (2, 656)

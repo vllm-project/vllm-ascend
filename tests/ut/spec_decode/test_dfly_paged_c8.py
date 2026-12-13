@@ -51,20 +51,15 @@ def test_builder_accounts_mirror_and_fixed_scratch_physically(monkeypatch):
     assert source.dfly_c8_cache is None
     config.kv_transfer_config = None
 
-    if vllm_version_is("0.34.0"):
-        source.get_kv_cache_spec = lambda _: spec
-    else:
-        source.get_kv_cache_config = lambda _: SimpleNamespace(spec=spec)
+    source.get_kv_cache_config = lambda _: SimpleNamespace(spec=spec)
     attention_metadata.prepare_scratch_storage(config, [source, source], torch.device("cpu"))
     per_block = cache_plan.DFlyKVCacheConfigBuilder()._get_pool_bytes_per_block(config, [object()])
     assert source.dfly_c8_scratch_pages == 8
-    scratch_bytes = source.dfly_c8_cache.numel()
+    scratch = source.dfly_c8_cache
+    assert scratch is not None
+    scratch_bytes = scratch.numel()
     assert scratch_bytes == 8 * 64 * C8_ROW_BYTES
     assert per_block == 64000 + 64 * C8_ROW_BYTES
-    physical = 10_000_000
-    blocks = (physical - scratch_bytes) // per_block
-    assert blocks * per_block + scratch_bytes <= physical
-    assert (blocks + 1) * per_block + scratch_bytes > physical
 
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly config requires paired vLLM main")

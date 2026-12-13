@@ -63,7 +63,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._draft_vllm_config.parallel_config.enable_expert_parallel = False
         self._draft_vllm_config.parallel_config.is_moe_model = False
         self._init_query_buffers()
-        self.reuse = None
+        # Bound during load_draft_model, before proposals and graph capture.
+        self.reuse: AscendDFlyTargetReuse
         self._storage_validated = False
         self._real_num_reqs = None
         self.query_model = None
@@ -323,19 +324,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         with self._query_context(count, metadata):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
-
-    def _sample_step(self, step, hidden):
-        batch = hidden.shape[0]
-        return self.sample_draft(
-            hidden,
-            self.anchors[:batch] + step,
-            self.idx_mapping[:batch],
-            self.temperature,
-            self.seeds,
-            self._step_cols[step],
-            self.draft_logits,
-            spec_step_idx=step,
-        )
 
     def propose(
         self,
