@@ -246,13 +246,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
-            is_release = vllm_version_is("0.34.0")
             if hisparse_enabled or (
-                is_release and self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
+                vllm_version_is("0.34.0")
+                and self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
             ):
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
-            if is_release:
+            if vllm_version_is("0.34.0"):
                 return get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None

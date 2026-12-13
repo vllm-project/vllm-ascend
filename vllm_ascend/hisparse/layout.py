@@ -264,11 +264,10 @@ def _repack_hisparse_page_groups(page_runs: list[list[_PageUnit]], page_entries,
         partitions.append(partition)
 
     groups = []
-    release = vllm_version_is("0.34.0")
     for suffix in _HISPARSE_PAGE_SUFFIXES:
         for partition in partitions:
             group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
-            if release:
+            if vllm_version_is("0.34.0"):
                 page_spec = next(iter(group_entries.values()))
                 groups.append(KVCacheGroupSpec(list(group_entries), page_spec, enable_kv_transfer=False))
             else:
@@ -285,8 +284,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     attention_config = getattr(vllm_config, "attention_config", None)
     if getattr(attention_config, "hisparse_config", None) is None:
         return None
-    release = vllm_version_is("0.34.0")
-    layer_specs = layers if release else {name: layer.spec for name, layer in layers.items()}
+    layer_specs = layers if vllm_version_is("0.34.0") else {name: layer.spec for name, layer in layers.items()}
     partition = get_hisparse_layout(layer_specs.values()).partition_layers(vllm_config, layers, layer_specs)
     if partition is None:
         return None
@@ -305,7 +303,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
             num_groups = cdiv(len(names), max_layers_per_group)
             # Balance layer counts across groups to keep the largest group small.
             grouped_names.extend(names[index::num_groups] for index in range(num_groups))
-        if release:
+        if vllm_version_is("0.34.0"):
             return kv_cache_planning.create_kv_cache_group_specs(layer_specs, grouped_names)
         return [KVCacheGroup.from_layers({name: layers[name] for name in names}) for names in grouped_names]
 
@@ -323,7 +321,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     # Host Source and Indexer before the Resident and Hot page groups.
     source_group, indexer_group, *page_groups = sparse_groups
     page_specs = {name: spec for group in page_groups for name, spec in get_group_layer_layouts(group).items()}
-    if release:
+    if vllm_version_is("0.34.0"):
         page_entries = page_specs
     else:
         page_entries = {
