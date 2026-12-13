@@ -1,0 +1,8 @@
+pr: 25871
+entries:
+  - category: bugfix
+    text: >-
+      Faulted Ascend workers now pause NPU watchdog polling while awaiting
+      coordinated recovery, reducing the risk of a long delay during KV-cache
+      HBM UCE recovery. No configuration change is required. This cannot
+      interrupt a watchdog that has already entered its error-handling wait.
