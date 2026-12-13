@@ -10,11 +10,12 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import (
+from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import (
     draft_paged_c8_attention,
     merge_paged_c8_partitions,
     prepare_paged_c8_metadata,
 )
+from vllm_ascend.utils import enable_custom_op
 
 pytestmark = pytest.mark.skipif(
     not HAS_TRITON or get_ascend_device_type() != AscendDeviceType.A5,
@@ -25,6 +26,7 @@ pytestmark = pytest.mark.skipif(
 @torch.inference_mode()
 def test_paged_qsfa_matches_dense_attention_with_one_sink():
     """Exercise the actual QSFA max/sum DMA, not just synthetic statistics."""
+    enable_custom_op()
     torch.manual_seed(1024)
     history, queries, heads, block_size = 75, 6, 32, 64
     latent = torch.randn(history + queries, 512, device="npu", dtype=torch.bfloat16)

@@ -11,9 +11,9 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.ops.triton.hy_v4_flash import dfly as draft_ops
-from vllm_ascend.ops.triton.spec_decode import dfly_paged_c8 as paged_ops
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import merge_paged_c8_partitions
-from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
+from vllm_ascend.ops.triton.hy_v4_flash import dfly_paged_c8 as paged_ops
+from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import merge_paged_c8_partitions
+from vllm_ascend.worker.v2.spec_decode.dfly import cache_config as cache_plan
 
 
 @pytest.mark.parametrize("control", ["active", "sources", "anchors"])
@@ -191,87 +191,51 @@ def test_scratch_bounds_are_checked_before_the_writer(scratch_page):
     assert cache.eq(77).all()
 
 
-def make_planner(monkeypatch):
-    planner = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
-    source = Mock(layer_name="target.0", kv_storage_width=C8_ROW_BYTES, dfly_c8_scratch_pages=0)
-    planner.kv_layers = (source, source)  # Reused layers need one mirror, not two.
-    planner.query_capacity = 16
-    layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
-    planner.vllm_config = SimpleNamespace(
+@pytest.mark.parametrize("transfer", [False, True])
+def test_builder_accounts_mirror_and_fixed_scratch_physically(monkeypatch, transfer):
+    """Core budgets the linear mirror; loaded fixed storage is non-KV memory."""
+    name = "model.layers.3.self_attn.attn"
+    spec = SimpleNamespace(block_size=64, cache_dtype_str="hy4_packed")
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            method="dfly",
+            num_speculative_tokens=5,
+            draft_model_config=SimpleNamespace(hf_text_config=SimpleNamespace(target_kv_layers=[3, 3])),
+        ),
         cache_config=SimpleNamespace(
-            cache_dtype="fp8", num_gpu_blocks_override=None, get_resolved_kv_cache_layout=lambda: layout
+            cache_dtype="fp8",
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(is_layer_compact=True, is_block_compact=True),
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
-        model_config=SimpleNamespace(original_max_model_len=1024),
-        kv_transfer_config=None,
+        kv_transfer_config=object() if transfer else None,
+        scheduler_config=SimpleNamespace(max_num_seqs=128, max_num_batched_tokens=4096),
     )
-    groups = [SimpleNamespace(max_allocated_blocks_per_request=lambda _: 16)]
-    kv_spec = SimpleNamespace(block_size=64, cache_dtype_str="hy4_packed")
-    monkeypatch.setattr(dfly_speculator, "is_950", lambda: True)
-    monkeypatch.setattr(dfly_speculator, "HAS_TRITON", True)
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", object(), raising=False)
-    monkeypatch.setattr(dfly_speculator.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
-    monkeypatch.setattr(dfly_speculator, "get_group_layer_layouts", lambda _: {"target.0": kv_spec})
-    monkeypatch.setattr(dfly_speculator, "_get_kv_cache_pool_bytes_per_block", lambda *_: 64_000)
-    return planner, source, Mock(return_value=groups), layout, kv_spec
-
-
-@pytest.mark.parametrize("override", [None, 17])
-def test_mirror_and_scratch_share_the_physical_budget(monkeypatch, override):
-    planner, source, get_groups, _, _ = make_planner(monkeypatch)
-    available, block_bytes = 10_000_000, 64_000
-    planner.vllm_config.cache_config.num_gpu_blocks_override = override
-    budget = planner.reserve_kv_cache_memory(available, get_groups)
-    page_bytes = 64 * C8_ROW_BYTES
-    assert source.dfly_c8_scratch_pages == 8
-    blocks = override if override is not None else budget // block_bytes
-    assert blocks * (block_bytes + page_bytes) + 8 * page_bytes <= available
-    if override is None:
-        assert (blocks + 1) * (block_bytes + page_bytes) + 8 * page_bytes > available
+    monkeypatch.setattr(cache_plan, "is_950", lambda: True)
+    monkeypatch.setattr(cache_plan.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
+    monkeypatch.setattr(cache_plan, "get_group_layer_layouts", lambda _: {name: spec})
+    monkeypatch.setattr(cache_plan, "_pool_bytes_per_block_from_builder", lambda *_: 64000)
+    monkeypatch.setattr(cache_plan.AscendKVCacheConfigBuilder, "_get_pool_bytes_per_block", lambda *_: 64000)
+    source = SimpleNamespace(
+        layer_name=name,
+        get_kv_cache_spec=lambda _: spec,
+        allocate_dfly_c8_cache=lambda *_: None,
+        dfly_c8_scratch_pages=0,
+        dfly_c8_cache=None,
+    )
+    cache_plan.prepare_scratch_storage(config, [source, source], torch.device("cpu"))
+    per_block = cache_plan.DFlyKVCacheConfigBuilder()._get_pool_bytes_per_block(config, [object()])
+    if transfer:
+        assert source.dfly_c8_cache is None and source.dfly_c8_scratch_pages == 0
+        assert per_block == 64000
     else:
-        assert budget == available  # Core honors the explicit block override.
-    # A second profile with less memory must discard the previous scratch plan.
-    small_budget = 17 * block_bytes
-    assert planner.reserve_kv_cache_memory(small_budget, get_groups) == small_budget
-    assert source.dfly_c8_scratch_pages == 0
-
-
-@pytest.mark.parametrize(
-    "unsupported",
-    ["pd", "hisparse", "bf16", "device", "triton", "empty", "layout", "packed", "kvpp", "provider", "cost", "capacity"],
-)
-def test_ineligible_cache_keeps_existing_budget_and_path(monkeypatch, unsupported):
-    planner, source, get_groups, layout, kv_spec = make_planner(monkeypatch)
-    config = planner.vllm_config
-    if unsupported == "pd":
-        config.kv_transfer_config = object()
-    elif unsupported == "hisparse":
-        config.attention_config.hisparse_config = object()
-    elif unsupported == "bf16":
-        config.cache_config.cache_dtype = "auto"
-    elif unsupported == "device":
-        monkeypatch.setattr(dfly_speculator, "is_950", lambda: False)
-    elif unsupported == "triton":
-        monkeypatch.setattr(dfly_speculator, "HAS_TRITON", False)
-    elif unsupported == "empty":
-        get_groups.return_value = []
-    elif unsupported == "layout":
-        layout.is_block_compact = False
-    elif unsupported == "packed":
-        kv_spec.cache_dtype_str = "fp8"
-    elif unsupported == "kvpp":
-        monkeypatch.setattr(dfly_speculator.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=2))
-    elif unsupported == "provider":
-        source.allocate_dfly_c8_cache = None
-    elif unsupported == "cost":
-        monkeypatch.setattr(dfly_speculator, "_get_kv_cache_pool_bytes_per_block", lambda *_: None)
-    elif unsupported == "capacity":
-        planner.query_capacity = 0
-    source.dfly_c8_scratch_pages = 8
-    assert planner.reserve_kv_cache_memory(10_000_000, get_groups) == 10_000_000
-    assert source.dfly_c8_scratch_pages == 0
-    if unsupported in {"pd", "hisparse", "bf16", "device", "triton"}:
-        get_groups.assert_not_called()
+        assert source.dfly_c8_scratch_pages == 8
+        scratch_bytes = source.dfly_c8_cache.numel()
+        assert scratch_bytes == 8 * 64 * C8_ROW_BYTES
+        assert per_block == 64000 + 64 * C8_ROW_BYTES
+        physical = 10_000_000
+        blocks = (physical - scratch_bytes) // per_block
+        assert blocks * per_block + scratch_bytes <= physical
+        assert (blocks + 1) * per_block + scratch_bytes > physical
 
 
 @pytest.mark.skipif(

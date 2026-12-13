@@ -39,7 +39,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
     head_bmm,
     mla_attention_probs,
 )
-from vllm_ascend.ops.triton.spec_decode.dfly_paged_c8 import draft_paged_c8_attention
+from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import draft_paged_c8_attention
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
@@ -455,6 +455,7 @@ class FlashDFlyDraft(nn.Module):
     def __init__(self, vllm_config):
         super().__init__()
         self.config = config = vllm_config.model_config.hf_text_config
+        self.query_width = vllm_config.speculative_config.num_speculative_tokens + 1
         self.quant_config = vllm_config.quant_config
         self.layers = nn.ModuleList(DFlyLayer(vllm_config, config, i) for i in range(config.num_hidden_layers))
         logger.info("HYV4 DFly always uses residual AddRMSNorm for %d layers and final norm", len(self.layers))
@@ -545,3 +546,24 @@ class FlashDFlyDraft(nn.Module):
             if (dtype == FP8) != (tensor.dtype == FP8):
                 raise ValueError(f"DFly FP8 storage mismatch for {name}: {tensor.dtype} vs {dtype}")
         return AutoWeightsLoader(self).load_weights(draft_weights.items(), mapper=self.weight_mapper)
+
+
+class FlashDFlyQueryAdapter(nn.Module):
+    """Present the upstream query-model interface without registering the target."""
+
+    def __init__(self, draft, target):
+        super().__init__()
+        self.model = draft
+        self._target = ref(target)
+
+    def embed_input_ids(self, ids):
+        target = self._target()
+        if target is None:
+            raise RuntimeError("HY4 Flash DFly target embedding is not bound")
+        return target.embed_input_ids(ids)
+
+    def apply_hidden_correction(self, hidden, previous):
+        return self.model.hidden_correction(hidden, self.embed_input_ids(previous))
+
+    def forward(self, input_ids, positions, inputs_embeds):
+        return self.model(inputs_embeds, positions)
