@@ -55,6 +55,8 @@ def _runner_connector(connector, multi):
         return connector
     combined = object.__new__(AscendMultiConnector)
     combined._connectors = [connector]
+    if not vllm_version_is("0.34.0"):
+        combined._range_load = False
     combined._draft_host_mirror_save_hook = None
     combined._extra_async_saves = {}
     combined._connector_metadata = None
