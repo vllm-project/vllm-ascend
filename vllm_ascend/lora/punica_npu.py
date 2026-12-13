@@ -24,8 +24,11 @@ def _lora_bmm_expand_slice_op(
     y_slice_size: int,
     add_inputs: bool,
 ) -> None:
-    # Equivalent to sgmv_expand_slice/bgmv_expand_slice:
-    # y[:, y_offset : y_offset + y_slice_size] += x @ w_t_all[indices].
+    # Equivalent to sgmv_expand_slice/bgmv_expand_slice: active rows get
+    # y[:, y_offset : y_offset + y_slice_size] = x @ w_t_all[indices] (+ y when
+    # add_inputs); rows whose adapter index is negative are left untouched,
+    # exactly like the fused kernels, which `continue` before any destination
+    # write (csrc/kernels/{bgmv,sgmv}_expand.cpp).
     # The fused Ascend expand kernels reject this shape family, so compute
     # it with a batched matmul fallback.
     rows = x.shape[0]
@@ -53,12 +56,16 @@ def _lora_bmm_expand_slice_op(
         x.to(torch.float32).unsqueeze(1),
         gathered.to(torch.float32).transpose(1, 2),
     ).squeeze(1)
-    delta.masked_fill_((indices < 0).unsqueeze(-1), 0)
-    delta = delta.to(y.dtype)
     if add_inputs:
-        y_slice.add_(delta)
+        # Adding a zeroed delta leaves inactive rows bit-identical.
+        delta.masked_fill_((indices < 0).unsqueeze(-1), 0)
+        y_slice.add_(delta.to(y.dtype))
     else:
-        y_slice.copy_(delta)
+        # Overwrite must not clear inactive rows: seed the delta with the
+        # destination's own values on those rows (the fused kernel never
+        # writes them at all), then copy in one pass.
+        delta = torch.where((indices >= 0).unsqueeze(-1), delta, y_slice.to(torch.float32))
+        y_slice.copy_(delta.to(y.dtype))
 
 
 @_lora_bmm_expand_slice_op.register_fake
