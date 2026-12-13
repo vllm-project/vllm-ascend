@@ -47,6 +47,8 @@ If multi-node deployment is required, please follow the [Verify Multi-node Commu
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 You can use our official Docker image to run GLM-5.1 directly.
 
 === "950DT Products"
@@ -276,7 +278,6 @@ Only the key parameters specific to this model/scenario are described below. `ma
 **Key `--additional-config` fields:**
 
 - `"enable_flashcomm1": true`: Enables FlashComm optimization to reduce communication overhead (mainly benefits the prefill path). With FlashComm enabled, `layer_sharding` cannot include `o_proj`.
-- `"enable_mlapo": true`: Enables the MLA preprocess fusion operator (MlaPreprocessOperation). Enabled by default for w8a8 models — significantly improves Decode performance but consumes more NPU memory; set `"enable_mlapo": false` if memory is a priority. Recommended for w8a8; w4a8 may not benefit.
 - `"enable_balance_scheduling": true`: Deprecated as of v0.33.0 and planned for removal in a future release. Enabled configurations remain active with a startup warning. Set `scheduler_config.enable_balance_scheduling=false` and remove the legacy top-level key to disable the global admission gate across DP ranks. This can change throughput, TTFT, and TPOT; remeasure them for your workload. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
 
 **Performance tuning notes for single-node:**
@@ -284,7 +285,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
 - For low-latency scenarios, use `dp1tp16` (data-parallel-size 1, tensor-parallel-size 16) and consider reducing `--max-num-seqs` and `--max-num-batched-tokens`.
 - For high-throughput scenarios, increase `--max-num-seqs` and enable `--enable-prefix-caching`.
 - For long-context scenarios (e.g., 200k), use w4a8 weight (more memory for KV cache) and set `--max-model-len` to the desired context length. Consider enabling `--enable-chunked-prefill`.
-- If you encounter OOM, reduce `--gpu-memory-utilization`, `--max-num-seqs`, or `--max-model-len`. Disabling `"enable_mlapo"` can also reduce memory usage (at the cost of performance).
+- If you encounter OOM, reduce `--gpu-memory-utilization`, `--max-num-seqs`, or `--max-model-len`.
 
 ### 5.2 Multi-node Deployment
 
@@ -338,7 +339,7 @@ Common Issues Tip: If you encounter issues, Refer to [FAQs](../../faqs.md).
     --async-scheduling \
     --kv-cache-dtype int8 \
     --attention_config.indexer_kv_dtype int8 \
-    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true}' \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp","enforce_eager":true}'
     ```
@@ -386,7 +387,7 @@ Common Issues Tip: If you encounter issues, Refer to [FAQs](../../faqs.md).
     --async-scheduling \
     --kv-cache-dtype int8 \
     --attention_config.indexer_kv_dtype int8 \
-    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+    --additional-config '{"enable_balance_scheduling": true, "ascend_compilation_config": {"fuse_muls_add": true}, "enable_flashcomm1": true, "enable_fused_mc2": true}' \
     --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp","enforce_eager":true}'
     ```
@@ -1163,7 +1164,7 @@ if __name__ == "__main__":
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true}' \
             --trust-remote-code \
             --max-num-seqs 32 \
             --gpu-memory-utilization 0.92 \
@@ -1221,7 +1222,7 @@ if __name__ == "__main__":
             --kv-cache-dtype int8 \
             --attention_config.indexer_kv_dtype int8 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true, "enable_mlapo": true}' \
+            --additional-config '{"ascend_compilation_config": {"fuse_muls_add": true}, "recompute_scheduler_enable": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2": true}' \
             --trust-remote-code \
             --max-num-seqs 32 \
             --gpu-memory-utilization 0.92 \
@@ -1364,7 +1365,6 @@ In addition to the single-node and multi-node parameters described above, the fo
 
 **Decode node-specific configurations:**
 
-- `--additional-config '{"enable_mlapo": true}'`: Enables MLA preprocess operation fusion on decode nodes to significantly improve decode performance. Consumes more NPU memory. In PD scenarios, enable MLAPO only on decode nodes.
 - On decode nodes, size `--max-num-batched-tokens` for both active sequences and MTP speculative tokens, rather than matching it to `--max-num-seqs`. The scripts use a budget of `164` tokens for `32` sequences on A3 and `240` tokens for `60` sequences on 950DT Products, with three speculative tokens per sequence.
 - `--additional-config '{"recompute_scheduler_enable": true}'`: Enables the recomputation scheduler. When decode node KV cache is insufficient, requests are sent back to prefill nodes for KV cache recomputation. In this deployment: `true` on decode nodes; on prefill nodes `true` in the 950DT Products scenario and `false` in the A3 scenario (see the scripts above).
 
@@ -1459,7 +1459,6 @@ The following optimizations must be explicitly enabled to take effect. They appl
 |------------|--------|----------|---------------------|-----|
 |FlashComm_v1|A3 prefill nodes / co-located nodes|`--additional-config '{"enable_flashcomm1": true}'`|Splits AllReduce into Reduce-Scatter and All-Gather, improving prefill throughput and reducing communication latency|Not available when `layer_sharding` includes `o_proj`|
 |Fused MC2|A3 prefill nodes|`--additional-config '{"enable_fused_mc2": true}'`|Replaces ALLTOALL+MC2 with the `dispatch_ffn_combine`/`dispatch_gmm_combine_decode` operators, reducing MoE communication overhead and improving MoE inference performance|`dispatch_ffn_combine` only for w8a8, EP≤32, non-MTP; EPLB compatibility follows the [weight-format support table](../../user_guide/feature_guide/expert_parallelism_load_balancer.md#weight-formats); conflicts with `multistream_overlap_shared_expert` (the latter is auto-disabled)|
-|MLAPO|A3 co-located high-throughput / PD decode nodes|`--additional-config '{"enable_mlapo": true}'`|Fuses the MLA preprocess operations, significantly improving decode performance|Consumes more NPU memory; in PD scenarios enable on decode nodes only|
 |PCP|A3 prefill nodes; long context (≥128k)|`--prefill-context-parallel-size`|PCP accelerates long-context prefill, reducing TTFT for long prompts|In the reference configs, enabled on co-located nodes and PD prefill nodes|
 |Balance Scheduling|A3 single-node / co-located / non-PD scenarios|`--additional-config '{"enable_balance_scheduling": true}'`|Improves output throughput and reduces TPOT in the v1 scheduler|TTFT may degrade; not recommended when Prefill-Decode is separated|
 |Sparse SFA C8|A3 (w8a8c8); long-context prefill|`--additional-config '{"enable_sparse_sfa_c8": true}'`|Sparse Flash Attention skips unnecessary attention computation of the C8 quantized model, accelerating long-context prefill|Experimental in v0.23.0. In the reference configs, enabled in the high-throughput and PD scenarios; disabled in the low-latency scenario|
@@ -1506,3 +1505,7 @@ For environment variable descriptions and constraints, refer to [envs.py](https:
   --reasoning-parser glm45 \
   --enable-auto-tool-choice \
   ```
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

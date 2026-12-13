@@ -51,6 +51,8 @@ If you want to deploy a multi-node environment, you need to verify multi-node co
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image based on your machine type and start the docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "950DT products"
@@ -312,7 +314,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     You can adjust the Prefill and Decode parallelism according to your workload and service requirements. The prefill and decode parallelism settings in --kv-transfer-config must match the actual engine configurations.
 
-    Before starting the services, set VLLM_USE_V2_MODEL_RUNNER=1 in both templates to enable Model Runner V2. Replace nic_name, local_ip, and the model path with the appropriate values for your environment.
+    Replace nic_name, local_ip, and the model path with the appropriate values for your environment.
 
     Both Prefill and Decode use the same node IP (`<node_ip>`). The Prefill DP group uses RPC port `12321`, while the Decode DP group uses RPC port `12325`.
 
@@ -601,9 +603,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     - `--trust-remote-code` allows the model repository's custom code to be loaded. Only use trusted model repositories.
 
-    - `VLLM_USE_V2_MODEL_RUNNER=1`: Keep this environment variable exported in both the Prefill and Decode pooling scripts. PCP requires Model Runner V2, which does not support DSA-CP. Therefore, do not set `enable_dsa_cp` in `--additional-config`.
-
-    - `--prefill-context-parallel-size` configures prefill context parallelism (PCP) on Model Runner V2 (MRv2), replacing the DSA-CP configuration used on MRv1. Besides speeding up long-context prefill, enabling PCP also shards the `o_proj` weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1` and relieving memory pressure.
+    - `--prefill-context-parallel-size` configures prefill context parallelism (PCP). Besides speeding up long-context prefill, enabling PCP also shards the `o_proj` weights across the PCP group, providing partial tensor parallelism even when `--tensor-parallel-size` is `1` and relieving memory pressure.
 
     - `--kv-transfer-config` configures KV cache transfer between the Prefill producer and Decode consumer in PD separation.
 
@@ -1907,10 +1907,8 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         - Keep `--no-disable-hybrid-kv-cache-manager` on both roles and the top-level
           `kv_load_failure_policy` as `fail`; the `recompute` load-failure policy does
           not support DeepSeek-V4 hybrid attention.
-        - `VLLM_USE_V2_MODEL_RUNNER=1` is required for PCP. Do not enable `enable_dsa_cp`
-          with Model Runner V2. The two roles use the same DSpark checkpoint and five
-          speculative tokens. Keep the connector's DP/TP/PCP sizes aligned with the
-          launcher commands.
+        - The two roles use the same DSpark checkpoint and five speculative tokens.
+          Keep the connector's DP/TP/PCP sizes aligned with the launcher commands.
         - `lookup_rpc_port` selects the local scheduler-worker IPC endpoint. The
           implementation adds the DP rank, so this example uses `"0"` for each DP
           rank. Use a different value for another deployment sharing the same IPC
@@ -2555,7 +2553,7 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How do the W4A4C8 ultra-low-bit quantized weights preserve accuracy?
 
@@ -2574,3 +2572,7 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Flash-0731` are 
     - **Indexer cache** (enabled with `--attention_config.indexer_kv_dtype fp8`): both indexer Q and K are first rotated by a Hadamard matrix to spread outliers, and then dynamically quantized per token to FP8 (E4M3) with per-token FP32 scales.
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
+
+### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

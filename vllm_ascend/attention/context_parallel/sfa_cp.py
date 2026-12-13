@@ -1,10 +1,10 @@
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, TypeVar
 
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -49,13 +49,19 @@ from vllm_ascend.utils import (
 )
 
 
-class DCPGatherContext(NamedTuple):
+@dataclass(slots=True)
+class DCPGatherContext:
     """State needed to finish an async DCP query or KV all-gather."""
 
     gathered: torch.Tensor
     handle: torch.distributed.Work | None
     restore_perm: tuple[int, ...] | None
     split_sizes: tuple[int, ...]
+
+    def wait(self) -> None:
+        if self.handle is not None:
+            self.handle.wait()
+            self.handle = None
 
 
 @dataclass
@@ -162,22 +168,6 @@ class AscendSFADCPMetadataBuilder(
         )
         self.arange_buffer: torch.Tensor = torch.arange(
             max_replicated_block_table_cols,
-            dtype=torch.int32,
-            device=device,
-        )
-        dcp_group = get_dcp_group()
-        collective_ranks = sorted(dcp_group.ranks)
-        # ``dcp_group.ranks`` is in logical PCP-first DCP order, but
-        # ``torch.distributed.new_group`` sorts its global ranks and AllGather
-        # writes payload segments in that ProcessGroup order. For example,
-        # with PCP=2, TP=4, and DCP=8:
-        #   logical DCP ranks:       [0, 4, 1, 5, 2, 6, 3, 7]
-        #   AllGather segment ranks: [0, 1, 2, 3, 4, 5, 6, 7]
-        # Logical DCP rank positions therefore address gathered segments
-        # [0, 4, 1, 5, 2, 6, 3, 7]. Store this permutation for block-table
-        # offsets so the large gathered KV tensor can stay in HCCL order.
-        self.dcp_collective_rank_order = torch.tensor(
-            [collective_ranks.index(rank) for rank in dcp_group.ranks],
             dtype=torch.int32,
             device=device,
         )
@@ -301,7 +291,7 @@ class AscendSFADCPMetadataBuilder(
         return build_sfa_dcp_compact_kv_metadata(
             dcp_block_table,
             self.arange_buffer,
-            self.dcp_collective_rank_order,
+            self.dcp_size,
             self.kernel_block_size,
             self.cp_kv_cache_interleave_size,
             global_dcp_block_table=global_dcp_block_table,
@@ -529,8 +519,6 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        # Legacy MLAPO has no DCP cache writer; K3.1 PROLOG_V3 uses local owned slots.
-        self.enable_mlapo = False
         self._sharded_indexer = enable_sfa_dcp_sharded_indexer(self.vllm_config)
         # Shared Top-K buffers carry the same coordinates on every layer.
         self._local_topk = use_local_topk_output(
@@ -539,9 +527,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             False,  # Legacy TP-based DSA-CP was removed from main.
             turboquant=self.enable_sparse_sfa_turboquant,
         )
-        self._dcp_interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
-        if self._dcp_interleave_size <= 0:
-            raise RuntimeError(f"Invalid cp_kv_cache_interleave_size: {self._dcp_interleave_size}")
+        cp_kv_cache_interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        if cp_kv_cache_interleave_size <= 0:
+            raise RuntimeError(f"Invalid cp_kv_cache_interleave_size: {cp_kv_cache_interleave_size}")
         self._dcp_index_topk = 0
         for config in (
             getattr(self.vllm_config.model_config, "hf_text_config", None),
@@ -599,18 +587,39 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if attn_metadata.dcp_context.kv_gather_block_ids is not None:
             self._record_dcp_kv_gather_context(kv_cache, attn_metadata)
 
-    def _before_indexer(self, attn_metadata: M) -> None:
-        # The main KV history gather is asynchronous. Order it before the
-        # indexer's PCP cache-write gather so the two process groups do not
-        # run AIV collectives concurrently on shared ranks. Attention reads
-        # the gathered history later.
+    @staticmethod
+    def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
+        # The query route merges the same rows on all PCP ranks, including draft verification.
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        context = attn_metadata.dcp_context
+        # For global prefill the DCP builder sets kv_gather_block_ids on every PCP rank so their weight modes agree.
+        return context is not None and context.kv_gather_block_ids is not None
+
+    def _prefetch_o_proj_in_preprocess(self) -> None:
+        """DCP defers the prefill weight gather until after the indexer."""
+
+    def _prefetch_o_proj_before_attention(self, attn_metadata: M) -> None:
+        projection = self._parallel_o_proj
+        if projection is None or not projection.uses_full_weight:
+            return
         assert isinstance(attn_metadata, AscendSFADCPMetadata)
         context = attn_metadata.dcp_context
         assert context is not None
-        if self.pcp_enabled and context.kv_gather_block_ids is not None and context.gather_context is not None:
-            handle = context.gather_context.handle
-            if handle is not None:
-                handle.wait()
+        # Shared-index layers can still have an outstanding main KV gather.
+        if context.gather_context is not None:
+            context.gather_context.wait()
+        # Every PCP rank must contribute its weight shard, even if it has no local query rows.
+        projection.all_gather_weights()
+
+    def _before_indexer(self, attn_metadata: M) -> None:
+        # Order the main gather before the indexer's PCP cache writes or sharded top-k.
+        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        context = attn_metadata.dcp_context
+        assert context is not None
+        if not self.pcp_enabled or context.gather_context is None:
+            return
+        if context.kv_gather_block_ids is not None or self._sharded_indexer:
+            context.gather_context.wait()
 
     @staticmethod
     def _has_prefill(attn_metadata: M) -> bool:
@@ -663,9 +672,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         if attn_metadata.num_actual_tokens == 0:
             # An empty receiver still supplies history, but has no attention
             # consumer to join the operation or retain its receive buffers.
-            context = attn_metadata.dcp_context.gather_context
-            if context.handle is not None:
-                context.handle.wait()
+            attn_metadata.dcp_context.gather_context.wait()
             attn_metadata.dcp_context.gather_context = None
 
     def _start_dcp_gather(
@@ -691,8 +698,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         context: DCPGatherContext,
         keep_view: bool = False,
     ) -> torch.Tensor:
-        if context.handle is not None:
-            context.handle.wait()
+        context.wait()
         gathered = context.gathered
         if context.restore_perm is not None:
             gathered = gathered.permute(context.restore_perm)
@@ -752,7 +758,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
 
         from vllm_ascend.ops.triton.sparse_index_remap import remap_sparse_indices_triton
 
-        return remap_sparse_indices_triton(topk_indices, self.dcp_size, self.dcp_rank, self._dcp_interleave_size)
+        # Read the interleave from the config because EngineCore may finalize it
+        # after this attention implementation is constructed.
+        interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+        return remap_sparse_indices_triton(topk_indices, self.dcp_size, self.dcp_rank, interleave)
 
     def _merge_dcp_outputs(
         self,

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Expose Kimi K3.1's nested DSA schema through the existing Kimi config."""
 
+from typing import ClassVar
+
 from vllm.config import VllmConfig
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
@@ -62,6 +64,8 @@ class KimiK31TextConfig(KimiLinearConfig):
 
 class KimiK31Config(KimiK3Config):
     model_type = "kimi_k31"
+    # Declare draft eligibility before attention backends are initialized.
+    supports_dspark_device_length_flash_attn: ClassVar[bool] = True
 
     def __init__(self, text_config=None, **kwargs):
         if isinstance(text_config, dict):

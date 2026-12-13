@@ -27,9 +27,41 @@ Two performance collection solutions are provided below: Ascend PyTorch Profiler
 
 ## Ascend PyTorch Profiler
 
+!!! note
+
+    Profiling adds overhead to the inference service. In vLLM Ascend inference, the profiling collection threads compete with the inference threads for CPU cores, and the end-to-end performance can drop by more than 10% while collection is active. If this happens, prefer MSProf dynamic profiling in attach mode: start the service as usual, attach `msprof` to an NPU worker process, and control collection with the `start` and `stop` commands from the interactive prompt, so that the collection runs from outside the service process.
+
+    ```bash
+    # Set this before starting the service, so that the process can be attached later.
+    export PROFILING_MODE=dynamic
+    # After the service is up, attach msprof to an NPU worker process. Use the PID as seen where
+    # msprof runs: on bare metal, the Process id column of npu-smi info; in a non-privileged
+    # container, run npu-smi info inside the container; in a privileged container, npu-smi info
+    # reports the host PID, so read the container value from
+    # `cat /proc/<host_pid>/status | grep NSpid`. The API server process owns no NPU, and a
+    # tensor-parallel deployment needs one attach per rank.
+    msprof --dynamic=on --pid=<npu_worker_pid> --output=./msprof_profile
+    ```
+
+    Then control the collection from the interactive prompt:
+
+    ```text
+    (msprof) start
+    (msprof) stop
+    (msprof) quit
+    ```
+
+    See [Collect performance data dynamically](https://gitcode.com/cann/oam-tools/blob/master/docs/zh/user_guide/profiling/msprof_cmd/dynamically.md) for the full command reference and for how to obtain the process ID. Run the attach command in the same container as the service.
+
+    Attach mode collects CANN and NPU layer data. It does not produce the PyTorch operator data or the `*_ascend_pt` output described in [4. Analyze Data](#4-analyze-data) and [5. View Results](#5-view-results); parse the generated `PROF_*` directory with `msprof` instead.
+
+    If the PyTorch-level data collected by `/start_profile` is required and the overhead is still unacceptable, move the collection threads off the inference cores: list the threads of the NPU worker with `ps -T -p <npu_worker_pid>`, start collection, list them again, and set the affinity of the threads that appear only during collection with `taskset -pc <cpu_list> <tid>`. Choose `<cpu_list>` outside the worker CPU pool described in [CPU Binding](../../user_guide/feature_guide/cpu_binding.md), which is available on ARM servers only. Do not use `taskset -c` or `taskset -acp`, which move the inference threads as well. Automatic binding of the profiling threads is planned for a later release.
+
 ### 0. Installation and Configuration
 
-No additional packages need to be installed; it can be enabled through command-line configuration. Currently, vLLM enables **Python stack** by default, which can significantly inflate the collected performance data. If you do not wish to collect **python stack**, you can disable it using `torch_profiler_with_stack=false`.
+The Ascend PyTorch Profiler is included with `torch_npu`. To find the Python call site of an operator, set `profiler_kwargs.with_stack` to `true` in a single `/start_profile` request. Operator call stacks are off by default because they add collection overhead.
+
+The worker records the model's module hierarchy by default. The `torch_profiler_with_stack` setting in `--profiler-config` controls this through `torch_npu.profiler.with_modules`. To also collect operator call stacks in sessions without an override, keep `torch_profiler_with_stack` enabled and pass `--additional-config '{"torch_npu_profiler_with_stack": true}'` at startup.
 
 ### 1. Preparation for Collection
 
@@ -56,7 +88,15 @@ python3 -m vllm.entrypoints.openai.api_server \
 
 Performance collection is controlled by sending API requests. You can start collection after stabilizing the actual business data and collect profiling for a few seconds before stopping; or you can start collection first, then send business requests, and finally stop.
 
-Send the following request to start the profiling service:
+To collect operator call stacks for one session, including with the startup configuration shown above, send this request.
+
+```bash
+curl -X POST http://localhost:8080/start_profile \
+  -H 'Content-Type: application/json' \
+  -d '{"profiler_kwargs":{"with_stack":true}}'
+```
+
+Use `false` to turn off operator call stacks for one session. To use the startup defaults, omit the request body.
 
 ```bash
 curl -X POST http://localhost:8080/start_profile

@@ -3,6 +3,17 @@
 ## Description
 
 - **Function**: `minimax_qknorm_rope_cache` applies four Gemma RMSNorms, partial NeoX RoPE, and three cache writes in one Triton kernel. Only Q and index Q are returned. K, V, and index K are written directly into their paged caches.
+
+  The optional `index_key_out` mode writes normalized/rotated BF16 index keys
+  to `[T,128]` instead of the index cache. Its caller quantizes those keys and
+  inserts packed FP4 bytes and E8M0 scales. Main K/V still go directly to their
+  caches. This mode requires BF16 normalization weights. Both modes compute
+  `1+weight` in FP32, preserving the ordinary fused prepare's Q/K values before
+  the caller quantizes index Q/K. Materializing index keys does not introduce
+  additional rounding in main Q/K or index Q/K.
+  `index_query_out` optionally supplies the contiguous query region next to
+  `index_key_out`, allowing both to be quantized in one native call without
+  concatenating or quantizing the query a second time.
 - **Location**: `vllm_ascend/ops/triton/msa/minimax_qknorm_rope_cache.py` — `_minimax_qknorm_rope_cache_kernel`, wrapper `minimax_qknorm_rope_cache`.
 - **Algorithm flow**:
   1. The grid uses `min(num_tokens, vector_core_count)` programs. Each program handles tokens cyclically and vectorizes Q/K and index Q/K along contiguous head rows. The four normalization weights and Gemma scales are prepared before the token loop and reused across its iterations.
@@ -22,7 +33,8 @@
 | `key_cache`, `value_cache` | Output | Main cache `[num_blocks, block_size, heads, head_dim]` | bfloat16 or float8_e4m3fn |
 | `index_cache` | Output | Index cache `[num_blocks, block_size, head_dim]` | bfloat16 or float8_e4m3fn |
 | `slot_mapping`, `index_slot_mapping` | Input | Independent main and index slots. Negative slots are not written | integer |
-| query, index query | Output | Materialized queries only | bfloat16 / index cache dtype |
+| `query_fp8` | Attribute | Saturate and store the main query as FP8; defaults to false | bool |
+| query, index query | Output | Main query follows `query_fp8`; index query follows its cache | bfloat16 or float8_e4m3fn / index cache dtype |
 
 ## Constraints
 
@@ -31,6 +43,8 @@
 - Cache writes use the actual tensor strides, including block padding.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
+- FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. With an actual FP8 main cache, the production caller enables it for pure decode and for batches whose prefill consumer is Union. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
+- The GBSA wrapper reuses an already-FP8 query without another clamp or cast. This is independent of the compiler `fuse_qknorm_rope` pass.
 - A forward without attention metadata only zeroes the attention output and does not touch the cache.
 - No new environment variable. MoE, FlashComm, and speculative-decoding policy are unchanged.
 
@@ -80,3 +94,55 @@ The 8/16-head cases cover 1, 4, 8, 16, 32, 64, 128, 192, 256 and 512 tokens with
 5392 cache blocks. JSON records and JUnit properties include both timings and
 the percentage change; no hardware-independent microsecond threshold is imposed.
 Performance coverage lives in e2e rather than a separate `benchmarks/` script.
+
+FP8-query tests compare the fused output byte-for-byte with the original BF16
+query followed by native clamp and cast. They also check unchanged index query,
+cache writes, saturation, empty/padded inputs, and graph replay with changed
+positions. Special-value cases preserve NaN locations, saturate positive and
+negative infinity to +/-448, and compare all non-NaN FP8 bits, including signed
+zero. The `QUERY_FP8` constexpr and query pointer dtype introduce two
+intentional output variants; request counts remain runtime bounds.
+
+## Union prefill integration
+
+Union prefill can consume the producer's FP8 main query directly. This moves
+its clamp/cast into the existing producer store; it does not change the rounding
+or quantization scheme. An unfused producer can still supply BF16 Q and use the
+existing conversion in the attention wrapper.
+
+For the CANN fused TopK producer, sparse indices are already contiguous int32,
+with an ascending valid prefix and -1 padding. When CANN returns device counts,
+the prefill adapter passes them directly to Union without CPU count preparation
+or a host-to-device count copy. For indices-only CANN output, batch metadata
+retains CPU sequence lengths and persistent device buffers. The first Union
+layer lazily prepares each row's count as
+`min(topk, ceil((context_length + query_offset + 1) / 128))`, copies it to the
+device buffer once per batch, and reuses it across layers. When pinned memory is
+available, each batch owns a distinct pinned host allocation retained by its
+metadata until the asynchronous copy can finish. Different TopK widths have
+separate device buffers. There is no additional device-to-host read or per-layer
+count reduction. For the indices-only fallback, host count construction and its
+once-per-batch host-to-device copy must be included when benchmarking the complete
+path. Graph warmup must prepare fallback counts before capture; refresh them from
+the new batch metadata before replaying a graph that uses those buffers.
+
+Only the enabled CANN prefill producer with a supported fused TopK width and
+matching single-selector output shape uses the CPU-count fallback. Packages
+without fused TopK, unaligned TopK widths, Triton producers, and other selector shapes retain the
+existing count/normalization fallback. The fast path does not sort or count
+indices between IndexScore and UnionSparseGen. UnionSparseGen remains necessary
+to build the union and its exact per-query causal mask before GBSA.
+
+The Union tests check the real CANN count/sorting contract, unchanged Union
+indices/counts/masks, attention output, and warmed graph replay on supported
+NPUs. BF16 coverage runs on A3 and A5; FP8 coverage and the FP8-query producer
+tests require A5. CPU mocks alone do not establish that contract or a speedup.
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
+```
+
+The same FP8-query tests are exposed to A5 PR CI through
+`tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.

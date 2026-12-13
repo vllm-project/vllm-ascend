@@ -22,6 +22,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     MXFPExpertAdapter,
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
+from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -111,11 +112,18 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         slot_to_expert=(0, 1),
         num_experts=NUM_EXPERTS,
         num_slots=2,
+        top_k=1,
+        layer_name="test",
+        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=2, topk=1),
+        topk_weights_cpu=torch.empty(2, dtype=torch.float32, device="cpu", pin_memory=True),
+        observation_tokens_cpu=torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True),
+        cache_stats_log_interval=0,
         device=device,
         topk_ids_cpu=torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True),
         mapping=ExpertMapBuffer(NUM_EXPERTS, device),
     )
     manager.bindings["test"] = binding
+    manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
     ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
     x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
     full = adapter.load_experts(store, range(NUM_EXPERTS), device)
@@ -154,12 +162,13 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=capture_stream):
-            physical = binding.prepare_graph(ids)
+            physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32))
             counts = (torch.arange(2, device=device) >= physical.reshape(-1)[0]).to(torch.int64)
             gate, up = forward(resident["w13_weight"], resident["w13_weight_scale"], x, counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
             output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
         for expert_id in (5, 3, 1, 4, 5):
+            manager.prepare_cache_observation(1, has_prefill=False)
             ids.fill_(expert_id)
             graph.replay()  # Replay on the default stream, not capture_stream.
             torch.npu.current_stream().synchronize()
@@ -170,6 +179,7 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
             )
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
             assert {name: tensor.data_ptr() for name, tensor in resident.items()} == pointers
+        assert binding.lrc.layer_step(0) == 5
     finally:
         manager.unsubscribe_graph_streams()
 
@@ -177,6 +187,8 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
 class _ExpertOffloadAudit(TypedDict):
     steps: list[dict[str, bool | int | str]]
     replays: int
+    prefetches: int
+    prefetch_after_replay: int
 
 
 class ExpertOffloadAuditWorker:
@@ -190,8 +202,20 @@ class ExpertOffloadAuditWorker:
         assert manager is not None
         if action == "install":
             assert manager.bindings
-            audit: _ExpertOffloadAudit = {"steps": [], "replays": 0}
+            audit: _ExpertOffloadAudit = {"steps": [], "replays": 0, "prefetches": 0, "prefetch_after_replay": 0}
             runner._expert_offload_test_audit = audit
+            pool = manager.full_pool
+            assert len(pool.buffers) == 2
+            load_buffer = pool._load
+
+            def observed_prefetch(binding, slot, *, stream=None):
+                if stream is not None:
+                    audit["prefetches"] += 1
+                    if audit["replays"]:
+                        audit["prefetch_after_replay"] += 1
+                return load_buffer(binding, slot, stream=stream)
+
+            pool._load = observed_prefetch
             prepare = runner._prepare_inputs_impl
 
             def observed_prepare(scheduler_output, batch_req_state, batch_desc):
@@ -217,9 +241,15 @@ class ExpertOffloadAuditWorker:
         snapshot = {
             "steps": list(audit["steps"]),
             "replays": audit["replays"],
+            "prefetches": audit["prefetches"],
+            "prefetch_after_replay": audit["prefetch_after_replay"],
+            "pool_addresses": [
+                {name: tensor.data_ptr() for name, tensor in buffer.items()} for buffer in manager.full_pool.buffers
+            ],
             "capture_sizes": list(runner.cudagraph_manager.capture_sizes),
             "layer_names": [binding.layer_name for binding in bindings],
             "loaded": all(binding.host_store.prepared for binding in bindings),
+            "policy_steps": {binding.layer_name: binding.lrc.layer_step(0) for binding in bindings},
             "addresses": {
                 binding.layer_name: {name: tensor.data_ptr() for name, tensor in binding.resident.items()}
                 for binding in bindings
@@ -242,7 +272,7 @@ def use_mrv2(monkeypatch):
 def tiny_checkpoint(tmp_path_factory):
     """Write ordinary HF shards with real packed MXFP weights and E8M0 scales."""
     root = tmp_path_factory.mktemp("mxfp4-qwen3-moe")
-    hidden, intermediate, experts, layers, vocab = 256, 256, 8, 2, 256
+    hidden, intermediate, experts, layers, vocab = 256, 256, 8, 3, 256
     config = Qwen3MoeConfig(
         vocab_size=vocab,
         hidden_size=hidden,
@@ -347,12 +377,23 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
     )
     try:
         before = llm.collective_rpc("expert_offload_test_audit", args=("install",))[0]
-        actual = _generate_batches(llm, batches)
+        actual = _generate_batches(llm, batches[:1])
+        replayed = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
+        assert replayed["replays"] > before["replays"]
+        actual += _generate_batches(llm, batches[1:])
         after = llm.collective_rpc("expert_offload_test_audit", args=("snapshot",))[0]
-        assert before["loaded"] and len(before["layer_names"]) == 2
+        assert before["loaded"] and len(before["layer_names"]) == 3
         assert set(before["capture_sizes"]) == {1, 2}
         assert after["addresses"] == before["addresses"]
+        assert len(before["pool_addresses"]) == 2
+        assert before["pool_addresses"][0] != before["pool_addresses"][1]
+        assert after["pool_addresses"] == before["pool_addresses"]
+        assert after["prefetches"] > 0
+        assert after["prefetch_after_replay"] > replayed["prefetch_after_replay"]
         assert after["replays"] > 0
+        assert all(step == 0 for step in before["policy_steps"].values())
+        assert len(after["policy_steps"]) == len(before["layer_names"])
+        assert all(step > 0 for step in after["policy_steps"].values())
         assert any(step["prefill"] for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])
