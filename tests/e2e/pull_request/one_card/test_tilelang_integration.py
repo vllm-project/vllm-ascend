@@ -405,5 +405,6 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
         assert metadata.kda_prefill_has_initial_state.tolist() == [flags[row] for row in active_rows]
 
     assert visited == [2, 2, 3, 2]
+    assert captured_graphs is not None
     assert replays == captured_graphs * 2
     assert len(compilations) == 2
