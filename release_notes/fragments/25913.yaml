@@ -1,0 +1,4 @@
+pr: 25913
+entries:
+  - category: performance
+    text: A3 DCP16 decode can merge sorted sharded indexer candidates faster for eight-row batches with Top-K 2048 and a 768-token interleave.
