@@ -119,5 +119,5 @@ filterwarnings = [
     "ignore:The use of `x.T` on tensors of dimension other than 2 to reverse their shape is deprecated:UserWarning",
     "ignore:max_tokens is deprecated in favor of the max_completion_tokens:DeprecationWarning",
     # slipcover instruments modules after pytest's assert rewriting saw them.
-    "ignore:Module already imported so cannot be rewritten; slipcover:PytestAssertRewriteWarning",
+    "ignore:Module already imported so cannot be rewritten; slipcover:pytest.PytestAssertRewriteWarning",
 ]
