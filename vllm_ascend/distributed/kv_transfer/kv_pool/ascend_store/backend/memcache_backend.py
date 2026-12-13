@@ -625,8 +625,9 @@ class MemcacheBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", keys)
             return None
         assert self.store is not None
+        wire_keys = self._wire_keys(keys)
         try:
-            res = self.store.batch_get_into(self._wire_keys(keys), addrs, sizes, direction)
+            res = self.store.batch_get_into(wire_keys, addrs, sizes, direction)
             failed_codes = [int(value) for value in res if value != 0]
             failed_count = len(failed_codes)
             if failed_count:
@@ -846,8 +847,8 @@ class MemcacheBackend(Backend):
         """
         self.ensure_initialized()
         assert self.store is not None
+        wire_key = self._wire_keys([key])[0]
         try:
-            wire_key = self._wire_keys([key])[0]
             if session_id is not None:
                 res = _call_with_session_placement([session_id], self.store.put_from, wire_key, addr, size, direction)
             else:

@@ -202,3 +202,20 @@ def test_compact_keys_reach_all_store_operations():
     ):
         assert method.call_args.args[0] == [expected]
     assert store.put_from.call_args.args[0] == expected
+
+
+@pytest.mark.parametrize(
+    "method_name,args,store_method_name",
+    [
+        ("batch_get_into_buffers", ([_ordinary_key()], [1], [8]), "batch_get_into"),
+        ("put_from", (_ordinary_key(), 1, 8), "put_from"),
+    ],
+)
+def test_backend_does_not_swallow_fingerprint_collisions(method_name, args, store_method_name):
+    backend = _backend_with_codec()
+    with (
+        patch.object(backend._key_codec, "encode", side_effect=ValueError("fingerprint collision")),
+        pytest.raises(ValueError, match="fingerprint collision"),
+    ):
+        getattr(backend, method_name)(*args)
+    getattr(backend.store, store_method_name).assert_not_called()
