@@ -768,8 +768,8 @@ def enable_custom_op():
     except ImportError as e:
         # A CPU-only environment (CPU UTs, a wheel imported without an NPU
         # present) never has the compiled extension, and that is expected:
-        # report it at info level there instead of warning on every import.
-        npu_available = bool(getattr(torch, "npu", None)) and torch.npu.is_available()
+        # report it at debug level there instead of warning on every import.
+        npu_available = hasattr(torch, "npu") and hasattr(torch.npu, "is_available") and torch.npu.is_available()
         level = logger.warning if npu_available else logger.debug
         # Prefer the extension's rpath for vendor op_api loading. Only fall back
         # to mutating LD_LIBRARY_PATH when the import proves it is still needed.
