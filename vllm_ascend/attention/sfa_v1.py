@@ -1943,8 +1943,11 @@ class AscendSFAImpl(MLAAttentionImpl):
     def _before_indexer(self, attn_metadata: M) -> None:
         """Order parallel attention communication before indexer cache gathers."""
 
-    def _start_o_proj_weight_gather(self) -> None:
-        """Prefetch PCP output weights after the cache-input collectives."""
+    def _prefetch_o_proj_before_attention(self, attn_metadata: M) -> None:
+        """Hook for layouts that defer the prefetch until after the indexer."""
+
+    def _prefetch_o_proj_in_preprocess(self) -> None:
+        """Prefetch PCP output weights during preprocessing."""
         if self._parallel_o_proj is not None:
             self._parallel_o_proj.all_gather_weights()
 
@@ -2087,6 +2090,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         return indexer_metadata
 
+    @staticmethod
+    def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
+        # A short prefill shard can look like decode locally.
+        return attn_metadata.pcp_has_global_prefill or attn_metadata.attn_state not in {
+            AscendAttentionState.DecodeOnly,
+            AscendAttentionState.SpecDecoding,
+        }
+
     def forward(
         self,
         layer_name,
@@ -2098,16 +2109,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        # A short prefill shard can look like decode locally. Preserve the
-        # global prefill decision so every PCP rank selects the same mode.
-        has_prefill = attn_metadata is not None and (
-            attn_metadata.pcp_has_global_prefill
-            or attn_metadata.attn_state
-            not in {
-                AscendAttentionState.DecodeOnly,
-                AscendAttentionState.SpecDecoding,
-            }
-        )
+        has_prefill = attn_metadata is not None and self._has_pcp_prefill_for_o_proj(attn_metadata)
         needs_global_metadata = attn_metadata is not None and (has_prefill or self.is_pcp_decode_sharded)
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
@@ -2185,7 +2187,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             gate_hidden_states = hidden_states
 
         if self.preprocess_type == PreprocessType.PROLOG_V3:
-            self._start_o_proj_weight_gather()
+            self._prefetch_o_proj_in_preprocess()
             # Keep the raw hidden states for the indexer's k path: the fused
             # preprocess below returns new tensors and does not modify this
             # one in place.
@@ -2250,7 +2252,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
-            self._start_o_proj_weight_gather()
+            self._prefetch_o_proj_in_preprocess()
             ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
             if callable(kv_outputs):
                 kv_outputs = kv_outputs()
@@ -2313,6 +2315,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # reuse cached top-k indices and have no indexer, so the indexer's
         # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
+            self._prefetch_o_proj_before_attention(attn_metadata)
             if has_local_query:
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,

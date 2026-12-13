@@ -686,6 +686,7 @@ class AscendConfig:
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
+            "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "mix_placement": false,
@@ -821,6 +822,7 @@ class AscendConfig:
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
+    force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -918,6 +920,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
+            raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
@@ -996,13 +1000,24 @@ class AscendConfig:
                 logger.error(message)
                 raise ValueError(message)
             engram_config.dp_shared_memory = True
+        if self.force_eplb_peak_to_mean > 1.0:
+            parallel_config = vc.parallel_config
+            if not parallel_config.enable_expert_parallel or not (vc.model_config and vc.model_config.is_moe):
+                raise ValueError("force_eplb_peak_to_mean > 1 requires expert parallelism and a MoE model")
+            if (
+                parallel_config.enable_eplb
+                or parallel_config.expert_placement_strategy != "linear"
+                or self.mix_placement
+            ):
+                raise ValueError(
+                    "force_eplb_peak_to_mean > 1 requires linear expert placement without EPLB or mix_placement"
+                )
         if self.enable_force_eplb:
             logger.warning(
-                "enable_force_eplb is enabled: it forces a deterministic round-robin "
-                "expert routing that replaces the real MoE router output. The model "
-                "results and accuracy are therefore invalid. This is an analysis-only "
-                "switch for measuring the EPLB performance ceiling and must not be "
-                "used in production."
+                "enable_force_eplb replaces the real MoE router output with synthetic routing "
+                "at target rank peak-to-mean ratio %g. Model outputs are invalid for accuracy evaluation. "
+                "This profiling mode must not be used in production.",
+                self.force_eplb_peak_to_mean,
             )
         self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
@@ -1341,7 +1356,7 @@ class AscendConfig:
         The shared expert is fused into the routed MegaMoe operator. The
         capability ``CANN_MEGAMOE_SHARED_EXPERT_FUSION`` states that the platform
         can run it; the payload family follows the machine's routed MegaMoe
-        contract (A5 MXFP, A3 arch22 INT8). Both assume the shared expert and the
+        contract (A5 MXFP, arch22 (A2/A3) INT8). Both assume the shared expert and the
         routed experts share the residual width. Latent-MoE models (e.g. Kimi K3)
         project the residual stream before the routed FFN and expose
         ``routed_expert_hidden_size``; the shared expert cannot be fused in that
@@ -1355,7 +1370,7 @@ class AscendConfig:
         if not hardware_profile.supports(HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION):
             raise NotImplementedError(
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) is only supported on "
-                "A5 (MXFP) or A3 (INT8); the current hardware profile does not support it. "
+                "A5 (MXFP) or A2/A3 (arch22 INT8); the current hardware profile does not support it. "
                 "Set additional_config.enable_fused_mc2 to 0, 1, or 2."
             )
 

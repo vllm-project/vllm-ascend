@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 import torch
+from typing_extensions import override
 from vllm.config import ModelConfig, VllmConfig
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
@@ -62,22 +63,70 @@ def _contiguous_page_ranges(
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    def _check_p_dcp_d_hisparse_constraint(
+        self,
+        remote_metadata: MooncakeTransferMetadataGroups,
+        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
+    ) -> None:
+        """Ensure local kernel block size == remote kernel block size == Host Source page size."""
+        for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
+            pp_metadata: MooncakePPTransferMetadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
+            for local_index, remote_index in layer_pairs:
+                kv_cache_group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
+                if not kv_cache_group.host_resident:
+                    continue
+                local_scale: int = self.block_size_scales[local_index][0]
+                if local_scale != 1:
+                    raise ValueError(
+                        "HiSparse DCP Pull requires local kernel block size == Host Source page size "
+                        f"(local_scale must be 1, got {local_scale})"
+                    )
+                host_source_page_size: int = self.kv_cache_specs[self.spec_indices[local_index]].block_size
+                remote_layer_block_size: int = pp_metadata.layer_block_sizes[remote_index]
+                remote_scale: int = pp_metadata.block_size_scales[remote_index][0]
+                # check remote_layer_block_size // remote_scale == host_source_page_size
+                if remote_scale <= 0 or remote_layer_block_size != host_source_page_size * remote_scale:
+                    raise ValueError(
+                        "HiSparse DCP Pull requires remote kernel block size "
+                        "(remote_layer_block_size / remote_scale) == Host Source page size "
+                        f"(remote_layer_block_size={remote_layer_block_size}, remote_scale={remote_scale}, "
+                        f"host_source_page_size={host_source_page_size})"
+                    )
+
+    @override
+    def _build_remote_transfer_layout(
+        self,
+        remote_metadata: MooncakeTransferMetadataGroups,
+    ) -> tuple[
+        dict[int, dict[tuple[int, int], list[list[int]]]],
+        dict[int, list[tuple[int, int]]],
+    ]:
+        if self.pcp_size != 1:
+            raise ValueError("HiSparse Pull requires D PCP=1")
+        if remote_metadata.dcp_size > 1 and self.dcp_size != 1:
+            raise ValueError("HiSparse Pull from a DCP producer requires D DCP=1")
+
+        layout = super()._build_remote_transfer_layout(remote_metadata)
+        if remote_metadata.dcp_size > 1:
+            _, layer_pairs_by_pp_rank = layout
+            self._check_p_dcp_d_hisparse_constraint(remote_metadata, layer_pairs_by_pp_rank)
+        return layout
+
+    @override
     def _append_spec_transfer_addresses(
         self,
-        spec_index,
-        remote_pcp_rank,
-        remote_tp_rank,
-        remote_pcp_size,
-        remote_tp_size,
-        remote_dcp_size,
-        transfer_entries_by_layer,
-        remote_metadata,
-        src_list,
-        dst_list,
-        length_list,
+        spec_index: int,
+        remote_pcp_rank: int,
+        remote_tp_rank: int,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        remote_metadata: MooncakePPTransferMetadata,
+        src_list: list[npt.NDArray[np.uint64]],
+        dst_list: list[npt.NDArray[np.uint64]],
+        length_list: list[npt.NDArray[np.uint64]],
     ) -> Callable[[], None] | None:
-        if self.pcp_size != 1 or remote_dcp_size != 1:
-            raise ValueError("HiSparse Pull requires D PCP=1 and P DCP=1")
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -125,7 +174,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         local_index,
         remote_index,
         remote_bases,
-        remote_metadata,
+        remote_metadata: "MooncakePPTransferMetadata",
         entries,
         *,
         local_chunks,
@@ -213,7 +262,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 tokens, row_bytes - first_component_bytes
             )
 
-    def _host_pull_components(self, spec, local_index, remote_index, bases, remote_metadata):
+    def _host_pull_components(
+        self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
+    ):
         """Describe P's MLA components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")

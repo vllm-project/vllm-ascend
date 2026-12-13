@@ -4,9 +4,9 @@
 
 import ast
 import builtins
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import NamedTuple
 from unittest.mock import Mock
 
 import pytest
@@ -15,14 +15,15 @@ import torch
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def load_methods(path, owner, names, namespace):
+def load_methods(path, owner, names, namespace, *, extra_classes=()):
     tree = ast.parse((ROOT / path).read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner)
+    declarations = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in extra_classes]
     methods = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     for method in methods:
         method.decorator_list = []
     future = ast.parse("from __future__ import annotations").body
-    exec(compile(ast.Module(body=[*future, *methods], type_ignores=[]), path, "exec"), namespace)
+    exec(compile(ast.Module(body=[*future, *declarations, *methods], type_ignores=[]), path, "exec"), namespace)
     return namespace
 
 
@@ -30,12 +31,6 @@ def load_methods(path, owner, names, namespace):
 @pytest.mark.parametrize("pcp,dcp", [(1, 2), (2, 2), (2, 4)])
 @pytest.mark.parametrize("tokens,rope_dim", [(0, 0), (1, 0), (3, 4)])
 def test_query_gather_keeps_physical_pcp_shards_and_waits(supported, pcp, dcp, tokens, rope_dim):
-    class Context(NamedTuple):
-        gathered: torch.Tensor
-        handle: object
-        restore_perm: tuple
-        split_sizes: tuple
-
     events = []
     group, tp_group = object(), object()
 
@@ -58,13 +53,15 @@ def test_query_gather_keeps_physical_pcp_shards_and_waits(supported, pcp, dcp, t
         ("_start_dcp_query_gather", "_finish_dcp_packed_gather", "_finish_dcp_gather"),
         {
             "torch": torch,
-            "DCPGatherContext": Context,
+            "dataclass": dataclass,
+            "__name__": __name__,
             "supports_triton": lambda: supported,
             "get_pcp_group": lambda: SimpleNamespace(world_size=pcp),
             "get_tp_group": lambda: tp_group,
             "all_gather_async": gather,
             "__builtins__": {**vars(builtins), "__import__": guarded_import},
         },
+        extra_classes=("DCPGatherContext",),
     )
     state = SimpleNamespace(dcp_group=group, dcp_size=dcp)
     q = torch.arange(tokens * 2 * 8, dtype=torch.float32).reshape(tokens, 2, 8)
@@ -75,6 +72,7 @@ def test_query_gather_keeps_physical_pcp_shards_and_waits(supported, pcp, dcp, t
     actual = namespace["_finish_dcp_gather"](cls, context)
     torch.testing.assert_close(actual[0], torch.cat([q] * (dcp // pcp), dim=1))
     torch.testing.assert_close(actual[1], torch.cat([rope] * (dcp // pcp), dim=1))
+    context.wait()
     assert events == ([] if pcp == dcp else ["gather", "wait"])
     assert prep.call_count == int(supported)
 

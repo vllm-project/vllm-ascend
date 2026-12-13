@@ -24,7 +24,6 @@ from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.network_utils import get_ip, get_open_port, join_host_port
 
-from vllm_ascend.ops.fused_moe.routed_experts import _empty_like_preserving_npu_format
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
 
@@ -132,6 +131,12 @@ def _allocate_receive_buffer(layer_views: Sequence[Any]) -> list[Any]:
     bare ``empty_like`` silently converts internal formats to ND. The layout
     check below turns a silent mismatch into an error at registration.
     """
+    # Lazy import: importing eplb_state must not load the ops package
+    # (see test_eplb_imports_in_fresh_process).
+    from vllm_ascend.ops.fused_moe.routed_experts import (
+        _empty_like_preserving_npu_format,
+    )
+
     buffer = [
         _empty_like_preserving_npu_format(view) if hasattr(view, "data_ptr") else torch.empty_like(view)
         for view in layer_views
