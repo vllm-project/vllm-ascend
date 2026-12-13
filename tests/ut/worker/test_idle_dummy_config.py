@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 from vllm.config import VllmConfig, get_current_vllm_config, set_current_vllm_config
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -20,11 +21,14 @@ def test_idle_dummy_batch_scopes_and_restores_config(fails):
         assert num_tokens == 2
         # The idle dummy forward keeps the EPLB record gate alive so the
         # tokens its experts execute for the busy ranks reach the window.
-        assert kwargs == {
+        expected = {
             "uniform_decode": True,
             "skip_gdn_state_update": True,
             "keep_eplb_recording": True,
         }
+        if not vllm_version_is("0.34.0"):
+            expected["allow_skip_drafts"] = True
+        assert kwargs == expected
         if fails:
             raise RuntimeError("dummy failed")
 

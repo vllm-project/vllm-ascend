@@ -40,20 +40,20 @@ CATLASS_DEVICE T Max(T a, T b) {
 namespace Catlass::Gemm::Block {
 
 struct GDNFwdHOffsets {
-    uint64_t hSrcOffset;
-    uint64_t hDstOffset;
-    uint64_t uvOffset;
-    uint64_t wkOffset;
-    uint64_t wOffset;
-    uint64_t gOffset;
-    uint64_t gkOffset;
+    uint32_t hSrcOffset;
+    uint32_t hDstOffset;
+    uint32_t uvOffset;
+    uint32_t wkOffset;
+    uint32_t wOffset;
+    uint32_t gOffset;
+    uint32_t gkOffset;
     uint32_t hWorkOffset;
     uint32_t vWorkOffset;
     uint32_t kDecayWorkOffset;
     uint32_t vBlockOffset;
     uint32_t vBlockDim;
-    uint64_t initialStateOffset;
-    uint64_t finalStateOffset;
+    uint32_t initialStateOffset;
+    uint32_t finalStateOffset;
     bool isInitialState;
     bool isFinalState;
     uint32_t blockTokens;
@@ -237,31 +237,18 @@ struct BlockSchedulerGdnFwdH {
         offset.isFinalState = stream.chunkIdx == (stream.batchChunks - 1);
         uint32_t vBlockOffset = 0;
         uint32_t vBlockDim = vBlockSize;
-        uint64_t vSeqBase = static_cast<uint64_t>(stream.shapeBatchIdx) * vNumHead * totalTokens
-            + static_cast<uint64_t>(stream.vHeadIdx) * totalTokens
-            + stream.tokenOffset
-            + static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
-        uint64_t kSeqBase = static_cast<uint64_t>(stream.shapeBatchIdx) * kNumHead * totalTokens
-            + static_cast<uint64_t>(stream.kHeadIdx) * totalTokens
-            + stream.tokenOffset
-            + static_cast<uint64_t>(stream.chunkIdx) * chunkSize;
-        offset.initialStateOffset = (static_cast<uint64_t>(stream.batchIdx) * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
-        offset.finalStateOffset = (static_cast<uint64_t>(stream.batchIdx) * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
-        offset.hSrcOffset = (
-            static_cast<uint64_t>(stream.shapeBatchIdx) * vNumHead * totalChunks
-            + static_cast<uint64_t>(stream.vHeadIdx) * totalChunks
-            + stream.chunkOffset
-            + stream.chunkIdx
-        ) * kHeadDim * vHeadDim + vBlockOffset;
-        offset.hDstOffset = offset.hSrcOffset + static_cast<uint64_t>(kHeadDim) * vHeadDim;
+        offset.initialStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
+        offset.finalStateOffset = (stream.batchIdx * vNumHead + stream.vHeadIdx) * kHeadDim * vHeadDim + vBlockOffset;
+        offset.hSrcOffset = (stream.shapeBatchIdx * vNumHead * totalChunks + stream.vHeadIdx * totalChunks + stream.chunkOffset + stream.chunkIdx) * kHeadDim * vHeadDim + vBlockOffset;
+        offset.hDstOffset = offset.hSrcOffset + kHeadDim * vHeadDim;
         if (storeFinalState && offset.isFinalState) {
             offset.hDstOffset = offset.hSrcOffset;
         }
-        offset.uvOffset = vSeqBase * vHeadDim + vBlockOffset;
-        offset.wkOffset = kSeqBase * kHeadDim;
-        offset.wOffset = vSeqBase * kHeadDim;
-        offset.gOffset = vSeqBase;
-        offset.gkOffset = vSeqBase * kHeadDim;
+        offset.uvOffset = (stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * vHeadDim + vBlockOffset;
+        offset.wkOffset = (stream.shapeBatchIdx * kNumHead * totalTokens + stream.kHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * kHeadDim;
+        offset.wOffset = (stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * kHeadDim;
+        offset.gOffset = stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize;
+        offset.gkOffset = (stream.shapeBatchIdx * vNumHead * totalTokens + stream.vHeadIdx * totalTokens + stream.tokenOffset + stream.chunkIdx * chunkSize) * kHeadDim;
         offset.hWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * kHeadDim * vBlockSize;
         offset.vWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * vBlockSize;
         offset.kDecayWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + streamId) * chunkSize * kHeadDim;

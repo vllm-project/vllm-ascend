@@ -109,9 +109,6 @@ def chunk_fwd_kernel_o(
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0, 1))
 
 
-# NOTE: Legacy Triton GDN output kernel. Currently unreachable in end-to-end
-# execution because chunk.py unconditionally calls torch.ops._C_ascend.chunk_fwd_o_vllm
-# (replaced in #9018 / renamed in #17540). Kept only for unit-test compatibility.
 def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,

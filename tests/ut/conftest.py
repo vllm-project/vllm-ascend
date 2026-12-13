@@ -53,6 +53,8 @@ if not _npu_available:
     torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight)  # type: ignore[attr-defined]
     torch_npu.npu_top_k_top_p = MagicMock()  # type: ignore[attr-defined]
+    # Plain tensors report ACL_FORMAT_FRACTAL_ND.
+    torch_npu.get_npu_format = MagicMock(return_value=2)  # type: ignore[attr-defined]
     torch_npu._C = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C._NPUTaskGroupHandle = MagicMock
     # Note: Assign missing attributes with values from real scenarios
@@ -137,6 +139,14 @@ if not _npu_available:
         torch.utils.rename_privateuse1_backend("npu")
     except RuntimeError:
         pass
+
+    # Renaming the privateuse1 backend makes torch.accelerator resolve the
+    # accelerator to npu even though this torch is not linked against NPU.
+    # On a CPU runner with no accelerator that is the semantically correct
+    # answer anyway, and it keeps torch.compile (Dynamo's SymbolicStreamState
+    # queries torch.accelerator.current_stream() at trace start) from raising
+    # "PyTorch is not linked with support for npu devices".
+    torch.accelerator.is_available = lambda: False
 
     class _NpuStreamStub:
         """Minimal stream stub so record_event / wait_* work in CPU UTs."""

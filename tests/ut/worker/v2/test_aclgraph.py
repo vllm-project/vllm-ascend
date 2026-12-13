@@ -8,9 +8,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.compilation import breakable_cudagraph
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
+from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
@@ -77,6 +79,35 @@ def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode
     )
     CudaGraphManager._init_candidates(manager)
     self.__dict__.update(vars(manager))
+
+
+def test_breakable_optimizes_each_graph_segment_once():
+    class Graph(MagicMock):
+        def replay(self):
+            raise AssertionError("Optimization must not replay the graph")
+
+    graphs = [Graph(), Graph(), Graph()]
+    with (
+        patch.object(torch.cuda, "CUDAGraph", side_effect=graphs),
+        breakable_cudagraph.BreakableCUDAGraphCapture() as capture,
+    ):
+        capture.add_eager(lambda: None)
+        capture.add_eager(lambda: None)
+
+    entry = SimpleNamespace(capture=capture)
+    config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=True))
+    ctx = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+    wrapper = object.__new__(breakable_aclgraph.BreakableACLGraphWrapper)
+    with (
+        patch.object(breakable_aclgraph, "get_ascend_config", return_value=config),
+        patch.object(breakable_aclgraph, "get_forward_context", return_value=ctx),
+        patch.object(breakable_cudagraph.BreakableCUDAGraphWrapper, "_capture"),
+    ):
+        wrapper._capture(entry, (), {})
+
+    assert entry.capture is capture
+    for graph in graphs:
+        graph.super_kernel_optimize.assert_called_once_with()
 
 
 @pytest.mark.parametrize("query_len", [2, 1])

@@ -11,9 +11,9 @@
 - **Packing**: the indexer selects 2048 tokens in groups of four. A compact row therefore contains 512 complete-group IDs followed by three residual-token slots. `pack_qsa_group_indices_npu` writes the complete groups and reconstructs up to three visible residual tokens. `-1` denotes an invalid lane.
 - **Standard GBSA preparation** uses `prepare_qsa_gbsa_inputs` to compact valid complete-group IDs in selection order and replicate them per KV head. GBSA metadata generation and attention execution use `residual_block_mode=1` to include the residual tail implicitly.
 - **MTP selection reuse**: when `skip_topk=True`, the compact buffer supplies the complete-group IDs and residual-token positions saved at draft step 0. Standard GBSA preparation derives the effective visible length from these saved tail slots. The caller reuses the same compact buffer while query positions and sequence lengths advance.
-- **Shared Union preparation**: `AscendQSAMetadataBuilder.prepare_step_metadata()` computes per-query visible lengths and prepares request boundaries, row maps and block tables once per step for layers that share the same metadata. The worker invokes it after all cache metadata has been built.
-- **Multi-request batching**: Union Prefill requests with contiguous query rows can share one GBSA call. Each request forms its own groups of up to eight query rows. Unused lanes in the row map are set to `-1`.
-- **Per-layer Union preparation**: the AscendC operator `QsaUnionInputs` uses the layer's compact indices, shared visible lengths and row map to produce Union indices, block counts and the exact mask for GBSA.
+- **Shared Union preparation.** After the worker builds the cache metadata, `AscendQSAMetadataBuilder.prepare_step_metadata()` prepares the query boundaries, KV lengths, block tables, and candidate scan counts once per Union batch. QSA layers reuse these values for the current step.
+- **Multi-request batching.** Prefill requests with contiguous query rows can share one GBSA call. Groups contain up to eight query rows and stay within a single request.
+- **Per-layer Union preparation.** Each QSA layer passes its candidate block IDs, the shared scan counts, and the Q/KV lengths to CANN `union_sparse_gen`. CANN returns the Union block IDs, block counts, and exact causal mask, including the visible tokens in a partial tail block.
 
 ## Parameters
 

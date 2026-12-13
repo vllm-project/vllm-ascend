@@ -1007,6 +1007,9 @@ def _extract_layer_indices(layer_names: Iterable[str]) -> frozenset[int]:
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
     _first_consumer_slot: bool = False
     _own_layer_names: frozenset[str] = frozenset()
+    _packed_slot_pointer_record: (
+        tuple[tuple[tuple[int, ...], ...], torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None
+    ) = None
 
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
@@ -1393,7 +1396,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 active_slots = common.slot_mapping[: req.num_input_tokens]
                 if self._uses_a5_packed_cache and active_slots.device.type == "npu":
                     assert self._device_backend is not None
-                    prepared_slots, prepared_flat_slots = self._device_backend.build_packed_cache_slot_mapping(
+                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
+                    packed_slot_groups = kwargs.get("packed_slot_groups")
+                    launch = self._device_backend.build_packed_cache_slot_mapping
+                    args = (
                         active_slots,
                         req.positions,
                         common.query_start_loc,
@@ -1402,9 +1409,26 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.num_actual_tokens,
                         req.storage_block_size,
                         req.compress_ratio if compressed else 1,
-                        skip_update=kwargs.get("skip_ring_state_update", False),
-                        coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
-                        flat_output=self._flat_slot_mapping[: req.num_input_tokens],
+                    )
+                    skip_update = kwargs.get("skip_ring_state_update", False)
+                    if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
+                        from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
+                            PackedCacheSlotMapping,
+                            build_packed_cache_slot_mapping,
+                        )
+
+                        if launch is build_packed_cache_slot_mapping:
+                            packed_slot_groups.append(
+                                (self, PackedCacheSlotMapping(*args, skip_update, prepared_slots, prepared_flat_slots))
+                            )
+                            self.common_v41_metadata[slot_key] = req.slot_mapping = prepared_slots
+                            self.common_v41_metadata[flat_slot_key] = req.flat_slot_mapping = prepared_flat_slots
+                            return
+                    prepared_slots, prepared_flat_slots = launch(
+                        *args,
+                        skip_update=skip_update,
+                        coordinates_output=prepared_slots,
+                        flat_output=prepared_flat_slots,
                     )
                 else:
                     prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
