@@ -28,8 +28,8 @@ The model dispatcher checks dense/aligned input storage. Invalid logical IDs mus
 
 ## Test Cases
 
-Shared and per-request tables, strided request rows, payload/RoPE/scale fields and successive cache updates; bit-exact CPU indexing reference. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
+One row-strided per-request table with cross-page positions. Complete 656-byte C8 rows match exact CPU indexing and the input cache is unchanged. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_gather_paged_field.py::test_paged_fields_match_exact_bytes_across_updates
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_gather_paged_field.py::test_paged_fields_match_exact_bytes
 ```

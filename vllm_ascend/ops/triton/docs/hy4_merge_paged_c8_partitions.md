@@ -28,8 +28,8 @@ Complete partition pairs, nonzero head count and power-of-two value width; QSFA 
 
 ## Test Cases
 
-FP16/BF16/FP32, empty/NaN statistics, exact-zero empty output and a once-only sink; real QSFA integration additionally compares against dense CPU attention. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
+One BF16 B3/Q6 case combining valid, inactive and empty/NaN partition statistics with a once-only sink, compared against independent CPU softmax. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_merge_paged_c8_partitions.py::test_partition_merge_ignores_empty_statistics
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_merge_paged_c8_partitions.py::test_partition_merge_matches_stable_softmax
 ```

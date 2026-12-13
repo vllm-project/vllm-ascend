@@ -27,7 +27,7 @@ B>0, 0<Q<=block_size, K>Q, positive alignment and at least one page column. Cand
 
 ## Test Cases
 
-Small and 2080-column strided tables, causal local rows and exact page/slot/length references. Packed-C8 integration requires the native A5 target mirror/writer. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
+One B3/Q6 case with a 2080-column strided table; causal local rows and exact page/slot/length references. This case launches both the metadata and bounded table-copy kernels. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_prepare_paged_c8_metadata.py::test_paged_c8_metadata_matches_reference

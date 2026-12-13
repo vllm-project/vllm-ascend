@@ -27,7 +27,7 @@ Query width must fit in the candidate width. Shared history requires the callerâ
 
 ## Test Cases
 
-B1/B8/B16/B32, Q6, 1024 history positions, empty requests and both sharing modes; exact bytes, indices, lengths and masks. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
+One B32/Q6 case with 1024 history positions, empty requests and shared history; exact bytes, indices, lengths and masks. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_compact_c8_rows.py::test_draft_c8_compaction_stable_order

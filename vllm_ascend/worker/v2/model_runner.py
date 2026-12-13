@@ -41,7 +41,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-from vllm.v1.worker.dp_utils import skip_dp_coordination
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination, skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
@@ -156,6 +156,7 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import get_dp_draft_participant
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -959,9 +960,14 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
-            self.vllm_config
+        draft_participant = get_dp_draft_participant(self.speculator)
+        skip_dp_metadata_sync = (
+            should_skip_allreduce_across_dp_group(self.vllm_config)
+            and not requires_lmhead_dp_sync(self.vllm_config)
+            and draft_participant is None
         )
+        if draft_participant is not None:
+            draft_participant._coordinated_draft_dp_sync = None
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
@@ -978,6 +984,12 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                if (
+                    draft_participant is not None
+                    and not should_skip_dp_coordination()
+                    and self.execute_model_state is not None
+                ):
+                    draft_participant._coordinated_draft_dp_sync = self.execute_model_state.dp_sync_state
                 forward_failed = False
             finally:
                 finish_execution = getattr(self.model_state, "finish_execution", None)

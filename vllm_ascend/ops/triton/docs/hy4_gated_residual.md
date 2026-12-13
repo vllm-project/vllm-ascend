@@ -26,7 +26,7 @@ The model supplies matching feature/gate widths and dtypes. Inputs are read-only
 
 ## Test Cases
 
-The shared norm-fusion table also compares this operation exactly against separately rounded CPU multiplication/addition. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
+One BF16 B32/Q6 case with strided inputs, compared exactly against separately rounded CPU multiplication/addition. The canonical numerical test runs on an A5 NPU. CPU unit tests retain essential host behavior; they do not emulate the kernel. No full-model accuracy or performance result is inferred from these tests.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_gated_residual.py::test_gated_residual_preserves_rounding_and_inputs
