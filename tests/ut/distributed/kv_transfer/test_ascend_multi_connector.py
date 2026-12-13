@@ -589,6 +589,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
         offloading_scheduler._req_status = {
             request.request_id: SimpleNamespace(
                 num_locally_computed_tokens=0,
+                load_sources={},
                 make_req_context=lambda: ReqContext(req_id=request.request_id),
             )
         }
