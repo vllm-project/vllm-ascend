@@ -396,7 +396,7 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(
     state.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         num_speculative_tokens=0,
-        num_spec_tokens_for_verification=0,
+        num_scheduled_spec_tokens=0,
     )
     # Since vLLM 0.31 (#58149), max_model_len is exposed as a read-only property backed by
     # model_config.
