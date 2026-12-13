@@ -8,6 +8,7 @@ and `npugraph_ex_compile` so they run without an NPU.
 
 import sys
 import types
+from typing import Any
 
 import pytest
 import regex
@@ -95,7 +96,7 @@ class _Sentinel:
 
 @pytest.fixture
 def fake_npugraph(monkeypatch):
-    state = {"replay": 0, "recompile": []}
+    state: dict[str, Any] = {"replay": 0, "recompile": []}
     mod = types.ModuleType("npugraph_ex.npu_fx_compiler")
 
     class _CompiledFxArtifacts:
@@ -110,10 +111,10 @@ def fake_npugraph(monkeypatch):
             state["replay"] += 1
             return _Sentinel(artifacts.py_code)
 
-    mod._CompiledFxArtifacts = _CompiledFxArtifacts
-    mod._CompiledFxGraph = _CompiledFxGraph
+    mod.__dict__["_CompiledFxArtifacts"] = _CompiledFxArtifacts
+    mod.__dict__["_CompiledFxGraph"] = _CompiledFxGraph
     parent = sys.modules.get("npugraph_ex") or types.ModuleType("npugraph_ex")
-    parent.npu_fx_compiler = mod
+    parent.__dict__["npu_fx_compiler"] = mod
     monkeypatch.setitem(sys.modules, "npugraph_ex", parent)
     monkeypatch.setitem(sys.modules, "npugraph_ex.npu_fx_compiler", mod)
     return state

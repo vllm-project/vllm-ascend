@@ -262,7 +262,7 @@ def _cached_kernel_arity(source: str) -> int | None:
             return None
         vararg = params.vararg.arg
         found: set[int] = set()
-        stack = list(fn.body)
+        stack: list[ast.AST] = list(fn.body)
         while stack:
             node = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
