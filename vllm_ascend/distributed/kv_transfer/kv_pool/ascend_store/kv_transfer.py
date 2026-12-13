@@ -737,6 +737,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         boundary_values = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
+            # Only the PP stages owning this global group have buffers for it.
+            # Use the same projection as the whole-block store loop below.
+            if not self.token_database.project_group_ids([group]):
+                continue
             if block <= 0 or boundary <= 0 or boundary % self.token_database.hash_block_size:
                 raise ValueError("Invalid Core boundary-state handoff")
             index = boundary // self.token_database.hash_block_size - 1
