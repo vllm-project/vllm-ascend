@@ -61,6 +61,9 @@ from vllm_ascend.models.deepseek_v4.indexer import (
     IndexerOverlapPlan,
 )
 from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
+from vllm_ascend.ops.triton.dspark_swa_indices import (
+    build_dspark_swa_slot_indices_triton as real_build_dspark_swa_slot_indices_triton,
+)
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
@@ -435,6 +438,36 @@ def test_draft_swa_metadata_rejects_rows_above_buffer_capacity():
             torch.ones((1, 2), dtype=torch.int32),
             torch.tensor([0, 17], dtype=torch.int32),
         )
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_cpu_builder_reaches_dspark_triton_wrapper_and_raises(deferred: bool):
+    # Keeps the launcher real, unlike the module-level autouse fixture: a CPU
+    # builder with an eligible shape must fail loudly in the wrapper (#21270).
+    builder = _make_builder(1, num_speculative_tokens=3)
+    if deferred:
+        builder.enable_dspark_device_metadata(max_num_tokens=16)
+
+    with (
+        patch(
+            "vllm_ascend.attention.dsa_v1.build_dspark_swa_slot_indices_triton",
+            real_build_dspark_swa_slot_indices_triton,
+        ),
+        # The real predicate answers False wherever HAS_TRITON is False.
+        patch("vllm_ascend.attention.dsa_v1.dspark_swa_indices_supported", return_value=True) as supported,
+        pytest.raises(ValueError, match="requires an accelerator device"),
+    ):
+        _build_draft_req_metadata(
+            builder,
+            torch.tensor([10, 14], dtype=torch.int32),
+            torch.tensor([[2, 3], [5, 6]], dtype=torch.int32),
+            torch.tensor([0, 3, 6], dtype=torch.int32),
+        )
+        for task in builder.take_device_metadata_tasks():
+            task.run()
+
+    supported.assert_called_once()
+    assert builder.take_device_metadata_tasks() == ()
 
 
 @pytest.mark.parametrize(
