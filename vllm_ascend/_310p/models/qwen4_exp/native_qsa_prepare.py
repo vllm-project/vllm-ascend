@@ -40,7 +40,7 @@ def native_slots(inputs, ratio, ring_width):
         start = pos - (ratio - 1)
         base = raw_page * ring_width
         offsets = torch.arange(ratio - 1, device=pos.device)
-        history = base + (start + offsets) % ring_width
+        history = (base[:, None] + (start[:, None] + offsets) % ring_width).flatten()
         if ratio == 4:
             # Logical positions are nonnegative. The history start can be negative.
             index = torch.bitwise_right_shift(pos.to(torch.int32), 2).long()
@@ -48,6 +48,10 @@ def native_slots(inputs, ratio, ring_width):
         else:
             index = pos // ratio
             complete = (pos + 1) % ratio == 0
-        slot = group_rows.index_select(0, index.clamp_max(group_rows.numel() - 1))
-        schedule[key] = start, history, complete.view(1, 1, 1), slot, base + pos % ring_width
+        width = group_rows.numel() // pos.numel()
+        index = index.clamp_max(width - 1)
+        if pos.numel() > 1:
+            index = index + torch.arange(pos.numel(), device=pos.device) * width
+        slot = group_rows.index_select(0, index)
+        schedule[key] = start, history, complete.view(-1, 1, 1), slot, base + pos % ring_width
     return schedule[key]

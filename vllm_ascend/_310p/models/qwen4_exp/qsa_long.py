@@ -196,6 +196,46 @@ def sparse_paged_qsa(
 
 def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget):
     """Single-query decode with fixed cache gathers and a device-side sparse mask."""
+    if isinstance(inputs[0], tuple):
+        if len(inputs[0]) == 6:
+            # Both 310P Metadata operators accept up to 32 independent requests.
+            for start in range(0, len(inputs), 32):
+                span = slice(start, start + 32)
+                chunk = inputs[span]
+                schedule = chunk[0][-1]
+                if "maps" not in schedule:
+                    schedule["maps"] = tuple(torch.cat(parts) for parts in zip(*(row[:5] for row in chunk)))
+                graph_sparse_paged_qsa(
+                    indexer,
+                    hidden[span],
+                    positions[..., span].contiguous(),
+                    query[span],
+                    key[span],
+                    value[span],
+                    cache,
+                    output[span],
+                    (*schedule["maps"], schedule),
+                    scale,
+                    budget,
+                )
+            return
+        # Unroll at capture. Each request owns its physical maps and per-layer schedule.
+        for row, buffers in enumerate(inputs):
+            span = slice(row, row + 1)
+            graph_sparse_paged_qsa(
+                indexer,
+                hidden[span],
+                positions[..., span].contiguous(),
+                query[span],
+                key[span],
+                value[span],
+                cache,
+                output[span],
+                buffers,
+                scale,
+                budget,
+            )
+        return
     pos, raw_page, main_slot, kv_rows, group_rows = inputs[:5]
     ratio = indexer.compress_ratio
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
@@ -215,14 +255,16 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
         offsets = torch.arange(ratio - 1, device=pos.device)
         history_slots = raw_page * ring_width + (group_start + offsets) % ring_width
     history = raw.index_select(0, history_slots)
-    pooled = torch.cat((history, token_key), dim=0).float().mean(0, keepdim=True).to(token_key.dtype)
+    batch = pos.numel()
+    history = history.view(batch, ratio - 1, *token_key.shape[1:])
+    pooled = torch.cat((history, token_key[:, None]), dim=1).float().mean(1).to(token_key.dtype)
     rope_cache = indexer.raw_key_cache.rope_position_cache
-    position_row = positions.reshape(1, 1).expand(1, 3) if positions.ndim == 1 else positions.T
+    position_row = positions.reshape(-1, 1).expand(-1, 3) if positions.ndim == 1 else positions.T
     if rope_cache is None:
         anchor = group_start[:, None].clamp_min(0)
     else:
         rope_cache = _page_major_index_cache(rope_cache).flatten(0, 1)
-        anchor = rope_cache.index_select(0, history_slots[:1]).squeeze(1)
+        anchor = rope_cache.index_select(0, history_slots[:: ratio - 1].contiguous()).squeeze(1)
     if len(inputs) == 6:
         with rope_schedule(inputs[-1]):
             compressed_key = indexer.normalize_compressed_keys(pooled, anchor)

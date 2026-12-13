@@ -17,15 +17,15 @@ class NativeDecodeSchedule:
     sparse_shape: torch.Tensor
 
     @classmethod
-    def allocate(cls, n_q_heads, n_kv_heads, max_seq_len, device):
+    def allocate(cls, n_q_heads, n_kv_heads, max_seq_len, device, batch_size=1):
         return cls(
             n_q_heads,
             n_kv_heads,
             max_seq_len,
-            torch.arange(2, dtype=torch.int64, device=device),
-            torch.arange(2, dtype=torch.int32, device=device),
-            torch.full((1, 4), 181 / 2048, dtype=torch.float32, device=device),
-            torch.full((n_kv_heads, 1, 512), -1, dtype=torch.int32, device=device),
+            torch.arange(batch_size + 1, dtype=torch.int64, device=device),
+            torch.arange(batch_size + 1, dtype=torch.int32, device=device),
+            torch.full((batch_size, 4), 181 / 2048, dtype=torch.float32, device=device),
+            torch.full((n_kv_heads, batch_size, 512), -1, dtype=torch.int32, device=device),
         )
 
     def prepare(self, visible):
@@ -42,10 +42,10 @@ class NativeDecodeSchedule:
             "mask_mode": 3,
             "cmp_ratio": 4,
         }
-        li_meta = ops.lightning_indexer_metadata(4, 1, 128, 512, batch_size=1, **li)
+        li_meta = ops.lightning_indexer_metadata(4, 1, 128, 512, batch_size=length.numel(), **li)
         # LI emits exactly min(512, floor(L/4)) unique full groups for one
         # decoded query. GBSA Mode A metadata reads the count and shape.
-        count = groups.clamp(max=512).view(1, 1).expand(self.n_kv_heads, 1).contiguous()
+        count = groups.clamp(max=512).view(1, -1).expand(self.n_kv_heads, -1).contiguous()
         gb = {
             "cu_seqlens_q": self.cu_q,
             "seqused_kv": length,
@@ -85,7 +85,7 @@ class NativeDecodeSchedule:
             return_value=0,
             **li,
         )
-        sparse = indices.view(1, 1, 512).expand(self.n_kv_heads, 1, 512).contiguous()
+        sparse = indices.view(1, -1, 512).expand(self.n_kv_heads, -1, 512).contiguous()
         out, _ = ops.generic_block_sparse_attention(
             q,
             k,
@@ -114,3 +114,14 @@ def padded_gather_rows(rows, page_size):
     if not padding:
         return rows
     return torch.cat((rows, rows[-1:].expand(padding)))
+
+
+def batch_pages(rows, batch_size, page_size):
+    # Each request starts at its own page boundary, including partial tails.
+    rows = rows.view(batch_size, -1)
+    padding = -rows.shape[1] % page_size
+    if padding:
+        rows = torch.cat((rows, rows[:, -1:].expand(-1, padding)), dim=1)
+    gather = rows.flatten()
+    table = torch.arange(gather.numel() // page_size, device=rows.device, dtype=torch.int32)
+    return gather, table.view(batch_size, -1)

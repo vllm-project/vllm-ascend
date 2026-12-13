@@ -717,13 +717,27 @@ class NPUModelRunner310V2(NPUModelRunner):
                     num_reqs=num_reqs,
                     num_active_loras=num_active_loras,
                 )
-            return orig_dispatch(
+            desc = orig_dispatch(
                 num_reqs,
                 num_tokens,
                 uniform_token_count,
                 num_active_loras,
                 max_query_len=max_query_len,
             )
+
+            # Padded long-QSA queries do not own writable KV slots.
+            if (
+                desc.cg_mode == CUDAGraphMode.FULL
+                and desc.num_tokens != num_tokens
+                and getattr(getattr(runner, "model_state", None), "_requires_exact_qsa_graph", False)
+            ):
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                )
+            return desc
 
         manager.dispatch = dispatch  # type: ignore[method-assign]
         manager._310p_pc_eager_wrapped = True  # type: ignore[attr-defined]
@@ -770,7 +784,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         # vLLM #56456 added the trailing num_active_loras positional
         # argument; the 310P path does not use it.
         del batch_req_state
-        return self._prepare_inputs_310p(scheduler_output, batch_desc)
+        batch = self._prepare_inputs_310p(scheduler_output, batch_desc)
+        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+            prefetch = getattr(getattr(self, "model_state", None), "prefetch_decode_ple", None)
+            if prefetch is not None:
+                prefetch(batch, self.req_states)
+        return batch
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().finish_requests(scheduler_output)

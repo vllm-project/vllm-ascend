@@ -11,6 +11,7 @@ import torch
 from vllm_ascend._310p.models.qwen4_exp import qsa_long
 from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     NativeDecodeSchedule,
+    batch_pages,
     padded_gather_rows,
     split_page_table,
 )
@@ -126,3 +127,28 @@ def test_native_rope_mask_scope():
             assert axis_masks(32, sections, "cpu") is not masks
         assert axis_masks(32, sections, "cpu") is masks
     assert axis_masks(32, sections, "cpu") is not masks
+
+
+@pytest.mark.parametrize("bs", [1, 3, 5, 8, 31, 32])
+def test_native_batch_shapes_and_slots(monkeypatch, bs):
+    ops = Mock()
+    monkeypatch.setattr(torch.ops, "cann_ops_transformer", ops)
+    lengths = torch.tensor([1, 4, 2049, 3072, 4095] * 7)[:bs]
+    sched = NativeDecodeSchedule.allocate(4, 2, 9216, "cpu", bs)
+    li, _, gb, _, counts = sched.prepare(lengths)
+    assert li["cu_seqlens_q"].tolist() == gb["cu_seqlens_q"].tolist() == list(range(bs + 1))
+    assert ops.lightning_indexer_metadata.call_args.kwargs["batch_size"] == bs
+    assert counts.tolist() == [(lengths // 4).clamp_max(512).tolist()] * 2
+    assert sched.sparse_shape.shape == (2, bs, 512)
+    pages = torch.arange(bs) + 5
+    rows = torch.arange(bs * 1024)
+    _, hist, done, slot, raw = native_slots((lengths - 1, pages, None, None, rows, {}), 4, 96)
+    assert torch.equal(slot, torch.arange(bs) * 1024 + (lengths - 1) // 4)
+    assert torch.equal(raw, pages * 96 + (lengths - 1) % 96)
+    assert torch.equal(done.flatten(), lengths % 4 == 0)
+    assert torch.equal(hist.view(bs, 3), pages[:, None] * 96 + (lengths[:, None] - 4 + torch.arange(3)) % 96)
+    src = torch.arange(bs * 129).view(bs, 129)
+    gather, table = batch_pages(src.flatten(), bs, 128)
+    assert table.tolist() == torch.arange(2 * bs).view(bs, 2).tolist()
+    assert torch.equal(gather.view(bs, -1)[:, :129], src)
+    assert torch.equal(gather.view(bs, -1)[:, 129:], src[:, -1:].expand(-1, 127))

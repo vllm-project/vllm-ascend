@@ -182,7 +182,7 @@ def native_decode(
     output,
     scale,
 ):
-    from .native_decode_schedule import NativeDecodeSchedule, padded_gather_rows, split_page_table
+    from .native_decode_schedule import NativeDecodeSchedule, batch_pages, split_page_table
     from .qsa_long import _page_major_index_cache, _write_graph_slots
 
     pos, _, main_slot, kv_rows, group_rows, native_schedules = inputs
@@ -214,29 +214,28 @@ def native_decode(
 
     main_page, kv_heads, head_dim = cache[0].shape[1:]
     group_page = physical_groups.shape[1]
-    capacity = kv_rows.numel()
-    if index_query.shape != (1, 4, 128) or capacity > 65537 or head_dim != 256 or scale != 1 / 16:
-        raise ValueError("310P native QSA requires one query, four index heads, D256 and context <= 65537")
+    batch = pos.numel()
+    capacity = kv_rows.numel() // batch
+    if index_query.shape != (batch, 4, 128) or capacity > 65537 or head_dim != 256 or scale != 1 / 16:
+        raise ValueError("310P native QSA requires one query per request, four index heads, D256 and context <= 65537")
     # LI and GBSA have independent page contracts. A 384-token page is three
     # GBSA pages even though its 96 compressed groups need repacking for LI.
     direct_index = group_page in (128, 160) and physical_groups.is_contiguous()
     direct_kv = main_page % _GBSA_PAGE == 0 and all(t.is_contiguous() and t.shape == cache[0].shape for t in cache)
     schema = (query.shape[1], kv_heads, capacity, main_page, group_page, query.device, direct_index, direct_kv)
     if schema not in native_schedules:
-        schedule = NativeDecodeSchedule.allocate(query.shape[1], kv_heads, capacity, query.device)
+        schedule = NativeDecodeSchedule.allocate(query.shape[1], kv_heads, capacity, query.device, batch)
         if direct_index:
-            index_table = (group_rows[::group_page] // group_page).to(torch.int32).view(1, -1)
+            index_table = (group_rows.view(batch, -1)[:, ::group_page] // group_page).to(torch.int32).contiguous()
             gather_rows = None
         else:
-            gather_rows = padded_gather_rows(group_rows, 128)
-            index_table = torch.arange(gather_rows.numel() // 128, device=pos.device, dtype=torch.int32).view(1, -1)
+            gather_rows, index_table = batch_pages(group_rows, batch, 128)
         if direct_kv:
-            table = split_page_table((kv_rows[::main_page] // main_page).view(1, -1), main_page // _GBSA_PAGE)
+            table = split_page_table(kv_rows.view(batch, -1)[:, ::main_page] // main_page, main_page // _GBSA_PAGE)
             table = table[:, : (capacity + _GBSA_PAGE - 1) // _GBSA_PAGE].contiguous()
             gather_kv = None
         else:
-            gather_kv = padded_gather_rows(kv_rows, _GBSA_PAGE)
-            table = torch.arange(gather_kv.numel() // _GBSA_PAGE, device=pos.device, dtype=torch.int32).view(1, -1)
+            gather_kv, table = batch_pages(kv_rows, batch, _GBSA_PAGE)
         native_schedules[schema] = schedule, schedule.prepare(pos + 1), index_table, table, gather_rows, gather_kv
     schedule, prepared, index_table, table, gather_rows, gather_kv = native_schedules[schema]
     _write_graph_slots(cache[0], main_slot, key)

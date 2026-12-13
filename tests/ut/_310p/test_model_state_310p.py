@@ -331,3 +331,98 @@ def test_native_single_ids_matches_ple_with_eos_and_overflow():
             return_cpu=True,
         )
         assert torch.equal(_native_single_ids(123, history, constants, 99, 2), expected)
+
+
+def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend._310p.models.qwen4_exp.model_state.get_ascend_config",
+        lambda: SimpleNamespace(enable_native_sparse_attention=True),
+    )
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=13), num_speculative_tokens=0)
+    state._decode_graph = True
+    state._graph_query_len = 1
+    state._graph_arange = torch.arange(4)
+    state._qsa_compress_ratio = 4
+    state._graph_qsa = (torch.zeros(4), torch.zeros(4, 4), torch.ones(4, 4))
+    state._graph_ple = (torch.zeros(4), torch.zeros(4), torch.zeros(4))
+    state._graph_long_qsa = None
+    indexer = SimpleNamespace(
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        compressed_key_cache=SimpleNamespace(prefix="compressed", kv_cache=torch.empty(32, 1, 2, 2)),
+    )
+    layer = SimpleNamespace(layer_name="main", indexer=indexer, kv_cache=[torch.empty(32, 4, 1, 2)])
+    state._graph_qsa_layers = (layer,)
+    main = SimpleNamespace(block_table=torch.arange(16).reshape(4, 4), slot_mapping=torch.zeros(4))
+    raw = SimpleNamespace(block_table=torch.arange(4).view(4, 1), logical_positions=torch.tensor([2, 4, 7, 12]))
+    comp = SimpleNamespace(block_table=torch.arange(8).reshape(4, 2))
+    metadata = {"main": main, "raw": raw, "compressed": comp}
+    with patch.object(Ascend310PMambaHybridModelState, "prepare_attn", return_value=metadata):
+        for n in [4, 1, 3, 2, 4]:
+            batch = SimpleNamespace(num_tokens=n, num_tokens_after_padding=n, num_reqs=n, num_reqs_after_padding=n)
+            main.block_table = main.block_table.roll(1, 0)
+            comp.block_table = comp.block_table.roll(-1, 0)
+            for i, p in enumerate(raw.logical_positions):
+                main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
+            state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
+            rows = main.qsa_310_long_graph_inputs
+            assert len(rows) == len({id(row[-1]) for row in rows}) == n
+            for i, (pos, page, slot, kv, groups, _) in enumerate(rows):
+                p = int(raw.logical_positions[i])
+                assert (pos.item(), page.item(), slot.item()) == (p, i, int(main.slot_mapping[i]))
+                col = torch.arange(13).clamp_max(p)
+                assert torch.equal(kv, main.block_table[i, col // 4] * 4 + col % 4)
+                col = torch.arange(3).clamp_max(max(0, (p + 1) // 4 - 1))
+                assert torch.equal(groups, comp.block_table[i, col // 2] * 2 + col % 2)
+
+
+def test_prefetch_decode_ple_snapshots_reordered_requests(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend._310p.models.qwen4_exp.model_state.get_ascend_config",
+        lambda: SimpleNamespace(enable_native_sparse_attention=True),
+    )
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
+    state._requires_exact_qsa_graph = True
+    state.ngram_context_len = 2
+    state._graph_ple_layers = [1]
+    state._ple_hash_constants_cpu = {1: ()}
+    state._decode_ple_pool = Mock()
+    states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(cpu=torch.arange(20).reshape(4, 5)),
+        last_sampled_tokens_cpu=torch.arange(10, 14).view(4, 1),
+    )
+    batch = SimpleNamespace(
+        idx_mapping_np=np.array([3, 0, 2]),
+        num_computed_tokens_np=np.array([2, 3, 4]),
+        num_tokens=3,
+        num_reqs=3,
+        num_tokens_after_padding=3,
+        pcp=None,
+        is_prefilling_np=np.zeros(3, dtype=bool),
+    )
+    state.prefetch_decode_ple(batch, states)
+    states.last_sampled_tokens_cpu.zero_()
+    states.all_token_ids.cpu.zero_()
+    _, tokens, history = state._decode_ple_pool.submit.call_args.args
+    assert tokens.tolist() == [13, 10, 12]
+    assert history.tolist() == [[15, 16], [1, 2], [12, 13]]
+    batch.is_prefilling_np[0] = True
+    state.prefetch_decode_ple(batch, states)
+    assert state._decode_ple_pool.submit.call_count == 1
+
+
+def test_long_qsa_refreshes_only_current_capture_size():
+    state = object.__new__(Ascend310PModelState)
+    state._capture_seq_lens_by_ptr = {}
+    state._requires_exact_qsa_graph = True
+    shared = torch.full((33,), -1, dtype=torch.int32)
+    other = torch.full((8,), -1, dtype=torch.int32)
+    for view in (shared[:4], shared, other):
+        state._record_capture_seq_lens(view)
+    state._refresh_capture_seq_lens(torch.arange(4, dtype=torch.int32))
+    assert shared.tolist() == list(range(4)) + [-1] * 29
+    assert other.tolist() == [-1] * 8
+    state._refresh_capture_seq_lens(torch.arange(8, dtype=torch.int32))
+    assert other.tolist() == list(range(8))
+    assert shared.tolist() == list(range(4)) + [-1] * 29

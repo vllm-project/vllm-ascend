@@ -1194,17 +1194,16 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if self._long_qsa_310 and (
                 vllm_config.model_config.dtype != torch.float16
                 or speculative is not None
-                or vllm_config.scheduler_config.max_num_seqs != 1
                 or vllm_config.parallel_config.data_parallel_size != 1
                 or vllm_config.parallel_config.pipeline_parallel_size != 1
             ):
-                raise ValueError("310P long QSA requires FP16, one sequence, DP1, PP1, and MTP disabled.")
+                raise ValueError("310P long QSA requires FP16, DP1, PP1, and MTP disabled.")
             from vllm.config.compilation import CUDAGraphMode
 
             compilation = vllm_config.compilation_config
             graph_decode = (
                 compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                and vllm_config.scheduler_config.max_num_seqs <= (4 if speculative is None else 2)
+                and (speculative is None or vllm_config.scheduler_config.max_num_seqs <= 2)
                 and (speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1))
                 and vllm_config.parallel_config.data_parallel_size == 1
                 and vllm_config.parallel_config.pipeline_parallel_size == 1
@@ -1223,7 +1222,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             ):
                 raise ValueError(
                     "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
-                    "Use FULL_DECODE_ONLY with up to four requests without MTP, "
+                    "Use FULL_DECODE_ONLY without MTP, "
                     "or up to two requests with one MTP draft."
                 )
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
