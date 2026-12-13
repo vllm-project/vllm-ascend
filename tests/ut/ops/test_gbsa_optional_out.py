@@ -21,7 +21,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 @pytest.mark.parametrize("python_out", [False, True])
 @pytest.mark.parametrize("native_out", [False, True])
 def test_gbsa_optional_output_abi(python_out, native_out):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa.py"
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/gbsa.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     calls = []
@@ -79,7 +79,7 @@ def test_gbsa_optional_output_abi(python_out, native_out):
 @pytest.mark.parametrize("python_out", [False, True])
 @pytest.mark.parametrize("native_out", [False, True])
 def test_union_gbsa_optional_output_abi(python_out, native_out):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/gbsa_union.py"
+    source = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/gbsa_union.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "_run_union_gbsa"]
     calls = []

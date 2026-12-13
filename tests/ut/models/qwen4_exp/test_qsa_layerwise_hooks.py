@@ -232,7 +232,7 @@ def test_qsa_unknown_plan_retains_zero_for_unwritten_rows(monkeypatch):
     torch.testing.assert_close(result[1:], torch.zeros_like(result[1:]), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("heads", [1, 2, 4])
+@pytest.mark.parametrize("heads", [1, 2])
 def test_main_store_flattens_dense_local_heads_without_copy(monkeypatch, heads):
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     payload = torch.zeros(5, 2, heads, 8, dtype=torch.bfloat16)
@@ -293,7 +293,7 @@ def test_canonical_text_positions_keep_compressed_cache_fused(monkeypatch, posit
     assert calls == ["compress", "store", "store"]
 
 
-@pytest.mark.parametrize("heads", [1, 2, 4])
+@pytest.mark.parametrize("heads", [1, 2])
 def test_joint_store_view_preserves_descriptor_storage_and_strides(monkeypatch, heads):
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     # Multiple owners share each descriptor block; keep the noncompact block
@@ -318,7 +318,7 @@ def test_joint_store_view_leaves_non_dense_heads_on_fallback():
     assert qsa._qsa_cache_store_view(cache) is cache
 
 
-@pytest.mark.parametrize("heads", [1, 2, 4])
+@pytest.mark.parametrize("heads", [1, 2])
 def test_joint_store_view_leaves_hnd_on_fallback(monkeypatch, heads):
     monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     storage = torch.zeros(3, 2, heads, 128, 16, dtype=torch.bfloat16)

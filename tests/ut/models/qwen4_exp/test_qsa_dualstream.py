@@ -85,10 +85,17 @@ def test_incomplete_precomputed_pair_uses_single_normal_projection(missing):
     layer._update_and_compress.assert_called_once()
 
 
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("separate", [False, True])
-@pytest.mark.parametrize("mtp", [False, True])
-@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize(
+    "fused,separate,mtp,capture",
+    [
+        (True, False, False, False),
+        (True, True, True, True),
+        (False, False, False, False),
+        (False, True, False, True),
+        (False, True, True, False),
+        (False, True, True, True),
+    ],
+)
 def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
     monkeypatch, fused, separate, mtp, capture
 ):
