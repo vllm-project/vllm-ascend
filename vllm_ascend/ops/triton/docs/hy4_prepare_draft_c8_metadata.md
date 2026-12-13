@@ -31,5 +31,5 @@ Buffer capacities, external device compatibility and output width are checked wi
 B1/B8/B16/B32, Q6, K1024, windows0/128, strided snapshots/tables and repeated updates; exact independent CPU indices and invalid padding. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy_v4_flash_dfly.py::test_target_reuse_metadata_updates_and_clears_padding
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_prepare_draft_c8_metadata.py::test_target_reuse_metadata_updates_and_clears_padding
 ```

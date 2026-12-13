@@ -29,5 +29,5 @@ The public Triton entry requires matching shapes; model construction owns norm-w
 The shared table checks exact residual values, dtype-specific RMS tolerances, strided inputs and no input mutation. Numerical device tests are canonical nightly cases; CPU tests cover host allocation, dispatch/rejection and ownership rather than emulating device arithmetic. No full-model accuracy/performance result is inferred from these tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy_v4_flash_dfly.py::test_draft_norm_fusions_preserve_rounding_and_inputs
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_dfly_rounded_add_rms_norm.py::test_add_rms_preserves_rounding_and_inputs
 ```
