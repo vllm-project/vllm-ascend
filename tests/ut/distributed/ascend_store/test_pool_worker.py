@@ -5729,7 +5729,7 @@ class TestLazyInitGate(unittest.TestCase):
         return backend_cls
 
     def test_lazy_init_gate(self):
-        cases = [
+        cases: list[tuple[str, bool, bool, str, list[str] | None, bool]] = [
             # (id, use_compress, use_sparse, cache_dtype, architectures, expected lazy_init)
             ("dense model keeps eager init", False, False, "auto", None, False),
             ("compressed model defers", True, False, "auto", None, True),

@@ -657,7 +657,7 @@ def test_client_handler_rejects_int8_cache_mismatch(server_config, mock_model):
     ):
         mock_conn = MagicMock()
         mock_addr = ("192.168.1.1", 12345)
-        mismatch_data = {
+        mismatch_data: dict[str, dict[str, object]] = {
             "label": "JOIN",
             "content": {
                 "device_id": 0,
@@ -689,7 +689,7 @@ def test_client_handler_mismatch(server_config):
         mock_addr = ("192.168.1.1", 12345)
 
         # Send mismatched data
-        mismatch_data = {
+        mismatch_data: dict[str, dict[str, object]] = {
             "label": "JOIN",
             "content": {
                 "device_id": 1,  # mismatched ID

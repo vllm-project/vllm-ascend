@@ -1524,7 +1524,7 @@ class TestAscendSFAImpl(TestBase):
         behavior the production routing distinguishes."""
         quantized = AscendW8A8DynamicLinearMethod
         mxfp = AscendW8A8MXFP8DynamicLinearMethod
-        cases = [
+        cases: list[tuple[str, object, dict[str, object], PreprocessType]] = [
             # (id, quant, flag overrides, expected path)
             ("w8a8dynamic-c8-pd-consumer", quantized, dict(is_kv_consumer=True, c8=True), PreprocessType.PROLOG_V3),
             ("mxfp-c8-pd-consumer", mxfp, dict(is_kv_consumer=True, c8=True), PreprocessType.PROLOG_V3),
