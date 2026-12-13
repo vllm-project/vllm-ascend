@@ -71,7 +71,7 @@ class LmheadTPDraftSamplingMixin:
             batch, skip = capacity, False
         else:
             group = get_dp_group()
-            votes = torch.zeros((2, group.world_size), dtype=torch.int32)
+            votes = torch.zeros((2, group.world_size), dtype=torch.int32, device="cpu")
             votes[0, group.rank_in_group] = local_num_reqs
             votes[1, group.rank_in_group] = int(num_speculative_tokens == 0 or (local_num_reqs == 0 and not dummy_run))
             group.cpu_all_reduce_(votes)
