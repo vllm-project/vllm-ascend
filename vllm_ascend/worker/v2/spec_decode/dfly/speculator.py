@@ -24,7 +24,7 @@ from vllm_ascend.models.hy_v4_flash.dfly import (
     FlashDFlyQueryAdapter,
     target_attention_layers,
 )
-from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import try_prepare_draft_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.prepare_draft_c8_metadata import try_prepare_draft_c8_metadata
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 

@@ -8,9 +8,9 @@ from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash.dfly import ATTENTION_BATCH_CHUNK
+from vllm_ascend.ops.triton.hy_v4_flash.draft_paged_c8_attention import ATTENTION_BATCH_CHUNK
 
 
 def mirror_specs(config, specs):
@@ -23,7 +23,7 @@ def mirror_specs(config, specs):
         or config.kv_transfer_config is not None
         or config.attention_config.hisparse_config is not None
         or config.cache_config.cache_dtype != "fp8"
-        or not is_950()
+        or not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
         or not layout.is_layer_compact
         or not layout.is_block_compact
         or KVPPConfig.from_vllm_config(config).size != 1

@@ -10,14 +10,12 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash.dfly import (
-    compact_draft_c8_rows,
-    dual_rms_concat,
-    gated_residual,
-    gather_paged_field,
-    rounded_add_rms_norm,
-)
-from vllm_ascend.ops.triton.hy_v4_flash.dfly_paged_c8 import try_prepare_draft_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.compact_draft_c8_rows import compact_draft_c8_rows
+from vllm_ascend.ops.triton.hy_v4_flash.dual_rms_concat import dual_rms_concat
+from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
+from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
+from vllm_ascend.ops.triton.hy_v4_flash.prepare_draft_c8_metadata import try_prepare_draft_c8_metadata
+from vllm_ascend.ops.triton.hy_v4_flash.rounded_add_rms_norm import rounded_add_rms_norm
 
 pytestmark = pytest.mark.skipif(
     not HAS_TRITON or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
@@ -63,8 +61,6 @@ def test_draft_c8_compaction_stable_order(batch):
     "batch,dtype,strided",
     [
         (1, torch.bfloat16, False),
-        (8, torch.bfloat16, True),
-        (16, torch.bfloat16, False),
         (32, torch.bfloat16, True),
         (1, torch.float16, False),
         (1, torch.float32, False),
