@@ -53,6 +53,8 @@ from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
 
     from vllm_ascend.attention.gdn_attn_builder import (
@@ -468,8 +470,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         merged_linear_kwargs = {}
         self.projection_tp: KDAInputProjectionTP | None = None
         ascend_config = get_ascend_config()
-        self.tilelang_kda_prefill = None
-        self.tilelang_kda_conv = None
+        self.tilelang_kda_prefill: Callable | None = None
+        self.tilelang_kda_conv: Callable | None = None
         qkv_iproj_tp_size = ascend_config.finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
             group = get_qkv_iproj_tp_group()

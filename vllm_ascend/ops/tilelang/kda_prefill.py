@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# TileLang uses tensor constructors as PrimFunc parameter annotations.
+# mypy: disable-error-code=valid-type
 """CANN prepare and direct-state chunk64 KDA recurrence on Ascend A5."""
 
 from collections.abc import Callable

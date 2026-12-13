@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# TileLang uses tensor constructors as PrimFunc parameter annotations.
+# mypy: disable-error-code=valid-type
 """Read the QKV prefix of a strided GLM projection and write grouped prefill activations."""
 
 from functools import cache
