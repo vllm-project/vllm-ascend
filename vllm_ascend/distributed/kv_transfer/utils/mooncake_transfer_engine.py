@@ -78,6 +78,8 @@ class GlobalTE:
         self.supports_write_arrays: bool = False
         self.supports_read_arrays: bool = False
         self.registered_buffers: list[tuple[int, int]] = []
+        # Regions left by a failed first batch must never be published as a complete registration.
+        self._pending_rollback: list[int] = []
         # Buffers unregistered since the last full (re)registration, so a
         # failure part-way through either direction can be resumed.
         self._unregistered_ptrs: set[int] = set()
@@ -159,22 +161,51 @@ class GlobalTE:
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
-            # Admit late-created staging buffers without registering known
-            # regions twice. Dropped regions remain known: only
-            # reregister_buffer() restores them after sleep or partial failure.
-            known_regions = set(self.registered_buffers)
-            for ptr, size in zip(ptrs, sizes):
-                ptr, size = int(ptr), int(size)
-                if (ptr, size) in known_regions:
-                    continue
-                ret_value = self.transfer_engine.register_memory(ptr, size)
+            # Register once per process. Once recorded, buffers dropped by
+            # unregister_buffer() come back through reregister_buffer(), so a
+            # stray call here cannot register a still-registered buffer twice.
+            if self.registered_buffers:
+                return
+            if self._pending_rollback:
+                raise RuntimeError(
+                    "Mooncake registration rollback incomplete. Call unregister_buffer() before retrying."
+                )
+            registered = []
+            try:
+                for ptr, size in zip(ptrs, sizes):
+                    ret_value = self.transfer_engine.register_memory(ptr, size)
+                    if ret_value != 0:
+                        raise RuntimeError(
+                            f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}"
+                        )
+                    registered.append((ptr, size))
+            except Exception:
+                self._pending_rollback = [ptr for ptr, _ in reversed(registered)]
+                self._rollback_registration()
+                raise
+            self.registered_buffers = registered
+
+    def _rollback_registration(self) -> None:
+        """With register_buffer_lock held, try every region and retain only failed cleanups."""
+        assert self.transfer_engine is not None, "Transfer engine must be initialized"
+        failures: dict[int, str] = {}
+        for ptr in self._pending_rollback:
+            try:
+                ret_value = self.transfer_engine.unregister_memory(ptr)
                 if ret_value != 0:
-                    raise RuntimeError(f"Mooncake memory registration failed for ptr={ptr:#x}, ret_value={ret_value}")
-                self.registered_buffers.append((ptr, size))
-                known_regions.add((ptr, size))
+                    failures[ptr] = f"ret_value={ret_value}"
+            except Exception as exc:
+                failures[ptr] = repr(exc)
+        self._pending_rollback = list(failures)
+        if failures:
+            details = ", ".join(f"ptr={ptr:#x} ({reason})" for ptr, reason in failures.items())
+            raise RuntimeError(f"Mooncake registration rollback failed for {details}")
 
     def unregister_buffer(self):
         with self.register_buffer_lock:
+            if self._pending_rollback:
+                self._rollback_registration()
+                return
             if len(self._unregistered_ptrs) == len(self.registered_buffers):
                 return
             assert self.transfer_engine is not None, "Transfer engine must be initialized"
