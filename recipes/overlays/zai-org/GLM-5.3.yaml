@@ -1,69 +1,125 @@
-# Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/zai-org/GLM-5.3.yaml
-# Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
+# Ascend tutorial: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/GLM5.2.md
 meta:
+  date_updated: 2026-12-13
+  hardware:
+    ascend_950pr_8x: supported
+    ascend_910b: supported
+    ascend_910c: supported
+    ascend_950dt: supported
   default_variant:
     ascend_910b: ascend_w8a8c8
+    ascend_910c: ascend_w8a8c8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  hardware:
-    ascend_950pr_8x: verified
-    ascend_950dt: verified
-    ascend_910b: verified
 hardware_notes:
   ascend_950pr_8x:
-    title: vLLM Ascend A5 image required
-    body: Single-node TP8 on 8×950PR. Pin quay.io/ascend/vllm-ascend:nightly-main-a5 and overlay vllm-ascend#15346 for native FP8. EP is not available on this interconnect. Set HCCL_BUFFSIZE=1024 before launch.
-  ascend_950dt: 
-    title: mxfp8 W8A8C8 prefill/decode disaggregation on Ascend 950DT
-    body: Validated on 4 nodes x 8 NPU (32x Ascend 950DT, 96 GB HBM each), prefill pool 2 nodes at PCP 8 x DP 2 and decode pool 2 nodes at DP16 x TP1.
+    title: Legacy 950PR native FP8 configuration
+    body: >-
+      TP8 on eight 950PR devices uses native FP8 without EP. The original
+      configuration required vllm-ascend#15346. Confirm native FP8 support
+      in the RC1 image before use. The 950DT examples use different weights.
   ascend_910b:
-    title: W8A8C8 prefill/decode disaggregation on Ascend 910B
-    body: Validated on 8 nodes x 8 NPU (64x Ascend 910B, 64 GB HBM each), prefill pool 4 nodes at PP 4 x TP8 x DP1 and decode pool 4 nodes at DP16 x TP2
+    title: Four A2 nodes for W8A8C8
+    body: >-
+      Use four 8-device nodes for 135,000 tokens with internal DP load
+      balancing. The eight-node PD preset preserves the earlier TP8 layout.
     link:
-      label: vLLM Ascend GLM-5.2 & 5.3 tutorial
-      href: https://docs.vllm.ai/projects/ascend/en/v0.30.0/tutorials/models/GLM5.2.html      
+      label: A2 deployment
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-2-a2
+  ascend_910c:
+    title: A3 W8A8C8 context limits
+    body: >-
+      One 16-device node serves 32,768 tokens. For 202,752 tokens, use the
+      two-node DP8 × TP4 preset.
+  ascend_950dt:
+    title: Choose the 950DT checkpoint for the node count
+    body: >-
+      Use W8A8C8 MXFP8 across two nodes. The single-node W4A4C8 MXFP4
+      example has a documented accuracy loss. Both use FP8 KV caches.
 strategy_hardware:
   single_node_tp:
-    ascend_910b: unsupported
-    ascend_950dt: unsupported
+    npu: unsupported
+    ascend_950pr_8x: supported
   single_node_tep:
     npu: unsupported
+    ascend_910c: supported
+    ascend_950dt: supported
   multi_node_tp:
     npu: unsupported
   multi_node_tp_pp:
     npu: unsupported
+    ascend_950dt: supported
   multi_node_tep:
     npu: unsupported
   multi_node_dep:
     npu: unsupported
+    ascend_910b: supported
+    ascend_910c: supported
   pd_cluster:
     npu: unsupported
-    ascend_950dt: supported
     ascend_910b: supported
+    ascend_950dt: supported
 strategy_min_gpus:
   ascend_950dt:
     pd_cluster: 32
   ascend_910b:
+    multi_node_dep: 32
     pd_cluster: 64
 features:
   spec_decoding:
     modes:
       mtp:
         hardware_overrides:
-          npu:
+          ascend_950pr_8x:
             args:
               - '--speculative-config'
               - '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true}'
+          ascend_910b:
+            args:
+              - '--speculative-config'
+              - '{"method":"deepseek_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+          ascend_910c:
+            args:
+              - '--speculative-config'
+              - '{"method":"deepseek_mtp","num_speculative_tokens":3,"enforce_eager":true}'
+          ascend_950dt:
+            args:
+              - '--speculative-config'
+              - '{"method":"deepseek_mtp","num_speculative_tokens":5,"enforce_eager":true}'
       dflash:
+        hardware:
+          npu: unsupported
+      dspark:
         hardware:
           npu: unsupported
 variants:
   default:
     hardware_overrides:
+      # Explicit core variant links keep their checkpoint and use the
+      # device-specific container. Hardware links use the tutorial variants.
+      ascend_910b: &a2
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+        docker_shm_size: 500g
+        docker_serve_command: vllm serve
+        install: &ascend_install
+          pip: false
+          docker: {vllm_version: '0.34.0'}
+      ascend_910c: &a3
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_shm_size: 1g
+        docker_serve_command: vllm serve
+        install: *ascend_install
+      ascend_950dt: &a5
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        install: *ascend_install
       ascend_950pr_8x:
-        docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
-        docker_serve_command: "vllm serve"
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_serve_command: vllm serve
         extra_args:
           - '--trust-remote-code'
+          - '--tokenizer-mode'
+          - auto
           - '--kv-cache-dtype'
           - auto
           - '--block-size'
@@ -81,35 +137,30 @@ variants:
           TASK_QUEUE_ENABLE: '1'
           HCCL_BUFFSIZE: '1024'
           HCCL_OP_EXPANSION_MODE: AIV
-        install:
-          pip: false
+        install: *ascend_install
+  bf16:
+    hardware_overrides:
+      ascend_910b: *a2
+      ascend_910c: *a3
+      ascend_950dt: *a5
+      ascend_950pr_8x: *a5
   ascend_w8a8c8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.3-w8a8c8
-    label: W8A8C8 (ASCEND)
+    min_vllm_version: '0.34.0'
+    label: W8A8C8
     precision: int8
     vram_minimum_gb: 855
-    description: 'ModelSlim INT8 w8a8c8 checkpoint measured on 8 nodes Ascend 910B, Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8.'
-    supported_hardware:
-      - ascend_910b
-    supported_features:
-      - tool_calling
-      - reasoning
-      - spec_decoding
-    default_modes:
-      spec_decoding: mtp
-    min_vllm_version: '0.30.0'
+    description: ModelSlim W8A8C8 checkpoint with INT8 attention and indexer caches for A2 and A3.
+    supported_hardware: [ascend_910b, ascend_910c]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    default_modes: {spec_decoding: mtp}
+    supported_frontends: [python]
     extra_args:
-      - '--enable-expert-parallel'
-      - '--enable-chunked-prefill'
       - '--seed'
       - '1024'
       - '--served-model-name'
       - glm
-      - '--safetensors-load-strategy'
-      - prefetch
-      - '--max-model-len'
-      - '200000'
       - '--trust-remote-code'
       - '--quantization'
       - ascend
@@ -118,69 +169,304 @@ variants:
       - '--kv-cache-dtype'
       - int8
       - '--attention-config'
-      - '{"indexer_kv_dtype": "int8"}'
-      - '--enable-prefix-caching'
+      - '{"indexer_kv_dtype":"int8"}'
       - '--tokenizer-mode'
-      - 'auto' 
-      - '--async-scheduling'
+      - auto
     extra_env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      HCCL_BUFFSIZE: '1024'
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
-      ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:v0.30.0
-        docker_shm_size: "512g"
-        docker_serve_command: "vllm serve"
-        install:
-          pip: false
+      ascend_910b: *a2
+      ascend_910c: *a3
   ascend_w8a8c8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.3-W8A8C8-mxfp8
-    label: W8A8C8 MXFP8 (ASCEND)
+    min_vllm_version: '0.34.0'
+    label: W8A8C8 MXFP8 (950DT)
     precision: mxfp8
+    # 786.00 GB of ModelScope safetensors plus 20% estimated headroom.
     vram_minimum_gb: 944
-    description: 'ModelSlim mxfp8 W8A8C8 checkpoint measured on 4 nodes Ascend 950DT. Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8.'
-    supported_hardware:
-      - ascend_950dt
-    supported_features:
-      - tool_calling
-      - reasoning
-      - spec_decoding
-    default_modes:
-      spec_decoding: mtp
-    min_vllm_version: '0.32.0'
+    description: Two 950DT nodes with eight 96 GB devices each, using TP8 and PP2.
+    supported_hardware: [ascend_950dt]
+    supported_features: [tool_calling, reasoning, spec_decoding]
+    default_modes: {spec_decoding: mtp}
+    supported_frontends: [python]
     extra_args:
-      - '--enable-expert-parallel'
       - '--served-model-name'
       - glm
-      - '--gpu-memory-utilization'
-      - '0.95'
       - '--trust-remote-code'
+      - '--tokenizer-mode'
+      - auto
       - '--quantization'
       - ascend
-      - '--enable-prefix-caching'
       - '--kv-cache-dtype'
       - fp8
       - '--attention-config'
-      - '{"indexer_kv_dtype": "fp8"}'
+      - '{"indexer_kv_dtype":"fp8"}'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--enable-expert-parallel'
+      - '--enable-prefix-caching'
       - '--max-model-len'
       - '135000'
-      - '--tokenizer-mode'
-      - 'auto'
-      - '--async-scheduling'
+      - '--max-num-batched-tokens'
+      - '16384'
     extra_env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      TASK_QUEUE_ENABLE: '1'
     hardware_overrides:
-      ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a5
-        docker_shm_size: "512g"
-        docker_serve_command: "vllm serve"
-        install:
-          pip: false
+      ascend_950dt: *a5
+  ascend_w4a4c8_mxfp4:
+    hub: modelscope
+    model_id: Eco-Tech/GLM-5.3-w4a4c8-mxfp4
+    min_vllm_version: '0.34.0'
+    label: W4A4C8 MXFP4 (950DT)
+    precision: mxfp4
+    # 418.78 GB of ModelScope safetensors plus 20% estimated headroom.
+    vram_minimum_gb: 503
+    description: Single-node 950DT example with known accuracy loss. Check accuracy on your workload before use.
+    supported_hardware: [ascend_950dt]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning]
+    extra_args:
+      - '--served-model-name'
+      - glm
+      - '--trust-remote-code'
+      - '--tokenizer-mode'
+      - auto
+      - '--quantization'
+      - ascend
+      - '--kv-cache-dtype'
+      - fp8
+      - '--attention-config'
+      - '{"indexer_kv_dtype":"fp8"}'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--enable-prefix-caching'
+      - '--max-model-len'
+      - '135000'
+      - '--max-num-batched-tokens'
+      - '16384'
+      - '--max-num-seqs'
+      - '20'
+      - '--api-server-count'
+      - '1'
+      - '--additional-config'
+      - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
+    extra_env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      TASK_QUEUE_ENABLE: '1'
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: '400'
+    hardware_overrides:
+      ascend_950dt: *a5
 presets:
+  ascend_910b_core_python:
+    label: A2 core checkpoints (Python)
+    hardware: ascend_910b
+    variants: [default, bf16]
+    default: true
+    select: { frontend: python }
+  ascend_910c_core_python:
+    label: A3 core checkpoints (Python)
+    hardware: ascend_910c
+    variants: [default, bf16]
+    default: true
+    select: { frontend: python }
+  ascend_950dt_core_python:
+    label: 950DT core checkpoints (Python)
+    hardware: ascend_950dt
+    variants: [default, bf16]
+    default: true
+    select: { frontend: python }
+  ascend_950pr_8x_core_python:
+    label: 950PR core checkpoints (Python)
+    hardware: ascend_950pr_8x
+    variants: [bf16]
+    default: true
+    select: { frontend: python }
+  ascend_950pr_fp8:
+    label: Native FP8 on 950PR
+    hardware: ascend_950pr_8x
+    strategy: single_node_tp
+    variants: [default]
+    default: true
+    select: {frontend: python}
+    workload: Legacy TP8 layout. Check native FP8 compatibility with RC1 before deployment.
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+  ascend_a2_w8a8c8_colocated:
+    label: A2 W8A8C8 on four nodes
+    hardware: ascend_910b
+    strategy: multi_node_dep
+    variants: [ascend_w8a8c8]
+    default: true
+    workload: 135,000 tokens on four A2 nodes with one TP8 rank per node.
+    source:
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-2-a2
+    select:
+      nodes: 4
+      features: {spec_decoding: mtp, tool_calling: false}
+    data_parallel_lb: internal
+    args:
+      - '--tensor-parallel-size'
+      - '8'
+      - '--data-parallel-size-local'
+      - '1'
+      - '--data-parallel-rpc-port'
+      - '12980'
+      - '--api-server-count'
+      - '1'
+      - '--max-model-len'
+      - '135000'
+      - '--max-num-seqs'
+      - '128'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--safetensors-load-strategy'
+      - prefetch
+      - '--enable-prefix-caching'
+      - '--async-scheduling'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"scheduler_config":{"enable_balance_scheduling":true},"ascend_compilation_config":{"fuse_muls_add":true},"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
+    env:
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      VLLM_RPC_TIMEOUT: '360000'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+      HCCL_EXEC_TIMEOUT: '3600'
+      HCCL_CONNECT_TIMEOUT: '120'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      ACL_OP_INIT_MODE: '1'
+      CPU_AFFINITY_CONF: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '1200'
+  ascend_a3_w8a8c8_single:
+    label: A3 W8A8C8 on one node
+    hardware: ascend_910c
+    strategy: single_node_tep
+    variants: [ascend_w8a8c8]
+    default: true
+    workload: Reduced 32,768-token context on 16 A3 devices.
+    source:
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-1-a3
+    select:
+      features: {spec_decoding: mtp}
+    args:
+      - '--api-server-count'
+      - '1'
+      - '--max-model-len'
+      - '32768'
+      - '--max-num-seqs'
+      - '12'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"scheduler_config":{"enable_balance_scheduling":true},"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
+    env:
+      HCCL_BUFFSIZE: '200'
+  ascend_a3_w8a8c8_colocated:
+    label: A3 W8A8C8 on two nodes
+    hardware: ascend_910c
+    strategy: multi_node_dep
+    variants: [ascend_w8a8c8]
+    default: true
+    workload: 202,752 tokens with four TP4 ranks per A3 node.
+    source:
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-2-a3
+    select:
+      nodes: 2
+      features: {spec_decoding: mtp}
+    data_parallel_lb: internal
+    args:
+      - '--tensor-parallel-size'
+      - '4'
+      - '--data-parallel-size-local'
+      - '4'
+      - '--data-parallel-rpc-port'
+      - '12980'
+      - '--api-server-count'
+      - '1'
+      - '--max-model-len'
+      - '202752'
+      - '--max-num-seqs'
+      - '6'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--safetensors-load-strategy'
+      - prefetch
+      - '--gpu-memory-utilization'
+      - '0.90'
+      - '--enable-chunked-prefill'
+      - '--enable-prefix-caching'
+      - '--async-scheduling'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"scheduler_config":{"enable_balance_scheduling":true},"enable_fused_mc2":1,"enable_flashcomm1":true}'
+    env:
+      HCCL_IF_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_TRANSFER_TIMEOUT: '600'
+      HCCL_EXEC_TIMEOUT: '3600'
+      HCCL_CONNECT_TIMEOUT: '3600'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      HCCL_BUFFSIZE: '400'
+  ascend_950dt_w8a8c8_colocated:
+    label: 950DT W8A8C8 MXFP8 on two nodes
+    hardware: ascend_950dt
+    strategy: multi_node_tp_pp
+    variants: [ascend_w8a8c8_mxfp8]
+    default: true
+    workload: 135,000 tokens with TP8 on each PP stage and a 42/36 layer split.
+    source:
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-2-950dt
+    select:
+      nodes: 2
+      features: {spec_decoding: mtp}
+    args:
+      - '--distributed-executor-backend'
+      - mp
+      - '--master-port'
+      - '7060'
+      - '--max-num-seqs'
+      - '500'
+      - '--enforce-eager'
+      - '--async-scheduling'
+      - '--additional-config'
+      - '{"enable_cpu_binding":true,"enable_flashcomm1":true,"enable_fused_mc2":1}'
+    env:
+      HCCL_DFS_CONFIG: task_exception:off,inconsistent_check:off
+      HCCL_IF_IP: $NODE_IP
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_ALGO: level0:fullmesh
+      VLLM_RPC_TIMEOUT: '3600000'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+      HCCL_EXEC_TIMEOUT: '3600'
+      HCCL_CONNECT_TIMEOUT: '1800'
+      HCCL_BUFFSIZE: '1200'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '10'
+      VLLM_PP_LAYER_PARTITION: 42,36
+      VLLM_USE_FASTOKENS: '1'
+      VLLM_DISABLE_COMPILE_CACHE: '1'
+    runbook: |
+      Install `fastokens` on both nodes. Unset proxy variables and
+      `HCCL_INTRA_ROCE_ENABLE`. Set the same PP master address on both
+      nodes and reserve port 7060. Only rank 0 serves HTTP.
   ascend_a2_w8a8c8_pd:
-    label: W8A8C8 PD (1P + 1D)
+    label: A2 W8A8C8 PD (legacy TP8)
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8c8]
@@ -189,14 +475,29 @@ presets:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
-      features:
-        spec_decoding: true
-    workload: 'Prefill/decode disaggregation, 1M context, 8 nodes x 8 Ascend 910B'
+      features: {spec_decoding: mtp}
+    workload: Eight A2 nodes, 200,000 tokens, four PP stages for Prefill and 16 TP2 Decode ranks.
     image:
-      vllm: quay.io/ascend/vllm-ascend:v0.30.0
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1
     runbook: |
-      Transcribed from a validated 8-node x 8 NPU (Ascend 910B) W8A8C8 PD deployment: 
-      prefill pool 4 nodes DP1 x TP8 x PP4, decode pool 4 nodes DP16 x TP2.
+      This compatibility preset keeps the original TP8 × PP4 Prefill
+      layout with direct Mooncake transfer. Recheck this layout on RC1.
+      The [RC tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-3-a2)
+      uses TP1 × PCP8 × PP4 for ordinary PD. Its TP8 × PP4 example
+      additionally requires a Memcache pool and different Decode settings.
+      Check the local DP rank handling in the installed Mooncake worker
+      before launching headless PP stages.
+    args:
+      - '--enable-expert-parallel'
+      - '--enable-chunked-prefill'
+      - '--safetensors-load-strategy'
+      - prefetch
+      - '--enable-prefix-caching'
+      - '--async-scheduling'
+      - '--max-model-len'
+      - '200000'
+    env:
+      HCCL_BUFFSIZE: '1024'
     roles:
       prefill:
         nodes: 4
@@ -215,16 +516,13 @@ presets:
           - '{"enable_flashcomm1":true,"enable_shared_expert_dp":true,"ascend_compilation_config":{"fuse_muls_add":true}}'
         env:
           VLLM_PP_LAYER_PARTITION: 20,20,20,18
-          HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
           --speculative-config:
-            method: deepseek_mtp
             num_speculative_tokens: 1
-            enforce_eager: true
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
             kv_role: kv_producer
@@ -252,7 +550,7 @@ presets:
           - '--compilation-config'
           - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
           - '--additional-config'
-          - '{"recompute_scheduler_enable":true,"enable_sparse_sfa_c8":true,"enable_sparse_li_c8":true,"enable_shared_expert_dp":true}'
+          - '{"scheduler_config":{"recompute_scheduler_enable":true},"enable_sparse_sfa_c8":true,"enable_sparse_li_c8":true,"enable_shared_expert_dp":true}'
         env:
           HCCL_IF_IP: $DECODE_NODE_1
           VLLM_HOST_IP: $DECODE_NODE_1
@@ -260,10 +558,6 @@ presets:
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          --speculative-config:
-            method: deepseek_mtp
-            num_speculative_tokens: 3
-            enforce_eager: true
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
             kv_role: kv_consumer
@@ -280,23 +574,25 @@ presets:
                 dp_size: 16
                 tp_size: 2
   ascend_a5_w8a8c8_mxfp8_pd:
-    label: W8A8C8 MXFP8 PD (1P + 1D)
+    label: 950DT W8A8C8 MXFP8 PD (legacy DP2 × PCP8)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w8a8c8_mxfp8]
-    default: true
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
-      features:
-        spec_decoding: true
-    workload: 'Prefill/decode disaggregation, 135000 tokens context, 4 nodes x 8 Ascend 950DT'
+      features: {spec_decoding: mtp}
+    workload: Four 950DT hosts, 135,000 tokens, DP2 × PCP8 Prefill and DP16 × TP1 Decode.
     image:
-      vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a5
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     runbook: |
-      Transcribed from a validated 4-node x 8 NPU (Ascend 950DT) W8A8C8_MXFP8 PD deployment: 
-      prefill pool 2 nodes at PCP 8 x DP 2 and decode pool 2 nodes at DP16 x TP1.
+      This compatibility preset keeps the original four-host layout.
+      Run Prefill on two hosts with one PCP8 rank group per host and
+      Decode on the other two with eight TP1 ranks per host.
+      To match the original container settings, replace `--shm-size=1g`
+      with `--shm-size=512g` on all four hosts. Recheck this layout on RC1.
+    args: [--gpu-memory-utilization, '0.95', --async-scheduling]
     roles:
       prefill:
         nodes: 2
@@ -325,7 +621,7 @@ presets:
           HCCL_ALGO: level0:fullmesh
           HCCL_BUFFSIZE: '1200'
           VLLM_USE_V2_MODEL_RUNNER: '1'
-          OMP_PROC_BIND: false
+          OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
           TASK_QUEUE_ENABLE: '1'
           VLLM_USE_FASTOKENS: '1'
@@ -377,7 +673,7 @@ presets:
           VLLM_USE_V2_MODEL_RUNNER: '1'
           VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
           HCCL_ALGO: level0:fullmesh
-          OMP_PROC_BIND: false
+          OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
           TASK_QUEUE_ENABLE: '1'
           VLLM_USE_FASTOKENS: '1'
@@ -406,3 +702,38 @@ presets:
                 dp_size: 16
                 tp_size: 1
                 pp_size: 1
+notes:
+  - title: Use the Ascend checkpoint for this device
+    when:
+      hardware: [ascend_910b, ascend_910c, ascend_950dt]
+      variants: [default, bf16]
+    body: >-
+      The native FP8 and BF16 checkpoints are outside the RC tutorial.
+      Select W8A8C8 on A2 or A3, or the MXFP8 or MXFP4 variant on 950DT.
+guide_sections:
+  ascend: |
+    ### GLM-5.3 on Ascend
+
+    These configurations follow the [v0.34.0rc tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/GLM5.2.md)
+    and pin vLLM Ascend v0.34.0rc1. Use the Python frontend and keep
+    thinking enabled. Use the same image and checkpoint on all nodes.
+    The container overrides for core checkpoints preserve explicit links.
+    Use the ModelScope checkpoints below for the tutorial configurations.
+
+    | Hardware | ModelScope checkpoint | Deployment |
+    | --- | --- | --- |
+    | A2 | [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) | Four nodes, DP4 × TP8, 135,000 tokens |
+    | A3 | [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) | One node, TP16, 32,768 tokens or two nodes, DP8 × TP4, 202,752 tokens |
+    | 950DT | [W8A8C8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) | Two nodes, TP8 × PP2, 135,000 tokens |
+    | 950DT | [W4A4C8 MXFP4](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) | One node, TP8, 135,000 tokens. Review the [accuracy warning](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm53-w4a4c8-accuracy-notice) before use. |
+
+    Set `HEAD_IP` to the first node's address, `NODE_IP` to each node's
+    local address and `IFACE_NAME` to its network interface. The A2 and A3
+    multi-node presets use internal DP load balancing on RPC port 12980.
+    Keep rank 0 implicit on the API node. Run the other nodes headless.
+
+    For [PD with PP and PCP](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#513-prefill-decode-disaggregation),
+    [Memcache pooling](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#514-memcache-kv-cache-pool-deployment)
+    and [1M context](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#52-1m-context-configuration),
+    follow the hardware-specific scripts. The builder cannot reproduce the
+    combined PP and PCP layout or two independent 950DT Prefill instances.

@@ -1,63 +1,62 @@
-# Source: https://github.com/vllm-project/vllm/blob/2b635e9014c3914b3e881e02ee88b4ddc4d6989d/recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml
-# Extracted with vllm-project/recipes@afa74b7acb2a1ce7372115807e9fe45f2b168171.
+# Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md
 meta:
+  date_updated: 2026-12-13
   default_variant:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8
   hardware:
-    ascend_910b: verified
+    ascend_910b: supported
     ascend_910c: supported
     ascend_950dt: supported
 hardware_notes:
   ascend_910b:
-    title: W4A8 prefill/decode disaggregation on Atlas 800I A2 (910B4)
+    title: W4A8 on two Atlas 800I A2 servers
     body: |
-      Only W4A8 (Ascend) is supported on this hardware. Keep KV Offload at Off
-      and the A2 W4A8 two-node preset selected: Simple KV Offload does not compose
-      with this PD lane, and the Baseline command has no Ascend PD wiring.
+      Use W4A8 for both colocated and disaggregated serving. For direct PD
+      transfer, keep KV Offload off and use the A2 PD preset. Prepare each
+      host before starting Docker.
 
-      The rendered `docker run` covers the NPU device nodes and the driver,
-      DCMI and `npu-smi` mounts. A validated A2 host also needs the entries
-      below, which the renderer does not emit.
-
-      **Both nodes**
-      - add `--ipc=host`; the command pins 512g of shared memory for the Engram
-        CPU offload and the local DP shared memory, and the renderer emits only
-        one of the two IPC flags
-      - add `--device /dev/devmm_svm`
-      - add `-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi`
-      - add `-v /etc/hccn.conf:/etc/hccn.conf` so HCCL can read the RoCE
+      - Use `--ipc=host` with 512 GiB of shared memory available on the host
+        for Engram and local DP. Omit `--shm-size` with host IPC.
+      - Mount `/usr/local/Ascend/driver/tools/hccn_tool` at the same path.
+      - Include localhost and both node addresses in `no_proxy` and add
+        `/usr/local/lib/` to `LD_LIBRARY_PATH` inside each container.
+      - Add `--device /dev/devmm_svm`
+      - Add `-v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi`
+      - Add `-v /etc/hccn.conf:/etc/hccn.conf` so HCCL can read the RoCE
         configuration
-      - add `-v /var/log/npu:/var/log/npu`
-      - mount the checkpoint directory read-only at the same path on both
+      - Add `-v /var/log/npu:/var/log/npu`
+      - Mount the checkpoint directory read-only at the same path on both
         nodes, and serve that path instead of the repository id
-      - do not `pkill vllm` inside the container; restart it with `docker
+      - Do not `pkill vllm` inside the container; restart it with `docker
         restart` so the NPU processes exit with their parent
     link:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
-      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html
   ascend_950dt:
     title: Docker setup for Ascend 950DT
     body: >-
       Use the vLLM Ascend `v0.34.0rc1-a5` image shown in the Docker tab.
-      Mount the checkpoint at the same absolute path on both nodes and use
-      that path in both serving commands. Check the required driver and verify
+      Mount the checkpoint at the same absolute path on every node and use
+      that path in each serving command. Check the driver and verify
       that `cann_ops_transformer` and `fastokens>=0.3.5` are available in
-      both worker containers.
+      each worker container. For PD, first run
+      `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in every launch
+      shell so Docker can pass the JSON value to each worker unchanged.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
-      href: https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L148-L184
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L148-L184
   ascend_910c:
     title: Docker setup for Ascend A3
     body: >-
       Download the W4A8 checkpoint from ModelScope and mount it at the same
-      absolute path on both nodes. Replace the model ID in the serving commands
+      absolute path on every node. Replace the model ID in the serving commands
       with that path. Add the HCCN tool and `/etc/hccn.conf` mounts from the
       tutorial. Launch without HTTP proxies for the cluster network, and
       include `/usr/local/lib/` in the container's `LD_LIBRARY_PATH`.
     link:
       label: vLLM Ascend v0.34 RC Docker setup
-      href: https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L104-L124
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L104-L124
 strategy_hardware:
   single_node_tp:
     npu: unsupported
@@ -65,12 +64,15 @@ strategy_hardware:
     npu: unsupported
   single_node_dep:
     npu: unsupported
+    ascend_910c: supported
+    ascend_950dt: supported
   multi_node_tp:
     npu: unsupported
   multi_node_tep:
     npu: unsupported
   multi_node_dep:
     npu: unsupported
+    ascend_910b: supported
   pd_cluster:
     npu: unsupported
     ascend_910b: supported
@@ -99,18 +101,11 @@ variants:
     precision: int4
     vram_minimum_gb: 529
     description: >-
-      ModelSlim W4A8 with INT8 Engram tables for two-node PD deployments.
+      ModelSlim W4A8 with INT8 Engram tables for colocated and PD deployments.
       A2 uses eight devices per node and A3 uses sixteen.
     supported_hardware: [ascend_910b, ascend_910c]
     supported_features: [tool_calling, reasoning, spec_decoding]
     min_vllm_version: '0.34.0'
-    install:
-      pip: false
-      docker:
-        command: 'docker pull "quay.io/ascend/vllm-ascend:${ASCEND_IMAGE_TAG:?Set ASCEND_IMAGE_TAG for your hardware}"'
-        note: >-
-          Set ASCEND_IMAGE_TAG=v0.34.0rc1 for A2 or
-          ASCEND_IMAGE_TAG=v0.34.0rc1-a3 for A3 before running the pull command.
     tp:
       ascend_910b: 1
       ascend_910c: 1
@@ -137,28 +132,17 @@ variants:
     hardware_overrides:
       ascend_910b:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
-        docker_shm_size: "512g"
+        docker_ipc: host
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
-            note: >-
-              Run `export ASCEND_IMAGE_TAG=v0.34.0rc1`
-              before pulling the A2 image.
             vllm_version: '0.34.0'
         extra_args:
-          - '--gpu-memory-utilization'
-          - '0.97'
           - '--served-model-name'
           - dsv41
           - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
-          - '--reasoning-parser'
-          - deepseek_v41
-          - '--tool-call-parser'
-          - deepseek_v41
-          - '--enable-auto-tool-choice'
         extra_env:
-          HCCL_OP_EXPANSION_MODE: AIV
           HCCL_CONNECT_TIMEOUT: '1200'
           HCCL_INTRA_ROCE_ENABLE: '1'
           VLLM_ENGINE_READY_TIMEOUT_S: '36000'
@@ -170,32 +154,42 @@ variants:
         install:
           pip: false
           docker:
-            note: >-
-              The A3 PD preset requires the vLLM 0.34.0 stack with PCP-aware
-              device sharding. Run `export ASCEND_IMAGE_TAG=v0.34.0rc1-a3`
-              before pulling the A3 image.
+            vllm_version: '0.34.0'
         extra_args:
           - '--served-model-name'
           - dsv41
           - Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8
           - Eco-Tech/DeepSeek-V4.1-Flash-1017-W4A8
         extra_env:
-          VLLM_USE_FASTOKENS: '1'
           VLLM_ENGINE_READY_TIMEOUT_S: '36000'
+  # The core 1017 and 0909 checkpoints share a hardware_overrides map.
+  # Apply each image once and scope the serving alias to the 1017 presets.
   default:
     tp:
       ascend_950dt: 1
     hardware_overrides:
+      ascend_910b:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
+        docker_ipc: host
+        docker_serve_command: vllm serve
+        install: &core_install
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: Use W4A8 on A2 and A3 or the 1017 MXFP checkpoint on 950DT for the v0.34 tutorial.
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_ipc: host
+        docker_serve_command: vllm serve
+        install: *core_install
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_shm_size: 512g
         docker_serve_command: vllm serve
         install:
           pip: false
+          docker: { vllm_version: '0.34.0' }
         extra_args:
-          - '--served-model-name'
-          - dsv41
-          - deepseek-ai/DeepSeek-V4.1-Flash-1017
           - '--max-model-len'
           - '1048576'
           - '--max-num-seqs'
@@ -209,11 +203,8 @@ variants:
           - '--engram-config'
           - '{"cpu_offload":true,"dp_shared_memory":true}'
           - '--trust-remote-code'
-          - '--renderer-num-workers'
-          - '4'
         extra_env:
           VLLM_USE_V2_MODEL_RUNNER: '1'
-          VLLM_USE_FASTOKENS: '1'
           HCCL_OP_EXPANSION_MODE: CCU_SCHED
           HCCL_BUFFSIZE: '1600'
           HCCL_CONNECT_TIMEOUT: '1200'
@@ -223,14 +214,152 @@ variants:
           OMP_NUM_THREADS: '10'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
 presets:
+  ascend_910b_core_python:
+    label: A2 core checkpoints (Python)
+    hardware: ascend_910b
+    variants: [default, fp8]
+    default: true
+    select: { frontend: python }
+  ascend_910c_core_python:
+    label: A3 core checkpoints (Python)
+    hardware: ascend_910c
+    variants: [default, fp8]
+    default: true
+    select: { frontend: python }
+  ascend_950dt_core_python:
+    label: 950DT core checkpoints (Python)
+    hardware: ascend_950dt
+    variants: [fp8]
+    default: true
+    select: { frontend: python }
+  ascend_a2_w4a8_colocated:
+    label: A2 W4A8 on two nodes (TP8 × DP2)
+    hardware: ascend_910b
+    strategy: multi_node_dep
+    variants: [ascend_w4a8]
+    default: true
+    data_parallel_lb: internal
+    select:
+      frontend: python
+      nodes: 2
+      kv_offload: 'off'
+      features: &colocated_features
+        reasoning: true
+        tool_calling: true
+        spec_decoding: true
+        encoder_parallel: false
+    args:
+      - '--port'
+      - '8000'
+      - '--data-parallel-rpc-port'
+      - '13399'
+      - '--tensor-parallel-size'
+      - '8'
+      - '--data-parallel-size-local'
+      - '1'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--max-num-seqs'
+      - '32'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--async-scheduling'
+      - '--enable-prefix-caching'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_flashcomm1":true,"enable_shared_expert_dp":true}'
+    json_args:
+      '--speculative-config':
+        enforce_eager: true
+    env:
+      HCCL_IF_IP: $NODE_IP
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_BUFFSIZE: '1024'
+      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+    source:
+      label: v0.34 RC A2 two-node colocated serving
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L3034-L3116
+    runbook: >-
+      Set HEAD_IP to the first server's address on both nodes. Set NODE_IP
+      and IFACE_NAME locally on each server. Start the head first, then the
+      headless rank on the second server. Send requests to port 8000 on the
+      head. The tutorial covers smoke requests and 16K input, with longer
+      contexts and higher concurrency still to be qualified.
+  ascend_a3_w4a8_colocated:
+    label: A3 W4A8 on one node (TP4 × DP4)
+    hardware: ascend_910c
+    strategy: single_node_dep
+    variants: [ascend_w4a8]
+    default: true
+    remove_args: ['--trust-remote-code', '--seed']
+    select: &single_node
+      frontend: python
+      kv_offload: 'off'
+      features: *colocated_features
+    args:
+      - '--port'
+      - '8900'
+      - '--tensor-parallel-size'
+      - '4'
+      - '--data-parallel-size'
+      - '4'
+      - '--max-model-len'
+      - '150000'
+      - '--max-num-batched-tokens'
+      - '8192'
+      - '--max-num-seqs'
+      - '32'
+      - '--gpu-memory-utilization'
+      - '0.9'
+      - '--async-scheduling'
+      - '--no-swa-bounded-replay'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_fused_mc2":1,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+    env:
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: AIV
+    source:
+      label: v0.34 RC A3 single-node serving
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L267-L323
+  ascend_a5_mxfp_colocated:
+    label: 950DT MXFP on one node (TP1 × DP8)
+    hardware: ascend_950dt
+    strategy: single_node_dep
+    variants: [default]
+    default: true
+    select: *single_node
+    args:
+      - '--served-model-name'
+      - dsv41
+      - deepseek-ai/DeepSeek-V4.1-Flash-1017
+      - '--host'
+      - 0.0.0.0
+      - '--port'
+      - '8000'
+      - '--tensor-parallel-size'
+      - '1'
+      - '--data-parallel-size'
+      - '8'
+      - '--max-num-batched-tokens'
+      - '4096'
+      - '--no-swa-bounded-replay'
+      - '--compilation-config'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"multistream_overlap_shared_expert":true,"combine_quant_mode":4}'
+    source:
+      label: v0.34 RC 950DT single-node serving
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L218-L265
   ascend_a2_w4a8_pd:
     label: Ascend A2 W4A8 PD (1P + 1D)
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8]
-    # The only qualified 910B path: Ascend Router + Mooncake (Ascend) are
-    # opt-in through this preset, so selecting ascend_910b + pd_cluster lands
-    # here instead of the Baseline command, which has no Ascend PD wiring.
     default: true
     # The proxy runs on the prefill node, where the builder's client-facing
     # default (30000) collides with the prefill Mooncake handshake port. Pin
@@ -240,17 +369,19 @@ presets:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
-      kv_offload: false
+      kv_offload: 'off'
       features:
+        reasoning: true
+        tool_calling: true
         spec_decoding: true
         # The base encoder_parallel feature would add --mm-encoder-tp-mode data,
         # which the validated command does not pass.
         encoder_parallel: false
     source:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
-      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4.1-Flash.html
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html
       key: dsv41-a2-w4a8-pd
-      revision: '2026-12-03'
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     # Both roles pull KV from their peer with MooncakeConnectorV2 in batch
     # mode; KV ports are the validated 30000/30100. The edit targets the
     # catalog connector by name so a composed KV-offload tier stays intact
@@ -264,6 +395,20 @@ presets:
     # NVIDIA lane; DeepGEMM is not built on Ascend, so restate vLLM's default.
     env:
       VLLM_DEEP_GEMM_WARMUP: relax
+      HCCL_OP_EXPANSION_MODE: AIV
+    args: ['--gpu-memory-utilization', '0.97']
+    points:
+      original:
+        label: Original ports (proxy 9050)
+        default: true
+      tutorial:
+        label: Tutorial ports (proxy 2999)
+        router_port: 2999
+        roles:
+          prefill:
+            args: ['--port', '7100', '--data-parallel-rpc-port', '12321']
+          decode:
+            args: ['--port', '7100', '--data-parallel-rpc-port', '12321']
     runbook: |
       ## Topology
 
@@ -277,7 +422,9 @@ presets:
       HTTP servers from `--port` (17100-17101), decode eight (17100-17107).
       Both pools use the rendered DP RPC port 19321. Each pool coordinates on
       its own node, so the port only has to be free there. The Ascend proxy
-      lists all ten endpoints and binds port 9050 for clients.
+      lists all ten endpoints and binds port 9050 for clients by default.
+      The Tutorial ports option uses HTTP 7100–7101 and 7100–7107, RPC 12321
+      and proxy port 2999. KV ports stay at 30000 and 30100.
 
       ## Environment
 
@@ -394,6 +541,7 @@ presets:
       - '--data-parallel-rpc-port'
       - '12321'
     env:
+      VLLM_USE_FASTOKENS: '1'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -463,8 +611,8 @@ presets:
             kv_port: '30100'
     source:
       label: v0.34 RC A3 1P1D tutorial
-      href: https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L885-L1248
-      revision: c8832bffa5e3276067f00523c68520e3468e1a8e
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L944-L1306
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     runbook: >-
       Use two dedicated sixteen-device nodes. The native DP supervisor starts
       four Prefill endpoints on ports 7100–7103 and sixteen Decode endpoints on
@@ -490,15 +638,151 @@ presets:
         encoder_parallel: false
       kv_offload: 'off'
     args:
+      - '--served-model-name'
+      - dsv41
+      - deepseek-ai/DeepSeek-V4.1-Flash-1017
+      - '--renderer-num-workers'
+      - '4'
       - '--port'
       - '7100'
       - '--data-parallel-rpc-port'
       - '12321'
       - '--enable-prefix-caching'
     env:
+      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
+      VLLM_USE_FASTOKENS: '1'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
+    points:
+      direct:
+        label: DP8 Prefill and DP8 Decode
+        default: true
+      pcp8:
+        label: PCP8 Prefill (experimental)
+        description: One Prefill endpoint on port 7100 and eight Decode endpoints.
+        roles:
+          prefill:
+            pcp: 8
+            args: ['--max-num-batched-tokens', '16384']
+            json_args:
+              '--additional-config':
+                enable_pcp_o_proj_weight_sharding: true
+              # Retain the connector's generated DP/TP/PP layout on both roles.
+              '--kv-transfer-config': &pcp_transfer
+                kv_connector_extra_config: {}
+          decode:
+            json_args:
+              '--kv-transfer-config': *pcp_transfer
+      wide_ep:
+        label: DP16 Decode on two nodes
+        description: Start both Decode nodes before checking the sixteen endpoints.
+        roles:
+          decode:
+            nodes: 2
+            args: ['--host', '$LOCAL_IP']
+            env:
+              HCCL_IF_IP: $NODE_IP
+              VLLM_HOST_IP: $LOCAL_IP
+      memcache:
+        label: MemCache
+        description: Start MemCache MetaService and configure embedded clients on both nodes before launching
+          the engines.
+        env:
+          MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
+        roles:
+          decode:
+            json_args:
+              --kv-transfer-config:
+                kv_connector: MultiConnector
+                kv_role: kv_consumer
+                kv_load_failure_policy: fail
+                kv_connector_extra_config:
+                  prefill: null
+                  decode: null
+                  connectors:
+                  - kv_connector: MooncakeConnectorV2
+                    kv_role: kv_consumer
+                    kv_port: 27010
+                  - kv_connector: AscendStoreConnector
+                    kv_role: kv_consumer
+                    kv_connector_extra_config:
+                      backend: memcache
+                      lookup_rpc_port: '0'
+                      use_layerwise: false
+                kv_port: null
+          prefill:
+            json_args:
+              --kv-transfer-config:
+                kv_connector: MultiConnector
+                kv_role: kv_producer
+                kv_load_failure_policy: fail
+                kv_connector_extra_config:
+                  prefill: null
+                  decode: null
+                  connectors:
+                  - kv_connector: MooncakeConnectorV2
+                    kv_role: kv_producer
+                    kv_port: 26010
+                  - kv_connector: AscendStoreConnector
+                    kv_role: kv_producer
+                    kv_connector_extra_config:
+                      backend: memcache
+                      lookup_rpc_port: '0'
+                      use_layerwise: false
+                kv_port: null
+      mooncake:
+        label: Mooncake Store (pool verification)
+        description: Experimental layerwise Prefill. Prepare Mooncake Store first. Local prefix caching is off
+          on both roles for verification.
+        remove_args:
+        - --enable-prefix-caching
+        args:
+        - --no-enable-prefix-caching
+        env:
+          MOONCAKE_CONFIG_PATH: $MOONCAKE_CONFIG_PATH
+          PYTHONHASHSEED: '0'
+        roles:
+          prefill:
+            json_args:
+              --kv-transfer-config:
+                kv_connector: MultiConnector
+                kv_role: kv_producer
+                kv_load_failure_policy: fail
+                kv_connector_extra_config:
+                  prefill: null
+                  decode: null
+                  connectors:
+                  - kv_connector: MooncakeConnectorV2
+                    kv_role: kv_producer
+                    kv_port: 26010
+                  - kv_connector: AscendStoreConnector
+                    kv_role: kv_producer
+                    kv_connector_extra_config:
+                      backend: mooncake
+                      lookup_rpc_port: '0'
+                      use_layerwise: true
+                kv_port: null
+          decode:
+            json_args:
+              --kv-transfer-config:
+                kv_connector: MultiConnector
+                kv_role: kv_consumer
+                kv_load_failure_policy: fail
+                kv_connector_extra_config:
+                  prefill: null
+                  decode: null
+                  connectors:
+                  - kv_connector: MooncakeConnectorV2
+                    kv_role: kv_consumer
+                    kv_port: 27010
+                  - kv_connector: AscendStoreConnector
+                    kv_role: kv_consumer
+                    kv_connector_extra_config:
+                      backend: mooncake
+                      lookup_rpc_port: '0'
+                      use_layerwise: false
+                kv_port: null
     roles:
       prefill:
         nodes: 1
@@ -562,29 +846,69 @@ presets:
             kv_connector_extra_config: null
     source:
       label: v0.34 RC 950DT 1P1D tutorial
-      href: https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L347-L776
-      revision: c8832bffa5e3276067f00523c68520e3468e1a8e
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L347-L844
+      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
     runbook: >-
-      The native vLLM supervisor starts eight HTTP endpoints per role on
+      Export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on every host before
+      starting Docker. By default the supervisor starts eight endpoints per role on
       ports 7100–7107. The separate DP groups each use RPC port 12321.
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
 guide_sections:
   ascend: |
-    ## Ascend A3 and 950DT 1P1D
+    ### Colocated and disaggregated serving
 
-    A3 uses the [W4A8 ModelScope checkpoint](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8)
-    on two sixteen-device nodes. 950DT uses the
-    [official MXFP checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-    on two eight-device nodes with 512 GiB of container shared memory.
-    Prepare the driver and weights using the
-    [v0.34 RC container setup](https://github.com/vllm-project/vllm-ascend/blob/c8832bffa5e3276067f00523c68520e3468e1a8e/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L95-L186).
+    Use [the v0.34 RC container setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html)
+    and mount the same checkpoint path on every host. Choose
+    [W4A8](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8)
+    on A2/A3 and [1017 MXFP](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+    on 950DT. The W4A8 commands and KV budgets are specific to those weights.
 
-    1. In **Cluster env**, enter `PREFILL_NODE_1`, `DECODE_NODE_1`,
-       `IFACE_NAME` and the Router host used by the client.
-    2. Apply the Docker setup for your hardware, then run the **Prefill** and
-       **Decode** tab commands on their respective hosts. Each command starts
-       all local DP ranks.
-    3. Check the workers' `/health` endpoints, then run the **Router** command
-       and send a request through port 1999.
+    - **Colocated** uses two eight-device A2 hosts, one sixteen-device A3
+      host or one eight-device 950DT host. Send requests for `dsv41` to
+      port 8900 on A3 and 8000 on A2 or 950DT.
+    - **PD** uses separate Prefill and Decode servers. Set the node addresses,
+      interface and router host in Cluster env. On 950DT, first run
+      `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` on every host.
+      For wide EP, set `LOCAL_IP` and `NODE_IP` on each Decode host to its
+      own service and communication IPs. The two Decode hosts share the
+      first host's DP address and use start ranks 0 and 8.
+    - Check `/health` on each endpoint before starting the proxy. Append
+      `--workers 4` to the A3 and 950DT proxy command and use port 1999.
+      A2 uses port 9050 by default or 2999 with the tutorial ports.
+
+    #### KV cache pools for 1P1D
+
+    Keep KV Offload off. Both 950DT pool points retain MooncakeConnectorV2
+    for live KV transfer and add AscendStoreConnector for prefix reuse. Prepare
+    the backend first. Export `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` and
+    the absolute client configuration path in each launch shell. Docker mounts
+    the client file read-only. Set the proxy port to 1999 and add `--workers 4`
+    after all eight endpoints per host pass their health checks.
+
+    - **950DT [MemCache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool).**
+      Install the MemFabric and MemCache clients. Start one MetaService with
+      `meta.conf` and set `MMC_LOCAL_CONFIG_PATH` to each node's `mmc-local.conf`.
+      The example uses embedded clients contributing 25 GB per worker. Budget
+      for eight workers per host in addition to Engram and model loading.
+      Both roles keep local prefix caching on and disable layerwise storage.
+    - **950DT [Mooncake Store verification](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#deepseek-v41-950dt-mooncake-pool).**
+      Follow the device and network mount instructions and install the NPU
+      client with session and range APIs. Start one master on port 50088 with
+      metrics on 19003 and a 300000 ms KV lease. Set `MOONCAKE_CONFIG_PATH` to
+      each node's `mooncake.json`. Layerwise Prefill is experimental. This point
+      disables local prefix caching on both roles. After verifying external
+      prefix hits, replace `--no-enable-prefix-caching` with
+      `--enable-prefix-caching` on both roles and restart for serving.
+
+    **A2 and A3.** The builder requires direct transfer for PCP4. Use the
+    [pooled role scripts](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#53-1p1d-deployment-with-memcache-kv-cache-pool)
+    for MultiConnector. Start MetaService first and set `PYTHONHASHSEED=0` on both
+    nodes. A3 uses one standalone provider per host and zero-capacity clients,
+    with layerwise storage on Prefill only. A2 uses embedded clients, batch
+    pull and non-layerwise storage with lookup IDs 0/1 for Prefill/Decode.
+    Keep `save_decode_cache=true` on A2 Decode and omit `--async-scheduling`
+    to avoid a stall after KV transfer. For DRAM-only operation, disable SSD
+    storage and omit `ubsio.*`. The optional SSD example erases the selected
+    device on startup.

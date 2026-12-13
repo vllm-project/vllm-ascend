@@ -1,15 +1,15 @@
 # Source: https://github.com/vllm-project/vllm/blob/8f01832a3f38c69a6466e414c355348ae66f0d8f/recipes/models/stepfun-ai/Step-5-Preview.yaml
 # Extracted with vllm-project/recipes@f1c5fcbdace396e8a6851c5e33d651681f9c31d8.
 meta:
-  date_updated: 2026-12-03
+  date_updated: 2026-12-13
   default_variant:
     ascend_950dt_8x: ascend_w8a8_mxfp8
   hardware:
-    # validated by the vLLM Ascend tutorial on 950DT products (96 GB x 8)
-    ascend_950dt_8x: verified
+    # The tutorial uses a different image tag for this topology.
+    ascend_950dt_8x: supported
 strategy_hardware:
-  # The tutorial validates one topology: two 950DT nodes in one DP4 x TP4 x EP16
-  # group. Every other strategy is opted out on NPU.
+  # The six-node PD example requires TP4 x PP4 Prefill and multi-host
+  # internal DP Decode. Keep it in the guide until both can be rendered.
   single_node_tp:
     npu: unsupported
   single_node_tep:
@@ -40,15 +40,27 @@ hardware_overrides:
     extra_args:
       - '--trust-remote-code'
 variants:
+  default:
+    hardware_overrides:
+      ascend_950dt_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_shm_size: 60g
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: For the Ascend tutorial, select the W8A8 MXFP8 checkpoint. Native FP8 is outside its scope.
   ascend_w8a8_mxfp8:
     model_id: Eco-Tech/Step-5-Preview-w8a8-mxfp8
+    min_vllm_version: '0.34.0'
     label: W8A8 MXFP8 (Ascend 950DT)
     precision: mxfp8
     # 273 safetensors shards total 658.89 GB on ModelScope, x 1.2 headroom.
     vram_minimum_gb: 791
     description: >-
       Ascend-adapted W8A8-MXFP8 checkpoint of Step-5-Preview (~604B total, 27B
-      active), validated only on Atlas 950DT products with eight 96 GB NPUs per
+      active), for Atlas 950DT products with eight 96 GB NPUs per
       node. The Hugging Face checkpoints use a different quantization format
       and are not interchangeable with this one.
     supported_hardware:
@@ -56,7 +68,7 @@ variants:
     hub: modelscope
     extra_args:
       - '--host'
-      - '0.0.0.0'
+      - $LOCAL_IP
       - '--port'
       - '7778'
       - '--served-model-name'
@@ -80,14 +92,17 @@ variants:
     install:
       pip: false
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+        command: docker pull quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        note: Use the same 950DT RC1 image on both hosts. Check that fastokens >= 0.2.0 is installed in the container.
     hardware_overrides:
       ascend_950dt_8x:
-        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_shm_size: 60g
         docker_serve_command: vllm serve
         install:
           pip: false
+          docker:
+            vllm_version: "0.34.0"
 presets:
   ascend_950dt_w8a8_mxfp8_colocated:
     label: 950DT co-located (DP4 x TP4, 2 nodes)
@@ -102,14 +117,15 @@ presets:
       serves the API and node 1 joins headless at DP rank 2.
     source:
       label: vLLM Ascend Step-5-Preview tutorial, multi-node co-located deployment
-      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html
+      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L162-L305
       key: step-5-preview-950dt-colocated
-      revision: '2026-11-28'
+      revision: 'a201a3291b3fb925d58f099c480f2f969a763f9a'
     image:
-      vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select:
       nodes: 2
     data_parallel_lb: internal
+    remove_args: ['--disable-custom-all-reduce', '--data-parallel-backend', '--enable-prefix-caching']
     args:
       - '--tensor-parallel-size'
       - '4'
@@ -134,11 +150,11 @@ presets:
 
       ## Environment
 
-      Set `HEAD_IP` to node 0's address, `NODE_IP` to the current node's own
-      communication IP and `IFACE_NAME` to the NIC that owns it. Unset the
-      proxy variables (`http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy`
-      and their upper-case forms) before launching; the recipe cannot express
-      an unset.
+      Set `LOCAL_IP` to this node's service IP and `HEAD_IP` to node 0's
+      service IP. Set `NODE_IP` to this node's communication IP and
+      `IFACE_NAME` to the NIC that owns it. Before launching, unset the proxy
+      variables (`http_proxy`, `https_proxy`, `ftp_proxy`, `all_proxy` and their
+      upper-case forms) on both nodes.
 
       ## Startup
 
@@ -149,11 +165,10 @@ hardware_notes:
   ascend_950dt_8x:
     title: Atlas 950DT runs the W8A8-MXFP8 checkpoint on two nodes
     body: >-
-      Validated in the vLLM Ascend tutorial on Atlas 950DT products (8 NPUs,
-      96 GB HBM each) with quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
-      and the ModelScope checkpoint Eco-Tech/Step-5-Preview-w8a8-mxfp8. Pick the
-      W8A8 MXFP8 (Ascend 950DT) variant and the co-located preset; the Hugging
-      Face FP8 and NVFP4 checkpoints are not validated on Ascend. The Docker
+      Use two Atlas 950DT nodes (8 NPUs, 96 GB HBM each) with
+      quay.io/ascend/vllm-ascend:v0.34.0rc1-a5, fastokens >= 0.2.0 and the
+      ModelScope checkpoint Eco-Tech/Step-5-Preview-w8a8-mxfp8. Pick the
+      W8A8 MXFP8 (Ascend 950DT) variant and the co-located preset. The Docker
       command starts the container with 60g of shared memory and --network host.
     link:
       label: Ascend 950DT deployment
@@ -171,25 +186,36 @@ guide_sections:
   ascend: |
     ### Ascend 950DT deployment
 
-    Step-5-Preview is validated on Atlas 950DT products only (8 x 96 GB NPUs
+    The Ascend tutorial covers Atlas 950DT products only (8 x 96 GB NPUs
     per node), with vLLM Ascend v0.34.0rc1 or later. The Ascend commands load
     the W8A8-MXFP8 checkpoint
     [`Eco-Tech/Step-5-Preview-w8a8-mxfp8`](https://www.modelscope.cn/models/Eco-Tech/Step-5-Preview-w8a8-mxfp8)
     from ModelScope (273 shards, 659 GB). The Hugging Face checkpoints use a
     different quantization format and are not interchangeable; select the
     **W8A8 MXFP8 (Ascend 950DT)** variant. The recipe pins
-    `quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5` and starts the
+    `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` and starts the
     container with `--network host` and 60g of shared memory.
 
     | Scenario | Nodes | Layout | Where |
     | --- | --- | --- | --- |
     | Co-located, 1M context | 2 | DP4 x TP4 x EP16 | Preset `ascend_950dt_w8a8_mxfp8_colocated` |
-    | PD separation (2P4D) | 6 | prefill DP1 x TP4 x PP4, decode DP8 x TP4 | [Tutorial, section 5.2](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html#52-multi-node-pd-separation-deployment-2p4d) |
-    | PD separation with KV cache pool | 6 | 2P4D plus `AscendStoreConnector` | [Tutorial, section 5.3](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool) |
+    | PD separation (2P4D) | 6 | prefill DP1 x TP4 x PP4, decode DP8 x TP4 | [Tutorial, section 5.2](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#52-multi-node-pd-separation-deployment-2p4d) |
+    | PD separation with KV cache pool | 6 | 2P4D plus `AscendStoreConnector` | [Tutorial, section 5.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#53-pd-separation-with-kv-cache-pool) |
+
+    **Before launch.** The [versioned tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L75-L148)
+    names a nightly image. This recipe uses the published 950DT RC1 tag.
+    In each container, verify `fastokens>=0.2.0` with `python -m pip show fastokens`
+    and `python -c "import fastokens"` before enabling `VLLM_USE_FASTOKENS=1`.
+    If you use Ascend Docker Runtime, follow the tutorial's device selection
+    and mounts instead of the generated explicit device list.
+
+    The example allows local media under `/`. Before exposing the API, remove
+    `--allowed-local-media-path /` or restrict it to a trusted media directory.
 
     **Placeholders in the generated commands.**
 
-    - `$HEAD_IP` - node 0's address. Every node passes it as
+    - `$LOCAL_IP` - this node's service IP, used for `--host`.
+    - `$HEAD_IP` - node 0's service IP. Every node passes it as
       `--data-parallel-address`.
     - `$NODE_IP` - the current node's own communication IP, used for
       `HCCL_IF_IP`. Set a different value on each node.
@@ -204,13 +230,19 @@ guide_sections:
     `Application startup complete`. Requests use `"model": "step"`, the
     recipe's `--served-model-name`.
 
-    **Features.** The validated command enables native MTP with three
+    **Features.** The co-located preset enables native MTP with three
     speculative tokens, the `step5` tool-call and reasoning parsers, FlashComm1,
     shared-expert data parallelism and shared-expert overlap.
 
-    **Not covered by the recipe.** The tutorial's PD separation (section 5.2)
-    and KV cache pool (section 5.3) layouts have no preset here: the prefill
-    role is one TP4 x PP4 engine, and this recipe's PD pools are limited to
-    data-parallel roles. Follow the tutorial's per-role scripts for those two
-    scenarios. The tutorial itself is pinned at
-    [vllm-ascend](https://github.com/vllm-project/vllm-ascend/blob/61d6ef601b71c404476dc0c24bf0a37a92ac9fa4/docs/source/tutorials/models/Step-5-Preview.md).
+    **Six-node PD.** Follow the linked role scripts for these reference
+    deployments. The builder cannot combine the single TP4 × PP4 Prefill
+    engine (layer split `24,25,25,18`) with internal DP8 × TP4 Decode
+    across four nodes. Only P0 and D0 serve port 7778. Register those two
+    endpoints with the proxy and keep Mooncake KV ports 48100/48200.
+
+    For the optional MemCache pool, keep direct Mooncake transfer and add
+    AscendStoreConnector on both sides. Prefill uses lookup ID 0 and
+    layerwise transfer. Decode uses ID 1 and disables layerwise transfer.
+    Start MetaService, check `/dev/uburma` and mount the node-specific client
+    configuration on each host. The six clients use `device_urma` and each
+    node's communication IP. See the [pool setup](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L587-L936).
