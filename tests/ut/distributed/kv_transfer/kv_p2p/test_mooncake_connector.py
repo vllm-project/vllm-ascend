@@ -2754,7 +2754,6 @@ class TestMooncakeConnectorForScheduler(unittest.TestCase):
         self.assertIsNotNone(connector.connector_scheduler)
         self.assertIsNone(connector.connector_worker)
 
-    @patch.object(MooncakeConnectorScheduler, "get_num_new_matched_tokens")
     def test_scheduler_tracks_kv_cache_config_for_loaded_groups(self):
         config = MockVllmConfig()
         kv_cache_config = MockKVCacheConfig()

@@ -143,7 +143,8 @@ class TestHCLLLibrary(TestBase):
         for method, symbol, args, check_args, check_result in cases:
             with self.subTest(symbol=symbol):
                 lib = HCCLLibrary.__new__(HCCLLibrary)
-                native = lib._funcs[symbol] = MagicMock(return_value=0)
+                native = MagicMock(return_value=0)
+                lib._funcs = {symbol: native}
 
                 result = getattr(lib, method)(*args)
 

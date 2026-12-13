@@ -1324,7 +1324,6 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         build_prefill.assert_called_once_with(0, common_attn_metadata)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
-    @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_for_graph_capture_decode_only(self, mock_get_cos_and_sin_mla):
         torch.Tensor.pin_memory = lambda x: x  # noqa
 
@@ -1403,7 +1402,6 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             str(ctx.exception),
         )
 
-    @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_chunked_metadata_without_chunked_prefill(self):
         common_attn_metadata = MagicMock()
         common_attn_metadata.num_reqs = 3
@@ -2106,6 +2104,9 @@ class TestAscendMLAImpl(TestBase):
         for device in (AscendDeviceType.A5, AscendDeviceType.A2):
             with self.subTest(device=device):
                 mock_get_ascend_device_type.return_value = get_hardware_profile(device)
+                # The mock is shared across subTest iterations; reset it so the
+                # call-count assertion below only sees the current iteration.
+                self.impl._process_weights_for_fused.reset_mock()
                 self.impl.process_weights_after_loading(torch.bfloat16)
 
                 self.impl._process_weights_for_fused.assert_called_once_with(torch.bfloat16)

@@ -454,10 +454,20 @@ def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
     seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
+    # The keyword case must not also pass 5 positionally: that would bind
+    # `num_speculative_steps` twice.
+    positional_steps = () if kwarg_form else (5,)
     steps_kwargs = {"num_speculative_steps": 5} if kwarg_form else {}
     with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5, **steps_kwargs)
-    parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
+        speculator._multi_step_decode(
+            2, False, batch_desc, None, seq_lens_cpu_upper_bound, *positional_steps, **steps_kwargs
+        )
+    if kwarg_form:
+        parent_decode.assert_called_once_with(
+            2, False, batch_desc, None, seq_lens_cpu_upper_bound, num_speculative_steps=5
+        )
+    else:
+        parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
 
 
 def test_prefill_filters_target_only_metadata():

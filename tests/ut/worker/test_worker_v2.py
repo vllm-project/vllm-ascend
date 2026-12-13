@@ -342,25 +342,31 @@ class TestNPUWorkerV2(TestBase):
 
     @staticmethod
     def _make_v2_warmup_worker(lmhead_tp, finegrained_graph):
-        """Common fixture for the V2 Triton warmup skip conditions."""
+        """Common fixture for the V2 Triton warmup skip conditions.
+
+        Returns an open ExitStack holding the patches: the caller must keep
+        it active (addCleanup(stack.close)) while calling
+        compile_or_warm_up_model(), exactly like the original separate tests
+        which ran the call inside the patch context.
+        """
         from vllm_ascend.worker.worker import NPUWorker
 
         ascend_config = SimpleNamespace(
             ascend_compilation_config=SimpleNamespace(enable_npugraph_ex=False),
             enable_cpu_binding=False,
         )
-        with ExitStack() as stack:
-            stack.enter_context(patch.object(NPUWorker, "__init__", lambda x, **kwargs: None))
-            stack.enter_context(patch.object(NPUWorker, "_warm_up_atb"))
-            stack.enter_context(patch.object(kw_module, "kernel_warmup"))
-            stack.enter_context(patch("vllm.triton_utils.HAS_TRITON", True))
-            stack.enter_context(patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead_tp))
-            mock_warmup_kernels = stack.enter_context(patch("vllm.v1.worker.gpu.warmup.warmup_kernels"))
-            stack.enter_context(patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config))
-            profile = stack.enter_context(patch("vllm_ascend.worker.worker.get_current_hardware_profile"))
-            stack.enter_context(patch("vllm_ascend.worker.worker.set_random_seed"))
-            profile.return_value = get_hardware_profile(AscendDeviceType.A2)
-            worker = NPUWorker()
+        stack = ExitStack()
+        stack.enter_context(patch.object(NPUWorker, "__init__", lambda x, **kwargs: None))
+        stack.enter_context(patch.object(NPUWorker, "_warm_up_atb"))
+        stack.enter_context(patch.object(kw_module, "kernel_warmup"))
+        stack.enter_context(patch("vllm.triton_utils.HAS_TRITON", True))
+        stack.enter_context(patch("vllm_ascend.utils.lmhead_tp_enable", return_value=lmhead_tp))
+        mock_warmup_kernels = stack.enter_context(patch("vllm.v1.worker.gpu.warmup.warmup_kernels"))
+        stack.enter_context(patch("vllm_ascend.worker.worker.get_ascend_config", return_value=ascend_config))
+        profile = stack.enter_context(patch("vllm_ascend.worker.worker.get_current_hardware_profile"))
+        stack.enter_context(patch("vllm_ascend.worker.worker.set_random_seed"))
+        profile.return_value = get_hardware_profile(AscendDeviceType.A2)
+        worker = NPUWorker()
         worker.model_runner = MagicMock()
         worker.model_runner.supports_v2_triton_warmup.return_value = False
         worker.model_runner._finegrained_tp_requires_graph = finegrained_graph
@@ -377,7 +383,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.compilation_config.cudagraph_capture_sizes = []
         worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
-        return worker, mock_warmup_kernels
+        return worker, mock_warmup_kernels, stack
 
     def test_compile_or_warm_up_model_skips_v2_warmup(self):
         """V2 Triton warmup must be skipped when either skip condition applies.
@@ -388,7 +394,8 @@ class TestNPUWorkerV2(TestBase):
         requirements would raise in _check_finegrained_tp_graph_step."""
         for lmhead_tp, finegrained_graph in ((True, False), (False, True)):
             with self.subTest(lmhead_tp=lmhead_tp, finegrained_graph=finegrained_graph):
-                worker, mock_warmup_kernels = self._make_v2_warmup_worker(lmhead_tp, finegrained_graph)
+                worker, mock_warmup_kernels, stack = self._make_v2_warmup_worker(lmhead_tp, finegrained_graph)
+                self.addCleanup(stack.close)
                 worker.compile_or_warm_up_model()
                 mock_warmup_kernels.assert_not_called()
 

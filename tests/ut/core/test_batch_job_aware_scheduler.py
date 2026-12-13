@@ -258,7 +258,8 @@ class TestRequestBucket(TestBase):
         self.assertTrue(self.bucket)
 
         # Same-length requests share a bucket entry but both stay in the bucket.
-        self.bucket.put(_MockRequest("req2", 100))
+        req2 = _MockRequest("req2", 100)
+        self.bucket.put(req2)
         self.assertEqual(len(self.bucket), 2)
 
         self.assertTrue(self.bucket.remove(req))
@@ -268,8 +269,6 @@ class TestRequestBucket(TestBase):
         self.assertFalse(self.bucket.remove(other))
 
         # Removing the last request cleans up the empty bucket entry.
-        req2 = _MockRequest("req2", 100)
-        self.bucket.put(req2)
         self.assertTrue(self.bucket.remove(req2))
         self.assertEqual(len(self.bucket._bucket), 0)
         self.assertEqual(len(self.bucket._sorted_lengths), 0)
@@ -277,17 +276,21 @@ class TestRequestBucket(TestBase):
         self.assertFalse(self.bucket)
 
     def test_peek_best_fit(self):
-        # Empty bucket and a bucket whose sorted index was drained return None.
+        # Empty bucket returns None.
         self.assertIsNone(self.bucket.peek_best_fit_request(100))
-        self.bucket._bucket[100] = deque()
-        self.bucket._sorted_lengths = []
-        self.assertIsNone(self.bucket.peek_best_fit_request(50))
 
         req = _MockRequest("req1", 100)
         self.bucket.put(req)
         # search_prefill_length=200: bisect_right on [100] returns idx=1,
         # idx-1=0 yields best_length=100 (exact match)
         self.assertIs(self.bucket.peek_best_fit_request(200), req)
+
+    def test_peek_best_fit_no_sorted_lengths_returns_none(self):
+        # Direct manipulation to test edge case: a bucket entry whose sorted
+        # index was drained returns None.
+        self.bucket._bucket[100] = deque()
+        self.bucket._sorted_lengths = []
+        self.assertIsNone(self.bucket.peek_best_fit_request(50))
 
     def test_peek_best_fit_returns_nearest_lower(self):
         r1 = _MockRequest("req1", 50)
@@ -492,7 +495,7 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.add_request(req)
         self.assertEqual(len(self.queue), 1)
 
-        # None requests and requests of unknown jobs are no-ops on removal.
+    def test_add_request_none_is_noop(self):
         self.queue.add_request(None)
         self.assertEqual(len(self.queue), 0)
 
