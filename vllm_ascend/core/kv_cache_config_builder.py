@@ -32,6 +32,11 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_ascend.core.kv_cache_backing import (
+    can_share_full_and_sliding_kv_cache,
+    uses_hybrid_backing,
+    uses_step_backing,
+)
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -41,6 +46,7 @@ from vllm_ascend.core.kv_cache_compat import (
     legacy_group_view,
 )
 from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -102,7 +108,7 @@ from vllm_ascend.models.step5.cache_config import (
 )
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import is_hidden_state_cache_spec, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
@@ -127,8 +133,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self,
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
-        *,
-        resolve_dcp_interleave: bool = True,
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
@@ -144,8 +148,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             if speculative is not None and speculative.method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
-        if resolve_dcp_interleave:
-            adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
+        adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
 
     def _get_release_groups(
@@ -307,7 +310,34 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             backing_bytes = get_layerwise_reuse_backing_bytes(probe)
             if backing_bytes is not None:
                 return backing_bytes
-        return self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups)
+        # Dedicated planners already account for their physical pools. Generic
+        # placements keep Core's descriptors even when V2 allocates private pages.
+        pool_bytes = self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups)
+        if pool_bytes is not None or len(kv_cache_groups) <= 1:
+            return pool_bytes
+
+        layers = {name: spec for group in kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
+        if get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY:
+            from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+
+            # NZ attention buffers are private. Only Mamba layers with the
+            # same slot reuse an ND state buffer across groups.
+            slots = get_310p_shared_cache_slots(
+                kv_cache_groups, vllm_config.cache_config.get_resolved_kv_cache_layout()
+            )
+            owners = {slots.get(name, name): spec for name, spec in layers.items()}
+            return sum(spec.page_size_bytes for spec in owners.values())
+
+        specs = layers.values()
+        if uses_hybrid_backing(specs):
+            # Hidden dumps remain live alongside the entire hybrid slab.
+            private = sum(spec.page_size_bytes for spec in specs if is_hidden_state_cache_spec(spec))
+            if private:
+                return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups) + private
+            return None
+        if uses_step_backing(vllm_config) or can_share_full_and_sliding_kv_cache(vllm_config, specs):
+            return None
+        return sum(spec.page_size_bytes for spec in specs)
 
     def _get_native_pool_bytes_per_block(
         self,

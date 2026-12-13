@@ -111,15 +111,9 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
         SimpleNamespace(block_size=384, prefix_cacheable=True),
     ]
     groups = [SimpleNamespace(kv_cache_spec=layout) for layout in layouts] if vllm_version_is("0.34.0") else layouts
-    local_groups = [groups[1]]
-    with (
-        patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]),
-        patch.object(worker_module, "get_kv_cache_config_builder", return_value=builder),
-    ):
+    with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", return_value=groups):
         assert builder.get_kv_cache_groups(config, {}) is groups
-        # A single rank can see a different block size from EngineCore.
-        assert worker_module.get_kv_cache_groups(worker.vllm_config, {}) is local_groups
-        assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
+    assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
     assert config.parallel_config.cp_kv_cache_interleave_size == 384

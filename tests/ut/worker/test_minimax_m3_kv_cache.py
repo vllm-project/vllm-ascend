@@ -101,7 +101,7 @@ def _minimax_groups(config, tp):
         draft = specs["draft"]
         specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
         specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
-    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
+    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs)
 
 
 def _config(tp, max_len):
@@ -168,7 +168,10 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
             assert by_name["main"] is not by_name["main.index_cache"]
             assert layouts["main.index_cache"].block_size == 256 * shards
             assert layouts["main"].page_size_bytes == layouts["main.index_cache"].page_size_bytes == 2 * page_bytes
-    built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
+    builder = AscendKVCacheConfigBuilder()
+    if hybrid:
+        assert builder._get_pool_bytes_per_block(config, groups) == sum(s.page_size_bytes for s in layouts.values())
+    built = builder.get_kv_cache_config_from_groups(config, groups, 5)
     scheduler_cache = generate_scheduler_kv_cache_config([built])
     assert scheduler_cache.num_blocks == built.num_blocks == 5
     config.cache_config.block_size = min(spec.block_size for spec in layouts.values())

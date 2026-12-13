@@ -170,7 +170,7 @@ def _vllm_config(max_model_len: int = 8192, num_gpu_blocks_override: int | None 
 def _planner_vllm_config():
     """Config for builder/planner dispatch: they read hf_config.model_type."""
     config = _vllm_config()
-    config.model_config.hf_config = SimpleNamespace(model_type="step5")
+    config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type="step5")
     # The generic planner probes vllm_config.attention_config.hisparse_config
     # before consulting the builder's pool-bytes hook.
     config.attention_config = SimpleNamespace(hisparse_config=None)

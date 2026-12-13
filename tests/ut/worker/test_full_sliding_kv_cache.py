@@ -9,21 +9,23 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.core.kv_cache_backing import can_share_full_and_sliding_kv_cache
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2 import attn_utils
-from vllm_ascend.worker.v2.attn_utils import (
-    allocate_shared_attention_kv_cache,
-    can_share_full_and_sliding_kv_cache,
-)
+from vllm_ascend.worker.v2.attn_utils import allocate_shared_attention_kv_cache
 
 
 def _config():
@@ -79,40 +81,53 @@ def test_partial_model_configs_keep_existing_path(config):
     assert not can_share_full_and_sliding_kv_cache(config, _specs(_cache_config()).values())
 
 
-@pytest.mark.parametrize("sliding_groups", [4, 5])
-@pytest.mark.parametrize("supports_shared", [False, True])
-@pytest.mark.parametrize("model_type", ["gemma4_text", "other_full_sliding_model", "step3p5", "step3p7"])
-def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, supports_shared, model_type):
+@pytest.mark.parametrize(
+    "model_type,sliding_groups,shared",
+    [("gemma3_text", 5, False), ("gpt_oss", 1, False), ("gemma4_text", 5, True), ("step3p5", 4, True)],
+)
+def test_pool_cost_matches_allocated_storage(monkeypatch, model_type, sliding_groups, shared):
     config = _config()
-    config.model_config.hf_text_config.model_type = model_type
+    config.model_config.hf_config = config.model_config.hf_text_config
+    config.model_config.hf_config.model_type = model_type
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
+    config.cache_config.num_gpu_blocks_override = None
+    config.cache_config.prefix_cache_retention_interval = None
+    config.cache_config.enable_extensible_kv_cache = False
+    config.model_config.original_max_model_len = config.model_config.max_model_len = 8
+    config.max_in_flight_tokens = 8
+    config.parallel_config.tensor_parallel_size = 1
     cache = _cache_config(sliding_groups)
-    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-    worker.vllm_config = config
-    worker.model_config = config.model_config
-    worker.get_kv_cache_spec = lambda: _specs(cache)
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=supports_shared, use_sparse=False, use_compress=False
-    )
-    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
-    # Divisible by both five and six; the unsupported runner must retain scaling.
-    available = 60 * cache.kv_cache_tensors[0].size
-    shares_pool = supports_shared and model_type in ("step3p5", "step3p7", "gemma4_text")
-    expected = available if shares_pool else available // (sliding_groups + 1)
-    assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
+    groups = cache.kv_cache_groups
+    configs = _specs(cache)
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        configs = make_layer_cache_configs(configs)
+        groups = [KVCacheGroup.from_layers({name: configs[name] for name in group.layer_names}) for group in groups]
+
+    monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: AscendKVCacheConfigBuilder())
+    per_group = cache.kv_cache_tensors[0].size // cache.num_blocks
+    cost = per_group * (1 if shared else len(groups))
+    # A partial final block must never enter the scheduler's block pool.
+    budget = 33 * cost - 1
+    (plan,) = kv_cache_planning.get_kv_cache_configs(config, [configs], [budget], groups)
+    assert plan.num_blocks == 32
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
+    raw = attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
+    storage = {}
+    for entry in raw.values():
+        for tensor in entry if isinstance(entry, tuple) else (entry,):
+            backing = tensor.untyped_storage()
+            storage[backing.data_ptr()] = backing.nbytes()
+    assert sum(storage.values()) == cost * plan.num_blocks
 
 
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
-@pytest.mark.parametrize(
-    "model_type,sliding_groups",
-    [("gemma3_text", 5), ("gemma4_text", 5), ("step3p5", 5), ("step3p7", 5), ("gemma3_text", 0)],
-)
-def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_source, model_type, sliding_groups):
+def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_source):
     config = _config()
-    config.model_config.hf_text_config.model_type = model_type
-    cache = _cache_config(sliding_groups)
-    # Use the same physical headroom for all three sources, divisible by six.
-    available = 60 * cache.kv_cache_tensors[0].size
+    available = 8193
     config.cache_config.kv_cache_memory_bytes = available if budget_source == "explicit" else None
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.vllm_config = config
@@ -121,15 +136,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     worker.device = torch.device("cpu")
     worker.init_snapshot = SimpleNamespace(free_memory=2 * available)
     worker.requested_memory = available + 3
-    worker.get_kv_cache_spec = lambda: _specs(cache)
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
-    worker.model_runner = SimpleNamespace(
-        profile_run=Mock(),
-        model_memory_usage=1,
-        supports_standardized_shared_kv_backing=True,
-        use_sparse=False,
-        use_compress=False,
-    )
+    worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=1)
     worker._kvpp_cache_allocation_plan = None
     worker._apply_kv_offload_decode_memory_constraints = Mock(side_effect=lambda size: size)
     profile = SimpleNamespace(
@@ -150,15 +157,10 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda _: nullcontext())
     monkeypatch.setattr(worker_module.envs, "VLLM_RANDOMIZE_DP_DUMMY_INPUTS", False)
     monkeypatch.setattr(worker_module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 1})
-    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
 
-    result = worker.determine_available_memory()
-
-    shares_pool = model_type in ("step3p5", "step3p7", "gemma4_text")
-    expected = available if shares_pool else available // (sliding_groups + 1)
-    assert result == expected
-    assert worker.available_kv_cache_memory_bytes == expected
-    worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
+    assert worker.determine_available_memory() == available
+    assert worker.available_kv_cache_memory_bytes == available
+    worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(available)
     worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
     assert memory_profiling.call_count == (budget_source == "profiled")
 

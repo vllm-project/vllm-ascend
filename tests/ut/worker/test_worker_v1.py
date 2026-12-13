@@ -8,11 +8,9 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
 from vllm.config.attention import AttentionConfig
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
@@ -186,146 +184,16 @@ class TestNPUWorker(TestBase):
             attention_config=SimpleNamespace(hisparse_config=object()), kv_transfer_config=None
         )
         budget = 3 * DEVICE_BUFFER_ALIGNMENT
-        scale = worker._scale_kv_cache_memory_for_multi_group
-        self.assertEqual(scale(budget), budget)
+        reserve = worker._reserve_hisparse_alignment
+        self.assertEqual(reserve(budget), budget)
         transfer = MagicMock()
         worker.vllm_config.kv_transfer_config = transfer
         transfer.has_connector.return_value = False
-        self.assertEqual(scale(budget), budget)
+        self.assertEqual(reserve(budget), budget)
         transfer.has_connector.return_value = True
-        self.assertEqual(scale(budget), budget - DEVICE_BUFFER_ALIGNMENT + 1)
-        self.assertEqual(scale(256), 0)
+        self.assertEqual(reserve(budget), budget - DEVICE_BUFFER_ALIGNMENT + 1)
+        self.assertEqual(reserve(256), 0)
         transfer.has_connector.assert_called_with("AscendStoreConnector")
-
-    def test_deepseek_v4_shared_tuple_layout_does_not_scale_budget(self):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        spec = MLAAttentionSpec(
-            block_size=512,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=torch.float16,
-            tokens_per_state=4,
-            model_version="deepseek_v4",
-        )
-        uniform_spec = UniformTypeKVCacheSpecs.from_specs({"attn": spec})
-        self.assertIsNotNone(uniform_spec)
-        assert uniform_spec is not None
-        groups = [
-            KVCacheGroupSpec(
-                layer_names=["attn"],
-                kv_cache_spec=uniform_spec,
-            )
-        ]
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.vllm_config = SimpleNamespace(attention_config=AttentionConfig())
-        worker.get_kv_cache_spec = MagicMock(return_value={"attn": spec})
-        worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
-
-        with patch("vllm_ascend.worker.worker.get_kv_cache_groups", return_value=groups):
-            self.assertEqual(worker._scale_kv_cache_memory_for_multi_group(12345), 12345)
-
-    def test_hybrid_budget_scaling_follows_runner_backing_layout(self):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        attn_spec = FullAttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            head_size_v=4,
-            dtype=torch.float16,
-        )
-        mamba_spec = MambaSpec(
-            block_size=2,
-            shapes=((2, 4),),
-            dtypes=(torch.float32,),
-        )
-        groups = [
-            KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attn_spec),
-            KVCacheGroupSpec(layer_names=["linear_attn"], kv_cache_spec=mamba_spec),
-        ]
-        layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
-        cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.vllm_config = SimpleNamespace(
-            attention_config=AttentionConfig(),
-            cache_config=cache_config,
-            # Connector identity must not change standardized shared-backing
-            # allocation or its corresponding budget calculation.
-            kv_transfer_config=SimpleNamespace(kv_connector="FutureConnector"),
-        )
-        worker.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3"))
-        worker.get_kv_cache_spec = MagicMock(return_value={"attn": attn_spec, "linear_attn": mamba_spec})
-        worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
-
-        for supports_standardized_backing, expected_budget in (
-            (True, 12345),
-            (False, 6172),
-        ):
-            with self.subTest(
-                supports_standardized_backing=supports_standardized_backing,
-            ):
-                worker.model_runner = SimpleNamespace(
-                    use_sparse=False,
-                    use_compress=False,
-                    supports_standardized_shared_kv_backing=supports_standardized_backing,
-                )
-                with patch("vllm_ascend.worker.worker.get_kv_cache_groups", return_value=groups):
-                    self.assertEqual(worker._scale_kv_cache_memory_for_multi_group(12345), expected_budget)
-
-    def test_pure_attention_multi_group_budget_scales_for_private_layout(self):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        spec = FullAttentionSpec(
-            block_size=2,
-            num_kv_heads=1,
-            head_size=4,
-            head_size_v=4,
-            dtype=torch.float16,
-        )
-        groups = [
-            KVCacheGroupSpec(
-                layer_names=["encoder_attn"],
-                kv_cache_spec=spec,
-            ),
-            KVCacheGroupSpec(
-                layer_names=["decoder_attn"],
-                kv_cache_spec=spec,
-            ),
-        ]
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.vllm_config = SimpleNamespace(
-            attention_config=AttentionConfig(),
-            cache_config=SimpleNamespace(
-                get_resolved_kv_cache_layout=lambda: SimpleNamespace(
-                    is_layer_compact=True,
-                    is_block_compact=True,
-                )
-            ),
-            kv_transfer_config=None,
-        )
-        worker.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="qwen3"))
-        worker.get_kv_cache_spec = MagicMock(
-            return_value={
-                "encoder_attn": spec,
-                "decoder_attn": spec,
-            }
-        )
-        worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(worker.get_kv_cache_spec())
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=True,
-            use_sparse=False,
-            use_compress=False,
-        )
-
-        with patch(
-            "vllm_ascend.worker.worker.get_kv_cache_groups",
-            return_value=groups,
-        ):
-            self.assertEqual(
-                worker._scale_kv_cache_memory_for_multi_group(12345),
-                6172,
-            )
 
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.ops")
@@ -1035,7 +903,6 @@ class TestNPUWorker(TestBase):
         worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=8192)
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
-        worker._scale_kv_cache_memory_for_multi_group = MagicMock(return_value=6144)
         worker._apply_kv_offload_decode_memory_constraints = MagicMock(return_value=4096)
 
         # Capture the active vLLM config while profile_run() executes, so we can
@@ -1052,8 +919,7 @@ class TestNPUWorker(TestBase):
 
         self.assertEqual(result, 4096)
         worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
-        worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192)
-        worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
+        worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(8192)
         self.assertEqual(profile_run_configs, [worker.vllm_config])
 
     def test_explicit_kv_cache_memory_converts_kvpp_budget_after_offload(self):
@@ -1064,7 +930,6 @@ class TestNPUWorker(TestBase):
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
         worker.model_runner = MagicMock()
-        worker._scale_kv_cache_memory_for_multi_group = MagicMock(return_value=6144)
         worker._apply_kv_offload_decode_memory_constraints = MagicMock(return_value=4096)
         # The KVPP plan consumes physical bytes and returns a block count;
         # the worker advertises the corresponding logical cache bytes.
@@ -1079,8 +944,7 @@ class TestNPUWorker(TestBase):
 
         self.assertEqual(worker.determine_available_memory(), 8 * (64 + 32))
         self.assertEqual(worker.available_kv_cache_memory_bytes, 4096)
-        worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192)
-        worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
+        worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(8192)
         plan.get_num_blocks.assert_called_once_with(4096)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
@@ -1139,7 +1003,6 @@ class TestNPUWorker(TestBase):
                     worker.init_snapshot = MagicMock(free_memory=init_free, total_memory=10000)
                     worker.requested_memory = 10000 * gpu_util
                     worker.model_runner = MagicMock()
-                    worker.model_runner.get_kv_cache_layer_configs.return_value = {}
                     worker.model_runner.model_memory_usage = 500
                     worker.cache_config = MagicMock()
                     worker.cache_config.gpu_memory_utilization = gpu_util

@@ -29,7 +29,14 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    HiddenStateCacheSpec,
+    KVCacheConfig,
+    KVCacheGroupRole,
+    MambaSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -127,6 +134,33 @@ def generic_specs():
 
 def builder_inputs(specs):
     return specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+
+
+@pytest.mark.parametrize("extract_hidden", [False, True])
+def test_hybrid_pool_aliases_state_but_keeps_hidden_dump_private(extract_hidden):
+    config = make_runtime()
+    config.model_config.hf_config.model_type = "qwen3_5"
+    config.model_config.hf_text_config = config.model_config.hf_config
+    config.cache_config = SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        num_gpu_blocks_override=None,
+        prefix_cache_retention_interval=None,
+    )
+    config.kv_transfer_config = None
+    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    state = MambaSpec(block_size=16, shapes=((256,),), dtypes=(torch.float32,))
+    specs = {"attention": attention, "state": state}
+    if extract_hidden:
+        specs["dump"] = HiddenStateCacheSpec(block_size=16, num_kv_heads=1, head_size=32, dtype=torch.bfloat16)
+    if vllm_version_is("0.34.0"):
+        groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
+    else:
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        groups = [KVCacheGroup.from_layers({name: cfg}) for name, cfg in make_layer_cache_configs(specs).items()]
+    builder = AscendKVCacheConfigBuilder()
+    cost = _pool_bytes_per_block_from_builder(builder, config, groups)
+    assert cost == attention.page_size_bytes * (2 if extract_hidden else 1)
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):
