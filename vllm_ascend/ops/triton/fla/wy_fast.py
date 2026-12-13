@@ -57,11 +57,9 @@ def recompute_w_u_fwd_kernel(
         global_offs_t = i_t * BT + offs_t
         mask_t = global_offs_t < T
 
-        # int64 so that bos/row * stride does not overflow int32 for large batches.
-        bos64 = bos.to(tl.int64)
-        offs_t_2d = global_offs_t.to(tl.int64)[:, None]
+        offs_t_2d = global_offs_t[:, None]
         offs_bt = tl.arange(0, BT)[None, :]
-        ptr_A = A + (bos64 * H + i_h) * BT + offs_t_2d * (H * BT) + offs_bt * 1
+        ptr_A = A + (bos * H + i_h) * BT + offs_t_2d * (H * BT) + offs_bt * 1
         mask_A = mask_t[:, None]
         b_A = tl.load(ptr_A, mask=mask_A, other=0.0).to(tl.float32)
 
@@ -75,25 +73,25 @@ def recompute_w_u_fwd_kernel(
             offs_v = i_v * BV + tl.arange(0, BV)[None, :]
             mask_v = (mask_t[:, None]) & (offs_v < V)
 
-            ptr_v = v + (bos64 * H + i_h) * V + offs_t_2d * (H * V) + offs_v * 1
+            ptr_v = v + (bos * H + i_h) * V + offs_t_2d * (H * V) + offs_v * 1
             b_v = tl.load(ptr_v, mask=mask_v, other=0.0).to(tl.float32)
 
             b_vb = b_v * b_beta[:, None]
             b_u = tl.dot(b_A, b_vb, allow_tf32=False)
 
-            ptr_u = u + (bos64 * H + i_h) * V + offs_t_2d * (H * V) + offs_v * 1
+            ptr_u = u + (bos * H + i_h) * V + offs_t_2d * (H * V) + offs_v * 1
             tl.store(ptr_u, b_u.to(ptr_u.dtype.element_ty), mask=mask_v)
 
         for i_k in range(tl.cdiv(K, BK)):
             offs_k = i_k * BK + tl.arange(0, BK)[None, :]
             mask_k = (mask_t[:, None]) & (offs_k < K)
-            ptr_k = k + (bos64 * Hg + i_h // (H // Hg)) * K + offs_t_2d * (Hg * K) + offs_k * 1
+            ptr_k = k + (bos * Hg + i_h // (H // Hg)) * K + offs_t_2d * (Hg * K) + offs_k * 1
             b_k = tl.load(ptr_k, mask=mask_k, other=0.0).to(tl.float32)
 
             b_kb = b_k * b_beta[:, None] * b_g[:, None]
             b_w = tl.dot(b_A, b_kb)
 
-            ptr_w = w + (bos64 * H + i_h) * K + offs_t_2d * (H * K) + offs_k * 1
+            ptr_w = w + (bos * H + i_h) * K + offs_t_2d * (H * K) + offs_k * 1
             tl.store(ptr_w, b_w.to(ptr_w.dtype.element_ty), mask=mask_k)
 
 

@@ -40,8 +40,10 @@ A pull request that changes source code cannot merge until a run with `ready-pre
 
 - `vllm_ascend/`, `setup.py`, `csrc/`, `cmake/`, `CMakeLists.txt`
 - `requirements.txt`, `requirements-dev.txt`, `pyproject.toml`, `packages.txt`
-- `tests/ut/` and `tests/e2e/pull_request/`
+- `tests/e2e/pull_request/`
 - `tools/` and `.github/workflows/scripts/test_selector.py`
+
+A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the CI gate passes once pre-commit and the CPU unit tests (the changed test files are selected automatically) have passed.
 
 Markdown files are excluded, and so are two files that cannot change runtime behavior: the comment catalog in `vllm_ascend/patch/__init__.py` and `tools/collect_contributors.py`.
 
@@ -112,7 +114,7 @@ python3 .github/workflows/scripts/select_tests.py \
 - Some tests fail intermittently. The sleep-wake tests ([#19063](https://github.com/vllm-project/vllm/issues/19063), [#19686](https://github.com/vllm-project/vllm/issues/19686)) and `test_d3` ([#21410](https://github.com/vllm-project/vllm/issues/21410)) are known to be flaky. Comment `/rerun` to run only the failed jobs again.
 - When several pull requests fail in the same shared test, first suspect a recent change on the main branch that the test was rebased on.
 
-**The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has.
+**The gate asks for a test label.** A maintainer has to add `ready-precise` or `main2main`. Ask for it in a comment if nobody has. This only happens when the PR changes non-UT source code; a PR that only changes `tests/ut/` merges without a label.
 
 **The gate reports missing owner approvals.** See [CODEOWNERS approval gate](./pull_requests.md#codeowners-approval-gate).
 

@@ -20,6 +20,7 @@ from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheTensor,
+    MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
 )
@@ -126,6 +127,36 @@ def _cache_manager(config, cache):
         max_in_flight_tokens=config.max_in_flight_tokens,
         enable_caching=False,
     )
+
+
+def test_hybrid_ascendstore_admission_only_replaces_resident():
+    from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime, sparse_attention_specs
+    from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+        AscendStoreHiSparseResidentManager,
+        AscendStoreHiSparseResidentSpec,
+    )
+
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
+    runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
+    state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
+    inputs = builder_inputs({**sparse_attention_specs(), "state": state})
+    builder = AscendKVCacheConfigBuilder()
+
+    runtime.kv_transfer_config = _transfer_config(None)
+    source, indexer, resident, hot, recurrent = builder.get_kv_cache_groups(runtime, inputs)
+    runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
+    store_groups = builder.get_kv_cache_groups(runtime, inputs)
+
+    store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
+    assert (store_source, store_indexer, store_hot, store_recurrent) == (source, indexer, hot, recurrent)
+    assert store_resident.layer_names == resident.layer_names
+    assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
+    assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
+    if not vllm_version_is("0.34.0"):
+        assert resident.manager_cls is HiSparseResidentManager
+        assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 
 
 @pytest.mark.parametrize(("window", "sizing_pages", "hot_units"), [(0, 1, 1), (2, 3, 2), (8, 8, 1), (12, 8, 1)])

@@ -46,7 +46,7 @@ For models with multiple cache groups, see
 cache layout and deployment requirements.
 For MemCache, follow the [MemCache setup](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
 for your hardware. This example uses Device UB on 950PR and 950DT Products.
-If you combine Prefill offload with sparse Decode offload on A3 as described
+If you combine layerwise Prefill offload with sparse Decode offload on A3 as described
 in section 3, use the A3 MemCache settings from that guide.
 
 === "950PR and 950DT Products (Device UB)"
@@ -83,6 +83,13 @@ in section 3, use the A3 MemCache settings from that guide.
     ```bash
     export MMC_LOCAL_CONFIG_PATH=/path/to/config/mmc-local.conf
     ```
+
+For MemCache deployments on A3, follow the
+[separated deployment guide](kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
+Start the standalone provider and verify that it registers capacity before
+starting vLLM. For each vLLM worker, set both
+`ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
+`0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
 
 ### Decode Nodes
 
@@ -155,7 +162,9 @@ To connect Decode to the KV cache pool, add `AscendStoreConnector` beside
 `MooncakeConnectorV2` in `MultiConnector`. Prepare the MemCache local
 configuration on Decode with the same MetaService and ConfigStore as Prefill,
 and set `MMC_LOCAL_CONFIG_PATH` to that file. Use compatible KV cache layouts
-on both endpoints.
+on both endpoints. On A3, follow the same
+[standalone provider and worker requirements](#prefill-nodes) for Decode workers
+that use MemCache.
 
 The following Decode configuration registers the pool client with reads and
 writes disabled. Use the
@@ -271,7 +280,7 @@ demand. Keep the pool large enough for the full main KV cache.
 For sparse Decode offload using Mooncake V2 in pull mode, see
 [Mooncake V2 with SFA KV Offload](mooncake_sfa_v2.md).
 
-## 4. Start the P/D Proxy {: #4-start-the-pd-proxy }
+## 4. Start the PD Proxy {: #4-start-the-pd-proxy }
 
 <span id="4-pd"></span>
 

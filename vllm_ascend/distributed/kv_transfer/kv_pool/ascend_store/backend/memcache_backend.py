@@ -5,6 +5,7 @@ import time
 from enum import Enum
 from typing import Any
 
+import regex as re
 import torch
 from vllm.config import ParallelConfig
 from vllm.logger import logger
@@ -34,6 +35,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
+_MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
+_MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
+_MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
+_ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
 
@@ -42,25 +47,57 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: li
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
 
-def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
+def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
     config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
     if not config_path:
         raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
-    protocol = None
+
+    settings: dict[str, str] = {}
     with open(config_path, encoding="utf-8") as config_file:
         for line in config_file:
             line = line.strip()
             if not line or line.startswith(("#", ";")):
                 continue
             key, separator, value = line.partition("=")
-            if separator and key.strip() == _MEMCACHE_PROTOCOL_KEY:
-                if protocol is not None:
-                    raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {_MEMCACHE_PROTOCOL_KEY} entries.")
-                protocol = value.strip()
-                if not reject_duplicates:
-                    # Keep first-match semantics for regular device_sdma lazy initialization.
-                    return protocol
-    return protocol
+            key = key.strip()
+            if not separator or key not in keys:
+                continue
+            if key in settings and reject_duplicates:
+                raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {key} entries.")
+            settings.setdefault(key, value.strip())
+            if not reject_duplicates and len(settings) == len(keys):
+                break
+    return settings
+
+
+def validate_standalone_memcache_worker_config() -> None:
+    error = (
+        "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "
+        "must be zero because the standalone LocalService provides the KV pool capacity. "
+        "Start the standalone LocalService and point the worker's MMC_LOCAL_CONFIG_PATH to its zero-capacity config."
+    )
+    try:
+        settings = read_memcache_local_settings(_MEMCACHE_DRAM_SIZE, _MEMCACHE_HBM_SIZE, _MEMCACHE_STORAGE_ENABLED)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{error} {exc}") from exc
+
+    dram_size = settings.get(_MEMCACHE_DRAM_SIZE)
+    if dram_size is None:
+        raise ValueError(f"{error} Missing required field {_MEMCACHE_DRAM_SIZE}. Set it to 0GB in the worker config.")
+
+    # The SDK defaults to zero HBM and disabled SSD storage.
+    hbm_size = settings.get(_MEMCACHE_HBM_SIZE, "0")
+    for key, size in ((_MEMCACHE_DRAM_SIZE, dram_size), (_MEMCACHE_HBM_SIZE, hbm_size)):
+        if not _ZERO_SIZE.fullmatch(size):
+            raise ValueError(f"{error} Set {key}=0GB in that config.")
+    if settings.get(_MEMCACHE_STORAGE_ENABLED, "false").lower() != "false":
+        raise ValueError(f"{error} Set {_MEMCACHE_STORAGE_ENABLED}=false in that config.")
+
+
+def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
+    return read_memcache_local_settings(_MEMCACHE_PROTOCOL_KEY, reject_duplicates=reject_duplicates).get(
+        _MEMCACHE_PROTOCOL_KEY
+    )
 
 
 def require_hisparse_host_tcp() -> None:

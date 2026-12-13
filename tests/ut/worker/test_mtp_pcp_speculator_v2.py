@@ -30,9 +30,10 @@ from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator_module
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
+from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.platform import _validate_eplb_config
+from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import (
     AscendMTPSpeculator,
@@ -164,13 +165,17 @@ def eplb_worker_config(tmp_path):
 @pytest.fixture
 def validate_eplb_on_cpu(monkeypatch):
     # The real platform hook skips Ascend validation for this fixture's CPU
-    # device. Run the actual EPLB validator during reconstruction.
+    # device. Run the EPLB checks on the derived config during reconstruction,
+    # in the same order as check_and_update_config.
     platform = current_platform
     original_check = platform.check_and_update_config
 
     def check_and_update_config(config):
         original_check(config)
-        _validate_eplb_config(config)
+        eplb_config = EplbConfig.from_additional_config((config.additional_config or {}).get("eplb_config", {}))
+        ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), eplb_config=eplb_config)
+        ascend_config.derive_and_validate(config)
+        _fix_upstream_eplb_config(config, ascend_config)
 
     monkeypatch.setattr(platform, "check_and_update_config", check_and_update_config)
 

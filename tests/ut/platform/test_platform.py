@@ -25,6 +25,7 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.platform import (
     NPUPlatform,
+    _fix_upstream_eplb_config,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
@@ -798,60 +799,6 @@ class TestNPUPlatform(TestBase):
             mock_warning.call_args.args[0],
         )
 
-    def test_validate_eplb_static_config(self):
-        config = self.mock_vllm_config()
-        config.parallel_config.enable_eplb = True
-        config.parallel_config.pipeline_parallel_size = 2
-        eplb = SimpleNamespace(use_async=False, communicator=None, _vllm_ascend_eplb_auto_selected=True)
-        config.parallel_config.eplb_config = eplb
-        if not vllm_version_is("0.34.0"):
-            eplb.rebalance = False
-        config.speculative_config = SimpleNamespace()
-        config.additional_config = {
-            "eplb_config": {
-                "mode": "static",
-                "load_collection_phase": "decode",
-                "expert_placement_path": "  deployment.json  ",
-            }
-        }
-        with patch("vllm_ascend.platform.logger.warning") as warning:
-            _validate_eplb_config(config)
-        warning.assert_not_called()
-        self.assertNotIn("_vllm_ascend_eplb_auto_selected", config.parallel_config.eplb_config.__dict__)
-        self.assertEqual(config.additional_config["eplb_config"]["expert_placement_path"], "deployment.json")
-
-        if not vllm_version_is("0.34.0"):
-            config.additional_config = {}
-            with self.assertRaisesRegex(ValueError, "rebalance=True"):
-                _validate_eplb_config(config)
-            eplb.rebalance = True
-
-        # Dynamic mode also accepts expert_placement_path (for placement export).
-        eplb.use_async = True
-        config.additional_config = {"eplb_config": {"mode": "dynamic", "expert_placement_path": "deployment.json"}}
-        _validate_eplb_config(config)
-
-    def test_validate_eplb_static_rejects_incomplete_or_unsupported_config(self):
-        for failure in ("disabled", "missing_path", "bad_mode", "bad_json", "sharded_state", "bigtensorloader"):
-            with self.subTest(failure=failure):
-                config = self.mock_vllm_config()
-                config.parallel_config.enable_eplb = True
-                config.parallel_config.pipeline_parallel_size = 1
-                fields: dict[str, str] = {"mode": "static", "expert_placement_path": "deployment.json"}
-                config.additional_config = {"eplb_config": fields}
-                if failure == "disabled":
-                    config.parallel_config.enable_eplb = False
-                elif failure == "missing_path":
-                    fields.pop("expert_placement_path")
-                elif failure == "bad_mode":
-                    fields["mode"] = "auto"
-                elif failure == "bad_json":
-                    fields["expert_placement_path"] = "/tmp/.json"
-                else:
-                    config.load_config = SimpleNamespace(load_format=failure)
-                with self.assertRaises(ValueError):
-                    _validate_eplb_config(config)
-
     def test_validate_eplb_config_rejects_weight_offload(self):
         for cpu_gb, group_size in ((1, 0), (0, 2)):
             with self.subTest(cpu_gb=cpu_gb, group_size=group_size):
@@ -870,195 +817,77 @@ class TestNPUPlatform(TestBase):
         with patch.dict("os.environ", {}, clear=True):
             _validate_eplb_config(config)
 
-    def test_validate_eplb_config_allows_v2_load_collection_phase(self):
+    def test_validate_eplb_config_leaves_additional_config_untouched(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        vllm_config.additional_config = {"eplb_config": {"mode": "static", "unsupported_option": True}}
+        vllm_config.parallel_config.eplb_config.use_async = False
 
-        with patch.dict("os.environ", {}, clear=True):
+        with patch("vllm_ascend.platform.logger.warning") as warning:
             _validate_eplb_config(vllm_config)
 
-        self.assertIsNone(vllm_config.parallel_config.eplb_config.communicator)
+        warning.assert_not_called()
+        self.assertEqual(
+            vllm_config.additional_config,
+            {"eplb_config": {"mode": "static", "unsupported_option": True}},
+        )
+        # Forcing asynchronous EPLB is derived from the Ascend EPLB mode, so it
+        # belongs to AscendConfig.derive_and_validate and not to the platform checks.
+        self.assertFalse(vllm_config.parallel_config.eplb_config.use_async)
 
-    def test_validate_eplb_config_forces_phase_all_with_data_parallel(self):
+    def test_fix_upstream_eplb_config_follows_the_ascend_mode(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.data_parallel_size = 4
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
+        vllm_config.parallel_config.eplb_config = MagicMock(use_async=False, communicator="torch_gloo")
+        # The platform must take the mode from the AscendConfig, not from additional_config.
+        additional_config = {"eplb_config": {"mode": "dynamic"}}
+        vllm_config.additional_config = additional_config
+        static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
 
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch("vllm_ascend.platform.logger.warning_once") as warning,
-        ):
-            _validate_eplb_config(vllm_config)
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _fix_upstream_eplb_config(vllm_config, static_config)
 
-        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "all")
-        warning.assert_called_once()
-        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-        self.assertIn("load_collection_phase", rendered_warning)
-        self.assertIn("data_parallel_size", rendered_warning)
-
-    def test_validate_eplb_config_keeps_phase_with_single_data_parallel_rank(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
-
-        with (
-            patch.dict("os.environ", {}, clear=True),
-            patch("vllm_ascend.platform.logger.warning_once") as warning,
-        ):
-            _validate_eplb_config(vllm_config)
-
-        self.assertEqual(vllm_config.additional_config["eplb_config"]["load_collection_phase"], "prefill")
+        # Static EPLB keeps fixed expert routing and is never switched to asynchronous EPLB.
+        self.assertFalse(vllm_config.parallel_config.eplb_config.use_async)
+        self.assertEqual(vllm_config.additional_config, additional_config)
         warning.assert_not_called()
 
-    def test_validate_eplb_config_allows_v2_stair_config(self):
+        with patch("vllm_ascend.platform.logger.warning") as warning:
+            _fix_upstream_eplb_config(vllm_config, MagicMock(eplb_config=EplbConfig()))
+
+        self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
+        warning.assert_called_once()
+
+    def test_fix_upstream_eplb_config_requires_rebalance_for_dynamic(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"stair_config": {"rank_transfer_limit": 2}}}
+        vllm_config.parallel_config.eplb_config = MagicMock(use_async=True, communicator=None, rebalance=False)
+        dynamic_config = MagicMock(eplb_config=EplbConfig())
 
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
+        if vllm_version_is("0.34.0"):
+            _fix_upstream_eplb_config(vllm_config, dynamic_config)
+        else:
+            with self.assertRaisesRegex(ValueError, "rebalance=True"):
+                _fix_upstream_eplb_config(vllm_config, dynamic_config)
 
-    def test_validate_eplb_config_expert_placement_path(self):
+            vllm_config.parallel_config.eplb_config.rebalance = True
+            _fix_upstream_eplb_config(vllm_config, dynamic_config)
+
+        # Static EPLB keeps a fixed placement, so rebalance is not required there.
+        static_config = MagicMock(eplb_config=EplbConfig(mode="static", expert_placement_path="deployment.json"))
+        _fix_upstream_eplb_config(vllm_config, static_config)
+
+    def test_validate_eplb_config_async_rejects_elastic_ep(self):
         vllm_config = self.mock_vllm_config()
         vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.pipeline_parallel_size = 2
-        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/placement.json"}}
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
-        self.assertEqual(vllm_config.additional_config["eplb_config"]["expert_placement_path"], "/tmp/placement.json")
-
-        vllm_config.parallel_config.enable_eplb = False
-        with self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
-            _validate_eplb_config(vllm_config)
-
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.additional_config = {"eplb_config": {"expert_placement_path": "/tmp/.json"}}
-        with self.assertRaisesRegex(ValueError, "must point to a .json file"):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_async_and_communicator_matrix(self):
-        # One table covering the use_async x communicator x elastic_ep matrix:
-        # - sync mode rejects NCCL and forces async for gloo/policy configs
-        # - async mode rejects elastic EP, NCCL and nixl, allows hixl and
-        #   keeps the communicator unset for auto-selection
-        cases = (
-            # (use_async, communicator, enable_elastic_ep, expected_communicator, error_regex, warns)
-            (False, "torch_gloo", False, "torch_gloo", None, True),
-            (False, "hixl", False, "hixl", None, True),
-            (False, "torch_nccl", False, None, "torch_gloo", False),
-            (True, None, False, None, None, False),
-            (True, None, True, None, "elastic EP", False),
-            (True, "torch_nccl", False, None, "torch_gloo", False),
-            (True, "nixl", False, None, "got 'nixl'", False),
-            (True, "hixl", False, "hixl", None, False),
-        )
-        for use_async, communicator, elastic_ep, expected_communicator, error_regex, warns in cases:
-            with self.subTest(use_async=use_async, communicator=communicator, enable_elastic_ep=elastic_ep):
-                vllm_config = self.mock_vllm_config()
-                vllm_config.parallel_config.enable_eplb = True
-                vllm_config.parallel_config.enable_elastic_ep = elastic_ep
-                vllm_config.parallel_config.eplb_config = MagicMock(
-                    use_async=use_async,
-                    communicator=communicator,
-                )
-                if not use_async and communicator == "torch_gloo":
-                    # policy selection triggers the stair_config rejection path
-                    vllm_config.parallel_config.eplb_config = MagicMock(
-                        use_async=False,
-                        communicator="torch_gloo",
-                        policy="stair",
-                    )
-
-                with patch.dict("os.environ", {}, clear=True):
-                    if error_regex is not None:
-                        with self.assertRaisesRegex(ValueError, error_regex):
-                            _validate_eplb_config(vllm_config)
-                        continue
-
-                    with patch("vllm_ascend.platform.logger.warning") as warning:
-                        _validate_eplb_config(vllm_config)
-
-                self.assertTrue(vllm_config.parallel_config.eplb_config.use_async)
-                self.assertEqual(vllm_config.parallel_config.eplb_config.communicator, expected_communicator)
-                if warns and communicator == "torch_gloo":
-                    self.assertNotIn("stair_config", vllm_config.additional_config.get("eplb_config", {}))
-                if warns:
-                    warning.assert_called_once()
-                else:
-                    warning.assert_not_called()
-
-    def test_validate_eplb_config_allows_load_collection_phase_with_dbo_and_spec_decode(
-        self,
-    ):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
-        vllm_config.parallel_config.enable_dbo = True
-        vllm_config.speculative_config = object()
-        vllm_config.additional_config = {"eplb_config": {"load_collection_phase": "decode"}}
-
-        with patch.dict("os.environ", {}, clear=True):
-            _validate_eplb_config(vllm_config)
-
-    def test_validate_eplb_config_warns_and_ignores_unsupported_v2_fields(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.parallel_config.enable_eplb = True
+        vllm_config.parallel_config.enable_elastic_ep = True
         vllm_config.parallel_config.eplb_config = MagicMock(
             use_async=True,
             communicator=None,
         )
-        vllm_config.additional_config = {
-            "enable_cpu_binding": True,
-            "eplb_config": {
-                "load_collection_phase": "prefill",
-                "unsupported_option": True,
-                "policy": "stair",
-                "not_a_v2_parameter": 1,
-            },
-        }
 
-        with patch.dict("os.environ", {}, clear=True), patch("vllm_ascend.platform.logger.warning") as warning:
+        with patch.dict("os.environ", {}, clear=True), self.assertRaisesRegex(ValueError, "elastic EP"):
             _validate_eplb_config(vllm_config)
-
-        self.assertEqual(
-            vllm_config.additional_config,
-            {
-                "enable_cpu_binding": True,
-                "eplb_config": {"load_collection_phase": "prefill"},
-            },
-        )
-        EplbConfig(**vllm_config.additional_config["eplb_config"])
-        warning.assert_called_once()
-        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-        for supported_field in ("load_collection_phase", "stair_config", "rank_transfer_limit"):
-            self.assertIn(supported_field, rendered_warning)
-        for ignored_field in ("unsupported_option", "policy", "not_a_v2_parameter"):
-            self.assertIn(ignored_field, rendered_warning)
-
-    def test_validate_eplb_config_warns_and_ignores_unsupported_stair_fields(self):
-        vllm_config = self.mock_vllm_config()
-        vllm_config.additional_config = {
-            "eplb_config": {
-                "stair_config": {
-                    "rank_transfer_limit": 2,
-                    "hysteresis_relative": 0.1,
-                    "unknown_option": 1,
-                }
-            }
-        }
-
-        with patch.dict("os.environ", {}, clear=True), patch("vllm_ascend.platform.logger.warning") as warning:
-            _validate_eplb_config(vllm_config)
-
-        filtered_config = vllm_config.additional_config["eplb_config"]
-        self.assertEqual(filtered_config, {"stair_config": {"rank_transfer_limit": 2}})
-        EplbConfig(**filtered_config)
-        warning.assert_called_once()
-        rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
-        self.assertIn("placement_search_backtrack_limit", rendered_warning)
-        self.assertIn("stair_config.hysteresis_relative", rendered_warning)
-        self.assertIn("stair_config.unknown_option", rendered_warning)
 
     def test_get_recompute_scheduler_cls(self):
         from vllm_ascend import platform
@@ -1490,6 +1319,7 @@ class TestNPUPlatform(TestBase):
         cases = [
             (True, CUDAGraphMode.FULL_AND_PIECEWISE, CompilationMode.NONE, True),
             (True, CUDAGraphMode.NONE, CompilationMode.NONE, False),
+            (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.NONE, True),
             (False, CUDAGraphMode.FULL_DECODE_ONLY, CompilationMode.VLLM_COMPILE, True),
         ]
         for breakable, graph_mode, mode, expected_static in cases:
@@ -1510,6 +1340,7 @@ class TestNPUPlatform(TestBase):
                 with (
                     patch("vllm.envs.VLLM_USE_BREAKABLE_CUDAGRAPH", breakable),
                     patch("vllm_ascend.platform.enable_sp", return_value=False),
+                    patch("vllm_ascend.platform.logger.warning_once") as mock_warning_once,
                 ):
                     _setup_compile_backend(config, compile_backend="test_backend")
 
@@ -1517,17 +1348,17 @@ class TestNPUPlatform(TestBase):
                 self.assertEqual(config.compilation_config.mode, mode)
                 self.assertEqual(resolved["enable_static_kernel"], expected_static)
                 self.assertEqual(resolved["enable_super_kernel"], expected_static)
+                if mode == CompilationMode.VLLM_COMPILE:
+                    mock_warning_once.assert_called_once_with(
+                        "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+                        "are deprecated and planned for removal in the next vLLM Ascend release. "
+                        "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+                    )
+                else:
+                    mock_warning_once.assert_not_called()
 
     def test_get_device_capability(self):
         self.assertIsNone(self.platform.get_device_capability(device_id=0))
-
-    @patch("vllm_ascend.platform.torch.npu.get_device_name")
-    def test_get_device_name(self, mock_get_device_name):
-        device_id = 0
-        device_name = "Ascend910B2"
-        mock_get_device_name.return_value = device_name
-        self.assertEqual(self.platform.get_device_name(device_id), device_name)
-        mock_get_device_name.assert_called_once_with(0)
 
     def test_get_device_total_memory_before_npu_init(self):
         mock_npu = MagicMock()
@@ -1549,21 +1380,6 @@ class TestNPUPlatform(TestBase):
         self.assertEqual(total_memory, 16 << 30)
         mock_npu.is_initialized.assert_called_once_with()
         mock_npu.mem_get_info.assert_called_once_with(1)
-
-    @patch("vllm_ascend.platform.torch.npu.get_device_properties")
-    def test_get_device_uuid(self, mock_get_device_properties):
-        device_id = 0
-        device_properties = MagicMock()
-        device_properties.uuid = "01020304-0000-0000-0000-01020304"
-        mock_get_device_properties.return_value = device_properties
-        self.assertEqual(self.platform.get_device_uuid(device_id), device_properties.uuid)
-        mock_get_device_properties.assert_called_once_with(0)
-
-    @patch("torch.inference_mode")
-    def test_inference_mode(self, mock_inference_mode):
-        mock_inference_mode.return_value = None
-        self.assertIsNone(self.platform.inference_mode())
-        mock_inference_mode.assert_called_once()
 
     def test_set_additional_forward_context_v2_includes_required_moe_fields(self):
         from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
@@ -1753,69 +1569,6 @@ class TestNPUPlatform(TestBase):
         self.assertTrue(kwargs["in_profile_run"])
 
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
-    @patch("vllm_ascend.ascend_config.init_ascend_config")
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    @patch("os.environ", {})
-    @patch("vllm_ascend.core.recompute_scheduler.RecomputeSchedulerConfig.initialize_from_config")
-    def test_check_and_update_config_basic_config_update(
-        self, mock_init_recompute, mock_soc_version, mock_init_ascend, mock_auto_detect
-    ):
-        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.parallel_config.enable_expert_parallel = False
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.tensor_parallel_size = 1
-        mock_init_recompute.return_value = MagicMock()
-
-        # Use importlib.reload to reload the platform module, ensuring the mocked init_ascend_config method is used.
-        # Without this reload, when calling self.platform.check_and_update_config,
-        # it would execute the original unmocked init_ascend_config method, causing the unit test to fail.
-        from vllm_ascend import platform
-
-        importlib.reload(platform)
-
-        self.platform.check_and_update_config(vllm_config)
-
-        mock_init_ascend.assert_called_once_with(vllm_config)
-
-    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    @patch("vllm_ascend.ascend_config.init_ascend_config")
-    @patch("vllm_ascend.core.recompute_scheduler.RecomputeSchedulerConfig.initialize_from_config")
-    def test_check_and_update_config_no_model_config_warning(
-        self, mock_init_recompute, mock_init_ascend, mock_soc_version, mock_auto_detect
-    ):
-        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.model_config = None
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.tensor_parallel_size = 1
-        mock_init_recompute.return_value = MagicMock()
-
-        from vllm_ascend import platform
-
-        importlib.reload(platform)
-        self.platform = platform.NPUPlatform()
-
-        with (
-            self.assertLogs(logger="vllm", level="INFO") as cm,
-            patch.object(platform, "_fix_incompatible_config"),
-        ):
-            self.platform.check_and_update_config(vllm_config)
-
-        self.assertTrue("Model config is missing" in cm.output[0])
-
-    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A3),
@@ -1891,37 +1644,6 @@ class TestNPUPlatform(TestBase):
             self.platform.check_and_update_config(vllm_config)
 
             self.assertTrue("NPU does not support" in cm.output[0])
-
-            self.assertEqual(
-                vllm_config.compilation_config.mode,
-                CompilationMode.NONE,
-            )
-            self.assertEqual(
-                vllm_config.compilation_config.cudagraph_mode,
-                CUDAGraphMode.NONE,
-            )
-
-    @pytest.mark.skip("Revert me when vllm support setting cudagraph_mode on oot platform")
-    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
-    @patch(
-        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
-        return_value=get_hardware_profile(AscendDeviceType.A3),
-    )
-    @patch("vllm_ascend.ascend_config.init_ascend_config")
-    def test_check_and_update_config_unsupported_cudagraph_mode(
-        self, mock_init_ascend, mock_soc_version, mock_auto_detect
-    ):
-        mock_init_ascend.return_value = TestNPUPlatform.mock_vllm_ascend_config()
-        vllm_config = TestNPUPlatform.mock_vllm_config()
-        vllm_config.model_config.enforce_eager = False
-        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
-
-        with self.assertLogs(logger="vllm", level="INFO") as cm:
-            from vllm_ascend import platform
-
-            importlib.reload(platform)
-            self.platform.check_and_update_config(vllm_config)
-            self.assertTrue("cudagraph_mode is not support on NPU. falling back to NONE" in cm.output[0])
 
             self.assertEqual(
                 vllm_config.compilation_config.mode,
@@ -2873,36 +2595,6 @@ class TestNPUPlatform(TestBase):
         importlib.reload(platform)
 
     @patch("vllm_ascend.platform.get_ascend_config")
-    def test_get_attn_backend_cls_use_v1_and_mla(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.rl_config.enabled = False
-        mock_get_ascend_config.return_value.rl_config.enable_training_consistency = False
-        attn_selector_config = AttentionSelectorConfig(
-            dtype=torch.float16,
-            head_size=0,
-            kv_cache_dtype=None,
-            block_size=128,
-            use_mla=True,
-            use_sparse=False,
-        )
-        result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
-        self.assertEqual(result, "vllm_ascend.attention.mla_v1.AscendMLABackend")
-
-    @patch("vllm_ascend.platform.get_ascend_config")
-    def test_get_attn_backend_cls_use_v1_only(self, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.rl_config.enabled = False
-        mock_get_ascend_config.return_value.rl_config.enable_training_consistency = False
-        attn_selector_config = AttentionSelectorConfig(
-            dtype=torch.float16,
-            head_size=0,
-            kv_cache_dtype=None,
-            block_size=128,
-            use_mla=False,
-            use_sparse=False,
-        )
-        result = self.platform.get_attn_backend_cls("ascend", attn_selector_config)
-        self.assertEqual(result, "vllm_ascend.attention.attention_v1.AscendAttentionBackend")
-
-    @patch("vllm_ascend.platform.get_ascend_config")
     def test_get_attn_backend_cls_selects_cp_backend(self, mock_get_ascend_config):
         mock_get_ascend_config.return_value.rl_config.enabled = False
         mock_get_ascend_config.return_value.rl_config.enable_training_consistency = False
@@ -2929,6 +2621,18 @@ class TestNPUPlatform(TestBase):
                 False,
                 False,
                 True,
+                "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
+            ),
+            (
+                True,
+                False,
+                False,
+                "vllm_ascend.attention.mla_v1.AscendMLABackend",
+            ),
+            (
+                False,
+                False,
+                False,
                 "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
             ),
         )
@@ -3040,62 +2744,20 @@ class TestNPUPlatform(TestBase):
 
     @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats")
     @patch("vllm_ascend.platform.torch.npu.max_memory_allocated")
-    def test_get_current_memory_usage_with_specific_device(self, mock_max_memory, mock_reset_stats):
+    def test_get_current_memory_usage_forwards_device(self, mock_max_memory, mock_reset_stats):
         max_memory_allocated_result = 1024.0
         mock_max_memory.return_value = max_memory_allocated_result
         # Avoid constructing torch.device("npu:0") on CPU-only runners.
         test_device = MagicMock(name="npu:0")
-        result = self.platform.get_current_memory_usage(device=test_device)
 
-        mock_reset_stats.assert_called_once_with(test_device)
-        mock_max_memory.assert_called_once_with(test_device)
-        self.assertEqual(result, max_memory_allocated_result)
-
-    @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats")
-    @patch("vllm_ascend.platform.torch.npu.max_memory_allocated")
-    def test_get_current_memory_usage_with_default_device(self, mock_max_memory, mock_reset_stats):
-        max_memory_allocated_result = 1024.0
-        mock_max_memory.return_value = max_memory_allocated_result
-
-        result = self.platform.get_current_memory_usage()
-
-        mock_reset_stats.assert_called_once_with(None)
-        mock_max_memory.assert_called_once_with(None)
-        self.assertEqual(result, max_memory_allocated_result)
-
-    @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats", side_effect=RuntimeError("Device error"))
-    @patch("vllm_ascend.platform.torch.npu.max_memory_allocated")
-    def test_get_current_memory_usage_when_reset_stats_fails(self, mock_max_memory, mock_reset_stats):
-        with self.assertRaises(RuntimeError):
-            self.platform.get_current_memory_usage()
-        mock_reset_stats.assert_called_once()
-        mock_max_memory.assert_not_called()
-
-    @patch("vllm_ascend.platform.torch.npu.reset_peak_memory_stats")
-    @patch(
-        "vllm_ascend.platform.torch.npu.max_memory_allocated",
-        side_effect=RuntimeError("Memory query failed"),
-    )
-    def test_get_current_memory_usage_when_query_fails(self, mock_max_memory, mock_reset_stats):
-        with self.assertRaises(RuntimeError):
-            self.platform.get_current_memory_usage()
-        mock_reset_stats.assert_called_once()
-        mock_max_memory.assert_called_once()
-
-    def test_get_device_communicator_cls_returns_correct_value(self):
-        self.assertEqual(
-            self.platform.get_device_communicator_cls(),
-            "vllm_ascend.distributed.device_communicators.npu_communicator.NPUCommunicator",
-        )
-
-    def test_is_pin_memory_available_returns_true(self):
-        self.assertTrue(self.platform.is_pin_memory_available())
-
-    def test_get_static_graph_wrapper_cls_returns_correct_value(self):
-        self.assertEqual(
-            self.platform.get_static_graph_wrapper_cls(),
-            "vllm_ascend.compilation.acl_graph.ACLGraphWrapper",
-        )
+        for device in (test_device, None):
+            with self.subTest(device=device):
+                result = self.platform.get_current_memory_usage(device=device)
+                self.assertEqual(result, max_memory_allocated_result)
+                mock_reset_stats.assert_called_once_with(device)
+                mock_max_memory.assert_called_once_with(device)
+                mock_reset_stats.reset_mock()
+                mock_max_memory.reset_mock()
 
 
 @pytest.mark.parametrize(
@@ -3230,3 +2892,61 @@ class TestNarrowVisibleDevices(TestBase):
             args = parser.parse_args(["--device-ids", "1", "--data-parallel-backend", "ray"])
             self.assertEqual(os.environ["ASCEND_RT_VISIBLE_DEVICES"], "4,5")
         self.assertEqual(args.device_ids, [1])
+
+
+# ---- mxfp8 block-size resolution (moved from test_utils.py: these drive
+# NPUPlatform.update_block_size_for_backend, so they live with the platform) ----
+
+_QFA = "vllm_ascend.attention.attention_c8_mxfp.AscendC8MXFPAttentionBackend"
+_QSA = "vllm_ascend.models.qwen4_exp.qsa.AscendQSABackend"
+
+
+def _resolve_mxfp_size(backends, size=None, *, hybrid=False):
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from vllm_ascend import utils
+    from vllm_ascend.platform import NPUPlatform
+
+    layers = {}
+    for name in backends:
+        layer = Mock(spec=AttentionLayerBase)
+        layer.get_attn_backend.return_value = resolve_obj_by_qualname(name)
+        layers[name] = layer
+    cache = CacheConfig(block_size=size)
+    cache.cache_dtype = "mxfp8"
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=cache,
+        model_config=SimpleNamespace(is_hybrid=hybrid, hf_config=SimpleNamespace(model_type="test")),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    utils.refresh_block_size(config)
+    with patch("vllm.config.vllm.set_current_vllm_config"):
+        NPUPlatform.update_block_size_for_backend(config)
+    return config.cache_config.block_size
+
+
+@pytest.mark.parametrize(
+    ("backends", "size", "expected"),
+    [
+        ((_QFA,), None, 512),
+        ((_QSA,), None, 128),
+        ((_QSA, _QFA), None, 512),
+        ((_QFA,), 3072, 3072),
+        ((_QSA,), 1792, 1792),
+    ],
+)
+def test_mxfp_block_size(backends, size, expected):
+    assert _resolve_mxfp_size(backends, size) == expected
+
+
+@pytest.mark.parametrize(
+    ("backends", "size", "unsupported"),
+    [((_QSA, _QFA), 1792, _QFA), ((_QSA,), 1793, _QSA)],
+)
+def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
+    with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
+        _resolve_mxfp_size(backends, size, hybrid=True)

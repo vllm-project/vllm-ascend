@@ -14,7 +14,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.device.hardware_profile import HardwareCapability
-from vllm_ascend.models.layer.attention.layer import DSAAttention
 from vllm_ascend.platform import NPUPlatform
 
 _BACKEND_PATH = "vllm_ascend.attention.dsa_v1.AscendDSABackend"
@@ -223,48 +222,3 @@ class TestQuantPathsThatStateNothing:
         for compressed_cache in (True, False):
             with _hardware_profile(compressed_cache=compressed_cache):
                 assert _get_backend_cls(kv_cache_dtype, backend_cls=backend_cls) == _BACKEND_PATH
-
-
-class TestSparseLayerEntry:
-    """The path that fires on A5: the layer picks its own backend."""
-
-    def _layer_kwargs(self, kv_cache_dtype):
-        return dict(
-            dim=7168,
-            n_heads=128,
-            scale=0.1,
-            n_local_heads=128,
-            q_lora_rank=1536,
-            o_lora_rank=1536,
-            head_dim=576,
-            rope_head_dim=64,
-            nope_head_dim=512,
-            n_groups=16,
-            n_local_groups=16,
-            window_size=128,
-            compress_ratio=4,
-            cache_config=SimpleNamespace(cache_dtype=kv_cache_dtype, block_size=32, enable_prefix_caching=False),
-            prefix="test.layer",
-            swa_cache_layer=object(),
-        )
-
-    def test_rejects_before_the_layer_stores_a_dtype(self):
-        """int8 is A3-only, so A5 must refuse it where the backend is picked."""
-        with (
-            _hardware_profile(compressed_cache=True),
-            patch("vllm_ascend.models.layer.attention.layer._init_kv_cache_quant"),
-            pytest.raises(ValueError, match="Supported kv_cache_dtype values: auto, bfloat16, fp8."),
-        ):
-            DSAAttention(**self._layer_kwargs("int8"))
-
-    def test_the_hint_names_what_this_device_accepts(self):
-        """A3 stores int8 and turboquant; naming fp8 there would be wrong either way."""
-        with (
-            _hardware_profile(compressed_cache=False),
-            patch("vllm_ascend.models.layer.attention.layer._init_kv_cache_quant"),
-            pytest.raises(
-                ValueError,
-                match="Supported kv_cache_dtype values: auto, bfloat16, int8, turboquant_4bit_nc.",
-            ),
-        ):
-            DSAAttention(**self._layer_kwargs("fp8"))

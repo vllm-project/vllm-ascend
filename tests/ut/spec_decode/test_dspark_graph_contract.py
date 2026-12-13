@@ -17,9 +17,9 @@ import vllm_ascend.worker.v2.spec_decode.dflash.aclgraph as aclgraph_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -35,8 +35,9 @@ class _BackendA:
 def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monkeypatch):
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
+        use_flashmla=False,
+        use_a3_mla_sink=False,
         attn_backends={"draft.0": AscendFlashAttentionBackend},
-        build_draft_attn_metadatas=MagicMock(side_effect=AssertionError("unexpected host metadata rebuild")),
     )
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
@@ -44,7 +45,6 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
 
     assert manager.run_fullgraph(desc) is replay.return_value
     replay.assert_called_once_with(desc)
-    manager.speculator.build_draft_attn_metadatas.assert_not_called()
 
 
 def _speculator(**attributes):
@@ -124,7 +124,7 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
         input_buffers=SimpleNamespace(positions=object()),
         vllm_config=SimpleNamespace(parallel_config=object()),
     )
-    speculator._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=(None, torch.zeros(4, dtype=torch.bool)))
+    speculator._prepare_draft_dcp_metadata_inputs = MagicMock(return_value=None)
     batch_desc = BatchExecutionDescriptor(cg_mode=graph_mode, num_tokens=32, num_reqs=4)
 
     result = speculator._build_uniform_attn_metadata(
@@ -147,86 +147,51 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
     torch.testing.assert_close(table, torch.arange(expected_rows * 2, dtype=torch.int32).reshape(expected_rows, 2))
 
 
-def test_sfa_draft_metadata_passes_through_upstream(monkeypatch):
-    metadata = {"draft.0": object()}
-    parent_build = MagicMock(return_value=metadata)
-    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent_build)
-    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", MagicMock(side_effect=AssertionError))
-    speculator = _speculator(attn_architecture="SFA", arange_np=np.arange(5, dtype=np.int32))
-    batch_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4)
+@pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
+def test_sparse_draft_uses_decode_flags_for_mixed_target(monkeypatch, mode):
+    from vllm_ascend.worker.v2 import attn_utils
 
-    result = speculator._build_uniform_attn_metadata(
-        batch_desc=batch_desc,
-        num_reqs=3,
-        num_query_per_req=8,
-        seq_lens_cpu_upper_bound=torch.tensor([8, 8, 8]),
-        step=8,
+    target_flags = torch.tensor([True, False, False])
+    draft_flags = torch.zeros(4, dtype=torch.bool)
+    positions = torch.arange(64)
+    metadata = {"draft.0": object()}
+    build = MagicMock(return_value=metadata)
+    monkeypatch.setattr(attn_utils, "build_attn_metadata", build)
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+
+    def parent_build(self, **kwargs):
+        assert kwargs["batch_desc"] is desc
+        return attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(is_prefilling=draft_flags)
+
+    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent_build)
+    speculator = _speculator(
+        attn_architecture=None,
+        use_dcp=False,
+        arange_np=np.arange(5, dtype=np.int32),
+        input_buffers=SimpleNamespace(positions=positions),
+        vllm_config=SimpleNamespace(parallel_config=object()),
     )
+    desc = BatchExecutionDescriptor(cg_mode=mode, num_tokens=32, num_reqs=4)
+    with (
+        attn_utils.build_attn_metadata_wrapper(),
+        attn_utils.build_attn_metadata_factory(positions, 64, target_flags),
+    ):
+        result = speculator._build_uniform_attn_metadata(
+            batch_desc=desc,
+            num_reqs=3,
+            num_query_per_req=8,
+            seq_lens_cpu_upper_bound=torch.tensor([8, 8, 8]),
+            step=8,
+        )
 
     assert result is metadata
-    assert parent_build.call_args.kwargs["batch_desc"] is batch_desc
-
-
-def _v41_dspark_draft_backend():
-    cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
-    cache.spec = SimpleNamespace(cache_dtype_str="bfloat16")
-    return cache.get_attn_backend()
-
-
-@pytest.mark.parametrize(
-    "graph_mode,backends,expected_proposal_builds",
-    [
-        (CUDAGraphMode.FULL, (_v41_dspark_draft_backend(),), 0),
-        (CUDAGraphMode.NONE, (DeepseekV41CacheBackend,), 1),
-        (CUDAGraphMode.PIECEWISE, (DeepseekV41CacheBackend,), 1),
-        (CUDAGraphMode.FULL, (AscendAttentionBackend,), 1),
-        (CUDAGraphMode.FULL, (DeepseekV41CacheBackend, AscendAttentionBackend), 1),
-        (CUDAGraphMode.FULL, (), 1),
-    ],
-)
-def test_dspark_full_replay_builds_v41_metadata_once(monkeypatch, graph_mode, backends, expected_proposal_builds):
-    metadata = {"draft.0": object()}
-    parent_build = MagicMock(return_value=metadata)
-    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent_build)
-    monkeypatch.setattr(speculator_module, "build_attn_metadata_wrapper", nullcontext)
-    monkeypatch.setattr(speculator_module, "build_attn_metadata_factory", lambda *_args, **_kwargs: nullcontext())
-    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda _backend: False)
-    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
-    graph_replay = MagicMock(return_value=object())
-    monkeypatch.setattr(manager, "_graph_replay", graph_replay)
-    seq_lens = torch.tensor([20, 30, 40])
-    speculator = _speculator(
-        query_cudagraph_manager=manager,
-        attn_backends={f"draft.{i}": backend for i, backend in enumerate(backends)},
-        num_query_per_req=8,
-        arange_np=np.arange(5, dtype=np.int32),
-        input_batch=SimpleNamespace(num_reqs=3, seq_lens_cpu_upper_bound=seq_lens),
-        input_buffers=SimpleNamespace(positions=object()),
-        vllm_config=SimpleNamespace(parallel_config=object()),
-        use_dcp=False,
-        _group_causal=False,
+    build.assert_called_once()
+    assert build.call_args.kwargs["is_prefilling"] is draft_flags
+    assert not draft_flags.any()
+    torch.testing.assert_close(
+        build.call_args.kwargs["positions"], positions[: 32 if mode == CUDAGraphMode.FULL else 24]
     )
-    manager.speculator = speculator
-    desc = BatchExecutionDescriptor(cg_mode=graph_mode, num_tokens=32, num_reqs=4)
-
-    with dflash_module.draft_metadata_request_count(speculator, 3):
-        result = speculator._build_uniform_attn_metadata(desc, 3, 8, seq_lens, step=8, causal=False)
-        assert result is (metadata if expected_proposal_builds else None)
-        assert parent_build.call_count == expected_proposal_builds
-        if graph_mode == CUDAGraphMode.FULL and backends:
-            assert manager.run_fullgraph(desc) is graph_replay.return_value
-            graph_replay.assert_called_once_with(desc, backends[0], 32, [metadata])
-            assert parent_build.call_count == expected_proposal_builds + 1
-            replay_inputs = parent_build.call_args.kwargs
-            assert replay_inputs["batch_desc"].num_reqs == 4
-            assert replay_inputs["batch_desc"].num_tokens == 32
-            assert replay_inputs["num_reqs"] == 3
-            assert replay_inputs["seq_lens_cpu_upper_bound"] is seq_lens
-            assert not replay_inputs["causal"]
-            np.testing.assert_array_equal(replay_inputs["query_start_loc_np"], [0, 8, 16, 24])
-
-    assert speculator._build_uniform_attn_metadata(desc, 3, 8, seq_lens, step=8) is metadata
+    assert target_flags.tolist() == [True, False, False]
 
 
 @pytest.mark.parametrize("query_count,num_reqs_padded", [(1, 1), (7, 4)])
@@ -244,7 +209,7 @@ def test_update_draft_metadata_refreshes_all_padded_query_lengths(query_count, n
     }
     original_lengths = {name: value.seq_lens.clone() for name, value in metadata.items()}
 
-    assert speculator._update_draft_attn_metadata(metadata, num_reqs_padded) is metadata
+    speculator._update_draft_attn_metadata(metadata, num_reqs_padded)
     for name, value in metadata.items():
         assert value.actual_seq_lengths_q == [query_count * (i + 1) for i in range(num_reqs_padded)]
         torch.testing.assert_close(value.seq_lens, original_lengths[name])
@@ -253,58 +218,40 @@ def test_update_draft_metadata_refreshes_all_padded_query_lengths(query_count, n
         assert value.block_tables is None
 
 
-def test_replay_installs_forward_context_before_accessing_extra_ctx(monkeypatch):
-    class _ContextProxy:
-        active = False
-
-        def __getattr__(self, name):
-            if not self.active:
-                raise AssertionError("forward context accessed before installation")
-            return self.__dict__.get(name, False)
-
-        def __setattr__(self, name, value):
-            if name != "active" and not self.active:
-                raise AssertionError("forward context accessed before installation")
-            object.__setattr__(self, name, value)
-
-    proxy = _ContextProxy()
-
-    @contextmanager
-    def _set_forward_context(*args, **kwargs):
-        counts = kwargs["num_tokens_across_dp"]
-        assert counts.device.type == "cpu"
-        assert counts.tolist() == [7]
-        proxy.active = True
-        try:
-            yield
-        finally:
-            proxy.active = False
-
-    speculator = SimpleNamespace(
-        num_query_per_req=7,
-        input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=object()),
-        build_draft_attn_metadatas=lambda *args: {"draft.0": object()},
-        attn_backends={"draft.0": _BackendA},
-        dp_size=1,
-        model_state=SimpleNamespace(attn_metadata={}),
-        speculative_config=object(),
-    )
+@pytest.mark.parametrize("mixed", [False, True])
+def test_v41_full_replay_builds_draft_metadata_once(monkeypatch, mixed):
+    cache = DeepseekV41DSparkSWACache.__new__(DeepseekV41DSparkSWACache)
+    cache.spec = SimpleNamespace(cache_dtype_str="bfloat16")
+    backends = {"draft.0": cache.get_attn_backend()}
+    if mixed:
+        backends["draft.1"] = AscendAttentionBackend
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
-    manager.speculator = speculator
-    manager.update_stream = SimpleNamespace(wait_stream=lambda stream: None)
-    manager.device = torch.device("cpu")
-    manager.vllm_config = object()
-
-    monkeypatch.setattr(aclgraph_module, "_EXTRA_CTX", proxy)
-    monkeypatch.setattr(aclgraph_module, "set_forward_context", _set_forward_context)
-    monkeypatch.setattr(aclgraph_module, "get_forward_context", lambda: object())
-    monkeypatch.setattr(aclgraph_module, "update_full_graph_params", lambda *args, **kwargs: None)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: object())
-    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", lambda self, desc: "replayed")
-
-    desc = SimpleNamespace(num_tokens=7, num_reqs=1, cg_mode=object())
-    assert manager.run_fullgraph(desc) == "replayed"
-    assert proxy.active is False
+    spec = manager.speculator = _speculator(
+        attn_backends=backends,
+        query_cudagraph_manager=manager,
+        input_buffers=SimpleNamespace(positions=torch.arange(32)),
+        arange_np=np.arange(5, dtype=np.int32),
+        use_dcp=False,
+        vllm_config=SimpleNamespace(parallel_config=object()),
+    )
+    monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
+    build = MagicMock(return_value={name: object() for name in backends})
+    monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", build)
+    replay = MagicMock(return_value=object())
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4)
+    lengths = torch.tensor([20, 30, 40])
+    assert spec._build_uniform_attn_metadata(desc, 3, 8, lengths, step=8, causal=False) is build.return_value
+    # Only the pure V4.1 case establishes that no FIA update is needed.
+    if not mixed:
+        assert manager.run_fullgraph(desc) is replay.return_value
+        replay.assert_called_once_with(desc)
+    build.assert_called_once()
+    args = build.call_args.kwargs
+    assert args["batch_desc"] is desc and args["num_reqs"] == 3
+    assert args["seq_lens_cpu_upper_bound"] is lengths
+    assert not args["causal"]
+    np.testing.assert_array_equal(args["query_start_loc_np"], [0, 8, 16, 24])
 
 
 @pytest.mark.parametrize("module", [speculator_module, dflash_module], ids=["dspark", "dflash"])
@@ -349,22 +296,33 @@ def test_dflash_graph_params_use_actual_captured_token_sizes(monkeypatch, needs_
         set_params.assert_not_called()
 
 
-def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeypatch):
+@pytest.mark.parametrize(
+    "backends,flashmla,a3_sink",
+    [
+        ((AscendAttentionBackend,), False, False),
+        ((AscendMLABackend,), False, False),
+        ((AscendMLABackend,), True, False),
+        ((AscendMLABackend,), False, True),
+        # External MLA flags do not rule out a GQA layer with FIA updates.
+        ((AscendMLABackend, AscendAttentionBackend), True, False),
+        ((AscendMLABackend, AscendAttentionBackend), False, True),
+    ],
+)
+def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeypatch, backends, flashmla, a3_sink):
     events = []
-    metadata, tasks, result, stream = object(), object(), object(), object()
+    result, stream = object(), object()
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=14, num_reqs=2)
     graph = MagicMock(spec=UpdatableGraph)
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
-        attn_backends={"draft.0": _BackendA},
-        input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=torch.tensor([8])),
-        build_draft_attn_metadatas=MagicMock(return_value=[metadata]),
+        use_flashmla=flashmla,
+        use_a3_mla_sink=a3_sink,
+        attn_backends={f"draft.{i}": backend for i, backend in enumerate(backends)},
     )
     manager.graphs = {desc: graph}
     manager.update_stream = SimpleNamespace(wait_stream=lambda current: events.append(("wait", current)))
-    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda backend: True)
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
-    context_source = MagicMock(return_value=metadata)
+    context_source = MagicMock(side_effect=lambda metadata: metadata)
     monkeypatch.setattr(aclgraph_module, "ContextSource", context_source)
 
     def replay(self, batch_desc):
@@ -379,30 +337,52 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     graph.resolve_tasks.side_effect = resolve_tasks
     graph.update.side_effect = lambda update_stream, resolved: events.append(("update", resolved))
-    assert manager.run_fullgraph(desc) is result
-    assert events == [("resolve", metadata), ("wait", stream), ("replay", desc), ("update", tasks)]
-    context_source.assert_called_once_with(metadata)
-    graph.update.assert_called_once_with(manager.update_stream, tasks)
-    manager.speculator.build_draft_attn_metadatas.assert_called_once_with(
-        2, manager.speculator.input_batch.seq_lens_cpu_upper_bound
-    )
+    for _ in range(2):
+        metadata, tasks = object(), object()
+        manager.speculator.draft_graph_replay_metadata = metadata
+        events.clear()
+        assert manager.run_fullgraph(desc) is result
+        assert events == [("resolve", metadata), ("wait", stream), ("replay", desc), ("update", tasks)]
+        context_source.assert_called_with(metadata)
+        graph.update.assert_called_with(manager.update_stream, tasks)
 
 
-@pytest.mark.parametrize("updates,host_calls", [(True, 0), (False, 1)])
-def test_draft_graph_replays_in_place_via_speculator_device_update_flag(monkeypatch, updates, host_calls):
+def test_fia_replay_requires_built_metadata(monkeypatch):
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
-        attn_backends={"draft.0": _BackendA},
-        supports_decode_metadata_update=updates,
-        input_batch=SimpleNamespace(seq_lens_cpu_upper_bound=object()),
-        build_draft_attn_metadatas=MagicMock(return_value=[{}]),
+        use_flashmla=False,
+        use_a3_mla_sink=False,
+        attn_backends={"draft.0": AscendAttentionBackend},
+        draft_graph_replay_metadata=None,
     )
-    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", lambda *args: "device")
-    monkeypatch.setattr(aclgraph_module, "use_updatable_graph", lambda backend: False)
-    monkeypatch.setattr(manager, "_graph_replay", lambda *args: "host")
+    replay = MagicMock()
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=7, num_reqs=1)
+    with pytest.raises(AssertionError, match="requires attention metadata"):
+        manager.run_fullgraph(desc)
+    replay.assert_not_called()
+
+
+@pytest.mark.parametrize("updates", [True, False])
+def test_draft_graph_replays_in_place_via_speculator_device_update_flag(monkeypatch, updates):
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    metadata = {"draft.0": object()}
+    manager.speculator = SimpleNamespace(
+        attn_backends={"draft.0": AscendAttentionBackend},
+        supports_decode_metadata_update=updates,
+        draft_graph_replay_metadata=None if updates else metadata,
+    )
+    replay = MagicMock(return_value=object())
+    update = MagicMock(return_value=object())
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
+    monkeypatch.setattr(manager, "_updatable_graph_replay", update)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=5, num_reqs=1)
-    assert manager.run_fullgraph(desc) == ("host" if host_calls else "device")
-    assert manager.speculator.build_draft_attn_metadatas.call_count == host_calls
+    if updates:
+        assert manager.run_fullgraph(desc) is replay.return_value
+        update.assert_not_called()
+    else:
+        assert manager.run_fullgraph(desc) is update.return_value
+        update.assert_called_once_with(desc, metadata)
 
 
 @pytest.mark.parametrize(
@@ -428,7 +408,10 @@ def test_set_attn_uses_opt_in_draft_metadata_hook_and_all_group_check(
             self.calls: list[dict[str, object]] = []
             self.supports_draft_decode_metadata_update = False
 
-        def configure_draft_decode_metadata_update(self, *, causal: bool, query_width: int | None, enabled: bool):
+        def configure_draft_decode_metadata_update(
+            self, *, causal: bool, query_width: int | None, enabled: bool, positions: torch.Tensor
+        ):
+            self.positions = positions
             self.calls.append({"causal": causal, "query_width": query_width, "enabled": enabled})
             self.supports_draft_decode_metadata_update = enabled and not causal
 
@@ -478,6 +461,7 @@ def test_set_attn_uses_opt_in_draft_metadata_hook_and_all_group_check(
         draft_attn_layer_names={"draft.0"},
         _group_causal={0: False, 1: True},
         num_query_per_req=6,
+        input_buffers=SimpleNamespace(positions=torch.arange(12)),
         use_dcp=use_dcp,
         pcp_manager=pcp_manager,
         context_kv_only=True,
@@ -486,6 +470,7 @@ def test_set_attn_uses_opt_in_draft_metadata_hook_and_all_group_check(
     speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
 
     assert opt_in_builder.calls == [{"causal": False, "query_width": 6, "enabled": expected_enabled}]
+    assert opt_in_builder.positions is speculator.input_buffers.positions
     assert speculator.supports_decode_metadata_update is expected_updates
 
 
@@ -510,6 +495,7 @@ def _make_v41_builder(
     builder._window_size = window_size
     builder._max_tokens = max_tokens
     builder._draft_swa_query_width = None
+    builder._draft_positions = None
     builder._dspark_swa_indices = None
     builder._dspark_swa_lengths = None
     builder.layer_names = ["draft.0.attn"]
@@ -625,8 +611,6 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
 
     builder = _make_v41_builder(device_type="cpu", window_size=128, max_tokens=10)
     builder.device = torch.device("cpu")
-    builder.supports_draft_decode_metadata_update = True
-    builder._draft_swa_query_width = 5
 
     # Persistent input buffers rewritten before each replay (2-req bucket, 10 tokens).
     # Request 0 is live (tokens 0..4), request 1 is padded (query_start_loc = [0, 5, 5]).
@@ -635,6 +619,8 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
     seq_lens = torch.tensor([12, 0], dtype=torch.int32)
     draft_input_slots = torch.tensor([100, 101, 102, 103, 104, 777, 778, 779, 780, 781], dtype=torch.int64)
     positions = torch.tensor([7, 8, 9, 10, 11, 0, 0, 0, 0, 0], dtype=torch.int64)
+    builder.configure_draft_decode_metadata_update(causal=False, query_width=5, positions=positions)
+    builder.supports_draft_decode_metadata_update = True
 
     slot_mapping = torch.full((10, 2), -9, dtype=torch.int32)
     flat_slot_mapping = torch.full((10,), -9, dtype=torch.int64)
@@ -656,11 +642,25 @@ def test_v41_in_graph_refresh_distinct_mutations_and_padded_row_masking(monkeypa
         num_reqs=2,
         max_query_len=5,
         max_seq_len=32,
-        positions=positions,
-        cache_seq_lens=seq_lens,
         smla_metadata=smla_metadata,
-        draft_input_slots=draft_input_slots,
     )
+    # DFlash supplies zero-filled placeholder positions to the common builder.
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        seq_lens=seq_lens,
+        num_reqs=2,
+        num_actual_tokens=10,
+        num_input_tokens=10,
+        max_query_len=5,
+        max_seq_len=32,
+        block_table_tensor=block_table,
+        slot_mapping=draft_input_slots,
+        positions=torch.zeros_like(positions),
+        causal=False,
+    )
+    builder.build = MagicMock(return_value=req)
+    req = builder.build_for_cudagraph_capture(common)
     req.ori_sparse_indices, req.ori_topk_length = builder._dspark_query_indices(req)
     # W + Q = 128 + 5 = 133 > 128 aligns to 256 static columns.
     assert req.ori_sparse_indices.shape == (10, 1, 256)
