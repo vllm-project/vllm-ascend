@@ -338,8 +338,6 @@ install_aisbench() {
         -r requirements/api.txt \
         -r requirements/extra.txt
 
-    python3 -m pip cache purge || echo "WARNING: pip cache purge failed, but proceeding..."
-
 }
 
 show_triton_ascend_info() {

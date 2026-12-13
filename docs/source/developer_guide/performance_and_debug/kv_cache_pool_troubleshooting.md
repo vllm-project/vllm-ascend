@@ -558,7 +558,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 - **Log source**: `vllm serve` stderr and CANN host `plog`.
 - **Symptom**: `vllm serve` hangs during startup when a standalone `LocalService` runs on the same A3 host ([Ascend/memcache#412](https://gitcode.com/Ascend/memcache/issues/412)).
 - **Cause**: Startup race between standalone `LocalService` and vLLM workers on NPU and HCCS resources.
-- **Fix and verify**: Wait until standalone `LocalService` finishes initialization before starting `vllm serve`, or use in-process mode.
+- **Fix and verify**: Wait until standalone `LocalService` finishes initialization and registers pool capacity before starting `vllm serve` on A3.
 
 ### 5.2 Memory, Huge Pages, and Alignment
 
@@ -662,7 +662,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 | **MemCache (`MMC`)** | `-3000` (`MMC_INVALID_PARAM`) | `vllm serve` stderr / `LocalService` log | Missing or invalid config key | Check `MMC_LOCAL_CONFIG_PATH` and `mmc-local.conf` |
 | **MemCache (`MMC`)** | `-3004` (`MMC_TIMEOUT`) | `LocalService` / `MetaService` log | Meta RPC or transfer timed out | Check `MetaService` load and `MF_CONFIG_STORE_PORT_*` range |
 | **MemCache (`MMC`)** | `-3007` (`MMC_OBJECT_NOT_EXISTS`) | `LocalService` log | Key absent in metadata | Normal on miss; if unexpected, check `PYTHONHASHSEED` and eviction |
-| **MemCache (`MMC`)** | `-3016` (`MMC_NOT_ENOUGH_MEMORY`) | `LocalService` / `MetaService` log | Pool out of memory after eviction | Raise `dram.size` or lower `evict_threshold_high` |
+| **MemCache (`MMC`)** | `-3016` (`MMC_NOT_ENOUGH_MEMORY`) | `LocalService` / `MetaService` log | Pool out of memory after eviction | On A3, raise `dram.size` in the provider's `mmc-local-standalone.conf`; keep worker DRAM at `0GB`. In co-located deployments, raise the contributing LocalService's `dram.size` or lower `evict_threshold_high`. |
 | **MemCache (`MMC`)** | `-3017` | `LocalService` log | Cannot connect to `MetaService` | Check `ock.mmc.meta_service_url`, `MetaService` process, and firewall |
 | **MemCache (`MMC`)** | `-3102` (`MMC_UNMATCHED_KEY`) | `LocalService` log | Expired local GVA lease on batch transfer | Raise `ock.mmc.meta.lease_ttl_ms` |
 | **MemCache (`MMC`)** | `-3106` (`MMC_LEASE_EXPIRED`) | `LocalService` log | Object lease expired during copy | Raise lease TTL and `qos_priority`; check `ptracer` |

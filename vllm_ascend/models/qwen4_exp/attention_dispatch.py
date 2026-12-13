@@ -29,12 +29,15 @@ class QSAUnionBatch:
 class QSAUnionPreparedBatch:
     """Device metadata prepared once and shared by every QSA layer."""
 
-    visible_lengths: torch.Tensor
     cu_q: torch.Tensor
     seq_lens: torch.Tensor
     block_table: torch.Tensor
-    group_row_map: torch.Tensor
+    cu_q_cpu: torch.Tensor
+    seq_lens_cpu: torch.Tensor
     max_query_length: int
+    fixed_q_length: int | None
+    fixed_kv_length: int | None
+    sparse_counts: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -100,19 +103,6 @@ def build_qsa_request_plan(
     return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans))
 
 
-def build_qsa_union_group_row_map(query_starts: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
-    """Map padded Union lanes to batch-local rows without crossing requests."""
-    if len(query_starts) < 2 or query_starts[0] != 0:
-        raise ValueError("Packed query starts must begin at zero")
-    groups: list[tuple[int, ...]] = []
-    for start, end in zip(query_starts, query_starts[1:]):
-        if end <= start:
-            raise ValueError("Packed query starts must describe nonempty requests")
-        for group_start in range(start, end, 8):
-            groups.append(tuple(row if row < end else -1 for row in range(group_start, group_start + 8)))
-    return tuple(groups)
-
-
 def _union_metadata_tensor(
     values: tuple[int, ...] | tuple[tuple[int, ...], ...], *, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
@@ -124,20 +114,15 @@ def _union_metadata_tensor(
 
 def prepare_qsa_union_batches(
     request_plan: QSARequestPlan,
-    visible_lengths: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
+    *,
+    candidate_slots: int,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
     for batch in request_plan.union_batches:
-        rows = batch.query_end - batch.query_start
-        group_row_map = _union_metadata_tensor(
-            build_qsa_union_group_row_map(batch.query_starts),
-            dtype=torch.int32,
-            device=visible_lengths.device,
-        )
-        cu_q = _union_metadata_tensor(batch.query_starts, dtype=torch.int64, device=visible_lengths.device)
+        cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
         request_indices = batch.request_indices
         first = request_indices[0]
         if request_indices == tuple(range(first, first + len(request_indices))):
@@ -147,18 +132,42 @@ def prepare_qsa_union_batches(
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
+        seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
+        widths = cu_q_cpu.diff()
+        if len(request_indices) == 1:
+            max_query_length = batch.query_end - batch.query_start
+            fixed_q_length = max_query_length
+            fixed_kv_length = int(seq_lens_cpu[0])
+        else:
+            q_lengths = widths.tolist()
+            kv_lengths = seq_lens_cpu.tolist()
+            max_query_length = max(q_lengths)
+            fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
+            fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
+        # Share the existing boundaries transfer. Keep both NPU views aligned.
+        num_rows = batch.query_end - batch.query_start
+        boundary_words = cu_q_cpu.numel() * 2
+        count_offset = ((boundary_words + 127) // 128) * 128
+        staging = torch.empty(count_offset + num_rows, dtype=torch.int32, device="cpu")
+        staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
+        staging[boundary_words:count_offset].zero_()
+        staging[count_offset:].fill_(candidate_slots)
+        packed = staging.to(device=seq_lens.device)
+        cu_q = packed[:boundary_words].view(torch.int64)
+        sparse_counts = packed[count_offset:].view(1, num_rows)
         prepared.append(
             QSAUnionPreparedBatch(
-                visible_lengths=visible_lengths[batch.query_start : batch.query_end],
+                sparse_counts=sparse_counts,
+                fixed_q_length=fixed_q_length,
+                fixed_kv_length=fixed_kv_length,
+                cu_q_cpu=cu_q_cpu,
+                seq_lens_cpu=seq_lens_cpu,
                 cu_q=cu_q,
                 seq_lens=selected_lengths,
                 block_table=selected_table,
-                group_row_map=group_row_map,
-                max_query_length=max(b - a for a, b in zip(batch.query_starts, batch.query_starts[1:])),
+                max_query_length=max_query_length,
             )
         )
-        if int(group_row_map.shape[0]) * 8 < rows:
-            raise RuntimeError("Union group map does not cover every query row")
     return replace(request_plan, prepared_union_batches=tuple(prepared))
 
 

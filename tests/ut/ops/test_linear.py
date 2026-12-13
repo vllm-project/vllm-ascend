@@ -88,30 +88,19 @@ class TestAscendUnquantizedLinearMethod(TestBase):
 
     @patch("vllm_ascend.utils.get_ascend_config")
     @mock.patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_nz0(self, mock_format_cast, mock_get_config):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 0
-        mock_get_config.return_value = mock_config
-        self.method.process_weights_after_loading(self.layer)
-        mock_format_cast.assert_not_called()
-
-    @patch("vllm_ascend.utils.get_ascend_config")
-    @mock.patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_nz1(self, mock_format_cast, mock_get_config):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 1
-        mock_get_config.return_value = mock_config
-        self.method.process_weights_after_loading(self.layer)
-        mock_format_cast.assert_not_called()
-
-    @patch("vllm_ascend.utils.get_ascend_config")
-    @mock.patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_nz2(self, mock_format_cast, mock_get_config):
-        mock_config = MagicMock()
-        mock_config.weight_nz_mode = 2
-        mock_get_config.return_value = mock_config
-        self.method.process_weights_after_loading(self.layer)
-        mock_format_cast.assert_called_once()
+    def test_process_weights_after_loading_with_nz_modes(self, mock_format_cast, mock_get_config):
+        # Only weight_nz_mode 2 converts the weight; 0 and 1 leave it alone.
+        for nz_mode, expect_cast in ((0, False), (1, False), (2, True)):
+            with self.subTest(weight_nz_mode=nz_mode):
+                mock_config = MagicMock()
+                mock_config.weight_nz_mode = nz_mode
+                mock_get_config.return_value = mock_config
+                self.method.process_weights_after_loading(self.layer)
+                if expect_cast:
+                    mock_format_cast.assert_called_once()
+                else:
+                    mock_format_cast.assert_not_called()
+                mock_format_cast.reset_mock()
 
     @patch("vllm_ascend.utils.get_ascend_config")
     @mock.patch("torch_npu.npu_format_cast")
@@ -266,42 +255,29 @@ class TestAscendRowParallelLinear(BaseLinearTest):
         "vllm_ascend.ops.linear.AscendUnquantizedLinearMethod.apply",
         new=lambda self, layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias),
     )
-    def test_mlp_optimize(self, mock_get_current_vllm_config):
-        ascend_config._ASCEND_CONFIG = MagicMock()
-        ascend_config._ASCEND_CONFIG.scheduler_config.recompute_scheduler_enable = False
-        ascend_config._ASCEND_CONFIG.finegrained_tp_config.mlp_tensor_parallel_size = 2
-        ascend_config._ASCEND_CONFIG.ascend_scheduler_config.enabled = False
+    def test_prefix_routes_row_parallel_into_its_tp_group(self, mock_get_current_vllm_config):
+        # down_proj and o_proj route into their dedicated comm groups when the
+        # matching finegrained_tp_config tensor-parallel size is enabled.
+        cases = [
+            ("mlp_tensor_parallel_size", "down_proj", parallel_state._MLP_TP),
+            ("oproj_tensor_parallel_size", "o_proj", parallel_state._OTP),
+        ]
+        for config_key, prefix, expected_group in cases:
+            with self.subTest(prefix=prefix):
+                ascend_config._ASCEND_CONFIG = MagicMock()
+                ascend_config._ASCEND_CONFIG.scheduler_config.recompute_scheduler_enable = False
+                setattr(ascend_config._ASCEND_CONFIG.finegrained_tp_config, config_key, 2)
+                ascend_config._ASCEND_CONFIG.ascend_scheduler_config.enabled = False
 
-        linear = AscendRowParallelLinear(
-            input_size=16,
-            output_size=8,
-            prefix="down_proj",
-        )
-        self.assertEqual(linear.custom_op.comm_group, parallel_state._MLP_TP)
+                linear = AscendRowParallelLinear(
+                    input_size=16,
+                    output_size=8,
+                    prefix=prefix,
+                )
+                self.assertEqual(linear.custom_op.comm_group, expected_group)
 
-        input_tensor = torch.randn(16, 8)
-        linear(input_tensor)
-
-    @patch("vllm_ascend.ops.linear.get_current_vllm_config", return_value=MagicMock())
-    @patch(
-        "vllm_ascend.ops.linear.AscendUnquantizedLinearMethod.apply",
-        new=lambda self, layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias),
-    )
-    def test_oproj_tp(self, mock_get_current_vllm_config):
-        ascend_config._ASCEND_CONFIG = MagicMock()
-        ascend_config._ASCEND_CONFIG.scheduler_config.recompute_scheduler_enable = False
-        ascend_config._ASCEND_CONFIG.finegrained_tp_config.oproj_tensor_parallel_size = 2
-        ascend_config._ASCEND_CONFIG.ascend_scheduler_config.enabled = False
-
-        linear = AscendRowParallelLinear(
-            input_size=16,
-            output_size=8,
-            prefix="o_proj",
-        )
-        self.assertEqual(linear.custom_op.comm_group, parallel_state._OTP)
-
-        input_tensor = torch.randn(16, 8)
-        linear(input_tensor)
+                input_tensor = torch.randn(16, 8)
+                linear(input_tensor)
 
 
 class TestAscendMergedColumnParallelLinear(BaseLinearTest):

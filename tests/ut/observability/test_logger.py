@@ -19,50 +19,35 @@ from tests.ut.base import TestBase
 
 
 class TestLoggerModule(TestBase):
-    def test_is_ascend_module_with_ascend_path(self):
+    def test_is_ascend_module(self):
         from vllm_ascend.logger import _is_ascend_module
 
-        self.assertTrue(_is_ascend_module("/path/to/vllm_ascend/platform.py"))
-        self.assertTrue(_is_ascend_module("\\path\\to\\vllm_ascend\\compilation\\acl_graph.py"))
+        cases = [
+            ("/path/to/vllm_ascend/platform.py", True),
+            ("\\path\\to\\vllm_ascend\\compilation\\acl_graph.py", True),
+            ("/path/to/vllm/model.py", False),
+            ("", False),
+        ]
+        for path, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(_is_ascend_module(path), expected)
 
-    def test_is_ascend_module_with_vllm_path(self):
-        from vllm_ascend.logger import _is_ascend_module
-
-        self.assertFalse(_is_ascend_module("/path/to/vllm/model.py"))
-        self.assertFalse(_is_ascend_module(""))
-
-    def test_infer_module_name_root_file(self):
+    def test_infer_module_name(self):
         from vllm_ascend.logger import _infer_module_name
 
-        self.assertEqual(
-            _infer_module_name("/vllm_ascend/platform.py"),
-            "platform",
-        )
-        self.assertEqual(
-            _infer_module_name("/vllm_ascend/utils.py"),
-            "utils",
-        )
-
-    def test_infer_module_name_nested_file(self):
-        from vllm_ascend.logger import _infer_module_name
-
-        self.assertEqual(
-            _infer_module_name("/vllm_ascend/compilation/acl_graph.py"),
-            "compilation",
-        )
-        self.assertEqual(
-            _infer_module_name("/vllm_ascend/worker/worker.py"),
-            "worker",
-        )
-
-    def test_infer_module_name_edge_cases(self):
-        from vllm_ascend.logger import _infer_module_name
-
-        self.assertEqual(_infer_module_name(""), "core")
-        self.assertEqual(
-            _infer_module_name("/vllm/model.py"),
-            "core",
-        )
+        # A root-level file maps to its stem, a nested file to its first
+        # package segment; anything outside vllm_ascend falls back to "core".
+        cases = [
+            ("/vllm_ascend/platform.py", "platform"),
+            ("/vllm_ascend/utils.py", "utils"),
+            ("/vllm_ascend/compilation/acl_graph.py", "compilation"),
+            ("/vllm_ascend/worker/worker.py", "worker"),
+            ("", "core"),
+            ("/vllm/model.py", "core"),
+        ]
+        for path, expected in cases:
+            with self.subTest(path=path):
+                self.assertEqual(_infer_module_name(path), expected)
 
     def test_ascend_formatter_adds_prefix_root_file(self):
         from vllm_ascend.logger import _DATE_FORMAT, _FORMAT, AscendFormatter

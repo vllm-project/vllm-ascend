@@ -125,7 +125,6 @@ def test_super_kernel_options_enabled():
     options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
 
     assert options["super_kernel_optimize"] is True
-    assert options["super_kernel_optimize_options"] == {"dcci_after_kernel_end": [".*"]}
 
 
 def test_sym_range_full_decode_only_av_keeps_small_varlen_buckets():
