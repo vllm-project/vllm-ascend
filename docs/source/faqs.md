@@ -429,3 +429,17 @@ run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
 ### 28. Why does the container fail to start with a GLIBC version error? {: #faq-glibc-version-error }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 29. Why is a Triton optimization disabled on 310P?
+
+310P does not support Triton Ascend. `supports_triton()` requires both hardware
+support and an available backend. Installing `triton` or `triton-ascend` cannot
+enable it on 310P.
+
+The first migration applies this check to worker setup, patch registration,
+warmup, PCP cache packing, and MLA/SFA output gating. These operator examples
+select native fallbacks. Model inspection skips known Triton-only candidates
+while preserving the first successful supported choice; if none succeeds, the
+error identifies the unsupported architectures and a supported alternative.
+Other Triton call sites are being migrated separately. Use the documented 310P
+build and supported models rather than installing Triton to bypass the error.

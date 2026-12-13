@@ -95,7 +95,6 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.sequence import IntermediateTensors
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
@@ -144,7 +143,13 @@ from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, is_rl_weight_update_enabled, vllm_version_is
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    get_ascend_device_type,
+    is_rl_weight_update_enabled,
+    supports_triton,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -574,7 +579,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         # ahead of the separate prepare/cache chain through 256K-token prefill;
         # retain the fallback beyond the validated range.
         return (
-            HAS_TRITON
+            supports_triton()
             and hidden_states.shape[0] <= _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS
             and self.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
             and hidden_states.device.type == "npu"

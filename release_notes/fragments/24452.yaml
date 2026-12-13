@@ -1,0 +1,5 @@
+pr: 24452
+entries:
+  - category: bugfix
+    text: Migrated attention and indexer paths select native cache writes, query preparation and sparse-index remapping when Triton is unavailable, while retaining Triton kernels on supported hardware.
+    hardware: [310P, A2, A3, A5]
