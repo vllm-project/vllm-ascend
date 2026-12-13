@@ -1,0 +1,4 @@
+pr: 25702
+entries:
+  - category: bugfix
+    text: Fixed BatchJobAwareRequestQueue admitting the longest short job first when long and short jobs were mixed under low KV budget; short jobs are now admitted shortest-first as documented.

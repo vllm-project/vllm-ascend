@@ -749,7 +749,7 @@ class TestBatchJobAwareRequestQueue(TestBase):
         long_jobs = [("job_a", 100), ("job_b", 50)]
         short_jobs = [("job_c", 10)]
         ordered = self.queue._sort_jobs(5000, long_jobs, short_jobs)
-        # Both categories sorted descending; long jobs concatenated first
+        # Long jobs descending, short jobs ascending; long jobs first
         self.assertEqual(ordered, [("job_a", 100), ("job_b", 50), ("job_c", 10)])
 
     def test_sort_jobs_prioritizes_short_when_few_tokens(self):
@@ -758,8 +758,22 @@ class TestBatchJobAwareRequestQueue(TestBase):
         long_jobs = [("job_a", 100)]
         short_jobs = [("job_b", 10)]
         ordered = self.queue._sort_jobs(3000, long_jobs, short_jobs)
-        # Both categories sorted descending; short jobs concatenated first
+        # Long jobs descending, short jobs ascending; short jobs first
         self.assertEqual(ordered, [("job_b", 10), ("job_a", 100)])
+
+    def test_sort_jobs_mixed_short_ascending_low_budget(self):
+        """Mixed long+short at low budget: shortest short job admitted first."""
+        long_jobs = [("long_c", 64)]
+        short_jobs = [("short_b", 16), ("short_a", 4)]
+        ordered = self.queue._sort_jobs(3000, long_jobs, short_jobs)
+        self.assertEqual(ordered, [("short_a", 4), ("short_b", 16), ("long_c", 64)])
+
+    def test_sort_jobs_mixed_short_ascending_high_budget(self):
+        """Mixed long+short at high budget: long first, shorts still ascending."""
+        long_jobs = [("long_c", 64)]
+        short_jobs = [("short_b", 16), ("short_a", 4)]
+        ordered = self.queue._sort_jobs(5000, long_jobs, short_jobs)
+        self.assertEqual(ordered, [("long_c", 64), ("short_a", 4), ("short_b", 16)])
 
     def test_sort_jobs_only_long_high_budget_descending(self):
         """With only long jobs and high budget, sort by decode length descending."""

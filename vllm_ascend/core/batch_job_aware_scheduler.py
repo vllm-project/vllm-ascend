@@ -602,7 +602,7 @@ class BatchJobAwareRequestQueue(RequestQueue):
 
         if len(long_jobs) > 0 and len(short_jobs) > 0:
             long_jobs.sort(key=lambda x: x[1], reverse=True)
-            short_jobs.sort(key=lambda x: x[1], reverse=True)
+            short_jobs.sort(key=lambda x: x[1], reverse=False)
             ordered_jobs = long_jobs + short_jobs if prioritize_long else short_jobs + long_jobs
         else:
             long_jobs.sort(key=lambda x: x[1], reverse=prioritize_long)
