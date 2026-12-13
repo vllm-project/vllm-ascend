@@ -66,7 +66,6 @@ def test_layer_packed_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
 
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v41")
-    config.cache_config.block_size = 128
     config.parallel_config.prefill_context_parallel_size = 4
     config.parallel_config.tensor_parallel_size = 2
     enabled = AscendConfig(
@@ -74,8 +73,10 @@ def test_layer_packed_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
         sparse_kv_offload_config=SparseKVOffloadConfig(),
     )
     with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
-        enabled.derive_and_validate(config)
-        assert enabled.dsv41_int8_long_kv
+        for block_size in (32, 64, 96, 128):
+            config.cache_config.block_size = block_size
+            enabled.derive_and_validate(config)
+            assert enabled.dsv41_int8_long_kv
         config.kv_transfer_config = KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
         with pytest.raises(ValueError, match="KV transfer"):
             enabled.derive_and_validate(config)
@@ -101,11 +102,13 @@ def test_layer_packed_kv_rejects_unsupported_config():
         ):
             enabled.derive_and_validate(config)
 
-    config.cache_config.block_size = 256
     with patch("vllm_ascend.ascend_config.get_ascend_device_type", return_value=AscendDeviceType.A3):
-        with pytest.raises(ValueError, match="dsv41_int8_long_kv requires --block-size <= 128, got 256"):
-            enabled.derive_and_validate(config)
-        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
+        disabled = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+        for block_size in (16, 48, 80, 112, 256):
+            config.cache_config.block_size = block_size
+            with pytest.raises(ValueError, match=rf"dsv41_int8_long_kv requires --block-size .*got {block_size}"):
+                enabled.derive_and_validate(config)
+            disabled.derive_and_validate(config)
 
 
 def test_shared_engram_config_schema():

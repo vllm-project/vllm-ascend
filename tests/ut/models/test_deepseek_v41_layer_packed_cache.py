@@ -123,6 +123,17 @@ def test_layer_packed_views_and_capacity(draft_layers):
     assert get_deepseek_v41_pool_bytes_per_block(legacy) == 4 * (128 << 10)
 
 
+def test_layer_packed_rejects_padded_ring_pages():
+    specs = _cache_specs(layer_packed=True)
+    # An extra C1 source overflows a ring slot even with 128-token blocks.
+    for suffix in ("long_kv_cache", "indexer.k_cache"):
+        specs[f"model.layers.24.self_attn.{suffix}"] = specs[f"model.layers.20.self_attn.{suffix}"]
+    groups = make_cache_groups(group_cache_specs(specs))
+    runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
+    with pytest.raises(ValueError, match="contiguous C2 ring pages"):
+        get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
+
+
 @pytest.mark.parametrize("component_list", [False, True], ids=["v41-tensor", "glm-kpool-list"])
 def test_dummy_ring_clears_assigned_blocks_only(component_list):
     from vllm_ascend.worker.v2.utils import prepare_v41_dummy_ring_state

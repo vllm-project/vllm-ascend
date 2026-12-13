@@ -184,13 +184,8 @@ def test_g64_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runt
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
     runtime.cache_config.block_size = 128
-    specs = collect_specs(runtime)
-    for name, spec in specs.items():
-        if name.endswith(".long_kv_cache"):
-            ratio = spec.tokens_per_state
-            specs[name] = make_mla_cache_spec(block_size=128, head_size=512, compress_ratio=ratio, int8_long_kv=True)
-    groups = make_cache_groups(group_cache_specs(specs))
-    config = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=256)
+    config = make_cache_config(256, block_size=runtime.cache_config.block_size, layer_packed=True)
+    groups = config.kv_cache_groups
     attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
     swa_groups = []
     for gid, group in enumerate(groups):
@@ -372,7 +367,7 @@ def test_twelve_groups_share_four_layer_slots(config, runtime):
         slot_offset += blocks * page_size
 
 
-@pytest.mark.parametrize("block_size", [32, 64, 128])
+@pytest.mark.parametrize("block_size", [32, 64, 96, 128])
 @pytest.mark.parametrize("int8_long_kv", [False, True])
 def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_long_kv):
     from vllm_ascend.models.deepseek_v41 import cache_config

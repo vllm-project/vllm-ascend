@@ -406,6 +406,7 @@ def get_deepseek_v41_kv_cache_config(
 def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
     """Place stage-local resource pages within one shared backing pool."""
     specs = _specs_from_groups(groups)
+    layer_packed = _is_layer_packed(specs)
     page_sizes, layer_tuples = _get_worker_layer_tuples(groups)
     backing_size = num_blocks * sum(page_sizes)
     tensors: list[KVCacheTensor] = []
@@ -416,6 +417,11 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         component_offset = 0
         for name in layer_names:
             spec = specs[name]
+            if layer_packed and isinstance(spec, CircularBufferSpec) and page_size != spec.unpadded_page_size_bytes:
+                raise ValueError(
+                    f"Layer-packed KV requires contiguous C2 ring pages for {name}, "
+                    f"got a {page_size}-byte stride for a {spec.unpadded_page_size_bytes}-byte page."
+                )
             is_mla = isinstance(spec, AscendMLAAttentionSpec)
             tensors.append(
                 KVCacheTensor(
@@ -435,7 +441,7 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
-    if _is_layer_packed(specs):
+    if layer_packed:
         logger.info(
             "V4.1 layer-packed KV: %d shared blocks, %s bytes per slot, %d groups", num_blocks, page_sizes, len(groups)
         )

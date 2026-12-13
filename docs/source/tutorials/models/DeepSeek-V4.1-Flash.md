@@ -98,10 +98,11 @@ python -m pytest -q \
 ```
 
 With INT8 enabled, all cache groups allocate block IDs from one pool. The four long KV sources
-and their indexers occupy two physical slots. G64 requires `--block-size` of at most 128 tokens.
-At 128 tokens, each BF16 SWA page fits exactly in a 128 KiB slot. Larger blocks would
-leave gaps between the FP32 ring pages that the C2 compressor expects to be contiguous. Restart the
-workers to allocate this layout. PCP replicates the same layout on each rank.
+and their indexers occupy two physical slots. Set `--block-size` to 32, 64, 96 or 128 tokens.
+C2 stores one row per two tokens, and both the G64 attention and indexer operators require
+pages with a multiple of 16 rows. A 128-token BF16 SWA page fills a 128 KiB slot.
+Larger blocks would leave gaps between the FP32 ring pages that the C2 compressor expects
+to be contiguous. Restart the workers to allocate this layout. PCP replicates it on each rank.
 KV transfer and DCP require a different cache layout.
 
 Download the selected checkpoint to the same absolute path on every server
