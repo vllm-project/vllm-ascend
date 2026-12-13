@@ -54,10 +54,13 @@ std::tuple<Tensor, Tensor> qfa_quant_cache(const Tensor& q, const Tensor& k, con
   auto stream = c10_npu::getCurrentNPUStream().stream();
   at_npu::native::OpCommand cmd;
   cmd.Name("qfa_quant_cache");
-  cmd.SetCustomHandler([=]() -> int {
-    auto ptr = [](const Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
-    launch_qfa_quant_cache(stream, ptr(q), ptr(k), ptr(v), ptr(scale), ptr(pages), ptr(offsets), ptr(out), ptr(descale),
-                           ptr(kc), ptr(kd), ptr(vc), n, pitch, blocks);
+  // Resolve storage on the submitting thread. Releasing Python-backed Tensor
+  // references in the task queue callback can block on the GIL.
+  auto ptr = [](const Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); };
+  cmd.SetCustomHandler([stream, qp = ptr(q), kp = ptr(k), vp = ptr(v), sp = ptr(scale), pp = ptr(pages),
+                        op = ptr(offsets), outp = ptr(out), dp = ptr(descale), kcp = ptr(kc), kdp = ptr(kd),
+                        vcp = ptr(vc), n, pitch, blocks]() -> int {
+    launch_qfa_quant_cache(stream, qp, kp, vp, sp, pp, op, outp, dp, kcp, kdp, vcp, n, pitch, blocks);
     return 0;
   });
   cmd.Run();

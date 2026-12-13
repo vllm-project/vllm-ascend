@@ -66,3 +66,34 @@ def test_qfa_quant_cache(n):
         for a, b in zip(actual, expected):
             assert a.is_contiguous()
             assert torch.equal(a.flatten().view(torch.uint8), b.flatten().view(torch.uint8))
+
+
+@pytest.mark.skipif(not get_current_hardware_profile().supports(HardwareCapability.QFA_QUANT_CACHE), reason="A3 only")
+@torch.inference_mode()
+def test_qfa_quant_cache_queued_views():
+    """Drop temporary views between launches without a host sync in the loop."""
+    assert enable_custom_op()
+    op = torch.ops._C_ascend.qfa_quant_cache
+    pitch = 66048 + 256
+    raw = torch.full((2 * pitch,), 13, dtype=torch.int8, device="npu")
+    cache = qfa_int8_paged_cache_views(raw, 2, 1, 256, 128, page_stride_bytes=pitch)
+    q, k, v = [torch.randn(16, h, 256, dtype=torch.bfloat16, device="npu") for h in (16, 1, 1)]
+    scale = torch.ones(1, device="npu")
+    slots = torch.arange(16, device="npu") + 128
+    expected = op(q, k, v, scale, slots // 128, slots % 128, *cache)
+    packet = raw.clone()
+    torch.npu.synchronize()
+
+    # Exercise transient Python-backed views and allocator reuse on the same stream.
+    results = []
+    for _ in range(16):
+        for n in (4, 15, 14, 16):
+            raw.fill_(13)
+            results.append(op(q[:n], k[:n], v[:n], scale, slots[:n] // 128, slots[:n] % 128, *cache))
+    torch.npu.synchronize()
+
+    assert torch.equal(raw, packet)
+    for q_int8, descale in results:
+        n = q_int8.shape[0]
+        assert torch.equal(q_int8, expected[0][:n])
+        assert torch.equal(descale, expected[1][:, :n])
