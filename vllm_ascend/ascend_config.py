@@ -816,6 +816,7 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
+    enable_native_sparse_attention: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False

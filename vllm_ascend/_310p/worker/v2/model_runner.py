@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
+from copy import copy as shallow_copy
 from copy import deepcopy
 from typing import Any
 
@@ -245,6 +246,51 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Prefix caching is supported: 310P MRv2 reuses CPU Ascend310PBlockTables /
         # PrefillCacheHit→splitfuse (attention_v1) and hybrid Mamba page sizing below.
 
+    def _reuse_native_decode_inputs(self, scheduler_output, batch_desc, req_ids):
+        """Refresh mutable fields of a consecutive, unpadded native Decode step."""
+        previous = getattr(self, "_native_single_batch", None)
+        self._native_single_batch = None
+        cache = getattr(self.model_state, "_native_decode_cache", None)
+        if (
+            previous is None
+            or cache is None
+            or batch_desc.cg_mode != CUDAGraphMode.FULL
+            or batch_desc.num_tokens != 1
+            or (batch_desc.num_reqs or 1) != 1
+            or scheduler_output.total_num_scheduled_tokens != 1
+            or scheduler_output.scheduled_spec_decode_tokens
+            or scheduler_output.has_structured_output_requests
+            or scheduler_output.scheduled_new_reqs
+            or previous.req_ids != req_ids
+            or self.speculator is not None
+            or self.cache_config.enable_prefix_caching
+        ):
+            return None
+        req = req_ids[0]
+        idx = self.req_states.req_id_to_index[req]
+        key, last_seq, _ = cache
+        if idx < 0 or key[:2] != (req, idx) or int(previous.idx_mapping_np[0]) != idx:
+            return None
+        pos = int(self.req_states.num_computed_tokens_np[idx])
+        prefill = int(self.req_states.prefill_len.np[idx])
+        if pos != last_seq or pos < prefill or prefill != int(previous.prefill_len_np[0]):
+            return None
+
+        current = shallow_copy(previous)
+        current.num_computed_tokens_np = np.array([pos], dtype=previous.num_computed_tokens_np.dtype)
+        current.seq_lens_cpu_upper_bound = torch.tensor([pos + 1], dtype=torch.int32, device="cpu")
+        self.positions_cpu.numpy()[0] = pos
+        self.input_buffers.seq_lens_np[0] = pos + 1
+        current.input_ids.copy_(self.req_states.last_sampled_tokens[idx, :1])
+        current.positions.copy_(self.positions_cpu[:1], non_blocking=True)
+        current.seq_lens.copy_(self.input_buffers.seq_lens_cpu[:1], non_blocking=True)
+        if not self.model_config.uses_mrope:
+            update_cos_sin(current.positions)
+        # prepare_attn gathers the current scheduler tables, including remaps.
+        current.block_tables_np = None
+        self._native_single_batch = current
+        return current
+
     def _prepare_inputs_310p(
         self,
         scheduler_output: SchedulerOutput,
@@ -265,6 +311,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         )
         # Resolve scheduler rewinds before materializing device state.
         self._update_seq_lens_cpu(scheduler_output, req_ids)
+        if getattr(self, "_native_single_batch", None) is not None:
+            reused = self._reuse_native_decode_inputs(scheduler_output, batch_desc, req_ids)
+            if reused is not None:
+                return reused
 
         num_scheduled_tokens = np.fromiter(
             map(num_tokens_per_req.get, req_ids),
@@ -465,6 +515,14 @@ class NPUModelRunner310V2(NPUModelRunner):
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
         if not self.model_config.uses_mrope:
             update_cos_sin(input_batch.positions)
+        if (
+            num_reqs == num_tokens == num_tokens_after_padding == num_reqs_padded == 1
+            and not batch_has_prefill
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and not scheduler_output.has_structured_output_requests
+            and getattr(getattr(self, "model_state", None), "_native_single_replay", False) is True
+        ):
+            self._native_single_batch = input_batch
         return input_batch
 
     def _scheduler_output_needs_pc_eager(self, scheduler_output: SchedulerOutput) -> bool:

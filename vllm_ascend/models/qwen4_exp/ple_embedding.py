@@ -385,14 +385,18 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             persistent=False,
         )
 
-    def stage_310p_graph_rows(self, ids: torch.Tensor) -> None:
+    def stage_310p_graph_rows(self, ids: torch.Tensor, *, non_blocking: bool = False) -> None:
         rows = self._cpu_checkpoint.lookup_cpu(
             ids,
             self.shard_indices.org_vocab_start_index,
             self.shard_indices.org_vocab_end_index,
             self._cpu_lookup_dtype,
         )
-        self.graph_rows_310p[: rows.shape[0]].copy_(rows)
+        target = self.graph_rows_310p[: rows.shape[0]]
+        if non_blocking and target.device.type == "npu":
+            target.copy_(rows.pin_memory(), non_blocking=True)
+        else:
+            target.copy_(rows)
 
     def bind_preparation(self):
         self._preparation_bound = True

@@ -10,7 +10,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
-from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState
+from vllm_ascend._310p.models.qwen4_exp.model_state import AscendQwen4Exp310ModelState, _native_single_ids
 from vllm_ascend._310p.worker.v2.model_state import (
     Ascend310PMambaHybridModelState,
     Ascend310PModelState,
@@ -195,3 +195,139 @@ def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
 
     assert context is state.ngram_context
     assert context.tolist() == [[31, 32], [99, 10], [99, 99], [99, 99]]
+
+
+def test_native_replay_refreshes_qsa_tables(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend._310p.models.qwen4_exp.model_state.get_ascend_config",
+        lambda: SimpleNamespace(enable_native_sparse_attention=True),
+    )
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state._align_mode = state.prefix_caching = False
+    state._decode_graph = True
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
+    state._graph_query_len = 1
+    state._qsa_compress_ratio = 4
+    state._graph_qsa = (torch.zeros(1), torch.zeros(1, 4), torch.ones(1, 4))
+    state._graph_qsa_storage = torch.zeros(18, dtype=torch.long)
+    state._graph_long_qsa = state._graph_qsa_storage.split((1, 1, 1, 12, 3))
+    state._host_columns = np.arange(12, dtype=np.int64)
+    state._graph_main_columns = torch.arange(12)
+    state._graph_group_columns = torch.arange(3)
+    state._graph_ple = (torch.zeros(1), torch.zeros(1), torch.zeros(1))
+    indexer = SimpleNamespace(
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        compressed_key_cache=SimpleNamespace(prefix="compressed", kv_cache=torch.zeros(9, 1, 1, 2)),
+    )
+    layer = SimpleNamespace(layer_name="main", indexer=indexer, kv_cache=[torch.empty(9, 4, 1, 2)])
+    state._graph_qsa_layers = (layer,)
+    groups = [[SimpleNamespace(layer_names=[name])] for name in ("compressed", "main", "raw", "gdn")]
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=1,
+        num_tokens_after_padding=1,
+        num_reqs_after_padding=1,
+        is_prefilling_np=np.array([False]),
+        pcp=None,
+        seq_lens=torch.tensor([9]),
+    )
+    main = SimpleNamespace(block_table=torch.tensor([[4, 2, 6]]), slot_mapping=torch.tensor([24]))
+    with patch.object(Ascend310PMambaHybridModelState, "prepare_attn", return_value={"main": main}) as prepare:
+        for page in [5, 3]:
+            tables = (
+                torch.tensor([[page, 7, 2]]),
+                main.block_table,
+                torch.tensor([[page]]),
+                None,
+            )
+            batch.seq_lens_np = np.array([9])
+            batch.block_tables_np = tuple(t.numpy() if t is not None else None for t in tables)
+            state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None)
+            assert prepare.call_args.args[4] == [[], groups[1], [], groups[3]]
+            pos, raw, slot, kv, compressed = state._graph_long_qsa
+            assert (pos.item(), raw.item(), slot.item()) == (8, page, 24)
+            assert kv.tolist() == [16, 17, 18, 19, 8, 9, 10, 11, 24, 24, 24, 24]
+            assert compressed.tolist() == [page, 7, 7]
+        batch.req_ids = ["r1"]
+        batch.idx_mapping_np = np.array([0])
+        state._refresh_capture_seq_lens = Mock()
+        tables = (*tables[:3], torch.tensor([[1]]))
+        batch.block_tables_np = tuple(t.numpy() for t in tables)
+
+        def step(seq):
+            batch.seq_lens_np[0] = seq
+            batch.seq_lens[0] = seq
+            state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None)
+            assert pos.item() == seq - 1
+            return prepare.call_count
+
+        prepare.reset_mock()
+        assert step(5) == step(6) == 1
+        state._refresh_capture_seq_lens.assert_called_once_with(batch.seq_lens)
+        assert slot.item() == 9
+        batch.block_tables_np[3][0, 0] += 1
+        assert step(7) == 2
+        batch.req_ids[0] = "r2"
+        assert step(8) == 3
+        batch.idx_mapping_np[0] += 1
+        assert step(9) == 4
+        assert step(11) == 5
+        state._align_mode = state.prefix_caching = True
+        assert step(12) == 6
+        assert state._native_decode_cache is None
+        state._align_mode = state.prefix_caching = False
+        assert step(5) == 7
+        batch.is_dummy = True
+        assert step(6) == 8
+        assert state._native_decode_cache is None
+    assert state._native_replay_layout(groups[:-2]) is None
+    assert state._native_replay_layout(groups + [groups[0]]) is None
+    assert state._native_replay_layout([[SimpleNamespace(layer_names=["raw", "main"])], groups[0]]) is None
+
+
+def test_native_qsa_stages_partial_pages_and_remapped_slots():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4163))
+    state._graph_arange = torch.arange(2048)
+    state._graph_qsa = (torch.zeros(1),)
+    state._qsa_compress_ratio = 4
+    state._init_long_qsa_graph_inputs()
+    addresses = [t.data_ptr() for t in state._graph_long_qsa]
+    for width in [96, 128, 160]:
+        compressed = SimpleNamespace(kv_cache=torch.empty(18, 1, width, 2))
+        layer = SimpleNamespace(
+            kv_cache=[torch.empty(18, 384, 1, 2)], indexer=SimpleNamespace(compressed_key_cache=compressed)
+        )
+        for n in [1, 3, 4, 383, 384, 385, 2048, 2049, 3072, 3075, 4096, 4163, 5]:
+            main = np.roll(np.arange(15, dtype=np.int32), n)[None, :]
+            groups = main[:, ::-1].copy()
+            batch = SimpleNamespace(seq_lens_np=np.array([n]), block_tables_np=[main, np.array([[13]]), groups])
+            state._stage_native_rows(batch, (0, 1, 2), layer)
+            pos, raw, slot, kv, comp = state._graph_long_qsa
+            assert [t.data_ptr() for t in state._graph_long_qsa] == addresses
+            assert (pos.item(), raw.item(), slot.item()) == (
+                n - 1,
+                13,
+                int(main[0, (n - 1) // 384]) * 384 + (n - 1) % 384,
+            )
+            for rows, table, page, last in [(kv, main, 384, n - 1), (comp, groups, width, max(n // 4 - 1, 0))]:
+                cols = torch.arange(rows.numel()).clamp_max(last)
+                expected = torch.from_numpy(table[0]).long()[cols // page] * page + cols % page
+                torch.testing.assert_close(rows, expected, rtol=0, atol=0)
+
+
+def test_native_single_ids_matches_ple_with_eos_and_overflow():
+    from vllm_ascend._310p.models.qwen4_exp.ple import ple_ngram_ids
+
+    constants = ([2**62 + 3, 2**60 + 11, 2**61 + 13, 19], [17, 29, 37, 41, 47, 53], [0, 17, 46, 83, 124, 171])
+    for history in ([1, 2, 3], [1, 99, 3], [2, 4, 99], [99, 99, 99]):
+        expected = ple_ngram_ids(
+            torch.tensor([123]),
+            torch.tensor([0, 1]),
+            torch.tensor([history]),
+            *map(torch.tensor, constants),
+            99,
+            2,
+            return_cpu=True,
+        )
+        assert torch.equal(_native_single_ids(123, history, constants, 99, 2), expected)

@@ -800,6 +800,10 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
 
     class FakeBackend:
         @staticmethod
+        def get_name():
+            return "FAKE_ATTENTION"
+
+        @staticmethod
         def get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, cache_type):
             del cache_type
             return (2, num_blocks, num_kv_heads * head_size // 16, block_size, 16)
@@ -852,6 +856,10 @@ def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
         dtype = torch.float16
 
     class FakeBackend:
+        @staticmethod
+        def get_name():
+            return "FAKE_ATTENTION"
+
         @staticmethod
         def get_kv_cache_shape(
             num_blocks,
@@ -969,7 +977,13 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
     runner = object.__new__(NPUModelRunner310V2)
     runner.kernel_block_sizes = [128]
     runner.attn_groups = [
-        [SimpleNamespace(backend=SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128, 64]))]
+        [
+            SimpleNamespace(
+                backend=SimpleNamespace(
+                    get_name=lambda: "FAKE_ATTENTION", get_supported_kernel_block_sizes=lambda: [128, 64]
+                )
+            )
+        ]
     ]
     config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(kv_cache_spec=group_spec, layer_names=list(range(len(specs))))]
@@ -991,7 +1005,13 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     runner = object.__new__(NPUModelRunner310V2)
     runner.kernel_block_sizes = [128]
     runner.attn_groups = [
-        [SimpleNamespace(backend=SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128, 64]))]
+        [
+            SimpleNamespace(
+                backend=SimpleNamespace(
+                    get_name=lambda: "FAKE_ATTENTION", get_supported_kernel_block_sizes=lambda: [128, 64]
+                )
+            )
+        ]
     ]
     config = SimpleNamespace(
         kv_cache_groups=[SimpleNamespace(kv_cache_spec=FakeAttentionSpec(), layer_names=["layer"])]
@@ -1001,3 +1021,51 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         pytest.raises(NotImplementedError, match="divides every attention cache block size"),
     ):
         runner._adjust_kernel_block_sizes(config)
+
+
+def test_native_decode_batch_reuse_refreshes_dynamic_inputs():
+    previous = SimpleNamespace(
+        req_ids=["r"],
+        idx_mapping_np=np.array([0]),
+        prefill_len_np=np.array([4]),
+        num_computed_tokens_np=np.array([4]),
+        input_ids=torch.zeros(1, dtype=torch.int32),
+        positions=torch.zeros(1, dtype=torch.long),
+        seq_lens=torch.zeros(1, dtype=torch.int32),
+        block_tables_np=(np.array([[3]]),),
+    )
+    lengths = torch.zeros(1, dtype=torch.int32)
+    runner = SimpleNamespace(
+        _native_single_batch=previous,
+        speculator=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        model_state=SimpleNamespace(_native_decode_cache=(("r", 0), 5, {})),
+        req_states=SimpleNamespace(
+            req_id_to_index={"r": 0},
+            num_computed_tokens_np=np.array([5]),
+            prefill_len=SimpleNamespace(np=np.array([4])),
+            last_sampled_tokens=torch.tensor([[71]]),
+        ),
+        input_buffers=SimpleNamespace(seq_lens_cpu=lengths, seq_lens_np=lengths.numpy()),
+        positions_cpu=torch.zeros(1, dtype=torch.long),
+        model_config=SimpleNamespace(uses_mrope=True),
+    )
+    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
+    scheduler = SimpleNamespace(
+        total_num_scheduled_tokens=1,
+        scheduled_spec_decode_tokens={},
+        has_structured_output_requests=False,
+        scheduled_new_reqs=[],
+    )
+    reuse = NPUModelRunner310V2._reuse_native_decode_inputs
+    current = reuse(runner, scheduler, desc, ["r"])
+    assert current is not previous and current.block_tables_np is None
+    assert (current.positions.item(), current.seq_lens.item(), current.input_ids.item()) == (5, 6, 71)
+    assert current.seq_lens_cpu_upper_bound.item() == 6
+    assert current.num_computed_tokens_np.tolist() == [5]
+    assert previous.num_computed_tokens_np.tolist() == [4]
+    runner.req_states.num_computed_tokens_np[0] = 3
+    assert reuse(runner, scheduler, desc, ["r"]) is None
+    assert runner._native_single_batch is None
+    runner._native_single_batch = previous
+    assert reuse(runner, scheduler, desc, ["other"]) is None
