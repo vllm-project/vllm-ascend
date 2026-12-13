@@ -1212,6 +1212,26 @@ class NPUWorker(GPUWorker):
                 # scale the batch down too.
                 warmup_headroom = 16 << 30  # bytes; transient plus a margin
                 free_bytes = torch.npu.mem_get_info()[0]
+                pp_size = getattr(
+                    getattr(self.vllm_config, "parallel_config", None),
+                    "pipeline_parallel_size",
+                    1,
+                )
+                if vllm_version_is("0.34.0") and isinstance(pp_size, int) and pp_size > 1:
+                    # v0.34.0's PP receive copies exactly the scheduled token
+                    # count from the previous rank, so every PP rank must build
+                    # the same synthetic warmup batch. Free memory can differ
+                    # per rank, and scaling each rank independently makes those
+                    # batches disagree; use the group minimum so all ranks scale
+                    # to the same size.
+                    pp_group = get_pp_group()
+                    free_bytes_t = torch.tensor([free_bytes], dtype=torch.int64, device=self.device)
+                    torch.distributed.all_reduce(
+                        free_bytes_t,
+                        op=torch.distributed.ReduceOp.MIN,
+                        group=pp_group.device_group,
+                    )
+                    free_bytes = int(free_bytes_t.item())
                 original_max_num_tokens = self.model_runner.max_num_tokens
                 if free_bytes < warmup_headroom:
                     scale = max(free_bytes, 0) / float(warmup_headroom)

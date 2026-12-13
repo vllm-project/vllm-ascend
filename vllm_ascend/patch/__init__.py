@@ -1165,6 +1165,18 @@
 #    Future Plan:
 #       Remove this patch when NPU supports UVA natively.
 #
+#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState.use_uva`
+#    Why:
+#       Upstream treats pinned host memory as device-addressable wherever pin
+#       memory is available. Ascend only maps pinned memory for NPU reads when
+#       it is explicitly enabled, so the prompt-embeds overlay kernel would
+#       otherwise load from an unmapped host pointer and fault.
+#    How：
+#       Gate `use_uva` on Ascend's own UVA availability check so the state
+#       falls back to the explicit H2D copy path when UVA is not enabled.
+#    Future Plan:
+#       Remove this patch when NPU supports UVA natively.
+#
 # ** 30. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.dspark.utils.load_dspark_model`,
