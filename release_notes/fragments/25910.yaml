@@ -1,0 +1,4 @@
+pr: 25910
+entries:
+  - category: bugfix
+    text: Hybrid PD decode can recover when a second full-attention group has fewer cached blocks than the first, avoiding a cache truncation assertion.
