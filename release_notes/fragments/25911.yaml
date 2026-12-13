@@ -1,0 +1,4 @@
+pr: 25911
+entries:
+  - category: bugfix
+    text: Kimi models using YaRN now apply the configured attention scale in the A3 MLA adapter.
