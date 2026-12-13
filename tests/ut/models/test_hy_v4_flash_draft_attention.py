@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm_ascend.ops.triton.hy_v4_flash.dequantize_c8_rows import dequantize_c8_rows
+from vllm_ascend.models.hy_v4_flash.dfly_attention import dequantize_c8_rows
 from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
@@ -124,3 +124,18 @@ def test_draft_c8_codec_uses_shared_packer_without_changing_bytes(monkeypatch):
     expected = payload.float().reshape(2, 4, 128) * scales.reshape(2, 4, 1)
     torch.testing.assert_close(restored[:, :512], expected.flatten(1), rtol=0, atol=0)
     torch.testing.assert_close(restored[:, 512:], rope.float(), rtol=0, atol=0)
+
+
+def test_residual_fallback_preserves_inputs_and_rounding():
+    dtype = torch.bfloat16
+    torch.manual_seed(1024)
+    hidden, residual = (torch.randn(3, 32).to(dtype)[:, ::2] for _ in range(2))
+    norm = torch.nn.RMSNorm(16, eps=1e-6, dtype=dtype)
+    before = hidden.clone(), residual.clone()
+    expected = (hidden.float() + residual.float()).to(dtype)
+    normalized, updated = dfly._draft_add_rms_norm(hidden, residual, norm)
+    torch.testing.assert_close(updated, expected, rtol=0, atol=0)
+    torch.testing.assert_close(normalized, norm(expected))
+    assert updated.data_ptr() != hidden.data_ptr()
+    for actual, original in zip((hidden, residual), before):
+        torch.testing.assert_close(actual, original, rtol=0, atol=0)
