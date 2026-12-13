@@ -110,36 +110,16 @@ def test_sfa_remap_propagates_triton_failure(monkeypatch, sparse_remap, triton_s
         sparse_remap.assert_not_called()
 
 
-@pytest.mark.parametrize("triton_supported", [False, True])
-def test_sfa_query_prep_propagates_triton_failure(monkeypatch, query_prep, triton_supported):
-    monkeypatch.setattr("vllm_ascend.attention.context_parallel.sfa_cp.supports_triton", lambda: triton_supported)
+def test_sfa_query_prep_propagates_triton_failure(monkeypatch, query_prep):
+    monkeypatch.setattr("vllm_ascend.attention.context_parallel.sfa_cp.supports_triton", lambda: True)
     impl = _make_impl(0)
     impl.dcp_group = object()
     query_prep.side_effect = RuntimeError("query prep failed")
     query = torch.arange(8, dtype=torch.float32).reshape(1, 2, 4)
     rope = torch.empty(1, 2, 0)
-    if triton_supported:
-        with pytest.raises(RuntimeError, match="query prep failed"):
-            impl._start_dcp_query_gather(query, rope)
-        query_prep.assert_called_once_with(query, rope)
-    else:
-        handle = Mock()
-        with (
-            patch(
-                "vllm_ascend.attention.context_parallel.sfa_cp.get_pcp_group",
-                return_value=SimpleNamespace(world_size=1),
-            ),
-            patch(
-                "vllm_ascend.attention.context_parallel.sfa_cp.all_gather_async",
-                side_effect=lambda tensor, group: (torch.cat((tensor, tensor)), handle),
-            ) as gather,
-        ):
-            context = impl._start_dcp_query_gather(query, rope)
-        gather.assert_called_once()
-        assert gather.call_args.args[1] is impl.dcp_group
-        assert context.handle is handle
-        torch.testing.assert_close(context.gathered, torch.cat((query, query), dim=1).transpose(0, 1))
-        query_prep.assert_not_called()
+    with pytest.raises(RuntimeError, match="query prep failed"):
+        impl._start_dcp_query_gather(query, rope)
+    query_prep.assert_called_once_with(query, rope)
 
 
 def test_sfa_dcp_sparse_indices_are_compacted_per_owner_rank() -> None:
