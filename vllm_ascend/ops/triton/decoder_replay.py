@@ -5,7 +5,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 REPLAY_BLOCK_SIZE = 1024
-# Selected on compact PCP prefill shapes. See docs/build_replay_swa_slots.md.
+# Selected on compact PCP prefill shapes.
 REPLAY_SWA_SLOT_TILE_SIZE = 8
 
 

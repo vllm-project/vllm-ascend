@@ -23,18 +23,6 @@ DeepSeek V4.1 bounded replay gathers SWA KV rows into compact global token order
 
 The operation is local to a device and uses the scheduler-global write order. Repeated physical group indices and empty token batches are supported. The inputs are read-only. Each Triton program handles one SWA builder and up to eight consecutive tokens. Padded tiles use masked loads and stores. Other cache planes retain their own addressing and compression rules.
 
-## Tile selection
-
-On Atlas A2 with PCP4/TP2, the tile sweep covered 24 input shapes captured from serving, with 128–318 replay tokens, 10 SWA builders, and five physical cache groups. Of the tile sizes 8, 16, 32, 64, 128, 256, and 512, tile 8 was fastest for 21 of 24 shapes in each cache condition. Tile 16 was fastest for the other three. Both warmup and runtime use `REPLAY_SWA_SLOT_TILE_SIZE`.
-
-The following medians measure from prepared global slots to both outputs ready. The fused paths include both output allocations. The per-builder path retains its preallocated outputs and shares them within each physical cache group. The benchmark excludes planning and communication.
-
-| Path | Hot cache (ms) | After L2 eviction (ms) |
-| --- | ---: | ---: |
-| Existing per-builder path | 2.229 | 2.249 |
-| Fused with the 256-token prototype tile | 0.214 | 0.234 |
-| Fused with the 8-token tile | 0.155 | 0.174 |
-
 ## Runnable example
 
 Run this in a Python environment with vLLM Ascend, Torch NPU, and Triton-Ascend installed on a machine with an Ascend NPU. The single cache group uses pages of 128 slots. Physical slot `130` maps to page `1`, row `2`, and invalid slot `-1` maps to `(-1, -1)`.
