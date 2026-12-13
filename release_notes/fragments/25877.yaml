@@ -2,6 +2,8 @@ pr: 25877
 entries:
   - category: bugfix
     text: >-
-      Fixed persistent whole-block Memcache misses on prefill workers using TP 1,
-      PP 4 and paired PCP 16 and DCP 16. Previously stored entries on this layout
+      Fixed whole-block and layerwise Memcache misses with paired prefill
+      and decode context parallelism across pipeline stages. Hybrid cache
+      hits with incomplete local blocks now fall back to recomputation.
+      On the affected layouts, previously stored entries
       will be repopulated on first use.

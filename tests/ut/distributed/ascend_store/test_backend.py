@@ -1680,6 +1680,17 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             backend._checked_buffer_sizes = {}
             return backend
 
+    def test_memcache_splits_expanded_queries_and_rejects_short_batches(self):
+        backend = self._make_backend()
+        keys = [str(i) for i in range(1025)]
+        expected = [i % 3 == 0 for i in range(len(keys))]
+        backend.store.batch_is_exist.side_effect = lambda batch: [expected[int(k)] for k in batch]
+        self.assertEqual(backend.exists(keys), expected)
+        self.assertEqual([len(c.args[0]) for c in backend.store.batch_is_exist.call_args_list], [512, 512, 1])
+        backend.store.batch_is_exist.side_effect = [[1] * 512, [1] * 511]
+        with self.assertRaisesRegex(ValueError, "Incomplete MMC"):
+            backend.exists(keys)
+
     def test_key_info_delegates_ssd_rewarm_to_sdk(self):
         resident = SimpleNamespace(size=lambda: 64, gva_list=lambda: [4096])
         for result in ([resident], [None], None):

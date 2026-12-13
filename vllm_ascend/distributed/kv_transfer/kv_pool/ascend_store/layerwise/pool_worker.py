@@ -155,6 +155,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if self.layerwise_backend is not None and self.layerwise_data_plane is not None
             else None
         )
+        if self.use_layerwise_transfer and getattr(kv_cache_config, "layerwise_cp_identity", None) is not None:
+            # Preserve group indices and block tables. Empty PP projections have
+            # no physical buffers to publish or restore.
+            self.cacheable_group_ids = [
+                g for g in self.cacheable_group_ids if kv_cache_config.kv_cache_groups[g].layer_names
+            ]
         # The plane routes the plane-specific parts of each transfer step; it
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.
