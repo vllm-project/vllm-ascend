@@ -29,7 +29,7 @@ class TestKVPPRuntime(TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.events = []
+        self.events: list[tuple[object, ...]] = []
         self.compute = object()
         self.transfer = Mock()
         self.executor = ManualExecutor()
