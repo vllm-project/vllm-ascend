@@ -260,11 +260,6 @@ class TestKVTransferThread(unittest.TestCase):
         # After get, events should be cleared
         self.assertEqual(len(t.get_kv_events()), 0)
 
-    def test_handle_request_base_noop(self):
-        t, _ = self._make_thread()
-        # Base class _handle_request does nothing
-        t._handle_request(MagicMock())
-
     def test_fatal_error_stops_before_next_queued_task(self):
         t, _ = self._make_thread()
         handled = []

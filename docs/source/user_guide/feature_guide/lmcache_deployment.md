@@ -1,5 +1,7 @@
 # LMCache Deployment
 
+This document describes how to deploy LMCache, a KV cache management engine for LLM serving on vLLM Ascend, and how to verify that prefix cache reuse reduces Time To First Token and increases throughput. It is intended for users who serve models with vLLM Ascend.
+
 ## Feature Introduction
 
 [LMCache](https://github.com/LMCache/LMCache) is a KV cache management engine for LLM serving. On vLLM Ascend it runs in multiprocess (MP) mode: a standalone `lmcache server` process stores KV caches in host memory, and each vLLM instance attaches to it through the `LMCacheMPConnector` built into vLLM. Requests that share a prefix with an earlier request load its KV cache from LMCache instead of recomputing it, which reduces Time To First Token (TTFT) and increases throughput.
@@ -69,7 +71,7 @@ To make the check unambiguous, add `--no-enable-prefix-caching` to the vLLM comm
 
 2. Check the engine statistics in the vLLM log. Expected output: after the second request, the periodic statistics report a non-zero `External prefix cache hit rate`, for example:
 
-    ```text
+    ```output
     ... External prefix cache hit rate: 42.7%
     ```
 
