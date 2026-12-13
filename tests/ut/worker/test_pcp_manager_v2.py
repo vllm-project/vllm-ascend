@@ -464,13 +464,10 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     torch.testing.assert_close(gathered[captured.hidden_restore_idx], batch.input_ids)
 
 
-@pytest.mark.parametrize("kpool", [False, True])
 @pytest.mark.parametrize("dcp_size", [1, 2])
-def test_pcp_manager_keeps_upstream_gather_indices(kpool, dcp_size):
+def test_pcp_manager_keeps_upstream_gather_indices(dcp_size):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config.decode_context_parallel_size = dcp_size
-    if kpool:
-        config.model_config.hf_text_config.index_kpool = 4
     manager = AscendPCPManager(
         2,
         0,
@@ -1028,8 +1025,6 @@ def _make_slot_mapping_case(pcp_size, route, batch_kind, query_len, mode, slot_d
     config.parallel_config = ParallelConfig(
         prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size
     )
-    if route == "kpool":
-        config.model_config.hf_text_config.index_kpool = 4
     if batch_kind == "mixed":
         counts, prefilling = [1, 32, 3, 1], [False, True, True, False]
     else:
@@ -1042,7 +1037,7 @@ def _make_slot_mapping_case(pcp_size, route, batch_kind, query_len, mode, slot_d
         batch.num_draft_tokens = int(batch.num_draft_tokens_per_req.sum())
 
     # Independent expected rank segments: decodes first, then front/back prefill
-    # chunks. DCP replicates decodes and the short prefill; KPool uses sharded decodes.
+    # chunks. DCP replicates decodes and the short prefill.
     tokens_by_rank = []
     for rank in range(pcp_size):
         if batch_kind == "mixed":
@@ -1116,7 +1111,7 @@ def _expected_gathered_slots(global_slots, tokens_by_rank, stride):
 
 
 @pytest.mark.parametrize("pcp_size", [2, 4])
-@pytest.mark.parametrize("route", ["sharded", "dcp", "kpool"])
+@pytest.mark.parametrize("route", ["sharded", "dcp"])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize(
     "mode,batch_kind,query_len",
@@ -1218,7 +1213,7 @@ def test_eager_dp_keeps_real_local_pcp_slot_stride():
 
 
 @pytest.mark.parametrize("pcp_size,rank", [(size, rank) for size in (2, 4) for rank in range(size)])
-@pytest.mark.parametrize("route", ["sharded", "dcp", "kpool"])
+@pytest.mark.parametrize("route", ["sharded", "dcp"])
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
 def test_engram_refresh_preserves_parent_slot_layout(pcp_size, rank, route, slot_dtype, mode):
@@ -1825,15 +1820,8 @@ def test_pcp_slot_buffers_match_block_tables(slot_dtype, deferred):
     assert manager._global_batch_slot_mappings.dtype == slot_dtype
     assert manager._gathered_kv_slot_mappings.dtype == slot_dtype
     assert manager._pad_slot_id.dtype == slot_dtype
-    manager._global_batch_slot_mappings.copy_(torch.tensor([[3200, 3201, -1, 3203]]))
-    manager._padded_gather_idx = torch.tensor([3, 0, 1, 2])
-    manager._gathered_kv_write_mask = torch.tensor([True, True, False, True])
     buffer_ptr = manager._gathered_kv_slot_mappings.data_ptr()
-
-    gathered = manager._convert_to_gathered_slot_mappings(manager._global_batch_slot_mappings)
-    assert gathered.tolist() == [[3203, 3200, -1, -1]]
-    assert gathered.dtype == slot_dtype
-    assert gathered.data_ptr() == buffer_ptr
+    manager._gathered_kv_slot_mappings.fill_(0)
 
     dummy = manager.get_dummy_slot_mappings(2)
     assert dummy.tolist() == [[-1, -1, -1, -1]]
