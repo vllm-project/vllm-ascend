@@ -6,3 +6,8 @@ entries:
       cache blocks now prepares quantized attention inputs and writes the KV
       cache in one launch. A single-card benchmark with 4096 tokens measured
       57.6% less time for this step.
+  - category: performance
+    text: >-
+      Qwen3.5 target attention with contiguous BF16 projections and a matching
+      BF16 rotary cache now looks up rotary values and adjusts normalization
+      weights during QKV splitting, avoiding separate launches on each layer.

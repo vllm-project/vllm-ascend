@@ -60,6 +60,55 @@ def test_standard_gdn_constructor_registers_packed_weight_after_base_init(checkp
     assert not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
 
 
+@pytest.mark.parametrize(
+    "layer_name,axes,cache_dtype,direct",
+    [
+        ("model.layers.3", 3, torch.bfloat16, True),
+        ("model.layers.3", 1, torch.bfloat16, True),
+        ("draft.mtp.layers.0", 1, torch.bfloat16, False),
+        ("model.layers.3", 3, torch.float32, False),
+    ],
+)
+def test_qwen3_5_mrope_inputs(layer_name, axes, cache_dtype, direct):
+    positions = torch.arange(24).view(3, 8)[:, :4]
+    if axes == 1:
+        positions = positions[0]
+    cache = torch.randn(32, 64, dtype=cache_dtype)
+    qkv = torch.empty(4, 8704, dtype=torch.bfloat16)
+    layer = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen3_5_moe_text", rms_norm_eps=1e-6),
+        rotary_emb=SimpleNamespace(
+            cos_sin_cache=cache, rotary_dim=64, mrope_section=[11, 11, 10], mrope_interleaved=True, is_neox_style=True
+        ),
+        qkv_proj=MagicMock(return_value=(qkv, None)),
+        q_norm=SimpleNamespace(weight=torch.randn(256, dtype=torch.bfloat16)),
+        k_norm=SimpleNamespace(weight=torch.randn(256, dtype=torch.bfloat16)),
+        num_heads=16,
+        num_kv_heads=1,
+        head_dim=256,
+        q_size=4096,
+        kv_size=256,
+        attn_output_gate=True,
+        attn=MagicMock(layer_name=layer_name, return_value=torch.zeros(4, 4096)),
+        o_proj=lambda x: (x, None),
+    )
+    with patch.object(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", create=True) as split:
+        split.return_value = (None, None, None, torch.zeros(4, 4096))
+        patch_qwen3_5.AscendQwen3NextAttention.forward(layer, positions, torch.empty(4, 4096))
+
+    args = split.call_args.kwargs
+    if direct:
+        assert args["positions"] is positions
+        assert args["cos_sin"] is cache
+        assert args["q_weight"] is layer.q_norm.weight
+        assert args["k_weight"] is layer.k_norm.weight
+    else:
+        assert args["positions"] is None
+        torch.testing.assert_close(args["cos_sin"], cache[positions.expand(3, -1)].to(qkv))
+        torch.testing.assert_close(args["q_weight"], 1 + layer.q_norm.weight)
+        torch.testing.assert_close(args["k_weight"], 1 + layer.k_norm.weight)
+
+
 def test_qwen3_5_text_attention_uses_standard_rope():
     attention = SimpleNamespace(
         config=SimpleNamespace(model_type="qwen3_5_moe_text"),
