@@ -1,8 +1,0 @@
-pr: 25900
-entries:
-  - category: performance
-    text: >-
-      Kimi KDA decode with local tensor parallelism can spend less time waiting
-      for QKV/beta communication before convolution. Layers eligible for packed
-      convolution now overlap this exchange with the G projection in AIV and
-      AIV_ONLY modes without requiring configuration changes.
