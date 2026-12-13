@@ -1,0 +1,4 @@
+pr: 25862
+entries:
+  - category: performance
+    text: Improved Qwen4 prefill performance on Ascend A5 by aligning BF16 KV cache slots to avoid slower Union GBSA reads on alternating layers.
