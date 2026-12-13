@@ -19,6 +19,7 @@
 
 from collections.abc import Callable, Collection
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -70,6 +71,9 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
 
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.block_table import BlockTables
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+
     from vllm_ascend.ascend_config import XliteGraphConfig
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -77,6 +81,15 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
     from vllm_ascend.worker.v2.kvpp import KVPPRuntime
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+
+
+@dataclass(frozen=True)
+class PostKVWarmupContext:
+    """Generic runner handles passed to post-KV model-state warmup hooks."""
+
+    kv_cache_config: KVCacheConfig | None = None
+    block_tables: "BlockTables | None" = None
+    input_buffers: "InputBuffers | None" = None
 
 
 class AscendModelState(DefaultModelState):
@@ -100,6 +113,16 @@ class AscendModelState(DefaultModelState):
         """Join auxiliary metadata work even if input preparation failed."""
         if self.device_metadata is not None:
             self.device_metadata.finish()
+
+    def register_post_kv_warmup(self, context: PostKVWarmupContext) -> int:
+        """Register model-specific post-KV warmup kernels into the active registry.
+
+        Called by ``kernel_warmup`` inside an active ``JitWarmupRegistry``
+        window once KV caches and runner buffers are initialized. Subclasses
+        override this hook and return the number of warmup registrations added.
+        """
+        del context
+        return 0
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
