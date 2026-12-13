@@ -1,0 +1,7 @@
+pr: 25877
+entries:
+  - category: bugfix
+    text: >-
+      Fixed persistent whole-block Memcache misses on prefill workers using TP 1,
+      PP 4 and paired PCP 16 and DCP 16. Previously stored entries on this layout
+      will be repopulated on first use.
