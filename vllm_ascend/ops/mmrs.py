@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_config import mega_moe_owns_aicpu_comm_resources
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -94,6 +95,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             or config.parallel_config.decode_context_parallel_size != 1
         ):
             return "context parallelism owns the TP group"
+        # MegaMoe keeps the AI CPU (KFC) communication resources for its own
+        # reduce-scatter; a second MC2 operator in this process fails
+        # HcclAllocComResourceByTiling (507018), so this op stays on the
+        # plain MM + ReduceScatter fallback (#25581).
+        if mega_moe_owns_aicpu_comm_resources():
+            return "CANN MegaMoe owns the AI CPU communication resources"
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
         return None

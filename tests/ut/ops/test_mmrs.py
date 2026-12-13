@@ -302,7 +302,7 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     h.fused.assert_not_called()
 
 
-@pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware"])
+@pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware", "megamoe"])
 def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     # Every former install-time rejection now means: installed, but the
     # dynamic gate never leaves the fallback path.
@@ -325,6 +325,10 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     with (
         patch.object(mmrs, "get_current_vllm_config", return_value=config),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        # "megamoe": CANN MegaMoe owns the AI CPU (KFC) communication
+        # resources, so the op must stay on the fallback path (#25581);
+        # for the other gates the predicate returns False like the default.
+        patch.object(mmrs, "mega_moe_owns_aicpu_comm_resources", return_value=gate == "megamoe"),
     ):
         op = make_op(h.layer)
     assert op._static_reason is not None

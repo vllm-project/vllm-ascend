@@ -70,3 +70,44 @@ class TestGraphFusionPassManagerConfig(TestBase):
             manager.configure(vllm_config)
 
         self.assertEqual(len(manager.passes), 1)
+
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_mega_moe_keeps_gemm_comms_fusion_off(self, mock_platform):
+        # #25581: CANN MegaMoe owns the device AI CPU (KFC) communication
+        # resources for its own reduce-scatter. A MatmulReduceScatterV2 fused
+        # into the same graph fails HcclAllocComResourceByTiling (507018),
+        # so the GEMM+ReduceScatter fusion pass must not register while
+        # MegaMoe is active, even with sequence parallelism enabled.
+        vllm_config = VllmConfig()
+        vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
+        vllm_config.additional_config = {
+            "ascend_compilation_config": {
+                "fuse_norm_quant": "false",
+                "fuse_qknorm_rope": "false",
+                "fuse_muls_add": "false",
+            }
+        }
+        init_ascend_config(vllm_config)
+
+        profile = MagicMock()
+        profile.supports.side_effect = lambda capability: capability.name == "GRAPH_MM_REDUCE_SCATTER_FUSION"
+        with (
+            patch(
+                "vllm_ascend.compilation.graph_fusion_pass_manager.get_current_hardware_profile",
+                return_value=profile,
+            ),
+            patch(
+                "vllm_ascend.compilation.graph_fusion_pass_manager.enable_sp",
+                return_value=True,
+            ),
+            # configure() imports the predicate from ascend_config at call
+            # time, so the patch must target the defining module.
+            patch(
+                "vllm_ascend.ascend_config.mega_moe_owns_aicpu_comm_resources",
+                return_value=True,
+            ),
+        ):
+            manager = GraphFusionPassManager()
+            manager.configure(vllm_config)
+
+        self.assertEqual(manager.passes, [])
