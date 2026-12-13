@@ -4,10 +4,37 @@
 #include "log/log.h"
 #include "tiling/platform/platform_ascendc.h"
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include "../op_kernel/resolver_scratch.h"
 
 namespace optiling {
 namespace {
+
+// Same name and the same "1"/"0" rule as VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY in vllm_ascend/envs.py.
+constexpr char kResolverLegacyEnv[] = "VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY";
+
+// Rollback switch for the cooperative path: "1" sends every shape down the single-group path (tiling key 0).
+// Unset, empty or any other value keeps the shape-based choice made below.
+bool ResolverLegacyForced()
+{
+    const char* raw = std::getenv(kResolverLegacyEnv);
+    if (raw == nullptr) {
+        return false;
+    }
+    while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
+        ++raw;
+    }
+    if (std::strncmp(raw, "1", 1) != 0) {
+        return false;
+    }
+    ++raw;
+    while (*raw == ' ' || *raw == '\t' || *raw == '\n' || *raw == '\r') {
+        ++raw;
+    }
+    return *raw == '\0';
+}
+
 // Input positions follow the registered def order.
 constexpr size_t kLogicalInput = 0;
 constexpr size_t kHotTableInput = 1;
@@ -289,9 +316,11 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const uint64_t minCoopExW = std::max<uint64_t>(
         4224ULL, std::min<uint64_t>(static_cast<uint64_t>(hot), hashSize) / 2ULL);
     const bool compactMode = (*attentionCapacity != 0);
-    const bool coopEligible = arch22 && aivNum >= 2 &&
+    // The cooperative path walks rows in 512-wide tiles whose last tile may be partial. A partial tile is
+    // moved and written back as a whole number of 32-byte blocks, so topk only has to be a multiple of 8.
+    const bool coopEligible = !ResolverLegacyForced() && arch22 && aivNum >= 2 &&
                               rows <= 2 * static_cast<int64_t>(kResolverArch22Tile) &&
-                              topk >= 512 && (topk % 512 == 0) &&
+                              topk >= 512 && (topk % 8 == 0) &&
                               hot >= 512 && (hot % 512 == 0) && hot <= 32766 &&
                               *hostRows <= (1LL << 24) &&
                               hashSize >= 8192 && hashSize <= 32768 &&
