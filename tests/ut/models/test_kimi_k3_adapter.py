@@ -611,6 +611,80 @@ def test_kimi_dense_mlp_gathers_and_scatters_sequence_shards(monkeypatch):
     torch.testing.assert_close(output, torch.tensor([[2.0], [3.0]]))
 
 
+@pytest.mark.parametrize(
+    "localtp,prefills,decodes,mode,run_fused",
+    [
+        (False, 1, 0, CUDAGraphMode.NONE, True),
+        (False, 0, 1, CUDAGraphMode.NONE, True),
+        (False, 1, 1, CUDAGraphMode.NONE, False),
+        (True, 0, 0, CUDAGraphMode.FULL, True),
+        (True, 0, 0, CUDAGraphMode.PIECEWISE, False),
+    ],
+)
+def test_kimi_o_proj_dispatch(monkeypatch, localtp, prefills, decodes, mode, run_fused):
+    weight, activation, out = (torch.empty(1) for _ in range(3))
+    native = MagicMock(return_value=out)
+    context = SimpleNamespace(
+        cudagraph_runtime_mode=mode,
+        attn_metadata={
+            "prefill": SimpleNamespace(num_prefills=prefills, num_decodes=0),
+            "decode": SimpleNamespace(num_prefills=0, num_decodes=decodes),
+        },
+    )
+    monkeypatch.setattr(torch.ops._C_ascend, "kimi_mm_reducescatter", native, raising=False)
+    monkeypatch.setattr(kimi_k3, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(kimi_k3, "get_forward_context", lambda: context)
+
+    result = kimi_k3._kimi_o_proj(
+        SimpleNamespace(weight=weight), "hccl", activation, out, localtp=localtp, localtp_decode_graph=localtp
+    )
+
+    workspace_id = kimi_k3._KIMI_OPROJ_WORKSPACE_ID
+    if run_fused:
+        assert result is out
+        native.assert_called_once_with(weight, "hccl", activation, out, workspace_id=workspace_id)
+    else:
+        assert result is None
+        native.assert_called_once_with(weight, "hccl", workspace_id=workspace_id)
+
+
+@pytest.mark.parametrize("localtp", [False, True], ids=["sp", "localtp"])
+def test_kimi_o_proj_binds_the_layout_group(monkeypatch, localtp):
+    def make_group(name, size):
+        backend = SimpleNamespace(get_hccl_comm_name=MagicMock(return_value=name))
+        return SimpleNamespace(
+            world_size=size,
+            rank_in_group=size - 1,
+            device_group=SimpleNamespace(_get_backend=MagicMock(return_value=backend)),
+        )
+
+    tp_group, otp_group = make_group("tp", 4), make_group("otp", 8)
+    get_tp_group = MagicMock(return_value=tp_group)
+    monkeypatch.setattr(kimi_k3, "get_tp_group", get_tp_group)
+    monkeypatch.setattr(kimi_k3, "is_950", lambda: True)
+    projection = SimpleNamespace(
+        custom_op=SimpleNamespace(requires_input_exchange=True, comm_group=otp_group) if localtp else None,
+        quant_method=kimi_k3.UnquantizedLinearMethod(),
+        skip_bias_add=False,
+        return_bias=True,
+        prefix="model.layers.0.self_attn.o_proj",
+        input_is_parallel=True,
+        reduce_results=True,
+        input_size_per_partition=4,
+    )
+    decoder = SimpleNamespace(self_attn=SimpleNamespace(o_proj=projection), use_sequence_parallel=True)
+
+    owns_sp_rs = kimi_k3.AscendKimiDecoderLayer._configure_o_proj(decoder, CUDAGraphMode.FULL_DECODE_ONLY)
+
+    op = projection.custom_op
+    assert owns_sp_rs == (not localtp)
+    assert op.comm_group is (otp_group if localtp else tp_group)
+    assert op.hcom == ("otp" if localtp else "tp")
+    assert op.requires_input_exchange is localtp
+    op.comm_group.device_group._get_backend.assert_called_once_with(torch.device("npu"))
+    (tp_group if localtp else otp_group).device_group._get_backend.assert_not_called()
+
+
 @pytest.mark.parametrize("fused_o_proj", [False, True])
 @pytest.mark.parametrize("block_boundary", [False, True])
 def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_proj, block_boundary):
@@ -622,7 +696,7 @@ def test_kimi_attention_residual_stays_sequence_sharded(monkeypatch, fused_o_pro
     layer = kimi_k3.AscendKimiDecoderLayer.__new__(kimi_k3.AscendKimiDecoderLayer)
     nn.Module.__init__(layer)
     layer.use_sequence_parallel = True
-    layer.fuse_o_proj_mm_reduce_scatter = fused_o_proj
+    layer.o_proj_owns_sp_rs = fused_o_proj
     layer.prev_valid_blocks = 0
     layer.is_block_write_layer = block_boundary
     layer.block_write_idx = 0

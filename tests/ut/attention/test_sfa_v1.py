@@ -1124,7 +1124,7 @@ class TestAscendSFAImpl(TestBase):
             "q_proj": MagicMock(),
             "q_b_proj": MagicMock(),
             "kv_b_proj": MagicMock(),
-            "o_proj": MagicMock(),
+            "o_proj": MagicMock(custom_op=None),
             "kv_a_proj_with_mqa": MagicMock(),
             "fused_qkv_a_proj": MagicMock(),
             "kv_a_layernorm": kv_a_layernorm,
@@ -1266,7 +1266,7 @@ class TestAscendSFAImpl(TestBase):
                 self.impl._get_indexcache_topk_indices = lambda _: torch.zeros(2, 1, dtype=torch.int64)
                 self.impl._execute_sparse_flash_attention_process = lambda *_args: torch.ones(2, 4)
                 self.impl._v_up_proj = lambda x: x
-                self.impl._finalize_o_proj = lambda x, output: output.copy_(x)
+                self.impl._finalize_o_proj = lambda x, output, **_kwargs: output.copy_(x)
                 output = torch.empty_like(hidden)
                 with (
                     patch.object(sfa_v1, "wait_for_kv_layer_from_connector"),
@@ -1975,7 +1975,7 @@ class TestAscendSFATurboQuantLatentCache(TestBase):
         impl._parallel_o_proj = None
         impl.enable_sparse_sfa_turboquant = True
         impl.turboquant = MagicMock()
-        impl.o_proj = MagicMock()
+        impl.o_proj = MagicMock(custom_op=None)
         hidden_states = torch.randn(2, 4)
 
         result = impl.forward("model.layers.0", hidden_states, (), None, output=torch.empty(2, 4))

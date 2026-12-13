@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
@@ -180,11 +181,11 @@ def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
     layer = kimi_k3.AscendKimiDecoderLayer.__new__(kimi_k3.AscendKimiDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.use_sequence_parallel = True
-    layer.use_attn_residuals = True
     layer.self_attn = SimpleNamespace(o_proj=projection)
-    monkeypatch.setattr(kimi_k3, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(kimi_k3, "get_ascend_config", lambda: SimpleNamespace(weight_nz_mode=0))
-    assert not layer._enable_o_proj_mm_reduce_scatter(SimpleNamespace(lora_config=None))
+    monkeypatch.setattr(kimi_k3, "is_950", lambda: True)
+    with patch.object(kimi_k3, "get_tp_group") as get_tp_group:
+        assert not layer._configure_o_proj(CUDAGraphMode.NONE)
+    get_tp_group.assert_not_called()
 
 
 def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
