@@ -84,6 +84,7 @@ from vllm.models.muse_spark.common.omni import (
     register_omni_processor,
 )
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -202,12 +203,9 @@ def adopt_post_expert_norm(method: Any) -> Any:
     combine undoes. Normalizing here is therefore the per-route norm, whatever
     order the rows are grouped in.
 
-    The rows are handed back in the activation dtype, not fp32. The combine
-    reads ``probs`` in the dtype of its input, so fp32 rows would make it
-    return fp32 into a bf16 unpooler. Upstream holds fp32 until after the
-    weighted sum, so this rounds once more than upstream does: measured at
-    0.21% mean relative error over random rows, against bf16's own 0.39% unit
-    in the last place. The error is rounding noise of that order, not a bias.
+    The unpermute-based combines can preserve FP32 through the weighted
+    reduction, matching upstream. Distributed MC2 keeps the activation dtype
+    until its combine supports FP32 route rows.
 
     Without expert parallelism every expert is sliced along its intermediate
     size, so each TP rank's rows are partial sums, and RMS is not linear in
@@ -264,13 +262,17 @@ def adopt_post_expert_norm(method: Any) -> Any:
             raise RuntimeError("Muse Spark routed experts ran without their post-expert norm.")
         if _owner.pre_norm_all_reduce:
             routed_rows = tensor_model_parallel_all_reduce(routed_rows)
-        return _owner.post_expert_norm_fn(routed_rows, out_dtype=routed_rows.dtype)
+        norm_dtype = routed_rows.dtype
+        if _EXTRA_CTX.moe_comm_type in (MoECommType.ALLGATHER, MoECommType.ALLTOALL):
+            norm_dtype = torch.float32
+        return _owner.post_expert_norm_fn(routed_rows, out_dtype=norm_dtype)
 
     # Attached by the owning MoE once the factory has built the layer, as
     # upstream attaches its own post_expert_norm_fn to the routed experts.
     # The bound method is held, not the module: the host can be an
     # ``nn.Module``, so holding the norm itself would register its weight a
     # second time and put a key in the state dict no checkpoint carries.
+    target.combine_output_in_activation_dtype = True
     target.post_expert_norm_fn = None
     # Set by AscendMuseSparkRoutedExperts, which is the one place holding both
     # the MoE config and this object.

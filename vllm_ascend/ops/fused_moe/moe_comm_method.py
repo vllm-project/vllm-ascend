@@ -174,6 +174,9 @@ class MoECommMethod(ABC):
             combine_metadata=token_dispatch_output.combine_metadata,
         )
 
+        if getattr(quant_method, "combine_output_in_activation_dtype", False):
+            routed_out = routed_out.to(fused_experts_input.hidden_states.dtype)
+
         return FusedExpertsResult(
             routed_out=routed_out,
             before_dispatch_evt=before_dispatch_evt,
