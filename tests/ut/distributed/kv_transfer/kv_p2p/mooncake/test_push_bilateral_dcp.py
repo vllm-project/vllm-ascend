@@ -11,12 +11,81 @@ import pytest
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import vllm_dcp_ranks_by_worker
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
 from .test_push_dcp import configure, metadata
 
 worker = test_push_sending.worker
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("p_on,d_on", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("prefix", [0, 16])
+def test_indexer_cp_push_uses_tp_ownership_with_ordinary_dcp_one(
+    worker, monkeypatch, producers, tp, p_on, d_on, prefix
+):
+    remote = configure(worker, monkeypatch, dcp=1, tp=tp, local_scale=2, remote_scale=2)
+    pp = remote.metadata_by_pp_rank[0]
+    p_size, d_size = tp if p_on else 1, tp if d_on else 1
+    pp.layer_dcp_sizes[:] = [d_size]
+    senders = producers(1, tp, remote, 4, 2, "indexer_cp")
+    source_blocks, target_blocks = tuple(range(1, 17)), tuple(range(20, 36))
+    sources = [(ctypes.c_ubyte * 512)(*([254] * 512)) for _ in senders]
+    targets = [(ctypes.c_ubyte * 512)(*([254] * 512)) for _ in range(tp)]
+    for sender, source in zip(senders, sources, strict=True):
+        sender.kv_cache_specs[0].indexer_cp_size = p_size
+        assert sender.dcp_size == 1 and sender.dcp_rank == 0
+        owned = [token for token in range(32) if token // 4 % p_size == sender.tp_rank % p_size]
+        for position, token in enumerate(owned):
+            page, offset = divmod(position, 8)
+            source[source_blocks[page] * 8 + offset] = token + 1
+        sender.transfer_metadata.kv_caches_base_addr[:] = [[ctypes.addressof(source)]]
+    for rank, target in enumerate(targets):
+        pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[rank].kv_caches_base_addr[:] = [[ctypes.addressof(target)]]
+
+    written: list[int] = []
+
+    def copy(session, src, dst, lengths):
+        for source_addr, target_addr, size in zip(src, dst, lengths, strict=True):
+            assert any(
+                ctypes.addressof(buf) <= source_addr < source_addr + size <= ctypes.addressof(buf) + 512
+                for buf in sources
+            )
+            assert any(
+                ctypes.addressof(buf) <= target_addr < target_addr + size <= ctypes.addressof(buf) + 512
+                for buf in targets
+            )
+            written.extend(range(target_addr, target_addr + size))
+            ctypes.memmove(target_addr, source_addr, size)
+        return 0
+
+    for sender in senders:
+        sender.engine.batch_transfer_sync_write.side_effect = copy
+    previous = 0
+    for end in (3, 9, 17, 29):
+        for sender in senders:
+            meta = metadata(previous, end, prefix=prefix, remote_blocks=target_blocks, tp=tp)
+            meta.push_send_requests["p-request"] = replace(
+                meta.push_send_requests["p-request"], local_block_ids=(source_blocks,)
+            )
+            sender.start_load_kv(meta)
+            sender.save_kv_layer("model.layers.0.attn")
+            sender.wait_for_save()
+            test_push_sending.wait_for_completions(sender)
+            assert all(call.args[1] is None for call in sender._send_done.call_args_list)
+        ready = end // 4 * 4 if end < 29 else 32
+        for rank, target in enumerate(targets):
+            expected = [254] * 512
+            owned = [token for token in range(32) if token // 4 % d_size == rank % d_size]
+            for position, token in enumerate(owned):
+                if prefix <= token < ready:
+                    page, offset = divmod(position, 8)
+                    expected[target_blocks[page] * 8 + offset] = token + 1
+            assert list(target) == expected
+        previous = end
+    assert len(written) == len(set(written))
 
 
 @pytest.fixture
@@ -56,11 +125,12 @@ def producers(worker, monkeypatch):
                 )
             else:
                 spec = Mock(
-                    spec=push_worker.AscendSFAIndexerCacheSpec,
+                    spec=AscendSFAIndexerCacheSpec,
                     dcp_sharded=True,
                     sliding_window=None,
                     is_circular=False,
                     sfa_dcp_replicated_indexer_size=dcp if cache_kind in ("p_replicated", "both_replicated") else 1,
+                    indexer_cp_size=1,
                 )
             obj.kv_cache_specs = [spec]
             monkeypatch.setattr(obj, "_get_remote_metadata", lambda _: remote)
@@ -106,6 +176,7 @@ def _run_bilateral_chunks_case(
     pp = remote.metadata_by_pp_rank[0]
     p_effective = 1 if cache_kind in ("p_replicated", "both_replicated", "p_unsharded", "both_unsharded") else p_dcp
     d_effective = 1 if cache_kind in ("d_replicated", "both_replicated", "d_unsharded", "both_unsharded") else d_dcp
+    pp.layer_dcp_sizes[:] = [d_effective]
     pp.dcp_sharded[:] = [cache_kind not in ("d_unsharded", "both_unsharded")]
     if cache_kind in ("d_replicated", "both_replicated"):
         pp.indexer_replication_sizes[:] = [d_dcp]

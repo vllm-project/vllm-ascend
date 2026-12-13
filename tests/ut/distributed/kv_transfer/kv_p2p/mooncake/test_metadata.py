@@ -5,13 +5,55 @@ from dataclasses import replace
 import msgspec
 import pytest
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
 
-from .helpers import make_metadata_groups, make_transfer_metadata
+from .helpers import make_metadata_groups, make_pp_metadata, make_transfer_metadata
+
+
+@pytest.mark.parametrize("builder", [make_transfer_metadata, make_pp_metadata])
+@pytest.mark.parametrize("sizes", [[], [0], [-1], [1, 2], [True], [1.5]])
+def test_handshake_rejects_invalid_layer_dcp_sizes(builder, sizes):
+    with pytest.raises(ValueError, match="layer_dcp_sizes"):
+        builder(layer_dcp_sizes=sizes)
+
+
+@pytest.mark.parametrize("builder", [make_transfer_metadata, make_pp_metadata])
+def test_handshake_requires_layer_dcp_sizes_on_both_peers(builder):
+    metadata = builder(layer_dcp_sizes=[4])
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(metadata))
+    del decoded["layer_dcp_sizes"]
+    with pytest.raises(msgspec.ValidationError, match="layer_dcp_sizes"):
+        msgspec.msgpack.decode(msgspec.msgpack.encode(decoded), type=type(metadata))
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_handshake_merges_layer_dcp_sizes_by_name_and_checks_all_owners(tp):
+    thread = MooncakeMetadataThread.__new__(MooncakeMetadataThread)
+    thread.engine_id, thread.pp_size, thread.pcp_size, thread.tp_size = "engine-p", 1, 1, tp
+    thread.use_kv_pp = False
+    # The layer order differs across ranks. Raw flags remain untouched.
+    metadata = {
+        rank: make_transfer_metadata(
+            layer_names=["main", "index"] if rank % 2 == 0 else ["index", "main"],
+            layer_dcp_sizes=[1, tp] if rank % 2 == 0 else [tp, 1],
+        )
+        for rank in range(tp)
+    }
+    merged = thread._merge_metadata_by_pp_rank(metadata)[0]
+    assert merged.layer_names == ["index", "main"]
+    assert merged.layer_dcp_sizes == [tp, 1]
+    assert merged.dcp_sharded == [True, True]
+    bad = {**metadata, tp - 1: replace(metadata[tp - 1], layer_dcp_sizes=[1, 1])}
+    with pytest.raises(ValueError, match="mismatch in.*layer_dcp_sizes"):
+        thread._merge_metadata_by_pp_rank(bad)
+    thread.use_kv_pp = True
+    with pytest.raises(ValueError, match="KVPP.*per-layer"):
+        thread._merge_metadata_by_pp_rank(metadata)
 
 
 def test_transfer_metadata_accepts_aligned_layer_fields() -> None:
