@@ -462,12 +462,9 @@ def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
         speculator._multi_step_decode(
             2, False, batch_desc, None, seq_lens_cpu_upper_bound, *positional_steps, **steps_kwargs
         )
-    if kwarg_form:
-        parent_decode.assert_called_once_with(
-            2, False, batch_desc, None, seq_lens_cpu_upper_bound, num_speculative_steps=5
-        )
-    else:
-        parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
+    # The subclass forwards to the upstream parent positionally, so both
+    # caller forms must end up as the same positional call.
+    parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
 
 
 def test_prefill_filters_target_only_metadata():

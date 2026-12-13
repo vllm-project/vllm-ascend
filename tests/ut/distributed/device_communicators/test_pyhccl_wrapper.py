@@ -108,7 +108,9 @@ class TestHCLLLibrary(TestBase):
                 "hcclGetUniqueId",
                 "HcclGetRootInfo",
                 (),
-                lambda native: native.assert_called_once_with(),
+                # The wrapper passes ctypes.byref(unique_id), an opaque
+                # pointer argument — only the call itself is assertable.
+                lambda native: native.assert_called_once(),
                 lambda result: self.assertIsInstance(result, hcclUniqueId),
             ),
             (
