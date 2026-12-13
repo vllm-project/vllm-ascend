@@ -1,0 +1,20 @@
+pr: 25713
+entries:
+  - category: performance
+    text: >-
+      Accelerated LoRA shrink inference (`bgmv_shrink` and `sgmv_shrink`) on
+      Atlas A2 and Atlas A3 across both decode and prefill workloads. In
+      initial-revision Cold-L2 benchmarks across 18 shapes, kernel latency
+      drops by 2.28x-80.00x on Atlas A3 (15.30x geomean; 80.00x peak on SGMV)
+      and 2.35x-76.62x on Atlas A2 (15.02x geomean), enabled automatically
+      with no configuration changes required.
+    hardware: [A2, A3]
+  - category: bugfix
+    text: >-
+      Fixed LoRA shrink/expand host bindings (`NPUGuard` device selection,
+      empty-batch early return, boolean `TORCH_CHECK`, `uint32_t` dimension
+      bounds, Atlas 310P `float16` checks, and Atlas 310P `torch.compile`
+      meta registrations), and hardened `bgmv_shrink`/`sgmv_shrink` with
+      device-side adapter-ID upper bounds, shared overflow-safe SGMV segment
+      traversal, output-input/metadata storage overlap guards, and Atlas 310P
+      rank/alignment contract validation.
