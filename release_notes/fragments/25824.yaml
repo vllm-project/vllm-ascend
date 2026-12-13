@@ -1,0 +1,8 @@
+pr: 25824
+entries:
+  - category: performance
+    text: >-
+      On Ascend with vLLM 0.34, Kimi K3.1 pipeline-parallel prefill with
+      MooncakeConnectorV2 now sizes GQA DSpark cache blocks for the prefill
+      batch and pipeline partition. This can reduce the KV memory needed for
+      long prompts without changing launch options.
