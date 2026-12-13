@@ -1126,8 +1126,16 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
-        with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
-            self.model_runner.load_model()
+        with empty_cache_context, set_current_vllm_config(self.vllm_config):
+            if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.34.0"):
+                # Runtime state must survive a weights-only reload.
+                self.model_runner.load_model(
+                    weights_allocation_context=context,
+                    runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
+                )
+            else:
+                with context:
+                    self.model_runner.load_model()
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
