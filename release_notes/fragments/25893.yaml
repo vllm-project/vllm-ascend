@@ -1,0 +1,7 @@
+pr: 25893
+entries:
+  - category: bugfix
+    text: >-
+      Fixed stale attention scheduling data and incorrect request counts during
+      FA3 graph replay when DSpark batches shrink or refill. This affects
+      workloads such as Kimi GQA on A3 with uneven data-parallel batches.
