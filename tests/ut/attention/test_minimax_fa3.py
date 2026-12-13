@@ -260,6 +260,10 @@ def fa3(monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
 
+        def build_for_cudagraph_capture(self, common_attn_metadata):
+            # Match the default vLLM builder when a backend has no capture hook.
+            return self.build(0, common_attn_metadata)
+
         @classmethod
         def __class_getitem__(cls, _):
             return cls
@@ -581,6 +585,49 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
     manager = NS(passes=[])
     namespace["configure"](manager, config)
     assert fusion.call_count == len(manager.passes) == int(enabled)
+
+
+@pytest.mark.parametrize("slots", [1, 2, 3])
+def test_dspark_fa3_replay_keeps_draft_tiling_across_padded_batches(fa3, slots):
+    # Kimi DSpark samples from the anchor. Each draft request has three
+    # queries, while the target verifies four tokens per request.
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.capture_sizes, builder.capture_query_len = {1, 2, 4, 8, 12, 16, 24, 32}, 4
+    builder.max_num_reqs, builder.block_size = 8, 128
+    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, 4096)
+    builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
+    offsets = torch.arange(slots + 1, dtype=torch.int32) * 3
+    common = NS(
+        num_reqs=slots,
+        num_actual_tokens=slots * 3,
+        num_input_tokens=slots * 3,
+        max_query_len=3,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.full((slots,), 3, dtype=torch.int32),
+        block_table_tensor=torch.zeros(slots, 1026, dtype=torch.int32),
+        slot_mapping=torch.arange(slots * 3),
+        causal=True,
+    )
+
+    def scheduler(*, batch_size, cache_seqlens, cu_seqlens_q, **kwargs):
+        assert cache_seqlens.numel() == batch_size
+        assert cu_seqlens_q.numel() == batch_size + 1
+        return torch.tensor([batch_size, int(cache_seqlens[0])], dtype=torch.int32)
+
+    fa3.get_scheduler_metadata.side_effect = scheduler
+    captured = builder.build_for_cudagraph_capture(common).scheduler_metadata[spec]
+    address = captured.data_ptr()
+    for live in (slots, 1, 0, slots):
+        # FULL keeps both token counts padded. Only the offsets shrink.
+        offsets[live:] = live * 3
+        common.seq_lens[:live] = 131072 + live
+        common.seq_lens[live:] = 0
+        replay = builder.build(0, common)
+        assert replay.scheduler_metadata[spec].data_ptr() == address
+        assert captured.tolist() == [max(1, live), int(common.seq_lens[0])]
+        assert replay.block_tables.shape[0] == max(1, live)
+        offsets.copy_(torch.arange(slots + 1, dtype=torch.int32) * 3)
 
 
 def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
