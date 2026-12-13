@@ -17,7 +17,6 @@
 # mypy: ignore-errors
 
 
-import os
 from functools import wraps
 
 import torch
@@ -57,17 +56,14 @@ def _flashcomm_switch_enabled(vllm_config) -> bool:
     """Whether the user explicitly turned on the FlashComm switch.
 
     Mirrors the ``enable_flashcomm1`` read in
-    ``AscendConfig.derive_and_validate`` (additional_config first, then the
-    ``VLLM_ASCEND_ENABLE_FLASHCOMM1`` env var) so this predicate and the
+    ``AscendConfig.derive_and_validate`` so this predicate and the
     config-time resolution can never diverge.
     """
     additional_config = getattr(vllm_config, "additional_config", None) or {}
     switch = additional_config.get("enable_flashcomm1", False)
     if isinstance(switch, str):
         return switch.strip().lower() in ("1", "true")
-    if bool(switch):
-        return True
-    return os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
+    return bool(switch)
 
 
 # Dense (non-MoE) model families that run sequence parallelism through the
@@ -86,8 +82,7 @@ def enable_dense_sp(vllm_config=None) -> bool:
     stack, attention (full and GDN) gathers before / reduce-scatters after its
     sequence-parallel output projection, and the dense MLP gathers around its
     TP-sharded weights. Enabled with TP > 1, PP == 1 and
-    ``additional_config.enable_flashcomm1`` (or the
-    ``VLLM_ASCEND_ENABLE_FLASHCOMM1`` env var).
+    ``additional_config.enable_flashcomm1``.
 
     Active only where the standard worker patches load: this module installs
     the dense-SP decoder layout and ``patch/worker/__init__.py`` imports it

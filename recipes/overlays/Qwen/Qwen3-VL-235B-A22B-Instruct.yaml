@@ -43,6 +43,12 @@ variants:
       - '0'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,24,32]}'
+      - '--additional-config'
+      # enable_balance_scheduling preserves the removed
+      # VLLM_ASCEND_BALANCE_SCHEDULING=1 env entry: the pinned
+      # v0.23.0.post1-a3 image still honors that env var, and the key keeps
+      # the original behavior on it and on newer images alike.
+      - '{"enable_flashcomm1":true,"enable_balance_scheduling":true}'
     extra_env:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
@@ -50,9 +56,7 @@ variants:
       OMP_NUM_THREADS: '1'
       OMP_PROC_BIND: 'false'
       TASK_QUEUE_ENABLE: '1'
-      VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
       VLLM_ASCEND_ENABLE_FUSED_MC2: '1'
-      VLLM_ASCEND_BALANCE_SCHEDULING: '1'
     install:
       pip: false
       docker:
@@ -98,6 +102,8 @@ variants:
       - '0.9'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - '--additional-config'
+      - '{"enable_flashcomm1":true}'
     extra_env:
       VLLM_USE_MODELSCOPE: 'True'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
@@ -106,7 +112,6 @@ variants:
       OMP_PROC_BIND: 'false'
       OMP_NUM_THREADS: '100'
       TASK_QUEUE_ENABLE: '1'
-      VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
     install:
       pip: false
       docker:

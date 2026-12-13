@@ -34,10 +34,6 @@ from tools.profiling.capture import ProfileSpec, ServeInstance, ServeManifest, c
 
 logger = logging.getLogger(__name__)
 
-_FEATURE_ENVS: dict[str, str] = {
-    "VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE": "topk_optimize",
-}
-
 _FEATURE_CONFIGS: dict[str, str] = {
     "enable_fused_mc2": "fused_mc2",
     "enable_mlapo": "mlapo",
@@ -79,8 +75,8 @@ def _spec_metrics_servers(config: MultiNodeConfig) -> list:
     return [MetricsEndpoint(host, port)]
 
 
-def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list[str]:
-    """Extract enabled feature names from server_cmd and environment variables."""
+def _extract_features(server_cmd: list[str] | str) -> list[str]:
+    """Extract enabled feature names from the server command flags."""
     cmd_list = split_server_cmd(server_cmd)
     features: list[str] = []
 
@@ -111,12 +107,6 @@ def _extract_features(server_cmd: list[str] | str, envs: dict[str, Any]) -> list
     # Features from direct flags
     if "--enable-expert-parallel" in cmd_list:
         features.append("expert_parallel")
-
-    # Features from environment variables
-    for env_key, feature_name in _FEATURE_ENVS.items():
-        val = str(envs.get(env_key, "0"))
-        if val not in ("0", "", "false", "False"):
-            features.append(feature_name)
 
     return features
 
@@ -150,7 +140,7 @@ def _save_benchmark_results_json(config: MultiNodeConfig, results: list[Any]) ->
         "model_name": config.model,
         "hardware": extract_hardware(runner),
         "dtype": _extract_dtype(config),
-        "feature": _extract_features(config.nodes[0].server_cmd, config.envs),
+        "feature": _extract_features(config.nodes[0].server_cmd),
         "vllm_version": vllm.__version__,
         "vllm_ascend_version": os.environ.get("VLLM_ASCEND_REF", ""),
         "tasks": tasks,

@@ -20,7 +20,7 @@ apply globally before workers start, worker patches apply per worker.
   `torch.distributed.all_reduce` globally) need an explicit justification
   in the catalog why-field; flag patches that grew targets without one.
 - `L2-patch#deprecated-channel` [Default: SHOULD-FIX]: A patch enabled via a deprecated env var
-  (e.g. balance scheduling's `VLLM_ASCEND_BALANCE_SCHEDULING`) must keep
+  (e.g. the since-removed balance scheduling `VLLM_ASCEND_BALANCE_SCHEDULING`) must keep
   additional_config as the primary switch and mark the env var deprecated;
   new patches must not add env-var-only switches.
 - `L2-patch#behavior-audit` [Default: SHOULD-FIX]: Patches silently change upstream behavior for

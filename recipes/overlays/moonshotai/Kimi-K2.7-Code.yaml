@@ -177,12 +177,9 @@ presets:
           # the compilation-config entry is effectively inactive on prefill.
           - '--enforce-eager'
           - '--additional-config'
-          - '{"enable_cpu_binding":true,"enable_shared_expert_dp":true}'
+          - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true}'
         env:
           HCCL_BUFFSIZE: '256'
-          VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
-          VLLM_ASCEND_ENABLE_MLAPO: '1'
-          VLLM_ASCEND_ENABLE_NZ: '1'
           VLLM_USE_V1: '1'
           VLLM_ENGINE_ITER_TIMEOUT: '600'
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -229,8 +226,6 @@ presets:
         env:
           HCCL_BUFFSIZE: '1100'
           VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: '0'
-          VLLM_ASCEND_ENABLE_MLAPO: '1'
-          VLLM_ASCEND_ENABLE_NZ: '1'
           VLLM_USE_V1: '1'
           VLLM_ENGINE_ITER_TIMEOUT: '600'
           HCCL_IF_IP: $DECODE_NODE_1
