@@ -22,21 +22,25 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.models.hy_v4_flash.dfly_attention import (
+    ATTENTION_BATCH_CHUNK,
+    FP8,
+    cache_slots,
+    dequantize_c8_rows,
+    draft_c8_attention,
+    draft_paged_c8_attention,
+    head_bmm,
+    mla_attention_probs,
+)
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
-from vllm_ascend.ops.triton.hy_v4_flash.cache_slots import cache_slots
-from vllm_ascend.ops.triton.hy_v4_flash.dequantize_c8_rows import dequantize_c8_rows
-from vllm_ascend.ops.triton.hy_v4_flash.draft_c8_attention import FP8, draft_c8_attention
-from vllm_ascend.ops.triton.hy_v4_flash.draft_paged_c8_attention import ATTENTION_BATCH_CHUNK, draft_paged_c8_attention
-from vllm_ascend.ops.triton.hy_v4_flash.draft_swiglu_quant import draft_swiglu_quant
-from vllm_ascend.ops.triton.hy_v4_flash.dual_rms_concat import dual_rms_concat
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
-from vllm_ascend.ops.triton.hy_v4_flash.head_bmm import head_bmm
-from vllm_ascend.ops.triton.hy_v4_flash.mla_attention_probs import mla_attention_probs
-from vllm_ascend.ops.triton.hy_v4_flash.rounded_add_rms_norm import draft_add_rms_norm
+from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
+from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
@@ -46,6 +50,39 @@ CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
 ACL_FORMAT_ND = 2
 # Bound the temporary gathered KV and FP32 value tensors for wide draft graphs.
+
+
+def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.Tensor:
+    """Normalize strided [T, H] inputs and return a fresh [T, 2H] tensor.
+
+    Each norm supplies a contiguous weight [H] and variance_epsilon. Both
+    halves are stored in a.dtype, without mutating inputs or norm weights.
+    """
+    return fused_eh_norm(
+        None,
+        a,
+        b,
+        norm_a.weight,
+        norm_b.weight,
+        norm_a.variance_epsilon,
+        hidden_eps=norm_b.variance_epsilon,
+        enable_fp_fusion=False,
+    )
+
+
+def _draft_add_rms_norm(hidden: torch.Tensor, residual: torch.Tensor, norm) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep the residual out of place while fusing its addition and norm."""
+    if (
+        get_ascend_device_type() != AscendDeviceType.A5
+        or hidden.device.type != "npu"
+        or hidden.dtype != torch.bfloat16
+        or hidden.shape != residual.shape
+        or hidden.dtype != residual.dtype
+        or norm.weight.dtype != hidden.dtype
+    ):
+        updated_residual = hidden + residual
+        return norm(updated_residual), updated_residual
+    return rounded_add_rms_norm(hidden, residual, norm.weight, norm.variance_epsilon)
 
 
 class DFlyTargetAttention(Protocol):
@@ -404,7 +441,13 @@ class DFlyFeedForward(HYV4FeedForward):
             and not any(getattr(self.down_proj, "mxfp8_tp_padding", (0, 0)))
         ):
             return self.down_proj(self.act_fn(gate_up))[0]
-        quantized, scale = draft_swiglu_quant(gate_up, scheme.mxfp8_method.dynamic_mx_quant_scale_alg)
+        quantized, scale = torch_npu.npu_swiglu_mx_quant(
+            gate_up,
+            activate_left=True,
+            swiglu_mode=0,
+            dst_type=torch.float8_e4m3fn,
+            scale_alg=scheme.mxfp8_method.dynamic_mx_quant_scale_alg,
+        )
         return self.down_proj(PreparedLinearInput(quantized, scale, gate_up.dtype))[0]
 
 
@@ -425,9 +468,9 @@ class DFlyLayer(HYV4DecoderLayer):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
-            hidden_states, residual = draft_add_rms_norm(hidden_states, residual, self.input_layernorm)
+            hidden_states, residual = _draft_add_rms_norm(hidden_states, residual, self.input_layernorm)
         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states, residual = draft_add_rms_norm(hidden_states, residual, self.post_attention_layernorm)
+        hidden_states, residual = _draft_add_rms_norm(hidden_states, residual, self.post_attention_layernorm)
         return self.mlp(hidden_states), residual
 
     def materialize_mlp(self, config, quant_config, index, width):
@@ -438,13 +481,13 @@ class DFlyLayer(HYV4DecoderLayer):
 
 class DFlyFusion(HYV4DFlyFusion):
     def forward(self, anchor, hidden):
-        fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
+        fused, _ = self.eh_proj(_dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
         return gated_residual(anchor, fused, self.gate)
 
 
 class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
     def forward(self, hidden, previous_embed):
-        combined = dual_rms_concat(hidden, previous_embed, self.hidden_norm, self.embed_norm)
+        combined = _dual_rms_concat(hidden, previous_embed, self.hidden_norm, self.embed_norm)
         gate_up, _ = self.gate_up_proj(combined)
         correction, _ = self.down_proj(torch_npu.npu_swiglu(gate_up, dim=-1))
         return hidden + correction
@@ -487,7 +530,7 @@ class FlashDFlyDraft(nn.Module):
         hidden, residual = embeddings, None
         for layer in self.layers:
             hidden, residual = layer(positions, hidden, residual)
-        return draft_add_rms_norm(hidden, residual, self.norm)[0]
+        return _draft_add_rms_norm(hidden, residual, self.norm)[0]
 
     @staticmethod
     def is_unused_checkpoint_weight(name):

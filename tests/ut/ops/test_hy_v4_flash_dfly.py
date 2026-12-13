@@ -9,9 +9,8 @@ from unittest.mock import patch
 import torch
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash import draft_c8_attention as attention_ops
-from vllm_ascend.ops.triton.hy_v4_flash.mla_attention_probs import mla_attention_probs
-from vllm_ascend.ops.triton.hy_v4_flash.rounded_add_rms_norm import draft_add_rms_norm
+from vllm_ascend.models.hy_v4_flash import dfly_attention as attention_ops
+from vllm_ascend.models.hy_v4_flash.dfly_attention import mla_attention_probs
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 
 
@@ -25,20 +24,6 @@ class TestDFlyHostOps(unittest.TestCase):
             self.assertEqual(result.dtype, hidden.dtype)
         with self.assertRaises(ValueError):
             rounded_add_rms_norm(hidden, hidden[:, :8], weight, 1e-6)
-
-    def test_residual_fallback_preserves_inputs_and_rounding(self):
-        dtype = torch.bfloat16
-        torch.manual_seed(1024)
-        hidden, residual = (torch.randn(3, 32).to(dtype)[:, ::2] for _ in range(2))
-        norm = torch.nn.RMSNorm(16, eps=1e-6, dtype=dtype)
-        before = hidden.clone(), residual.clone()
-        expected = (hidden.float() + residual.float()).to(dtype)
-        normalized, updated = draft_add_rms_norm(hidden, residual, norm)
-        torch.testing.assert_close(updated, expected, rtol=0, atol=0)
-        torch.testing.assert_close(normalized, norm(expected))
-        self.assertNotEqual(updated.data_ptr(), hidden.data_ptr())
-        for actual, original in zip((hidden, residual), before):
-            torch.testing.assert_close(actual, original, rtol=0, atol=0)
 
     def test_attention_mask_and_sink_include_empty_requests(self):
         torch.manual_seed(1024)

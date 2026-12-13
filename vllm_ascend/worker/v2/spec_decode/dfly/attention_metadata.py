@@ -8,7 +8,7 @@ import torch
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.ops.triton.hy_v4_flash.draft_paged_c8_attention import ATTENTION_BATCH_CHUNK
+from vllm_ascend.models.hy_v4_flash.dfly_attention import ATTENTION_BATCH_CHUNK
 from vllm_ascend.ops.triton.hy_v4_flash.prepare_draft_c8_metadata import try_prepare_draft_c8_metadata
 from vllm_ascend.utils import vllm_version_is
 
