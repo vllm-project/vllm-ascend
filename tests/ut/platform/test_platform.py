@@ -186,8 +186,7 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
         ),
         kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer"),
     )
-    with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
-        _validate_initial_dcp_kv_interleave(config)
+    _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == interleave
 
 
@@ -209,13 +208,12 @@ def test_kimi_pooled_prefill_kernel_interleave(connector, backend, interleave, e
     transport, store = config.kv_transfer_config.kv_connector_extra_config["connectors"]
     transport["kv_connector"] = connector
     store["kv_connector_extra_config"] = {"backend": backend}
-    with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
-        if error:
-            with pytest.raises(ValueError, match=error):
-                _validate_initial_dcp_kv_interleave(config)
-        else:
+    if error:
+        with pytest.raises(ValueError, match=error):
             _validate_initial_dcp_kv_interleave(config)
-            assert config.parallel_config.cp_kv_cache_interleave_size == interleave
+    else:
+        _validate_initial_dcp_kv_interleave(config)
+        assert config.parallel_config.cp_kv_cache_interleave_size == interleave
 
 
 @pytest.mark.parametrize(
@@ -298,10 +296,7 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
         ),
         kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
     )
-    with (
-        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        pytest.raises(ValueError, match="interleave.*kernel block size"),
-    ):
+    with pytest.raises(ValueError, match="interleave.*kernel block size"):
         _validate_initial_dcp_kv_interleave(config)
 
 

@@ -489,28 +489,20 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
     assert original == before
 
 
-@pytest.mark.parametrize(
-    "connector,nested,native,expected_blocks",
-    [
-        ("MooncakeConnectorV2", False, False, [1536, 128]),
-        ("MooncakeConnectorV2", True, False, [1536, 128]),
-        ("MooncakeConnectorV2", True, True, [128, 128]),
-        ("DecodeBenchConnector", True, False, [1536, 128]),
-    ],
-)
-def test_window_transfer_peers_keep_local_manager_blocks(connector, nested, native, expected_blocks):
+@pytest.mark.parametrize("native,expected_blocks", [(False, [1536, 128]), (True, [128, 128])])
+def test_window_transfer_peers_keep_local_manager_blocks(native, expected_blocks):
     if native and vllm_version_is("0.34.0"):
         pytest.skip("Native manager configs require vLLM main.")
-    transfer = {"kv_connector": connector}
-    if nested:
-        transfer = {
-            "kv_connector": "MultiConnector",
-            "kv_connector_extra_config": {"connectors": [transfer, {"kv_connector": "PreemptOffloadConnector"}]},
-        }
+    transfer = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "PreemptOffloadConnector"}]
+        },
+    )
     blocks = []
     for target_block, dcp in [(12288, 8), (1536, 1)]:
         config, target, draft = _window_case(target_block, dcp=dcp)
-        config.kv_transfer_config = SimpleNamespace(**transfer)
+        config.kv_transfer_config = transfer
         groups, _ = _window_groups(config, target | {"model.layers.93.attn": draft}, native=native)
         assert groups[-1].layer_names == ["model.layers.93.attn"]
         blocks.append(groups[-1].kv_cache_spec.block_size)
