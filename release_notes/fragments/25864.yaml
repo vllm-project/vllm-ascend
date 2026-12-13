@@ -1,0 +1,8 @@
+pr: 25864
+entries:
+  - category: bugfix
+    text: >-
+      Users may see a different KV cache capacity at startup for models with
+      multiple cache groups. On 310P and during hybrid hidden-state extraction,
+      the cache budget now includes private buffers alongside shared storage,
+      reducing the risk of running out of memory during allocation.
