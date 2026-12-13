@@ -56,9 +56,20 @@ def _as_ascendc_index_kv_cache(
     that tensor without the tuple. MsaIndexScore expects the BBND shape
     ``[num_blocks, 128, 1, head_dim]`` instead.
     """
-    if isinstance(index_kv_cache, tuple):
+    if isinstance(index_kv_cache, (tuple, list)):
         index_kv_cache = index_kv_cache[0]
     return index_kv_cache.unsqueeze(2)
+
+
+def _index_key_scale(index_kv_cache: torch.Tensor | tuple[torch.Tensor, ...] | list[torch.Tensor]) -> torch.Tensor:
+    """Return the INT8 index cache's scale companion.
+
+    A bare int8 cache tensor carries no scale: indexing [1] would silently
+    slice block 1 of the cache and feed it to the operator as key_scale.
+    """
+    if isinstance(index_kv_cache, torch.Tensor):
+        raise ValueError("INT8 index cache requires the (cache, scale) pair, got a bare tensor")
+    return index_kv_cache[1]
 
 
 def _quantize_index_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -433,7 +444,7 @@ def _minimax_m3_index_score(
             start_loc,
             block_table=block_table,
             query_scale=query_scale,
-            key_scale=index_kv_cache[1].transpose(1, 2),
+            key_scale=_index_key_scale(index_kv_cache).transpose(1, 2),
             atten_mask=causal_mask,
             actual_seq_qlen=cu_seqlens_q,
             actual_seq_klen=seq_lens,
@@ -510,40 +521,39 @@ def _minimax_m3_index_score_topk(
         raise ValueError("Packed index queries require an MXFP4 cache")
     from cann_ops_transformer.ops import msa_index_score
 
-    if (
-        return_values
-        and (index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache).dtype == torch.int8
-    ):
-        # A8C8 uses per-token FP32 scales; other cache formats keep their native path.
+    index_kv_cache_bbnd = _as_ascendc_index_kv_cache(index_kv_cache)
+    if index_kv_cache_bbnd.dtype == torch.int8:
+        # INT8 C8 index cache: score through the A8C8 operator and ride its
+        # fused TopK output, mirroring the BF16 route below.
         from cann_ops_transformer.ops import msa_index_score_v2
 
-        query, query_scale = _quantize_index_int8(idx_q)
-        columns, values, _ = msa_index_score_v2(
-            query,
-            _as_ascendc_index_kv_cache(index_kv_cache),
+        idx_q_int8, query_scale = _quantize_index_int8(idx_q)
+        output = msa_index_score_v2(
+            idx_q_int8,
+            index_kv_cache_bbnd,
             start_loc,
+            return_choice=2 if return_values else 1,  # 2: page IDs + FP32 scores; 1: indices only
+            topk=topk,
             block_table=block_table,
             query_scale=query_scale,
-            key_scale=index_kv_cache[1].transpose(1, 2),
+            key_scale=_index_key_scale(index_kv_cache).transpose(1, 2),
             atten_mask=causal_mask,
             actual_seq_qlen=cu_seqlens_q,
             actual_seq_klen=seq_lens,
-            layout_key="BBND",
-            # CANN mode 3 requires a causal mask; mode 0 is dense.
+            layout_key="BBND",  # paged key: [num_blocks, block_size, heads, dim]
+            # 3 requires ``atten_mask`` and 0 forbids it, so both follow the same call.
             sparse_mode=3 if causal_mask is not None else 0,
             init_blocks=init_blocks,
             local_blocks=local_blocks,
-            return_choice=2,  # Local page IDs, FP32 scores and valid counts.
-            topk=topk,
         )
-        return columns, values
-
-    index_kv_cache = _as_ascendc_index_kv_cache(index_kv_cache)
-    if index_kv_cache.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache.dtype:
+        if return_values:
+            return output[0], output[1]
+        return _split_fused_index_score_output(output, need_counts=need_counts)
+    if index_kv_cache_bbnd.dtype == torch.float8_e4m3fn and idx_q.dtype != index_kv_cache_bbnd.dtype:
         idx_q = _to_fp8_e4m3(idx_q)
     output = msa_index_score(
         idx_q,
-        index_kv_cache,
+        index_kv_cache_bbnd,
         start_loc,
         return_choice=2 if return_values else 1,
         topk=topk,
@@ -637,8 +647,8 @@ def minimax_m3_index_prefill(
     TopK and sort helpers. Preserve device counts when the fused operator
     returns them; indices-only toolchains keep the single-tensor contract.
     """
-    key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
-    if key.dtype != torch.int8 and _can_use_index_score_topk_fusion(topk):
+    key = index_kv_cache[0] if isinstance(index_kv_cache, (tuple, list)) else index_kv_cache
+    if _can_use_index_score_topk_fusion(topk, use_v2=key.dtype == torch.int8):
         indices, counts = _minimax_m3_index_score_topk(
             idx_q,
             index_kv_cache,
@@ -766,8 +776,8 @@ def minimax_m3_index_decode(
     straight through and the separate sort helper is only used on the score path.
 
     """
-    key = index_kv_cache[0] if isinstance(index_kv_cache, tuple) else index_kv_cache
-    if sort_indices and key.dtype != torch.int8 and _can_use_index_score_topk_fusion(topk):
+    key = index_kv_cache[0] if isinstance(index_kv_cache, (tuple, list)) else index_kv_cache
+    if sort_indices and _can_use_index_score_topk_fusion(topk, use_v2=key.dtype == torch.int8):
         return _minimax_m3_index_score_topk(
             idx_q,
             index_kv_cache,
