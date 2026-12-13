@@ -1409,6 +1409,185 @@ Expected Result:
 
 2. After execution, you can get the result.
 
+### 7.2 GLM-5.1 W4A8 validation on one Atlas A2 node
+
+Current main supports Model Runner V2 only. The single-node configuration in `tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml` targets eight 64 GiB Ascend 910B3 NPUs with TP8, DP1 and expert parallelism. It compiles PIECEWISE graphs for capture sizes 1, 2, 4, 32, 33 and 64, allows four sequences with an 8192-token context limit, and uses a 64-token batch budget. Prefix caching and speculative decoding are disabled.
+
+The optional exclusive scheduler isolates ordinary text prefills longer than the model's sparse index limit (2048 tokens for this checkpoint). After preemption, the replay length includes previously generated tokens. Long requests take turns with ordinary requests, while ready requests can decode together. This can increase time to first token when several long prompts arrive together. The scheduler requires a 64-token batch budget, four active requests, PP1 and DP1. It rejects prefix caching, speculative decoding and connectors. TP8 with expert parallelism is the tested deployment.
+
+The configuration opts into `precision_config.unfused_add_rms_norm` and `precision_config.canonical_sfa_indices` through `--additional-config`, and sets `ascend_compilation_config.fuse_norm_quant` to false. These precision options do not replace the current sampler or establish token parity with a previous vLLM version. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for their defaults and scope.
+
+In this BF16 PIECEWISE configuration, Model Runner V2 builds the ordered causal indices once per step when every request fits within the indexer's top-k width. For GLM-5.1 the limit is 2048 tokens, including cached context. Each layer still writes its indexer keys. If any request exceeds the limit, the entire batch uses normal top-k selection. The historical Model Runner V1 keeps its original selection path.
+
+Install main with the vLLM revision in `.github/vllm-main-verified.commit`, CANN and matching custom operators as described above. Install the test dependencies from `requirements-dev.txt` in the current environment with `python -m pip install -r requirements-dev.txt`. The asynchronous SIT launcher needs pytest, pytest-asyncio, OpenAI and ModelScope even when serving a local snapshot.
+
+Download `Eco-Tech/GLM-5.1-w4a8` at revision `9e6baebede169f2daee1d1d73850c3cc479c75d4` from ModelScope. The YAML model name identifies the checkpoint. Supply the local snapshot directory and verify its contents before running. The `--revision` argument cannot verify a local directory. From the current checkout, create a configuration copy with the local model path and run the completion smoke test.
+
+```bash
+checkpoint=/path/to/local/GLM-5.1-w4a8
+config_dir=$(mktemp -d)
+python - "$checkpoint" "$config_dir" <<'PY'
+import sys
+from pathlib import Path
+
+import yaml
+
+checkpoint = Path(sys.argv[1]).resolve()
+if not (checkpoint / "config.json").is_file():
+    raise SystemExit("Set checkpoint to the downloaded GLM-5.1 W4A8 snapshot")
+source = Path("tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml")
+config = yaml.safe_load(source.read_text())
+config["test_cases"][0]["model"] = str(checkpoint)
+(Path(sys.argv[2]) / source.name).write_text(yaml.safe_dump(config, sort_keys=False))
+PY
+CONFIG_BASE_PATH="$config_dir" \
+CONFIG_YAML_PATH=GLM5_1-W4A8-A2-exclusive-piecewise.yaml \
+python -m pytest -sv tests/e2e/common/single_node/test_single_node.py
+```
+
+The test checks short chat output and validates the input and output counts for 2048- and 2049-token prompts. The first crosses the sparse index limit during decode. The second requires ranking during prefill. Each response must finish successfully and provide a token ID and finite logprob for every generated position.
+
+The SIT case and the historical two-runner launcher set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS=40` within a 60-second launcher timeout. This lets the TP workers release shared memory and semaphores after the API server stops accepting requests. The request shutdown policy stays at immediate abort. If Python reports resource tracker warnings, check the server log for forced worker exits and confirm that all eight devices are idle before restarting.
+
+For output comparisons between separately launched current servers, collect each leg with `tools/mrv1_mrv2_compare.py collect --backend baseline` or `--backend candidate`, then pass those archives to `compare --a baseline.jsonl --b candidate.jsonl --out comparison.md`. These labels compare API responses independently of runner selection and do not require the old runner environment variable. Use `--help` for the endpoint, model, prompt and output arguments. Use the same served model name on both sides. New archives record the name and reject a conflicting response model. Compare older archives in pairs and verify their model identity against the launch manifests. Generated token IDs are required for exact token evidence, and logprobs are compared over the shared token prefix. A missing or null temperature is sent as 0.0. Decoded text is retained for display. Compare throughput and latency under the same input lengths, output budgets and concurrency, retaining the server logs, runtime versions and graph metrics.
+
+#### Checking GLM reasoning and tool calls
+
+Run this check against each running GLM server with the configuration above. Adjust the port to match the server. Token comparisons use the completions endpoint. These checks exercise the chat parsers separately.
+
+```python
+import json
+import requests
+
+base = "http://127.0.0.1:8000/v1"
+model = requests.get(f"{base}/models", timeout=10).json()["data"][0]["id"]
+
+
+def chat(prompt, thinking, budget, **options):
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": budget,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+    }
+    response = requests.post(f"{base}/chat/completions", json={**body, **options}, timeout=600)
+    response.raise_for_status()
+    return response.json()["choices"][0]["message"]
+
+
+reply = chat("Calculate 14 + 17. Think briefly. Give the numeric result after thinking.", True, 256)
+assert reply.get("reasoning") or reply.get("reasoning_content")
+assert "31" in reply["content"] and "<think>" not in reply["content"] and "</think>" not in reply["content"]
+
+function = {"type": "function", "function": {"name": "add_numbers"}}
+schema = {
+    "type": "object",
+    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+    "required": ["a", "b"],
+    "additionalProperties": False,
+}
+tool = {"type": "function", "function": {"name": "add_numbers", "parameters": schema}}
+reply = chat("Use add_numbers to add 14 and 17.", False, 128, tools=[tool], tool_choice=function)
+call, = reply["tool_calls"]
+assert call["function"]["name"] == "add_numbers"
+assert json.loads(call["function"]["arguments"]) == {"a": 14, "b": 17}
+```
+
+#### Replaying the historical two-runner comparison
+
+The historical MRV1/MRV2 experiment belongs to vLLM Ascend commit `3307459937f18712d0671f5caa7a3e12e6ad32c7`, with vLLM 0.33.0 at `4ba787ec9959e566d3b587a796dff07673324da5`, PyTorch 2.10.0+cpu, torch-npu 2.10.0.post7 and CANN 9.2.1. Its seeded sampler and environment switches belong to that checkout. Current main does not reproduce the historical numerical results, and setting its old runner switch does not restore MRV1.
+
+Use a separate Linux checkout for the historical code. The launcher checks both Git revisions, verifies that runtime sources and the pinned inputs are clean, and checks the installed PyTorch and torch-npu versions. Build the native extension and custom operators there. The launcher verifies the extension path and records its SHA-256. The model directory must contain the revision specified above.
+
+```bash
+current_checkout=$PWD
+legacy_checkout=/path/to/vllm-ascend-25718-history
+legacy_ref=3307459937f18712d0671f5caa7a3e12e6ad32c7
+# A shallow checkout may lack this historical commit.
+if ! git cat-file -e "$legacy_ref^{commit}" 2>/dev/null; then
+    git fetch --no-tags --depth=1 https://github.com/vllm-project/vllm-ascend.git "$legacy_ref"
+fi
+git worktree add --detach "$legacy_checkout" "$legacy_ref"
+# Activate the historical environment with its CANN and ATB settings before building.
+python -m pip install --no-deps --no-build-isolation -e "$legacy_checkout"
+checkpoint=/path/to/GLM-5.1-w4a8
+export ASCEND_PLUGIN_LIB_DIR="$legacy_checkout/vllm_ascend"
+vendor="$ASCEND_PLUGIN_LIB_DIR/_cann_ops_custom/vendors/custom_transformer"
+export ASCEND_CUSTOM_OPP_PATH="$vendor${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export LD_LIBRARY_PATH="$ASCEND_PLUGIN_LIB_DIR:$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+results=$(mktemp -d)
+
+python "$current_checkout/tools/mrv_parity_run.py" \
+    --repo-root "$legacy_checkout" --checkpoint "$checkpoint" --data-dir "$results"
+```
+
+Use `--port` to change the first of two consecutive loopback ports (default 8000). Add `--dry-run` to write the command plan without starting servers. Use a fresh output directory for each run.
+
+The launcher starts MRV1 and MRV2 sequentially from the historical GLM configuration. It verifies the runner selection on every TP rank before and after collection. Each server processes the same three suites.
+
+- `fixed` runs 16 prompts, including four GLM-specific cases, with a 24-token budget.
+- `original` preserves the 64–512-token budgets for 12 Chinese, English and code prompts.
+- `mixed` sends five groups of four concurrent requests with 16- and 512-token inputs. Collection and comparison check the full set of requests, their frozen inputs and sampling parameters, overlapping client intervals within each group and identical token IDs for the two same-seed copies. Client overlap alone cannot establish a shared engine step.
+
+Keep `manifest.json`, the server logs, the six JSONL archives and the three JSON comparison reports. Check the manifest status and each report's verdict before using the results. A dry run does not establish numerical or performance parity.
+
+The launcher rechecks server health after collection. Each backend's `shutdown` record includes the log byte offset before termination, the server return code and whether the launcher observed an expected exit. An early exit, launcher timeout or forced kill by the launcher fails the run. In the pinned vLLM version, cancelling the output queue during shutdown can wake the output handler with `EngineDeadError`. The launcher sets `engine_dead_after_cleanup` and warns on a single matching output queue traceback after both the API shutdown signal and `MPClient: complete`. This identifies the log pattern without changing vLLM. An unexpected worker exit, a fatal engine error or any other `EngineDeadError` fails the run. Keep the full log for shutdown diagnostics.
+
+#### Reproducing the A2 timing matrices
+
+Use the historical checkout above for both MRV1 and MRV2. For the separate MRV2 comparison in [PR #25718](https://github.com/vllm-project/vllm-ascend/pull/25718), reconstruct the measured control and candidate from the current checkout. The control adds just the shared precision, normalization, ordering and scheduling prerequisites to the original base.
+
+```bash
+base=d4083dcc160c34babf3787787ad61b13bbcda90e
+shared=063dacc1a63a33d428371a8daaa8a14872b41172
+candidate=2cae35f486a1d2dad574f17ba09e49bba51a8cb7
+git fetch --no-tags --depth=1 https://github.com/vllm-project/vllm-ascend.git "$base" "$shared" "$candidate"
+git worktree add --detach ../glm-control "$base"
+git -C ../glm-control restore --source="$shared" -- vllm_ascend/ascend_config.py \
+    vllm_ascend/ops/layernorm.py vllm_ascend/attention/sfa_v1.py vllm_ascend/core/exclusive_scheduler.py
+git worktree add --detach ../glm-candidate "$candidate"
+```
+
+Build each server checkout with its matching dependencies and custom operators. The measured MRV2 pair used vLLM `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27`, torch `2.13.0+cpu` and torch-npu `2.13.0.post1+git7385c4c`. Start each server in a fresh shell on the dedicated node. Set `root` to the installed checkout, `checkpoint` to the local snapshot and `leg` to `mrv1`, `mrv2`, `control` or `candidate`. Both main legs use the same server options.
+
+```bash
+root=$legacy_checkout  # For main use ../glm-control or ../glm-candidate
+leg=mrv1
+python - "$root" "$leg" "$checkpoint" <<'PY'
+import os, sys, yaml
+from pathlib import Path
+
+root, leg, checkpoint = sys.argv[1:]
+historical = leg in ("mrv1", "mrv2")
+if historical:
+    config = Path(root) / "tests/e2e/cases/models/configs/GLM/GLM5_1-W4A8-A2-MRV-prefill-replay.yaml"
+else:
+    config = Path("tests/SIT/cases/models/configs/GLM/GLM5_1-W4A8-A2-exclusive-piecewise.yaml")
+case, = yaml.safe_load(config.read_text())["test_cases"]
+options = ["8000" if arg == "$SERVER_PORT" else arg for arg in case["server_cmd"]]
+os.environ.update(case["envs"], SERVER_PORT="8000")
+if historical:
+    os.environ["VLLM_USE_V2_MODEL_RUNNER"] = str(int(leg == "mrv2"))
+    os.environ["VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS"] = "40"
+else:
+    options += ["--served-model-name", "glm-5.1"]
+checkpoint = str(Path(checkpoint).resolve())
+os.chdir(root)
+os.execv(sys.executable, [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", checkpoint, *options])
+PY
+```
+
+From a second terminal in the current checkout, run the client once per fresh server after `/health` returns 200. Stop the server and wait for all eight cards to become idle between runs. Use unique output paths for each run. The recorded runs predate the explicit 40-second worker cleanup window.
+
+```bash
+python -m benchmarks.benchmark_glm5_mrv --repeats 2 > mrv1-first.jsonl
+```
+
+Run MRV1 then MRV2 with two repetitions, MRV2 then MRV1 with five, and candidate then control with two. For short requests alone use `--short --repeats 20` in both launch orders per pair. The client warms up 32/8 once at each concurrency, then measures 32/8, 512/16 and 4096/16 input/output tokens at concurrency 1, 2 and 4. It repeats the frozen 16-token English input and streams greedy completions with EOS ignored.
+
+Pair records by shape, concurrency, repetition and client slot. Check output IDs before comparing medians across repetitions. Each JSON line includes client timestamps, median TTFT, TPOT and end-to-end latency, mean engine prefill time and three throughput measures. Prefill ends when all requests have emitted their first token. Decode counts subsequent tokens from the earliest first to the latest last token. Output throughput spans the entire batch. HBM is the largest per-card sample from `npu-smi info`, with 1.5 seconds between polls. Short runs may have only one sample. Retain server logs for graph replay checks. The client records response IDs for correlation with separate scheduler traces. It does not instrument the scheduler.
+
 ## 8 Performance Evaluation
 
 ### 8.1 Using AISBench

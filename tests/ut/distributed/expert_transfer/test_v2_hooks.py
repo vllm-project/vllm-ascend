@@ -83,6 +83,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "torch": torch,
             "HAS_TILELANG": False,
             "expert_offload": expert_offload,
+            "AscendFusedRequestState": type("AscendFusedRequestState", (), {}),
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),
             "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),

@@ -14,8 +14,12 @@ from vllm.model_executor.models.utils import init_vllm_registered_model
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_ascend.ascend_config import PrecisionConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, PreprocessType
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models import register_model
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention
 from vllm_ascend.ops import rotary_embedding
@@ -120,11 +124,15 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     )
     assert outer.model_config.hf_config.supports_dspark_device_length_flash_attn is True
     ascend_config = SimpleNamespace(
+        precision_config=PrecisionConfig(canonical_sfa_indices=True),
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
     )
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.get_ascend_config", lambda: ascend_config)
+    monkeypatch.setattr(
+        "vllm_ascend.attention.sfa_v1.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.get_tensor_model_parallel_world_size", lambda: 8)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.is_rl_weight_update_enabled", lambda _: False)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.enable_sp", lambda: False)
@@ -159,7 +167,6 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
         )
         # DCP supplies this group; no distributed process is needed here.
         impl.dcp_group = object()
-        impl.enable_sparse_sfa_c8 = True
         return impl
 
     class CaptureInnerModel(nn.Module):
@@ -198,7 +205,21 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
     expected_k31 = inner_kind.startswith("k31_")
     assert inner.impl.is_kimi_k31 is expected_k31
     assert inner.impl.use_rope is (inner_kind != "k31_nope")
-    with patch.object(inner.impl, "_try_enable_prolog_v3", return_value=True):
+    if expected_k31:
+        # Kimi NoPE retains a nonzero RoPE projection width in its checkpoint.
+        indices = torch.tensor([[[1, 0, -1]]], dtype=torch.int32)
+        query = torch.ones(1, 1, 1, dtype=torch.bfloat16)
+        lengths = torch.tensor([2], dtype=torch.int32)
+        with patch.object(DeviceOperator, "execute_sparse_flash_attention_process") as dispatch:
+            inner.impl._execute_sparse_flash_attention_process(
+                query, query, (query, query), indices, None, lengths, lengths
+            )
+        expected = indices if inner_kind == "k31_nope" else torch.tensor([[[0, 1, -1]]], dtype=torch.int32)
+        torch.testing.assert_close(dispatch.call_args.args[4], expected)
+    with (
+        patch.object(inner.impl, "enable_sparse_sfa_c8", True),
+        patch.object(inner.impl, "_try_enable_prolog_v3", return_value=True),
+    ):
         # Quantized SFA selects PROLOG_V3 independently of the model family.
         assert inner.impl._resolve_preprocess_type(torch.bfloat16) == PreprocessType.PROLOG_V3
     if inner_kind == "k31_nope":
