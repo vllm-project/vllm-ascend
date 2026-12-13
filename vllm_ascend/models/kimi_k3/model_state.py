@@ -14,6 +14,20 @@ if TYPE_CHECKING:
 class AscendKimiModelState(AscendMambaHybridModelState):
     _skip_spec_cpu_length_sync = False
 
+    def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        self._hisparse_kda_batcher = None
+        if self.recoverssm is None or kv_cache_config.hisparse_host_num_blocks is None:
+            return
+
+        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+        from vllm_ascend.models.kimi_k3.hisparse_commit import HiSparseKDACommitBatcher
+
+        if get_current_hardware_profile().supports(HardwareCapability.KDA_PER_LAYER_COMMIT):
+            self._hisparse_kda_batcher = HiSparseKDACommitBatcher(
+                self.vllm_config.compilation_config.static_forward_context
+            )
+
     def initialize_spec_cpu_length_sync(self, runner: "NPUModelRunner") -> None:
         """Check length consumers after draft attention and KV-cache groups have been bound."""
         self._skip_spec_cpu_length_sync = False

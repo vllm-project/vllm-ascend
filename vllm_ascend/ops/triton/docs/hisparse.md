@@ -220,6 +220,29 @@ graph replay, plus CPU warmup and launch-binding contracts.
 Execution status belongs in the PR description;
 adding a case is not a claim that it has passed on hardware.
 
+## A3 decode counters and cooperative resolution
+
+For up to 256 rows the Ascend cache adapter passes no stats tensor to the
+native arch22 resolver. It runs one Triton program on the same ordered
+copy stream to add columns 1 and 2 of the contiguous INT32 row records
+to the two INT64 device counters. Each row contributes at most 32768
+references on average, so each per-call sum fits INT32. The addition to
+the running total uses INT64 to preserve carry. The resolver still owns
+error reporting and writes the original row records. Other devices and
+larger batches keep native accumulation.
+
+The tile is fixed at 256. The runtime row count does not specialize.
+The leader and all scan, LRU and emission workers retain their existing
+roles. Workers without any of these roles skip redundant metadata reads
+and participate in all remaining barriers. Rebuild the arch22 custom
+operator and check the loaded vendor path before profiling these changes.
+
+Compare both counters exactly against host INT64 sums, including graph
+replay and carry across 32 bits, with
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_decode_stats.py`.
+Exercise dynamic groups and misses with the adjacent singlecard_ops
+resolver suite. Device latency and replay correctness require hardware validation.
+
 ## Example
 
 After Core has bound the runtime, its operator object consumes the resolver's

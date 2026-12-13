@@ -433,6 +433,26 @@ was not remeasured for this UB compatibility change. `UNROLL_COMMIT` and
 `USE_1D_CHANNEL_GATHER` are fixed by device/layout; UB selection reads the shared
 device-property cache and does not create a new per-iteration compilation parameter.
 
+## Per-layer HiSparse page indices
+
+For pure Kimi speculative decode with compatible A3 HiSparse groups,
+RecoverSSM can take a contiguous INT32 or INT64 page matrix with shape
+[requests, layers]. Each entry identifies the physical page of its own
+layer. The plan, convolution compaction and recurrent update all use
+request × layer count + layer as the plan offset. Rejection records and
+query boundaries remain request-indexed. A null page suppresses only
+the corresponding update. Cache addresses remain owned by the layers.
+The batcher refreshes its combined context when layer bindings change.
+
+Only postprocessing receives a private metadata view. Aligned checkpoints,
+request permutations, mixed prefill and context-parallel batches retain
+independent commit plans. PER_LAYER is a boolean specialization. Layer
+count and physical page values remain runtime data. Eager and captured
+execution should be compared exactly against separate per-layer updates
+in test_hisparse_distinct_pages_match_independent_commits. The CPU tests
+in tests/ut/ops/test_kimi_kda_recoverssm.py check the grouping contract.
+Device correctness and performance for this path still require validation.
+
 ## Example
 
 The multi-layer and multi-step cases in

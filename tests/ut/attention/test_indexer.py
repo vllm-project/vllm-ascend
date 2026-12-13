@@ -39,6 +39,7 @@ def _make_builder(
     interleave: int = 128,
     hisparse_stride: int | None = None,
     capture_size: int = 0,
+    packed_pages: int = 1,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -46,6 +47,20 @@ def _make_builder(
         head_size=160,
         dtype=torch.uint8,
     )
+    if packed_pages > 1:
+        kv_cache_spec = AscendSFAIndexerCacheSpec(
+            block_size=packed_pages * _KERNEL_BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.int8,
+            cache_role=SparseCacheRole.INDEXER,
+            cache_sparse_li_c8=True,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            hisparse_pages_per_block=packed_pages,
+        )
+        backend = indexer_module.AscendHiSparseIndexerBackend
+        assert backend.get_supported_kernel_block_sizes(kv_cache_spec) == [kv_cache_spec.block_size]
     layer_names = ["model.layers.0.self_attn.indexer.k_cache"]
     vllm_config = MagicMock()
     vllm_config.model_config = SimpleNamespace(
@@ -920,3 +935,23 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def test_packed_hisparse_table_preserves_slots_and_reuses_graph_storage():
+    builder = _make_builder(hisparse_stride=1, max_model_len=140000, packed_pages=16)
+    assert builder.kernel_block_size == 128
+    slots = torch.tensor([3 * 2048 + 2047, 7 * 2048, -1], dtype=torch.int32)
+    manager = torch.tensor([[3, 7]], dtype=torch.int32)
+    with patch.object(
+        AscendSFAIndexerMetadataBuilder,
+        "_build",
+        side_effect=lambda *args, **kwargs: SimpleNamespace(block_table=manager, slot_mapping=slots),
+    ):
+        first = builder._build(None, "graph", False, False)
+        assert first.block_table.tolist() == [list(range(48, 64)) + list(range(112, 128))]
+        assert first.slot_mapping is slots
+        manager[0, 0] = 5
+        second = builder._build(None, "graph", False, False)
+        assert second.block_table.data_ptr() == first.block_table.data_ptr()
+        assert second.block_table[0, 0].item() == 80
+        assert slots.tolist() == [8191, 14336, -1]

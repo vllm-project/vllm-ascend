@@ -67,20 +67,23 @@ def _compact_conv_state_kernel(
     ALIGN_MODE: tl.constexpr,
     DIM_STRIDE: tl.constexpr = None,
     USE_1D_CHANNEL_GATHER: tl.constexpr = False,
+    PER_LAYER: tl.constexpr = False,
 ):
     pid_d = tl.program_id(0)
     pid_b = tl.program_id(1)
     pid_l = tl.program_id(2)
-    source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+    page_offset = pid_b * stride_state_indices + (pid_l if PER_LAYER else 0)
+    plan_idx = page_offset if PER_LAYER else pid_b
+    source_state_idx = tl.load(state_indices_ptr + page_offset).to(tl.int64)
     if source_state_idx <= null_block_id:
         return
 
-    commit_len = tl.load(commit_lens_ptr + pid_b)
+    commit_len = tl.load(commit_lens_ptr + plan_idx)
     if commit_len == 0:
         return
-    final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
-    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
+    final_state_idx = tl.load(final_state_indices_ptr + plan_idx).to(tl.int64)
+    boundary_state_idx = tl.load(boundary_state_indices_ptr + plan_idx).to(tl.int64)
+    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + plan_idx)
 
     if final_state_idx <= null_block_id:
         return
@@ -153,9 +156,21 @@ def compact_conv_state(
     align_mode: bool,
     dim_stride: int | None,
     null_block_id: int,
+    per_layer: bool = False,
 ) -> None:
     """Copy accepted convolution histories into the planned cache pages."""
-    batch = state_indices.numel()
+    if per_layer and (
+        align_mode
+        or state_indices.ndim != 2
+        or state_indices.shape[1] != conv_state_base_addrs.numel()
+        or state_indices.stride() != (state_indices.shape[1], 1)
+        or any(
+            buf.numel() < state_indices.numel()
+            for buf in (commit_lens, final_state_indices, boundary_state_indices, boundary_recovery_lens)
+        )
+    ):
+        raise ValueError("Per-layer commit requires dense page indices and one plan entry per page")
+    batch = state_indices.shape[0] if per_layer else state_indices.numel()
     conv_dim = conv_state_ref.shape[1]
     num_layers = conv_state_base_addrs.numel()
     is_a5 = is_950()
@@ -182,5 +197,6 @@ def compact_conv_state(
         ALIGN_MODE=align_mode,
         DIM_STRIDE=dim_stride,
         USE_1D_CHANNEL_GATHER=not is_a5,
+        PER_LAYER=per_layer,
         num_warps=4,
     )

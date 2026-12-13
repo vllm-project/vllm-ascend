@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU contracts for request-indexed RecoverSSM records."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.models.kimi_k3.hisparse_commit import HiSparseKDACommitBatcher
 from vllm_ascend.ops.triton.kda import recoverssm
 
 
@@ -150,3 +152,98 @@ def test_commit_launches_for_request_records(monkeypatch):
     plan.assert_called_once()
     compact.assert_called_once()
     assert len(commit.calls) == 1
+
+
+@dataclass
+class _Metadata:
+    recoverssm_context: object
+    recoverssm_commit: object
+    num_spec_decodes: int = 2
+    num_prefills: int = 0
+    num_decodes: int = 0
+
+
+def _batch(groups):
+    layers = {}
+    metadata = {}
+    attention = []
+    for i, width in enumerate(groups):
+        names = [f"kda.{i}.{j}" for j in range(width)]
+        layers.update({name: make_layer() for name in names})
+        context = recoverssm.KDARecoverSSMCommitContext.create(
+            [layers[name] for name in names], spec_query_len=4, max_num_reqs=4
+        )
+        commit = SimpleNamespace(
+            align=None,
+            request_indices=None,
+            state_indices=torch.tensor([[i % 8 + 1, 0], [0, 0], [-1, -1]], dtype=torch.int32),
+        )
+        metadata.update(dict.fromkeys(names, _Metadata(context, commit)))
+        attention.append([SimpleNamespace(layer_names=names)])
+    return HiSparseKDACommitBatcher(layers), metadata, attention
+
+
+@pytest.mark.parametrize("groups", [(1, 2, 1), (1,) * 69])
+def test_hisparse_commit_retains_physical_pages_and_record_order(groups, monkeypatch):
+    batcher, metadata, attention = _batch(groups)
+    view = batcher.prepare(metadata, attention)
+    leader = view["kda.0.0"].recoverssm_context
+    assert sum(m is not None for m in view.values()) == 1
+    assert all(m is not None for m in metadata.values())
+    assert leader.context.is_bound_to(list(batcher.forward_context.values()))
+    assert leader.context.commit_lens.numel() == 4 * sum(groups)
+    # Inputs can change between metadata production and the sampling callback.
+    metadata["kda.1.0"].recoverssm_commit.state_indices[1, 0] = 9
+    plan, compact, commit = Mock(), Mock(), RecordingKernel()
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", plan)
+    monkeypatch.setattr(recoverssm, "compact_conv_state", compact)
+    monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
+    leader.commit(torch.tensor([4, 0]), torch.tensor([1, 0]), torch.tensor([0, 4, 8]))
+    plan.assert_called_once()
+    compact.assert_called_once()
+    pages = plan.call_args.args[1]
+    assert pages is compact.call_args.args[5]
+    assert pages.tolist() == [
+        [i % 8 + 1 for i, width in enumerate(groups) for _ in range(width)],
+        [9 if i == 1 else 0 for i, width in enumerate(groups) for _ in range(width)],
+    ]
+    assert len(commit.calls) == 1 and commit.calls[0][2]["PER_LAYER"]
+    again = batcher.prepare(metadata, attention)["kda.0.0"].recoverssm_context
+    assert again.context is leader.context
+    assert again.scratch is leader.scratch
+
+
+@pytest.mark.parametrize("reason", ["align", "mixed", "pcp", "prefill", "batch", "missing", "bounds"])
+def test_hisparse_unsafe_batches_use_original_metadata(reason):
+    batcher, metadata, attention = _batch([1, 1])
+    item = metadata["kda.1.0"]
+    if reason == "align":
+        item.recoverssm_commit.align = object()
+    elif reason == "mixed":
+        item.recoverssm_commit.request_indices = torch.tensor([1, 0])
+    elif reason == "pcp":
+        item.pcp_context = object()
+    elif reason == "prefill":
+        item.num_prefills = 1
+    elif reason == "batch":
+        item.num_spec_decodes = 1
+    elif reason == "missing":
+        item.recoverssm_commit = None
+    elif reason == "bounds":
+        batcher.forward_context["kda.1.0"].gate_lower_bound = -4.0
+    assert batcher.prepare(metadata, attention) is metadata
+
+
+def test_hisparse_commit_rebinds_and_rejects_unsafe_plan():
+    batcher, metadata, attention = _batch([1, 1])
+    before = batcher.prepare(metadata, attention)["kda.0.0"].recoverssm_context.context
+    layer = batcher.forward_context["kda.1.0"]
+    layer.kv_cache = tuple(t.clone() for t in layer.kv_cache)
+    metadata["kda.1.0"].recoverssm_context = recoverssm.KDARecoverSSMCommitContext.create(
+        [layer], spec_query_len=4, max_num_reqs=4
+    )
+    after = batcher.prepare(metadata, attention)["kda.0.0"].recoverssm_context.context
+    assert after is not before and after.checkpoints[1] is layer.kv_cache[1]
+    for invalid in (torch.zeros(2, 3).int(), torch.zeros(2, 2).int().T, torch.zeros(5, 2).int()):
+        with pytest.raises(ValueError):
+            after.commit(torch.ones(2), invalid, torch.arange(3))

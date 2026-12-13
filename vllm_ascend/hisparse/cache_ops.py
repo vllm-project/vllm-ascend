@@ -14,8 +14,10 @@ import torch
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
+    accumulate_resolver_stats,
     gather_resident_rows_kernel,
     gather_rows_kernel,
     invalidate_kernel,
@@ -259,6 +261,17 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
+        # The arch22 adapter otherwise launches slice/cast/sum/add. Each
+        # reference contributes at most one count, so the decode reduction
+        # fits INT32 (256 rows x at most 32768 entries). Keep totals INT64.
+        stats = arguments["stats"]
+        fuse_stats = (
+            stats is not None
+            and 0 < rows <= 256
+            and arguments["global_indices"].device.type == "npu"
+            and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_DECODE_STATS)
+        )
+        errors = workspace.errors[:rows]
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -271,14 +284,14 @@ class HiSparseNPUOps:
             arguments["lru_slots"],
             arguments["hot_indices"],
             resolved,
-            workspace.errors[:rows],
+            errors,
             arguments["attention_indices"],
             arguments["valid_counts"],
             arguments["swap_host_physical_rows"],
             arguments["swap_device_physical_rows"],
             arguments["swap_counts"],
             None,
-            arguments["stats"],
+            None if fuse_stats else stats,
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
@@ -288,6 +301,9 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+
+        if fuse_stats:
+            accumulate_resolver_stats(errors, stats)
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts

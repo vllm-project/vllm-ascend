@@ -48,6 +48,34 @@ If HiSparse Host pool initialization fails, check the MemFabric logs for `Try Ha
 
 ## Feature Usage
 
+### Kimi K3.1 on A3
+
+Use Model Runner V2 and BLHNC with the arch22 operators built from the same
+revision as the Python package. Add these options to the existing Kimi K3.1
+launch command. Merge the JSON fields with any existing attention settings.
+Size the Host pool **per rank**. The 8 GiB value below is an example.
+
+```bash
+--block-size 128 --kv-cache-dtype int8 --no-enable-prefix-caching \
+--attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":8192,"eager_host_mirror":true}}' \
+--kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":8}}'
+```
+
+Only the sparse MLA source resides in Host memory. The Indexer, KDA state,
+Hot and Resident pages and optional BF16 DSpark draft KV remain on device.
+For DSpark, use a BF16 draft cache and keep the target cache INT8. The
+planner can pack several 128-token Indexer pages into a shared allocation
+when TP, PP, PCP and DCP are all one and local prefix caching is disabled.
+The log message `HiSparse C8 Indexer packing` reports the actual factor.
+Remote P/D transfers and external storage use the original page layout.
+Restart all ranks together when changing the layout.
+
+For a **synthetic decode benchmark only**, put `benchmarks/kimi_k3` on the
+Python path of all workers and use the `DecodeBenchConnector` from module
+`pure_d_synthetic_connector` inside the consumer MultiConnector with
+`HiSparseConnector`. This test loader initializes the imported KV to zero.
+Use real prefill and standard rejection sampling for accuracy checks.
+
 ### Usage Example
 
 Set `MODEL_PATH` to a compatible sparse MLA model and start the server with

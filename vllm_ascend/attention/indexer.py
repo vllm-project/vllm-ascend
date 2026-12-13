@@ -1260,6 +1260,15 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     def get_builder_cls():
         return AscendHiSparseIndexerMetadataBuilder
 
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        if getattr(kv_cache_spec, "hisparse_pages_per_block", 1) > 1:
+            # The backend consumes manager pages. Its binder already splits
+            # K and scale into separate strided views; Core's dense tensor
+            # splitter cannot operate on that tuple.
+            return [kv_cache_spec.block_size]
+        return AscendSFAIndexerBackend.get_supported_kernel_block_sizes(kv_cache_spec)
+
     def write_cache(
         self,
         k_li: torch.Tensor,
@@ -1947,10 +1956,22 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
     """Map logical indexer pages into HiSparse's shared device allocation."""
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        self._pages_per_block = getattr(kv_cache_spec, "hisparse_pages_per_block", 1)
+        if self._pages_per_block > 1:
+            # The QLI builder and the write kernel both use native rows.
+            # A flat slot already equals manager_id * manager_size + offset.
+            kv_cache_spec = replace(
+                kv_cache_spec,
+                block_size=kv_cache_spec.block_size // self._pages_per_block,
+                hisparse_pages_per_block=1,
+            )
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = vllm_config.compilation_config.static_forward_context
         self._cache_layers = [context[name] for name in layer_names]
         self._physical_metadata_buffers: dict[object, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._packed_tables: dict[object, torch.Tensor] = {}
+        if self._pages_per_block > 1:
+            self._page_offsets = torch.arange(self._pages_per_block, dtype=torch.int32, device=device)
         max_capture = vllm_config.compilation_config.max_cudagraph_capture_size or 0
         self._table_capacity = (
             max(get_cp_max_num_reqs(vllm_config), max_capture + 1),
@@ -1963,6 +1984,28 @@ class AscendHiSparseIndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
         if len(strides) != 1:
             raise RuntimeError("HiSparse indexers sharing metadata must have the same physical block stride")
         stride = strides.pop()
+        if self._pages_per_block > 1:
+            if stride != 1:
+                raise RuntimeError("Packed C8 Indexer requires native page IDs")
+            manager_table = metadata.block_table
+            rows, cols = manager_table.shape
+            factor = self._pages_per_block
+            if buffer_key not in self._packed_tables:
+                # One expansion per metadata buffer, shared by all layers.
+                # Keep the output address stable for graph replay.
+                width = max(cols * factor, _round_up(self._table_capacity[1], factor))
+                self._packed_tables[buffer_key] = manager_table.new_empty((self._table_capacity[0], width))
+            table = self._packed_tables[buffer_key][:rows, : cols * factor]
+            if table.shape != (rows, cols * factor):
+                raise ValueError("Packed HiSparse Indexer table exceeds graph capacity")
+            torch.add(
+                self._page_offsets,
+                manager_table.unsqueeze(-1),
+                alpha=factor,
+                out=table.unflatten(1, (cols, factor)),
+            )
+            metadata.block_table = table
+            return metadata
         if stride == 1:
             return metadata
         if buffer_key not in self._physical_metadata_buffers:

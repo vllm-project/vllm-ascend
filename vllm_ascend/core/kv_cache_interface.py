@@ -350,6 +350,9 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     sfa_dcp_replicated_indexer_size: int = 1
 
     block_table_block_size: int | None = None
+    # Only the hybrid HiSparse planner sets this after Core resolves the
+    # common source/indexer page. The attention kernel still sees native pages.
+    hisparse_pages_per_block: int = 1
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(
@@ -381,6 +384,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             "All attention layers in the same KV cache group must be AscendSFAIndexerCacheSpec."
         )
         scale_dim_set = set(spec.scale_dim for spec in specs)
+        assert len({spec.hisparse_pages_per_block for spec in specs}) == 1
         scale_dtype_set = set(spec.scale_dtype for spec in specs)
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
@@ -401,6 +405,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         # standard-field validation before restoring the Ascend-only fields.
         return replace(
             super().merge(specs),
+            hisparse_pages_per_block=specs[0].hisparse_pages_per_block,
             scale_dim=scale_dim_set.pop(),
             scale_dtype=scale_dtype_set.pop(),
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),

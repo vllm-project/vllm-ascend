@@ -13,7 +13,14 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import ModelConfig, VllmConfig
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupRole,
+    MambaSpec,
+    SlidingWindowSpec,
+)
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -38,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.hisparse.layout import get_group_layer_layouts
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 WriteAddresses = tuple[list[int], list[int], list[int]]
@@ -344,7 +352,17 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         }
         for group_id in transfer_group_ids:
             group = config.kv_cache_groups[group_id]
-            if group.role == "hisparse_indexer":
+            if isinstance(group.kv_cache_spec, MambaSpec):
+                for name in group.layer_names:
+                    # Export the same component order as the ordinary KDA producer.
+                    raw = caches[name]
+                    layer = context[name]
+                    if isinstance(raw, torch.Tensor):
+                        layer.bind_kv_cache(raw)
+                        caches[name] = list(as_kv_cache_tensors(layer.kv_cache))
+                    if len(as_kv_cache_tensors(caches[name])) != len(group.kv_cache_spec.shapes):
+                        raise ValueError(f"HiSparse PD KDA cache {name!r} does not expose all state components.")
+            elif group.role == KVCacheGroupRole.HISPARSE_INDEXER:
                 for name in group.layer_names:
                     stride = getattr(context[name], "hisparse_block_stride", 1)
                     if stride > 1:
@@ -596,7 +614,7 @@ def _append_page_writes(
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
-    """Publish D Host Source, NPU Indexer, and transferable resident state."""
+    """Publish only the D Host Source owner and each rank's NPU Indexer."""
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
@@ -605,24 +623,29 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:
-    """Validate the ordinary P -> HiSparse D layout before creating the Worker."""
+    """Validate P -> HiSparse D cache roles before registering any regions."""
     if transfer.is_kv_consumer:
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        host = [group for group in transferable if group.host_resident and group.role == "hisparse_source"]
-        indexer = [group for group in transferable if not group.host_resident and group.role == "hisparse_indexer"]
-        if len(host) != 1 or len(indexer) != 1:
-            raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+        host = [group for group in transferable if group.host_resident]
+        indexer = [group for group in transferable if group.role == KVCacheGroupRole.HISPARSE_INDEXER]
+        if len(host) != 1 or len(indexer) != 1 or indexer[0].host_resident:
+            raise ValueError("Mooncake memfabric transfer groups require one Host Source and one NPU Indexer")
         for group in transferable:
-            if group is host[0] or group is indexer[0]:
+            if group.host_resident or group.role == KVCacheGroupRole.HISPARSE_INDEXER:
                 continue
-            if not group.host_resident and (
-                isinstance(group.kv_cache_spec, MambaSpec)
-                or (isinstance(group.kv_cache_spec, AttentionSpec) and group.kv_cache_spec.is_draft)
+            specs = get_group_layer_layouts(group).values()
+            if not all(
+                isinstance(spec, MambaSpec)
+                or (
+                    type(spec) in (FullAttentionSpec, SlidingWindowSpec)
+                    and spec.is_draft
+                    and spec.dtype == torch.bfloat16
+                )
+                for spec in specs
             ):
-                continue
-            raise ValueError("Mooncake HiSparse PD supports only Mamba or draft state beside the sparse KV groups")
+                raise ValueError("Only recurrent states and BF16 draft KV may accompany HiSparse PD Source and Indexer")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
 

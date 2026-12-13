@@ -39,9 +39,14 @@ def _prepare_commit_plan_kernel(
     SPEC_QUERY_LEN: tl.constexpr,
     HAS_REQUEST_INDICES: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
+    PER_LAYER: tl.constexpr = False,
 ):
     spec_idx = tl.program_id(0)
-    source_state_idx = tl.load(state_indices_ptr + spec_idx * stride_state_indices).to(tl.int64)
+    # A physical page belongs to a (request, layer) pair in hybrid HiSparse.
+    # Acceptance and query boundaries are still indexed by request.
+    layer = tl.program_id(1) if PER_LAYER else 0
+    plan_idx = spec_idx * stride_state_indices + layer if PER_LAYER else spec_idx
+    source_state_idx = tl.load(state_indices_ptr + spec_idx * stride_state_indices + layer).to(tl.int64)
     request_idx = spec_idx
     if HAS_REQUEST_INDICES:
         request_idx = tl.load(request_indices_ptr + spec_idx * stride_request_indices).to(tl.int64)
@@ -74,22 +79,22 @@ def _prepare_commit_plan_kernel(
             other=null_block_id,
         ).to(tl.int64)
     valid = (source_state_idx > null_block_id) & (commit_len > 0)
-    tl.store(commit_lens_ptr + spec_idx, tl.where(valid, commit_len, 0))
+    tl.store(commit_lens_ptr + plan_idx, tl.where(valid, commit_len, 0))
     has_boundary = (boundary_state_idx > null_block_id) & (boundary_recovery_len > 0)
     # Predicate once per request, rather than reading several metadata arrays in
     # every head/value program merely to discover that it has no work.
-    tl.store(state_commit_lens_ptr + spec_idx, tl.where(valid & ~has_boundary, commit_len, 0))
-    tl.store(boundary_commit_lens_ptr + spec_idx, tl.where(valid & has_boundary, commit_len, 0))
+    tl.store(state_commit_lens_ptr + plan_idx, tl.where(valid & ~has_boundary, commit_len, 0))
+    tl.store(boundary_commit_lens_ptr + plan_idx, tl.where(valid & has_boundary, commit_len, 0))
     tl.store(
-        final_state_indices_ptr + spec_idx,
+        final_state_indices_ptr + plan_idx,
         tl.where(valid, final_state_idx, null_block_id),
     )
     tl.store(
-        boundary_state_indices_ptr + spec_idx,
+        boundary_state_indices_ptr + plan_idx,
         tl.where(valid, boundary_state_idx, null_block_id),
     )
     tl.store(
-        boundary_recovery_lens_ptr + spec_idx,
+        boundary_recovery_lens_ptr + plan_idx,
         tl.where(valid, boundary_recovery_len, 0),
     )
 
@@ -111,11 +116,30 @@ def prepare_commit_plan(
     block_table: torch.Tensor | None = None,
     num_computed_tokens: torch.Tensor | None = None,
     mamba_block_size: int | None = None,
+    per_layer: bool = False,
 ) -> None:
     """Resolve accepted lengths and destinations into reusable plan buffers."""
-    batch = state_indices.numel()
+    if per_layer and (
+        block_table is not None
+        or state_indices.ndim != 2
+        or state_indices.stride() != (state_indices.shape[1], 1)
+        or any(
+            buf.numel() < state_indices.numel()
+            for buf in (
+                commit_lens,
+                state_commit_lens,
+                boundary_commit_lens,
+                final_state_indices,
+                boundary_state_indices,
+                boundary_recovery_lens,
+            )
+        )
+    ):
+        raise ValueError("Per-layer commit requires dense, unaligned indices and one plan entry per page")
+    batch = state_indices.shape[0] if per_layer else state_indices.numel()
     block_table_stride = (0, 0) if block_table is None else block_table.stride()
-    _prepare_commit_plan_kernel[(batch,)](
+    grid = (batch, state_indices.shape[1]) if per_layer else (batch,)
+    _prepare_commit_plan_kernel[grid](
         num_accepted_tokens,
         request_indices,
         state_indices,
@@ -138,6 +162,7 @@ def prepare_commit_plan(
         block_table_stride[0],
         block_table_stride[1],
         num_computed_tokens.stride(0) if num_computed_tokens is not None else 0,
+        PER_LAYER=per_layer,
         SPEC_QUERY_LEN=spec_query_len,
         num_warps=1,
     )

@@ -21,11 +21,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm.config import get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
@@ -121,6 +124,15 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        if kv_cache_config.hisparse_host_num_blocks is not None:
+            layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
+            for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase, layer_names).values():
+                # The connector keeps the raw page. Only the layer needs its state views.
+                if isinstance(layer.kv_cache, torch.Tensor):
+                    layer.bind_kv_cache(layer.kv_cache)
+        super().initialize_kv_cache(kv_cache_config, block_tables)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
@@ -462,7 +474,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         else:
             self.attn_metadata = build_metadata()
         if self.recoverssm is not None:
-            self.recoverssm.record_step(self.attn_metadata, attn_groups, for_capture=for_capture)
+            commit_metadata = self.attn_metadata
+            batcher = getattr(self, "_hisparse_kda_batcher", None)
+            if batcher is not None and not for_capture and pcp_context is None:
+                commit_metadata = batcher.prepare(commit_metadata, attn_groups)
+            self.recoverssm.record_step(commit_metadata, attn_groups, for_capture=for_capture)
         return self.attn_metadata
 
     def _build_attn_metadata_for_batch(

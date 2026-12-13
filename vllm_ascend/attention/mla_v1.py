@@ -182,9 +182,7 @@ class AscendMLAAttention(MLAAttention):
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendMLAAttentionSpec:
         """Publish the complete cache demand using the selected execution format."""
         spec = super().get_kv_cache_spec(vllm_config)
-        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None and not (
-            spec.is_draft or self.is_draft_layer
-        ):
+        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
             return spec
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
         if isinstance(spec, SlidingWindowMLASpec):
