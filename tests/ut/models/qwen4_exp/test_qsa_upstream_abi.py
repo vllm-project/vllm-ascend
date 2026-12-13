@@ -187,6 +187,58 @@ def test_text_only_indexer_uses_fused_rope_without_mrope_sections(monkeypatch) -
         torch.testing.assert_close(call.kwargs["positions"], positions)
 
 
+def test_main_fused_projection_tolerates_text_only_rotary_embedding(monkeypatch) -> None:
+    # --language-model-only builds a plain rotary embedding with neither
+    # mrope_section nor mrope_interleaved; see vllm-ascend #25319. The fused
+    # QKV/gate kernel must receive empty sections instead of raising
+    # AttributeError when the fused path is entered.
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.num_heads = 2
+    layer.num_kv_heads = 1
+    layer.head_dim = 256
+    cache = torch.arange(256, dtype=torch.bfloat16).reshape(4, 64)
+    layer.rotary_emb = SimpleNamespace(
+        rotary_dim=64,
+        is_neox_style=True,
+        _match_cos_sin_cache_dtype=lambda _: cache,
+    )
+    layer.q_norm = SimpleNamespace(weight=torch.ones(64), variance_epsilon=1e-6)
+    layer.k_norm = SimpleNamespace(weight=torch.ones(64), variance_epsilon=1e-6)
+    layer._main_fused_norm_rope_eligible = Mock(return_value=True)
+    kernel = Mock(return_value=("q", "k", "v", "gate"))
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", kernel, raising=False)
+    qkv = torch.empty((2, 8), dtype=torch.bfloat16)
+    positions = torch.arange(2)
+
+    assert layer._project_qkv_gate(qkv, positions) == ("q", "k", "v", "gate")
+    assert kernel.call_args.kwargs["mrope_section"] == []
+    assert kernel.call_args.kwargs["is_interleaved"] is False
+    assert kernel.call_args.kwargs["cos_sin"] is cache
+
+
+def test_fused_norm_rope_tolerates_text_only_rotary_embedding_with_2d_positions(monkeypatch) -> None:
+    # Same text-only embedding as #25319, but with 2-D positions reaching the
+    # fused indexer path: the MRoPE section must default to [] here as well.
+    layer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(layer)
+    cache = torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64)
+    layer.rotary_emb = SimpleNamespace(
+        _match_cos_sin_cache_dtype=Mock(return_value=cache),
+        rotary_dim=64,
+    )
+    tensor = torch.empty((3, 4, 128), dtype=torch.bfloat16)
+    norm = SimpleNamespace(weight=torch.ones(128), variance_epsilon=1e-6)
+    positions = torch.zeros((3, 4), dtype=torch.int64)
+    kernel = Mock(return_value=tensor)
+    monkeypatch.setattr(torch.ops.vllm, "triton_qsa_rmsnorm_mrope", kernel, raising=False)
+
+    assert layer._fused_norm_rope(tensor, norm, positions) is tensor
+    assert kernel.call_args.kwargs["mrope_section"] == []
+    assert kernel.call_args.kwargs["cos_sin"] is cache
+
+
 @pytest.mark.parametrize("pcp", [False, True])
 def test_fused_prepare_upstream_abi_materializes_qkv_and_gate(monkeypatch, pcp) -> None:
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
