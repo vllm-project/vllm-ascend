@@ -417,6 +417,37 @@ def test_unsupported_gqa_features_retain_legacy_backend(select_flash_attn, dflas
 
 
 @pytest.mark.parametrize(
+    "model_type,head_size,spec_adaptive,selector_adaptive",
+    [
+        ("glm_moe_dsa", 128, True, False),
+        ("qwen4_exp", 256, True, False),
+        ("qwen4_exp", 256, False, True),
+        ("glm_moe_dsa", 160, False, False),
+    ],
+)
+def test_a5_flash_attn_guards_and_no_fa3_fallthrough(
+    monkeypatch, dflash2_config, model_type, head_size, spec_adaptive, selector_adaptive
+):
+    from vllm_ascend import platform
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    config = dflash2_config
+    config.speculative_config.target_model_config.hf_text_config.model_type = model_type
+    config.speculative_config.enable_adaptive_verification = spec_adaptive
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr("vllm.compilation.backends.model_tag", "dflash_head")
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+
+    selector = AttentionSelectorConfig(head_size=head_size, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    if selector_adaptive:
+        selector = SimpleNamespace(**{**selector._asdict(), "use_adaptive_verification": True})
+    assert platform.NPUPlatform._select_attn_backend_cls(selector) == FIA
+
+
+@pytest.mark.parametrize(
     "window,causal,mask_mode,win_right",
     [(None, False, 0, -1), (None, True, 3, -1), (2048, False, 4, 2047), (2048, True, 4, 0)],
 )

@@ -2878,6 +2878,26 @@ def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, k
         assert runner._can_skip_spec_cpu_length_sync() is expected
 
 
+def test_fa3_cpu_length_sync_respects_model_state_owner():
+    from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+
+    fa3 = SimpleNamespace(
+        full_cls_name=lambda: ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+    )
+    runner, _, _ = _device_length_runner("qwen4_exp")
+    runner.model_config.architecture = "Qwen4MoeForConditionalGeneration"
+    state = AscendQwen4ExpModelState.__new__(AscendQwen4ExpModelState)
+    state._skip_spec_cpu_length_sync = False
+    runner.model_state = state
+    runner.speculator = SimpleNamespace(attn_groups=[[SimpleNamespace(backend=fa3)]])
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._skip_fa3_cpu_length_sync is True
+    assert runner._can_skip_spec_cpu_length_sync() is False
+
+    state._skip_spec_cpu_length_sync = True
+    assert runner._can_skip_spec_cpu_length_sync() is True
+
+
 @pytest.mark.parametrize(
     "unsupported",
     ["no_spec_config", "no_speculator", "method", "no_draft_config", "draft_arch", "target_arch"],

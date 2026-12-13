@@ -2202,12 +2202,14 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         and selector.dtype in (torch.float16, torch.bfloat16)
         and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
         # These features require additional metadata or batch-invariance guarantees.
+        and not getattr(spec, "enable_adaptive_verification", False)
         and not (
             selector.use_dcp
             or selector.use_mm_prefix
             or selector.use_rswa
             or selector.use_batch_invariant
             or selector.use_per_head_quant_scales
+            or getattr(selector, "use_adaptive_verification", False)
         )
     )
 
@@ -2310,7 +2312,8 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
             return _validate_fa3_common_constraints(config, selector)
 
     local_glm_dflash = (
-        spec.method == "dflash"
+        not profile.supports(HardwareCapability.DEVICE_LENGTH_FLASH_ATTN)
+        and spec.method == "dflash"
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
