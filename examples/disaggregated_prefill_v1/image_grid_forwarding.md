@@ -5,6 +5,13 @@ grids returned by the Mooncake KV connector. Decode then constructs multimodal
 placeholders from the grids, avoiding repeated image decoding and pixel
 preprocessing.
 
+This optimization is disabled by default. Enable it explicitly with the proxy's
+`--enable-image-grid-forwarding` startup option after checking decode support.
+Without the option, the proxy does not request grids from prefill and sends
+original images to decode, even if prefill returns unsolicited grid metadata.
+The grid-specific rejection retry is also inactive in this mode; ordinary
+HTTP error handling and recomputation retain their original behavior.
+
 The current proxy integration targets requests served as `qwen3.6-35b`, using
 the Qwen3-VL image processor. The decode KV consumer must accept
 `image_embeds` with `image_grid_thw` and omitted embedding tensors. Other
@@ -21,7 +28,23 @@ KV consumers. The frontend capability was validated with vLLM revision
 `4ba787ec9959e566d3b587a796dff07673324da5`. Check that capability before using
 older versions.
 
-The proxy sets `return_image_grids: true` in the prefill request's
+Start the proxy with the option in addition to your existing routing arguments:
+
+```bash
+python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    --prefiller-hosts localhost --prefiller-ports 8001 \
+    --decoder-hosts localhost --decoder-ports 8002 \
+    --enable-image-grid-forwarding
+```
+
+This is a proxy option, not a new vLLM server option or environment variable.
+Prefill uses the per-request opt-in described below; decode uses its existing
+metadata-only input support. All decode backends behind this proxy must support
+that input before enabling the option. The option does not probe backend
+capabilities. Remove it and restart the proxy to restore original-image forwarding.
+
+When enabled for the supported served name, the proxy sets
+`return_image_grids: true` in the prefill request's
 `kv_transfer_params`. On successful prefill completion, the Mooncake connector
 reads each image's `image_grid_thw` from `request.mm_features` and adds
 `pd_image_grids` to the returned KV metadata. Each entry contains the image

@@ -262,7 +262,7 @@ if __name__ == "__main__" and "--mock-backend" in sys.argv:
 # Pytest fixture: start mock backends + proxy
 # --------------------------------------------------------------------------- #
 @pytest.fixture(scope="module")
-def proxy_server():
+def proxy_server(request):
     """Start mock backends + proxy as subprocesses, yield proxy URL, teardown."""
     test_file = str(Path(__file__).resolve())
     procs = []
@@ -311,6 +311,7 @@ def proxy_server():
                     "127.0.0.1",
                     "--decoder-ports",
                     str(MOCK_DECODE_PORT),
+                    *(["--enable-image-grid-forwarding"] if getattr(request, "param", False) else []),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -373,6 +374,7 @@ def _received(port):
     return httpx.get(f"http://127.0.0.1:{port}/__requests__", timeout=5).json()
 
 
+@pytest.mark.parametrize("proxy_server", [True], indirect=True)
 def test_image_grids_preserve_order_and_raw_prefill(proxy_server):
     grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
     _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids)])
@@ -407,6 +409,7 @@ def test_image_grids_preserve_order_and_raw_prefill(proxy_server):
         [{"hash": "bad", "grid": [1, 16]}] * 2,
     ],
 )
+@pytest.mark.parametrize("proxy_server", [True], indirect=True)
 def test_invalid_image_grids_use_original_request(proxy_server, grids):
     _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids)])
     _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [_sse("answer"), DONE]}])
@@ -415,6 +418,7 @@ def test_invalid_image_grids_use_original_request(proxy_server, grids):
     assert _received(MOCK_DECODE_PORT)[0]["body"]["messages"] == original["messages"]
 
 
+@pytest.mark.parametrize("proxy_server", [True], indirect=True)
 def test_grid_rejection_reprefills_original_images(proxy_server):
     grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
     _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids), _grid_prefill(grids)])
@@ -433,6 +437,79 @@ def test_grid_rejection_reprefills_original_images(proxy_server):
     assert len(prefills) == len(decodes) == 2
     assert all(p["body"]["messages"] == original["messages"] for p in prefills)
     assert decodes[0]["body"]["messages"][0]["content"][1]["type"] == "image_embeds"
+    assert decodes[1]["body"]["messages"] == original["messages"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_image_grid_forwarding_disabled_by_default(proxy_server, stream):
+    # Even unsolicited metadata must not enable request rewriting.
+    grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
+    _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids)])
+    _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [_sse("answer"), DONE]}])
+    original = {**_image_request(), "stream": stream}
+    # Client-supplied KV parameters cannot bypass the proxy startup option.
+    original["kv_transfer_params"] = {"return_image_grids": True}
+    status, body = _post(proxy_server, original, stream=stream)
+    assert status == 200 and b"answer" in body
+    prefills = _received(MOCK_PREFILL_PORT)
+    decodes = _received(MOCK_DECODE_PORT)
+    assert len(prefills) == len(decodes) == 1
+    assert prefills[0]["body"]["kv_transfer_params"] == {
+        "do_remote_decode": True,
+        "do_remote_prefill": False,
+        "remote_engine_id": None,
+        "remote_block_ids": None,
+        "remote_host": None,
+        "remote_port": None,
+    }
+    assert prefills[0]["body"]["messages"] == original["messages"]
+    assert decodes[0]["body"]["messages"] == original["messages"]
+    assert decodes[0]["body"]["kv_transfer_params"] == {"do_remote_prefill": True}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_disabled_image_grids_do_not_trigger_reprefill_on_rejection(proxy_server, stream):
+    grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
+    _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids)])
+    _set_script(MOCK_DECODE_PORT, [{"kind": "json", "status": 400, "body": {"error": "bad image"}}])
+    original = {**_image_request(), "stream": stream}
+    status, body = _post(proxy_server, original, stream=stream)
+    assert status == 400 and b"bad image" in body
+    assert len(_received(MOCK_PREFILL_PORT)) == 1
+    decodes = _received(MOCK_DECODE_PORT)
+    assert len(decodes) == 1
+    assert decodes[0]["body"]["messages"] == original["messages"]
+
+
+@pytest.mark.parametrize("proxy_server", [True], indirect=True)
+def test_enabled_image_grids_preserve_unsupported_model(proxy_server):
+    grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
+    _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids)])
+    _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [_sse("answer"), DONE]}])
+    original = {**_image_request(), "model": MODEL}
+    assert _post(proxy_server, original)[0] == 200
+    assert "return_image_grids" not in _received(MOCK_PREFILL_PORT)[0]["body"]["kv_transfer_params"]
+    assert _received(MOCK_DECODE_PORT)[0]["body"]["messages"] == original["messages"]
+
+
+@pytest.mark.parametrize("proxy_server", [False, True], indirect=True)
+def test_image_recompute_preserves_original_images(proxy_server):
+    grids = [{"hash": "first", "grid": [1, 16, 20]}, {"hash": "second", "grid": [1, 24, 32]}]
+    _set_script(MOCK_PREFILL_PORT, [_grid_prefill(grids), _grid_prefill(grids)])
+    _set_script(
+        MOCK_DECODE_PORT,
+        [
+            {"kind": "stream", "chunks": [_sse("", stop_reason="recomputed")]},
+            {"kind": "stream", "chunks": [_sse("recovered"), DONE]},
+        ],
+    )
+    original = {**_image_request(), "stream": True}
+    status, body = _post(proxy_server, original, stream=True)
+    assert status == 200 and b"recovered" in body
+    prefills = _received(MOCK_PREFILL_PORT)
+    decodes = _received(MOCK_DECODE_PORT)
+    assert len(prefills) == len(decodes) == 2
+    assert all(p["body"]["messages"] == original["messages"] for p in prefills)
     assert decodes[1]["body"]["messages"] == original["messages"]
 
 

@@ -716,6 +716,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8002])
     parser.add_argument(
+        "--enable-image-grid-forwarding",
+        action="store_true",
+        help=(
+            "Forward image grids instead of original images to decode for supported models. "
+            "Requires metadata-only image input support on all decode backends; disabled by default."
+        ),
+    )
+    parser.add_argument(
         "--enable-prefill-affinity",
         action="store_true",
         help="Route conversations to stable prefill endpoints to reuse prefix cache; decode remains load balanced.",
@@ -901,7 +909,6 @@ def decode_payload(req_data: dict, image_grids: list | None) -> dict:
 def build_prefill_request(req_data: dict) -> dict:
     payload = req_data.copy()
     payload["kv_transfer_params"] = {
-        "return_image_grids": True,
         "do_remote_decode": True,
         "do_remote_prefill": False,
         "remote_engine_id": None,
@@ -909,6 +916,8 @@ def build_prefill_request(req_data: dict) -> dict:
         "remote_host": None,
         "remote_port": None,
     }
+    if get_global_args().enable_image_grid_forwarding and req_data.get("model") == "qwen3.6-35b":
+        payload["kv_transfer_params"]["return_image_grids"] = True
     payload["stream"] = False
     payload["max_tokens"] = 1
     payload["min_tokens"] = 1
@@ -1152,7 +1161,9 @@ async def handle_completions_impl(api: str, request: Request):
         preopened_gen = None
         preopened_first = b""
         decoder_client = await runtime.get_client(ServerRole.DECODE, instance_info.decoder_key)
-        decode_data = decode_payload(req_data, instance_info.pd_image_grids)
+        decode_data = req_data
+        if args.enable_image_grid_forwarding:
+            decode_data = decode_payload(req_data, instance_info.pd_image_grids)
         if decode_data is not req_data:
             logger.info(
                 "D metadata-only request %s, %d images", instance_info.request_id, len(instance_info.pd_image_grids)

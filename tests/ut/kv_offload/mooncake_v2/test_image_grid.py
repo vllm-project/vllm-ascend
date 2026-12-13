@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -136,3 +136,23 @@ def test_opt_in_and_failed_completion_do_not_export_grids(params, metadata):
     connector.connector_scheduler = MagicMock()
     connector.connector_scheduler.request_finished.return_value = (False, metadata)
     assert connector.request_finished(request, []) == (False, metadata)
+
+
+@pytest.mark.parametrize("all_groups", [False, True])
+@pytest.mark.parametrize(
+    "params", [None, {}, {"do_remote_decode": True}, {"do_remote_decode": True, "return_image_grids": False}]
+)
+def test_completion_without_opt_in_preserves_original_result(all_groups, params):
+    request = SimpleNamespace(kv_transfer_params=params)
+    connector = object.__new__(MooncakeBaseConnector)
+    connector.connector_scheduler = MagicMock()
+    original_metadata = {"do_remote_prefill": True, "remote_block_ids": [[1, 2]]}
+    connector.connector_scheduler.request_finished.return_value = (True, original_metadata)
+    finish = connector.request_finished_all_groups if all_groups else connector.request_finished
+    blocks = ([1, 2],) if all_groups else [1, 2]
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector.get_image_grids") as extract_grids:
+        delayed, metadata = finish(request, blocks)
+    assert delayed is True
+    assert metadata is original_metadata
+    extract_grids.assert_not_called()
+    connector.connector_scheduler.request_finished.assert_called_once_with(request, ([1, 2],))
