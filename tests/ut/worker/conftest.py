@@ -18,6 +18,8 @@ def _stub_ascend_config(monkeypatch):
         SimpleNamespace(
             finegrained_tp_config=_ascend_config_module.FinegrainedTPConfig(),
             ascend_compilation_config=object(),
+            mtp_draft_kv_block_size=None,
+            mxfp4_static_v_scale=False,
             eplb_config=_ascend_config_module.EplbConfig(),
             ascend_warmup_config=SimpleNamespace(enable_early_kernel_warmup=False, enable_early_nz_warmup=False),
         ),

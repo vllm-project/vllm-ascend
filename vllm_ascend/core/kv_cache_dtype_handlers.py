@@ -74,6 +74,19 @@ class Mxfp8AscendHandler:
         return KVQuantMode.CUSTOM
 
 
+@register_kv_cache_dtype("mxfp4")
+class Mxfp4AscendHandler:
+    """C4-MXFP packs two FP4 values in each byte of the paged KV cache."""
+
+    name = "mxfp4"
+
+    def torch_dtype(self) -> torch.dtype:
+        return torch.uint8
+
+    def quant_mode(self):
+        return KVQuantMode.CUSTOM
+
+
 @register_kv_cache_dtype("hif8")
 class Hif8AscendHandler:
     """HIF8 latent payload stored as raw uint8 bytes in the MLA page layout."""

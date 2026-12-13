@@ -215,6 +215,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "attn_res_fwd"
         "attn_res_fwd_with_expert_add"
         "chunk_fwd_o_vllm"
+        "mxfp4_fwht_qkv_cube_cache"
+        "mxfp4_fwht_simd_out"
         "hisparse_resolve_residency"
     )
 

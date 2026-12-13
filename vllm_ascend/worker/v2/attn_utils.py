@@ -59,7 +59,12 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.attention.attention_c4_mxfp import (
+    AscendC4MXFPAttentionBackend,
+    mxfp4_cache_views_for_spec,
+)
 from vllm_ascend.attention.attention_c8_mxfp import (
+    MXFP_KV_NZ_DIM_FRAG,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
@@ -113,6 +118,7 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
+    is_mxfp_kv_quant,
     is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
@@ -203,6 +209,11 @@ if not vllm_version_is("0.34.0"):
 
 
 def _collect_cache_layouts(vllm_config: VllmConfig):
+    mxfp_cache = is_mxfp_kv_quant(vllm_config)
+    draft_block_size = get_ascend_config().mtp_draft_kv_block_size if mxfp_cache else None
+    c4_cache = mxfp_cache and vllm_config.cache_config.cache_dtype == "mxfp4"
+    preserve_mxfp_block_sizes = c4_cache or draft_block_size is not None
+
     kv_cache_spec: dict[str, KVCacheSpec] = {}
     configs: dict[str, Any] = {}
     attention_layer_names: list[str] = []
@@ -215,11 +226,18 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if getattr(attn_module, "kv_sharing_target_layer_name", None):
             continue
 
+        layer_config = vllm_config
+        if draft_block_size is not None and isinstance(attn_module, Attention) and attn_module.is_draft_layer:
+            if draft_block_size <= 0 or not attn_module.get_attn_backend().supports_block_size(draft_block_size):
+                raise ValueError(f"MTP draft attention does not support KV block size {draft_block_size}")
+            layer_config = copy(vllm_config)
+            layer_config.cache_config = copy(vllm_config.cache_config)
+            layer_config.cache_config.block_size = draft_block_size
         if vllm_version_is("0.34.0"):
-            spec = attn_module.get_kv_cache_spec(vllm_config)
+            spec = attn_module.get_kv_cache_spec(layer_config)
             sliding = isinstance(spec, SlidingWindowSpec)
         else:
-            config = attn_module.get_kv_cache_config(vllm_config)
+            config = attn_module.get_kv_cache_config(layer_config)
             if config is None:
                 continue
             spec = config.spec
@@ -233,8 +251,8 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             and spec.page_size_padded < spec.real_page_size_bytes
         ):
             # The draft must fit one kernel block; target padding can be smaller.
-            layer_config = copy(vllm_config)
-            layer_config.cache_config = copy(vllm_config.cache_config)
+            layer_config = copy(layer_config)
+            layer_config.cache_config = copy(layer_config.cache_config)
             layer_config.cache_config.skip_page_size_padded = None
             if vllm_version_is("0.34.0"):
                 spec = attn_module.get_kv_cache_spec(layer_config)
@@ -272,7 +290,13 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             if vllm_version_is("0.34.0")
             else type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
         )
-        if (
+        if full_attention and c4_cache and is_mxfp_kv_quant(vllm_config, spec):
+            if spec.dtype == torch.float8_e4m3fn:
+                spec = mxfp_cache_spec(spec)
+                logger.info_once("MXFP8 draft KV for MXFP4 target. Layer %s uses E4M3 and paged E8M0.", layer_name)
+            else:
+                spec = AscendC4MXFPAttentionBackend.customize_spec(spec)
+        elif (
             full_attention
             and is_c8_mxfp_kv_quant(vllm_config)
             and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
@@ -317,8 +341,20 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 if spec.page_size_bytes < mamba_page_size:
                     kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
         else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
+            if not preserve_mxfp_block_sizes:
+                _align_hybrid_attention_page_sizes(kv_cache_spec)
             common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
+            if preserve_mxfp_block_sizes:
+                # Pad the physical page while preserving the target and draft block sizes.
+                kernel_size = AscendC4MXFPAttentionBackend.get_supported_kernel_block_sizes()[0]
+                page_alignment = math.lcm(
+                    *(
+                        (spec.block_size // kernel_size) * MXFP_KV_NZ_DIM_FRAG
+                        for name in attention_layer_names
+                        if is_mxfp_kv_quant(vllm_config, spec := kv_cache_spec[name])
+                    )
+                )
+                common_page_size += -common_page_size % page_alignment
             for layer_name in attention_layer_names:
                 spec = kv_cache_spec[layer_name]
                 page_size_padded = (
@@ -515,6 +551,8 @@ def build_attn_metadata(
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    seq_lens_for_step = seq_lens[:num_reqs]
+    qfa_caches: dict[tuple[int, int, int], dict] = {}
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.
         if not attn_groups[i]:
@@ -540,7 +578,7 @@ def build_attn_metadata(
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            seq_lens=seq_lens[:num_reqs],
+            seq_lens=seq_lens_for_step,
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
@@ -674,6 +712,20 @@ def build_attn_metadata(
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
                     common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                if (
+                    backend is AscendC4MXFPAttentionBackend
+                    and metadata.query_start_loc_gpu is not None
+                    and metadata.seq_lens_gpu is not None
+                ):
+                    # Share only when the builder kept the exact same device
+                    # length sources and token bound. Paged slot maps differ
+                    # across groups and are deliberately excluded.
+                    key = (
+                        id(metadata.query_start_loc_gpu),
+                        id(metadata.seq_lens_gpu),
+                        metadata.num_actual_tokens,
+                    )
+                    metadata.qfa_shared_metadata_cache = qfa_caches.setdefault(key, {})
                 for layer_name in variant_names:
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
@@ -1325,7 +1377,7 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if is_mxfp_kv_quant(vllm_config, layer_spec):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1653,7 +1705,7 @@ def _can_use_glm_unified_kv_cache(
     """Gate GLM's unified-pool path while legacy specialized modes remain active."""
     if _uses_specialized_kv_allocator(vllm_config, kv_cache_config, attn_groups):
         return False
-    if is_c8_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
+    if is_mxfp_kv_quant(vllm_config) or enable_fa_quant(vllm_config):
         return False
     strides = {name: d.block_stride for d in kv_cache_config.kv_cache_tensors for name in d.layers}
     return all(
@@ -1816,13 +1868,15 @@ def _reshape_kv_cache_v2(
             if (
                 qwen4_cache_layout is None
                 and type(kv_cache_spec) is FullAttentionSpec
-                and kv_cache_spec.dtype == torch.float8_e4m3fn
-                and is_c8_mxfp_kv_quant(vllm_config)
+                and is_mxfp_kv_quant(vllm_config, kv_cache_spec)
             ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
-                    raise ValueError("C8_MXFP requires one combined raw allocation per layer.")
-                kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
+                    raise ValueError("MXFP KV cache requires one combined raw allocation per layer.")
+                cache_views = (
+                    mxfp4_cache_views_for_spec if kv_cache_spec.dtype == torch.uint8 else mxfp_cache_views_for_spec
+                )
+                kv_caches[layer_name] = cache_views(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
             if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):

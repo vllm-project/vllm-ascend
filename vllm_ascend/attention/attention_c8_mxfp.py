@@ -503,6 +503,26 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
     # required for objects that predate the class swap.
     enable_hamming_sparse: bool = False
 
+    def _begin_qfa_layer(self, attn_metadata: AscendMetadata) -> None:
+        """Share derived tensors within one forward, never across capture passes.
+
+        NPUGraph EX can dry-run the same metadata in a temporary graph for
+        static kernel compilation. That graph is discarded without replay, so
+        its lengths, schedule and C8 slot indices have no usable device data.
+        Re-entering a layer marks a new pass even when the input pointers match.
+        """
+        if getattr(attn_metadata, "flashinfer_qfa_out", None) is not None:
+            # FlashInferQFAGraphPlans owns and refreshes these fixed buffers.
+            return
+        cache = getattr(attn_metadata, "qfa_shared_metadata_cache", None)
+        if cache is None:
+            cache = self._qfa_step_cache(attn_metadata)
+        seen = cache.setdefault("_qfa_layers", set())
+        if id(self) in seen:
+            cache.clear()
+            seen = cache["_qfa_layers"] = set()
+        seen.add(id(self))
+
     def _qfa_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         cache = getattr(attn_metadata, "qfa_metadata_cache", None)
         if cache is None:
@@ -886,6 +906,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 f"{len(kv_cache) if kv_cache is not None else 0}."
             )
 
+        self._begin_qfa_layer(attn_metadata)
         wait_for_kv_layer_from_connector(layer.layer_name)
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(

@@ -71,6 +71,7 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_mask,
     set_mc2_tokens_capacity,
 )
+from vllm_ascend.attention.attention_c4_mxfp import AscendC4MXFPAttentionBackendImpl
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
     fill_mxfp_v_scale_cache,
@@ -751,8 +752,12 @@ class NPUModelRunner(GPUModelRunner):
             # supplies the calibration used to restore those pages.
             if getattr(layer, "kv_sharing_target_layer_name", None):
                 continue
+            impl = getattr(layer, "impl", None)
+            # The C4 cache writer scatters V scales into the groups it fills.
+            if isinstance(impl, AscendC4MXFPAttentionBackendImpl):
+                continue
             refresh_scale = None
-            shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
+            shared_pages = isinstance(impl, AscendC8MXFPAttentionBackendImpl)
             if shared_pages:
                 scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
             else:
