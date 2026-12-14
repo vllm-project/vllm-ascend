@@ -113,6 +113,18 @@ class AscendRMSNorm(RMSNorm):
 
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
+    def cache_residual_weight(self) -> None:
+        """Fold the Gemma offset after loading static weights. Preserve captured addresses on reload."""
+        scale = 1.0 + self.weight.detach()
+        if hasattr(self, "_residual_weight"):
+            self._residual_weight.copy_(scale)
+        else:
+            self.register_buffer("_residual_weight", scale, persistent=False)
+
+    @property
+    def residual_weight(self) -> torch.Tensor:
+        return self._residual_weight if hasattr(self, "_residual_weight") else 1.0 + self.weight
+
     def forward_oot(
         self,
         x: torch.Tensor,
@@ -121,7 +133,7 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         import torch_npu
 
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.residual_weight, self.variance_epsilon)
             return x, residual
 
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)

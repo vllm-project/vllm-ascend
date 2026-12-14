@@ -589,3 +589,25 @@ def test_dspark_profile_without_attention_skips_cpu_lengths(monkeypatch):
         is_profile=True,
     )
     assert result is sentinel
+
+
+def test_dspark_sharded_pp_projects_before_gather_and_crops_after_gather(monkeypatch):
+    from vllm_ascend.worker.v2.spec_decode.dspark import speculator
+
+    draft = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    draft.shard_dspark_aux = True
+    draft.model = Mock()
+    draft.hidden_states = torch.empty(1024, 1)
+    features = torch.arange(2048).reshape(1024, 2).bfloat16()
+    aux = list(features[:256].chunk(2, dim=1))
+    group = Mock(world_size=4)
+    monkeypatch.setattr(speculator, "get_tp_group", lambda: group)
+    draft.model.combine_sharded_hidden_states.return_value = features[:, :1]
+    draft._store_hidden_states(1024, draft.hidden_states, aux)
+    torch.testing.assert_close(draft.model.combine_sharded_hidden_states.call_args.args[0], features[:256])
+    group.all_gather.assert_not_called()
+
+    group.all_gather.return_value = features
+    draft.model.combine_hidden_states.return_value = features[:1023, :1]
+    draft._store_hidden_states(1023, draft.hidden_states, aux)
+    torch.testing.assert_close(draft.model.combine_hidden_states.call_args.args[0], features[:1023])

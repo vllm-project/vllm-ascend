@@ -41,11 +41,13 @@ from vllm.config import (
     VllmConfig,
     get_current_vllm_config,
 )
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -62,6 +64,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -96,12 +99,13 @@ from vllm.model_executor.models.utils import (
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import direct_register_custom_op, kv_cache_dtype_str_to_dtype
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
 
+from vllm_ascend import utils as ascend_utils
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -142,9 +146,18 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import _index_key_scale, _quantize_index_int8
 from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
+from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod, unquantized_gemm_fake
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
+from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, is_rl_weight_update_enabled, vllm_version_is
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    get_ascend_device_type,
+    is_rl_weight_update_enabled,
+    requires_lmhead_dp_sync,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -158,9 +171,81 @@ _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
 # token-count range; other batches stay on the plain MM + ReduceScatter path.
 _MMRS_MIN_TOKENS = 256
 _MMRS_MAX_TOKENS = 16384
+_A3_TP4_PREFILL_MAX_TOKENS = 32768
+_BF16_AGMM_MIN_LOCAL_TOKENS = 1024
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
 _AGMM_MIN_LOCAL_TOKENS = 512
+
+
+def _m3_decode_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+    # Use concrete capture sizes here, not symbolic shapes from torch.compile.
+    rows = x.shape[0] if x.ndim == 2 and x.is_contiguous() else 0
+    if weight.dtype == torch.float32:
+        if rows != 96:
+            weight = weight.contiguous()
+    elif rows not in (384, 400):
+        weight = torch_npu.npu_format_cast(weight, ascend_utils.ACL_FORMAT_FRACTAL_ND)
+    return torch.nn.functional.linear(x, weight, bias)
+
+
+direct_register_custom_op(
+    op_name="minimax_m3_decode_gemm",
+    op_func=_m3_decode_gemm,
+    fake_impl=unquantized_gemm_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+class _M3DecodeLinearMethod(AscendUnquantizedLinearMethod):
+    """Keep one weight per layer, in the layout used by the full decode batch."""
+
+    supports_weight_switch = False
+    use_decode_layout = False
+
+    @classmethod
+    def bind(cls, layer: nn.Module) -> None:
+        if type(layer.quant_method) is not AscendUnquantizedLinearMethod or layer.bias is not None:
+            return
+        layer.quant_method = cls()
+        if layer.custom_op is not None:
+            layer.custom_op.update_attrs()  # ReplicatedLinear caches its quantization method.
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        weight = layer.weight.data
+        if not weight.is_contiguous() or ascend_utils.is_internal_npu_format(weight):
+            return
+        if weight.dtype == torch.float32 and weight.shape == (128, 6144) and not hasattr(layer, "weight_fp32"):
+            layer.weight.data = weight.t().contiguous().t()
+            self.use_decode_layout = True
+        elif (
+            weight.dtype == torch.bfloat16
+            and weight.shape == (2944, 6144)
+            and not getattr(layer, "skip_weight_nz_conversion", False)
+        ):
+            layer.weight.data = torch_npu.npu_format_cast(weight, ascend_utils.ACL_FORMAT_FRACTAL_NZ)
+            self.use_decode_layout = True
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        if self.use_decode_layout:
+            return torch.ops.vllm.minimax_m3_decode_gemm(x, layer.weight, bias)
+        return super().apply(layer, x, bias)
+
+
+def _supports_bf16_agmm(proj: AscendMiniMaxM3QKVParallelLinearWithIndexer) -> bool:
+    return (
+        isinstance(proj.quant_method, UnquantizedLinearMethod)
+        and proj.weight.dtype == torch.bfloat16
+        and proj.tp_size == 4
+        and get_ascend_device_type() == AscendDeviceType.A3
+        and proj.bias is None
+        and proj.custom_op is None
+        and not proj.gather_output
+        and 256 <= proj.input_size_per_partition < 65535
+        and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
+    )
 
 
 def _resolve_layer_kv_cache_dtype(
@@ -698,6 +783,20 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             if activation is not None:
                 qkv = all_gather_matmul(activation.data, proj.weight, activation.scale, proj.weight_scale_fp32)
                 return qkv[:full_num_tokens], residual
+            # BF16 uses the loaded ND weight directly, with no quantization scales.
+            if (
+                x.shape[0] >= _BF16_AGMM_MIN_LOCAL_TOKENS
+                and full_num_tokens == x.shape[0] * 4 <= _A3_TP4_PREFILL_MAX_TOKENS
+                and proj.weight.dtype == torch.bfloat16
+                and torch_npu.get_npu_format(proj.weight) == ascend_utils.ACL_FORMAT_FRACTAL_ND
+            ):
+                group = get_tp_group()
+                backend = group.device_group._get_backend(torch.device("npu"))
+                hcom = backend.get_hccl_comm_name(group.rank_in_group)
+                qkv, _ = torch_npu.npu_all_gather_base_mm(
+                    normalized, proj.weight.t(), hcom, group.world_size, gather_output=True, comm_mode="aiv"
+                )
+                return qkv, residual
         else:
             normalized, residual = norm(x, residual)
 
@@ -725,6 +824,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
             attn_out = torch.empty_like(q)
             torch.ops.vllm.minimax_m3_sparse_forward(q, k, v, index_q, index_k, attn_out, self.layer_name)
+        if getattr(self, "use_decode_mmrs", False):
+            return torch.ops.vllm.minimax_m3_decode_o(
+                attn_out, self.layer_name, self.hidden_size, self.o_proj.custom_op.tp_size
+            )
         projected, _ = self.o_proj(attn_out)
         return projected
 
@@ -1123,6 +1226,38 @@ class MiniMaxM3Attention(nn.Module):
         return output
 
 
+def _m3_decode_o(x: torch.Tensor, layer_name: str, hidden: int, tp: int) -> torch.Tensor:
+    ctx = get_forward_context()
+    projection = ctx.no_compile_layers[layer_name].o_proj
+    metadata = ctx.attn_metadata.get(layer_name) if isinstance(ctx.attn_metadata, dict) else None
+    op = projection.custom_op
+    if (
+        metadata is not None
+        and metadata.num_prefills == 0
+        and x.ndim == 2
+        and x.dtype == torch.bfloat16
+        and x.shape[1] == 2048
+        and 320 <= x.shape[0] <= 400
+        and x.shape[0] % 8 == 0
+        and op._weight_supported(x)
+    ):
+        return op._run_fused(x)
+    return projection(x)[0]
+
+
+def _m3_decode_o_fake(x: torch.Tensor, layer_name: str, hidden: int, tp: int) -> torch.Tensor:
+    return x.new_empty(((x.shape[0] + tp - 1) // tp, hidden))
+
+
+direct_register_custom_op(
+    op_name="minimax_m3_decode_o",
+    op_func=_m3_decode_o,
+    fake_impl=_m3_decode_o_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
 class MiniMaxM3DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1203,11 +1338,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # no external ReduceScatter is needed here. Without SP the
         # O-projection keeps its plain GEMM forward.
         if self.use_sequence_parallel:
+            max_tokens = _MMRS_MAX_TOKENS
+            if self.self_attn.o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
+                # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
+                max_tokens = _A3_TP4_PREFILL_MAX_TOKENS + 1
             self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
                 self.self_attn.o_proj,
                 attention_layer_name=f"{prefix}.self_attn.attn",
                 min_tokens=_MMRS_MIN_TOKENS,
-                max_tokens=_MMRS_MAX_TOKENS,
+                max_tokens=max_tokens,
             )
 
         if self.is_layer_sparse:
@@ -1300,12 +1439,41 @@ class MiniMaxM3DecoderLayer(nn.Module):
         return hidden_states, residual
 
 
+def _use_sharded_pp(config: VllmConfig) -> bool:
+    """Keep local token rows across the eager M3 target and its DSpark consumer."""
+    parallel = config.parallel_config
+    spec = config.speculative_config
+    return (
+        parallel.use_sequence_parallel_moe
+        and spec is not None
+        and spec.method == "dspark"
+        and parallel.pipeline_parallel_size > 1
+        and parallel.tensor_parallel_size == 4
+        and parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and config.kv_transfer_config is None
+        and config.lora_config is None
+        and config.model_config.architecture == "MiniMaxM3SparseForCausalLM"
+        and config.model_config.dtype == torch.bfloat16
+        and config.model_config.enforce_eager
+        and spec.enforce_eager
+        and config.cache_config.cache_dtype in ("bfloat16", "int8")
+        and spec.kv_cache_dtype == "bfloat16"
+        and spec.draft_tensor_parallel_size in (None, parallel.tensor_parallel_size)
+        and "DSparkMiniMaxDraftModel" in (spec.draft_model_config.architectures or ())
+        and get_indexer_cp_size(config) == 1
+        and get_ascend_device_type() == AscendDeviceType.A3
+    )
+
+
 @support_torch_compile
 class MiniMaxM3Model(nn.Module, EagleModelMixin):
     fall_back_to_pt_during_load = False
     # vLLM #50514 validates and relays the model's existing PP aux payload.
     supports_aux_hidden_states_over_pp = True
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
+    pp_sharded = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1325,15 +1493,38 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = text_config.vocab_size
         self.num_hidden_layers = text_config.num_hidden_layers
+        embedding_name = f"{prefix}.embed_tokens"
         if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 text_config.vocab_size,
                 text_config.hidden_size,
                 quant_config=quant_config,
-                prefix=f"{prefix}.embed_tokens",
+                prefix=embedding_name,
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        self.dp_embedding_layer_name: str | None = None
+        parallel = vllm_config.parallel_config
+        transfer = vllm_config.kv_transfer_config
+        if (
+            isinstance(self.embed_tokens, AscendVocabParallelEmbedding)
+            and self.embed_tokens.parallel_mode is VocabParallelMode.FINE_GRAINED
+            and self.embed_tokens.weight.dtype is torch.bfloat16
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and model_config.architecture == "MiniMaxM3SparseForCausalLM"
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and vllm_config.lora_config is None
+            and parallel.data_parallel_size > 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and not parallel.enable_elastic_ep
+            and not parallel.enable_fault_tolerance
+            and requires_lmhead_dp_sync(vllm_config)
+            and (transfer is None or (transfer.is_kv_consumer and not transfer.is_kv_producer))
+        ):
+            vllm_config.compilation_config.static_forward_context[embedding_name] = self.embed_tokens
+            self.dp_embedding_layer_name = embedding_name
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             text_config.num_hidden_layers,
@@ -1348,16 +1539,48 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             prefix=f"{prefix}.layers",
         )
 
+        if (
+            parallel.use_sequence_parallel_moe
+            and transfer is None
+            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and get_indexer_cp_size(vllm_config) == 4
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and vllm_config.scheduler_config.max_num_batched_tokens in (384, 400)
+            and vllm_config.lora_config is None
+            and not is_rl_weight_update_enabled(vllm_config)
+            and isinstance(get_offloader(), NoopOffloader)
+        ):
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                attn = layer.self_attn
+                if layer.is_layer_sparse:
+                    _M3DecodeLinearMethod.bind(layer.block_sparse_moe.gate)
+                proj = attn.qkv_proj
+                if isinstance(proj, AscendMiniMaxM3QKVParallelLinearWithIndexer) and proj.custom_op is None:
+                    _M3DecodeLinearMethod.bind(proj)
+                op = attn.o_proj.custom_op
+                if isinstance(attn, MiniMaxM3SparseAttention) and isinstance(op, SequenceParallelMMReduceScatterOp):
+                    attn.use_decode_mmrs = op.enabled and op.tp_size == 4
+
+        self.pp_sharded = _use_sharded_pp(vllm_config)
         self._init_m3_agmm(vllm_config)
 
         if get_pp_group().is_last_rank:
             self.norm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
-        self.make_empty_intermediate_tensors = make_pp_empty_intermediate_tensors(
+        self._make_pp_tensors = make_pp_empty_intermediate_tensors(
             self,
             make_empty_intermediate_tensors_factory(["hidden_states", "residual"], config.hidden_size),
         )
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        # Declare every M3 intermediate, including DSpark aux slots, as SP to PPHandler.
+        if self.pp_sharded:
+            tp = get_tp_group().world_size
+            batch_size = (batch_size + tp - 1) // tp
+        return self._make_pp_tensors(batch_size, dtype, device)
 
     def _init_m3_agmm(self, config: VllmConfig) -> None:
         """Bind AGMM only to eligible packed projections on this pipeline stage."""
@@ -1370,11 +1593,14 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         ):
             return
 
-        # Each pipeline stage starts with full tokens, before the first SP shard.
-        for layer in islice(self.layers, self.start_layer + 1, self.end_layer):
+        # A stage receiving SP rows can also use AGMM in its first layer.
+        full_input = not self.pp_sharded or get_pp_group().is_first_rank
+        for layer in islice(self.layers, self.start_layer + int(full_input), self.end_layer):
             attn = layer.self_attn
             proj = attn.qkv_proj
-            if isinstance(proj, AscendMiniMaxM3QKVParallelLinearWithIndexer) and is_agmm_supported(proj):
+            if isinstance(proj, AscendMiniMaxM3QKVParallelLinearWithIndexer) and (
+                is_agmm_supported(proj) or _supports_bf16_agmm(proj)
+            ):
                 # Keep references without registering the decoder's norm on attention a second time.
                 attn.agmm_modules = (layer.input_layernorm, proj)
 
@@ -1392,12 +1618,17 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         if pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
+            elif self.dp_embedding_layer_name is not None:
+                hidden_states = torch.ops.vllm.ascend_dp_bucket_embedding(
+                    input_ids, self.embed_tokens.weight, self.dp_embedding_layer_name
+                )
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
             remote_aux_hidden_states: list[torch.Tensor] = []
             aux_hidden_states: list[torch.Tensor] = []
-            self._maybe_add_hidden_state(aux_hidden_states, 0, hidden_states, residual)
+            first = sp_shard(hidden_states) if self.pp_sharded and 0 in self.aux_hidden_state_layers else hidden_states
+            self._maybe_add_hidden_state(aux_hidden_states, 0, first, residual)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
@@ -1411,12 +1642,20 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             # Annotated in the first-rank branch above; mypy flags a redefinition.
             aux_hidden_states = []
 
-        hidden_states_are_sp = False
+        hidden_states_are_sp = self.pp_sharded and not pp_group.is_first_rank
+        if hidden_states_are_sp and vllm_version_is("0.34.0"):
+            # Legacy V2 dummy runs can supply the whole persistent buffer.
+            tp = get_tp_group().world_size
+            rows = (positions.shape[0] + tp - 1) // tp
+            hidden_states, residual = hidden_states[:rows], residual[:rows]
+            remote_aux_hidden_states = [x[:rows] for x in remote_aux_hidden_states]
         sp_forward_context = None
         original_is_padding = None
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             sp_forward_context = get_forward_context()
             original_is_padding = sp_forward_context.is_padding
+            if hidden_states_are_sp:
+                sp_forward_context.is_padding = sp_padding_mask(original_is_padding, positions)
         for idx, layer in enumerate(
             islice(self.layers, self.start_layer, self.end_layer),
             start=self.start_layer,
@@ -1435,10 +1674,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             hidden_states_are_sp = layer.use_sequence_parallel
             if hidden_states_are_sp:
                 if idx + 1 in self.aux_hidden_state_layers:
-                    # EAGLE3 consumes the residual-added full token layout.
-                    # Gather only requested snapshots, not both outputs per layer.
+                    # DSpark can project rank-local snapshots before gathering.
                     auxiliary = hidden_states + residual
-                    auxiliary = sp_all_gather(auxiliary)[: positions.shape[0]]
+                    if not self.pp_sharded:
+                        auxiliary = sp_all_gather(auxiliary)[: positions.shape[0]]
                     self._maybe_add_hidden_state(aux_hidden_states, idx + 1, auxiliary, None)
             else:
                 self._maybe_add_hidden_state(aux_hidden_states, idx + 1, hidden_states, residual)
@@ -1449,9 +1688,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             sp_forward_context.is_padding = original_is_padding
 
         if not pp_group.is_last_rank:
-            if hidden_states_are_sp:
-                # PP transport carries full-token tensors. The next stage can
-                # start a fresh SP region after receiving them.
+            if hidden_states_are_sp and not self.pp_sharded:
                 assert residual is not None
                 hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
                 residual = sp_all_gather(residual)[: positions.shape[0]]
@@ -1720,6 +1957,13 @@ class MiniMaxM3SparseForCausalLM(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         _validate_indexer_cp_config(vllm_config)
+        self._cache_residual_weights = (
+            get_indexer_cp_size(vllm_config) > 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.lora_config is None
+            and not is_rl_weight_update_enabled(vllm_config)
+            and isinstance(get_offloader(), NoopOffloader)
+        )
         self.model = MiniMaxM3Model(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         config = self.model.config
         quant_config = vllm_config.quant_config
@@ -1741,6 +1985,10 @@ class MiniMaxM3SparseForCausalLM(
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    @property
+    def dp_embedding_capture_layer(self) -> str | None:
+        return self.model.dp_embedding_layer_name
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.set_aux_hidden_state_layers(layers)
@@ -1840,6 +2088,11 @@ class MiniMaxM3SparseForCausalLM(
                 yield name, weight
 
         loaded_params = loader.load_weights(text_weights(), mapper=self.hf_to_vllm_mapper)
+        if self._cache_residual_weights:
+            for block in islice(self.model.layers, self.model.start_layer, self.model.end_layer):
+                for norm in (block.input_layernorm, block.post_attention_layernorm):
+                    if isinstance(norm, AscendGemmaRMSNorm):
+                        norm.cache_residual_weight()
         logger.warning(
             "MiniMax M3 top-level load_weights saw %d checkpoint tensors, "
             "passed %d text tensors, skipped %d multimodal tensors, "

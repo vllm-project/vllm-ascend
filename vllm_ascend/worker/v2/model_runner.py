@@ -967,6 +967,15 @@ class NPUModelRunner(GPUModelRunner):
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
+            buffers = None
+            if (
+                intermediate_tensors is not None
+                and vllm_version_is("0.34.0")
+                and getattr(getattr(self.get_model(), "model", None), "pp_sharded", False)
+            ):
+                # Legacy V2 copies full-token rows. Newer PPHandler slices SP keys itself.
+                buffers = self.intermediate_tensors
+                self.intermediate_tensors = buffers[: intermediate_tensors["hidden_states"].shape[0]]
             try:
                 output = super().execute_model(
                     scheduler_output,
@@ -980,6 +989,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if buffers is not None:
+                    self.intermediate_tensors = buffers
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1494,7 +1505,21 @@ class NPUModelRunner(GPUModelRunner):
             capacity,
             "max_num_reqs * decode_query_len",
         )
-        logits = self.model.compute_logits(hidden_states[sample_indices])
+        states = hidden_states[sample_indices]
+        if (
+            input_batch.num_draft_tokens
+            and grammar_output is None
+            and self.rejection_sampler is not None
+            and self.ascend_config.enable_dspark_tp_markov
+            and vllm_version_is("0.34.0")
+        ):
+            verify = getattr(self.speculator, "try_verify_greedy_target", None)
+            if verify is not None:
+                result = verify(self.get_model(), states, input_batch, self.rejection_sampler)
+                if result is not None:
+                    return result, result.num_sampled, result.num_rejected
+
+        logits = self.model.compute_logits(states)
         logits = logits[:num_logits]
         if not vllm_version_is("0.34.0") and self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))

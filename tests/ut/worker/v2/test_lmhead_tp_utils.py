@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, create_autospec
 
+import numpy as np
 import pytest
 import torch
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
@@ -384,3 +385,50 @@ def test_propose_uses_request_bounds(draft_mixin, dp_size, pcp_enabled, shared_r
     state = None if shared_reqs is None else SimpleNamespace(num_reqs=shared_reqs)
     assert draft.propose(batch, *([None] * 10), dp_sync_state=state) == "drafted"
     assert draft._lmhead_pad_size is None
+
+
+def test_dspark_target_greedy_active_rows():
+    check = AscendDSparkSpeculator._can_verify_greedy_target
+    batch = SimpleNamespace(
+        num_reqs=2, num_draft_tokens=4, num_tokens=6, logits_indices=torch.arange(6), idx_mapping_np=np.array([2, 0])
+    )
+
+    def field(*values):
+        return SimpleNamespace(np=np.array(values))
+
+    zero = field(0, 0, 0)
+    state = SimpleNamespace(
+        temperature=field(0.0, 1.0, 0.0),
+        min_p=zero,
+        top_p=field(1.0, 0.95, 1.0),
+        top_k=field(32, 32, 32),
+        vocab_size=32,
+    )
+    bias = SimpleNamespace(num_allowed_token_ids=zero, num_logit_bias=zero, restore_when_all_masked=zero)
+    sampler = SimpleNamespace(
+        sampling_states=state,
+        logits_processors=[bias, SimpleNamespace(use_penalty=zero.np), SimpleNamespace(num_bad_words=zero)],
+        compute_nans=False,
+        use_fp64_gumbel=False,
+        return_sampling_mask=False,
+        trace_replay_state=None,
+        thinking_budget_state=SimpleNamespace(enabled=False),
+        get_logprobs_dims=lambda idx: None,
+    )
+    rs = SimpleNamespace(
+        sampler=sampler,
+        num_speculative_steps=2,
+        enable_adaptive_verification=False,
+        use_block_verification=False,
+        watermark_key=None,
+        fly_window_size=0,
+    )
+    assert check(batch, rs)
+    batch.idx_mapping_np = np.array([1, 0])
+    assert not check(batch, rs)
+    state.top_p.np[1] = 1.0
+    assert not check(batch, rs)
+    state.temperature.np[1] = 0.0
+    assert check(batch, rs)
+    batch.num_draft_tokens -= 1
+    assert not check(batch, rs)

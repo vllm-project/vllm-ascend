@@ -140,6 +140,24 @@ def test_constructor_delegates_to_dspark_parent(constructor_model_module, confid
     assert model.has_own_lm_head is False
 
 
+def test_aux_projection_shards_only_even_tp_rows(adapter_modules, monkeypatch):
+    module = adapter_modules.model
+    model = module.MiniMaxFlashDSparkForCausalLM.__new__(module.MiniMaxFlashDSparkForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(use_aux_hidden_state=True)
+    group = Mock(world_size=4, rank_in_group=2)
+    monkeypatch.setattr(module, "get_pp_group", lambda: SimpleNamespace(world_size=4))
+    monkeypatch.setattr(module, "get_tp_group", lambda: group)
+    project = Mock(side_effect=lambda rows: rows[:, :1] + 1)
+    monkeypatch.setattr(module.AscendQwen3DSparkForCausalLM, "combine_hidden_states", project, raising=False)
+    x = torch.arange(2050).reshape(1025, 2).bfloat16()
+    group.all_gather.return_value = x[:1024, :1] + 1
+    for rows in (x[:1024], x):
+        torch.testing.assert_close(model.combine_hidden_states(rows), rows[:, :1] + 1)
+    torch.testing.assert_close(project.call_args_list[0].args[0], x[512:768])
+    torch.testing.assert_close(group.all_gather.call_args.args[0], x[512:768, :1] + 1)
+
+
 @pytest.mark.parametrize("target_vocab", [5, 7])
 def test_constructor_rejects_mismatched_vocab(constructor_model_module, target_vocab):
     module = constructor_model_module
@@ -457,3 +475,41 @@ def test_mxfp8_scale_alias_collision_is_rejected(adapter_modules, checkpoint):
     header[name.removesuffix("_inv")] = header[name]
     with pytest.raises(ValueError, match="Duplicate mapped tensor"):
         adapter_modules.weights.validate_header(header, config)
+
+
+def test_tp_markov_feedback_and_sampling_fallback(adapter_model_module, monkeypatch):
+    module = adapter_model_module
+    draft = module.MiniMaxFlashDSparkForCausalLM.__new__(module.MiniMaxFlashDSparkForCausalLM)
+    torch.nn.Module.__init__(draft)
+    group = SimpleNamespace(world_size=4, rank_in_group=1)
+    draft.lm_head = SimpleNamespace(output_gather_group=group, parallel_mode=module.VocabParallelMode.FINE_GRAINED)
+    weight = torch.zeros(8, 2)
+    weight[2:4] = torch.tensor([[0, 1], [1, 0]])
+    draft.model = SimpleNamespace(markov_head=SimpleNamespace(markov_w2=SimpleNamespace(weight=weight)))
+    draft.markov_embed = lambda ids: torch.nn.functional.one_hot(ids % 2, 2).float()
+    draft.compute_draft_logits_local = lambda x: x
+    spec = SimpleNamespace(
+        num_speculative_steps=2,
+        max_num_reqs=3,
+        sample_indices=torch.arange(2),
+        _anchor_idx=torch.tensor([0]),
+        input_buffers=SimpleNamespace(input_ids=torch.tensor([1])),
+        draft_tokens=torch.empty(1, 2, dtype=torch.long),
+        use_confidence_head=False,
+        draft_logits=None,
+        use_acceptance_estimator=False,
+    )
+    gather = Mock(side_effect=lambda x, capacity: x)
+    monkeypatch.setattr(module, "gather_lm_head_hidden_states", gather)
+    monkeypatch.setattr(module, "gather_lm_head_outputs", lambda x, mode, owner_rows: x[:owner_rows])
+    monkeypatch.setattr(module, "dspark_tp_argmax", lambda x, tp: x.argmax(1) + tp.rank_in_group * x.size(1))
+    hidden = torch.zeros(2, 2)
+    assert draft._sample_tp_markov(spec, 1, hidden)
+    assert spec.draft_tokens.tolist() == [[2, 3]]
+    assert draft._sample_tp_markov(spec, 0, hidden)
+    assert [call.kwargs["capacity"] for call in gather.call_args_list] == [6, 6]
+    spec.draft_logits = object()
+    assert not draft._sample_tp_markov(spec, 1, hidden)
+    spec.draft_logits, spec.use_acceptance_estimator = None, True
+    assert not draft._sample_tp_markov(spec, 1, hidden)
+    assert gather.call_count == 2
