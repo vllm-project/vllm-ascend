@@ -632,7 +632,11 @@ class MooncakeBackend(Backend):
         )
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(
+        cls,
+        parallel_config: ParallelConfig,
+        extra_config: dict[str, Any] | None = None,
+    ):
         set_scheduler_device(parallel_config)
         return cls(parallel_config, contribute_memory=False)
 

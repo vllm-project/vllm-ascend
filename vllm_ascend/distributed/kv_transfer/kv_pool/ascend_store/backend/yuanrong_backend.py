@@ -1,6 +1,7 @@
 import json
 import os
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
@@ -63,7 +64,7 @@ class YuanrongBackend(Backend):
         parallel_config: ParallelConfig,
         lazy_init: bool = False,
         enable_data_plane: bool = True,
-        extra_config: dict | None = None,
+        extra_config: dict[str, Any] | None = None,
     ):
         if lazy_init:
             logger.warning("YuanrongBackend does not support lazy initialization; initializing eagerly.")
@@ -114,7 +115,11 @@ class YuanrongBackend(Backend):
         torch.npu.set_device(device)
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(
+        cls,
+        parallel_config: ParallelConfig,
+        extra_config: dict | None = None,
+    ):
         return cls(parallel_config, enable_data_plane=False)
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:

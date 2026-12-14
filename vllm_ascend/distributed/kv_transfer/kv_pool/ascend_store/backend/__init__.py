@@ -35,6 +35,10 @@ backend_map: dict[str, dict[str, str]] = {
         "name": "YuanrongBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend",
     },
+    "mflashkv": {
+        "name": "MFlashKVBackend",
+        "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mflashkv_backend",
+    },
 }
 
 

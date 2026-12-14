@@ -1,0 +1,9 @@
+pr: 25951
+entries:
+  - category: feature
+    text: >-
+      Users on 950DT&950PR products can now select `backend="mflashkv"` in
+      `AscendStoreConnector` for zero-DRAM single-SSD and multi-SSD (1..8 drives)
+      NVMe-to-HBM prefix caching by passing `mflashkv_config_file` (or inline
+      `mflashkv_config`) in `kv_connector_extra_config` after installing the
+      optional `mflashkv_ascend` package.

@@ -377,7 +377,11 @@ class MemcacheBackend(Backend):
         return store
 
     @classmethod
-    def create_scheduler_client(cls, parallel_config: ParallelConfig):
+    def create_scheduler_client(
+        cls,
+        parallel_config: ParallelConfig,
+        extra_config: dict[str, Any] | None = None,
+    ):
         return cls(
             parallel_config,
             device_id=get_scheduler_device_id(parallel_config),
