@@ -256,3 +256,30 @@ def test_qwen4_moe_ple_limits(engram_config):
     config.engram_config = EngramConfig(cpu_offload=True)
     with pytest.raises(ValueError, match="non-empty n-gram"):
         config.engram_config.verify_model_config(config.model_config)
+
+
+def test_bigtensorloader_matches_default_loader_engram_auto_infer(engram_config):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend.models.config import _validate_engram_config
+
+    engram_config.engram_config = None
+    engram_config.load_config.load_format = "bigtensorloader"
+    VllmConfig._resolve_and_verify_engram_config(engram_config)
+    _validate_engram_config(engram_config)
+    # The loader stays neutral: an unconfigured run auto-infers the same
+    # host-offload engram config as the default loader.
+    assert type(engram_config.engram_config) is EngramConfig
+    assert engram_config.engram_config.cpu_offload
+
+
+def test_bigtensorloader_retains_explicit_engram_config(engram_config):
+    from vllm.config import VllmConfig
+
+    from vllm_ascend.models.config import _validate_engram_config
+
+    explicit_config = engram_config.engram_config
+    engram_config.load_config.load_format = "bigtensorloader"
+    VllmConfig._resolve_and_verify_engram_config(engram_config)
+    _validate_engram_config(engram_config)
+    assert engram_config.engram_config is explicit_config

@@ -189,8 +189,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
         raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
-    if load_format not in ("auto", "safetensors", "rfork", "dummy"):
-        raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
+    if load_format not in ("auto", "safetensors", "rfork", "bigtensorloader", "dummy"):
+        raise ValueError(
+            "Ascend Engram requires indexed safetensors (auto/safetensors/rfork), bigtensorloader, or dummy weights."
+        )
 
 
 def _get_deepseek_v4_variant(model_config: ModelConfig) -> str | None:
