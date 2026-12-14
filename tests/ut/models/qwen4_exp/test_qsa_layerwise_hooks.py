@@ -30,6 +30,16 @@ def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, 
         monkeypatch.setattr(ops, "prepare_qsa_lengths", prepare, raising=False)
     else:
         monkeypatch.delattr(ops, "prepare_qsa_lengths", raising=False)
+
+    # Dispatch checks device.type, while torch.empty/full use the string for allocation.
+    class _NpuDevice(str):
+        type = "npu"
+
+    class _NpuLengths(torch.Tensor):
+        @property
+        def device(self):
+            return _NpuDevice("cpu")
+
     layer = SimpleNamespace(
         indexer=SimpleNamespace(
             compressed_key_cache=SimpleNamespace(prefix="compressed"),
@@ -45,7 +55,7 @@ def test_step_lengths_optional_kernel_preserves_persistent_buffers(monkeypatch, 
         )
     )
     compressed = SimpleNamespace(
-        seq_lens=torch.tensor([0, 5, 11], dtype=torch.int32),
+        seq_lens=torch.tensor([0, 5, 11], dtype=torch.int32).as_subclass(_NpuLengths),
         query_start_loc=torch.tensor([0, 1, 3, 8], dtype=torch.int32),
     )
     metadata = {"main": SimpleNamespace(), "compressed": compressed}
