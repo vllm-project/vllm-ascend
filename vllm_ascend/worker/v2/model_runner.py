@@ -1459,22 +1459,6 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
-    def prepare_dummy_attn(
-        self, input_batch: AscendInputBatch, valid_state_slots: bool = False
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
-        return block_tables, self._maybe_extend_slot_mappings(input_batch, slot_mappings)
-
-    def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        num_tokens_padded = input_batch.num_tokens_after_padding
-        if num_tokens_padded > input_batch.num_tokens:
-            pcp_size = self.pcp_manager.pcp_world_size if self.pcp_manager is not None else 1
-            if slot_mappings.shape[-1] < num_tokens_padded * pcp_size:
-                # Extend the view through the provider that owns its persistent buffer.
-                provider = self.pcp_manager or self.block_tables
-                return provider.get_dummy_slot_mappings(num_tokens_padded)
-        return slot_mappings
-
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
         ``max_num_reqs * decode_query_len``); drift desyncs and hangs."""

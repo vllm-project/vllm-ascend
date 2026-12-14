@@ -1,6 +1,6 @@
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -347,27 +347,31 @@ def test_context_dummy_keeps_capture_and_tail_layouts(buffers, runner, num_token
     assert buffers.dummy_batch_shape is None
 
 
-def test_dummy_slot_mapping_uses_padded_persistent_buffer(buffers, runner):
-    slots = torch.full((1, 32), 99, dtype=torch.int64)
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Padded dummy slot mappings require pinned vLLM main")
+@pytest.mark.parametrize("pcp_size", [1, 2, 4])
+def test_dummy_slot_mapping_uses_padded_persistent_buffer(runner, pcp_size):
+    slots = torch.full((1, 32 * pcp_size), 99, dtype=torch.int64)
 
     def get_slots(num_tokens):
         slots.fill_(-1)
-        return slots[:, :num_tokens]
+        return slots[:, : num_tokens * pcp_size]
 
-    runner.block_tables = SimpleNamespace(
-        slot_mappings=slots,
+    provider = SimpleNamespace(
         get_dummy_block_tables=Mock(return_value=()),
         get_dummy_slot_mappings=Mock(side_effect=get_slots),
     )
+    if pcp_size == 1:
+        runner.block_tables = provider
+    else:
+        runner.pcp_manager = provider
     batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_tokens=2, num_tokens_after_padding=16)
     block_tables, actual_slots = runner.prepare_dummy_attn(batch)
     assert block_tables == ()
-    assert actual_slots.shape == (1, 16)
+    assert actual_slots.shape == (1, 16 * pcp_size)
     assert actual_slots.data_ptr() == slots.data_ptr()
     assert torch.all(actual_slots == -1)
-    runner.block_tables.get_dummy_block_tables.assert_called_once_with(1 if vllm_version_is("0.34.0") else 2)
-    expected_slot_calls = [call(2), call(16)] if vllm_version_is("0.34.0") else [call(16)]
-    assert runner.block_tables.get_dummy_slot_mappings.call_args_list == expected_slot_calls
+    provider.get_dummy_block_tables.assert_called_once_with(2)
+    provider.get_dummy_slot_mappings.assert_called_once_with(16)
 
 
 @pytest.mark.parametrize("state_type", [AscendModelState, AscendMambaHybridModelState])
