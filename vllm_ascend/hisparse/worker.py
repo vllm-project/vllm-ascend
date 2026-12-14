@@ -50,10 +50,16 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         )
 
     def _init_dma(self):
+        from vllm_ascend.hisparse.page_restore import PageRestore
+
         super()._init_dma()
         initialize_worker_dma(self)
+        self._page_restore = PageRestore.bind(self)
 
     def _restore_pages(self, transfers):
+        owner = getattr(self, "_page_restore", None)
+        if owner is not None and owner.try_restore(self, transfers):
+            return
         mapping = None
         if self.shared_host_region is not None and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration

@@ -55,7 +55,7 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, stage_restores: bool = False) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -64,11 +64,24 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    buffers = None
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
             continue
         runtime = cache.runtime
+        # Older Core workers only expose resident_caches and cannot use this path.
+        if stage_restores and hasattr(runtime, "device_group_index"):
+            from .c8 import C8_ROW_BYTES
+            from .page_restore import allocate_staging
+
+            if runtime.row_width * runtime.kv_dtype.itemsize == C8_ROW_BYTES:
+                if buffers is None:
+                    buffers = current_workspace_manager().get_persistent_resource(
+                        ("ascend_hisparse_restore", runtime.device),
+                        lambda device=runtime.device: allocate_staging(device),
+                    )
+                runtime._ascend_restore_buffers = buffers
         group = runtime.index_group
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:

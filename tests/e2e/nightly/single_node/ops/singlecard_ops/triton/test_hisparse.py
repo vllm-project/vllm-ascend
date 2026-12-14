@@ -278,3 +278,31 @@ def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, capture)
             check(graph.replay)
     else:
         check(forward)
+
+
+def test_fragmented_restore_multiple_groups_and_page_gaps():
+    from types import SimpleNamespace as NS
+
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+    from vllm_ascend.hisparse.page_restore import PageRestore, allocate_staging
+
+    AscendHiSparseBackend().check_available()
+    n = 1030
+    host = torch.empty((n + 80, 128, 656), dtype=torch.uint8, pin_memory=True)
+    host.random_(0, 256)
+    device = torch.full((3, n, 129, 656), 165, dtype=torch.uint8, device="npu")
+    layers = [(host.flatten(0, 1), device[i, :, :128], i % 2) for i in range(3)]
+    owner = PageRestore(allocate_staging(device.device), layers)
+    done = torch.Event()
+    worker = NS(
+        backend=NS(is_current_stream_capturing=lambda: False),
+        _record_transfer_completion=lambda transfers, stream: done.record(stream),
+    )
+    transfers = [NS(host_block_id=i + i // 16, device_block_ids=(n - i - 1, i)) for i in range(n - 1, -1, -1)]
+    assert owner.try_restore(worker, transfers)
+    done.synchronize()
+    expected = host[[i + i // 16 for i in range(n)]]
+    for i in range(3):
+        actual = device[i].cpu()
+        assert torch.equal(actual[:, :128], expected if i % 2 else expected.flip(0))
+        assert (actual[:, 128] == 165).all()

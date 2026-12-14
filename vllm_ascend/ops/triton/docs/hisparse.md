@@ -239,3 +239,18 @@ runtime.cache_ops.hisparse_gather_compact(
     miss_counts,
 )
 ```
+
+### Staged C8 page restores
+
+On Ascend 950 with MemFabric P/D, the TP leader can stage restores of at
+least 64 distinct Host pages before scattering to the Resident cache. Each
+128-token page holds 656 bytes per token. Two buffers of 1,024 pages reserve
+164 MiB in total during memory profiling on the eligible rank. This may reduce
+the available device KV capacity. The path requires the current Core worker
+interface. The 0.34.0 compatibility path and followers with metadata-only
+Host views continue to use the existing restore implementation.
+
+The planner sorts Host pages and their destination groups together. Each
+chunk submits runs in groups of at most 16. The scatter stream waits for
+all parts of a chunk and records when its buffer can be reused. The current
+stream waits for the last scatter before recording transfer completion.
