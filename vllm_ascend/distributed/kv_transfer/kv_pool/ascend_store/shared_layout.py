@@ -498,6 +498,19 @@ class SharedPoolLayout:
     def partial_digest(digest: str, valid_tokens: int) -> str:
         return f"partial_{valid_tokens}_{digest}"
 
+    def has_partial_content(self, start: int, valid_tokens: int) -> bool:
+        """Whether a tail contains a complete persistent row in any component."""
+        if self.state or not 0 < valid_tokens < self.chunk_size:
+            raise ValueError("Partial objects require an incomplete attention chunk")
+        if start < 0 or start % self.chunk_size:
+            raise ValueError("Invalid partial object boundary")
+        offset = start % self.block_size
+        return any(
+            int((offset + valid_tokens) // component.tokens_per_state) > int(offset // component.tokens_per_state)
+            for parts in self.component_views.values()
+            for component, _ in parts
+        )
+
     def partial_objects(self, start: int, block_id: int, digest: str, valid_tokens: int) -> tuple[PoolObject, ...]:
         """PD-only compact tail, preserving the full object's component order.
 
@@ -509,6 +522,8 @@ class SharedPoolLayout:
             raise ValueError("Partial objects require an incomplete attention chunk")
         if not 0 <= block_id < self.num_blocks or start < 0 or start % self.chunk_size:
             raise ValueError("Invalid partial object boundary")
+        if not self.has_partial_content(start, valid_tokens):
+            return ()
         result = []
         for shard_index, shard in enumerate(self.local_shards):
             ranges, cursor = [], 0

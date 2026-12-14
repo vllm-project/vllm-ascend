@@ -14,14 +14,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
     shared_draft_names,
     target_group_specs,
 )
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import PoolPDRequest
+from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 
 from .test_shared_io import MemoryBackend
 from .test_shared_layout import attention, copy_modes
 
 
-@pytest.mark.parametrize("valid", [1, 3, 4, 5, 7, 8])
+@pytest.mark.parametrize("valid", [1, 2, 3, 4, 5, 7, 8])
 @pytest.mark.parametrize("layerwise", [False, True])
-def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise):
+@pytest.mark.parametrize("compressed_only", [False, True])
+def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise, compressed_only):
     """Logical pages contain two kernel pages and mixed compression ratios.
 
     A partial compressed row is NOT a prefix value: its live values reside
@@ -29,9 +32,10 @@ def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise):
     """
     backend = MemoryBackend()
     bound = []
+    components = (("indexer", 4),) if compressed_only else (("main", 1), ("indexer", 4))
     for source in (True, False):
         specs, caches = {}, {}
-        for name, ratio in (("main", 1), ("indexer", 4)):
+        for name, ratio in components:
             rows, width = 4 // ratio, 3
             backing = torch.full((6, rows * width + 5), -7.0)
             value = backing.as_strided((6, rows, 1, width), (rows * width + 5, width, width, 1))
@@ -61,10 +65,32 @@ def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise):
             if valid == 8
             else layout.partial_objects(0, 1 if source else 2, "prefix", valid)
         )
-        assert plans[0].size == (valid + valid // 4) * 3 * 4
-        copy_modes(MemcacheStoreLayoutIO(backend), plans, source, layerwise if source else False)
+        expected_size = sum(valid // ratio for _, ratio in components) * 3 * 4
+        if expected_size:
+            assert len(plans) == 1 and plans[0].size == expected_size
+        else:
+            assert plans == ()
+        if valid < 8:
+            # Pin/unpin enumeration must agree with the actual payload plan.
+            assert layout.has_partial_content(0, valid) == bool(plans)
+            common = SimpleNamespace(
+                io=MemcacheStoreLayoutIO(backend),
+                prefix_layouts=lambda layout=layout: [(0, layout, False)],
+                request_state_layouts=lambda: (),
+            )
+            worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_size=1))
+            worker.handoff_store_tp = 1
+            request = PoolPDRequest("tail", valid + 1, "prefix", [[1 if source else 2]], [], cache_tokens=valid)
+            assert worker._plans(request, tail_only=True, writing=source) == plans
+            assert set(worker._plans(request, tail_only=True, writing=source, keys_only=True)) == {
+                plan.key for plan in plans
+            }
+        if not source and valid < 8:
+            worker._restore(request)
+        else:
+            copy_modes(MemcacheStoreLayoutIO(backend), plans, source, layerwise if source else False)
         bound.append(caches)
-    for name, ratio in (("main", 1), ("indexer", 4)):
+    for name, ratio in components:
         expected = bound[0][name][0][2:4].reshape(-1, 3)
         actual = bound[1][name][0][4:6].reshape(-1, 3)
         rows = valid // ratio

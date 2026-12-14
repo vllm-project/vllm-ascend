@@ -35,6 +35,7 @@ def test_each_consumer_releases_its_logical_share_including_local_hits(consumer_
             state=False,
             chunk_size=4,
             hash_block_size=2,
+            has_partial_content=lambda start, remainder: True,
             object_keys=lambda digest: tuple(f"{shard}@{digest}" for shard in owned),
             partial_digest=lambda digest, count: f"partial_{count}_{digest}",
         )
