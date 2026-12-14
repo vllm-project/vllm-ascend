@@ -10,6 +10,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
 def _scheduler(capacity):
     scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
     scheduler.block_size = [128, 128]
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=128)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
     scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(capacity) if capacity else None
     return scheduler
 
