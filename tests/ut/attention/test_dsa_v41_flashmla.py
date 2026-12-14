@@ -117,6 +117,7 @@ def test_native_draft_decode_write_uses_published_rows(published):
     assert len(calls) == 1
     cache, slots, values, norm, positions, rope_table = calls[0]
     assert cache is attn.dsa_attn.swa_cache_layer.kv_cache
+    assert write_slots is not None and decode_rows is not None
     assert slots.data_ptr() == write_slots.data_ptr()
     assert positions.data_ptr() == decode_rows[1].data_ptr()
     assert values is latent
