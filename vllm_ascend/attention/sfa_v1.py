@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
 from typing import Any, ClassVar, TypeVar
@@ -184,10 +184,10 @@ def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_l
 def generate_fp4_cmp_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length):
     """CMP-only plan for the packed FP4 NoPE operator (no ori_kv)."""
     return _cann_ops_transformer().mixed_quant_sparse_flash_mla_metadata(
-        num_heads,
-        1,
-        head_dim,
-        1,
+        num_heads_q=num_heads,
+        num_heads_kv=1,
+        head_dim=head_dim,
+        quant_mode=1,
         cu_seqlens_q=cu_seqlens_q,
         seqused_cmp_kv=metadata.seq_lens,
         cmp_topk_length=topk_length,
@@ -683,6 +683,11 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.hisparse.binding import customize_hisparse_source_spec
 
             return customize_hisparse_source_spec(spec)
+        if spec.cache_dtype_str == "fp4":
+            kv_lora_rank = getattr(spec, "kv_lora_rank", None)
+            row_bytes = get_sfa_fp4_packed_head_dim(kv_lora_rank if kv_lora_rank is not None else spec.head_size)
+            if spec.state_content_bytes != row_bytes and spec.head_size != row_bytes:
+                return replace(spec, state_content_bytes=row_bytes)
         return spec
 
     @staticmethod

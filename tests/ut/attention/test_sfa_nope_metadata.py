@@ -786,8 +786,8 @@ def _fp4_plan_namespace(plan=None):
     return SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
 
 
-def test_fp4_plan_pins_the_cmp_only_positional_contract(monkeypatch):
-    """``quant_mode`` is the fourth positional argument and stays 1 here.
+def test_fp4_plan_pins_the_cmp_only_operator_arguments(monkeypatch):
+    """``quant_mode`` is named and stays 1 here.
 
     The metadata op only derives tiling: mode 1 and mode 4 build the same
     buffer, so the plan is kept on the mode-1 form while the compute operator
@@ -805,8 +805,12 @@ def test_fp4_plan_pins_the_cmp_only_positional_contract(monkeypatch):
 
     sparse_mla.generate_fp4_cmp_plan(metadata, 2, 512, 7, metadata.query_start_loc, topk_length)
 
-    assert seen["args"] == (2, 1, 512, 1), "num_heads_q, num_heads_kv, head_dim, quant_mode"
+    assert seen["args"] == ()
     kwargs = seen["kwargs"]
+    assert kwargs["num_heads_q"] == 2
+    assert kwargs["num_heads_kv"] == 1
+    assert kwargs["head_dim"] == 512
+    assert kwargs["quant_mode"] == 1
     assert kwargs["has_ori_kv"] is False
     assert kwargs["has_cmp_kv"] is True
     assert kwargs["cmp_ratio"] == 1
