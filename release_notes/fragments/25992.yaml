@@ -1,0 +1,5 @@
+pr: 25992
+entries:
+  - category: performance
+    text: >-
+      Reduced metadata processing overhead for DFlash decoding with aligned RecoverSSM prefix caching and full graph replay across multiple GDN groups.
