@@ -67,13 +67,29 @@ class EngramOffloadConfig:
         return self
 
 
-def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
 
         vllm_config = get_current_vllm_config_or_none() or _INIT_VLLM_CONFIG
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(kernel_config, "moe_backend", None) == "deep_gemm_mega_moe"
+    return getattr(kernel_config, "moe_backend", None)
+
+
+def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    if moe_backend != "deep_gemm_mega_moe_opt":
+        return False
+    from vllm.platforms import current_platform
+
+    get_moe_backends = getattr(current_platform, "get_moe_backends", None)
+    return callable(get_moe_backends) and moe_backend in get_moe_backends()
+
+
+def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    return _get_requested_moe_backend(vllm_config) == "deep_gemm_mega_moe" or is_optimized_deepgemm_mega_moe_requested(
+        vllm_config
+    )
 
 
 def is_mega_moe_supported() -> bool:
@@ -823,7 +839,6 @@ class AscendConfig:
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
-    enable_optimized_deep_gemm: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
@@ -1092,9 +1107,6 @@ class AscendConfig:
                 "Graph-only fine-grained TP requires recompute_scheduler_enable=true "
                 "to keep decode-node steps decode-shaped."
             )
-
-        if self.enable_optimized_deep_gemm and not is_deepgemm_mega_moe_requested(vc):
-            raise ValueError("enable_optimized_deep_gemm requires kernel_config.moe_backend=deep_gemm_mega_moe")
 
         # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
         assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"

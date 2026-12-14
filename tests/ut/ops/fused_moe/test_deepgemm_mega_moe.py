@@ -44,7 +44,7 @@ def context(backend_module):
         lora_config=None,
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
         kv_transfer_config=None,
-        enable_optimized_deep_gemm=False,
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
     )
     group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
     backend.get_current_vllm_config = lambda: config
@@ -257,7 +257,7 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
 @pytest.mark.parametrize(("ep_size", "kv_role"), [(8, None), (64, "kv_consumer")])
 def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context, ep_size, kv_role):
     backend, config, group, original = context
-    config.enable_optimized_deep_gemm = True
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe_opt"
     config.kv_transfer_config = SimpleNamespace(kv_role=kv_role) if kv_role is not None else None
     group.world_size = ep_size
     item = layer(ep_size=ep_size)
@@ -301,6 +301,28 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
     assert fp4.data_ptr() == adapter.buffer.x_A4.data_ptr()
     assert fp4_scale.shape == (2, adapter.hidden // 64)
     assert adapter.mega_gate is original.bf16_mega_gate
+
+
+def test_npu_platform_registers_optimized_deepgemm_moe_backend():
+    from vllm_ascend.ascend_config import (
+        is_deepgemm_mega_moe_requested,
+        is_optimized_deepgemm_mega_moe_requested,
+    )
+    from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+    from vllm_ascend.platform import NPUPlatform
+
+    backends = NPUPlatform.get_moe_backends()
+    assert backends[DEEPGEMM_MEGA_MOE_OPT_BACKEND] is DeepGemmExperts
+
+    opt_cfg: Any = SimpleNamespace(kernel_config=SimpleNamespace(moe_backend=DEEPGEMM_MEGA_MOE_OPT_BACKEND))
+    std_cfg: Any = SimpleNamespace(kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"))
+    auto_cfg: Any = SimpleNamespace(kernel_config=SimpleNamespace(moe_backend="auto"))
+    assert is_optimized_deepgemm_mega_moe_requested(opt_cfg) is True
+    assert is_deepgemm_mega_moe_requested(opt_cfg) is True
+    assert is_optimized_deepgemm_mega_moe_requested(std_cfg) is False
+    assert is_deepgemm_mega_moe_requested(std_cfg) is True
+    assert is_optimized_deepgemm_mega_moe_requested(auto_cfg) is False
+    assert is_deepgemm_mega_moe_requested(auto_cfg) is False
 
 
 @pytest.mark.parametrize("previous_dry_run", [False, True])

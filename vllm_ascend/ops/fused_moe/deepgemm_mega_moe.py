@@ -16,10 +16,11 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
+DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 # The pinned kernel keeps its 32-block launch grid on both device variants.
 _SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
@@ -137,7 +138,7 @@ class DeepGemmExperts:
         decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
         self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
         deep_gemm = load_deepgemm()
-        self.use_activation_4bit = get_ascend_config().enable_optimized_deep_gemm
+        self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
         moe_runtime = deep_gemm
         if self.use_activation_4bit:
             try:
@@ -145,7 +146,9 @@ class DeepGemmExperts:
             except ModuleNotFoundError as exc:
                 if exc.name != "deep_gemm_pod":
                     raise
-                raise RuntimeError("enable_optimized_deep_gemm requires a compatible deep_gemm_pod wheel") from exc
+                raise RuntimeError(
+                    f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} requires a compatible deep_gemm_pod wheel"
+                ) from exc
             moe_runtime = deep_gemm_pod
         self.kernel = moe_runtime.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate
