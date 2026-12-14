@@ -76,6 +76,12 @@ def _make_workload(pool: list[int], options: dict) -> dict[str, list[list[int]]]
         sizes[name] = value
     input_tokens = sizes["input_tokens"]
     suffix_tokens = input_tokens - sizes["prefix_tokens"]
+    # Leave one token after the checkpoint for logits on Prefill, plus
+    # the token handed to Decode when the connector truncates the prompt.
+    truncate = options.get("prefill_truncates_last_token", False)
+    assert type(truncate) is bool, "prefill_truncates_last_token must be a boolean"
+    primer_suffix = 2 if truncate else 1
+    assert suffix_tokens >= primer_suffix, f"APC primer requires at least {primer_suffix} suffix tokens"
     concurrency = sizes["concurrency"]
     count = sizes["request_count"]
     assert sizes["output_tokens"] >= 2, "APC performance needs at least two output tokens for TPOT"
@@ -101,9 +107,7 @@ def _make_workload(pool: list[int], options: dict) -> dict[str, list[list[int]]]
     return {
         "prewarm": [span(i, input_tokens) for i in range(concurrency)],
         "cold": [span(cold_start + i, input_tokens) for i in range(count)],
-        # Stop at the shared prefix checkpoint when the engine only retains
-        # the latest recurrent checkpoint for a completed request.
-        "prime": [hot[0][: sizes["prefix_tokens"] + 1]],
+        "prime": [hot[0][: sizes["prefix_tokens"] + primer_suffix]],
         "hot": hot[1:],
     }
 
