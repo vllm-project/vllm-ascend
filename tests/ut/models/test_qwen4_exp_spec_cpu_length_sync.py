@@ -25,6 +25,7 @@ def runner():
         raise
 
     group = NS(
+        layer_names=["target.qsa"],
         backend=AscendQSABackend,
         get_metadata_builder=lambda _: object.__new__(AscendQSAMetadataBuilder),
     )
@@ -190,6 +191,7 @@ def test_dflash2_requires_device_length_draft_and_supported_target(runner, dflas
     builder = dflash_backend.get_builder_cls()
     updates_in_graph = builder.supports_draft_decode_metadata_update
     group = NS(
+        layer_names=["draft.attn"],
         backend=dflash_backend,
         get_metadata_builder=lambda _: object.__new__(builder),
     )
@@ -197,10 +199,23 @@ def test_dflash2_requires_device_length_draft_and_supported_target(runner, dflas
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
     runner.speculator = object.__new__(AscendDFlash2Speculator)
     runner.speculator.attn_groups = [[group]]
+    runner.speculator.draft_attn_layer_names = {"draft.attn"}
     runner.speculator.supports_decode_metadata_update = updates_in_graph
     runner.vllm_config = NS(kv_transfer_config=None)
     runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is True
+
+    # The runner can have its own group for the same draft layers.
+    runner_group = NS(**vars(group))
+    runner.attn_groups[-1] = [runner_group]
+    assert policy.can_skip_qwen_cpu_length_sync(runner)
+    for names in (["target.attn"], ["draft.attn", "target.attn"], []):
+        runner_group.layer_names = names
+        assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner_group.layer_names = ["draft.attn"]
+    runner_group.get_metadata_builder = lambda _: object()
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    runner.attn_groups[-1] = [group]
 
     runner.vllm_config.kv_transfer_config = object()
     assert not policy.can_skip_qwen_cpu_length_sync(runner)

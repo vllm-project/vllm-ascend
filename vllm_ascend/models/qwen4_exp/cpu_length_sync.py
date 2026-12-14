@@ -89,22 +89,19 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendGDNFusedAttentionBackend: (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder),
             PleShortConvAttentionBackend: (PleShortConvAttentionMetadataBuilder,),
         }
-        target_pairs = tuple(
-            (group.backend, type(group.get_metadata_builder(0)))
-            for cache_groups in runner.attn_groups
-            for group in cache_groups
-        )
-        draft_pairs = tuple(
-            (group.backend, type(group.get_metadata_builder(0)))
-            for cache_groups in runner.speculator.attn_groups
-            for group in cache_groups
-        )
+        draft_groups = [group for groups in runner.speculator.attn_groups for group in groups]
+        if not draft_groups:
+            return False
+
+        draft_layer_names: set[str] = set()
+        draft_builders = allowed_builders
         if type(runner.speculator) is AscendMTPSpeculator:
-            draft_supported = (
-                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+            if not (
+                any(group.backend is AscendQSABackend for group in draft_groups)
                 and runner.speculator.attn_architecture == "QSA"
                 and runner.speculator.attn_backend is AscendQSABackend
-            )
+            ):
+                return False
         else:
             from vllm_ascend.attention import fa_v1
             from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -125,14 +122,26 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             )
             if flash is None:
                 return False
-            # The runner inventory also includes the draft groups.
-            allowed_builders[flash.AscendFlashAttentionBackend] = (flash.AscendFlashAttentionMetadataBuilder,)
-            draft_supported = all(backend is flash.AscendFlashAttentionBackend for backend, _ in draft_pairs)
+            draft_layer_names = runner.speculator.draft_attn_layer_names
+            if not draft_layer_names:
+                return False
+            draft_builders = {flash.AscendFlashAttentionBackend: (flash.AscendFlashAttentionMetadataBuilder,)}
+
+        # The runner also owns builders for draft layers. Only pure draft
+        # groups can use the DFlash2 allowlist, even if the backend matches.
+        has_target_qsa = False
+        for groups in runner.attn_groups:
+            for group in groups:
+                if draft_layer_names and group.layer_names and draft_layer_names.issuperset(group.layer_names):
+                    draft_groups.append(group)
+                    continue
+                if type(group.get_metadata_builder(0)) not in allowed_builders.get(group.backend, ()):
+                    return False
+                has_target_qsa |= group.backend is AscendQSABackend
+
         return (
-            draft_supported
-            and bool(draft_pairs)
-            and all(builder in allowed_builders.get(backend, ()) for backend, builder in (*target_pairs, *draft_pairs))
-            and any(backend is AscendQSABackend for backend, _ in target_pairs)
+            has_target_qsa
+            and all(type(g.get_metadata_builder(0)) in draft_builders.get(g.backend, ()) for g in draft_groups)
             and AscendQSABackend.get_impl_cls() is AscendQSAImpl
         )
     except Exception:
