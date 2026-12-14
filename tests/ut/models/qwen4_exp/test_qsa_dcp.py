@@ -53,6 +53,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
         out[:, 0].copy_(keys[view.block_table.item(), 0, 0, 0])
 
     monkeypatch.setattr(qsa_dcp, "all_gather_async", gather)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
     monkeypatch.setattr(qsa, "qsa_select_paged_tokens_lightning_v2", select)
     monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda *_: None)
     monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
@@ -66,7 +67,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
                 rows = slice(i, i + 1)
                 view = SimpleNamespace(block_table=torch.tensor([[i - start]]), query_start_loc=torch.arange(2))
                 if i == 1 and second_prefill:
-                    view.qsa_request_plan = object()
+                    view.qsa_request_plan = SimpleNamespace(covered_rows=1)
                 views.append((rows, rows, view))
             result.append(qsa_dcp.QSAGatherBatch(torch.arange(start, end), views, page, 2, end))
             start = end
@@ -92,13 +93,13 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
         max_query_len=1,
         slot_mapping=torch.arange(local_reqs),
     )
-    indexer.project_qk = lambda hidden, pos: (hidden, hidden)
-    indexer._update_and_compress = lambda *_: None
+    indexer._update_and_compress = lambda *_, pcp_payload: None
     attn_metadata = {"main": main_meta, "raw": side, "compressed": compressed_meta}
     monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=attn_metadata))
 
     def attention(query, key, value, compact, table, requests, positions, lengths, output, *plan, **kwargs):
         i = int(positions.item())
+        assert torch.all(output == 99)
         assert bool(plan) == (i == 1 and second_prefill and not indexer.skip_topk)
         if not plan:
             assert (kwargs["query_start_loc"] is None) == indexer.skip_topk
@@ -109,7 +110,7 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
     monkeypatch.setattr(qsa, "qsa_gbsa_attention", attention)
     out = torch.full((3, indexer.output_width), 99, dtype=torch.int32)
     impl = qsa.AscendQSAImpl(1, 1, 1.0, 1, "auto")
-    impl.do_kv_cache_update = lambda *_: None
+    impl.do_kv_cache_update = lambda *_: events.append("store")
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name = "main"
@@ -118,17 +119,20 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_re
     layer.indexer = indexer
     layer.impl = impl
     query = torch.zeros(local_reqs, 1, 1)
-    layer._run_qsa(query, side.logical_positions, query, query, query, query.clone())
-    assert events == expected.split()
+    args = (query, side.logical_positions, query, query, query, torch.full_like(query, 99))
+    # A merged projection no longer has a separate index_qk_proj.
+    layer._run_qsa(*args, projected_index_query=query, projected_index_key=query)
+    assert events == ["store", *expected.split()]
     assert out[:local_reqs, 0].tolist() == [0, page][:local_reqs]
     assert (out[:local_reqs, 1:] == -1).all()
     if second_prefill and index_ends == (2,):
+        indexer.project_qk = lambda hidden, pos: (hidden, hidden)
         fresh, _ = indexer(query, side.logical_positions, attn=layer)
         torch.testing.assert_close(fresh, out[:local_reqs])
         events.clear()
         indexer.skip_topk = True
-        layer._run_qsa(query, side.logical_positions, query, query, query, query.clone())
-        assert events == ["sync", "attn", "sync", "attn"]
+        layer._run_qsa(*args)
+        assert events == ["store", "sync", "attn", "sync", "attn"]
 
 
 def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, heads=1):
