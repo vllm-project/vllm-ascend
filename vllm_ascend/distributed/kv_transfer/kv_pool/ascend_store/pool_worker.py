@@ -61,11 +61,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
     plan_hisparse_store_views,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    KeyHeadMode,
     KVCacheStoreBatch,
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
-    KeyHeadMode,
     dcp_write_layout,
     group_lookup_key_coordinates,
     key_head_or_tp_rank,
@@ -1272,9 +1272,7 @@ class BaseKVPoolWorker(ABC):
         if self.tp_mismatch:
             # TP-mismatch peers publish with a different TP layout; keep the
             # cross-product expansion over the effective TP size.
-            rank_pairs = [
-                (head, dcp) for dcp in range(self.dcp_size) for head in range(self.effective_tp_size)
-            ]
+            rank_pairs = [(head, dcp) for dcp in range(self.dcp_size) for head in range(self.effective_tp_size)]
         else:
             # Query exactly the coordinates the write side can produce (the
             # same mapping): a head x dcp cross product invents phantom keys
