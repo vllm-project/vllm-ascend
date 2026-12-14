@@ -716,7 +716,7 @@ presets:
     source:
       label: GLM-5.3-Flash §5.3 · A3
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#glm53-flash-5-3-a3
-      revision: *tutorial_revision
+      revision: 62e638a1a17bc66e572202cca906753d294fa662
     description: Two HCCS-connected A3 hosts with 16 NPUs each. Both roles use MTP5 and ReplaySSM.
     router_port: 8081
     select: &a3_pd_select
@@ -803,13 +803,14 @@ presets:
           - --compilation-config
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - --additional-config
-          - '{"multistream_overlap_shared_expert":false,"scheduler_config":{"recompute_scheduler_enable":true},"enable_shared_expert_dp":true,"enable_flashcomm1":false,"enable_fused_mc2":2,"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":1},"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+          - '{"multistream_overlap_shared_expert":false,"scheduler_config":{"recompute_scheduler_enable":true},"enable_shared_expert_dp":true,"enable_flashcomm1":false,"enable_fused_mc2":2,"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"lmhead_tensor_parallel_size":4,"oproj_tensor_parallel_size":1},"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
         json_args:
           --kv-transfer-config:
             kv_port: '36580'
     runbook: >-
       Use an A3 supernode with HCCS device communication and fastokens installed.
       Set NIC_NAME to the interface that owns the local communication IP on each host.
+      For 1M direct Decode, keep TP1 per rank with QKV input TP8, LM head TP4 and output projection TP1.
       The Decode supervisor starts 16 endpoints on ports 9900–9915, one per NPU.
       Check all 16 health endpoints and Prefill port 9081, then set ROUTER_PORT=8081 and
       start the proxy on the Prefill node with HTTP proxy variables unset.

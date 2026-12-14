@@ -387,7 +387,7 @@ presets:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html
       key: dsv41-a2-w4a8-pd
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      revision: &a2_pd_revision 7f5b4a635ff1245b7dd617a7a9ba384637b8232c
     # Both roles pull KV from their peer with MooncakeConnectorV2 in batch
     # mode; KV ports are the validated 30000/30100. The edit targets the
     # catalog connector by name so a composed KV-offload tier stays intact
@@ -402,7 +402,8 @@ presets:
     env:
       VLLM_DEEP_GEMM_WARMUP: relax
       HCCL_OP_EXPANSION_MODE: AIV
-    args: ['--gpu-memory-utilization', '0.97']
+    # The renderer omits PP1 by default. Mirror the A2 launcher templates in #26051.
+    args: ['--gpu-memory-utilization', '0.97', '--pipeline-parallel-size', '1']
     points:
       original:
         label: Original ports (proxy 9050)
@@ -418,12 +419,14 @@ presets:
     runbook: |
       ## Topology
 
-      One prefill node and one decode node, eight Ascend 910B4 (64 GB) each,
-      fronted by the Ascend proxy. Validated lane: prefill DP2 x TP1 x PCP4,
-      decode DP8 x TP1, KV transfer over MooncakeConnectorV2 with
-      `pull_transfer_mode: batch`, DSpark drafts five tokens.
+      Prefill uses DP2 × TP1 × PCP4 × PP1 and Decode uses DP8 × TP1 × PCP1 × PP1.
+      Each host uses all eight 64 GB Ascend 910B4 devices. The multi-port DP
+      supervisor assigns `TP × PCP × PP` devices per rank. Keep PP at 1 for
+      this layout. In the tutorial's external launcher, arguments 7, 8 and 9
+      supply TP, PCP and PP respectively.
 
-      The multi-port DP supervisor assigns `TP × PCP` devices per rank.
+      Both roles use MooncakeConnectorV2 with `pull_transfer_mode: batch`
+      and leave `enable_fused_mc2` at its default of 0. DSpark drafts five tokens.
       The tutorial uses HTTP 7100–7101 on Prefill and 7100–7107 on Decode.
       Each host uses DP RPC port 12321. The Ascend proxy listens on 2999.
       Select Original ports for 17100–17101 and 17100–17107, RPC 19321
@@ -466,7 +469,7 @@ presets:
           - '--kv-cache-memory-bytes'
           - '4900000000'
           - '--additional-config'
-          - '{"enable_cpu_binding":true,"enable_fused_mc2":2,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
         env:
           HCCL_BUFFSIZE: '1024'
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -1443,7 +1446,7 @@ presets:
     source:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.3 · A2 Memcache
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool
-      revision: *dsv41_pool_revision
+      revision: *a2_pd_revision
     description: Two eight-NPU W4A8 hosts use batch KV transfer and embedded device_rdma LocalServices with 200 GB of DRAM per host.
     select: *dsv41_memcache_selection
     router_port: 2999
@@ -1599,7 +1602,7 @@ presets:
           - --swa-bounded-replay
           - --enable-prefix-caching
           - --additional-config
-          - '{"enable_cpu_binding":true,"enable_fused_mc2":2,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"30000","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
       decode:
