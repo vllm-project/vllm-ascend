@@ -82,6 +82,27 @@ def test_sampler_logit_bias_can_change_argmax() -> None:
     assert int(out.sampled_token_ids.view(-1)[0].item()) == 0
 
 
+@pytest.mark.parametrize(
+    "prompt, output, expected",
+    [
+        ([0, 1], [], 2),  # The prefix appears only in the prompt.
+        ([0], [1], 2),  # The prefix straddles the prompt and output.
+        ([3], [0, 1], 3),  # The generated tokens match the full prefix.
+    ],
+)
+def test_bad_words_only_match_generated_tokens(prompt, output, expected):
+    req_states = _make_penalty_req_states(prompt_tokens=prompt, output_tokens=output, vocab_size=4)
+    sampler = Ascend310PSampler(max_num_reqs=1, device="cpu", vocab_size=4, req_states=req_states)
+    params = SamplingParams(temperature=0)
+    params._bad_words_token_ids = [[0, 1, 2]]
+    _add_request(sampler, 0, len(prompt), params)
+    sampler.apply_staged_writes()
+
+    logits = torch.tensor([[0.0, 1.0, 3.0, 2.0]])
+    out = sampler(logits, _make_sampler_batch())
+    assert out.sampled_token_ids.item() == expected
+
+
 def test_sampler_bad_words_bans_token() -> None:
     """Single-token bad_words_token_ids must mask that token to -inf."""
     vocab_size = 4
