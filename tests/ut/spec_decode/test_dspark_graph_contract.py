@@ -240,6 +240,7 @@ def test_v41_full_replay_builds_draft_metadata_once(monkeypatch, mixed):
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4)
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
     lengths = torch.tensor([20, 30, 40])
     assert spec._build_uniform_attn_metadata(desc, 3, 8, lengths, step=8, causal=False) is build.return_value
     # Only the pure V4.1 case establishes that no FIA update is needed.
@@ -339,6 +340,7 @@ def test_fia_replay_requires_built_metadata(monkeypatch):
     replay = MagicMock()
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=7, num_reqs=1)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     with pytest.raises(AssertionError, match="requires attention metadata"):
         manager.run_fullgraph(desc)
     replay.assert_not_called()
