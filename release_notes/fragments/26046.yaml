@@ -1,0 +1,7 @@
+pr: 26046
+entries:
+  - category: bugfix
+    text: >-
+      Fixed the mypy CI step failing with a tqdm import-untyped error on
+      docs-only PRs by installing types-tqdm in the unconditional mypy
+      step itself.
