@@ -479,10 +479,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             or not all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
+        if self._ascend_gdn_checkpoints:
+            from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
         self.supports_update_block_table = (
             type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
-            # Checkpoint offsets are masked against each group's actual state pages.
-            and not self._ascend_gdn_checkpoints
+            # Share only immutable row layout; refresh page IDs per group.
+            and (
+                not self._ascend_gdn_checkpoints
+                or (
+                    hasattr(MambaPrefillCheckpointMetadata, "regather_state_indices")
+                    and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+                )
+            )
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
         # One layout only: a fallback build may overwrite the graph inputs.
@@ -1296,6 +1304,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
         checkpoint = None
+        checkpoint_template = None
         active_prefill_rows = None
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
         if num_prefills > 0:
@@ -1334,7 +1343,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 checkpoint = _build_cross_checkpoint(self.checkpoint_builder, m, prefill_rows)
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                    checkpoint_template = checkpoint
+                    checkpoint = replace(
+                        checkpoint_template,
+                        checkpoint_offsets=checkpoint_template.checkpoint_offsets.masked_fill(
+                            checkpoint_template.state_indices == NULL_BLOCK_ID, 0
+                        ),
+                    )
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
@@ -1413,6 +1428,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
+        if self._ascend_gdn_checkpoints:
+            attn_metadata.gdn_checkpoint_template = checkpoint_template
+            attn_metadata.gdn_active_rows = active_prefill_rows
         attn_metadata.gdn_num_reqs = m.num_reqs
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
@@ -1650,6 +1668,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         result.spec_state_indices_tensor = spec_indices
         result.non_spec_state_indices_tensor = non_spec_indices
         result.prefill_state_indices = prefill_indices
+        if self._ascend_gdn_checkpoints and m.num_prefills:
+            live = getattr(m, "gdn_active_rows", None)
+            if live is not None:
+                result.prefill_state_indices = prefill_indices.index_select(0, live)
+            template = getattr(m, "gdn_checkpoint_template", None)
+            if template is not None:
+                # Read physical columns, never the aligned running-state view.
+                own = template.regather_state_indices(blk_table)
+                own.checkpoint_offsets = template.checkpoint_offsets.masked_fill(own.state_indices == NULL_BLOCK_ID, 0)
+                result.checkpoint = own
+            else:
+                assert m.checkpoint is None
         result.non_spec_prefill_metadata = m.non_spec_prefill_metadata
         if m.non_spec_prefill_metadata is not None:
             assert conv_cache_indices is not None, "Prefill metadata requires cache indices"
