@@ -498,11 +498,6 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
         )
         assert all(spec == specs[0] for spec in specs), "All sliding-window layers must use the same cache layout."
         return specs[0]
-        return replace(
-            super().merge(specs),
-            alignment=specs[0].alignment,
-            indexes_kv_by_block_stride=specs[0].indexes_kv_by_block_stride,
-        )
 
 
 @dataclass(frozen=True, kw_only=True)
