@@ -9,6 +9,7 @@ from weakref import ref
 import torch
 import torch_npu
 from torch import nn
+from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear, RowParallelLinear
@@ -26,6 +27,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
+from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions
 from vllm_ascend.models.hy_v4_flash.dfly_attention import (
     ATTENTION_BATCH_CHUNK,
     FP8,
@@ -38,6 +40,7 @@ from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, 
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
+from vllm_ascend.ops.vocab_parallel_embedding import project_fp32_lm_head
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 
@@ -398,11 +401,12 @@ class FlashDFlyDraft(nn.Module):
         self._lm_head = None
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
-        self.logits_processor.use_npu_fp32_head = is_decode_consumer(vllm_config) and is_950()
         self.ffn_width = None
 
-    def bind_lm_head(self, head: nn.Module) -> None:
+    def bind_lm_head(self, head: nn.Module, *, vllm_config: VllmConfig) -> None:
         self._lm_head = ref(head)
+        if uses_decode_fusions(vllm_config) and getattr(head, "projection_hook", None) is None:
+            head.projection_hook = project_fp32_lm_head
 
     @staticmethod
     @contextmanager

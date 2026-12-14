@@ -28,6 +28,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -600,6 +601,31 @@ def gather_lm_head_outputs(
     return output
 
 
+def project_fp32_lm_head(
+    lm_head: ParallelLMHead,
+    hidden_states: torch.Tensor,
+    head_dtype: torch.dtype | None,
+) -> torch.Tensor | None:
+    """Project a BF16 vocabulary shard into FP32 without casting the weight."""
+    weight = lm_head.weight
+    if (
+        head_dtype != torch.float32
+        or hidden_states.device.type != "npu"
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.ndim < 2
+        or hidden_states.numel() == 0
+        or not isinstance(lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod))
+        or weight.dtype != torch.bfloat16
+        or weight.device != hidden_states.device
+        or not weight.is_contiguous()
+    ):
+        return None
+
+    flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+    logits = torch.mm(flat, weight.t(), out_dtype=torch.float32)
+    return logits.reshape(*hidden_states.shape[:-1], -1)
+
+
 class AscendLogitsProcessor(LogitsProcessor):
     """
     Register LogitsProcessor as a custom op for Ascend.
@@ -613,7 +639,8 @@ class AscendLogitsProcessor(LogitsProcessor):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         projection_hook = getattr(lm_head, "projection_hook", None)
-        if projection_hook is not None and lm_head.tp_size == 1 and embedding_bias is None:
+        # The hook decides if its kernel supports the local vocabulary shard.
+        if projection_hook is not None and embedding_bias is None:
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)
             if logits is not None:
                 return logits

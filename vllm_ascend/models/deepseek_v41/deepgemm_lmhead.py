@@ -42,6 +42,8 @@ def _fake(x, weight):
 
 
 def try_project(head, hidden: torch.Tensor, head_dtype: torch.dtype | None) -> torch.Tensor | None:
+    if head.tp_size != 1:
+        return None
     weight = head.weight
     if head_dtype not in (None, torch.bfloat16) or hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         return None

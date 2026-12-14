@@ -40,7 +40,8 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
         (True, 1, False, True),
         (True, 1, False, False),
         (False, 1, False, False),
-        (True, 2, False, False),
+        (True, 4, False, True),
+        (True, 4, False, False),
         (True, 1, True, False),
     ],
 )
@@ -62,7 +63,7 @@ def test_optional_head_projection(monkeypatch, has_hook, tp_size, has_bias, acce
         processor = AscendLogitsProcessor(16)
         result = processor._apply_head(head, hidden, bias)
 
-    if has_hook and tp_size == 1 and not has_bias:
+    if has_hook and not has_bias:
         hook.assert_called_once_with(head, hidden, processor.head_dtype)
     else:
         hook.assert_not_called()

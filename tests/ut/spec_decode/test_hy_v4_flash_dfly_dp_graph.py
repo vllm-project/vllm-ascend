@@ -348,6 +348,8 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
     )
     spec.model.layers[0].self_attn.context = prior_context
     spec._real_num_reqs, spec._lmhead_pad_size = 3, 17
+    prior_target_metadata = object()
+    spec._target_attn_metadata = prior_target_metadata
 
     # One live local request and a rank-local skip vote that is not global.
     num_local_reqs = 1
@@ -368,6 +370,7 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
 
     def fail(**kwargs):
         assert spec.model.layers[0].self_attn.context is spec.reuse.metadata["draft.0"]
+        assert spec._target_attn_metadata is target_metadata
         assert spec._real_num_reqs == spec._lmhead_pad_size == num_local_reqs
         assert spec.cudagraph_manager is None
         raise RuntimeError("query failed")
@@ -388,7 +391,7 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
             seeds=inputs.seeds,
         )
     assert spec.model.layers[0].self_attn.context is prior_context
-    assert spec.reuse.target_metadata is None and spec._real_num_reqs == 3
+    assert spec._target_attn_metadata is prior_target_metadata and spec._real_num_reqs == 3
     assert spec.cudagraph_manager is manager and spec._lmhead_pad_size == 17
 
 
