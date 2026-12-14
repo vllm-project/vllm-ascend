@@ -1,0 +1,10 @@
+pr: 25982
+entries:
+  - category: config
+    text: Added the additional_config key disable_heterogeneous_kv_align (default
+      false, no behavior change) to skip the heterogeneous KV block-size
+      alignment hook when --kv-cache-dtype-skip-layers is used. Set it to true
+      for models whose bf16 skip-layer pages are smaller than the quantized
+      primary pages (e.g., C8-packed MLA primaries such as GLM-5.3 W4A8C8) to
+      avoid startup asserts; the native unify/fallback path then handles the
+      skip layers, and an explicit --block-size is honored as-is.
