@@ -223,43 +223,70 @@ def _batch_page_views(views, copies):
     return _submit_page_plan([(views, copies)], views[0].device)
 
 
-def _submit_page_plan(plan, device):
-    # Disjoint logical page IDs were checked by the planner. Verify aliasing
-    # against the bytes touched here; allocation ranges can overlap for KV planes.
-    src, dst, sizes = [], [], []
+@lru_cache(maxsize=32)
+def _span_arrays(signature):
+    import numpy as np
+
+    entries = []
+    for ptr, shape, strides, width in signature:
+        layout = _kv_page_byte_segments(shape, strides[1:], strides[0], width)
+        if layout is None:
+            return None
+        offsets, size = layout
+        entries.extend((ptr + offset, strides[0] * width, size) for offset in offsets)
+    return np.array(entries, dtype=np.int64).T.copy()
+
+
+def _plan_arrays(plan, device):
+    import numpy as np
+
+    blocks = []
+    count = 0
     for views, copies in plan:
-        for view in views:
-            width = view.element_size()
-            layout = _kv_page_byte_segments(tuple(view.shape[1:]), view.stride()[1:], view.stride(0), width)
-            if layout is None or view.device != device:
-                return False
-            offsets, size = layout
-            if len(src) + len(offsets) * len(copies) > 65535:
-                return False
-            ptr = view.data_ptr()
-            stride = view.stride(0) * width
-            for c in copies:
-                start = ptr + c.src_block_id * stride
-                end = ptr + c.dst_block_id * stride
-                for offset in offsets:
-                    src.append(start + offset)
-                    dst.append(end + offset)
-                    sizes.append(size)
-    # Reads may overlap each other. Reject any other overlap, preserving
-    # the ordering of the original per-view path for aliased layouts.
-    ranges = [(x, x + n, False) for x, n in zip(src, sizes)]
-    ranges.extend((x, x + n, True) for x, n in zip(dst, sizes))
-    read_end = write_end = 0
-    for start, end, write in sorted(ranges):
-        if start < write_end or (write and start < read_end):
-            return False
-        if write:
-            write_end = end
-        else:
-            read_end = max(read_end, end)
-    desc = torch.tensor([src, dst, sizes], dtype=torch.int64, pin_memory=True, device="cpu")
+        if not views or not copies or any(v.device != device for v in views):
+            return None
+        spec = _span_arrays(
+            tuple((v.data_ptr(), tuple(v.shape[1:]), tuple(v.stride()), v.element_size()) for v in views)
+        )
+        if spec is None:
+            return None
+        count += spec.shape[1] * len(copies)
+        if count > 65535:
+            return None
+        blocks.append((spec, copies))
+    if not count:
+        return None
+    result = np.empty((3, count), dtype=np.int64)
+    start = 0
+    for (base, stride, size), copies in blocks:
+        end = start + len(copies) * len(base)
+        ids = np.array([(c.src_block_id, c.dst_block_id) for c in copies], dtype=np.int64)
+        addresses = result[:2, start:end].reshape(2, len(copies), len(base))
+        np.multiply(ids.T[:, :, None], stride, out=addresses)
+        addresses += base
+        result[2, start:end].reshape(-1, len(base))[:] = size
+        start = end
+    # Disjoint writes sorted by address have monotonic ends. Only the
+    # last write starting before each source end needs to be checked.
+    src, dst, size = result
+    idx = dst.argsort()
+    begin = dst[idx]
+    end = begin + size[idx]
+    if (begin[1:] < end[:-1]).any():
+        return None
+    k = begin.searchsorted(src + size, side="left")
+    if ((k > 0) & (end[k - 1] > src)).any():
+        return None
+    return result
+
+
+def _submit_page_plan(plan, device):
+    array = _plan_arrays(plan, device)
+    if array is None:
+        return False
+    desc = torch.from_numpy(array).pin_memory()
     x, y, lengths = desc.to(device, non_blocking=True).unbind(0)
-    batch_memcpy_kernel[(len(src),)](x, y, lengths, BLOCK_SIZE=8192)
+    batch_memcpy_kernel[(array.shape[1],)](x, y, lengths, BLOCK_SIZE=8192)
     return True
 
 
