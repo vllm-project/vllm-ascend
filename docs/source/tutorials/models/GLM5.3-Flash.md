@@ -642,9 +642,7 @@ For DP>1, the launcher executes the role script without filtering.
               --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
               --additional-config '{
                 "enable_cpu_binding": true,
-                "enable_flashcomm1": true,
-                "enable_fused_mc2": 2,
-                "enable_shared_expert_dp": true
+                "enable_fused_mc2": 2
               }' \
               --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
@@ -786,10 +784,9 @@ For DP>1, the launcher executes the role script without filtering.
     - Prefill sets `--max-num-seqs 32` and
       `--max-num-batched-tokens 32768`; Decode sets `60` and `360`,
       respectively. Tune these per-engine scheduler limits for the workload.
-    - Prefill sets CPU binding, FlashComm1, fused MC2 (`2`),
-      shared-expert DP. Its target and MTP draft
-      run eagerly. Decode disables fused MC2 (`0`) and enables shared-expert
-      multistream overlap and recomputation scheduling through `scheduler_config`.
+    - Prefill uses CPU binding and fused MC2 mode 2. Its target and MTP draft
+      run eagerly. Decode enables shared-expert multistream overlap and
+      recomputation scheduling through `scheduler_config`.
       Decode uses `FULL_DECODE_ONLY` with `enable_npugraph_ex: true`,
       while static and super kernels are disabled.
     - Prefill uses PCP8, while Decode keeps the default PCP1. Both roles
@@ -896,7 +893,7 @@ For DP>1, the launcher executes the role script without filtering.
       --enable-prefix-caching \
       --mamba-ssm-cache-dtype bfloat16 \
       --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": false}' \
-      --additional-config '{"enable_shared_expert_dp": true,"enable_fused_mc2":2}' \
+      --additional-config '{"enable_fused_mc2":2}' \
       --kv-transfer-config \
       '{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "engine_id": "0", "kv_port": "36680"}'
     ```
@@ -921,8 +918,8 @@ For DP>1, the launcher executes the role script without filtering.
     ##### Start the Decode Node
 
     On the Decode node, save the following script as `run_d.sh`. Decode uses
-    `FULL_DECODE_ONLY` graph mode for the target model, enables graph mode
-    for the MTP draft model, and disables FlashComm1.
+    `FULL_DECODE_ONLY` graph mode for the target model and graph mode for
+    the MTP draft model.
 
     ```shell
     #!/usr/bin/env bash
@@ -980,8 +977,6 @@ For DP>1, the launcher executes the role script without filtering.
       --additional-config '{
         "multistream_overlap_shared_expert": false,
         "scheduler_config": {"recompute_scheduler_enable": true},
-        "enable_shared_expert_dp": true,
-        "enable_flashcomm1": false,
         "enable_fused_mc2": 2,
         "finegrained_tp_config": {"qkv_iproj_tensor_parallel_size":8,"lmhead_tensor_parallel_size":4,"oproj_tensor_parallel_size":1},
         "ascend_compilation_config": {"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}
@@ -1054,8 +1049,7 @@ For DP>1, the launcher executes the role script without filtering.
     - Prefill runs the target eagerly and enables draft graph execution.
       It enables asynchronous EPLB with the `stair` policy and `hixl`
       communicator, a window and step interval of 300, and zero redundant
-      experts. The Prefill configuration sets `enable_fused_mc2` to `2`
-      and `enable_shared_expert_dp` to `true`.
+      experts. Prefill uses fused MC2 mode 2.
     - The shorter EPLB window and interval give faster feedback in short
       benchmark or accuracy runs. A smaller window uses fewer load samples,
       and a shorter interval can increase how often experts are rearranged
@@ -1065,10 +1059,8 @@ For DP>1, the launcher executes the role script without filtering.
     - Prefill uses `--max-num-seqs 64` and
       `--max-num-batched-tokens 16384`. Decode uses `40` and `240`, respectively.
     - Decode uses `FULL_DECODE_ONLY` with default capture sizes and NPUGraph Ex.
-      It sets `enable_shared_expert_dp` to `true` and uses fused MC2 mode 2.
-      Static Kernel, Super Kernel, FlashComm1 and shared-expert multistream
-      overlap are disabled.
-      QKV input-projection TP is 8 and output-projection TP is 1.
+      It uses fused MC2 mode 2.
+      QKV input-projection TP is 8, LM-head TP is 4 and output-projection TP is 1.
       Recompute scheduling is enabled through
       `scheduler_config.recompute_scheduler_enable` in `--additional-config`.
     - Both roles allow up to seven images per prompt and disable video input.
@@ -1171,10 +1163,6 @@ For DP>1, the launcher executes the role script without filtering.
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --speculative-config '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' \
-      --additional-config '{
-        "enable_flashcomm1": true,
-        "enable_shared_expert_dp": true
-      }' \
       ${SERVER_ROLE_ARGS:-} \
       --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV2",
@@ -1246,8 +1234,8 @@ For DP>1, the launcher executes the role script without filtering.
     ##### Common Decode template
 
     Save the following `run_d.sh` on D0 and D1. Decode uses
-    `FULL_DECODE_ONLY` graph mode for the target model and keeps FlashComm1
-    disabled. The node wrappers below provide `LOCAL_IP`.
+    `FULL_DECODE_ONLY` graph mode for the target model. The node wrappers
+    below provide `LOCAL_IP`.
 
     ```shell
     #!/usr/bin/env bash
@@ -1435,9 +1423,8 @@ For DP>1, the launcher executes the role script without filtering.
       Prefill uses PCP8 and TP1; Decode keeps PCP1.
       `--device-ids "$1"` binds each engine to the launcher-assigned devices.
       `VLLM_HOST_IP` advertises the IP that peers use to reach each
-      engine for KV transfer. Prefill enables FlashComm1 and shared-expert DP.
-      Decode enables the recompute scheduler and NPU graph extension while
-      keeping FlashComm1 disabled and static/super kernels disabled.
+      engine for KV transfer. Decode uses shared-expert DP, the recompute
+      scheduler and the NPU graph extension.
     - MTP speculative decoding uses three speculative tokens on A2 series.
       Prefill uses `enforce_eager: true`; Decode uses `enforce_eager: false`
       with `FULL_DECODE_ONLY` graph mode.
@@ -1590,8 +1577,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       and set `--limit-mm-per-prompt` to `'{"image":1}'`.
     - On Prefill, set EPLB `window_size` and `step_interval` to `3000`,
       and `num_redundant_experts` to `0`; remove `--api-server-count 1`.
-    - On Decode, set `HCCL_BUFFSIZE=1024`; set `multistream_overlap_shared_expert`
-      to `true` and keep `enable_flashcomm1` at `false` for TP1.
+    - On Decode, set `HCCL_BUFFSIZE=1024` and `multistream_overlap_shared_expert`
+      to `true`.
       Remove `enable_fused_mc2`, `finegrained_tp_config`, and
       `ascend_compilation_config` from `--additional-config`.
 
@@ -2042,10 +2029,12 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Start the pool proxy with both Prefill endpoints and all eight Decode endpoints.
 
     ```shell
-    P0_IP="<PREFILL_NODE0_IP>"
-    P1_IP="<PREFILL_NODE1_IP>"
-    D0_IP="<DECODE_NODE0_IP>"
-    D1_IP="<DECODE_NODE1_IP>"
+    #!/usr/bin/env bash
+
+    P0_IP="${P0_IP:-<PREFILL_NODE0_IP>}"
+    P1_IP="${P1_IP:-<PREFILL_NODE1_IP>}"
+    D0_IP="${D0_IP:-<DECODE_NODE0_IP>}"
+    D1_IP="${D1_IP:-<DECODE_NODE1_IP>}"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
@@ -2155,7 +2144,6 @@ and role-specific settings when reproducing the deployment.
 
 | Optimization | Role | Configuration | Purpose and constraints |
 | --- | --- | --- | --- |
-| FlashComm1 | Decode | `enable_flashcomm1: false` | Disabled in this TP1 Decode layout. |
 | Prefill context parallelism | Prefill | `--prefill-context-parallel-size 16` | The TP1 Prefill engine uses all 16 devices. |
 | Prefill MoE communication | Prefill | `enable_fused_mc2: 2`, `--enable-eplb` | Uses fused MoE communication and asynchronous EPLB with the `stair` policy and `hixl` communicator. |
 | Shared-expert overlap | Decode | `multistream_overlap_shared_expert: false`, `enable_fused_mc2: 2` | Disables shared-expert overlap and enables fused MC2 mode 2. |
