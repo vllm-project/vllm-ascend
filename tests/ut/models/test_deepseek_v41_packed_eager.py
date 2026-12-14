@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from vllm.distributed import parallel_state
 from vllm.models.deepseek_v41.common.mm_preprocess import IMAGE, image_token_types
 
 from vllm_ascend.models.deepseek_v41.vision import DeepseekV41Aligner, DeepseekV41ViT
@@ -45,6 +46,7 @@ def make_model(dtype=torch.float32):
     torch.manual_seed(12)
     model = AscendDeepseekV41ForCausalLM.__new__(AscendDeepseekV41ForCausalLM)
     nn.Module.__init__(model)
+    model.multimodal_config = SimpleNamespace(mm_encoder_tp_mode="weights")
     model.config = SimpleNamespace(vision_downsample_ratio=2, vision_dim=8, hidden_size=6)
     model.vision = DeepseekV41ViT.__new__(DeepseekV41ViT)
     nn.Module.__init__(model.vision)
@@ -113,6 +115,31 @@ def test_entrypoint_matches_serial_and_owns_storage(grids, dtype):
         assert a.untyped_storage().nbytes() == a.numel() * a.element_size()
     assert len({a.untyped_storage().data_ptr() for a in actual}) == len(actual)
     torch.testing.assert_close(data["patches"], patches_before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+@torch.inference_mode()
+def test_tp_data_restores_image_order_on_active_and_idle_ranks(monkeypatch, rank):
+    model = make_model(torch.bfloat16)
+    model.multimodal_config.mm_encoder_tp_mode = "data"
+    data = inputs([[1, 1], [3, 5]])
+    expected = serial(model, data)
+    # The larger image goes to rank 0. Rank 1 pads one row to six, and ranks 2 and 3 are idle.
+    gathered = expected[0].new_zeros((4, 6, model.config.hidden_size))
+    gathered[0] = expected[1][image_token_types(2, 3) == IMAGE]
+    gathered[1, 0] = expected[0][1]
+
+    def all_gather(local, dim):
+        assert dim == 0
+        torch.testing.assert_close(local, gathered[rank])
+        return gathered.flatten(0, 1)
+
+    group = SimpleNamespace(world_size=4, rank_in_group=rank, all_gather=all_gather)
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    model.vision.blocks[0].calls = 0
+    actual = model.embed_multimodal(**data)
+    assert model.vision.blocks[0].calls == int(rank < 2)
+    torch.testing.assert_close(actual, expected)
 
 
 @torch.inference_mode()

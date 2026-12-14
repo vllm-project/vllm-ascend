@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 
 import torch
 from torch import nn
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
@@ -15,6 +16,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsPP,
 )
 from vllm.model_executor.models.utils import is_pp_missing_parameter, maybe_prefix
+from vllm.models.deepseek_v4.common.vision import run_dp_sharded_vision_tower
 
 # Upstream #56741 normalized the V4.1 model package name from deepseek_v4_1
 # to deepseek_v41.
@@ -64,6 +66,7 @@ class AscendDeepseekV41ForCausalLM(
 
     # Engram history and vision MoE routing also consume the original token IDs.
     requires_raw_input_tokens = True
+    supports_encoder_tp_data = True
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     language_model_cls = AscendDeepseekV41LLMForCausalLM
 
@@ -201,9 +204,15 @@ class AscendDeepseekV41ForCausalLM(
         if not image_grids:
             return ()
 
+        image_rows: Iterable[torch.Tensor]
         if len(grids) == 1:
             h, w = grids[0]
             image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
+        elif self.multimodal_config.mm_encoder_tp_mode == "data" and get_tensor_model_parallel_world_size() > 1:
+            assert self.vision is not None
+            image_rows = run_dp_sharded_vision_tower(
+                self.vision, self.aligner, patches.to(self.aligner.w1.weight.dtype), grids
+            )
         else:
             # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
             # can report TORCH_SDPA while its custom FIA op supports cu_seqlens.
