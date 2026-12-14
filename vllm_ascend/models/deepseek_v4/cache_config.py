@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import _approximate_gcd, get_uniform_page_size
+from vllm.v1.core.kv_cache_planning import _approximate_gcd
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
@@ -231,7 +231,7 @@ def get_deepseek_v4_cache_layout(
     # Pre-bucket each group's layers by page_size (registration order within
     # bucket). bucketed[g_idx][page_size] = [layer_name, ...].
     mtp_layer_names: list[str] = []
-    mtp_specs: list[KVCacheSpec] = []
+    mtp_page_sizes: set[int] = set()
     bucketed: list[Mapping[int, tuple[str, ...]]] = []
     for group in kv_cache_groups:
         assert isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
@@ -246,7 +246,7 @@ def get_deepseek_v4_cache_layout(
                 b[page_size].append(name)
             else:
                 mtp_layer_names.append(name)
-                mtp_specs.append(specs[name])
+                mtp_page_sizes.add(specs[name].page_size_bytes)
         bucketed.append(MappingProxyType({page_size: tuple(names) for page_size, names in b.items()}))
 
     # num_layer_tuples = longest bucket list across all groups. For the
@@ -257,11 +257,12 @@ def get_deepseek_v4_cache_layout(
     ordinary_slots = max((len(layers) for b in bucketed for layers in b.values()), default=0)
     num_layer_tuples = ordinary_slots + len(mtp_layer_names)
 
+    assert len(mtp_page_sizes) <= 1, "DeepSeek V4 MTP layers must have a uniform page size"
     return DeepseekV4CacheLayout(
         page_sizes=tuple(sorted_page_sizes),
         bucketed=tuple(bucketed),
         mtp_layer_names=tuple(mtp_layer_names),
-        mtp_page_size=get_uniform_page_size(mtp_specs) if mtp_specs else 0,
+        mtp_page_size=next(iter(mtp_page_sizes), 0),
         num_layer_tuples=num_layer_tuples,
     )
 

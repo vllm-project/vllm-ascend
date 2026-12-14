@@ -74,12 +74,17 @@ on:
         required: false
         type: boolean
         default: false
-        description: "If true, build the isolated (/presmoke) variant of the nightly test image. Only the repositories differ: it consumes and publishes to the '-presmoke' repositories while keeping the standard 'nightly-ci-<branch>-<target>[-openeuler]' tag. It is pushed only to the CI repository (never atlas_inference), the quay.io and swr.cn-north-4 syncs are skipped, and the build is always full-scale (ubuntu and openEuler on amd64 and arm64). Default false keeps the standard nightly behaviour untouched."
+        description: "If true, build the isolated (/presmoke) variant of the nightly test image. Only the repositories differ: it consumes and publishes to the '-presmoke' repositories while keeping the standard 'nightly-ci-<branch>-<target>[-openeuler]' tag. It is pushed only to the CI repository, the quay.io and swr.cn-north-4 syncs are skipped, and the build is always full-scale (ubuntu and openEuler on amd64 and arm64). With publish=true, the unique -cann...-r<run> tag is additionally written to atlas_inference; a later sync-tools mirror run may copy it to swr.cn-north-4. Default false keeps the standard nightly behaviour untouched."
       source_ref:
         required: false
         type: string
         default: ''
         description: "Optional git ref the whole source tree is built from (e.g. refs/pull/<n>/head). When set, the build checks out this ref ('pre-merge') instead of the branch, but vllm_ascend_branch still decides the published tag. /presmoke passes the triggering PR so the test image contains the code under review. Default '' builds vllm_ascend_branch."
+      publish:
+        required: false
+        type: boolean
+        default: false
+        description: "When true (isolated build only), add a patch tag for the built image in atlas_inference using the unique -cann...-r<run> tag. The stable nightly tag is not modified."
       cann_swr_url:
         required: false
         type: string
@@ -365,6 +370,7 @@ jobs:
           TAG_SUFFIX_UBUNTU: ${{ needs.generate-matrix.outputs.tag_suffix_ubuntu }}
           TAG_SUFFIX_OPENEULER: ${{ needs.generate-matrix.outputs.tag_suffix_openeuler }}
           ISOLATED_REPO_SUFFIX: ${{ inputs.isolated_build && '-presmoke' || '' }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           BRANCH_TAG="${VLLM_ASCEND_BRANCH//\//-}"
@@ -447,6 +453,16 @@ jobs:
                 '{image_ref: $image_ref, digest: $digest}' > "$metadata_file.tmp"
               mv "$metadata_file.tmp" "$metadata_file"
             done
+            # --publish only adds a patch tag to the standard release repository.
+            # It re-tags the unique tag and leaves the stable nightly tag alone,
+            # so the regular nightly consumers are unaffected.
+            if [ "$PUBLISH" = "true" ] && [ -n "$ISOLATED_REPO_SUFFIX" ]; then
+              echo "Adding patch tag: ${ATLAS_REPO}:${UNIQUE_TAG}"
+              docker buildx imagetools create \
+                -t "${ATLAS_REPO}:${UNIQUE_TAG}" \
+                "${TEMP}-amd64" \
+                "${TEMP}-arm64"
+            fi
             MERGED_VARIANT=1
           done
 

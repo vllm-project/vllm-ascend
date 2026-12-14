@@ -2,6 +2,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import string
 import subprocess
 
@@ -82,13 +83,57 @@ def _values_are_safe(node):
     return True
 
 
-def _validate_entries(entries, allowed_runners):
+# Top-level key in the base-branch nightly/weekly config that declares runner
+# label families a PR-derived matrix may use without the exact label appearing
+# in any test entry. Only the base-branch copy is trusted; the ./pr/ checkout
+# copy is never read as an allowlist.
+_ALLOWED_RUNNER_PATTERNS_KEY = "allowed_runner_patterns"
+
+
+def _load_runner_patterns(node):
+    """Compile trusted runner-label patterns from the base-branch config.
+
+    A missing key means no families; anything malformed must fail the run
+    loudly instead of silently allowing or denying labels, so wrong shapes
+    raise SystemExit.
+    """
+    if not isinstance(node, dict) or _ALLOWED_RUNNER_PATTERNS_KEY not in node:
+        return []
+    raw = node[_ALLOWED_RUNNER_PATTERNS_KEY]
+    if not isinstance(raw, list):
+        raise SystemExit(f"{_ALLOWED_RUNNER_PATTERNS_KEY} must be a list of regex strings, got {type(raw).__name__}")
+    patterns = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise SystemExit(f"Invalid {_ALLOWED_RUNNER_PATTERNS_KEY} entry {item!r}: must be a non-empty string")
+        try:
+            patterns.append(re.compile(item))
+        except re.error as exc:
+            raise SystemExit(f"Invalid {_ALLOWED_RUNNER_PATTERNS_KEY} entry {item!r}: {exc}") from exc
+    return patterns
+
+
+def _label_is_allowed(label, allowed_runners, allowed_patterns):
+    """True when the label is registered exactly or matches a trusted family."""
+    if label in allowed_runners:
+        return True
+    return any(pattern.fullmatch(label) for pattern in allowed_patterns)
+
+
+def _entry_name_suffix(entry):
+    """Render the entry name for drop notices; repr() keeps the log command-safe."""
+    name = entry.get("name")
+    return f" {name!r}" if isinstance(name, str) else ""
+
+
+def _validate_entries(entries, allowed_runners, allowed_patterns):
     """Filter PR-derived matrix entries against the base-branch allowlist.
 
-    Drops entries whose runner label does not exist in the base config or
-    whose values carry shell metacharacters, so a crafted PR config cannot
-    retarget jobs to arbitrary runners or smuggle commands into downstream
-    run: blocks. Legit PRs only add or pick test groups, which still pass.
+    Drops entries whose runner label is neither registered in the base
+    config (exact `os`/`runner` usage or an `allowed_runner_patterns`
+    family) nor shell-safe, so a crafted PR config cannot retarget jobs to
+    arbitrary runners or smuggle commands into downstream run: blocks.
+    Legit PRs only add or pick test groups, which still pass.
     """
     validated = []
     for entry in entries:
@@ -96,11 +141,12 @@ def _validate_entries(entries, allowed_runners):
             continue
         labels = set()
         _collect_runner_labels(entry, labels)
-        if labels and not labels <= allowed_runners:
-            print(f"::notice::Dropped matrix entry with unknown runner label(s): {sorted(labels)}")
+        unknown = sorted(label for label in labels if not _label_is_allowed(label, allowed_runners, allowed_patterns))
+        if unknown:
+            print(f"::notice::Dropped matrix entry{_entry_name_suffix(entry)} with unknown runner label(s): {unknown}")
             continue
         if not _values_are_safe(entry):
-            print("::notice::Dropped matrix entry with unsafe characters in values")
+            print(f"::notice::Dropped matrix entry{_entry_name_suffix(entry)} with unsafe characters in values")
             continue
         validated.append(entry)
     return validated
@@ -198,8 +244,10 @@ def cmd_matrix(_args):
     the base-branch config at the same relative path: unknown runner labels
     are dropped and shell metacharacters are rejected, so a crafted PR config
     cannot retarget jobs to arbitrary runners or smuggle commands into
-    downstream run blocks. The trusted base config itself is never filtered,
-    so normal nightly runs cannot silently lose coverage.
+    downstream run blocks. A label passes when it is registered in the base
+    config, either by an exact `os`/`runner` usage or by an
+    `allowed_runner_patterns` family; the trusted base config itself is never
+    filtered, so normal nightly runs cannot silently lose coverage.
     """
     matrix_file = os.environ.get("MATRIX_FILE", "")
     if not matrix_file:
@@ -212,17 +260,20 @@ def cmd_matrix(_args):
     allowlist_file = _resolve_allowlist_file(matrix_file)
     validate = False
     allowed_runners = set()
+    allowed_patterns = []
     if allowlist_file and os.path.realpath(allowlist_file) != os.path.realpath(matrix_file):
         validate = True
         with open(allowlist_file) as f:
-            _collect_runner_labels(yaml.safe_load(f) or {}, allowed_runners)
+            base_config = yaml.safe_load(f) or {}
+        _collect_runner_labels(base_config, allowed_runners)
+        allowed_patterns = _load_runner_patterns(base_config)
 
     with open(os.environ["GITHUB_OUTPUT"], "a") as f:
         for name, path in spec.items():
             node = _walk(matrix, path)
             cfg = node if isinstance(node, list) else []
             if validate:
-                cfg = _validate_entries(cfg, allowed_runners)
+                cfg = _validate_entries(cfg, allowed_runners, allowed_patterns)
             f.write(f"{name}={json.dumps(cfg)}\n")
 
 

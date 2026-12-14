@@ -250,7 +250,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
         def __init__(self, index):
             self.layer_idx = index
 
-        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None):
+        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, **kwargs):
             seen.append((self.layer_idx, positions.tolist()))
             return hidden + 1, mix
 
