@@ -106,6 +106,13 @@
 #    Future Plan:
 #       Remove this patch when vLLM merge the PR.
 #
+#   Scheduler._get_local_prefix_cache_hit checks exact token hits across
+#   independent full-attention groups before a hybrid connector lookup.
+#   A partial tail and a complete block may occupy the same number of pages.
+#   Related upstream discussion: https://github.com/vllm-project/vllm/pull/69349
+#   Remove this override once all supported connector lookups validate
+#   coverage across full-attention groups before reporting a local prefix.
+#
 # ** 2. File: platform/patch_distributed.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `torch.distributed.all_reduce`, `torch.distributed.broadcast`

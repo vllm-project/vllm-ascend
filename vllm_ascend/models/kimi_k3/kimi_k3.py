@@ -11,6 +11,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Sequence
 from copy import copy
+from dataclasses import replace
 from typing import Any, ClassVar, Literal, TypeAlias, TypeVar, cast
 
 import torch
@@ -709,6 +710,13 @@ class AscendKimiMLAAttention(UpstreamKimiMLAAttention):
         attention_layer.scale = self.scaling
         attention_layer.non_causal_multi_token_decode = non_causal_multi_token_decode
         attention_layer.impl.scale = float(self.scaling)
+        # The A3 MLA adapter snapshots the base scale before Kimi applies
+        # YaRN. Update its immutable configuration before graph capture.
+        adapter = getattr(attention_layer.impl, "a3_mla_adapter", None)
+        if adapter is not None and adapter.config.softmax_scale != attention_layer.impl.scale:
+            attention_layer.impl.a3_mla_adapter = replace(
+                adapter, config=replace(adapter.config, softmax_scale=attention_layer.impl.scale)
+            )
         attention_layer.impl.rotary_emb = rotary_emb
         attention_layer.impl.use_mla_rope = use_rope
 
