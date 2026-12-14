@@ -1,0 +1,25 @@
+pr: 26057
+entries:
+  - category: bugfix
+    text: >-
+      BigTensorLoader (`--load-format bigtensorloader`) no longer corrupts
+      snapshots when instances or roles share one
+      `model-loader-extra-config checkpoint_path`: prefill and decode engines
+      and the speculative target and drafter models now keep separate
+      snapshot directories.
+  - category: bugfix
+    text: >-
+      A failed BigTensorLoader snapshot save no longer terminates the serving
+      process: the failure is logged and the service keeps running, and a
+      failed restore falls back to a fresh weight load instead of aborting
+      startup.
+  - category: bugfix
+    text: >-
+      BigTensorLoader snapshot restore on Ascend 950 now preserves quantized
+      weight layouts (NZ / FRACTAL_NZ_C0_16, transposed views, MXFP8 e8m0
+      scales), so restored weights match a freshly loaded model.
+  - category: config
+    text: >-
+      DeepSeek V4.1 runs with `--load-format bigtensorloader` and no explicit
+      `--engram-config` now resolve the same host-offload Engram default as
+      every other load format; explicit engram configurations are unchanged.
