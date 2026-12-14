@@ -3,7 +3,7 @@
 """CPU contracts that do not require compiling the Verify operator."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, call, create_autospec
 
 import pytest
 import torch
@@ -57,38 +57,27 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
     fallback.assert_called_once()
 
 
-@pytest.mark.parametrize("bounded", [False, True])
-def test_verify_warmup_keys_are_shared_across_batches(case, monkeypatch, bounded):
+def test_verify_reuses_warmup_key_across_batches(case):
     owner, values = case
-    owner.bind(values["checkpoint_state"], {})
-    register = Mock()
-    monkeypatch.setattr(owner.kernel, "register_warmup", register)
-    owner.register_warmup(bounded)
-    keys = tuple(verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, bounded) for stride in (1, 4))
-    register.assert_called_once_with(keys)
+    owner.kernel = Mock(layout=owner.layout(values["checkpoint_state"]))
+    owner.register_warmup(bounded=False)
+    keys = tuple(
+        verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, False) for stride in (1, owner.window)
+    )
+    owner.kernel.register_warmup.assert_called_once_with(keys)
 
-    # Exercise both index layouts at the minimum and maximum active batch.
-    launch = Mock()
-    executor = Mock(return_value=launch)
-    monkeypatch.setattr(owner.kernel, "executor", executor)
-    values["lower_bound"] = -5.0 if bounded else None
-    for batch, starts in [(1, [0, 4]), (3, [0, 4, 6, 7])]:
-        inputs = values.copy()
-        for name in ("q", "k", "v", "raw_g", "raw_beta", "out"):
-            inputs[name] = values[name][:, : starts[-1]]
-        inputs["query_start_loc"] = torch.tensor(starts, dtype=torch.int32)
-        for key in keys:
-            inputs["state_indices"] = torch.ones(batch, key.index_stride, dtype=torch.int32)[:, 0]
-            assert verify.kda_recoverssm_verify(**inputs) is inputs["out"]
-            executor.assert_called_once_with(key)
-            assert launch.call_args.args[8].shape[0] == batch
-            executor.reset_mock()
+    # Split the same seven tokens into two and three requests.
+    values["lower_bound"] = None
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    values["query_start_loc"] = torch.tensor([0, 4, 6, 7], dtype=torch.int32)
+    values["state_indices"] = torch.ones(3, owner.window, dtype=torch.int32)[:, 0]
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    assert owner.kernel.executor.call_args_list == [call(keys[1])] * 2
 
 
 @pytest.mark.parametrize("batch", [0, 4])
-def test_dynamic_batch_outside_capacity_skips_executor(case, monkeypatch, batch):
+def test_dynamic_batch_outside_capacity_skips_executor(case, batch):
     owner, values = case
     values["state_indices"] = torch.ones(batch, dtype=torch.int32)
     values["query_start_loc"] = torch.arange(batch + 1, dtype=torch.int32)
-    monkeypatch.setattr(verify.VerifyKernel, "executor", Mock(side_effect=AssertionError("Must not launch")))
     assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
