@@ -1,0 +1,7 @@
+pr: 25937
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend 310P with Model Runner V2, `bad_words` no longer suppresses
+      valid next tokens when part or all of a blocked phrase's prefix comes
+      from the prompt.
