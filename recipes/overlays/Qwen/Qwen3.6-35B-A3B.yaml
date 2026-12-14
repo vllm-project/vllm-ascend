@@ -272,6 +272,161 @@ presets:
     default: true
     select: { frontend: python }
 
+  # shared_node splits the full host in half. Use explicit, disjoint device
+  # lists and point both role endpoints at the same host instead.
+  ascend_a3_pd:
+    label: A3 W8A8 direct 1P1D (one host)
+    description: >-
+      Run Prefill on NPUs 4,5 and Decode on NPUs 6,7 of one A3 host.
+      Set PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP.
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants: [ascend_w8a8_a3]
+    shared_node: false
+    router_port: 8000
+    source:
+      label: Qwen3.6-35B-A3B, section 5.3
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#53-prefill-decode-disaggregation
+    select: &direct_select
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features: { spec_decoding: true }
+      kv_offload: 'off'
+    remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
+    args:
+      - '--seed'
+      - '1024'
+      - '--tokenizer'
+      - Eco-Tech/Qwen3.6-35B-A3B-w8a8
+      - '--no-disable-hybrid-kv-cache-manager'
+      - '--max-num-batched-tokens'
+      - '16384'
+    json_args:
+      --additional-config:
+        enable_fused_mc2: 0
+        ascend_compilation_config: &direct_compilation
+          enable_npugraph_ex: true
+          enable_static_kernel: false
+          enable_super_kernel: false
+    env:
+      <<: &direct_env
+        NETWORK_CARD_NAME: $IFACE_NAME
+        GLOO_SOCKET_IFNAME: $IFACE_NAME
+        TP_SOCKET_IFNAME: $IFACE_NAME
+        HCCL_SOCKET_IFNAME: $IFACE_NAME
+        HCCL_BUFFSIZE: '1024'
+        HCCL_EXEC_TIMEOUT: '204'
+        HCCL_CONNECT_TIMEOUT: '120'
+        VLLM_KV_CACHE_LAYOUT: HND
+        VLLM_USE_V2_MODEL_RUNNER: '1'
+      VLLM_USE_FASTOKENS: '1'
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tp
+        devices: [4, 5]
+        args: ['--host', $PREFILL_NODE_1, '--port', '30060']
+        env: &direct_prefill_env
+          IP_ADDRESS: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
+        json_args:
+          --kv-transfer-config: &direct_prefill_kv
+            kv_buffer_device: npu
+            kv_port: '55440'
+            engine_id: '4'
+            kv_connector_extra_config: &direct_topology
+              prefill: { pp_size: null }
+              decode: { pp_size: null }
+      decode:
+        nodes: 1
+        parallelism: tp
+        devices: [6, 7]
+        args: ['--host', $DECODE_NODE_1, '--port', '30050']
+        env: &direct_decode_env
+          IP_ADDRESS: $DECODE_NODE_1
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
+        json_args:
+          --compilation-config: { cudagraph_mode: FULL_AND_PIECEWISE }
+          --kv-transfer-config: &direct_decode_kv
+            kv_buffer_device: npu
+            kv_port: '56460'
+            engine_id: '6'
+            kv_connector_extra_config: *direct_topology
+    runbook: |
+      Run both workers on one A3 host even if the page counts two nodes.
+      In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
+      service IP and `IFACE_NAME` to its network interface. Use NPUs 4,5
+      for Prefill and 6,7 for Decode (TP2 each).
+
+      Follow section 5.3 to load the bundled Mooncake library in each shell.
+      To use local weights, mount the weight directory and replace both the
+      model and tokenizer IDs with `/mnt/weight/Qwen3.6-35B-A3B-w8a8`.
+      Start the workers in separate shells with MooncakeConnectorV2. Once
+      ports 30060 and 30050 are ready, start the Ascend proxy on port 8000.
+      Set its `--host` to the same service IP to match the tutorial.
+
+  ascend_950dt_pd:
+    label: 950DT W8A8 MXFP8 direct 1P1D (one host)
+    description: >-
+      Run Prefill on NPU 0 and Decode on NPU 1 of one 950DT host.
+      Set PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP.
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [ascend_w8a8_mxfp8_a5]
+    shared_node: false
+    router_port: 8000
+    source:
+      label: Qwen3.6-35B-A3B, section 5.2
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.6-35B-A3B.html#52-prefill-decode-disaggregation-950dt-products
+    select: *direct_select
+    args: ['--seed', '1024', '--data-parallel-size-local', '1']
+    env: *direct_env
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tp
+        devices: [0]
+        args: ['--host', $PREFILL_NODE_1, '--port', '30060', '--max-num-batched-tokens', '65535']
+        env: *direct_prefill_env
+        json_args:
+          --compilation-config: { cudagraph_mode: PIECEWISE }
+          --additional-config:
+            ascend_compilation_config:
+              <<: *direct_compilation
+              enable_npugraph_ex: false
+          --kv-transfer-config:
+            <<: *direct_prefill_kv
+            kv_connector_extra_config: &direct_hixl
+              <<: *direct_topology
+              ascend_local_comm_res_path: /etc/hixlep
+      decode:
+        nodes: 1
+        parallelism: tp
+        devices: [1]
+        args: ['--host', $DECODE_NODE_1, '--port', '30050', '--max-num-batched-tokens', '300']
+        env: *direct_decode_env
+        json_args:
+          --additional-config:
+            ascend_compilation_config: *direct_compilation
+          --kv-transfer-config:
+            <<: *direct_decode_kv
+            kv_connector_extra_config: *direct_hixl
+    runbook: |
+      Run both workers on one 950DT host even if the page counts two nodes.
+      In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
+      service IP and `IFACE_NAME` to its network interface. Use NPU 0 for
+      Prefill and NPU 1 for Decode (TP1 each).
+
+      Prepare HIXL endpoints for NPUs 0 and 1 as described in section 5.2.
+      Add `-v /etc/hixlep:/etc/hixlep:ro` to both Docker commands. Load the
+      bundled Mooncake library in each shell and start the workers separately
+      with MooncakeConnectorV2. Once ports 30060 and 30050 are ready, start
+      the Ascend proxy on port 8000. Set its `--host` to the same service IP
+      to match the tutorial.
+
   ascend_a3_memcache_pd:
     label: A3 W8A8 1P1D MemCache (validation only)
     hardware: ascend_910c
@@ -608,14 +763,15 @@ presets:
       as described in section 5.4.
 
 notes:
-  - title: Choose the 1P1D MemCache preset for the single-host validation example
+  - title: Choose direct 1P1D or MemCache on a single host
     when:
       hardware: [ascend_910c, ascend_950dt]
       strategies: [pd_cluster]
     body: >-
-      Baseline uses dedicated hosts and cannot reproduce the tutorial's
-      same-host device assignments. For pooled validation use W8A8 on A3 or
-      W8A8 MXFP8 on 950DT with Ascend Router and MooncakeConnectorV2.
+      Use W8A8 on A3 or W8A8 MXFP8 on 950DT. For direct 1P1D, set
+      PREFILL_NODE_1 and DECODE_NODE_1 to the same service IP and keep
+      Ascend Router and MooncakeConnectorV2 selected. Choose MemCache
+      only for pooled validation.
       The C8 checkpoint is only covered by the single-node example.
 
 guide_sections:
@@ -640,10 +796,12 @@ guide_sections:
 
     For other deployments, use the [versioned scripts](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.6-35B-A3B.md#5-online-service-deployment).
     Section 5.1 uses two logical devices on Atlas 300I Duo with FP16 and TP2.
-    Sections 5.2 and 5.3 place MooncakeConnectorV2 on device 0 and device 1
-    on a single 950DT host, or on devices 4–5 and 6–7 on a single A3 host.
-    Use the tutorial scripts for these direct connections. To test section
-    5.4, choose the matching 1P1D MemCache preset on the W8A8 (A3) or W8A8
-    MXFP8 (950DT) checkpoint. It places both workers on the same host and
+    For direct 1P1D, select `ascend_950dt_pd` (section 5.2, NPUs 0 and 1)
+    or `ascend_a3_pd` (section 5.3, NPUs 4–5 and 6–7). Run both workers
+    on one host. Use the same service IP for `PREFILL_NODE_1` and
+    `DECODE_NODE_1`. On 950DT, mount `/etc/hixlep` for both workers.
+
+    To test section 5.4, choose the matching 1P1D MemCache preset on the
+    W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and
     routes through port 8000. Source `memcache-env.sh` in each shell. Use
     the pooled presets only for validation.
