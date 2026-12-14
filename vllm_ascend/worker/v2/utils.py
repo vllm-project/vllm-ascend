@@ -18,6 +18,7 @@ from vllm_ascend.compilation.acl_graph import (
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
@@ -59,6 +60,9 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                     continue
                 layer_obj = static_forward_context[layer_name]
                 kv_cache = layer_obj.kv_cache
+                if hasattr(layer_obj, "hisparse_block_stride"):
+                    # Indexer attention uses dense kernel IDs; the zeroer receives logical block IDs.
+                    kv_cache = hisparse_indexer_transfer_views(kv_cache, layer_obj)
                 layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
                 if layer_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]

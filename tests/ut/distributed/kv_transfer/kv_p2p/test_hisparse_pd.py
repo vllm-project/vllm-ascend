@@ -210,8 +210,12 @@ def test_pull_reads_split_mla_components_into_one_host_page():
 @pytest.mark.parametrize("api_mode", ["arrays", "list"])
 @pytest.mark.parametrize("tokens,nope_bytes,rope_bytes", [(2, 2, 1), (128, 512, 144)])
 @pytest.mark.parametrize("duplicate_page", [False, True])
-def test_pull_reorders_split_mla_page_before_bucket_completes(api_mode, tokens, nope_bytes, rope_bytes, duplicate_page):
+@pytest.mark.parametrize("local_tp,remote_tp,peer_rank", [(2, 2, 0), (1, 16, 13)])
+def test_pull_reorders_split_mla_page_before_bucket_completes(
+    api_mode, tokens, nope_bytes, rope_bytes, duplicate_page, local_tp, remote_tp, peer_rank
+):
     thread, remote = pull_layout()
+    thread.tp_size = local_tp
     page_bytes = tokens * (nope_bytes + rope_bytes)
     nope_page_bytes = tokens * nope_bytes
     rope_page_bytes = tokens * rope_bytes
@@ -227,7 +231,8 @@ def test_pull_reorders_split_mla_page_before_bucket_completes(api_mode, tokens, 
     remote.block_lens = [[nope_page_bytes, rope_page_bytes]]
     remote.layer_dcp_sizes = [1]
     remote.block_strides = [[nope_page_bytes, rope_page_bytes]]
-    peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    peers = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank
+    peer = peers[peer_rank] = peers.pop(0)
     peer.kv_caches_base_addr = [[ctypes.addressof(remote_nope), ctypes.addressof(remote_rope)]]
     peer.local_ip, peer.te_rpc_port = "127.0.0.1", 9000
     thread.local_metadata = NS(local_ip="127.0.0.1")
@@ -251,7 +256,9 @@ def test_pull_reorders_split_mla_page_before_bucket_completes(api_mode, tokens, 
         NS(batch_transfer_sync_read_arrays=read) if api_mode == "arrays" else NS(batch_transfer_sync_read=read)
     )
     blocks = [0, 1, 0] if duplicate_page else [0, 1]
-    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 2, 1, remote, {0: {(0, 0): [("req", blocks, blocks)]}})
+    thread._execute_tp_transfer_bucket(
+        0, 0, peer_rank, 1, remote_tp, 1, remote, {0: {(0, 0): [("req", blocks, blocks)]}}
+    )
     expected = b"".join(
         nope_data[page * nope_page_bytes + token * nope_bytes : page * nope_page_bytes + (token + 1) * nope_bytes]
         + rope_data[page * rope_page_bytes + token * rope_bytes : page * rope_page_bytes + (token + 1) * rope_bytes]
@@ -304,6 +311,35 @@ def test_pull_uses_selected_prefill_pcp_rank():
     sizes: list[npt.NDArray[np.uint64]] = []
     thread._append_spec_transfer_addresses(0, 1, 0, 2, 2, 1, {(0, 0): [("r", [1], [1])]}, remote, local, peer, sizes)
     assert _flatten_chunks(local, peer, sizes) == ([106, 110], [3004, 4002], [4, 2])
+
+
+def test_avsg_tp1_indexer_reads_one_complete_replica():
+    thread, remote = pull_layout()
+    thread.tp_size = thread.dcp_size = 1
+    thread.tp_rank = thread.pcp_rank = 0
+    spec = make_sfa_indexer_spec(block_size=2, replication_size=1)
+    thread.kv_cache_specs = [spec]
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = False
+    remote.layer_dcp_sizes = [1]
+    groups = thread._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 16, 1)
+    assert groups == [list(range(16))]
+    sources = [ctypes.create_string_buffer(bytes(range(n))) for n in (32, 8)]
+    dests = [ctypes.create_string_buffer(len(s.raw)) for s in sources]
+    thread.block_shapes = remote.block_shapes = [[(2, 8), (2, 2)]]
+    thread.block_strides = remote.block_strides = thread.block_lens = remote.block_lens = [[16, 4]]
+    thread.kv_caches_base_addr = [[ctypes.addressof(d) for d in dests]]
+    remote.metadata_by_pcp_rank[0].metadata_by_tp_rank = {
+        13: NS(kv_caches_base_addr=[[ctypes.addressof(s) for s in sources]])
+    }
+    local, peer, sizes = [], [], []
+    thread._append_spec_transfer_addresses(0, 0, 13, 1, 16, 1, {(0, 0): [("r", [0], [1])]}, remote, local, peer, sizes)
+    dst, src, lengths = _flatten_chunks(local, peer, sizes)
+    assert lengths == [16, 4]
+    for d, s, size in zip(dst, src, lengths, strict=True):
+        ctypes.memmove(d, s, size)
+    for d, s, size in zip(dests, sources, lengths, strict=True):
+        assert d.raw[:size] == s.raw[size : 2 * size]
+        assert d.raw[size:] == bytes(len(d.raw) - size)
 
 
 def test_pull_rejects_different_component_sizes():

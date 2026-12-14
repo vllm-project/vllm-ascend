@@ -215,9 +215,12 @@ class AscendMLAAttention(MLAAttention):
         return self._get_ascend_cache_layout(vllm_config, spec, spec.is_draft)
 
     def _get_ascend_cache_layout(self, vllm_config: VllmConfig, spec: MLAAttentionSpec, is_draft: bool):
-        if (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
+        owner = getattr(self.impl, "avsg_layer", None)
+        if owner is None and (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
+            owner = hisparse_cache.runtime
+        if owner is not None:
             assert isinstance(spec, MLAAttentionSpec)
-            return self._get_hisparse_kv_cache_spec(spec, hisparse_cache)
+            return self._get_hisparse_kv_cache_spec(spec, owner.is_group_leader)
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
         if isinstance(spec, SlidingWindowMLASpec):
             # DFlash precomputes every context row. Retain the full KV cache
@@ -276,7 +279,7 @@ class AscendMLAAttention(MLAAttention):
         )
         return AscendMLAAttentionSpec(**values)
 
-    def _get_hisparse_kv_cache_spec(self, spec: MLAAttentionSpec, hisparse_cache: Any) -> MLAAttentionSpec:
+    def _get_hisparse_kv_cache_spec(self, spec: MLAAttentionSpec, is_group_leader: bool) -> MLAAttentionSpec:
         """Publish Core's row-packed source spec and index-group leadership."""
         head_size = spec.head_size
         dtype = spec.dtype
@@ -289,7 +292,7 @@ class AscendMLAAttention(MLAAttention):
             spec,
             head_size=head_size,
             dtype=dtype,
-            is_index_group_leader=hisparse_cache.runtime.is_group_leader,
+            is_index_group_leader=is_group_leader,
         )
 
     def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:

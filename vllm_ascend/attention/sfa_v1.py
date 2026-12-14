@@ -68,6 +68,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_V_CACHE_NPU_INDEX,
 )
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.hisparse import avsg_enabled
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
@@ -528,7 +529,12 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
-        if get_current_vllm_config().attention_config.hisparse_config is not None:
+        config = get_current_vllm_config().attention_config.hisparse_config
+        if config is not None:
+            if avsg_enabled(config):
+                from vllm_ascend.hisparse.avsg.attention import AVSGImpl
+
+                return AVSGImpl
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl

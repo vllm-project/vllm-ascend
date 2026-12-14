@@ -1,0 +1,635 @@
+diff --git a/vllm/config/attention.py b/vllm/config/attention.py
+index 4131421..9247816 100644
+--- a/vllm/config/attention.py
++++ b/vllm/config/attention.py
+@@ -21,6 +21,9 @@ MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
+ class HiSparseConfig:
+     """Configuration for HiSparse sparse-MLA KV offloading."""
+ 
++    enable_avsg: bool = False
++    """Use AVSG direct Host decode on the consumer."""
++
+     device_buffer_size: int | None = Field(default=None, gt=0)
+     """Total per-request GPU hot-buffer rows, including the newest-token slot.
+ 
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+index 04c4e25..f9d18ea 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+@@ -170,6 +170,10 @@ class HiSparseConnectorScheduler:
+         for new_block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
+             if new_block_ids is not None:
+                 source_block_ids.extend(new_block_ids[source_group_id])
++        if not self.coordinator.resident_managers:
++            return HiSparseConnectorMetadata(
++                command, host_block_copies, tuple(source_block_ids), {}, False, {}
++            )
+         row_mirrors = {}
+         for request_id, scheduled_start, scheduled_count in scheduled_requests:
+             mirror_start = scheduled_start
+@@ -191,10 +195,7 @@ class HiSparseConnectorScheduler:
+                 ),
+             )
+         return HiSparseConnectorMetadata(
+-            command,
+-            host_block_copies,
+-            tuple(source_block_ids),
+-            row_mirrors,
++            command, host_block_copies, tuple(source_block_ids), row_mirrors,
+             self.coordinator.all_context_pages_resident(scheduled_requests),
+             self.coordinator.take_residency_updates(
+                 scheduler_output.num_scheduled_tokens
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+index 3278368..2a4c866 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+@@ -5,7 +5,8 @@
+ from __future__ import annotations
+ 
+ from collections import deque
+-from collections.abc import Mapping, Sequence
++from collections.abc import Iterator, Mapping, Sequence
++from contextlib import contextmanager
+ from dataclasses import dataclass
+ from functools import partial
+ from typing import TYPE_CHECKING, Any, NamedTuple
+@@ -219,32 +220,36 @@ class HiSparseConnectorWorker:
+         if len(host_pools) != 1:
+             raise RuntimeError("HiSparse caches must share one host pool.")
+         host_pool = next(iter(host_pools.values()))
+-        shared_host_region = host_pool.shared_region
+-        pinned_host_pools = host_pool.pinned
+-        is_host_writer = (
+-            shared_host_region is None or get_tensor_model_parallel_rank() == 0
+-        )
+-        host_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
+-        assert host_num_blocks is not None
+-        try:
++        with self._register_host_pool(host_pool, cache_handles):
+             self.initialize(
+                 cache_handles,
+                 cache_layer_names,
+                 self.vllm_config.scheduler_config.max_num_seqs,
+-                host_num_blocks,
++                self.host_num_blocks,
+                 hot_backing.device,
+-                pinned_host_pools,
+-                shared_host_region=shared_host_region,
+-                is_host_writer=is_host_writer,
++                self.pinned_host_pools,
++                shared_host_region=self.shared_host_region,
++                is_host_writer=self.is_host_writer,
+             )
++
++    @contextmanager
++    def _register_host_pool(self, pool: HiSparseHostPool, handles: Sequence) -> Iterator[None]:
++        if self._initialized:
++            raise RuntimeError("HiSparse connector worker is already initialized.")
++        if not handles:
++            raise RuntimeError("HiSparse worker requires bound caches.")
++        self.cache_handles = handles
++        self.pinned_host_pools = pool.pinned
++        self.shared_host_region = pool.shared_region
++        try:
++            self.host_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
++            assert self.host_num_blocks is not None
++            self.is_host_writer = pool.shared_region is None or get_tensor_model_parallel_rank() == 0
++            yield
+         except Exception:
+-            release_pinned_state(
+-                pinned_host_pools,
+-                shared_host_region,
+-            )
+-            for cache in cache_handles:
+-                cache.unbind_cache()
+-            drop_hisparse_host_pool(self.vllm_config)
++            # A backend may substitute a local region while setting up DMA.
++            self.shared_host_region = pool.shared_region
++            self._release_caches()
+             raise
+ 
+     def initialize(
+@@ -507,7 +512,7 @@ class HiSparseConnectorWorker:
+     def _copy_host_blocks(
+         self,
+         host_block_copies: Sequence[KVCacheBlockCopy],
+-        previous_host_write_event: torch.Event,
++        previous_host_write_event: torch.Event | torch.Stream,
+     ) -> None:
+         if not host_block_copies:
+             return
+@@ -978,6 +983,9 @@ class HiSparseConnectorWorker:
+             self._slot_mapping_staging.stream.synchronize()
+         if self.dma_stream is not None:
+             self.dma_stream.synchronize()
++        self._release_caches()
++
++    def _release_caches(self) -> None:
+         release_pinned_state(
+             self.pinned_host_pools,
+             self.shared_host_region,
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index 93de5b9..3de9109 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_utils import (
+     update_kv_cache_capacity,
+ )
+ from vllm.v1.hisparse.layout import (
++    compact_avsg_layout,
+     get_hisparse_host_pool_bytes,
+     get_hisparse_kv_cache_config,
+     get_hisparse_kv_cache_groups,
+@@ -302,8 +303,12 @@ def _pool_bytes_per_block(
+     `available_memory` into `num_blocks`. Used to compute the effective KV cache
+     capacity once `num_gpu_blocks_override` is applied.
+     """
++    device_groups = [group for group in kv_cache_groups if not group.host_resident]
++    compact = compact_avsg_layout(vllm_config, device_groups)
++    if compact:
++        return compact.bytes_per_block
+     return _get_kv_cache_bytes_per_block(
+-        [group for group in kv_cache_groups if not group.host_resident],
++        device_groups,
+         vllm_config.cache_config.get_resolved_kv_cache_layout(),
+     )
+ 
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 84b2cc3..432df87 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2422,6 +2422,13 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
+     def require_hot(self, request_id: str) -> None:
+         self.hot_required.add(request_id)
+ 
++    def _needs_hot(self, request_id: str) -> bool:
++        # Without a resident tier every decode needs a Hot region, including
++        # requests admitted cold or replayed after preemption.
++        return request_id in self.hot_required or (
++            self.coordinator is not None and not self.coordinator.resident_managers
++        )
++
+     def has_hot(self, request_id: str) -> bool:
+         return len(self.req_to_blocks.get(request_id, ())) == self.blocks_per_request
+ 
+@@ -2444,7 +2451,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
+         resumes_host_prefix = (
+             num_local_computed_tokens > 0 and request_id not in self.num_cached_block
+         )
+-        if host_import or resumes_host_prefix or request_id in self.hot_required:
++        if host_import or resumes_host_prefix or self._needs_hot(request_id):
+             return self.get_num_required_blocks(request_id)
+         return 0
+ 
+@@ -2481,7 +2488,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
+     ) -> list[KVCacheBlock]:
+         # Cold admissions can bypass add_local_computed_blocks.
+         self.num_cached_block[request_id] = 0
+-        if request_id not in self.hot_required:
++        if not self._needs_hot(request_id):
+             return []
+         req_blocks = self.req_to_blocks[request_id]
+         num_new_blocks = self.blocks_per_request - len(req_blocks)
+diff --git a/vllm/v1/hisparse/backend.py b/vllm/v1/hisparse/backend.py
+index aa0766c..3caaca8 100644
+--- a/vllm/v1/hisparse/backend.py
++++ b/vllm/v1/hisparse/backend.py
+@@ -36,6 +36,10 @@ class HiSparseBackend:
+     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
+         """Validate device cache formats before allocating or pinning storage."""
+ 
++    def direct_hot_handle(self, layer: Any) -> Any:
++        """Return the layer handle used for direct Host/Hot binding, if supported."""
++        return None
++
+     def prepare_kv_cache_views(
+         self,
+         kv_cache_config: KVCacheConfig,
+diff --git a/vllm/v1/hisparse/binding.py b/vllm/v1/hisparse/binding.py
+index 901ddfc..166e7b2 100644
+--- a/vllm/v1/hisparse/binding.py
++++ b/vllm/v1/hisparse/binding.py
+@@ -235,6 +235,7 @@ def init_hisparse_kv_cache(
+     backend = get_hisparse_backend()
+     backend.validate_kv_cache_config(kv_cache_config)
+     host_pool = get_hisparse_host_pool(vllm_config, kv_cache_config)
++    direct = getattr(vllm_config.attention_config.hisparse_config, "enable_avsg", False)
+     try:
+         kv_caches = allocate_hisparse_kv_caches(
+             kv_cache_config,
+@@ -251,15 +252,21 @@ def init_hisparse_kv_cache(
+             kv_caches=kv_caches,
+             block_tables=block_tables,
+             host_pool=host_pool,
++            direct=direct,
+         )
+-        initialize_hisparse_runtime_buffers(
+-            cache_handles,
+-            max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
+-        )
++        if direct:
++            indices = torch.full((vllm_config.scheduler_config.max_num_seqs,), -1, device=device, dtype=torch.int32)
++            for handle in cache_handles:
++                handle.request_state_indices = indices
++        else:
++            initialize_hisparse_runtime_buffers(
++                cache_handles,
++                max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
++            )
+         return kv_caches
+     except Exception:
+         release_pinned_state(host_pool.pinned, host_pool.shared_region)
+-        unbind_hisparse_caches(forward_context)
++        unbind_hisparse_caches(forward_context, direct=direct)
+         drop_hisparse_host_pool(vllm_config)
+         raise
+ 
+@@ -273,13 +280,26 @@ def _get_hisparse_cache(
+     return hisparse_cache
+ 
+ 
+-def unbind_hisparse_caches(forward_context: dict[str, Any]) -> None:
++def unbind_hisparse_caches(forward_context: dict[str, Any], *, direct: bool = False) -> None:
+     """Detach HiSparse cache bindings without unregistering the host pool."""
++    backend = get_hisparse_backend() if direct else None
+     for layer in forward_context.values():
+-        if (cache := getattr(layer, "hisparse_cache", None)) is not None:
++        cache = backend.direct_hot_handle(layer) if backend else getattr(layer, "hisparse_cache", None)
++        if cache is not None:
+             cache.unbind_cache()
+ 
+ 
++def _get_hot_binding(layer: Any, direct: bool) -> tuple[Any, Any]:
++    if direct:
++        handle = get_hisparse_backend().direct_hot_handle(layer)
++        if handle is None:
++            raise ValueError("Missing direct HiSparse Hot handle.")
++        return handle, handle
++    handle = layer.hisparse_cache
++    assert handle is not None
++    return handle, handle.runtime
++
++
+ def _tensor_placements(
+     kv_cache_config: KVCacheConfig,
+ ) -> dict[str, tuple[KVCacheTensor, int]]:
+@@ -301,6 +321,7 @@ def bind_hisparse_kv_caches(
+     kv_caches: dict[str, torch.Tensor],
+     block_tables: "BlockTables",
+     host_pool: HiSparseHostPool,
++    direct: bool = False,
+ ) -> list[HiSparseCacheHandle]:
+     """Bind existing cache storage and block tables; return the bound handles."""
+     assert host_pool.registered is not None
+@@ -346,7 +367,7 @@ def bind_hisparse_kv_caches(
+             cache_handle.runtime.resident_source_index = resident_source_index
+ 
+     hot_backing: torch.Tensor | None = None
+-    cache_handles: list[HiSparseCacheHandle] = []
++    bindings = {}
+     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+         if not isinstance(group.kv_cache_spec, HiSparseHotSpec):
+             continue
+@@ -360,10 +381,11 @@ def bind_hisparse_kv_caches(
+             ):
+                 raise RuntimeError("HiSparse hot tensors must share one GPU backing.")
+             layer_name = cache_name[: -len(HISPARSE_HOT_SUFFIX)]
+-            cache_handle = _get_hisparse_cache(forward_context, layer_name)
++            layer = forward_context[layer_name]
++            cache_handle, hot_binding = _get_hot_binding(layer, direct)
+             tensor_config, byte_offset = tensor_configs[cache_name]
+             assert not tensor_config.host_resident
+-            cache_handle.runtime.bind_hot_cache(
++            hot_binding.bind_hot_cache(
+                 raw_tensor,
+                 byte_offset=byte_offset,
+                 block_stride=tensor_config.block_stride,
+@@ -371,40 +393,40 @@ def bind_hisparse_kv_caches(
+                 block_size=group.kv_cache_spec.block_size,
+                 block_table=block_tables.input_block_tables[group_id],
+             )
+-            resident = cache_handle.view
+-            hot = cache_handle.runtime.hot
+-            assert resident is not None
+-            if (
+-                resident.cache.untyped_storage().data_ptr()
+-                != hot.cache.untyped_storage().data_ptr()
+-                or resident.cache.data_ptr() != hot.cache.data_ptr()
+-                or resident.cache.stride() != hot.cache.stride()
+-            ):
+-                raise RuntimeError("HiSparse resident and hot layouts must match.")
+-            source_cache = kv_caches[layer_name]
+-            assert source_cache.untyped_storage().data_ptr() == (
+-                host_pool.registered.untyped_storage().data_ptr()
+-            )
+-            cache_handle.draft_layer = forward_context[layer_name].is_draft_layer
+-            cache_handle.runtime.host_pool = host_pool
+-            cache_handle.runtime.bind_source_cache(
+-                source_cache,
+-                registered_host_pool=host_pool.registered,
+-            )
+-            cache_handles.append(cache_handle)
++            if not direct:
++                resident = cache_handle.view
++                hot = cache_handle.runtime.hot
++                assert resident is not None
++                if (
++                    resident.cache.untyped_storage().data_ptr()
++                    != hot.cache.untyped_storage().data_ptr()
++                    or resident.cache.data_ptr() != hot.cache.data_ptr()
++                    or resident.cache.stride() != hot.cache.stride()
++                ):
++                    raise RuntimeError("HiSparse resident and hot layouts must match.")
++            bindings[layer_name] = (layer, cache_handle)
+             # The hot slab is raw storage owned by the runtime, not a layer
+             # cache: nothing downstream binds or registers it.
+             del kv_caches[cache_name]
+ 
+-    if hot_backing is None or not cache_handles:
++    if not bindings:
+         raise RuntimeError("HiSparse found no hot-cache handles.")
+     (source_group_id,) = kv_cache_config.host_group_ids
+-    for cache_handle in cache_handles:
+-        cache_handle.source_block_table = block_tables.input_block_tables[
+-            source_group_id
+-        ]
+-        cache_handle.mirror_slot_mapping = block_tables.slot_mappings[source_group_id]
+-    return cache_handles
++    source_names = kv_cache_config.kv_cache_groups[source_group_id].layer_names
++    if bindings.keys() != set(source_names):
++        raise ValueError("HiSparse Host and Hot layer sets must match")
++    for name, (layer, handle) in bindings.items():
++        binding = handle if direct else handle.runtime
++        source = kv_caches[name]
++        if source.untyped_storage().data_ptr() != host_pool.registered.untyped_storage().data_ptr():
++            raise ValueError("HiSparse Source does not belong to its registered Host pool")
++        binding.host_pool = host_pool
++        binding.bind_source_cache(source, registered_host_pool=host_pool.registered)
++        handle.draft_layer = layer.is_draft_layer
++        handle.source_block_table = block_tables.input_block_tables[source_group_id]
++        handle.mirror_slot_mapping = block_tables.slot_mappings[source_group_id]
++    # Return Hot group order: followers consume the leader's bound cache ops.
++    return [handle for _, handle in bindings.values()]
+ 
+ 
+ def rebind_hisparse_device_caches(
+@@ -420,6 +442,10 @@ def rebind_hisparse_device_caches(
+     views and hot entries are dropped.
+     """
+     tensor_configs = _tensor_placements(kv_cache_config)
++    direct = not any(
++        isinstance(group.kv_cache_spec, HiSparseResidentSpec)
++        for group in kv_cache_config.kv_cache_groups
++    )
+     for group in kv_cache_config.kv_cache_groups:
+         spec = group.kv_cache_spec
+         for cache_name in group.layer_names:
+@@ -442,7 +468,7 @@ def rebind_hisparse_device_caches(
+                 kv_caches[cache_name] = cache_handle.view.cache
+             elif isinstance(spec, HiSparseHotSpec):
+                 layer_name = cache_name[: -len(HISPARSE_HOT_SUFFIX)]
+-                runtime = _get_hisparse_cache(forward_context, layer_name).runtime
++                _, runtime = _get_hot_binding(forward_context[layer_name], direct)
+                 tensor_config, byte_offset = tensor_configs[cache_name]
+                 runtime.bind_hot_cache(
+                     kv_caches.pop(cache_name),
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+index a00ee67..c8048ef 100644
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -144,6 +144,7 @@ class HiSparseCoordinator:
+                 self.host_group_id = group_id
+                 self.host_manager = manager
+                 manager.coordinator = self
++                self._device_pool = manager.block_pool
+                 manager.bind_host_pool(num_host_blocks)
+         self.transition_watermark = 0
+         if self.resident_managers:
+@@ -197,7 +198,7 @@ class HiSparseCoordinator:
+ 
+     @property
+     def gpu_pool(self) -> BlockPool:
+-        return self.resident_managers[0].block_pool
++        return self.resident_managers[0].block_pool if self.resident_managers else self._device_pool
+ 
+     def _num_resident_pages(self, request_id: str) -> int:
+         return min(
+@@ -550,7 +551,13 @@ class HiSparseCoordinator:
+             len(request.block_hashes) * manager.block_pool.hash_block_size,
+         )
+         request_id = request.request_id
+-        self._get_request_state(request_id).publication = _PendingPublication(
++        state = self._get_request_state(request_id)
++        if not self.resident_managers and request_id not in self._pending_imports:
++            # Local Host rows use the native committed prefix. Pages still
++            # arriving from P only become readable on successful completion.
++            completed = min(num_computed_tokens, request.num_computed_tokens)
++            state.ready_prefix_pages = max(state.ready_prefix_pages, completed // manager.block_size)
++        state.publication = _PendingPublication(
+             request=request,
+             num_computed_tokens=num_computed_tokens,
+             num_pages=num_computed_tokens // manager.block_size,
+@@ -633,6 +640,10 @@ class HiSparseCoordinator:
+     def complete_host_import(self, request_id: str, num_computed_tokens: int) -> None:
+         """Publish externally populated host pages after connector completion."""
+         if not self.resident_managers:
++            assert self.host_manager is not None
++            state = self._get_request_state(request_id)
++            state.ready_prefix_pages = max(state.ready_prefix_pages, num_computed_tokens // self.host_manager.block_size)
++            self._publish_host_blocks_if_ready(request_id)
+             return
+         block_size = self.resident_managers[0].block_size
+         num_pages = num_computed_tokens // block_size
+diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
+index b1153bb..b5f8199 100644
+--- a/vllm/v1/hisparse/layout.py
++++ b/vllm/v1/hisparse/layout.py
+@@ -5,6 +5,8 @@ from collections import defaultdict
+ from dataclasses import dataclass, replace
+ from typing import cast
+
++import torch
++
+ from vllm.config import VllmConfig
+ from vllm.config.kv_transfer import hisparse_host_pool_gib
+ from vllm.logger import init_logger
+@@ -242,19 +244,20 @@ def _fill_hisparse_groups(
+                 f"got {alignments}."
+             )
+         names = [name for name, _ in layers]
+-        resident_groups.append(
+-            KVCacheGroupSpec(
+-                [
+-                    name[: -len(HISPARSE_HOT_SUFFIX)] + HISPARSE_RESIDENT_SUFFIX
+-                    for name in names
+-                ],
+-                HiSparseResidentSpec(
+-                    block_size=gpu_block_size,
+-                    page_size=page_size,
+-                ),
+-                enable_kv_transfer=False,
++        if not vllm_config.attention_config.hisparse_config.enable_avsg:
++            resident_groups.append(
++                KVCacheGroupSpec(
++                    [
++                        name[: -len(HISPARSE_HOT_SUFFIX)] + HISPARSE_RESIDENT_SUFFIX
++                        for name in names
++                    ],
++                    HiSparseResidentSpec(
++                        block_size=gpu_block_size,
++                        page_size=page_size,
++                    ),
++                    enable_kv_transfer=False,
++                )
+             )
+-        )
+         hot_groups.append(
+             KVCacheGroupSpec(
+                 names,
+@@ -342,6 +345,98 @@ def create_hisparse_layout(
+     )
+ 
+ 
++@dataclass(frozen=True)
++class _CompactAVSGLayout:
++    hot_groups: list[KVCacheGroupSpec]
++    index_layers: list[str]
++    hot_page_bytes: int
++    index_page_bytes: int
++    per_lane: int
++    used: int
++    tail_bytes: int
++    bytes_per_block: int
++    dense_index_layers: tuple[str, ...] = ()
++    dense_index_page_bytes: int = 0
++
++    def tensors(self, num_blocks: int) -> list[KVCacheTensor]:
++        size = num_blocks * self.bytes_per_block
++        # Keep the indexer-only segment first so each Hot suffix spans whole pages.
++        dense_bytes = num_blocks * len(self.dense_index_layers) * self.dense_index_page_bytes
++        start = dense_bytes + num_blocks * self.tail_bytes
++        lane_stride = num_blocks * self.hot_page_bytes
++        tensors = [
++            KVCacheTensor(size=size, layers=group.layer_names, offset=start,
++                          layer_stride=lane_stride, block_stride=self.hot_page_bytes)
++            for group in self.hot_groups
++        ]
++        for first in range(0, self.used, self.per_lane):
++            tensors.append(KVCacheTensor(
++                size=size, layers=self.index_layers[first:min(first + self.per_lane, self.used)],
++                offset=start + first // self.per_lane * lane_stride,
++                layer_stride=self.index_page_bytes, block_stride=self.hot_page_bytes,
++            ))
++        if self.tail_bytes:
++            tensors.append(KVCacheTensor(size=size, layers=self.index_layers[self.used:], offset=dense_bytes,
++                                         layer_stride=self.index_page_bytes, block_stride=self.tail_bytes))
++        if self.dense_index_layers:
++            tensors.append(KVCacheTensor(size=size, layers=list(self.dense_index_layers), offset=0,
++                                         layer_stride=num_blocks * self.dense_index_page_bytes,
++                                         block_stride=self.dense_index_page_bytes))
++        return tensors
++
++
++def compact_avsg_layout(
++    config: VllmConfig, groups: list[KVCacheGroupSpec]
++) -> _CompactAVSGLayout | None:
++    """Place C8 Hot layers in dense strips aliased by the indexer block owner."""
++    hisparse = config.attention_config.hisparse_config
++    if not getattr(hisparse, "enable_avsg", False):
++        return None
++    if not config.cache_config.get_resolved_kv_cache_layout().is_block_outermost:
++        return None
++    hot = [g for g in groups if isinstance(g.kv_cache_spec, HiSparseHotSpec)]
++    index = [g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER]
++    if not hot or len(index) != 1 or len(hot) + 1 != len(groups):
++        return None
++    index_group = index[0]
++    if not isinstance(index_group.kv_cache_spec, UniformTypeKVCacheSpecs):
++        return None
++    layer_specs = index_group.kv_cache_spec.kv_cache_specs
++    names = [n for n in index_group.layer_names if getattr(layer_specs[n], "cache_sparse_li_c8", False)]
++    dense_names = tuple(n for n in index_group.layer_names if not getattr(layer_specs[n], "cache_sparse_li_c8", False))
++    index_specs = {layer_specs[n] for n in names}
++    hot_specs = {g.kv_cache_spec for g in hot}
++    if len(index_specs) != 1 or len(hot_specs) != 1:
++        return None
++    idx = index_specs.pop()
++    spec = hot_specs.pop()
++    if not getattr(idx, "cache_sparse_li_c8", False) or idx.block_size != spec.block_size:
++        return None
++    h, i = spec.page_size_bytes, idx.page_size_bytes
++    align = idx.get_block_stride_alignment()
++    if h < i or h % spec.get_block_stride_alignment() or h % align or i % align:
++        return None
++
++    lanes = max(len(g.layer_names) for g in hot)
++    per_lane = h // i
++    used = min(len(names), lanes * per_lane)
++    tail = (len(names) - used) * i
++    dense_page = 0
++    if dense_names:
++        dense_specs = {layer_specs[n] for n in dense_names}
++        if len(dense_specs) != 1:
++            return None
++        dense = dense_specs.pop()
++        if (dense.dtype != torch.bfloat16 or dense.block_size != spec.block_size
++                or getattr(dense, "scale_dim", None) != 0
++                or dense.page_size_bytes % dense.get_block_stride_alignment()
++                or dense.page_size_bytes % align):
++            return None
++        dense_page = dense.page_size_bytes
++    size = lanes * h + tail + len(dense_names) * dense_page
++    return _CompactAVSGLayout(hot, names, h, i, per_lane, used, tail, size, dense_names, dense_page)
++
++
+ def _build_hisparse_kv_cache_tensors(
+     kv_cache_groups: list[KVCacheGroupSpec],
+     num_blocks: int,
+@@ -412,13 +507,19 @@ def get_hisparse_kv_cache_config(
+     device_groups = hisparse_layout.device_groups
+     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+     validate_kv_cache_layout(layout, device_groups)
+-    bytes_per_block = _get_kv_cache_bytes_per_block(device_groups, layout)
++    compact = compact_avsg_layout(vllm_config, device_groups)
++    bytes_per_block = (
++        compact.bytes_per_block if compact else _get_kv_cache_bytes_per_block(device_groups, layout)
++    )
+     num_blocks = may_override_num_blocks(
+         vllm_config, available_memory // bytes_per_block
+     )
+     size = bytes_per_block * num_blocks
+-    kv_cache_tensors = _build_hisparse_kv_cache_tensors(
+-        device_groups, num_blocks, size, layout, bytes_per_block
++    kv_cache_tensors = (
++        compact.tensors(num_blocks)
++        if compact else _build_hisparse_kv_cache_tensors(
++            device_groups, num_blocks, size, layout, bytes_per_block
++        )
+     )
+ 
+     host_groups = [hisparse_layout.source_group]
+@@ -436,7 +537,7 @@ def get_hisparse_kv_cache_config(
+     )
+     logger.info_once(
+         "HiSparse HMA: %.1f GiB host source (%d blocks), %.1f GiB shared "
+-        "GPU indexer/resident/hot pool (%d blocks).",
++        "GPU pool (%d blocks).",
+         host_size / 2**30,
+         hisparse_layout.host_num_blocks,
+         size / 2**30,
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index c8f0353..a609338 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -1165,7 +1165,10 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
+     if (model := getattr(runner, "model", None)) is not None:
+         layers = itertools.chain(layers, model.modules())
+     clear_layer_kv_caches(layers)
+-    unbind_hisparse_caches(runner.compilation_config.static_forward_context)
++    unbind_hisparse_caches(
++        runner.compilation_config.static_forward_context,
++        direct=getattr(runner.vllm_config.attention_config.hisparse_config, "enable_avsg", False),
++    )
+     runner.cache_config.num_gpu_blocks = None
+     runner.maybe_remove_all_loras(runner.lora_config)
+     gc.collect()

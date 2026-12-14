@@ -30,7 +30,7 @@ from vllm_ascend.attention.sfa_v1 import (
     needs_pcp_kv_gather,
 )
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse import avsg_enabled, cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
@@ -150,7 +150,9 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
-        _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
+        self._stage_resident = not avsg_enabled(vllm_config.attention_config.hisparse_config)
+        if self._stage_resident:
+            _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -192,7 +194,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
                 get_pcp_group().world_size if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded) else 1
             )
             prepare_pcp_query_metadata(metadata, self._pcp_request_state_indices, local_states, write_world_size)
-        if metadata.num_prefills:
+        if metadata.num_prefills and self._stage_resident:
             # All layers in this metadata batch share the same token extent.
             rows = torch.arange(metadata.num_input_tokens, dtype=torch.int32, device=self.device)
             assert metadata.query_start_loc is not None
@@ -247,6 +249,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
+        self._bind_index_group(builder, row_width)
+        self.topk = self.index_group.logical_topk_indices.shape[-1]
+        if self.topk % 128:
+            raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
+        max_rows = max(
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def _bind_index_group(self, builder, row_width):
         self.index_group, self.index_group_index = builder.register_layer(
             self.has_indexer and not self.skip_topk,
             self.vllm_config,
@@ -256,14 +269,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if not isinstance(self.index_group, HiSparseMLAIndexGroup):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
-        self.topk = self.index_group.logical_topk_indices.shape[-1]
-        if self.topk % 128:
-            raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
-        max_rows = max(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
-        )
-        self._kv_staging_capacity = (max_rows + 127) // 128 * 128
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -395,16 +400,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
         cache = self.hisparse_cache
         destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
-        result = super()._sfa_preprocess_prolog_v3(
+        result = self._prolog_to_pages(hidden_states, destination, cos, sin, mapping, attn_metadata)
+        finish_hisparse_kv_update(cache, attn_metadata)
+        return result
+
+    def _prolog_to_pages(self, hidden_states, destination, cos, sin, mapping, attn_metadata):
+        return super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),
             cos,
             sin,
-            self._prolog_slot_mapping(mapping, rows),
+            self._prolog_slot_mapping(mapping, hidden_states.shape[0]),
             attn_metadata=attn_metadata,
         )
-        finish_hisparse_kv_update(cache, attn_metadata)
-        return result
 
     def _sync_pcp_kv_cache(self, kv_cache, attn_metadata):
         scratch, _ = self._pcp_prolog_workspace()
