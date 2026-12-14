@@ -138,9 +138,20 @@ class LayerwiseSessionTracker:
             keys_to_end = self._release_active_owners_locked(req_ids)
             for req_id in req_ids:
                 self._request_load_entries.pop(req_id, None)
+            # Most pending keys have one owner even when many requests finish together.
+            terminal_count = len(req_ids)
+            single_id = next(iter(req_ids)) if terminal_count == 1 else None
             for key, owners in list(self._pending_put_owners.items()):
-                for req_id in req_ids:
-                    owners.pop(req_id, None)
+                if single_id is not None:
+                    owners.pop(single_id, None)
+                elif len(owners) < terminal_count:
+                    # Snapshot only the smaller owner map before mutating it.
+                    for owner in tuple(owners):
+                        if owner in req_ids:
+                            del owners[owner]
+                else:
+                    for req_id in req_ids:
+                        owners.pop(req_id, None)
                 if not owners:
                     del self._pending_put_owners[key]
             return keys_to_end
