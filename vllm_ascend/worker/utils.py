@@ -220,26 +220,31 @@ def _batch_page_views(views, copies):
         return False
     if not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY):
         return False
+    return _submit_page_plan([(views, copies)], views[0].device)
+
+
+def _submit_page_plan(plan, device):
     # Disjoint logical page IDs were checked by the planner. Verify aliasing
     # against the bytes touched here; allocation ranges can overlap for KV planes.
     src, dst, sizes = [], [], []
-    for view in views:
-        width = view.element_size()
-        layout = _kv_page_byte_segments(tuple(view.shape[1:]), view.stride()[1:], view.stride(0), width)
-        if layout is None or view.device != views[0].device:
-            return False
-        offsets, size = layout
-        if len(src) + len(offsets) * len(copies) > 65535:
-            return False
-        ptr = view.data_ptr()
-        stride = view.stride(0) * width
-        for c in copies:
-            start = ptr + c.src_block_id * stride
-            end = ptr + c.dst_block_id * stride
-            for offset in offsets:
-                src.append(start + offset)
-                dst.append(end + offset)
-                sizes.append(size)
+    for views, copies in plan:
+        for view in views:
+            width = view.element_size()
+            layout = _kv_page_byte_segments(tuple(view.shape[1:]), view.stride()[1:], view.stride(0), width)
+            if layout is None or view.device != device:
+                return False
+            offsets, size = layout
+            if len(src) + len(offsets) * len(copies) > 65535:
+                return False
+            ptr = view.data_ptr()
+            stride = view.stride(0) * width
+            for c in copies:
+                start = ptr + c.src_block_id * stride
+                end = ptr + c.dst_block_id * stride
+                for offset in offsets:
+                    src.append(start + offset)
+                    dst.append(end + offset)
+                    sizes.append(size)
     # Reads may overlap each other. Reject any other overlap, preserving
     # the ordering of the original per-view path for aliased layouts.
     ranges = [(x, x + n, False) for x, n in zip(src, sizes)]
@@ -253,7 +258,7 @@ def _batch_page_views(views, copies):
         else:
             read_end = max(read_end, end)
     desc = torch.tensor([src, dst, sizes], dtype=torch.int64, pin_memory=True, device="cpu")
-    x, y, lengths = desc.to(views[0].device, non_blocking=True).unbind(0)
+    x, y, lengths = desc.to(device, non_blocking=True).unbind(0)
     batch_memcpy_kernel[(len(src),)](x, y, lengths, BLOCK_SIZE=8192)
     return True
 
@@ -286,6 +291,15 @@ def defer_grouped_kv_cache_copies(
         yield
     finally:
         scheduler_output.kv_cache_block_copies = copies
+    # Distinct group owners may still share physical storage. Check every
+    # destination byte span against all sources and writes before submission.
+    if (
+        len(plan) > 1
+        and plan[0][0][0].device.type == "npu"
+        and get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
+        and _submit_page_plan(plan, plan[0][0][0].device)
+    ):
+        return
     for pages, group_copies in plan:
         if _batch_page_views(pages, group_copies):
             continue
@@ -320,10 +334,11 @@ def _prepare_grouped_kv_cache_copies(
     group_by_dst: dict[int, int] = {}
     # Reverse copies preserve a block hash rather than installing the new
     # block in the request table. Resolve those pages from the retained hash.
+    sources_by_dst = {c.dst_block_id: c.src_block_id for c in copies}
     for src, dst, owner in getattr(scheduler_output, "_ascend_cow_owners", ()):
         if dst not in destinations or not 0 <= owner < len(cache_groups):
             return None
-        if not any(c.src_block_id == src and c.dst_block_id == dst for c in copies):
+        if sources_by_dst.get(dst) != src:
             return None
         if group_by_dst.setdefault(dst, owner) != owner:
             return None
