@@ -80,6 +80,7 @@ def test_commit_and_compact(monkeypatch, state_dtype, align, pattern, mapped, he
     )
     for backend in ("triton", "tilelang"):
         # Force parity on the same device through the public commit context.
+        monkeypatch.setattr(gdn_recoverssm, "uses_tilelang_gdn_recovery", lambda _: True)
         monkeypatch.setattr(
             gdn_recoverssm, "_resolve_ops", lambda *args, name=backend: tilelang if name == "tilelang" else None
         )
