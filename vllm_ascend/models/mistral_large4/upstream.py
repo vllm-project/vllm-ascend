@@ -29,7 +29,10 @@ def ensure_mistral_package() -> None:
 
     package = module_from_spec(spec)
     previous_modules = set(sys.modules)
-    sys.modules[_PACKAGE] = package
+    # Another importer may have populated the cache since the failed import.
+    if sys.modules.setdefault(_PACKAGE, package) is not package:
+        raise ImportError(f"Cannot install the Ascend adapter: {_PACKAGE} is already cached")
+
     try:
         amd = import_module(f"{_PACKAGE}.amd")
         model = import_module(f"{_PACKAGE}.amd.model")

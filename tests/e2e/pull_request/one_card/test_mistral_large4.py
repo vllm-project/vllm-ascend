@@ -10,15 +10,6 @@ import pytest
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
-from vllm_ascend.models import _upstream_has_module
-
-# The same gate the registration uses, so the test skips exactly when the
-# adapter is inert. A marker rather than ``importorskip``: a module-level skip
-# collects no tests at all, which the job reports as a failure.
-pytestmark = pytest.mark.skipif(
-    not _upstream_has_module("vllm.models.mistral.mistral_large4"),
-    reason="vLLM without Mistral Large 4 (vllm-project/vllm#64534)",
-)
 
 
 class _GraphRunnerOptions(TypedDict, total=False):

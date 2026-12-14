@@ -73,3 +73,19 @@ def test_cpu_and_unrelated_errors_propagate(upstream):
     (root / "__init__.py").write_text('raise NotImplementedError("unrelated error")\n')
     with pytest.raises(NotImplementedError, match="unrelated error"):
         ensure()
+
+
+def test_preserve_package_cached_during_fallback(upstream, monkeypatch):
+    ensure, _, _, _ = upstream
+    existing = ModuleType(_PACKAGE)
+    create_package = ensure.__globals__["module_from_spec"]
+
+    def cache_competing_package(spec):
+        package = create_package(spec)
+        sys.modules[_PACKAGE] = existing
+        return package
+
+    monkeypatch.setitem(ensure.__globals__, "module_from_spec", cache_competing_package)
+    with pytest.raises(ImportError, match="already cached"):
+        ensure()
+    assert sys.modules[_PACKAGE] is existing

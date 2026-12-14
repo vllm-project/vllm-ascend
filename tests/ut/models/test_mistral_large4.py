@@ -31,12 +31,6 @@ import pytest
 import torch
 from vllm.platforms import current_platform
 
-from vllm_ascend.models import _upstream_has_module
-
-_UPSTREAM_MODEL = "vllm.models.mistral.mistral_large4"
-if not _upstream_has_module(_UPSTREAM_MODEL):
-    pytest.skip("upstream vLLM does not ship Mistral Large 4", allow_module_level=True)
-
 try:
     from vllm_ascend.models.mistral_large4 import model as ml4
 except NotImplementedError as exc:
@@ -1188,15 +1182,3 @@ def test_the_compiled_graph_hands_the_impl_the_current_step_positions():
     torch.testing.assert_close(observed[1], first)
     # The one that matters: a different set must not read back the first.
     torch.testing.assert_close(observed[2], second)
-
-
-# ------------------------------------------------------------ registration
-
-
-def test_registration_is_guarded_on_the_upstream_package():
-    from vllm_ascend.models import _upstream_has_module
-
-    assert _upstream_has_module("vllm.models.mistral.mistral_large4") is True
-    assert _upstream_has_module("vllm.models.not_a_real_package") is False
-    # A dotted name whose parent is missing raises inside find_spec.
-    assert _upstream_has_module("no_such_root.and_a_child") is False
