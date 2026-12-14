@@ -273,8 +273,8 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         # The upstream MoE entry has no residual/norm hook. Keep the optional
         # boundary here until upstream exposes it; P and D share this adapter.
         adapter = getattr(self, "_qwen_moe_adapter", None)
-        if adapter is not None and adapter.can_run(hidden_states, residual):
-            hidden_states, residual = adapter(hidden_states, residual)
+        if adapter is not None:
+            hidden_states, residual = adapter.run(hidden_states, residual)
         else:
             if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
                 hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)

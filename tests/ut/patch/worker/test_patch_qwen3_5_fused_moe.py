@@ -52,27 +52,22 @@ class TestDecoderFusedMoE(unittest.TestCase):
         for kind in ("linear_attention", "full_attention"):
             with self.subTest(kind=kind):
                 self.layer.layer_type = kind
-                adapter = Mock(return_value=(self.x * 7, self.residual * 9))
-                adapter.can_run.return_value = True
+                adapter = NS(run=Mock(return_value=(self.x * 7, self.residual * 9)))
                 self.layer._qwen_moe_adapter = adapter
                 y, residual = self.run_layer()
                 torch.testing.assert_close(y, self.x * 7)
                 torch.testing.assert_close(residual, self.residual * 9)
                 self.layer.post_attention_layernorm.assert_not_called()
                 self.layer.mlp.assert_not_called()
-                adapter.assert_called_once()
-                torch.testing.assert_close(adapter.call_args.args[0], self.x * 3)
+                adapter.run.assert_called_once()
+                torch.testing.assert_close(adapter.run.call_args.args[0], self.x * 3)
 
-    def test_auto_fallback_runs_original_chain_once(self):
-        adapter = Mock()
-        adapter.can_run.return_value = False
-        self.layer._qwen_moe_adapter = adapter
+    def test_no_adapter_runs_original_chain_once(self):
         y, residual = self.run_layer()
         torch.testing.assert_close(y, (self.x * 3 + 1) * 5)
         torch.testing.assert_close(residual, self.residual + 1)
         self.layer.post_attention_layernorm.assert_called_once()
         self.layer.mlp.assert_called_once()
-        adapter.assert_not_called()
 
     def test_no_adapter_keeps_sp_keyword(self):
         self.layer.use_attn_reduce_scatter_for_moe = True
@@ -83,16 +78,14 @@ class TestDecoderFusedMoE(unittest.TestCase):
         self.layer.layer_scale = True
         self.layer.attn_layer_scale = torch.ones(8)
         self.layer.ffn_layer_scale = torch.ones(8)
-        adapter = Mock(return_value=(self.x * 7, self.residual))
-        adapter.can_run.return_value = True
+        adapter = NS(run=Mock(return_value=(self.x * 7, self.residual)))
         self.layer._qwen_moe_adapter = adapter
         y, _ = self.run_layer()
-        torch.testing.assert_close(adapter.call_args.args[0], self.x * 6)
+        torch.testing.assert_close(adapter.run.call_args.args[0], self.x * 6)
         torch.testing.assert_close(y, self.x * 14)
 
     def test_submitted_fused_failure_does_not_execute_fallback(self):
-        adapter = Mock(side_effect=RuntimeError("submitted"))
-        adapter.can_run.return_value = True
+        adapter = NS(run=Mock(side_effect=RuntimeError("submitted")))
         self.layer._qwen_moe_adapter = adapter
         with self.assertRaisesRegex(RuntimeError, "submitted"):
             self.run_layer()

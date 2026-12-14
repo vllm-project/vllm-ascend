@@ -1568,6 +1568,8 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             else ascend_compilation_config
         )
 
+    _configure_qwen_moe_piecewise(vllm_config, ascend_config)
+
     # Update compilation mode in some cases
     enforce_eager: bool = getattr(model_config, "enforce_eager", False)
 
@@ -1621,6 +1623,29 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             cudagraph_mode,
         )
         compilation_config.cudagraph_mode = cudagraph_mode
+
+
+def _configure_qwen_moe_piecewise(vllm_config, ascend_config) -> None:
+    """Use graph pieces around the non-capturable complete MoE on P and D."""
+    from vllm.config import CompilationMode
+    from vllm.config.compilation import CUDAGraphMode
+
+    fusion = getattr(getattr(ascend_config, "ascend_fusion_config", None), "qwen_add_rms_norm_moe", "off")
+    model = vllm_config.model_config
+    compilation = vllm_config.compilation_config
+    if (
+        fusion not in ("auto", "required")
+        or model.hf_text_config.model_type != "qwen3_5_moe_text"
+        or model.enforce_eager
+        or compilation.cudagraph_mode == CUDAGraphMode.NONE
+    ):
+        return
+    if compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE:
+        logger.info("Qwen fused MoE uses PIECEWISE on P and D; its eager boundary is excluded from capture")
+    compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+    compilation.mode = CompilationMode.VLLM_COMPILE
+    # This integration uses explicit FX partitions, not breakable full graphs.
+    compilation.use_breakable_cudagraph = False
 
 
 def _setup_compile_backend(
@@ -1736,6 +1761,7 @@ def _setup_compile_backend(
         # class attribute may still hold the pre-modification value after spawn.
         compilation_config.splitting_ops.extend(
             [
+                "vllm::ascend_qwen_moe_eager",
                 "vllm::mla_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",

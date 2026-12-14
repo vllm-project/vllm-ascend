@@ -663,6 +663,18 @@
 #       grows a dense sequence-parallelism config; until then the patch is
 #       gated on the FlashComm switch and the `qwen3_5_text` model type.
 #
+#   3. `vllm.model_executor.models.qwen3_5.Qwen3_5DecoderLayer.forward`
+#    Why:
+#       The optional complete residual/norm/MoE backend is non-capturable and
+#       upstream's MoE-only interface cannot expose this residual boundary.
+#    How:
+#       Prepared main-model layers call an opaque eager split op. PIECEWISE
+#       captures surrounding regions; the split checks fusion/fallback per call.
+#       Other layers retain the original decoder path, including SP and MTP.
+#    Related PR: https://github.com/vllm-project/vllm-ascend/pull/25946
+#    Future Plan:
+#       Remove this branch when upstream exposes a residual/norm/MoE boundary.
+#
 # ** 15. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`

@@ -21,6 +21,14 @@ def load_adapter():
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/fused_moe/qwen_add_rms_norm_moe.py"
     spec = importlib.util.spec_from_file_location("qwen_adapter_test_target", path)
     module = importlib.util.module_from_spec(spec)
+    library = torch.library.Library("vllm", "FRAGMENT")
+
+    def register(op_name, op_func, fake_impl, dispatch_key):
+        # Use the production schema/fake with a CPU dispatch implementation.
+        library.define(op_name + torch.library.infer_schema(op_func, mutates_args=()))
+        library.impl(op_name, op_func, "CPU")
+        library._register_fake(op_name, fake_impl)
+
     quant_type = NS(W4A8="W4A8")
     config = ModuleType("vllm_ascend.ascend_config")
     config.get_ascend_config = Mock()
@@ -29,12 +37,15 @@ def load_adapter():
         sys.modules,
         {
             "vllm.logger": NS(logger=Mock()),
+            "vllm.forward_context": NS(get_forward_context=Mock()),
+            "vllm.utils.torch_utils": NS(direct_register_custom_op=register),
             "vllm_ascend": NS(envs=envs),
             "vllm_ascend.ascend_config": config,
             "vllm_ascend.quantization.quant_type": NS(QuantType=quant_type),
         },
     ):
         spec.loader.exec_module(module)
+    module._test_library = library
     return module
 
 
@@ -45,6 +56,7 @@ def make_config():
         ),
         model_config=NS(enforce_eager=True, hf_text_config=NS(model_type="qwen3_5_moe_text", num_hidden_layers=40)),
         lora_config=None,
+        compilation_config=NS(static_forward_context={}),
     )
 
 
@@ -121,6 +133,104 @@ class TestQwenMoEAdapter(unittest.TestCase):
         config.model_config.enforce_eager = True
         config.lora_config = object()
         self.assertEqual(self.op.configuration_reason(config), "lora")
+
+    def test_piecewise_configuration_for_both_pd_roles(self):
+        root = Path(__file__).resolve().parents[4]
+        path = root / "vllm_ascend/platform.py"
+        node = next(
+            n
+            for n in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(n, ast.FunctionDef) and n.name == "_configure_qwen_moe_piecewise"
+        )
+        symbols = {"logger": Mock()}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), symbols)
+        graph_modes = NS(NONE="NONE", PIECEWISE="PIECEWISE")
+        compilation_modes = NS(VLLM_COMPILE=3)
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm.config": NS(CompilationMode=compilation_modes),
+                "vllm.config.compilation": NS(CUDAGraphMode=graph_modes),
+            },
+        ):
+            for role in ("kv_producer", "kv_consumer"):
+                for mode in ("off", "auto", "required"):
+                    for graph in ("NONE", "FULL_DECODE_ONLY", "PIECEWISE"):
+                        for eager in (False, True):
+                            with self.subTest(role=role, mode=mode, graph=graph, eager=eager):
+                                config = make_config()
+                                config.kv_transfer_config = NS(kv_role=role)
+                                config.model_config.enforce_eager = eager
+                                config.compilation_config.cudagraph_mode = graph
+                                config.compilation_config.mode = 0
+                                ascend = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe=mode))
+                                symbols[node.name](config, ascend)
+                                enabled = mode != "off" and graph != "NONE" and not eager
+                                self.assertEqual(
+                                    config.compilation_config.cudagraph_mode, "PIECEWISE" if enabled else graph
+                                )
+                                self.assertEqual(config.compilation_config.mode, 3 if enabled else 0)
+                                if enabled:
+                                    self.assertFalse(config.compilation_config.use_breakable_cudagraph)
+
+    def test_eager_boundary_rechecks_fallback_and_propagates_failure(self):
+        x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)
+        adapter = Mock(return_value=(x * 7, residual * 9))
+        layer = NS(
+            _qwen_moe_adapter=adapter,
+            post_attention_layernorm=Mock(side_effect=lambda x, r: (x + 1, r + 1)),
+            mlp=Mock(side_effect=lambda x: x * 5),
+        )
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
+        op = torch.ops.vllm.ascend_qwen_moe_eager
+        adapter.can_run.return_value = True
+        y, r = op(x, residual, "layer")
+        torch.testing.assert_close(y, x * 7)
+        torch.testing.assert_close(r, residual * 9)
+        layer.mlp.assert_not_called()
+        adapter.can_run.return_value = False
+        y, r = op(x, residual, "layer")
+        torch.testing.assert_close(y, (x + 1) * 5)
+        torch.testing.assert_close(r, residual + 1)
+        layer.mlp.assert_called_once()
+        layer.post_attention_layernorm.assert_called_once()
+        adapter.can_run.return_value = True
+        adapter.side_effect = RuntimeError("submitted")
+        with self.assertRaisesRegex(RuntimeError, "submitted"):
+            op(x, residual, "layer")
+        self.assertEqual(layer.mlp.call_count, 1)
+        # A misconfigured full capture must fail before reaching FlashInfer.
+        with (
+            patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True),
+            self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "outside capture"),
+        ):
+            self.op.qwen_moe_eager(NS(device=NS(type="npu")), residual, "layer")
+
+    def test_compilation_keeps_one_opaque_moe_boundary_and_rechecks_each_call(self):
+        graphs = []
+        adapter = Mock(side_effect=lambda x, r: (x * 3, r + 2))
+        layer = NS(_qwen_moe_adapter=adapter)
+        adapter.can_run.return_value = True
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
+
+        def model(x, residual):
+            y, r = torch.ops.vllm.ascend_qwen_moe_eager(x + 1, residual, "layer")
+            return y * 2, r
+
+        def backend(gm, inputs):
+            graphs.append(gm)
+            return gm.forward
+
+        compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=True)
+        for tokens in (4, 7):
+            value = torch.full((tokens, 8), 2.0)
+            y, r = compiled(value, torch.ones_like(value))
+            torch.testing.assert_close(y, torch.full_like(value, 18))
+            torch.testing.assert_close(r, torch.full_like(value, 3))
+        self.assertEqual(adapter.can_run.call_count, 2)
+        self.assertEqual(len(graphs), 1)
+        boundary = torch.ops.vllm.ascend_qwen_moe_eager
+        self.assertEqual(sum(n.target == boundary for n in graphs[0].graph.nodes), 1)
 
     def test_nz_round_trip_including_signed_nibbles(self):
         # Multiple E/K/N blocks detect permutations a uniform tensor cannot.
@@ -384,6 +494,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
                 config.model_config.enforce_eager = False
                 self.op.initialize_qwen_moe_adapters(model, config)
             self.assertIsInstance(layer._qwen_moe_adapter, self.op.QwenMoEAdapter)
+            self.assertIs(config.compilation_config.static_forward_context[layer._qwen_moe_adapter.layer_name], layer)
             layer = layer_type(**make_decoder().__dict__)
             model = NS(named_modules=lambda: [("layers.0", layer)])
             with patch.object(self.op, "load_backend", side_effect=ImportError("missing optional wheel")):

@@ -596,6 +596,7 @@ this complete norm/MoE backend needs its own opt-in and fallback policy.
 # Install the matching external 910C ARM64 wheel first.
 TASK_QUEUE_ENABLE=0 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w4a8 \
   --quantization ascend \
+  --compilation-config '{"mode":3,"cudagraph_mode":"PIECEWISE"}' \
   --additional-config '{"ascend_fusion_config":{"qwen_add_rms_norm_moe":"auto"}}'
 ```
 
@@ -612,11 +613,20 @@ experts, softmax plus renormalized TopK, and no routing transforms or bias.
 Supported dimensions are H=2048/4096, I=512/1024, E=256/512, TopK=8/10 and
 1 <= T <= 32768. Shared and routed experts must have the same I.
 In particular, DP2 with local routed I=256 falls back, even with EP disabled.
-`--enforce-eager` is not required. The adapter does not reject graph-enabled
-configurations or capture calls. The external FlashInfer/TorchNPU bridge must
-support capture and replay on the deployment build; errors after backend
-submission propagate without retrying the original path. Graph compatibility
-remains subject to A3 acceptance testing.
+Both P and D use **PIECEWISE** when this feature is enabled and graphs are
+requested. Full/hybrid graph modes are changed to PIECEWISE with
+`CompilationMode.VLLM_COMPILE`; breakable full graphs are disabled for this
+integration. Explicit graph mode NONE or `--enforce-eager` remains eager.
+
+The boundary `vllm::ascend_qwen_moe_eager` is registered in `splitting_ops`.
+Dynamo traces its fake output shapes; the real boundary executes outside
+capture and rechecks fusion eligibility on every call. The resulting sequence
+is **graph piece → eager norm/MoE → graph piece**. Unsupported auto-mode calls
+run the original norm/MoE inside that eager boundary. The boundary resolves its
+layer through the worker's `static_forward_context`; no process-global layer
+registry is introduced. The existing FlashInfer package can retain its
+`NOT_CAPTURABLE` declaration. Directly capturing the fused backend remains
+unsupported, and an accidental full capture fails before calling FlashInfer.
 
 The Gemma norm gamma is prepared as `1 + weight`. Before the original NZ
 conversion, W4 logical bytes are validated and fingerprinted one expert at a
@@ -659,7 +669,8 @@ The single-card smoke checks allocation sharing, unchanged NZ/ND descriptors,
 original GMM results before/after aliasing and after fused execution, plus signed
 sparse weights against an independent CPU reference. The one-card model test requires the actual W4A8 checkpoint and
 checks that all 40 target layers are prepared in eager and graph-enabled runs.
-The operator test also captures and replays with changed inputs. Two-card tests
+The operator test uses the production FX partitioner, captures only the two
+surrounding pieces, and runs the eager MoE between replays with changed inputs. Two-card tests
 compare `auto` with `off` under TP2 with/without EP. Adding these tests does not
-establish graph compatibility or performance gains until they pass on A3;
+establish PIECEWISE compatibility or performance gains until they pass on A3;
 collect actual layer/logit and latency evidence before production enablement.

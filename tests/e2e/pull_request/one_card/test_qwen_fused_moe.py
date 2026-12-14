@@ -25,7 +25,7 @@ def test_qwen_real_weights_required_matches_off(enforce_eager):
             max_num_batched_tokens=128,
             tensor_parallel_size=1,
             enforce_eager=enforce_eager,
-            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 4]},
+            compilation_config={"mode": 3, "cudagraph_mode": "PIECEWISE", "cudagraph_capture_sizes": [1, 4]},
             quantization="ascend",
             seed=1024,
             additional_config={"ascend_fusion_config": {"qwen_add_rms_norm_moe": mode}},
