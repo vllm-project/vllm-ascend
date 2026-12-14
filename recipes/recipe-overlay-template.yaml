@@ -13,21 +13,23 @@
 # public, reproducible settings. Check image tags, versions, memory and topology. The
 # examples illustrate syntax and carry no hardware validation claims.
 
-# A01–A07  Hardware, images and installation
+# A01–A09  Hardware, images and installation
 # B01–B12  Checkpoints, quantization, features and frontends
-# C01–C11  Single-node and multi-node parallelism
-# D01–D11  Prefill/decode disaggregation and KV caching
+# C01–C12  Single-node and multi-node parallelism
+# D01–D18  Prefill/decode disaggregation and KV caching
 # E01–E04  Excerpts from full recipes only
 
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
 # ---------------------------------------------------------------------------
-# A01–A07  Hardware, images and installation
+# A01–A09  Hardware, images and installation
 
-# Use exact IDs from taxonomy.yaml. These restricted profiles need an entry in meta.hardware.
-# Use supported for declared support, verified for an end-to-end test and unsupported for a
-# confirmed blocker. The numbers below are devices per node and GB per device.
+# Declare restricted profiles by exact ID in meta.hardware. Use supported for declared
+# support, verified after end-to-end tests and unsupported for a confirmed blocker.
+# Read the table as NPUs per node × GB per NPU. Ascend profiles use generation npu in
+# taxonomy.yaml. The picker shows 64G/NPU for 910B and 910C. The Nodes selector counts NPUs
+# across hosts. Keep the schema key strategy_min_gpus for the minimum NPU count.
 
 # ascend_310p3       1 × 48 GB      ascend_910c         16 × 64 GB
 # ascend_910b3       1 × 64 GB      ascend_950pr         1 × 128 GB
@@ -220,6 +222,41 @@ guide_sections:
 #               python -m pip install "./<vllm-wheel>.whl" "./<ascend-wheel>.whl"
 #               python -m pip check
 # END A07
+
+# A08  Unified Bus mounts for a 950DT container
+# As in A01, omit supported_hardware if the base variant has no allowlist. Enable docker_ub
+# only on ascend_950dt or ascend_950dt_8x when the deployment needs Unified Bus. Check the
+# UMMU and UB devices and read-only topology and tool mounts in the generated Docker command.
+# The pool container in D14 inherits them for this variant.
+# BEGIN A08
+# meta:
+#   hardware: {ascend_950dt: supported}
+# variants:
+#   default:
+#     supported_hardware: [ascend_950dt]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         docker_ub: true
+# END A08
+
+# A09  Run a detached server with a custom image entrypoint
+# Use this alternative to the 910C block in A01 for a standalone image with vllm on PATH.
+# docker_entrypoint accepts one executable. The generated command starts with docker run -d
+# and passes serve followed by the model ID to vllm. Omit docker_run for foreground
+# execution.
+# BEGIN A09
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_entrypoint: vllm
+#         docker_serve_command: serve
+#         docker_run: {detach: true}
+#         install: {pip: false}
+# END A09
 
 # ---------------------------------------------------------------------------
 # B01–B12  Checkpoints, quantization, features and frontends
@@ -504,7 +541,7 @@ guide_sections:
 # END B12
 
 # ---------------------------------------------------------------------------
-# C01–C11  Single-node and multi-node parallelism
+# C01–C12  Single-node and multi-node parallelism
 
 # These presets assume a compatible default variant. Substitute the actual variant ID and
 # give each preset a unique key. Confirm the strategy is available on the target hardware.
@@ -578,9 +615,9 @@ guide_sections:
 # END C03
 
 # C04  TP and prefill context parallelism on one or two nodes
-# Budget TP × PCP devices per replica for these layouts. Set tp and pcp on a TP preset or
-# point. Enable long_context only if the owner provides the required context settings, such
-# as YaRN.
+# With inferred DP, set tp and pcp on the TP preset or point. Each replica needs TP × PCP
+# devices here. Enable long_context only when the base defines it. For explicit DP and PP see
+# C12.
 # BEGIN C04
 # presets:
 #   local_context:
@@ -647,8 +684,9 @@ guide_sections:
 # END C06
 
 # C07  Multi-node DEP with local DP ranks
-# With the default hybrid policy, both nodes accept requests. The renderer derives the global
-# DP size and each worker’s starting rank from the local size.
+# With inferred DP and the default hybrid policy, both nodes accept requests. The renderer
+# derives global DP and starting ranks from the local size. For one API endpoint and explicit
+# global dp, use C12.
 # BEGIN C07
 # presets:
 #   hybrid_dep:
@@ -728,9 +766,9 @@ guide_sections:
 # END C10
 
 # C11  Single-node TP+DP+EP with DSpark and image input
-# Use this fixed 16-device layout only with a multimodal MoE model and a runtime that
-# supports DSpark. The owner must expose spec_decoding without modes. The feature override
-# applies to every compatible variant on this profile.
+# Use an image-capable MoE model and a runtime that supports DSpark. The base must expose
+# spec_decoding without modes. The feature override applies to every compatible variant on
+# this profile. Set dp and tp on the preset to allocate 16 NPUs.
 # BEGIN C11
 # features:
 #   spec_decoding:
@@ -743,25 +781,54 @@ guide_sections:
 #     hardware: ascend_910c
 #     strategy: single_node_tp
 #     variants: [default]
+#     dp: 4
 #     tp: 4
 #     select:
 #       features: {spec_decoding: true}
 #     args:
-#       - "--data-parallel-size"
-#       - "4"
 #       - "--enable-expert-parallel"
 #       - "--limit-mm-per-prompt"
 #       - '{"image":1,"video":0}'
 # END C11
 
-# ---------------------------------------------------------------------------
-# D01–D11  Prefill/decode disaggregation and KV caching
+# C12  Explicit DP, PP, PCP and TP across two hosts
+# Setting dp, even to 1, selects an explicit layout. Budget DP × PP × PCP × TP NPUs per
+# instance. DCP reuses those ranks. Place whole replicas on each host or split a replica
+# evenly across hosts.
+# Both points use 32 NPUs. The first runs four replicas per host. The second keeps TP1 and
+# uses two replicas per host. Internal balancing exposes the API on node 0 and starts node 1
+# headless at DP rank 4 or 2. Check model support for both layouts.
+# BEGIN C12
+# presets:
+#   explicit_parallel:
+#     label: Two-node MoE with PCP4
+#     hardware: ascend_910c
+#     strategy: multi_node_dep
+#     variants: [default]
+#     select: {nodes: 2, frontend: python}
+#     dp: 8
+#     pp: 1
+#     pcp: 4
+#     tp: 1
+#     points:
+#       replicas: {label: DP8 x PCP4, default: true}
+#       pipeline: {label: DP4 x PP2 x PCP4, dp: 4, pp: 2}
+# END C12
 
-# For Ascend pd_cluster, select a preset with pd_router set to ascend and pd_connector set to
-# mooncake_ascend. Each role has one pool. nodes counts hosts in that pool. Use external load
-# balancing for multi-node DEP.
-# Inspect both role commands, the KV connector configuration on each side, the router
-# endpoints and the client port. D08–D10 cover single-node alternatives.
+# ---------------------------------------------------------------------------
+# D01–D18  Prefill/decode disaggregation and KV caching
+
+# For Ascend pd_cluster, set pd_router to ascend and pd_connector to mooncake_ascend on the
+# active preset. This connector handles live Prefill-to-Decode transfer. KV Offload selects a
+# separate cache backend.
+# D01–D07 and D10–D13 cover worker layouts. In ordinary PD the nodes field counts hosts per
+# instance. Each role starts one service unless it declares instances. Multi-node DEP with
+# inferred DP uses external balancing. D13 shows internal balancing with explicit dp.
+# D08–D09 cover local caching. D14–D18 use Ascend Store. Set the exact hardware, variants and
+# Python frontend and leave these presets opt-in. Use pd_launch with processes for one
+# service per role, or single_engine_pool for single-node TP, TEP or DEP. With pd_launch,
+# assign devices to processes and omit instances and shared_node. Set the same PYTHONHASHSEED
+# on all participants in a pool.
 
 # D01  Dedicated pools and load balancing
 # With external balancing, Prefill exposes two endpoints and Decode exposes four. Internal
@@ -887,9 +954,9 @@ guide_sections:
 # END D03
 
 # D04  External DEP with Prefill context parallelism
-# Use PCP on dedicated external DEP Prefill nodes with PP1, direct transfer and matching V2
-# or Hybrid connectors. Hybrid also requires DCP1 and Prefill TP at least as large as Decode
-# TP, so this layout uses V2. Pin an image with multi-port external DP and PCP support.
+# This example uses inferred DP with PP1 and external balancing. With PCP, Hybrid requires
+# PP1, DCP1 and Prefill TP at least as large as Decode TP. Use V2 here and check the image
+# supports multi-port PCP. For PP with PCP see D13.
 # BEGIN D04
 # presets:
 #   pd_prefill_pcp:
@@ -972,9 +1039,8 @@ guide_sections:
 # END D07
 
 # D08  Single-node CPU KV offload
-# Budget 8 GiB of host memory per rank in this example. Simple offloads KV to local memory.
-# Ascend Mooncake transfers KV between roles, and the generic Mooncake store is unavailable
-# on Huawei profiles.
+# Budget 8 GiB of host memory per rank for Simple. For a shared Mooncake store on Ascend use
+# D14 or D16. The generic Mooncake storage strategy remains unavailable on Huawei profiles.
 # BEGIN D08
 # presets:
 #   cpu_kv:
@@ -1054,6 +1120,390 @@ guide_sections:
 #           kv_connector_extra_config:
 #             prefill: {pcp_size: 8}
 # END D11
+
+# D12  Independent Prefill and Decode instances on dedicated hosts
+# Each instance spans two hosts. The two Prefill heads are $PREFILL_NODE_1 and
+# $PREFILL_NODE_3. Each Decode instance starts a fresh DP4 group and serves two consecutive
+# HTTP ports per host. The second point replaces the whole Decode list. Keep each role’s
+# topology fixed and give every instance a unique engine_id.
+# BEGIN D12
+# presets:
+#   pd_instances:
+#     label: Independent two-node instances
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 2
+#         parallelism: tp
+#         tp: 8
+#         pp: 2
+#         args: ["--port", "8000"]
+#         instances:
+#           - engine_id: prefill-0
+#           - engine_id: prefill-1
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2: {kv_port: 36200}
+#       decode:
+#         nodes: 2
+#         parallelism: dep
+#         tp: 4
+#         data_parallel_lb: external
+#         args: ["--port", "8100"]
+#         instances:
+#           - engine_id: decode-0
+#     points:
+#       two_p_one_d: {label: 2P1D on six hosts, default: true}
+#       two_p_two_d:
+#         label: 2P2D on eight hosts
+#         roles:
+#           decode:
+#             instances:
+#               - engine_id: decode-0
+#               - engine_id: decode-1
+#                 args: ["--port", "8200"]
+# END D12
+
+# D13  Pipeline and context parallelism with multi-node internal DP
+# Both roles use two eight-NPU hosts. Prefill spans them with PP2 × PCP4 × TP2. Decode runs
+# two TP4 replicas per host. Set dp explicitly for internal balancing across hosts. Only the
+# head of each role serves HTTP. Keep the V2 connector and check the generated peer sizes on
+# both sides.
+# BEGIN D13
+# presets:
+#   pd_pipeline_context:
+#     label: PP2 x PCP4 x TP2 with internal DP4 Decode
+#     hardware: ascend_950dt_8x
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 2
+#         parallelism: tp
+#         dp: 1
+#         pp: 2
+#         pcp: 4
+#         tp: 2
+#         args: ["--port", "8000", "--master-port", "29501"]
+#       decode:
+#         nodes: 2
+#         parallelism: dep
+#         dp: 4
+#         tp: 4
+#         data_parallel_lb: internal
+#         args: ["--port", "8100"]
+# END D13
+
+# D14  Mooncake pool with separate hosts and multi-port Decode
+# Bind HOST_P and HOST_D to separate hosts. Use A08 if the deployment needs UB. Start one
+# container per host. Use a fresh writable path for each JSON file to avoid overwriting an
+# existing configuration. Start the master once and follow stages for workers and proxy.
+# Replace the guide and image and size each memory segment for your workload.
+# The renderer combines the live V2 connector with AscendStoreConnector. One Decode command
+# serves two ranks on consecutive HTTP ports. Use an image with multi-port DP support and
+# verify both endpoints in the proxy.
+# BEGIN D14
+# presets:
+#   pd_mooncake:
+#     label: Mooncake with multi-port Decode
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<950dt-tag>"}
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_mooncake
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH"
+#     pd_launch:
+#       setup_url: https://example.org/mooncake-setup
+#       hosts: [p, d]
+#       proxy: {host: p, bind: "$HOST_P"}
+#       container:
+#         shm_size: 64g
+#         volumes: ["/etc/hccn.conf:/etc/hccn.conf:ro"]
+#       pool_config:
+#         - id: mooncake
+#           path: "$MOONCAKE_CONFIG_PATH"
+#           default: /tmp/example-pool/mooncake.json
+#           content:
+#             metadata_server: P2PHANDSHAKE
+#             master_server_address: "$HOST_P:50088"
+#             protocol: ascend
+#             device_name: ""
+#             global_segment_size: 8GB
+#             enable_ssd_offload: false
+#       pool_service:
+#         - id: master
+#           host: p
+#           command: mooncake_master --port 50088 --enable_offload=false
+#           ready_when: Both hosts can reach the master on port 50088.
+#       stages:
+#         - {start: [prefill, decode], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: dep
+#         dp: 2
+#         tp: 4
+#         rank_arg: start_rank
+#         processes:
+#           - id: decode
+#             host: d
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 2
+#             http_port: 8200
+#             http_ports: [8200, 8201]
+#             kv_port: 31000
+#             lookup_id: "1"
+# END D14
+
+# D15  Co-located PD with Memcache DRAM and per-role INI files
+# Assign both processes to the same host, with disjoint devices and ports. Set HOST_PD and an
+# absolute MEMCACHE_CONFIG_DIR on the host. This A2 example assumes RoCE. The default
+# pool_mode=existing checks the approved files and endpoints.
+# For pool_mode=new use a fresh directory and check the image templates and per-role
+# transport settings. Every file here specifies memcache_template so Pool Config can show its
+# INI overrides. For a complete INI set memcache_template to false. Keep SSD storage disabled
+# in this DRAM example.
+# BEGIN D15
+# presets:
+#   pd_memcache:
+#     label: Shared host with Memcache DRAM
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<a2-tag>"}
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_memcache
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#     pd_launch:
+#       setup_url: https://example.org/memcache-setup
+#       hosts: [pd]
+#       proxy: {host: pd, bind: "$HOST_PD"}
+#       memcache_storage: dram
+#       container:
+#         volumes: ["$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR"]
+#         passthrough_env: [MEMCACHE_CONFIG_DIR]
+#         reuse_host_prep: 'test -d "$MEMCACHE_CONFIG_DIR"'
+#       pool_config:
+#         - id: meta
+#           host: pd
+#           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
+#           memcache_template: mmc-meta.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.meta_service.metrics_url = http://$HOST_PD:8000
+#         - id: local-p
+#           roles: [prefill]
+#           path: "$MEMCACHE_CONFIG_DIR/p.conf"
+#           memcache_template: mmc-local.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:27000
+#             ock.mmc.local_service.protocol = device_rdma
+#             ock.mmc.local_service.dram.size = 8GB
+#             ock.mmc.local_service.storage.enabled = false
+#         - id: local-d
+#           roles: [decode]
+#           path: "$MEMCACHE_CONFIG_DIR/d.conf"
+#           memcache_template: mmc-local.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:28000
+#             ock.mmc.local_service.protocol = device_rdma
+#             ock.mmc.local_service.dram.size = 8GB
+#             ock.mmc.local_service.storage.enabled = false
+#       pool_service:
+#         - id: metaservice
+#           host: pd
+#           command: |
+#             export MMC_META_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
+#             python -c "from memcache_hybrid import MetaService; MetaService.main()"
+#           ready_when: MetaService and ConfigStore accept connections on ports 5000 and 6000.
+#       stages:
+#         - {start: [p], wait: http_ready}
+#         - {start: [d], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 4
+#         env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/p.conf"}
+#         processes:
+#           - id: p
+#             host: pd
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 4
+#         env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/d.conf"}
+#         processes:
+#           - id: d
+#             host: pd
+#             devices: [4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             kv_port: 31000
+#             lookup_id: "1"
+# END D15
+
+# D16  Single-engine TP8 with an existing Mooncake pool
+# Choose the backend in KV Offload. Set MOONCAKE_CONFIG_PATH to a readable pool configuration
+# on the engine host. The Python launch checks the file before starting one service. Inspect
+# single_engine_pool.serve_argv for the generated AscendStoreConnector with kv_role set to
+# kv_both.
+# BEGIN D16
+# presets:
+#   store_mooncake:
+#     label: TP8 with Mooncake
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 8
+#     select: {kv_offload: ascend_store_mooncake, frontend: python}
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MOONCAKE_CONFIG_PATH: "${MOONCAKE_CONFIG_PATH}"
+#     single_engine_pool:
+#       setup_url: https://example.org/mooncake-setup
+#       extra_config: {lookup_rpc_port: "0", use_layerwise: false}
+# END D16
+
+# D17  Single-engine TP4 × DP4 with a Memcache DRAM pool
+# On A3 start a separate LocalService provider before vLLM. Point MMC_LOCAL_CONFIG_PATH at
+# the worker INI. Set both dram.size and hbm.size to 0GB and storage.enabled to false under
+# ock.mmc.local_service. Keep memcache_storage set to dram for these clients. See D18 for SSD
+# reuse on A2.
+# BEGIN D17
+# presets:
+#   store_memcache:
+#     label: TP4 x DP4 with Memcache
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     dp: 4
+#     select: {kv_offload: ascend_store_memcache, frontend: python}
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MMC_LOCAL_CONFIG_PATH: "${MMC_LOCAL_CONFIG_PATH}"
+#     single_engine_pool:
+#       setup_url: https://example.org/memcache-setup
+#       memcache_storage: dram
+#       extra_config: {lookup_rpc_port: "1", use_layerwise: false}
+# END D17
+
+# D18  Reuse a Memcache SSD pool with a two-host Prefill group
+# Prepare the pool and containers separately. Point MMC_LOCAL_CONFIG_PATH on each host at its
+# approved LocalService file. SSD reuse requires exactly one explicit
+# ubsio.standalone.force_new_disk=false per file. Enabling disk initialization can erase
+# existing data.
+# The two Prefill processes form a single DP1 replica. Give them the same group and DP range.
+# Only node_rank 0 serves HTTP. Start the head and its headless follower together. Inspect
+# node_commands[].processes[] for the launch on each host.
+# BEGIN D18
+# presets:
+#   pd_existing_ssd:
+#     label: Two-node Prefill with an existing Memcache SSD pool
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_memcache
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MMC_LOCAL_CONFIG_PATH: "$MMC_LOCAL_CONFIG_PATH"
+#     pd_launch:
+#       setup_url: https://example.org/memcache-reuse
+#       hosts: [p0, p1, d0]
+#       proxy: {host: p0, bind: "$HOST_P0"}
+#       memcache_storage: ssd
+#       stages:
+#         - {start: [head, follower], wait: {http_ready: [head]}}
+#         - {start: [decode], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 8
+#         pp: 2
+#         dp: 1
+#         args: ["--master-port", "29501"]
+#         processes:
+#           - id: head
+#             host: p0
+#             group: pipeline
+#             node_rank: 0
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 30000
+#             lookup_id: "0"
+#           - id: follower
+#             host: p1
+#             group: pipeline
+#             node_rank: 1
+#             headless: true
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: decode
+#             host: d0
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             kv_port: 31000
+#             lookup_id: "1"
+# END D18
 
 # ---------------------------------------------------------------------------
 # E01–E04  Excerpts from full recipes only
@@ -1188,9 +1638,16 @@ guide_sections:
 # /<org>/<repo>.json?hardware=ascend_910c
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1
+# /<org>/<repo>.md?hardware=ascend_950dt&strategy=pd_cluster&preset=pd_mooncake
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_memcache&pool_mode=existing
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_tp&preset=store_mooncake
 
 # In the preview, compare hardware-only selection, explicit variants, baseline, presets and
 # each point. Inspect selection.adjusted in the JSON export and compare the Markdown
 # commands, installation steps and client model ID.
+# Instance and rank URL parameters start at zero. In D12 inspect each role's
+# instances[].node_commands and compare node_commands for the selected instance. In D14–D15
+# check pd_launch.steps and per-process serve_argv. The shared URL omits local host bindings.
 # Record the source revisions, image digest and workload. Validate startup, requests,
 # cross-node KV transfer, accuracy and performance on the target NPUs as applicable.

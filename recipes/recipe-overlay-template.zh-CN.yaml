@@ -14,22 +14,24 @@
 # 核实镜像、版本、显存和拓扑。
 # 示例仅演示写法，未提供硬件实测结论。
 
-# A01–A07  硬件、镜像与安装
+# A01–A09  硬件、镜像与安装
 # B01–B12  权重、量化、特性与前端
-# C01–C11  单机与多机并行
-# D01–D11  PD 分离与 KV 缓存
+# C01–C12  单机与多机并行
+# D01–D18  PD 分离与 KV 缓存
 # E01–E04  仅用于完整配方的片段
 
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
 # ---------------------------------------------------------------------------
-# A01–A07  硬件、镜像与安装
+# A01–A09  硬件、镜像与安装
 
-# 请使用 taxonomy.yaml 中的精确硬件 ID。
-# 这些受限硬件需在 meta.hardware 中声明。
+# 在 meta.hardware 中按精确 ID 声明受限硬件。
 # supported 表示声明支持，verified 需要端到端验证，unsupported 表示存在已确认的阻塞。
-# 下表给出每节点设备数与单设备显存。
+# 下表按每节点 NPU 数量 × 单 NPU 显存列出。
+# taxonomy.yaml 中 Ascend 的 generation 为 npu。
+# 910B 和 910C 的硬件选择器显示 64G/NPU，Nodes 选择器显示跨节点的 NPU 总数。
+# 设备数下限仍使用字段 strategy_min_gpus。
 
 # ascend_310p3       1 × 48 GB      ascend_910c         16 × 64 GB
 # ascend_910b3       1 × 64 GB      ascend_950pr         1 × 128 GB
@@ -225,6 +227,41 @@ guide_sections:
 #               python -m pip install "./<vllm-wheel>.whl" "./<ascend-wheel>.whl"
 #               python -m pip check
 # END A07
+
+# A08  950DT 容器的统一总线挂载
+# 同 A01，基础变体没有白名单时删去 supported_hardware。
+# 仅在确需统一总线（UB）时，为 ascend_950dt 或 ascend_950dt_8x 设置 docker_ub。
+# 检查生成的 Docker 命令中是否包含 UMMU、UB 设备以及只读的拓扑文件与工具挂载。
+# D14 的池化容器也会继承这个变体的挂载。
+# BEGIN A08
+# meta:
+#   hardware: {ascend_950dt: supported}
+# variants:
+#   default:
+#     supported_hardware: [ascend_950dt]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         docker_ub: true
+# END A08
+
+# A09  指定镜像入口并在后台启动服务
+# 若单机镜像的 PATH 中已有 vllm，可用本例替换 A01 中 910C 的对应配置。
+# docker_entrypoint 只填一个可执行文件。
+# 生成的命令以 docker run -d 启动容器，向 vllm 依次传入 serve 和模型 ID。
+# 前台运行时省略 docker_run。
+# BEGIN A09
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_entrypoint: vllm
+#         docker_serve_command: serve
+#         docker_run: {detach: true}
+#         install: {pip: false}
+# END A09
 
 # ---------------------------------------------------------------------------
 # B01–B12  权重、量化、特性与前端
@@ -513,7 +550,7 @@ guide_sections:
 # END B12
 
 # ---------------------------------------------------------------------------
-# C01–C11  单机与多机并行
+# C01–C12  单机与多机并行
 
 # 下列预设假设 default 变体兼容。
 # 替换为实际的变体 ID，为每个预设选择唯一的键，并确认目标硬件可选该策略。
@@ -589,9 +626,10 @@ guide_sections:
 # END C03
 
 # C04  单机和双机 TP 与预填充上下文并行
-# 此处每个副本需要 TP × PCP 张卡。
-# 在 TP 预设或配置点中填写 tp 和 pcp。
-# 仅在基础配方提供 YaRN 等所需的上下文配置时开启 long_context。
+# 沿用默认 DP 推导时，在 TP 预设或配置点设置 tp 和 pcp。
+# 这里每个副本占用 TP × PCP 张卡。
+# 仅在基础配方定义了 long_context 时开启。
+# 显式 DP 和 PP 见 C12。
 # BEGIN C04
 # presets:
 #   local_context:
@@ -658,8 +696,9 @@ guide_sections:
 # END C06
 
 # C07  多机 DEP 与本地 DP
-# 默认混合负载均衡下，两台节点都接收请求。
-# 渲染器根据每机的 DP 规模推导全局 DP 和各节点的起始 rank。
+# 推导 DP 并采用默认混合负载均衡时，两台节点都接收请求。
+# 渲染器根据每机 DP 规模推导全局 DP 和起始 rank。
+# 若要显式指定全局 dp 且只保留一个 API 入口，使用 C12。
 # BEGIN C07
 # presets:
 #   hybrid_dep:
@@ -741,9 +780,10 @@ guide_sections:
 # END C10
 
 # C11  单机 TP + DP + EP、DSpark 与图像输入
-# 此固定 16 卡布局需要多模态 MoE 模型和支持 DSpark 的运行环境。
+# 请使用支持图像输入的 MoE 模型和支持 DSpark 的运行环境。
 # 基础配方须提供不带 modes 的 spec_decoding。
-# 该特性覆盖对指定硬件上的全部兼容变体生效。
+# 特性覆盖对该硬件上的全部兼容变体生效。
+# 预设通过 dp 和 tp 指定共使用 16 张 NPU。
 # BEGIN C11
 # features:
 #   spec_decoding:
@@ -756,25 +796,57 @@ guide_sections:
 #     hardware: ascend_910c
 #     strategy: single_node_tp
 #     variants: [default]
+#     dp: 4
 #     tp: 4
 #     select:
 #       features: {spec_decoding: true}
 #     args:
-#       - "--data-parallel-size"
-#       - "4"
 #       - "--enable-expert-parallel"
 #       - "--limit-mm-per-prompt"
 #       - '{"image":1,"video":0}'
 # END C11
 
-# ---------------------------------------------------------------------------
-# D01–D11  PD 分离与 KV 缓存
+# C12  两台主机显式配置 DP、PP、PCP 和 TP
+# 设置 dp 即启用显式布局，dp 为 1 时也生效。
+# 每个实例占用 DP × PP × PCP × TP 张 NPU，DCP 复用已有 rank。
+# 每台主机可放置完整副本，或让一个副本均匀跨主机分布。
+# 两种配置均使用 32 张 NPU。
+# 第一种每机四个副本，第二种继承 TP1，每机两个副本。
+# 内部负载均衡下，节点 0 提供 API，节点 1 以 headless 模式从 DP rank 4 或 2 开始。
+# 请确认模型支持相应的并行布局。
+# BEGIN C12
+# presets:
+#   explicit_parallel:
+#     label: Two-node MoE with PCP4
+#     hardware: ascend_910c
+#     strategy: multi_node_dep
+#     variants: [default]
+#     select: {nodes: 2, frontend: python}
+#     dp: 8
+#     pp: 1
+#     pcp: 4
+#     tp: 1
+#     points:
+#       replicas: {label: DP8 x PCP4, default: true}
+#       pipeline: {label: DP4 x PP2 x PCP4, dp: 4, pp: 2}
+# END C12
 
-# Ascend 的 pd_cluster 需要选择带有 pd_router 为 ascend、pd_connector 为 mooncake_ascend 的预设。
-# 每个角色对应一个池，nodes 表示该池的主机数。
-# 多机 DEP 使用外部负载均衡。
-# 核对两侧启动命令和 KV 连接器配置、路由端点及客户端端口。
-# D08–D10 为单机用法。
+# ---------------------------------------------------------------------------
+# D01–D18  PD 分离与 KV 缓存
+
+# 使用 Ascend 的 pd_cluster 时，在生效的预设中将 pd_router 设为 ascend，将 pd_connector 设为 mooncake_ascend。
+# 这个连接器负责 Prefill 向 Decode 实时传输 KV。
+# 存储后端由 KV Offload 单独选择。
+# D01–D07 和 D10–D13 展示进程布局。
+# 普通 PD 的 nodes 表示每个实例的主机数。
+# 每个角色默认启动一个服务，多个服务用 instances 声明。
+# 多机 DEP 推导 DP 时用外部负载均衡，D13 演示显式 dp 配合内部负载均衡。
+# D08–D09 展示本地缓存。
+# D14–D18 使用 Ascend Store，需指定精确硬件、变体和 Python 前端，预设由用户主动选择。
+# 池化 PD 在 pd_launch 中描述主机，通过各角色的 processes 定义一个服务。
+# 单机 TP、TEP 或 DEP 使用 single_engine_pool。
+# 使用 pd_launch 时，按进程分配设备，省略 instances 和 shared_node。
+# 池内所有参与进程的 PYTHONHASHSEED 应一致。
 
 # D01  独立节点的负载均衡与连接器选择
 # 外部均衡时 Prefill 有两个端点，Decode 有四个。
@@ -900,9 +972,10 @@ guide_sections:
 # END D03
 
 # D04  外部 DEP 与 Prefill 上下文并行
-# PCP 用于独立的外部 DEP Prefill 节点，要求 PP1、直连，且两侧使用相同的 V2 或 Hybrid 连接器。
-# Hybrid 另需 DCP1 且 Prefill TP 不小于 Decode TP，因此本例用 V2。
-# 请固定支持外部多端口 DP 和 PCP 的镜像。
+# 此处用 PP1 和外部负载均衡推导 DP。
+# PCP 搭配 Hybrid 时要求 PP1、DCP1 且 Prefill TP 不小于 Decode TP。
+# 本例选择 V2，请核实镜像支持多端口 PCP。
+# PP 与 PCP 组合见 D13。
 # BEGIN D04
 # presets:
 #   pd_prefill_pcp:
@@ -986,9 +1059,9 @@ guide_sections:
 # END D07
 
 # D08  单机 CPU KV 卸载
-# 本例每个 rank 预留 8 GiB 主机内存。
-# Simple 将 KV 卸载到本地内存。
-# Ascend Mooncake 负责角色间 KV 传输，通用 Mooncake 存储池未对 Huawei 硬件开放。
+# 使用 Simple 时本例每个 rank 预留 8 GiB 主机内存。
+# Ascend 共享 Mooncake 存储池见 D14 或 D16。
+# 通用 Mooncake 存储策略未对 Huawei 硬件开放。
 # BEGIN D08
 # presets:
 #   cpu_kv:
@@ -1067,6 +1140,396 @@ guide_sections:
 #           kv_connector_extra_config:
 #             prefill: {pcp_size: 8}
 # END D11
+
+# D12  独立主机上的多 Prefill、多 Decode 实例
+# 每个实例跨两台主机。
+# 两个 Prefill 实例的首节点分别是 $PREFILL_NODE_1 和 $PREFILL_NODE_3。
+# 每个 Decode 实例独立从 rank 0 组成 DP4，每台主机使用两个连续的 HTTP 端口。
+# 第二个配置点整体替换 Decode 实例列表。
+# 同一角色内各实例共用拓扑，每个实例都要有唯一的 engine_id。
+# BEGIN D12
+# presets:
+#   pd_instances:
+#     label: Independent two-node instances
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 2
+#         parallelism: tp
+#         tp: 8
+#         pp: 2
+#         args: ["--port", "8000"]
+#         instances:
+#           - engine_id: prefill-0
+#           - engine_id: prefill-1
+#             json_args:
+#               --kv-transfer-config:
+#                 MooncakeConnectorV2: {kv_port: 36200}
+#       decode:
+#         nodes: 2
+#         parallelism: dep
+#         tp: 4
+#         data_parallel_lb: external
+#         args: ["--port", "8100"]
+#         instances:
+#           - engine_id: decode-0
+#     points:
+#       two_p_one_d: {label: 2P1D on six hosts, default: true}
+#       two_p_two_d:
+#         label: 2P2D on eight hosts
+#         roles:
+#           decode:
+#             instances:
+#               - engine_id: decode-0
+#               - engine_id: decode-1
+#                 args: ["--port", "8200"]
+# END D12
+
+# D13  流水线与上下文并行搭配多机内部负载均衡
+# 两侧各用两台八卡主机。
+# Prefill 用 PP2 × PCP4 × TP2 跨机运行，Decode 每机运行两个 TP4 副本。
+# 多机内部负载均衡需显式指定 dp。
+# 每侧仅首节点提供 HTTP 入口。
+# 保留 V2 连接器并检查两侧生成的并行参数。
+# BEGIN D13
+# presets:
+#   pd_pipeline_context:
+#     label: PP2 x PCP4 x TP2 with internal DP4 Decode
+#     hardware: ascend_950dt_8x
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<tag>"}
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 2
+#         parallelism: tp
+#         dp: 1
+#         pp: 2
+#         pcp: 4
+#         tp: 2
+#         args: ["--port", "8000", "--master-port", "29501"]
+#       decode:
+#         nodes: 2
+#         parallelism: dep
+#         dp: 4
+#         tp: 4
+#         data_parallel_lb: internal
+#         args: ["--port", "8100"]
+# END D13
+
+# D14  Mooncake 存储池与独立节点上的多端口 Decode
+# 将 HOST_P、HOST_D 分别绑定到两台主机。
+# 需要 UB 时配合 A08。
+# 每台主机启动一个容器。
+# 为 JSON 指定新的可写路径，避免覆盖现有配置。
+# 只启动一个 master，再按 stages 启动工作进程和代理。
+# 替换指南与镜像，按负载调整内存段大小。
+# 渲染器将 V2 实时传输连接器与 AscendStoreConnector 组合。
+# Decode 用一条命令在连续的两个 HTTP 端口提供两个 rank 的服务。
+# 使用支持多端口 DP 的镜像，并核对代理中的两个端点。
+# BEGIN D14
+# presets:
+#   pd_mooncake:
+#     label: Mooncake with multi-port Decode
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<950dt-tag>"}
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_mooncake
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH"
+#     pd_launch:
+#       setup_url: https://example.org/mooncake-setup
+#       hosts: [p, d]
+#       proxy: {host: p, bind: "$HOST_P"}
+#       container:
+#         shm_size: 64g
+#         volumes: ["/etc/hccn.conf:/etc/hccn.conf:ro"]
+#       pool_config:
+#         - id: mooncake
+#           path: "$MOONCAKE_CONFIG_PATH"
+#           default: /tmp/example-pool/mooncake.json
+#           content:
+#             metadata_server: P2PHANDSHAKE
+#             master_server_address: "$HOST_P:50088"
+#             protocol: ascend
+#             device_name: ""
+#             global_segment_size: 8GB
+#             enable_ssd_offload: false
+#       pool_service:
+#         - id: master
+#           host: p
+#           command: mooncake_master --port 50088 --enable_offload=false
+#           ready_when: Both hosts can reach the master on port 50088.
+#       stages:
+#         - {start: [prefill, decode], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: dep
+#         dp: 2
+#         tp: 4
+#         rank_arg: start_rank
+#         processes:
+#           - id: decode
+#             host: d
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 2
+#             http_port: 8200
+#             http_ports: [8200, 8201]
+#             kv_port: 31000
+#             lookup_id: "1"
+# END D14
+
+# D15  PD 共置与 Memcache DRAM 分角色配置
+# 两个进程指向同一主机，设备与端口互不重叠。
+# 此 A2 示例使用 RoCE。
+# 在宿主机上设置 HOST_PD 和绝对路径 MEMCACHE_CONFIG_DIR。
+# 默认的 pool_mode=existing 会检查已有配置文件与服务端点。
+# 使用 pool_mode=new 时选择新目录，核实镜像内的模板和各角色传输参数。
+# 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项。
+# 提供完整 INI 时将 memcache_template 设为 false。
+# 本例使用 DRAM，保持 SSD 存储关闭。
+# BEGIN D15
+# presets:
+#   pd_memcache:
+#     label: Shared host with Memcache DRAM
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     image: {vllm: "registry.example.org/ascend/serve:<a2-tag>"}
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_memcache
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#     pd_launch:
+#       setup_url: https://example.org/memcache-setup
+#       hosts: [pd]
+#       proxy: {host: pd, bind: "$HOST_PD"}
+#       memcache_storage: dram
+#       container:
+#         volumes: ["$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR"]
+#         passthrough_env: [MEMCACHE_CONFIG_DIR]
+#         reuse_host_prep: 'test -d "$MEMCACHE_CONFIG_DIR"'
+#       pool_config:
+#         - id: meta
+#           host: pd
+#           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
+#           memcache_template: mmc-meta.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.meta_service.metrics_url = http://$HOST_PD:8000
+#         - id: local-p
+#           roles: [prefill]
+#           path: "$MEMCACHE_CONFIG_DIR/p.conf"
+#           memcache_template: mmc-local.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:27000
+#             ock.mmc.local_service.protocol = device_rdma
+#             ock.mmc.local_service.dram.size = 8GB
+#             ock.mmc.local_service.storage.enabled = false
+#         - id: local-d
+#           roles: [decode]
+#           path: "$MEMCACHE_CONFIG_DIR/d.conf"
+#           memcache_template: mmc-local.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.local_service.hcom_url = tcp://$HOST_PD:28000
+#             ock.mmc.local_service.protocol = device_rdma
+#             ock.mmc.local_service.dram.size = 8GB
+#             ock.mmc.local_service.storage.enabled = false
+#       pool_service:
+#         - id: metaservice
+#           host: pd
+#           command: |
+#             export MMC_META_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
+#             python -c "from memcache_hybrid import MetaService; MetaService.main()"
+#           ready_when: MetaService and ConfigStore accept connections on ports 5000 and 6000.
+#       stages:
+#         - {start: [p], wait: http_ready}
+#         - {start: [d], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 4
+#         env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/p.conf"}
+#         processes:
+#           - id: p
+#             host: pd
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 4
+#         env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/d.conf"}
+#         processes:
+#           - id: d
+#             host: pd
+#             devices: [4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             kv_port: 31000
+#             lookup_id: "1"
+# END D15
+
+# D16  单引擎 TP8 接入已有 Mooncake 存储池
+# 在 KV Offload 中选择存储后端。
+# 将 MOONCAKE_CONFIG_PATH 指向引擎所在主机上可读的存储池配置。
+# Python 前端启动服务前会检查文件。
+# 查看 single_engine_pool.serve_argv，确认生成的 AscendStoreConnector 使用 kv_both。
+# BEGIN D16
+# presets:
+#   store_mooncake:
+#     label: TP8 with Mooncake
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 8
+#     select: {kv_offload: ascend_store_mooncake, frontend: python}
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MOONCAKE_CONFIG_PATH: "${MOONCAKE_CONFIG_PATH}"
+#     single_engine_pool:
+#       setup_url: https://example.org/mooncake-setup
+#       extra_config: {lookup_rpc_port: "0", use_layerwise: false}
+# END D16
+
+# D17  单引擎 TP4 × DP4 接入 Memcache DRAM 存储池
+# A3 上先启动独立的 LocalService 提供存储容量，再启动 vLLM。
+# 将 MMC_LOCAL_CONFIG_PATH 指向工作进程的 INI。
+# 在 ock.mmc.local_service 下将 dram.size 和 hbm.size 均设为 0GB，将 storage.enabled 设为 false。
+# 客户端保留 memcache_storage 为 dram。
+# A2 复用 SSD 见 D18。
+# BEGIN D17
+# presets:
+#   store_memcache:
+#     label: TP4 x DP4 with Memcache
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     dp: 4
+#     select: {kv_offload: ascend_store_memcache, frontend: python}
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MMC_LOCAL_CONFIG_PATH: "${MMC_LOCAL_CONFIG_PATH}"
+#     single_engine_pool:
+#       setup_url: https://example.org/memcache-setup
+#       memcache_storage: dram
+#       extra_config: {lookup_rpc_port: "1", use_layerwise: false}
+# END D17
+
+# D18  双机 Prefill 流水线复用已有 Memcache SSD 存储池
+# 事先准备好存储池和容器。
+# 每台主机的 MMC_LOCAL_CONFIG_PATH 指向已核对的 LocalService 文件。
+# 复用 SSD 时，每份文件必须显式且仅一次设置 ubsio.standalone.force_new_disk=false。
+# 开启磁盘初始化可能清除已有数据。
+# 两个 Prefill 进程共同组成一个 DP1 副本，共用 group 和 DP 范围。
+# 仅 node_rank 为 0 的节点提供 HTTP 服务，同时启动首节点与 headless 从节点。
+# 逐台检查 node_commands[].processes[] 中的启动命令。
+# BEGIN D18
+# presets:
+#   pd_existing_ssd:
+#     label: Two-node Prefill with an existing Memcache SSD pool
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_memcache
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MMC_LOCAL_CONFIG_PATH: "$MMC_LOCAL_CONFIG_PATH"
+#     pd_launch:
+#       setup_url: https://example.org/memcache-reuse
+#       hosts: [p0, p1, d0]
+#       proxy: {host: p0, bind: "$HOST_P0"}
+#       memcache_storage: ssd
+#       stages:
+#         - {start: [head, follower], wait: {http_ready: [head]}}
+#         - {start: [decode], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 8
+#         pp: 2
+#         dp: 1
+#         args: ["--master-port", "29501"]
+#         processes:
+#           - id: head
+#             host: p0
+#             group: pipeline
+#             node_rank: 0
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 30000
+#             lookup_id: "0"
+#           - id: follower
+#             host: p1
+#             group: pipeline
+#             node_rank: 1
+#             headless: true
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: decode
+#             host: d0
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             kv_port: 31000
+#             lookup_id: "1"
+# END D18
 
 # ---------------------------------------------------------------------------
 # E01–E04  仅用于完整配方的片段
@@ -1200,8 +1663,16 @@ guide_sections:
 # /<org>/<repo>.json?hardware=ascend_910c
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1
+# /<org>/<repo>.md?hardware=ascend_950dt&strategy=pd_cluster&preset=pd_mooncake
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_memcache&pool_mode=existing
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_tp&preset=store_mooncake
 
 # 在预览中对比仅指定硬件、显式指定变体、基线、预设及每个配置点的结果。
 # 检查 JSON 导出的 selection.adjusted，核对 Markdown 命令、安装步骤与客户端模型 ID。
+# 链接中的实例和 rank 参数从 0 开始。
+# D12 检查每侧的 instances[].node_commands，并与当前所选实例的 node_commands 对比。
+# D14–D15 核对 pd_launch.steps 和各进程的 serve_argv。
+# 分享链接不包含本地的主机绑定信息。
 # 记录源版本、镜像摘要和负载。
 # 按场景在目标 NPU 上验证启动、请求、跨机 KV 传输、精度与性能。
