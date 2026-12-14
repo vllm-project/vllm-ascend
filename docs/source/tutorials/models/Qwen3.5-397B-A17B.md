@@ -1150,10 +1150,6 @@ Do not use a DP RPC port or Mooncake KV-transfer port as a proxy backend. If req
 
 ### 5.8 Pooled Prefill-Decode Disaggregation (950DT Products)
 
-!!! warning "Validation only"
-
-    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists layerwise MemCache KV pooling as unsupported for Qwen3.5-397B-A17B on 950DT. Use the following example only to validate this configuration.
-
 This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected over UB. It adds a shared MemCache DRAM pool to the PD workflow in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products). Prefill loads reusable prefixes from the pool through AscendStore. Decode receives the current request's KV from Prefill through Mooncake.
 
 | Role | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise | AscendStore behavior |
