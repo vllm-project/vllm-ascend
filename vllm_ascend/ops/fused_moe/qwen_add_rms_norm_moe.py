@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional, eager-only Qwen residual/norm/MoE adapter shared by P and D.
+"""Optional Qwen residual/norm/MoE adapter shared by P and D.
 
 Fingerprint physical bytes while weights are logical ND; after normal NZ
 conversion expose verified, non-owning ND descriptors over the same allocation.
@@ -59,8 +59,6 @@ def configuration_reason(config) -> str | None:
         return "parallel_collective_required"
     if config.model_config.hf_text_config.model_type != "qwen3_5_moe_text":
         return "model_type"
-    if not config.model_config.enforce_eager:
-        return "unsupported_graph_mode"
     if config.lora_config is not None:
         return "lora"
     return None
@@ -430,8 +428,6 @@ class QwenMoEAdapter(torch.nn.Module):
             from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_mrv2_in_profile_run
 
             reason = "diagnostic_routing" if _EXTRA_CTX.in_profile_run or get_mrv2_in_profile_run() else None
-            if getattr(_EXTRA_CTX, "capturing", False):
-                reason = "unsupported_graph_mode"
             if reason is None and attention.device.type == "npu":
                 import torch_npu
 
@@ -494,7 +490,7 @@ def initialize_qwen_moe_adapters(model, config) -> None:
                 del routed._qwen_moe_carriers
             continue
         decoder._qwen_moe_adapter = adapter
-        logger.info("Qwen fused MoE prepared for %s (eager, top_k=%d)", name, adapter.top_k)
+        logger.info("Qwen fused MoE prepared for %s (top_k=%d)", name, adapter.top_k)
 
 
 def profile_qwen_moe_workspace(model, max_tokens: int) -> None:

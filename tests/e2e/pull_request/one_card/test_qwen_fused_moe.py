@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real-weight A3 eager acceptance; the optional 910C FlashInfer wheel is required."""
+"""Real-weight A3 eager/graph acceptance; the optional 910C FlashInfer wheel is required."""
 
 import pytest
 
@@ -14,7 +14,8 @@ def adapter_count(model):
 
 
 @wait_until_npu_memory_free()
-def test_qwen_real_weights_required_matches_off():
+@pytest.mark.parametrize("enforce_eager", [True, False])
+def test_qwen_real_weights_required_matches_off(enforce_eager):
     pytest.importorskip("flashinfer.fused_moe")
     results = []
     for mode in ("off", "required"):
@@ -23,7 +24,8 @@ def test_qwen_real_weights_required_matches_off():
             max_model_len=1024,
             max_num_batched_tokens=128,
             tensor_parallel_size=1,
-            enforce_eager=True,
+            enforce_eager=enforce_eager,
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 4]},
             quantization="ascend",
             seed=1024,
             additional_config={"ascend_fusion_config": {"qwen_add_rms_norm_moe": mode}},

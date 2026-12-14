@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A3 eager smoke with signed W4, tie routing and an independent CPU golden.
+"""A3 eager/graph smoke with signed W4, tie routing and an independent CPU golden.
 
 This does not replace real-checkpoint layer/logit acceptance. Run with the
 910C ARM64 wheel installed and TASK_QUEUE_ENABLE=0 before Python starts.
@@ -137,3 +137,36 @@ def test_qwen_adapter_against_cpu(decoder, tokens, top_k):
     expected_down = torch.zeros((1, 2048), dtype=torch.bfloat16)
     expected_down[0, 3] = 0.25
     torch.testing.assert_close(fallback, expected_down, rtol=0.0156, atol=0.0156)
+
+
+@torch.inference_mode()
+def test_qwen_graph_replay_uses_current_inputs(decoder):
+    decoder.mlp.experts.router.top_k = 8
+    adapter = QwenMoEAdapter(decoder, "required", load_backend())
+    generator = torch.Generator().manual_seed(6133)
+    inputs = [
+        tuple((torch.randint(-4, 5, (8, 2048), generator=generator) / 16).bfloat16().npu() for _ in range(2))
+        for _ in range(2)
+    ]
+    expected = [tuple(value.clone() for value in adapter(*pair)) for pair in inputs]
+    attention, residual = (value.clone() for value in inputs[0])
+    for _ in range(3):
+        adapter(attention, residual)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = adapter(attention, residual)
+    # Mutate inputs at fixed addresses and replay twice. This catches a bridge
+    # that returns stale outputs or only executes eagerly during capture.
+    for pair, reference in zip(inputs, expected):
+        attention.copy_(pair[0])
+        residual.copy_(pair[1])
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(outputs[0], reference[0], rtol=0.0156, atol=0.0156)
+        torch.testing.assert_close(outputs[1], reference[1], rtol=0, atol=0)
+    assert not torch.equal(expected[0][1], expected[1][1])
+    routed = decoder.mlp.experts.routed_experts
+    for stem in ("w13", "w2"):
+        assert torch_npu.get_npu_format(getattr(routed, stem + "_weight")) == 29
+        assert torch_npu.get_npu_format(getattr(routed._qwen_moe_carriers, stem)) == 2

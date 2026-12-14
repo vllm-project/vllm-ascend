@@ -2,9 +2,11 @@ pr: 25946
 entries:
   - category: feature
     text: >-
-      Added an optional eager A3 backend that fuses post-attention residual
+      Added an optional A3 backend that fuses post-attention residual
       normalization and W4A8 MoE for Qwen3.5/3.6 using shared expert-weight storage.
       Enable it with ascend_fusion_config.qwen_add_rms_norm_moe set to auto or
       required, the matching Ascend910C FlashInfer wheel, and TASK_QUEUE_ENABLE=0.
+      The adapter does not require --enforce-eager; graph capture/replay requires
+      acceptance on the installed FlashInfer/TorchNPU build.
       It is off by default, and unsupported configurations retain the original
       execution path under auto mode.
