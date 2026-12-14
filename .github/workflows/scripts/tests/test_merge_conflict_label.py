@@ -134,13 +134,38 @@ def test_write_in_batches_of_twenty_without_requerying(api, capsys):
     assert "scanned=21, added=0, removed=21, unknown=0" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("failure", [ConnectionResetError(), {"data": None, "errors": [{"message": "Unavailable"}]}])
+def test_failed_batch_does_not_block_next_batch_or_page(api, capsys, failure):
+    prs = [snapshot(i, "MERGEABLE", True) for i in range(1, 23)]
+    api.side_effect = [page(prs[:21], "next"), failure, success(prs[20:21]), page(prs[21:]), success(prs[21:])]
+    with pytest.raises(SystemExit) as exc:
+        bot.main()
+    assert exc.value.code == 1
+    log = capsys.readouterr().out
+    assert "::error::" in log
+    assert "Removed merge-conflicts from #21" in log and "Removed merge-conflicts from #22" in log
+    assert "scanned=22, added=0, removed=2, unknown=0, labels_failed=20" in log
+
+
+def test_failed_reminder_does_not_skip_other_results_in_batch(api, capsys):
+    prs = [snapshot(1, "CONFLICTING"), snapshot(2, "CONFLICTING"), snapshot(3, "MERGEABLE", True)]
+    api.side_effect = [page(prs), success(prs), urllib.error.HTTPError("", 503, "Unavailable", {}, None), {}]
+    with pytest.raises(SystemExit) as exc:
+        bot.main()
+    assert exc.value.code == 1
+    assert [c.args[1] for c in api.call_args_list[2:]] == ["repos/o/r/issues/1/comments", "repos/o/r/issues/2/comments"]
+    log = capsys.readouterr().out
+    assert "::error::Failed to post conflict reminder on #1" in log
+    assert "added=2, removed=1, unknown=0, labels_failed=0, comments_failed=1" in log
+
+
 def test_partial_mutation_failure_only_notifies_successful_additions(api, capsys):
     prs = [snapshot(1, "CONFLICTING"), snapshot(2, "MERGEABLE", True), snapshot(3, "CONFLICTING")]
     result = success(prs)
     result["data"]["pr1"] = None
     result["errors"] = [{"path": ["pr1"], "message": "Forbidden"}]
     api.side_effect = [page(prs), result, {}]
-    with pytest.raises(SystemExit, match="Failed to update labels on 1 PRs"):
+    with pytest.raises(SystemExit):
         bot.main()
     mutation = api.call_args_list[1].args[2]["query"]
     assert "pr1: addLabelsToLabelable" in mutation
@@ -149,7 +174,7 @@ def test_partial_mutation_failure_only_notifies_successful_additions(api, capsys
     assert api.call_args_list[2].args == ("POST", "repos/o/r/issues/3/comments", {"body": bot.COMMENT})
     log = capsys.readouterr().out
     assert "Failed to update merge-conflicts on #1" in log
-    assert "scanned=3, added=1, removed=1, unknown=0" in log
+    assert "scanned=3, added=1, removed=1, unknown=0, labels_failed=1" in log
 
 
 def test_concurrent_remove_does_not_hide_other_api_failures(api):
@@ -163,21 +188,18 @@ def test_concurrent_remove_does_not_hide_other_api_failures(api):
         bot.reconcile("o/r", 1, changes)
 
 
-def test_read_retries_back_off_and_do_not_replay_mutations(api, monkeypatch):
+def test_read_retries_back_off(api, monkeypatch):
     delays = []
     monkeypatch.setattr(bot.time, "sleep", delays.append)
     api.side_effect = [
         urllib.error.URLError(ConnectionResetError()),
         TimeoutError(),
         urllib.error.HTTPError("", 503, "Unavailable", {}, None),
-        page([snapshot(1, "CONFLICTING")]),
-        ConnectionResetError(),
+        page([snapshot(1, "MERGEABLE")]),
     ]
-    with pytest.raises(ConnectionResetError):
-        bot.main()
+    bot.main()
     assert delays == [1, 2, 4]
-    assert api.call_args_list[:4] == [api.call_args_list[0]] * 4
-    assert "addLabelsToLabelable" in api.call_args.args[2]["query"]
+    assert api.call_args_list == [api.call_args_list[0]] * 4
 
 
 def test_pr_read_respects_rate_limit_and_stops_on_forbidden(api, monkeypatch):

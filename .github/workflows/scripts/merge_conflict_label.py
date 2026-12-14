@@ -16,6 +16,7 @@ COMMENT = "This pull request has conflicts, please resolve those before we can e
 PAGE_SIZE = 100
 WRITE_BATCH_SIZE = 20
 RETRY_DELAYS = (10, 10, 10)
+REQUEST_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead)
 
 PR_FIELDS = """
 fragment ConflictStatus on PullRequest {
@@ -73,7 +74,7 @@ def github_read(*args):
             if error.code == 429:
                 delay = int(error.headers.get("Retry-After", 60))
             reason = f"HTTP {error.code}"
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+        except REQUEST_ERRORS as error:
             reason = str(error)
         print(f"GitHub read failed ({reason}). Retry {attempt}/3 in {delay}s")
         time.sleep(delay)
@@ -100,8 +101,13 @@ def open_pr_pages(repo, base):
         cursor = page["pageInfo"]["endCursor"]
 
 
-def post_reminder(repo, number):
-    github("POST", f"repos/{repo}/issues/{number}/comments", {"body": COMMENT})
+def post_reminder(repo, number, changes):
+    try:
+        github("POST", f"repos/{repo}/issues/{number}/comments", {"body": COMMENT})
+    except REQUEST_ERRORS as error:
+        changes["comments_failed"] += 1
+        print(f"::error::Failed to post conflict reminder on #{number}: {error!r}")
+        return
     print(f"Posted conflict reminder on #{number}")
 
 
@@ -123,7 +129,7 @@ def reconcile(repo, number, changes):
         github("POST", f"{issue}/labels", {"labels": [LABEL]})
         changes["added"] += 1
         print(f"Added {LABEL} to #{number}")
-        post_reminder(repo, number)
+        post_reminder(repo, number, changes)
     elif pr["mergeable"] and labeled:
         try:
             github("DELETE", f"{issue}/labels/{LABEL}")
@@ -152,20 +158,27 @@ def update_labels(repo, prs, label_id, changes):
 
     query = f"mutation({', '.join(inputs)}) {{ {' '.join(fields)} }}"
     # GraphQL can return both data and errors. Keep successful writes even when a sibling failed.
-    result = github("POST", "graphql", {"query": query, "variables": variables})
-    if not result.get("data"):
-        raise RuntimeError(result["errors"])
+    try:
+        result = github("POST", "graphql", {"query": query, "variables": variables})
+    except REQUEST_ERRORS as error:
+        changes["labels_failed"] += len(prs)
+        print(f"::error::Could not confirm label updates for {len(prs)} PRs: {error!r}")
+        return
     for error in result.get("errors", []):
         print(f"::error::{error['message']}")
+    if not result.get("data"):
+        changes["labels_failed"] += len(prs)
+        print(f"::error::No mutation results for {len(prs)} PRs")
+        return
     for pr in prs:
         number = pr["number"]
         if result["data"].get(f"pr{number}") is None:
             print(f"::error::Failed to update {LABEL} on #{number}")
-            changes["failed"] += 1
+            changes["labels_failed"] += 1
         elif pr["mergeable"] == "CONFLICTING":
             changes["added"] += 1
             print(f"Added {LABEL} to #{number}")
-            post_reminder(repo, number)
+            post_reminder(repo, number, changes)
         else:
             changes["removed"] += 1
             print(f"Removed {LABEL} from #{number}")
@@ -230,9 +243,12 @@ def main():
             pending.update(scan(repo, data["nodes"], data["repository"]["label"]["id"], changes))
     if pending:
         print(f"::warning::Mergeability still unknown for PRs {list(pending.values())}. Labels left unchanged.")
-    print(f"Summary: scanned={scanned}, added={changes['added']}, removed={changes['removed']}, unknown={len(pending)}")
-    if changes["failed"]:
-        raise SystemExit(f"Failed to update labels on {changes['failed']} PRs")
+    print(
+        f"Summary: scanned={scanned}, added={changes['added']}, removed={changes['removed']}, unknown={len(pending)}, "
+        f"labels_failed={changes['labels_failed']}, comments_failed={changes['comments_failed']}"
+    )
+    if changes["labels_failed"] or changes["comments_failed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
