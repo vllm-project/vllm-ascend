@@ -451,26 +451,22 @@ def test_multi_step_decode_full_graph():
         assert entry["block_table"].shape[0] == 8
 
 
-def test_multi_step_decode_non_full_graph():
-    """Test multi-step decode without full graph execution."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
-    seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
-    with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, num_speculative_steps=3)
-    expected_args: tuple[Any, ...] = (2, False, batch_desc, None, seq_lens_cpu_upper_bound)
-    # vLLM #60335 added `num_speculative_steps` on main.
-    expected_args = (*expected_args, 3)
-    parent_decode.assert_called_once_with(*expected_args)
-
-
-def test_multi_step_decode_forwards_explicit_speculative_steps():
+@pytest.mark.parametrize("kwarg_form", [False, True], ids=["positional", "keyword"])
+def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
     """main forwards the per-batch `num_speculative_steps` from `propose`."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
     seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
+    # The keyword case must not also pass 5 positionally: that would bind
+    # `num_speculative_steps` twice.
+    positional_steps = () if kwarg_form else (5,)
+    steps_kwargs = {"num_speculative_steps": 5} if kwarg_form else {}
     with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
+        speculator._multi_step_decode(
+            2, False, batch_desc, None, seq_lens_cpu_upper_bound, *positional_steps, **steps_kwargs
+        )
+    # The subclass forwards to the upstream parent positionally, so both
+    # caller forms must end up as the same positional call.
     parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
 
 
@@ -545,18 +541,24 @@ def test_prefill_forwards_skip_sample_on_main(skip_sample):
     assert speculator._lmhead_pad_size is None
 
 
-def test_build_uniform_attn_metadata_sets_decode_only():
-    """Test uniform attention metadata is marked decode-only."""
+def _make_decode_speculator() -> AscendTargetDependentARSpeculator:
+    """Bare speculator pre-wired for decode-only metadata build tests."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
     speculator.model_state = object()
-    metadata = SimpleNamespace(attn_state=None)
-    speculator.arange_np = np.arange(3, dtype=np.int32)
     speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
     speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
     speculator.use_dcp = False
     speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
     speculator._update_decode_attn_metadata = MagicMock()
+    return speculator
+
+
+def test_build_uniform_attn_metadata_sets_decode_only():
+    """Test uniform attention metadata is marked decode-only."""
+    speculator = _make_decode_speculator()
+    metadata = SimpleNamespace(attn_state=None)
+    speculator.arange_np = np.arange(3, dtype=np.int32)
     batch_desc = SimpleNamespace(num_tokens=2)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
 
@@ -591,15 +593,8 @@ def test_build_uniform_attn_metadata_sets_decode_only():
 
 def test_build_attn_metadata_sets_decode_only():
     """Test attention metadata is marked decode-only."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
-    speculator.model_state = object()
+    speculator = _make_decode_speculator()
     metadata = SimpleNamespace(attn_state=None)
-    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
-    speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
-    speculator.use_dcp = False
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
-    speculator._update_decode_attn_metadata = MagicMock()
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start_loc_np = np.array([0, 1, 2], dtype=np.int32)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)
@@ -636,7 +631,7 @@ def test_build_attn_metadata_sets_decode_only():
 
 def test_build_attn_metadata_delegates_offload_kwargs_once():
     """Pass the helper's exact result to the factory before the parent build."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator = _make_decode_speculator()
     offload_kwargs = {"req_ids_tensor": torch.tensor([7, 8]), "copy_sfa_draft_index": 1}
     calls = []
 
@@ -655,11 +650,6 @@ def test_build_attn_metadata_delegates_offload_kwargs_once():
 
     build_kwargs = MagicMock(side_effect=prepare)
     speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=build_kwargs)
-    speculator.model_state = object()
-    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.array([False, False]))
-    speculator.input_buffers = SimpleNamespace(positions=torch.tensor([0, 1]))
-    speculator.use_dcp = False
-    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
     batch_desc = SimpleNamespace(num_tokens=2)
     query_start = np.array([0, 1, 2], dtype=np.int32)
     seq_lens = torch.tensor([10, 20], dtype=torch.int32)

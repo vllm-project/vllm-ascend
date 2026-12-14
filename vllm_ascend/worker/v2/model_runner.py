@@ -118,13 +118,13 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
-    is_c8_mxfp_kv_quant,
     is_deepseek_v41,
     is_pd_decode_recompute_scheduler_enabled,
     lmhead_tp_enable,
@@ -136,7 +136,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
@@ -206,6 +206,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
+        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         self._c8_mxfp_v_scale_caches: list[C8VScaleCacheEntry] = []
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
@@ -447,6 +448,20 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        if HAS_TILELANG:
+            layers = [
+                layer
+                for layer in getattr(self.compilation_config, "static_forward_context", {}).values()
+                if getattr(layer, "_requires_kda_state_copy", False)
+            ]
+            if layers:
+                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import prepare_kda_verify
+
+                # Parent loading has finished its model-memory measurement. Count
+                # newly reserved persistent storage before activation profiling.
+                before_verify = torch.npu.memory_allocated(self.device)
+                prepare_kda_verify(layers)
+                self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -536,11 +551,11 @@ class NPUModelRunner(GPUModelRunner):
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
         )
-        if is_c8_mxfp_kv_quant(self.vllm_config):
-            # The zeroer skips the static V scales (4th tuple component); the
-            # wrapper restores them on pages reassigned from Mamba.
+        # Only scales stored in shared pages can be overwritten by Mamba.
+        entries = [entry for entry in getattr(self, "_c8_mxfp_v_scale_caches", ()) if entry.refill_on_reuse]
+        if entries:
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
-                self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
+                self.kv_block_zeroer, entries, fill_mxfp_v_scale_cache
             )
 
     def _initialize_kv_cache_upstream(
@@ -579,6 +594,7 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
+        self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
@@ -679,6 +695,14 @@ class NPUModelRunner(GPUModelRunner):
                 self.vllm_config.compilation_config.static_forward_context,
                 self.vllm_config.scheduler_config.max_num_seqs,
             )
+            layers = self.vllm_config.compilation_config.static_forward_context
+            kernel_config = getattr(self.vllm_config, "kernel_config", None)
+            if HAS_TILELANG and any(getattr(layer, "_requires_kda_state_copy", False) for layer in layers.values()):
+                from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import register_kda_verify
+
+                register_kda_verify(
+                    layers, warmup=registry is not None and getattr(kernel_config, "enable_jit_warmup", True)
+                )
 
         copy_mamba_state = getattr(self.model_state, "copy_state_after_kv_load", None)
         if (
@@ -723,33 +747,59 @@ class NPUModelRunner(GPUModelRunner):
         if num_blocks <= 0:
             return
         for layer in self.compilation_config.static_forward_context.values():
-            if isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl):
-                value_scale_cache = layer.kv_cache[3]
-                assert value_scale_cache.shape[0] % num_blocks == 0
-                kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
-                # Keep a host copy so kv_cache wake-up does not read weights-pool
-                # memory that may still be unmapped or discarded (level-2 sleep).
-                self._c8_mxfp_v_scale_caches.append(
-                    C8VScaleCacheEntry(
-                        value_scale=layer.v_cache_scale,
-                        value_scale_cache=value_scale_cache,
-                        kernel_blocks_per_page=kernel_blocks_per_page,
-                        value_scale_cpu=layer.v_cache_scale.detach().to(device="cpu", copy=True),
-                    )
+            # KV-sharing consumers alias their owner's pages. Only the owner
+            # supplies the calibration used to restore those pages.
+            if getattr(layer, "kv_sharing_target_layer_name", None):
+                continue
+            refresh_scale = None
+            shared_pages = isinstance(getattr(layer, "impl", None), AscendC8MXFPAttentionBackendImpl)
+            if shared_pages:
+                scale, value_scale_cache = layer.v_cache_scale, layer.kv_cache[3]
+            else:
+                getter = getattr(type(layer), "get_mxfp_v_scale_cache_entry", None)
+                entry = getter(layer) if getter is not None else None
+                if entry is None:
+                    continue
+                scale, value_scale_cache, refresh_scale = entry
+            # MRV2 can assign layer.kv_cache directly, bypassing the layer's bind hook.
+            fill_mxfp_v_scale_cache(scale, value_scale_cache)
+            assert value_scale_cache.shape[0] % num_blocks == 0
+            kernel_blocks_per_page = value_scale_cache.shape[0] // num_blocks
+            # Keep a host copy so kv_cache wake-up does not read weights-pool
+            # memory that may still be unmapped or discarded (level-2 sleep).
+            self._c8_mxfp_v_scale_caches.append(
+                C8VScaleCacheEntry(
+                    value_scale=scale,
+                    value_scale_cache=value_scale_cache,
+                    kernel_blocks_per_page=kernel_blocks_per_page,
+                    value_scale_cpu=scale.detach().to(device="cpu", copy=True),
+                    refresh_scale=refresh_scale,
+                    refill_on_reuse=shared_pages,
                 )
-                fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
+            )
 
-    def refresh_c8_mxfp_v_scale_cpu_copies(self) -> None:
-        """Refresh host CPU copies of static V scales after weight reload/update.
+    def restore_c8_mxfp_scale_weights(self) -> None:
+        # Seed discarded parameters before a partial update. This lets the layer
+        # distinguish an omitted scale from a valid, even entirely zero, calibration.
+        for entry in self._c8_mxfp_v_scale_caches:
+            if entry.refresh_scale is not None:
+                entry.value_scale.copy_(entry.value_scale_cpu)
 
-        Skip overwriting a snapshot if the live parameter contains zeros (e.g. a
-        level-2 discarded page untouched by a partial update or a checkpoint
-        without v_cache_scale); sanitized E8M0 scales never contain 0.
-        """
+    def refresh_c8_mxfp_v_scale_cpu_copies(self, *, kv_resident: bool = False) -> None:
+        """Refresh host copies and resident dedicated scale banks after weight reload/update."""
         for entry in self._c8_mxfp_v_scale_caches:
             refreshed = entry.value_scale.detach().to(device="cpu", copy=True)
-            if bool((refreshed != 0).all()):
-                entry.value_scale_cpu = refreshed
+            if torch.equal(refreshed, entry.value_scale_cpu):
+                continue
+            if entry.refresh_scale is not None:
+                # Direct updates bypass post-load normalization. Snapshot the
+                # normalized bytes used by both the reciprocal and the cache.
+                entry.refresh_scale(kv_resident)
+                refreshed.copy_(entry.value_scale)
+            elif not bool((refreshed != 0).all()):
+                # Dense scales may still be discarded after a partial update.
+                continue
+            entry.value_scale_cpu = refreshed
 
     def restore_c8_mxfp_v_scale_caches(self) -> None:
         """Refill C8_MXFP static V scale caches after KV cache memory is remapped."""
@@ -763,6 +813,9 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
+        cow_page_views = getattr(self, "_cow_page_views", None)
+        if cow_page_views is not None:
+            cow_page_views.clear()
 
         model = getattr(self, "model", None)
         # Include private/shared UVA owners, which have no MemFabric client.
@@ -906,9 +959,9 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
-            self.vllm_config
-        )
+        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
+            self.vllm_config, includes_draft_vote=True
+        ) and not requires_lmhead_dp_sync(self.vllm_config)
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
@@ -1021,6 +1074,18 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.max_num_tokens = global_tokens
 
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        if not scheduler_output.kv_cache_block_copies:
+            return super().update_requests(scheduler_output)
+        with defer_grouped_kv_cache_copies(
+            scheduler_output,
+            getattr(self, "kv_cache_config", None),
+            getattr(self, "kv_caches_by_layer", None),
+            getattr(self, "replayssm_block_copy_tensors", None),
+            getattr(self, "_cow_page_views", None),
+        ):
+            super().update_requests(scheduler_output)
+
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         if self.pcp_manager is not None:
@@ -1077,6 +1142,17 @@ class NPUModelRunner(GPUModelRunner):
                 "batch, a request-arrival step misclassified as prefill, or a full prefill "
                 "scheduled locally — a request sent directly to the decode node)."
             )
+
+    def supports_v2_triton_warmup(self) -> bool:
+        """Whether the upstream generic Triton warmup can run on this runner.
+
+        Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
+        serve, and fine-grained TP must dispatch through a captured graph, so a
+        plain dummy forward would not exercise the same path.
+        """
+        if lmhead_tp_enable():
+            return False
+        return not self._finegrained_tp_requires_graph
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
@@ -1586,7 +1662,7 @@ class NPUModelRunner(GPUModelRunner):
             and {"MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"}.intersection(
                 spec.draft_model_config.architectures or ()
             )
-            and self.model_config.hf_text_config.model_type == "minimax_m3_text"
+            and self.model_config.hf_text_config.model_type in ("minimax_m3_text", "minimax_m3_vl_text")
         ):
             # Flash's sparse target uses device lengths, but a mixed target
             # GQA backend still consumes the shared CPU length mirror.

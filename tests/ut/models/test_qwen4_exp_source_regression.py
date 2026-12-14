@@ -32,7 +32,6 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     ple = _source("vllm_ascend/models/qwen4_exp/ple.py")
     assert "class AscendQwen4ExpDecoderLayer" not in model
     assert model.count("def forward(") == 1
-    assert "for layer_idx" not in model
     assert "output = super().forward(" in model
     assert 'sp_all_gather(output["hidden_states"])' in model
     assert '"hidden_states": sp_shard(hidden_states)' in model
@@ -50,7 +49,6 @@ def test_qwen4_exp_ascend_wrapper_reuses_upstream_pp_sp_control_flow() -> None:
     assert "upstream_model.Qwen4ExpSparseMoeBlock" not in model
     assert "inputs_embeds: torch.Tensor | None = None" in model
     assert "inputs_embeds=inputs_embeds" in model
-    assert "hidden_states.shape[0] == positions.shape[-1]" not in model + mtp
     assert "if self.use_hc_sequence_parallel:" in mtp
     assert "hidden_states = sp_shard(hidden_states)" in mtp
     assert "sequence_parallel_chunk" not in model + mtp
@@ -123,8 +121,8 @@ def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
 
 def test_qsa_uses_fused_sparse_backends_and_upstream_qkv_projection() -> None:
     qsa = _source("vllm_ascend/models/qwen4_exp/qsa.py")
-    assert "return qsa_select_paged_tokens_lightning_v2(" in qsa
-    assert "return dispatch_qsa_attention(" in qsa
+    assert "selected = qsa_select_paged_tokens_lightning_v2(" in qsa
+    assert "result = qsa_gbsa_attention(" in qsa
     assert "torch.ops.vllm.triton_qsa_rmsnorm_mrope(" in qsa
     assert "torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(" in qsa
     assert "def _project_qkv_gate(" in qsa

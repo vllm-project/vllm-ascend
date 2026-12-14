@@ -326,6 +326,7 @@ class ReqMeta:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        allow_save_with_load: bool = False,
     ) -> ReqMeta | None:
         """Apply this step's save decision and snapshot the connector payload."""
         block_hashes = [] if block_hashes is None else block_hashes
@@ -338,6 +339,7 @@ class ReqMeta:
             save_partial_block=save_partial_block,
             hash_block_size=hash_block_size,
             enable_partial_hash_hits=enable_partial_hash_hits,
+            allow_save_with_load=allow_save_with_load,
         )
         if decision.skip_save and load_spec is None:
             return None
@@ -380,6 +382,15 @@ class ReqMeta:
         )
 
 
+@dataclass(frozen=True)
+class SchedulerGvaReadLease:
+    event_id: int
+    # Public key -> leased base GVA.
+    key_gva_map: dict[str, int]
+    # Estimated wall-clock lease expiry for diagnostics.
+    copy_deadline: float
+
+
 class AscendConnectorMetadata(KVConnectorMetadata):
     def __init__(
         self,
@@ -392,6 +403,7 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:
