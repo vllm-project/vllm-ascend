@@ -40,6 +40,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -198,8 +199,6 @@ class IndexerOverlapPlan:
 
 class AscendIndexerOps:
     def __init__(self, index_topk: int) -> None:
-        from vllm_ascend.device.device_op import DeviceOperator
-
         self.device_operator = DeviceOperator
         self.index_topk = index_topk
 
@@ -579,12 +578,12 @@ class DeepseekV4Indexer(nn.Module):
         q = q.view(-1, self.n_heads, self.head_dim)
 
         # ===== Part2: rope[V] (main only) =====
-        torch.ops._C_ascend.inplace_partial_rotary_mul(  # rope
-            q.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.head_dim - self.rope_head_dim, self.head_dim],
+            start=self.head_dim - self.rope_head_dim,
+            end=self.head_dim,
         )
 
         # Wait for aux_stream kv_scatter to complete before proceeding
@@ -691,12 +690,12 @@ class DeepseekV4Indexer(nn.Module):
             q = self.wq_b(qr)
         q = q.view(-1, self.n_heads, self.head_dim)  # [T, N, D]
 
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            q.unsqueeze(1),
+        DeviceOperator.apply_partial_rotary_inplace(
+            q,
             cos,
             sin,
-            rotary_mode="interleave",
-            partial_slice=[self.head_dim - self.rope_head_dim, self.head_dim],
+            start=self.head_dim - self.rope_head_dim,
+            end=self.head_dim,
         )
 
         q = rotate_activation(q, hadamard)

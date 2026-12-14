@@ -107,9 +107,7 @@ class TestAscendDSAPCPGraphPadding:
                 "vllm_ascend.attention.dsa_v1._require_req_metadata",
                 return_value=req_metadata,
             ),
-            # The op registers lazily at worker startup, so create the
-            # attribute on the op namespace for this CPU-only UT.
-            patch("torch.ops._C_ascend.inplace_partial_rotary_mul", rotary, create=True),
+            patch.object(dsa_cp.DeviceOperator, "apply_partial_rotary_inplace", rotary),
             patch(
                 "vllm_ascend.attention.context_parallel.dsa_cp.get_dsa_attn_kv_plan",
                 return_value=SimpleNamespace(dsa_kv_compress_scatter=scatter),
@@ -123,8 +121,10 @@ class TestAscendDSAPCPGraphPadding:
             )
 
         rotary.assert_called_once()
+        assert rotary.call_args.args[0].shape == (num_tokens, 1, impl.head_dim)
         assert rotary.call_args.args[1] is cos
         assert rotary.call_args.args[2] is sin
+        assert rotary.call_args.kwargs == {"start": impl.nope_head_dim, "end": impl.head_dim}
         scatter.assert_called_once()
         assert scatter.call_args.args[2] is slot_mapping
 

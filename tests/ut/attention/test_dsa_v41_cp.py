@@ -940,7 +940,7 @@ def runtime(builders, monkeypatch):
         monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter, raising=False)
         monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_mla", attention, raising=False)
         monkeypatch.setattr(
-            torch.ops._C_ascend, "inplace_partial_rotary_mul", lambda *args, **kwargs: None, raising=False
+            dsa_v41.DeviceOperator, "apply_partial_rotary_inplace", lambda value, *args, **kwargs: value
         )
 
         def run(scenario):

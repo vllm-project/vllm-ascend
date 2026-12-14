@@ -1061,18 +1061,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_meta(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
 }
 
-void inplace_partial_rotary_mul_meta(
-    at::Tensor &x,
-    const at::Tensor &r1,
-    const at::Tensor &r2,
-    c10::string_view rotary_mode,
-    at::IntArrayRef partial_slice,
-    bool negate_sin)
-{
-    auto origin_dim_num = x.dim();
-    return;
-}
-
 std::tuple<at::Tensor, at::Tensor> npu_rms_norm_dynamic_quant_meta(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -1764,7 +1752,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
     ops.impl("npu_hc_pre_v2", &vllm_ascend::meta::npu_hc_pre_meta);
     ops.impl("npu_hc_pre_v3", &vllm_ascend::meta::npu_hc_pre_v3_meta);
-    ops.impl("inplace_partial_rotary_mul", &vllm_ascend::meta::inplace_partial_rotary_mul_meta);
     ops.impl("npu_rms_norm_dynamic_quant", &vllm_ascend::meta::npu_rms_norm_dynamic_quant_meta);
     ops.impl("kv_compress_epilog_v2", &vllm_ascend::meta::kv_compress_epilog_v2_meta);
     ops.impl("npu_kv_quant_sparse_attn_sharedkv", &vllm_ascend::meta::npu_kv_quant_sparse_attn_sharedkv_meta);

@@ -13,31 +13,50 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8), (2, 1, 3, 8)])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_partial_rotary_preserves_storage_and_adapts_native_signature(device, shape, inverse):
+def test_partial_rotary_preserves_storage_and_adapts_cann_signature(shape, inverse):
     x = torch.randn(shape)
     cos, sin = torch.randn(2, 1, 1, 4), torch.randn(2, 1, 1, 4)
-    with (
-        mock.patch(
-            "vllm_ascend.device.device_op.get_current_hardware_profile", return_value=get_hardware_profile(device)
-        ),
-        mock.patch.object(torch.ops._C_ascend, "inplace_partial_rotary_mul", create=True) as op,
-    ):
+    op = mock.Mock()
+    with mock.patch.object(BaseDeviceAdaptor, "_load_cann_partial_rotary_op", return_value=op):
         result = BaseDeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=4, end=8, inverse=inverse)
     assert result is x
     work, actual_cos, actual_sin = op.call_args.args
     assert work.ndim == 4
     assert work.data_ptr() == x.data_ptr()
     assert actual_cos is cos
-    assert op.call_args.kwargs["partial_slice"] == [4, 8]
-    if device == AscendDeviceType.A5:
-        assert "negate_sin" not in op.call_args.kwargs
-        torch.testing.assert_close(actual_sin, -sin if inverse else sin)
-    else:
-        assert actual_sin is sin
-        assert op.call_args.kwargs["negate_sin"] is inverse
+    assert op.call_args.kwargs == {"rotary_mode": "interleave", "partial_slice": [4, 8]}
+    torch.testing.assert_close(actual_sin, -sin if inverse else sin)
+
+
+@pytest.mark.parametrize("dtype,stride", [(torch.float32, 1), (torch.float32, 2), (torch.bfloat16, 2)])
+def test_partial_rotary_fallback_writes_only_the_slice(dtype, stride):
+    storage = torch.randn(2, 3, 8 * stride).to(dtype)
+    x = storage[..., ::stride]
+    original = storage.clone()
+    cos, sin = torch.randn(2, 1, 1, 4), torch.randn(2, 1, 1, 4)
+
+    def rotary_mul(values, cos, sin, *, rotary_mode):
+        assert rotary_mode == "interleave"
+        assert values.dtype == cos.dtype == sin.dtype == torch.float32
+        even, odd = values.unflatten(-1, (-1, 2)).unbind(-1)
+        rotate = torch.stack((-odd, even), dim=-1).flatten(-2)
+        return values * cos + rotate * sin
+
+    with (
+        mock.patch.object(BaseDeviceAdaptor, "_load_cann_partial_rotary_op", return_value=None) as load_op,
+        mock.patch.object(torch_npu, "npu_rotary_mul", side_effect=rotary_mul, create=True),
+    ):
+        assert BaseDeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=4, end=8, inverse=True) is x
+
+    assert load_op.call_count == int(stride == 1)
+    expected = original[..., 4 * stride :: stride].unsqueeze(1).float()
+    expected = rotary_mul(expected, cos, -sin, rotary_mode="interleave").squeeze(1)
+    torch.testing.assert_close(x[..., 4:], expected.to(dtype))
+    torch.testing.assert_close(storage[..., : 4 * stride], original[..., : 4 * stride])
+    if stride == 2:
+        torch.testing.assert_close(storage[..., 1::2], original[..., 1::2])
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

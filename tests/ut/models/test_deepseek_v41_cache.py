@@ -1352,7 +1352,7 @@ def test_ring_source_reuses_prepared_store_coordinates(monkeypatch, num_tokens, 
 
     monkeypatch.setattr(dsa_v41, "wait_for_device_metadata", lambda *args: events.append("wait"))
     monkeypatch.setattr(dsa_v41, "scatter_cache_sk", store)
-    monkeypatch.setattr(torch.ops._C_ascend, "inplace_partial_rotary_mul", lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(dsa_v41.DeviceOperator, "apply_partial_rotary_inplace", lambda value, *args, **kwargs: value)
     attn = SimpleNamespace(
         compressor=SimpleNamespace(wkv=lambda x: x, wgate=lambda x: x, pool_projected=pool),
         indexer=SimpleNamespace(update_keys=update_keys),

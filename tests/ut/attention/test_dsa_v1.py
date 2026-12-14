@@ -1150,11 +1150,7 @@ def test_forward_runs_mixed_prefill_and_decode_in_one_attention_call():
             create=True,
             side_effect=lambda tensor, _: tensor,
         ),
-        patch.object(
-            torch.ops._C_ascend,
-            "inplace_partial_rotary_mul",
-            create=True,
-        ),
+        patch.object(DeviceOperator, "apply_partial_rotary_inplace"),
         patch.object(
             impl,
             "_forward_attention",
@@ -1821,7 +1817,7 @@ def test_multistream_prolog_scatters_flat_swa_kv_on_aux_stream():
         patch("vllm_ascend.attention.dsa_v1.dsv4_dsa_overlap_stream", return_value=aux_stream),
         patch("vllm_ascend.attention.dsa_v1.npu_stream_switch", side_effect=fake_switch),
         patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
-        patch.object(torch.ops._C_ascend, "inplace_partial_rotary_mul", create=True),
+        patch.object(DeviceOperator, "apply_partial_rotary_inplace"),
         patch.object(DeviceOperator, "apply_dsa_q_rms", side_effect=lambda query, *_args, **_kwargs: query),
     ):
         impl._mla_prolog_multistream(hidden_states, cos, sin, swa_kv_cache, slot_mapping)
@@ -2355,11 +2351,7 @@ def test_pcp_forward_updates_global_caches_before_local_attention(
             create=True,
             side_effect=lambda tensor, _: tensor,
         ),
-        patch.object(
-            torch.ops._C_ascend,
-            "inplace_partial_rotary_mul",
-            create=True,
-        ),
+        patch.object(DeviceOperator, "apply_partial_rotary_inplace"),
         patch.object(
             DeviceOperator,
             "unpack_dsa_forward_kv_cache",

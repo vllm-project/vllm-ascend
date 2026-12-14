@@ -15,9 +15,11 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import ctypes
 import os
 from functools import lru_cache
 from importlib import import_module
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -215,21 +217,68 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_partial_rotary_op():
+        # Old OPPs export the same ACLNN name with an incompatible workspace signature.
+        custom_opp = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+        library_path = os.environ.get("LD_LIBRARY_PATH", "")
+        libraries = [Path(path) / "op_api/lib/libcust_opapi.so" for path in custom_opp.split(os.pathsep) if path]
+        libraries.extend(Path(path) / "libcust_opapi.so" for path in library_path.split(os.pathsep) if path)
+        opp = os.environ.get("ASCEND_OPP_PATH")
+        if opp:
+            vendors = Path(opp) / "vendors"
+            try:
+                lines = (vendors / "config.ini").read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                lines = ()
+            except (OSError, UnicodeError):
+                return None
+            priority = next((line.partition("=")[2] for line in lines if line.startswith("load_priority=")), "")
+            libraries.extend(
+                vendors / name.strip() / "op_api/lib/libcust_opapi.so" for name in priority.split(",") if name.strip()
+            )
+
+        for path in (*dict.fromkeys(libraries), "libcust_opapi.so"):
+            try:
+                if isinstance(path, Path):
+                    path.stat()
+                library = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if isinstance(path, Path):
+                    return None
+                continue
+            if hasattr(library, "aclnnInplacePartialRotaryMulGetWorkspaceSize") or hasattr(
+                library, "aclnnInplacePartialRotaryMul"
+            ):
+                return None
+
+        try:
+            import_module("cann_ops_transformer.ops.posembedding.inplace_partial_rotary_mul")
+        except (ImportError, OSError, RuntimeError):
+            return None
+        return getattr(torch.ops.cann_ops_transformer, "inplace_partial_rotary_mul", None)
+
+    @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
         """Adapt rank and inverse-RoPE arguments without copying the destination."""
+        if x.numel() == 0:
+            return x
         work = x.unsqueeze(-2) if x.ndim == 2 else x
         work = work.unsqueeze(1) if work.ndim == 3 else work
-        supports_negate_sin = get_current_hardware_profile().supports(
-            HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN
-        )
-        torch.ops._C_ascend.inplace_partial_rotary_mul(
-            work,
-            cos,
-            -sin if inverse and not supports_negate_sin else sin,
-            rotary_mode="interleave",
-            partial_slice=[start, end],
-            **({"negate_sin": inverse} if supports_negate_sin else {}),
-        )
+        sin = -sin if inverse else sin
+        same_dtype = work.dtype == cos.dtype == sin.dtype
+        if same_dtype and work.is_contiguous() and cos.is_contiguous() and sin.is_contiguous():
+            op = BaseDeviceAdaptor._load_cann_partial_rotary_op()
+            if op is not None:
+                op(work, cos, sin, rotary_mode="interleave", partial_slice=[start, end])
+                return x
+
+        rotary = work[..., start:end]
+        # Compute mixed-dtype RoPE in FP32 and cast only when writing back the slice.
+        values, cos, sin = (rotary, cos, sin) if same_dtype else (rotary.float(), cos.float(), sin.float())
+        rotary.copy_(torch_npu.npu_rotary_mul(values, cos, sin, rotary_mode="interleave"))
         return x
 
     @classmethod
