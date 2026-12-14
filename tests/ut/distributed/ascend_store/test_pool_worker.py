@@ -1770,6 +1770,32 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
                 result = cls.find_all_discontinuous_hit_positions(exists, positions, 6, token_len, 16)
                 self.assertEqual(result, expected)
 
+    def test_remove_reuses_lookup_key_expansion(self):
+        cls = self._make_worker_class()
+        worker = cls.__new__(cls)
+        worker.m_store = MagicMock()
+        with (
+            patch.object(worker, "_build_lookup_keys", return_value=(["base"], [0], [16])) as build_keys,
+            patch.object(worker, "_expand_lookup_keys_by_rank", return_value=["rank0", "rank1"]) as expand_keys,
+        ):
+            worker.remove(64, [b"h"], kv_cache_group_ids=[0], lazy=True)
+
+        build_keys.assert_called_once_with(64, [b"h"], 0)
+        expand_keys.assert_called_once_with(["base"], 0)
+        worker.m_store.remove.assert_called_once_with(["rank0", "rank1"], True)
+
+    def test_remove_skips_store_when_no_keys(self):
+        cls = self._make_worker_class()
+        worker = cls.__new__(cls)
+        worker.m_store = MagicMock()
+        with (
+            patch.object(worker, "_build_lookup_keys", return_value=([], [], [])),
+            patch.object(worker, "_expand_lookup_keys_by_rank", return_value=[]),
+        ):
+            worker.remove(0, [])
+
+        worker.m_store.remove.assert_not_called()
+
     def test_wait_for_layer_load_fallback_waits_for_reuse(self):
         cls = LayerwiseKVPoolWorker
         worker = cls.__new__(cls)

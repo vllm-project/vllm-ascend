@@ -253,10 +253,13 @@ class _LegacyKpoolTailManager(FullAttentionManager):
         *,
         replay_boundary: int | None = None,
         replay_boundaries: Sequence[int] | None = None,
-    ) -> None:
+    ) -> tuple[list[KVCacheBlock], int]:
         # Upstream uses either replay boundary spelling; neither path publishes
         # this request-private ring to the shared block cache.
-        return
+        # The companion vLLM Agent Hint coordinator unpacks
+        # ``(newly_cached_blocks, num_cached_blocks)``, while official callers
+        # ignore the return value.
+        return [], 0
 
     def get_num_common_prefix_blocks(self, running_request_id: str) -> int:
         return 0

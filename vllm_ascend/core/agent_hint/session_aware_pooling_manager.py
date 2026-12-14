@@ -2,20 +2,20 @@
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
-import os
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import logger
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.agent_hint_manager import AgentHintManagerContext
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import AgentHintConfig
 from vllm_ascend.core.agent_hint.params import get_agent_hint_params
 from vllm_ascend.core.agent_hint.session_event_listener import SessionEventListener
-from vllm.v1.core.agent_hint_manager import AgentHintManagerContext
 
 
 @dataclass
@@ -49,6 +49,7 @@ class PrefetchRequest:
 
 class PoolingCacheController:
     """控制远端offload和evict"""
+
     def __init__(
         self,
         connector: KVConnectorBase_V1,
@@ -154,7 +155,9 @@ class KVCacheKeepAliveThread(threading.Thread):
                     res = self.connector.look_up_keys(token_len, hashes)
                     hints_block_nums = hints_block_nums + res // self.block_size
                 logger.info(
-                    f"KVCacheKeepAliveThread: all blockes numbers: {all_block_nums}, hints block numbers: {hints_block_nums}"
+                    "KVCacheKeepAliveThread: all blocks numbers: %d, hints block numbers: %d",
+                    all_block_nums,
+                    hints_block_nums,
                 )
             except Exception as e:
                 logger.error("Keep-alive thread error: %s", e)
@@ -241,12 +244,12 @@ class SessionAwarePoolingManager(SessionEventListener):
 
     # --- 调度循环集成 ---
     def _lookup_remote_cache(self, block_hashes: list[BlockHash], token_len: int) -> int:
-        res = self.connector.connector_scheduler.client.lookup(
-            token_len=token_len,
-            block_hashes=block_hashes,
-            kv_cache_group_ids=self.connector.connector_scheduler.kv_cache_group_ids,
+        res = self.connector.connector_scheduler.get_lookup_client().lookup(
+            token_len,
+            block_hashes,
+            self.connector.connector_scheduler.kv_cache_group_ids,
         )
-        return res
+        return res.hit_length
 
     def _submit_prefetch_to_scheduler(self, prefetch_req, matched_tokens):
         block_ids = prefetch_req.dest_block_ids
@@ -319,35 +322,25 @@ class SessionAwarePoolingManager(SessionEventListener):
             return False
 
     def on_context_management_offload(
-            self,
-            block_hashes: list[BlockHash] = None,
+        self,
+        block_hashes: list[BlockHash] = None,
     ):
         pass
 
-    def _query_local_hit(
-            self,
-            prefetch_req: "PrefetchRequest"
-    ) -> tuple[KVCacheBlocks, int, list[BlockHash]]:
+    def _query_local_hit(self, prefetch_req: "PrefetchRequest") -> tuple[KVCacheBlocks, int, list[BlockHash]]:
         """查本地 HBM 命中，返回 (local_blocks, local_computed_tokens, local_hit_block_hashes)。"""
         hash_block_size = self.block_size
-        local_hit_req = self._build_prefetch_req(
-            prefetch_req, prefetch_req.token_len + 1, prefetch_req.block_hashes)
+        local_hit_req = self._build_prefetch_req(prefetch_req, prefetch_req.token_len + 1, prefetch_req.block_hashes)
         local_blocks, local_computed_tokens, _ = self.kv_cache_manager.get_computed_blocks(local_hit_req)
 
         local_hit_block_hashes = []
         if local_computed_tokens > 0:
-            local_hit_block_hashes = prefetch_req.block_hashes[
-                :int(local_computed_tokens / hash_block_size)]
-        logger.info(
-            f"prefetch req: local hit tokens num {local_computed_tokens} "
-            f"of total {prefetch_req.token_len}"
-        )
+            local_hit_block_hashes = prefetch_req.block_hashes[: int(local_computed_tokens / hash_block_size)]
+        logger.info(f"prefetch req: local hit tokens num {local_computed_tokens} of total {prefetch_req.token_len}")
         return local_blocks, local_computed_tokens, local_hit_block_hashes
 
     def _query_remote_hit(
-            self,
-            prefetch_req: "PrefetchRequest",
-            local_computed_tokens: int
+        self, prefetch_req: "PrefetchRequest", local_computed_tokens: int
     ) -> tuple[int, list[BlockHash]]:
         """查远端命中（扣除本地已命中部分），返回 (external_tokens, external_block_hashes)。"""
         hash_block_size = self.block_size
@@ -366,10 +359,10 @@ class SessionAwarePoolingManager(SessionEventListener):
         return ext_tokens, ext_block_hashes
 
     def _build_prefetch_req(
-            self,
-            prefetch_req: "PrefetchRequest",
-            num_tokens: int,
-            block_hashes: list[BlockHash],
+        self,
+        prefetch_req: "PrefetchRequest",
+        num_tokens: int,
+        block_hashes: list[BlockHash],
     ) -> Request:
         """构建预取 Request（公共构造，全量/降级/本地探测共用）。
 
@@ -389,11 +382,7 @@ class SessionAwarePoolingManager(SessionEventListener):
         return req
 
     def _try_allocate(
-            self,
-            req: Request,
-            ext_tokens: int,
-            local_computed_tokens: int,
-            local_blocks: KVCacheBlocks
+        self, req: Request, ext_tokens: int, local_computed_tokens: int, local_blocks: KVCacheBlocks
     ) -> KVCacheBlocks | None:
         """尝试分配 KV block，成功返回 blocks，失败返回 None。"""
         return self.kv_cache_manager.allocate_slots(
@@ -427,8 +416,7 @@ class SessionAwarePoolingManager(SessionEventListener):
         while cur_ext > 0:
             deg_block_num = int(cur_ext / hash_block_size)
             deg_hashes = local_hit_block_hashes + ext_block_hashes[:deg_block_num]
-            req = self._build_prefetch_req(
-                prefetch_req, cur_ext + local_computed_tokens, deg_hashes)
+            req = self._build_prefetch_req(prefetch_req, cur_ext + local_computed_tokens, deg_hashes)
             blocks = self._try_allocate(req, cur_ext, local_computed_tokens, local_blocks)
             if blocks:
                 logger.info(
@@ -437,9 +425,7 @@ class SessionAwarePoolingManager(SessionEventListener):
                 )
                 return cur_ext, deg_hashes, req, blocks
             cur_ext -= chunk
-        logger.warning(
-            f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity"
-        )
+        logger.warning(f"PREFETCH abort session={prefetch_req.session_id} reason=no_capacity")
         return 0, [], None, None
 
     def process_prefetch_req(self, num_unfinished_requests: int) -> list[tuple[str, list[BlockHash]]]:
@@ -464,10 +450,8 @@ class SessionAwarePoolingManager(SessionEventListener):
                 process_prefetch_count += 1
 
                 # 1. 查本地 + 远端命中
-                local_blocks, local_computed_tokens, local_hit_block_hashes = (
-                    self._query_local_hit(tmp_prefetch_req))
-                ext_tokens, ext_block_hashes = (
-                    self._query_remote_hit(tmp_prefetch_req, local_computed_tokens))
+                local_blocks, local_computed_tokens, local_hit_block_hashes = self._query_local_hit(tmp_prefetch_req)
+                ext_tokens, ext_block_hashes = self._query_remote_hit(tmp_prefetch_req, local_computed_tokens)
                 logger.info(
                     f"processing prefetch request {tmp_prefetch_req.request_id} "
                     f"session_id {tmp_prefetch_req.session_id} "
@@ -484,33 +468,36 @@ class SessionAwarePoolingManager(SessionEventListener):
                         f"PREFETCH local_only session={tmp_prefetch_req.session_id} "
                         f"local_tokens={local_computed_tokens}"
                     )
-                    prefetch_results.append(
-                        (tmp_prefetch_req.session_id, local_hit_block_hashes))
+                    prefetch_results.append((tmp_prefetch_req.session_id, local_hit_block_hashes))
                     continue
 
                 # 2. 构建请求并尝试全量分配
                 total_hit_block_hashes = local_hit_block_hashes + ext_block_hashes
                 tmp_req = self._build_prefetch_req(
-                    tmp_prefetch_req, ext_tokens + local_computed_tokens, total_hit_block_hashes)
-                new_blocks = self._try_allocate(
-                    tmp_req, ext_tokens, local_computed_tokens, local_blocks)
+                    tmp_prefetch_req, ext_tokens + local_computed_tokens, total_hit_block_hashes
+                )
+                new_blocks = self._try_allocate(tmp_req, ext_tokens, local_computed_tokens, local_blocks)
 
                 # 3. 全量放不下 -> 降级
                 if not new_blocks:
-                    ext_tokens, total_hit_block_hashes, tmp_req, new_blocks = (
-                        self._degrade_and_allocate(
-                            tmp_prefetch_req, ext_tokens, local_computed_tokens,
-                            local_hit_block_hashes, ext_block_hashes, local_blocks))
+                    ext_tokens, total_hit_block_hashes, tmp_req, new_blocks = self._degrade_and_allocate(
+                        tmp_prefetch_req,
+                        ext_tokens,
+                        local_computed_tokens,
+                        local_hit_block_hashes,
+                        ext_block_hashes,
+                        local_blocks,
+                    )
                     if not new_blocks:
                         break
 
                 # 4. 分配成功，记录结果并提交搬运
                 tmp_prefetch_req.dest_block_ids = self.kv_cache_manager.get_blocks(
-                    tmp_prefetch_req.request_id).get_block_ids()
+                    tmp_prefetch_req.request_id
+                ).get_block_ids()
                 tmp_prefetch_req.token_len = len(total_hit_block_hashes) * hash_block_size
                 tmp_prefetch_req.vllm_cache_tokens = local_computed_tokens
-                self._submit_prefetch_to_scheduler(
-                    tmp_prefetch_req, ext_tokens + local_computed_tokens)
+                self._submit_prefetch_to_scheduler(tmp_prefetch_req, ext_tokens + local_computed_tokens)
                 prefetch_results.append((tmp_prefetch_req.session_id, total_hit_block_hashes))
                 self.prefetch_running_queue.append(tmp_req)
                 logger.debug(f"new_blocks is {new_blocks} ids {tmp_prefetch_req.dest_block_ids}")
@@ -537,18 +524,23 @@ class SessionAwarePoolingManager(SessionEventListener):
 class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
     """Session-aware pooling manager for the Memcache backend."""
 
-    def __init__(self,
+    def __init__(
+        self,
         kv_cache_manager: KVCacheManager,
         add_request: Callable[[Request], None],
         connector: KVConnectorBase_V1 | None = None,
         hash_block_size: int | None = None,
-        config: SPMConfig | None = None,):
+        config: SPMConfig | None = None,
+        agent_hint_config: AgentHintConfig | None = None,
+    ):
         super().__init__(kv_cache_manager, add_request, connector, hash_block_size, config)
         self.pooling_cache_controller = PoolingCacheController(
             connector=self.connector,
             block_size=self.block_size,
         )
-        self.num_cache_levels = int(os.environ.get("NUM_CACHE_LEVELS", 2))
+        self.num_cache_levels = (
+            agent_hint_config.num_cache_levels if agent_hint_config is not None else AgentHintConfig().num_cache_levels
+        )
 
     def on_session_evicted(
         self,
@@ -559,10 +551,7 @@ class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
         if self.num_cache_levels == 2:
             self.on_context_management_offload(block_hashes)
         elif self.num_cache_levels == 3:
-            self.pooling_cache_controller.remove(
-                block_hashes,
-                lazy=False
-            )
+            self.pooling_cache_controller.remove(block_hashes, lazy=False)
         else:
             logger.warning(f"Unsupported num_cache_levels={self.num_cache_levels}")
 
@@ -570,10 +559,8 @@ class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
         self,
         block_hashes: list[BlockHash] = None,
     ):
-        self.pooling_cache_controller.remove(
-            block_hashes,
-            lazy=True
-        )
+        self.pooling_cache_controller.remove(block_hashes, lazy=True)
+
 
 def create_session_aware_pooling_manager(
     context: AgentHintManagerContext,
@@ -590,17 +577,23 @@ def create_session_aware_pooling_manager(
     chunk_size = context.vllm_config.scheduler_config.max_num_batched_tokens
     spm_config = SPMConfig(prefetch_chunk_size=chunk_size)
     logger.info(f"Init SPM with prefetch_chunk_size={chunk_size}")
+    agent_hint_config = AgentHintConfig.from_vllm_config(context.vllm_config)
     backend = extra_config.get("backend")
     if backend == "mooncake":
         logger.info(f"Init session aware pooling manager for pooling backend {backend}")
         return SessionAwarePoolingManager(
-            context.kv_cache_manager, context.add_request, context.connector,
-            context.hash_block_size, spm_config)
+            context.kv_cache_manager, context.add_request, context.connector, context.hash_block_size, spm_config
+        )
     elif backend == "memcache":
         logger.info(f"Init session aware pooling manager for pooling backend {backend}")
         return MemcacheSessionAwarePoolingManager(
-            context.kv_cache_manager, context.add_request, context.connector,
-            context.hash_block_size, spm_config)
+            context.kv_cache_manager,
+            context.add_request,
+            context.connector,
+            context.hash_block_size,
+            spm_config,
+            agent_hint_config,
+        )
     else:
         raise ValueError(
             "Agent Hint remote cache management requires kv_connector_extra_config['backend'] "

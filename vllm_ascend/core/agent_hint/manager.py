@@ -18,13 +18,14 @@ from vllm.v1.core.agent_hint_manager import (
     AgentHintManagerContext,
 )
 
+from vllm_ascend.ascend_config import AgentHintConfig
 from vllm_ascend.core.agent_hint.params import get_agent_hint_params
 from vllm_ascend.core.agent_hint.session_aware_manager import (
     SessionAwareManager,
 )
 from vllm_ascend.core.agent_hint.session_aware_pooling_manager import (
+    SessionAwarePoolingManager,
     create_session_aware_pooling_manager,
-    SessionAwarePoolingManager
 )
 
 if TYPE_CHECKING:
@@ -35,7 +36,10 @@ class AscendAgentHintManager(AgentHintManager):
     """Owns the Ascend session, TTL, offload and prefetch policies."""
 
     def __init__(self, context: AgentHintManagerContext) -> None:
-        self._session_manager = SessionAwareManager(context.kv_cache_manager)
+        self._session_manager = SessionAwareManager(
+            context.kv_cache_manager,
+            AgentHintConfig.from_vllm_config(context.vllm_config),
+        )
         self._pooling_manager: SessionAwarePoolingManager | None = None
 
         if context.connector is not None:

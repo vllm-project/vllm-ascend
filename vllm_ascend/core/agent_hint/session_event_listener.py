@@ -1,4 +1,5 @@
 from typing import Protocol
+
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 
@@ -25,7 +26,7 @@ class SessionEventListener(Protocol):
     def on_session_blocks_allocated(
         self,
         session_id: str | None,
-        block_hashes: list[BlockHash],    # 对应的 block hash
+        block_hashes: list[BlockHash],  # 对应的 block hash
     ) -> None: ...
 
     def on_session_cache_hit(

@@ -1,7 +1,6 @@
-import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
-from collections.abc import Mapping
 
 
 @dataclass
@@ -37,6 +36,7 @@ class AgentHintParams:
     ascend 内部使用的强类型视图，由 ``convert_agent_hint_dict`` 从 dict
     构造。
     """
+
     session_id: str | None = None
     parent_session_id: str | None = None
     cache_control: CacheControlParams | None = None
@@ -75,9 +75,7 @@ def convert_agent_hint_dict(agent_hint: Any) -> AgentHintParams | None:
     ah = _to_mapping(agent_hint)
 
     cache_control = ah.get("cache_control")
-    if cache_control is not None and not isinstance(
-        cache_control, CacheControlParams
-    ):
+    if cache_control is not None and not isinstance(cache_control, CacheControlParams):
         cc = _to_mapping(cache_control)
         cache_control = CacheControlParams(
             type=cc.get("type", "ephemeral"),
@@ -88,9 +86,7 @@ def convert_agent_hint_dict(agent_hint: Any) -> AgentHintParams | None:
         )
 
     context_management = ah.get("context_management")
-    if context_management is not None and not isinstance(
-        context_management, ContextManagementParams
-    ):
+    if context_management is not None and not isinstance(context_management, ContextManagementParams):
         cm = _to_mapping(context_management)
         raw_edits = cm.get("edits") or []
         edits: list[ContextManagementEditsParams] = []

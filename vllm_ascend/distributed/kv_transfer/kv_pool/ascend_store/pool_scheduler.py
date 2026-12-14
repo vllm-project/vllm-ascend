@@ -17,7 +17,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from vllm_ascend import envs as ascend_envs
+from vllm_ascend.ascend_config import AgentHintConfig
 from vllm_ascend.core.agent_hint.session_aware_pooling_manager import (
     PrefetchRequest,
 )
@@ -73,7 +73,6 @@ else:
 
 
 RPC_OP_LOOKUP = b"L"
-RPC_OP_REMOVE = b"R"
 
 
 class BaseKVPoolScheduler(ABC):
@@ -237,6 +236,23 @@ class BaseKVPoolScheduler(ABC):
         self.client: LookupKeyClient | None = None
         self.client_spm: LookupKeyClient | None = None
         self.client_spm_remove: LookupKeyClient | None = None
+
+    def get_lookup_client(self) -> LookupKeyClient:
+        """Lazily create or rebuild the scheduler's normal lookup socket."""
+        self.get_lookup_client()
+        return self.client
+
+    def get_spm_lookup_client(self) -> LookupKeyClient:
+        """Lazily create the dedicated keep-alive lookup socket."""
+        if self.client_spm is None or self.client_spm.closed:
+            self.client_spm = LookupKeyClient(self.vllm_config, rpc_port_bias=1)
+        return self.client_spm
+
+    def get_spm_remove_client(self) -> LookupKeyClient:
+        """Lazily create the dedicated Agent Hint remove socket."""
+        if self.client_spm_remove is None or self.client_spm_remove.closed:
+            self.client_spm_remove = LookupKeyClient(self.vllm_config, rpc_port_bias=2)
+        return self.client_spm_remove
 
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
@@ -731,7 +747,9 @@ class BaseKVPoolScheduler(ABC):
             skip_save=True,  # prefetch 不保存
             block_hashes=prefetch_req.block_hashes,
             discard_partial_chunks=self._discard_partial_chunks,
-            kv_cache_group_families=self.kv_cache_group_families,
+            original_block_size=self.original_block_size,
+            hash_block_size=self.hash_block_size,
+            enable_partial_hash_hits=self.enable_partial_hash_hits,
         )
         if req_meta is not None:
             self._prefetch_req_metas.append(req_meta)
@@ -931,11 +949,11 @@ class BaseKVPoolScheduler(ABC):
         lazy: bool = False,
     ) -> None:
         """Remove matching chunks from the external KV pool."""
-        self.client_spm_remove.remove(
+        self.get_spm_remove_client().remove(
             token_len,
             block_hashes,
             self.kv_cache_group_ids,
-            lazy
+            lazy,
         )
 
     def request_finished(
@@ -1189,11 +1207,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             return None
         if self.client is None or self.client.closed:
             self.client = LookupKeyClient(self.vllm_config)
-        if ascend_envs.VLLM_ASCEND_ENABLE_AGENT_HINT:
-            if self.client_spm is None:
-                self.client_spm = LookupKeyClient(self.vllm_config, rpc_port_bias=1)
-            if self.client_spm_remove is None:
-                self.client_spm_remove = LookupKeyClient(self.vllm_config, rpc_port_bias=2)
+        if AgentHintConfig.from_vllm_config(self.vllm_config).enabled:
+            self.get_spm_remove_client()
         kwargs = {}
         if self.shared_mtp_lookahead is not None:
             kwargs["draft_suffixes"] = draft_key_suffixes(request, self.hash_block_size, self.shared_mtp_lookahead)

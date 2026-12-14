@@ -732,7 +732,8 @@ class MemcacheBackend(Backend):
             )
             return None
 
-def remove(self, keys: list[str], lazy: bool = False) -> list[int]:
+    def remove(self, keys: list[str], lazy: bool = False) -> list[int]:
+        self.ensure_initialized()
         assert self.store is not None
         flags = _MMC_REMOVE_FLAG_LAZY if lazy else 0
         return self.store.remove_batch(keys, flags)

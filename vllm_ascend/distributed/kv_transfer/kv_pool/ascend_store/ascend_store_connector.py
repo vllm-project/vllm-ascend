@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from vllm_ascend import envs
+from vllm_ascend.ascend_config import AgentHintConfig
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     get_backend_class,
@@ -61,7 +61,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStorePromMetrics,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import (
-    RPC_OP_REMOVE,
     BaseKVPoolScheduler,
     KVPoolScheduler,
 )
@@ -282,7 +281,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             assert self.connector_worker is not None
             if (not self.use_layerwise or self.shared_pool_enabled) and vllm_config.parallel_config.rank == 0:
                 self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
-                if envs.VLLM_ASCEND_ENABLE_AGENT_HINT:
+                if AgentHintConfig.from_vllm_config(vllm_config).enabled:
                     self.spm_lookup_server = LookupKeyServer(self.connector_worker, vllm_config, rpc_port_bias=1)
                     self.spm_remove_server = LookupKeyServer(self.connector_worker, vllm_config, rpc_port_bias=2)
 
@@ -335,6 +334,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
+            if hasattr(self, "spm_lookup_server"):
+                self.spm_lookup_server.close()
+            if hasattr(self, "spm_remove_server"):
+                self.spm_remove_server.close()
             if self.connector_worker is not None:
                 self.connector_worker.shutdown()
             super().shutdown()
@@ -702,9 +705,15 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.build_connector_worker_meta()
 
-    def look_up_keys(self, token_len: int, block_hashes_list: list[BlockHash]) -> None:
-        look_up_result = self.connector_scheduler.client_spm.lookup(token_len, block_hashes_list, self.connector_scheduler.kv_cache_group_ids)
-        return look_up_result
+    def look_up_keys(self, token_len: int, block_hashes_list: list[BlockHash]) -> int:
+        assert self.connector_scheduler is not None
+        client = self.connector_scheduler.get_spm_lookup_client()
+        result = client.lookup(
+            token_len,
+            block_hashes_list,
+            self.connector_scheduler.kv_cache_group_ids,
+        )
+        return result.hit_length
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         if self.connector_worker is None:
