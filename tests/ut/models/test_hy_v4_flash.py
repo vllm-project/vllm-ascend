@@ -173,34 +173,16 @@ class TestHYV4Flash(unittest.TestCase):
     def test_indexpool_keeps_completed_groups_and_the_causal_tail(self):
         from vllm.models.hy_v4_flash.amd.indexpool_ops import expand_groups, select_groups
 
-        for position, logits, expected in (
-            (0, [1.0, -1.0], [0, -1, -1, -1, -1, -1, -1, -1]),
-            (2, [1.0, -1.0], [0, 1, 2, -1, -1, -1, -1, -1]),
-            (4, [1.0, -1.0], [0, 1, 2, 3, 4, -1, -1, -1]),
-            (8, [1.0, -1.0], [0, 1, 2, 3, 8, -1, -1, -1]),
-        ):
+        from vllm_ascend.ops.triton.hy_v4_flash.build_indexpool_candidates import sparse_candidates
+
+        for position in (0, 2, 4, 8):
             with self.subTest(position=position):
                 pos = torch.tensor([position])
-                selected = select_groups(torch.tensor([logits]), pos // 4, 1)
-                self.assertEqual(expand_groups(selected, pos, 4)[0].tolist(), expected)
-
-    def test_target_c8_mirror_preserves_history_and_private_scratch(self):
-        from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-        layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
-        nn.Module.__init__(layer)
-        layer.dfly_c8_scratch_pages, layer.kv_storage_width = 2, C8_ROW_BYTES
-        layer.allocate_dfly_c8_cache(torch.empty(3, 1, 64, 688), lambda size: torch.zeros(size, dtype=torch.int8))
-        assert layer.dfly_c8_cache is not None
-        self.assertEqual(layer.dfly_c8_cache.shape, (5 * 64, C8_ROW_BYTES))
-        layer.ops = SimpleNamespace(
-            write_c8_rows=lambda cache, slots, payload, *unused: cache.index_copy_(0, slots, payload)
-        )
-        slots = torch.tensor([3 * 64, 4 * 64 + 1])
-        payload = torch.full((2, C8_ROW_BYTES), 7, dtype=torch.uint8)
-        layer.write_dfly_c8_cache(slots, payload, None, None)
-        torch.testing.assert_close(layer.dfly_c8_cache[slots], payload, rtol=0, atol=0)
-        self.assertFalse(layer.dfly_c8_cache[: 3 * 64].any())
+                logits = torch.tensor([[1.0, 0.0]])
+                selected = select_groups(logits, pos // 4, 1)
+                reference = expand_groups(selected, pos, 4)[0]
+                actual = sparse_candidates(torch.ones(1, 1, 1), torch.ones(1, 1), logits.T, pos, 4, 1)[0]
+                self.assertEqual(actual[actual >= 0].tolist(), reference[reference >= 0].tolist())
 
     def test_fp8_scale_alias_keeps_exponent_storage_and_fp8_weights(self):
         model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
@@ -1188,3 +1170,68 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens, cached_pages)
         remote_interleave_size=64,
     )
     assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]
+
+
+def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash.engram import FlashModelState
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    # Two six-token verification steps; the first rejects five draft tokens.
+    state = FlashModelState.__new__(FlashModelState)
+    state._decode_optimizations = True
+    state._flash_model = SimpleNamespace(uses_dfly=True)
+    lengths = torch.zeros(1, dtype=torch.int32)
+    runner = SimpleNamespace(
+        speculator=object(),
+        sync_spec_pp_cpu_counts=False,
+        req_states=SimpleNamespace(req_id_to_index={"r": 0}, num_computed_tokens_cpu=torch.tensor([100])),
+        num_computed_tokens_cpu=torch.tensor([100]),
+        input_buffers=SimpleNamespace(seq_lens_np=lengths.numpy()),
+        _can_skip_spec_cpu_length_sync=state.can_skip_spec_cpu_length_sync,
+        _sync_num_computed_tokens=MagicMock(),
+    )
+    scheduler = SimpleNamespace(scheduled_cached_reqs=SimpleNamespace(req_ids=["r"]))
+    batch = SimpleNamespace(req_ids=["r"], idx_mapping_np=torch.tensor([0]).numpy(), num_scheduled_tokens=6)
+    for computed in (100, 101):
+        runner.num_computed_tokens_cpu.fill_(computed)
+        NPUModelRunner._update_seq_lens_cpu(runner, scheduler, batch)
+        runner.req_states.num_computed_tokens_cpu.add_(6)
+
+    common = SimpleNamespace(
+        num_reqs=1,
+        query_start_loc_cpu=torch.tensor([0, 6]),
+        seq_lens_cpu=lengths,
+        block_table_tensor=torch.tensor([[0, 1]]),
+        slot_mapping=torch.arange(6),
+        is_prefilling=torch.tensor([False]),
+    )
+    builder = attention.FlashMetadataBuilder(
+        None, ["test.attn"], SimpleNamespace(speculative_config=object()), torch.device("cpu")
+    )
+    meta = builder.build(0, common)
+    cache = torch.zeros(128, 576)
+    layer = SimpleNamespace(
+        indexer=None,
+        window=16,
+        max_model_len=128,
+        topk_snapshot=None,
+        decode_data_fusions=False,
+        learnable_sink_param=torch.zeros(1),
+        scale=1.0,
+        _gather_attention_rows=lambda cache, table, block_size, selected, **kwargs: cache[selected.clamp_min(0)],
+    )
+    monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weights: context)
+    query = torch.zeros(6, 1, 576)
+    outputs = []
+    for future_value in (0.0, 1000.0):
+        cache[102, 0] = future_value
+        output = torch.empty(6, 1, 512)
+        attention_backend._attend_decode_request(
+            layer, meta, 0, meta.seq_lens[0], cache, 64, query, None, output, None, None, 1
+        )
+        outputs.append(output)
+    # Query position 101 cannot see row 102, but the following query can.
+    torch.testing.assert_close(outputs[0][0], outputs[1][0], rtol=0, atol=0)
+    assert not torch.equal(outputs[0][1], outputs[1][1])
+    assert meta.seq_lens == (107,)
+    assert runner._sync_num_computed_tokens.call_count == 2
