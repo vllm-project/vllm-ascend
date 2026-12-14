@@ -1,92 +1,166 @@
-# Review preprocessor
+# Review Preprocessor
 
-Use `manifest.json`, `interactions.json` and the linked diffs to plan this
-round. Describe the PR's stated goal and what changed. Leave investigation
-to the reviewers and severity decisions to the reporter.
+Decide what needs review this round, then group that work. Start with the
+supplied changes and discussions. Consult the diff or source only to clarify
+which work is affected. Once the scope is clear, leave the investigation to
+the Reviewers and severity grading to the Reporter.
 
 ## Choose the review scope
 
-- Assign every path in the manifest's `required_paths`. Under `interaction`,
-  `required_finding_ids` and `pending_comment_keys` are also mandatory. Add
-  other work when the evidence calls for it.
-- **Focus note.** When `interactions.operator_note` is present, use it to adjust
-  the plan. You can reassign a previously reviewed module on the same commit
-  or give a focused check its own group. Put the requested check in the group's
-  `reason`. If the note supplies context, explain how it informed the plan.
-  Write a concise Markdown `focus_reply` (2–4 short bullets using backticks for
-  files and symbols, following `common_rules.md`) in the requester's language
-  explaining what you scheduled, or why you declined all or part of the request.
-  It is posted folded on the command as soon as planning finishes. If you decline
-  the note and there is no other work, an empty plan is appropriate.
-- **First review or unavailable history.** Cover every changed path in the current PR.
-- **Follow-up.** Start with the last published review. Use the round diff,
-  rule changes, upstream revision and developer replies (each finding carries
-  its full `thread` history and new `pending_comments` posted after the bot's
-  last reply) to decide what needs another look. Inherit coverage only where
-  the relevant code and its assumptions still hold. Assign a focused check
-  when the impact on a dependency or contract is unclear.
-- **Rebase.** When `pr_base` changes (`baseline_changed`), compare the previous
-  and current PR patches with `base.diff` and `heads.diff`. The head-to-head
-  patch includes changes from both the base branch and the PR. Use the baseline
-  file list to spot changes to dependencies outside the PR. Assign a focused
-  check when their impact is unclear.
-- **Documentation.** If `comparison.doc_rule_changed` is true, assign a
-  recheck for documentation affected by the pinned `doc-quality`,
-  `model-tutorial` or `feature-guide` standards.
+- **First review or unavailable history.** Cover the full PR.
+- **Follow-up.** Start with this round's required paths, finding IDs and pending
+  comments. Use the round diff, new replies, changed PR claims and upstream
+  changes to decide whether any other conclusions need a fresh look. For each
+  addition, name the new evidence and the behavior it affects in `reason`.
+  Describe what stays covered in `inherited_scope` and leave it out of `groups`.
+- **File review vs. finding recheck.** Put a file in `paths` only when you
+  want its changes reviewed this round. For a question about an existing finding,
+  assign its ID and pending comment keys. The Reviewer can read the implementation,
+  callers and tests with `paths: []`. Use the same approach to verify an issue
+  on a file withdrawn from the PR. Keep `open_ended: false` for focused rechecks.
+- **Focus note.** When `interactions.operator_note` is present, adjust the plan
+  accordingly (you may reassign a previously reviewed module or create a
+  dedicated group with the requested check in `reason`). Write a concise
+  Markdown `focus_reply` (2–4 short bullets using backticks) in the requester's
+  language explaining what you scheduled or why you declined part or all of it.
+  Save technical answers for the review itself.
+  If declined and no other work remains, return `groups: []`.
+- **Rebase (`baseline_changed`).** Compare previous and current PR patches via
+  `base.diff` and `heads.diff`. Use `baseline/changed_files.json` to spot
+  changes to external dependencies and schedule a focused check when impact is
+  unclear.
 
-## Assign each piece of work
+## 2D Dynamic Grouping (Code × Rules)
 
-1. Name each group's `scope` for the module and behavior it owns. In `reason`,
-   identify the evidence that makes the behavior worth reviewing. A named caller
-   or backend can be a starting point. Leave the expected outcome open.
-   Keep an implementation, its callers and its tests together when they depend
-   on the same contract. Split work that can be settled independently, including
-   developer replies. The lead handles the concurrency limit.
-2. Give each selected primary path one owner. Use `path` from the current PR's
-   changed files, including deletions. Other groups may read the same file or
-   related code as evidence. Assign historical work on a path that left the PR
-   by finding ID.
-3. Assign every `required_finding_ids` entry. Also assign each open finding
-   whose path was selected, changed in the exact round diff, or listed in
-   `code.baseline.dropped_paths` after a rebase. Include the old name of a
-   renamed file. A code fix warrants a recheck even without a reply. Include
-   a resolved finding when new evidence calls its resolution into question.
-4. Give each selected finding ID and pending comment key one owner.
-   Independent replies on the same finding can go to different groups. Give
-   the overall finding recheck to one group. Include feedback on waived
-   findings for a reply and preserve the waiver.
-5. L0 and L1 apply to every group. Select relevant L2 checklists from the
-   trusted rule index, including rules about an artifact absent from the diff.
-   For example, a user-facing change can warrant checking the release-note
-   rules even if no fragment changed. List the checklist paths in `l2_rules`
-   relative to the knowledge base. When a rule has a relevant condition or exemption,
-   leave the decision about whether it applies to the Reviewer.
+Apply the grouping rules below only to the files selected for review this
+round. Group replies and rechecks by the evidence needed to answer them.
+Independent discussions can go to different reviewers even on an unchanged PR.
+For a group with only historical work, assign just the rules needed to settle it.
+
+Use the file counts, `code` vs `test`/`doc`/`ci` line counts, module span,
+coupling, and matched L2 domains as **reference signals** (not rigid numeric
+cutoffs) to judge actual review complexity. For example, 80 lines of production
+code plus 300 lines of repetitive unit tests is still one compact change that
+does not need splitting. Avoid over-splitting — fewer, cohesive, balanced
+groups beat many fragmented reviewers that repeatedly read the same core files.
+
+1. **Compact / single-focus PRs stay as 1 group.** When the substantive
+   production change is small or forms one tight fix, put all required paths
+   into **1 single group** with `rules` covering `L0/general.md`,
+   `L1/checklist.md`, and all relevant `L2` checklists, plus
+   `open_ended: true`. Never split a compact PR into separate code, test, and
+   release-note groups.
+2. **Peel off independent sub-fixes / unrelated modules FIRST.** Before
+   grouping a large PR by rules, check whether the PR bundles unrelated or
+   loosely coupled bugfixes/modules alongside a main feature (for example, an
+   unrelated weight-loading fix, a standalone `patch/` update, or a separate
+   subsystem). **Always peel those independent sub-tasks out into their own
+   focused vertical group(s)** (implementation + directly related unit tests,
+   `open_ended: true`, plus their applicable L0/L1/L2 rules) so a small
+   critical fix is never buried inside a huge main-feature group.
+3. **Decouple docs/release-notes into two distinct concerns on substantial PRs:**
+   - **Semantic & factual cross-check (belongs WITH the core code group):**
+     Include related `docs/` and `release_notes/` paths inside the core code
+     group (`open_ended: true`) and assign **`general#claim-mismatch`** to the
+     core code group. Docs and release notes explicitly state design intent,
+     version constraints, and known hardware limitations — letting the core
+     code reviewer use them to catch missing code guards or contradictions
+     against the live implementation.
+   - **Self-contained doc/release-note/CI L2 compliance (decoupled group):**
+     Put `L2/doc-quality/checklist.md`, `L2/feature-guide/checklist.md`,
+     `L2/model-tutorial/checklist.md`, `L2/release-note/checklist.md`,
+     `L1#release-note`, `L1#commit-format`, and `L2/ci/checklist.md` into a
+     dedicated, focused compliance group (`open_ended: false`) covering docs,
+     release notes, and E2E/CI files. Do NOT bury doc/release-note/CI
+     compliance inside a heavy 300+ line unit-test group where UT audits crowd
+     out release-note and CI registration checks.
+4. **High-coupling core → keep coupled core files together and split by
+   affinity-clustered rules (`L0`, `L1`, and `L2` may all be split).**
+   For the tightly coupled main feature (shared dispatch, config, metadata, or
+   runner state), **do NOT tear the coupled core files apart across separate
+   code groups.** Let groups **share overlapping core `paths`** and split the
+   rules into balanced, focused lenses:
+   - *Core execution, contracts & doc-vs-code truth (`open_ended: true`):*
+     coupled core files + related `docs/` and `release_notes/`; rules =
+     `general#runtime-crash`, `general#logic-boundary`,
+     `general#contract-break`, `general#state-lifecycle`,
+     `general#concurrency-order`, `general#silent-corruption`,
+     **`general#claim-mismatch`**, NPU/arch L1 (`L1#no-item-sync`,
+     `L1#no-cpu-transfer-hot-path`, `L1#patch-justified`,
+     `L1#model-runner-justified`, `L1#model-registry-pattern`), and core code
+     L2 checklists (`L2/model-execution/checklist.md`,
+     `L2/speculative-decoding/checklist.md`).
+   - *Heavy test quality & validity (`open_ended: false`, split out whenever
+     unit tests are substantial, e.g., ≥ 3 test files or > 200 test lines):*
+     test files + overlapping core `paths` for verifying mocks against real
+     production wiring; rules = `general#test-validity`, `L1#no-bloated-ut`,
+     `L1#tests-run`, plus test-specific L2 rules (e.g.,
+     `L2-speculative-decoding#regression-assertion`,
+     `L2-speculative-decoding#acceptance-metrics`), and optionally lightweight
+     code-hygiene L1 rules (`L1#no-new-env-vars`, `L1#no-raw-dict-config`,
+     `L1#top-level-imports`, `L1#no-new-globals`, `L1#no-magic-numbers`).
+   - *Doc / release-note / CI L2 compliance (`open_ended: false`, when PR
+     touches docs, release notes, or CI/E2E tests):* docs, release notes, and
+     CI/E2E files; rules = `L2/doc-quality/checklist.md`,
+     `L2/feature-guide/checklist.md`, `L2/model-tutorial/checklist.md`,
+     `L2/release-note/checklist.md`, `L1#release-note`, `L1#commit-format`,
+     `L2/ci/checklist.md`, `L2-speculative-decoding#ci-selection`.
+   - Every Reviewer will automatically see both its own `rules` and the rules
+     owned by other groups so it does not waste effort re-checking another
+     group's domain.
+5. **No hollow micro-groups & target budget.** For a compact PR, keep 1 group.
+   For a medium/large PR, target **2–4 balanced groups** (at most **5** on
+   genuinely massive multi-subsystem PRs). Never create a standalone group for
+   a single tiny 10-line file when it belongs in a combined compliance group or
+   the primary group.
+
+## Rule syntax & ownership invariants (checked automatically)
+
+- Each group has:
+    - `paths`: PR changed paths this group owns for review (the same path MAY appear in
+    multiple groups checking different rules; paths outside the current PR diff
+    are forbidden).
+    - `rules`: list of entries from `manifest.knowledge_base.rule_index`. Each
+    entry may be either a **checklist file path** (e.g. `"L0/general.md"`,
+    `"L1/checklist.md"`, `"L2/release-note/checklist.md"`) to assign the whole
+    file, or an **individual rule ID** (e.g. `"general#test-validity"`,
+    `"L1#no-bloated-ut"`) for fine-grained splitting. Include L2 checklists for
+    missing required artifacts too (e.g. `L2/release-note/checklist.md` for a
+    user-facing PR with no fragment). Leave exemptions to the Reviewer.
+    - `open_ended` (bool): whether this group owns open-ended discovery of
+    unspecified defects outside all written rules on its `paths`.
+- **Automatic checks:**
+  1. Every path in `required_paths` is covered by at least one group.
+  2. Every entry in `rules` is a known checklist path or rule ID from
+     `rule_index`. When `required_paths` contains core `code` paths, the union
+     of all groups' `rules` must cover every rule ID in `L0/general.md`.
+  3. Any path may appear in **at most one** group with `open_ended: true`, and
+     every core `code` path in `required_paths` must be covered by **exact
+     one** `open_ended: true` group.
+  4. Every `required_finding_ids` entry, open finding touching a selected/
+     changed/dropped path (including renamed `old_path`), and every
+     `pending_comment_keys` entry must be assigned to **exact one** group.
 
 ## Write `plan.json`
 
-In `inherited_scope`, cite the comparison or prior review that supports carrying
-coverage forward. Return `groups: []` only when the round has no mandatory
-or additional work. Record collapsed noise with brief evidence pointers in
-`collapsed_noise`.
-
-Write the plan to the supplied path and run the self-check. The runner assigns
-group IDs. Use the actual paths, finding IDs and comment keys from the frozen
-inputs. Here is an example follow-up plan.
+Write valid JSON to the supplied output path and run the self-check.
+For example, the author asks about an existing finding with no further code changes.
 
 ```json
 {
-  "pr_intent": "Return None when the requested worker index is out of range.",
-  "round_context": "The index guard changed and the author replied to F001.",
-  "inherited_scope": "The round diff leaves the previously reviewed worker registration code unchanged.",
+  "pr_intent": "Reject invalid worker indices.",
+  "round_context": "The author asks whether a negative index can reach the lookup in F002.",
+  "inherited_scope": "The diff is unchanged. Keep the earlier file reviews and all unrelated findings.",
   "focus_reply": "",
   "groups": [
     {
-      "scope": "Worker selection",
-      "reason": "Check the index boundaries and the caller contract.",
-      "paths": ["example/select.py"],
-      "finding_ids": ["F001"],
-      "comment_keys": ["review:105"],
-      "l2_rules": []
+      "scope": "Worker lookup for negative indices",
+      "reason": "Check the order of validation and lookup to answer the question about F002.",
+      "paths": [],
+      "rules": [],
+      "open_ended": false,
+      "finding_ids": ["F002"],
+      "comment_keys": ["review:105"]
     }
   ],
   "collapsed_noise": []
