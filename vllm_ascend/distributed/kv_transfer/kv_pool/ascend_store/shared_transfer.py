@@ -477,7 +477,7 @@ class SharedPoolTransfer:
                     if store_tp not in self._topology_layouts:
                         layouts = []
                         for gid, layout, draft in self.prefix_layouts():
-                            registered = {}
+                            registered: dict[int, SharedPoolLayout] = {}
                             self._register_group(
                                 gid,
                                 layout.chunk_size,
