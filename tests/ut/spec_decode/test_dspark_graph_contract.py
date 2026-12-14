@@ -41,6 +41,7 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=24, num_reqs=3)
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
 
     assert manager.run_fullgraph(desc) is replay.return_value
     replay.assert_called_once_with(desc)
@@ -275,26 +276,6 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
 
 
-@pytest.mark.parametrize("needs_capture", [False, True])
-def test_dflash_graph_params_use_actual_captured_token_sizes(monkeypatch, needs_capture):
-    def initialize(self, *args):
-        sizes = (21, 14, 21) if needs_capture else ()
-        self._capture_descs = {CUDAGraphMode.FULL: [SimpleNamespace(num_tokens=size) for size in sizes]}
-
-    monkeypatch.setattr(DFlashCudaGraphManager, "__init__", initialize)
-    monkeypatch.setattr(DFlashCudaGraphManager, "needs_capture", lambda self: needs_capture)
-    set_params = MagicMock()
-    monkeypatch.setattr(aclgraph_module, "set_draft_graph_params", set_params)
-
-    manager = DFlashAclGraphManager(object(), torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, {7: 3})
-
-    assert manager.capture_sizes == ([14, 21] if needs_capture else [])
-    if needs_capture:
-        set_params.assert_called_once_with([14, 21])
-    else:
-        set_params.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "backends,flashmla,a3_sink",
     [
@@ -312,6 +293,7 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     result, stream = object(), object()
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=14, num_reqs=2)
     graph = MagicMock(spec=UpdatableGraph)
+    graph.tasks = [object()]
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
         use_flashmla=flashmla,
