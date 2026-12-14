@@ -1,0 +1,9 @@
+pr: 25574
+entries:
+  - category: performance
+    text: >-
+      A3 users can opt in to shared-prefix decode for BF16 Qwen3.5-9B with TP2
+      and FULL_DECODE_ONLY. The additional graph accelerates batches of 16
+      requests that share at least 32K cached tokens. It is disabled by default.
+    model: Qwen3.5-9B
+    hardware: [A3]

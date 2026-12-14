@@ -40,6 +40,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention import shared_prefix_decode
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
@@ -105,6 +106,11 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    # The upstream manager creates both dictionaries. Ascend substitutes
+    # NPUGraph/UpdatableGraph for the CUDA graph value at runtime.
+    graphs: dict[BatchExecutionDescriptor, Any]
+    _capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]]
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -129,6 +135,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
+        self.shared_prefix_enabled = shared_prefix_decode.supports_shared_prefix(vllm_config, cudagraph_mode)
+        self.shared_prefix_graphs: dict[BatchExecutionDescriptor, UpdatableGraph] = {}
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
@@ -221,6 +229,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         return ret
 
     def _updatable_graph_replay(self, desc, attn_metadata):
+        if desc in self.shared_prefix_graphs and self.recovery_replayed_graphs is None:
+            state = self.model_runner.model_state
+            length = self.model_runner.block_tables.shared_prefix_pages.length(state.shared_prefix_batch)
+            if length:
+                return self._replay_shared_prefix(desc, attn_metadata, length)
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
         resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
@@ -228,6 +241,26 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
+
+    def _replay_shared_prefix(self, desc, attn_metadata, length):
+        graph = self.shared_prefix_graphs[desc]
+        source = shared_prefix_decode.SplitSource(attn_metadata, length)
+        tasks = graph.resolve_tasks(source)
+        self.update_stream.wait_stream(torch.npu.current_stream())
+        # Preserve the upstream graph manager's replay and offloader synchronization.
+        ordinary = self.graphs[desc]
+        try:
+            self.graphs[desc] = graph
+            result = super().run_fullgraph(desc)
+        finally:
+            self.graphs[desc] = ordinary
+        graph.update(self.update_stream, tasks)
+        # The task updates bind these temporary device tensors on a side stream.
+        # Keep their storage live until that stream has consumed the bindings.
+        for head, tail in source.tables.values():
+            head.record_stream(self.update_stream)
+            tail.record_stream(self.update_stream)
+        return result
 
     def capture(
         self,
@@ -252,7 +285,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.34.0") else {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                return super().capture(
+                capture = super().capture
+                args = (
                     model,
                     model_state,
                     input_buffers,
@@ -260,16 +294,54 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     block_tables,
                     attn_groups,
                     kv_cache_config,
+                )
+                kwargs = dict(
                     pcp_manager=pcp_manager,
                     use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
                     lora_capture_hook=lora_capture_hook,
                     progress_bar_desc=progress_bar_desc,
                     **capture_kwargs,
                 )
+                capture(*args, **kwargs)
+                if self.shared_prefix_enabled:
+                    self._capture_shared_prefix(capture, args, kwargs, model_state, block_tables, kv_cache_config)
         finally:
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def _capture_shared_prefix(self, capture, args, kwargs, model_state, block_tables, kv_cache_config):
+        descriptors = [
+            d
+            for d in self._capture_descs.get(CUDAGraphMode.FULL, ())
+            if d.num_tokens == d.num_reqs == shared_prefix_decode.BATCH_SIZE
+        ]
+        if not descriptors:
+            return
+        ordinary, all_descs = self.graphs, self._capture_descs
+        layers: set[str] = set()
+        token = shared_prefix_decode.captured_prefix_layers.set(layers)
+        try:
+            self.graphs = {}
+            self._capture_descs = {CUDAGraphMode.FULL: descriptors}
+            capture(*args, **kwargs)
+            # Only FIA layers register here. Keep the tested Qwen3.5-9B
+            # topology and require every configured full-attention layer.
+            text = self.vllm_config.model_config.hf_text_config
+            layer_types = getattr(text, "layer_types", None) or ()
+            if len(layers) == layer_types.count("full_attention") == 8:
+                groups = [
+                    i
+                    for i, group in enumerate(kv_cache_config.kv_cache_groups)
+                    if layers.intersection(group.layer_names)
+                ]
+                block_tables.shared_prefix_pages = shared_prefix_decode.SharedPrefixPages(block_tables, groups)
+                model_state.shared_prefix_batch = None
+                self.shared_prefix_graphs = self.graphs
+                logger.info("Captured the shared-prefix decode graph for %d full-attention layers.", len(layers))
+        finally:
+            shared_prefix_decode.captured_prefix_layers.reset(token)
+            self.graphs, self._capture_descs = ordinary, all_descs
 
 
 class ModelWithContext(nn.Module):
