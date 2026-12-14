@@ -37,15 +37,8 @@ def _config(tp=8):
     )
 
 
-@pytest.mark.parametrize(
-    ("device_type", "group"),
-    [
-        (AscendDeviceType.A5, NS(block_size=1024)),
-        (AscendDeviceType.A5, NS(kv_cache_spec=NS(block_size=1024))),
-        (AscendDeviceType.A2, NS(block_size=1024)),
-    ],
-)
-def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, group):
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A5, AscendDeviceType.A2])
+def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
@@ -64,8 +57,6 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, group):
     )
     cfg.compilation_config = NS(static_forward_context={"gdn": layer, "ple": NS()})
     cfg.scheduler_config = NS(max_num_seqs=16)
-    group.layer_names = ["gdn", "ple"]
-    groups = NS(kv_cache_groups=[group])
     tilelang, triton = Mock(), Mock()
     resolve = Mock(return_value=tilelang)
     monkeypatch.setattr(provider, "resolve_tilelang_ops", resolve)
@@ -74,7 +65,10 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, group):
     monkeypatch.setattr(provider, "prepare_commit_plan", triton.plan)
     monkeypatch.setattr(provider, "compact_conv_state", triton.compact)
     monkeypatch.setattr(provider, "_tilelang_ops", lru_cache(provider._tilelang_ops.__wrapped__))
-    prepare_gdn_recoverssm(cfg, groups)
+    # Main stores the block size on the group, vLLM 0.34 on its spec.
+    for group in (NS(block_size=1024), NS(kv_cache_spec=NS(block_size=512))):
+        group.layer_names = ["gdn", "ple"]
+        prepare_gdn_recoverssm(cfg, NS(kv_cache_groups=[group]))
 
     packed = torch.empty(1, 4, 12, 128, dtype=torch.bfloat16)
     q, k, v = packed.split((2, 2, 8), dim=2)
@@ -82,7 +76,8 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, group):
     gates = torch.empty(4, 8, dtype=torch.bfloat16)
     indices, offsets, accepted = (torch.tensor(values, dtype=torch.int32) for values in ([1], [0, 4], [2]))
     selected = tilelang if device_type == AscendDeviceType.A5 else triton
-    tilelang.verify.side_effect = triton.verify.side_effect = lambda *args, **kw: kw["out"]
+    tilelang.can_use_chunked_verify.return_value = True
+    tilelang.verify.return_value = triton.verify.return_value = out
     verify = partial(
         provider.gdn_recoverssm_verify,
         layer.A_log,
@@ -101,6 +96,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, group):
     )
     assert verify(use_tilelang=provider.uses_tilelang_gdn_recovery(cfg)) is out
     assert selected.verify.call_args.args[4] is q
+    assert selected.verify.call_args.kwargs["out"] is out
     context = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=16)
     mapping = torch.tensor([0], dtype=torch.int32)
     context.commit(accepted, indices, offsets, request_indices=mapping, commit_conv=False)
@@ -111,8 +107,9 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, group):
         assert (options["local_num_k_heads"], options["local_num_v_heads"]) == (2, 8)
         assert options["state_dtype"] == "bfloat16"
         assert "max_cube_blocks" not in options and "max_vector_blocks" not in options
-        warmup = tilelang.register_warmup.call_args.kwargs
-        assert warmup["replay_stride"] == replay.stride() and warmup["block_sizes"] == (1024,)
+        calls = tilelang.register_warmup.call_args_list
+        assert [call.kwargs["block_sizes"] for call in calls] == [(1024,), (512,)]
+        assert all(call.kwargs["replay_stride"] == replay.stride() for call in calls)
         assert tilelang.commit.call_args.args[0] is tilelang.prepare_commit.return_value
         assert tilelang.commit.call_args.kwargs["mapping"] is mapping
         assert not tilelang.commit.call_args.kwargs["commit_conv"]
@@ -144,11 +141,11 @@ def test_short_windows_use_tilelang_for_bf16(monkeypatch):
         assert provider.uses_tilelang_gdn_recovery(config)
         assert provider._resolve_ops(state, 2, drafts + 1) == "selected"
         assert provider._resolve_ops(state.float(), 2, drafts + 1) is None
+    config.speculative_config.num_speculative_tokens = 4
+    assert not provider.uses_tilelang_gdn_recovery(config)
+    config.speculative_config.num_speculative_tokens = 3
     config.model_config.architecture = "Qwen3NextForCausalLM"
     config.model_config.hf_text_config.model_type = "qwen3_next"
-    assert not provider.uses_tilelang_gdn_recovery(config)
-    config = _config()
-    config.speculative_config.num_speculative_tokens = 4
     assert not provider.uses_tilelang_gdn_recovery(config)
 
 
@@ -164,6 +161,6 @@ def test_a5_missing_runtime_is_not_silently_ignored(monkeypatch):
 def test_checkpoint_contract_and_invalid_geometry(monkeypatch):
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     with pytest.raises(ValueError, match="TP must divide"):
-        provider.register_gdn_warmup(_config(tp=3), NS(), [], (), 4, 3, None)
+        provider.register_gdn_warmup(_config(tp=3), 1024, [], (), 4, 3, None)
     with pytest.raises(ValueError, match="BF16 or FP32"):
         provider._resolve_ops(torch.empty(1, 8, 128, 128, dtype=torch.float16), 2, 4)

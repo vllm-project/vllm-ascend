@@ -35,9 +35,8 @@ def npu():
 
 @pytest.fixture
 def mocked_commit(monkeypatch):
-    monkeypatch.setattr(gdn_ops, "_resolve_ops", lambda *args: None)
     layer, _ = packed_layer(torch.device("cpu"), 3, 1, 2, 8, 8, 3, torch.float32, True)
-    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
     context = gdn_context.GDNRecoverSSMCommitContext.create([layer], spec_query_len=3, max_num_reqs=1)
     launches = Mock()
     for name in ("prepare_commit_plan", "compact_conv_state", "_triton_commit"):
@@ -104,7 +103,7 @@ def logical_conv(layer, channel_first):
 def test_multilayer_verify_and_commit_across_steps(
     npu, monkeypatch, record_property, global_hv, tp, spec_query_len, state_dtype, channel_first
 ):
-    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: channel_first)
+    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: channel_first)
     hk, hv = 16 // tp, global_hv // tp
     pairs = [
         packed_layer(npu, 5, hk, hv, 128, 128, spec_query_len, state_dtype, channel_first, gap) for gap in (256, 512)
@@ -173,7 +172,7 @@ def test_align_final_and_boundary_routes(
     npu, monkeypatch, record_property, prior, count, table, graph_mode, state_dtype
 ):
     hk, hv, dim, spec_query_len, block_size = 4, 12, 128, 5, 8
-    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
     pairs = [packed_layer(npu, 8, hk, hv, dim, dim, spec_query_len, state_dtype, layout) for layout in (True, False)]
     layers, backings = zip(*pairs)
     layers[1].kv_cache = (layers[1].kv_cache[0].transpose(-1, -2), *layers[1].kv_cache[1:])
@@ -232,7 +231,7 @@ def test_align_final_and_boundary_routes(
 def test_model_packed_page_commit(
     npu, monkeypatch, record_property, global_hv, tp, spec_query_len, batch, layer_count, graph_mode
 ):
-    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: False)
+    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: False)
     hk, hv = 16 // tp, global_hv // tp
     pairs = [
         packed_layer(npu, batch + 2, hk, hv, 128, 128, spec_query_len, torch.float32, False) for _ in range(layer_count)
