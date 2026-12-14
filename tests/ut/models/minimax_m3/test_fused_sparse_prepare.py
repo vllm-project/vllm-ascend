@@ -77,9 +77,11 @@ def test_fused_forward_skips_materialized_prepare_and_insert():
         o_proj=Mock(side_effect=lambda x: (x, None)),
     )
     with patch.object(torch.ops.vllm, "minimax_m3_fused_sparse_forward") as fused:
+        fused.return_value = hidden.new_empty((4, 1024))
         output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
     layer.qkv_proj.assert_called_once_with(hidden)
-    fused.assert_called_once_with(qkv, positions, output, layer.layer_name, None)
+    fused.assert_called_once_with(qkv, positions, layer.q_size, layer.layer_name, None)
+    assert output is fused.return_value
     assert output.shape == (4, 1024) and output.dtype == hidden.dtype
     layer._sparse_prepare.assert_not_called()
 
@@ -124,7 +126,8 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
     ):
         output = MiniMaxM3SparseAttention.forward(layer, positions, hidden)
     layer.indexer_proj.assert_called_once_with(hidden)
-    fused.assert_called_once_with(qkv, positions, output, layer.layer_name, index_qk)
+    fused.assert_called_once_with(qkv, positions, layer.q_size, layer.layer_name, index_qk)
+    assert output is fused.return_value
 
     guard_layer = make_layer()
     guard_layer.indexer_proj = layer.indexer_proj
@@ -134,10 +137,9 @@ def test_separate_index_projection_uses_fusion_without_concatenation():
 
 
 def test_fused_op_dummy_does_not_touch_cache():
-    output = torch.ones(4, 1024)
     context = SimpleNamespace(attn_metadata=None, no_compile_layers={})
     with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):
-        minimax_m3_fused_sparse_forward(torch.empty(4, 1536), torch.arange(4), output, "missing")
+        output = minimax_m3_fused_sparse_forward(torch.empty(4, 1536), torch.arange(4), 1024, "missing")
     assert torch.count_nonzero(output) == 0
 
 
@@ -146,10 +148,11 @@ def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
     context = SimpleNamespace(attn_metadata={}, no_compile_layers={"layer": layer})
     qkv, positions, output = torch.empty(4, 1536), torch.arange(4), torch.ones(4, 1024)
     with patch("vllm_ascend.models.minimax_m3.msa_m3.get_forward_context", return_value=context):
-        minimax_m3_fused_sparse_forward(qkv, positions, output, "layer")
-        minimax_m3_fused_sparse_forward_fake(qkv, positions, output, "layer")
-    layer._run_fused_sparse_attention.assert_called_once_with(qkv, positions, output, None)
-    assert torch.all(output == 1)
+        layer._run_fused_sparse_attention.return_value = output
+        assert minimax_m3_fused_sparse_forward(qkv, positions, 1024, "layer") is output
+        fake = minimax_m3_fused_sparse_forward_fake(qkv, positions, 1024, "layer")
+    layer._run_fused_sparse_attention.assert_called_once()
+    assert fake.shape == output.shape and fake.dtype == output.dtype
 
 
 @pytest.mark.parametrize("use_dspark", [False, True])
@@ -169,7 +172,7 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark):
     layer.indexer = Mock(side_effect=run_indexer)
     layer.indexer.impl = SimpleNamespace(use_mxfp4=False)
     layer.indexer.index_cache = SimpleNamespace(prefix="index", kv_cache=[index_cache])
-    layer.impl = SimpleNamespace(forward=Mock(side_effect=lambda *args: order.append("attention")))
+    layer.impl = SimpleNamespace(forward=Mock(side_effect=lambda *args, **kwargs: order.append("attention")))
     layer._insert_kv = Mock(side_effect=AssertionError("duplicate cache insertion"))
     layer.rotary_emb.cos_sin_cache = torch.empty(32, 64)
     main_slots, index_slots = torch.tensor([3, -1, 8]), torch.tensor([7, 2, -1])
@@ -208,6 +211,7 @@ def test_fused_query_precision_follows_actual_cache_and_consumer(cache_dtype, nu
     layer = make_layer()
     layer.layer_name = "main"
     layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 8, 1, 1
+    layer._bf16_prefill = False
     layer.kv_cache = (
         torch.empty(2, 16, 1, 128, dtype=cache_dtype),
         torch.empty(2, 16, 1, 128, dtype=cache_dtype),

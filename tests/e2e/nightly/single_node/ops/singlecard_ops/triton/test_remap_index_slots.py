@@ -18,6 +18,7 @@ from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
         (255, torch.int32, torch.int64, (1 << 31) - 3 * 4 * 128),
         (256, torch.int64, torch.int32, 1 << 30),
         (257, torch.int64, torch.int64, 1 << 40),
+        (257, torch.int64, torch.int64, (1 << 40) + (1 << 31)),  # Signed low word, positive slot.
         (2051, torch.int64, torch.int64, 0),  # Chunked Prefill with a tail.
     ],
 )

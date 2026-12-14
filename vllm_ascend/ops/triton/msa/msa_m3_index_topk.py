@@ -26,15 +26,18 @@ from vllm.utils.math_utils import round_up
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import FP32_INDEX_SENTINEL
 
 get_aicore_num: Callable[[], Any] | None
+get_vectorcore_num: Callable[[], Any] | None
 init_device_properties_triton: Callable[[], Any] | None
 
 try:
     from vllm_ascend.ops.triton.triton_utils import (
         get_aicore_num,
+        get_vectorcore_num,
         init_device_properties_triton,
     )
 except ImportError:
     get_aicore_num = None
+    get_vectorcore_num = None
     init_device_properties_triton = None
 
 # One sparse block == one KV page.
@@ -421,6 +424,14 @@ def _index_topk_postprocess_kernel(
 
 
 @triton.jit
+def _decode_forced_pages(num_blocks, TOPK: tl.constexpr, INIT_BLOCKS: tl.constexpr, LOCAL_BLOCKS: tl.constexpr):
+    recent = tl.maximum(num_blocks - LOCAL_BLOCKS, 0)
+    initial_count = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
+    recent_count = tl.minimum(num_blocks - recent, TOPK - initial_count)
+    return recent, initial_count, initial_count + recent_count
+
+
+@triton.jit
 def _index_topk_sorted_postprocess_kernel(
     ti_in_ptr,
     ti_out_ptr,
@@ -456,10 +467,7 @@ def _index_topk_sorted_postprocess_kernel(
     mask = (rows[:, None] < total_q) & (cols[None, :] < TOPK)
     read_cols = cols[None, :]
     if INIT_BLOCKS or LOCAL_BLOCKS:
-        recent = tl.maximum(num_blocks - LOCAL_BLOCKS, 0)
-        initial_count = tl.minimum(tl.minimum(recent, INIT_BLOCKS), TOPK)
-        recent_count = tl.minimum(num_blocks - recent, TOPK - initial_count)
-        forced_count = initial_count + recent_count
+        recent, initial_count, forced_count = _decode_forced_pages(num_blocks, TOPK, INIT_BLOCKS, LOCAL_BLOCKS)
         read_cols = tl.maximum(cols[None, :] - forced_count[:, None], 0)
     raw = tl.load(
         ti_in_ptr + head * stride_in_h + rows[:, None] * stride_in_q + read_cols * stride_in_t,
@@ -485,6 +493,112 @@ def _index_topk_sorted_postprocess_kernel(
         selected,
         mask,
     )
+
+
+@triton.jit(do_not_specialize=["tokens", "rank_stride"])
+def _merge_index_decode_short_kernel(packed, seq_lens, indices, counts, tokens, rank_stride, PAGE_SIZE: tl.constexpr):
+    # One TP4 head, one program per eight-token query. The 64 pages span four ranks.
+    col = tl.arange(0, 64)
+    ids = ((col[None, :] % 16) * 4 + col[None, :] // 16).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // 8, tl.num_programs(0)):
+        rows = group * 8 + tl.arange(0, 8)
+        visible = tl.maximum(tl.load(seq_lens + group) - 7 + rows % 8, 0)
+        pages = (visible + PAGE_SIZE - 1) // PAGE_SIZE
+        source = col[None, :] // 16 * rank_stride + rows[:, None] * 16 + col[None, :] % 16
+        scores = tl.load(packed + source)
+        recent = ids == pages[:, None] - 1
+        valid = (ids < pages[:, None]) & (tl.abs(scores) < float("inf"))
+        scores = tl.where(recent, float("inf"), tl.where(valid, scores, -float("inf")))
+        ranked = tl.extra.cann.extension.sort(scores, dim=1, descending=True)
+        cutoff = tl.max(tl.where(col[None, :] == 15, ranked, -float("inf")), axis=1)
+        # Encode strict winners before ties. Lower page IDs win at the cutoff.
+        ties = (scores == cutoff[:, None]) & (recent | valid)
+        priority = tl.where(scores > cutoff[:, None], -ids - 1.0, tl.where(ties, ids, float("inf")))
+        eligible = tl.extra.cann.extension.sort(priority, dim=1, descending=False)
+        limit = tl.where(pages > 64, 15, 16)
+        keys = tl.where(col[None, :] < limit[:, None], tl.abs(eligible + 0.5) - 0.5, float("inf"))
+        count = tl.sum((keys < float("inf")).to(tl.int32), axis=1)
+        ordered = tl.extra.cann.extension.sort(keys, dim=1, descending=False)
+        selected = tl.where(ordered < float("inf"), ordered, -1).to(tl.int32)
+        tl.store(indices + rows[:, None] * 16 + col[None, :], selected, col[None, :] < 16)
+        tl.store(counts + rows, count)
+
+
+@triton.jit(do_not_specialize=["rows", "tokens", "rank_stride", "decode_query_len"])
+def _merge_index_decode_topk16_kernel(
+    packed,
+    seq_lens,
+    indices,
+    counts,
+    rows,
+    tokens,
+    rank_stride,
+    decode_query_len,
+    SEQ_STRIDE: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK_TILE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    INIT_BLOCKS: tl.constexpr,
+    LOCAL_BLOCKS: tl.constexpr,
+    SCORE_WIDTH: tl.constexpr,
+):
+    topk: tl.constexpr = 16
+    col = tl.arange(0, WORLD * RANK_TILE)
+    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
+        token = row % tokens
+        seq_len = tl.load(seq_lens + token // decode_query_len * SEQ_STRIDE)
+        visible = tl.maximum(seq_len - decode_query_len + token % decode_query_len + 1, 0)
+        num_blocks = (visible + PAGE_SIZE - 1) // PAGE_SIZE
+        if INIT_BLOCKS or LOCAL_BLOCKS:
+            recent, initial_count, forced_count = _decode_forced_pages(num_blocks, topk, INIT_BLOCKS, LOCAL_BLOCKS)
+        else:
+            forced_count = 0
+        if SCORE_WIDTH:
+            rank, page = col // RANK_TILE, col % RANK_TILE
+            source = rank * rank_stride + row * SCORE_WIDTH + page
+            scores = tl.load(packed + source, page < SCORE_WIDTH, -float("inf"))
+            ids = (page * WORLD + rank).to(tl.float32)
+            valid = (ids >= INIT_BLOCKS) & (ids < num_blocks - LOCAL_BLOCKS)
+        else:
+            source = (col // topk) * rank_stride + (row * topk + col % topk) * 2
+            ids = tl.load(packed + source).to(tl.float32)
+            scores = tl.load(packed + source + 1).to(tl.float32, bitcast=True)
+            valid = ids >= 0
+        valid &= tl.abs(scores) < float("inf")
+        scores = tl.where(valid, scores, -float("inf"))
+        ranked = tl.extra.cann.extension.sort(scores, dim=0, descending=True)
+        if SCORE_WIDTH and INIT_BLOCKS == 0 and LOCAL_BLOCKS == 1:
+            # Every page has its own lane. Reserve one slot for the recent
+            # page and resolve ties only when they cross the cutoff.
+            cutoff = tl.max(tl.where(col == topk - 2, ranked, -float("inf")), axis=0)
+            keep = valid & (scores >= cutoff)
+            if tl.sum(keep.to(tl.int32), axis=0) >= topk:
+                tied = tl.where(valid & (scores == cutoff), ids, float("inf"))
+                tie_ids = tl.extra.cann.extension.sort(tied, dim=0, descending=False)
+                better = tl.sum((scores > cutoff).to(tl.int32), axis=0)
+                last = tl.max(tl.where(col == topk - 2 - better, tie_ids, -1.0), axis=0)
+                keep &= (scores > cutoff) | (ids <= last)
+            valid = keep | (ids == num_blocks - 1)
+            winners = ids
+        else:
+            ids = tl.where(valid, ids, float("inf"))
+            cutoff = tl.max(tl.where(col == topk - forced_count - 1, ranked, -float("inf")), axis=0)
+            priority = tl.where(scores > cutoff, -ids - 1.0, tl.where(scores == cutoff, ids, float("inf")))
+            eligible = tl.extra.cann.extension.sort(priority, dim=0, descending=False)
+            candidates = tl.where(eligible < 0, -eligible - 1.0, eligible)
+            if INIT_BLOCKS or LOCAL_BLOCKS:
+                winners = tl.gather(candidates, tl.maximum(col - forced_count, 0), 0)
+                forced = tl.where(col < initial_count, col, recent + col - initial_count)
+                winners = tl.where(col < forced_count, forced.to(tl.float32), winners)
+            else:
+                winners = candidates
+            valid = (col < tl.minimum(topk, num_blocks)) & (winners >= 0) & (winners < num_blocks)
+        count = tl.sum(valid.to(tl.int32), axis=0)
+        keys = tl.where(valid, winners, float("inf"))
+        ordered = tl.extra.cann.extension.sort(keys, dim=0, descending=False)
+        selected = tl.where(ordered == float("inf"), -1, ordered).to(tl.int32)
+        tl.store(indices + row * topk + col, selected, col < topk)
+        tl.store(counts + row, count)
 
 
 # ---------------------------------------------------------------------------
@@ -798,6 +912,57 @@ def minimax_m3_index_topk(
         topk_idx.stride(2),
     )
     return topk_idx
+
+
+def merge_index_decode_topk16(
+    packed: torch.Tensor,
+    seq_lens: torch.Tensor,
+    decode_query_len: int,
+    *,
+    init_blocks: int,
+    local_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge owned [TP, H, T, width] scores or [TP, H, T, 16, 2] ID/score pairs for GBSA."""
+    world, heads, tokens, width = packed.shape[:4]
+    topk = 16
+    rows = heads * tokens
+    indices = torch.empty((heads, tokens, topk), dtype=torch.int32, device=packed.device)
+    counts = torch.empty((heads, tokens), dtype=torch.int32, device=packed.device)
+    init_device_properties_triton()
+    if (
+        packed.shape == (4, 1, tokens, 16)
+        and packed.dtype == torch.float32
+        and packed.is_contiguous()
+        and decode_query_len == 8
+        and tokens >= 320
+        and tokens == 8 * seq_lens.numel()
+        and seq_lens.is_contiguous()
+        and init_blocks == 0
+        and local_blocks == 1
+    ):
+        _merge_index_decode_short_kernel[(min(tokens // 8, get_vectorcore_num()),)](
+            packed, seq_lens, indices, counts, tokens, packed.stride(0), SPARSE_BLOCK_SIZE, multibuffer=False
+        )
+        return indices, counts
+    _merge_index_decode_topk16_kernel[(min(rows, get_vectorcore_num()),)](
+        packed,
+        seq_lens,
+        indices,
+        counts,
+        rows,
+        tokens,
+        packed.stride(0),
+        decode_query_len,
+        seq_lens.stride(0),
+        world,
+        triton.next_power_of_2(width),
+        SPARSE_BLOCK_SIZE,
+        init_blocks,
+        local_blocks,
+        width if packed.ndim == 4 else 0,
+        multibuffer=False,
+    )
+    return indices, counts
 
 
 def _decode_index_postprocess_sorted(

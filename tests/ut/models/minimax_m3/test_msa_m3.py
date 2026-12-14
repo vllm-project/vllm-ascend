@@ -714,6 +714,22 @@ def test_unsupported_union_dtype_does_not_load_extensions(monkeypatch, mock_unio
         builder.load.assert_not_called()
 
 
+def test_reuse_query_lengths_only_for_uncached_prefill():
+    state = msa_m3_module.AscendAttentionState
+    lengths = msa_m3_module._prepare_prefill_lens
+    md = SimpleNamespace(attn_state=state.PrefillNoCache)
+    query = torch.tensor([128])
+    context = torch.full_like(query, -1, dtype=torch.int32)
+    assert lengths(md, 0, 1, query, context) is query
+    assert context.item() == 0
+    md.seq_lens = torch.tensor([512, 768])
+    assert lengths(md, 1, 2, query, context).item() == 768
+    assert context.item() == 640
+    md.attn_state = state.ChunkedPrefill
+    assert lengths(md, 0, 1, query, context).item() == 512
+    assert context.item() == 384
+
+
 def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
     monkeypatch.setattr(
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
@@ -1022,6 +1038,12 @@ def test_prefill_operator_counts_reach_attention_without_cpu_preparation(
             assert counts is main_md.prefill.union_topk_counts[16]
         assert union.call_args.kwargs["indices_are_sorted"] is True
         fallback.assert_not_called()
+        union.return_value = query.view(-1, 16, 128)
+        result = impl.forward(
+            SimpleNamespace(layer_name="attn"), query, kv, selection, torch.empty_like(query), return_direct=True
+        )
+        assert union.call_args.args[11] is None
+        assert result.data_ptr() == query.data_ptr()
     else:
         assert fallback.call_args.args[2] is indices
         union.assert_not_called()
@@ -1984,6 +2006,7 @@ def test_sparse_attention_uses_split_indexer_projection_when_quant_types_differ(
         variance_epsilon=kwargs.get("eps", 1e-6),
     )
     mock_get_vllm_config.return_value = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         model_config=SimpleNamespace(),
         attention_config=SimpleNamespace(indexer_decode_cp=False),
         compilation_config=SimpleNamespace(static_forward_context={}),
@@ -3255,6 +3278,15 @@ def test_sparse_impl_forward_dispatches_decode_and_prefill_paths(
     assert "query_lens" not in mock_sparse_attn_decode.call_args.kwargs
     assert mock_sparse_attn_prefill.call_args.args[0].shape == (2, 2, 4)
 
+    metadata.num_actual_tokens = 1
+    metadata.num_prefills = metadata.num_prefill_tokens = 0
+    decoded = mock_sparse_attn_decode.return_value = query[:1].view(1, 2, 4)
+    selections = (decode_topk, None, decode_select_num_idx)
+    assert impl.forward(layer, query, kv_cache, selections, output, return_direct=True) is output
+    result = impl.forward(layer, query[:1], kv_cache, selections, output[:1], return_direct=True)
+    assert mock_sparse_attn_decode.call_args.args[7] is None
+    assert result.shape == (1, 8) and result.data_ptr() == decoded.data_ptr()
+
 
 @pytest.mark.parametrize("reuse_prefix", [False, True])
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
@@ -4516,3 +4548,56 @@ def test_index_cache_helpers_unpack_lists_and_reject_bare_int8_tensor() -> None:
     assert _as_ascendc_index_kv_cache(cache).shape == (4, 128, 1, 64)
     with pytest.raises(ValueError, match="bare tensor"):
         _index_key_scale(cache)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_c8_score_pages_pin_if_available(available):
+    lengths = torch.tensor([129])
+    table = MagicMock(shape=(1, 2))
+    table.device.type = "npu"
+    with patch.object(msa_m3_module, "is_pin_memory_available", return_value=available), patch("torch.tensor") as alloc:
+        alloc.return_value.to.return_value.split.return_value = (lengths,) * 4
+        msa_m3_module._c8_score_pages(table, lengths, lengths, 129)
+    assert alloc.call_args.kwargs["pin_memory"] is available
+
+
+def test_c8_score_pages_keep_request_local_history():
+    table = torch.arange(8, dtype=torch.int32).view(2, 4)
+    q, end = torch.tensor([130, 3]), torch.tensor([257, 384])
+    pages, cu, seq, start = msa_m3_module._c8_score_pages(table, q, end, 133)
+    assert torch.equal(pages, table[[0, 0, 0, 1]])
+    assert cu.tolist() == [0, 1, 129, 130, 133]
+    assert seq.tolist() == [128, 256, 257, 384]
+    assert start.tolist() == [0, 1, 2, 2]
+    assert msa_m3_module._c8_score_pages(table, q, end, 144) is None
+
+
+def test_c8_prefill_reuses_nonuniform_schedule_only_with_full_counts(mock_gbsa_ops, monkeypatch):
+    metadata, attention = mock_gbsa_ops
+    monkeypatch.setattr(
+        msa_m3_npu_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    query = torch.ones(3, 16, 128, dtype=torch.int8)
+    kv = torch.ones(40, 128, 1, 128, dtype=torch.int8)
+    attention.return_value = (query.bfloat16(), None)
+    cache = {}
+    for full in (False, True, True):
+        msa_m3_npu_module._run_generic_block_sparse_attention(
+            query,
+            kv,
+            kv,
+            torch.arange(16, dtype=torch.int32).repeat(1, 3, 1),
+            torch.arange(40, dtype=torch.int32).view(2, 20),
+            torch.full((1, 3), 16, dtype=torch.int32),
+            torch.tensor([0, 1, 3]),
+            torch.tensor([2049, 2050]),
+            num_kv_heads=1,
+            sm_scale=0.5,
+            block_size=128,
+            max_query_len=2,
+            gbsa_metadata_cache=cache,
+            indices_are_sorted=True,
+            q_scale=torch.ones(3, 16),
+            full_count_prefill=full,
+        )
+    assert metadata.call_count == 2 and attention.call_count == 3
