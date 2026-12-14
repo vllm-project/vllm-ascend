@@ -1220,6 +1220,22 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # The stock __init__ whitelists block-table updates for the two stock
+        # builder classes with an exact-type tuple; the tree code used to live
+        # inside those classes, so the capability was on for them.  The tree
+        # subclasses fail that whitelist, so the stock init skipped both the
+        # capability and the state behind it -- recompute it here to restore
+        # the old behaviour (checkpoint / PCP conditions unchanged).
+        self.supports_update_block_table = (
+            not self._ascend_gdn_checkpoints
+            and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        )
+        if self.supports_update_block_table:
+            self.mamba_aligned_state_indices: torch.Tensor | None = None
+            # Lazy load for MRV2 graph-state updates.
+            from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
+
+            self.graph_state_updater = GDNGraphStateUpdater()
         # Draft-tree state layout, filled in by _resize_spec_buffers_for_tree;
         # ``None`` means the linear MTP chain (default).
         self.spec_tree_slots: int | None = None
