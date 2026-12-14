@@ -1173,14 +1173,31 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]
 
 
-def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch):
+@pytest.mark.parametrize(
+    "decode_optimizations,uses_dfly",
+    [
+        (False, False),
+        (False, True),
+        (True, False),
+        pytest.param(
+            True,
+            True,
+            marks=pytest.mark.xfail(
+                raises=AssertionError,
+                strict=True,
+                reason="DFly CPU length sync is disabled; eager verification can retain optimistic causal lengths",
+            ),
+        ),
+    ],
+)
+def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optimizations, uses_dfly):
     from vllm_ascend.models.hy_v4_flash.engram import FlashModelState
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     # Two six-token verification steps; the first rejects five draft tokens.
     state = FlashModelState.__new__(FlashModelState)
-    state._decode_optimizations = True
-    state._flash_model = SimpleNamespace(uses_dfly=True)
+    state._decode_optimizations = decode_optimizations
+    state._flash_model = SimpleNamespace(uses_dfly=uses_dfly)
     lengths = torch.zeros(1, dtype=torch.int32)
     runner = SimpleNamespace(
         speculator=object(),

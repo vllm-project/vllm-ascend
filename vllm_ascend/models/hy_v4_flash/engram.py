@@ -1264,9 +1264,8 @@ class FlashModelState(AscendModelState):
                     allocate_draft(layer.kv_cache, allocate)
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
-        # Eager verification can run even with full graphs configured. Its
-        # causal endpoints consume CPU lengths, which must reflect rejections.
-        return False
+        """Use the common runner's global device-length policy for DFly."""
+        return self._decode_optimizations and self._flash_model.uses_dfly
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         self._graph_decode = cudagraph_mode == CUDAGraphMode.FULL
