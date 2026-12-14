@@ -127,11 +127,14 @@ def test_hash_results_match_request_local_reference(hash_state, lengths, padding
 
 
 @pytest.mark.parametrize("missing_map", [False, True])
-def test_invalid_hash_state_is_rejected(hash_state, missing_map):
-    if missing_map:
-        hash_state.layout.lookup_table = None
-    with pytest.raises(ValueError, match="Missing checkpoint|per-request lookback"):
-        engram.FlashNgramHashState.prepare_batch_hashes(hash_state, None, None, [0, 1], None)
+def test_invalid_hash_state_is_rejected(missing_map):
+    state = NS(layout=NS(lookup_table=None if missing_map else [0]), lookback_depth=2)
+    lookback = torch.zeros(1, 2, dtype=torch.long) if missing_map else None
+    error = (
+        "Missing checkpoint Engram token map" if missing_map else "Flash Engram requires per-request lookback_token_ids"
+    )
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        engram.FlashNgramHashState.prepare_batch_hashes(state, None, lookback, [0, 1], None)
 
 
 def test_captured_hash_layout_masks_inactive_rows_without_losing_history():
@@ -579,19 +582,18 @@ def test_readonly_registration_is_private_to_hy4_instance(buffer_cls):
 
 
 @pytest.mark.parametrize(
-    "mapped,tp,fusable,route,storage",
+    "tp,fusable,route,storage",
     [
-        (4, 1, True, "fused", "bf16"),
-        (4, 2, True, "layer", "bf16"),
-        (4, 1, False, "layer", "bf16"),
-        (4, 1, True, "layer", "int8"),
-        (4, 1, True, "layer", "mixed"),
+        (1, True, "fused", "bf16"),
+        (2, True, "layer", "bf16"),
+        (1, False, "layer", "bf16"),
+        (1, True, "layer", "int8"),
+        (1, True, "layer", "mixed"),
     ],
 )
-def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, mapped, tp, fusable, route, storage):
+def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, tp, fusable, route, storage):
     torch = MagicMock()
     fused = Mock(return_value=fusable)
-    cpu = Mock(return_value=True)
     hash_kernel = Mock()
     monkeypatch.setattr(runtime, "torch", torch)
     monkeypatch.setattr(runtime, "try_gather_decode_engram_rows", fused)
@@ -601,14 +603,13 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
     hashes = MagicMock(shape=(4, 48, 16))
     hashes.__iter__.return_value = range(4)
     rows = tuple(SimpleNamespace(shape=(48, 16 // tp, 96)) for _ in range(4))
-    int8_storage = storage.startswith("int8")
-    fields = {"int8_weight_only": ("weight",), "int8_scale_only": ("scale",)}.get(storage, ("weight", "scale"))
+    int8_storage = storage == "int8"
     embeddings = tuple(
         SimpleNamespace(
-            has_decode_bf16_mapping=i < mapped and not (int8_storage or (storage == "mixed" and i % 2)),
+            has_decode_bf16_mapping=not (int8_storage or (storage == "mixed" and i % 2)),
             int8=int8_storage or (storage == "mixed" and bool(i % 2)),
             map_decode_bf16=True,
-            _host_buffers={name: NS(ptrs=i) for name in fields} if i < mapped else {},
+            _host_buffers={name: NS(ptrs=i) for name in ("weight", "scale")},
             tp_size=tp,
             head_start=0,
             head_end=16 // tp,
@@ -635,13 +636,8 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
     state._prepare_engram_rows = gather.__get__(state)
     batch = Mock(is_dummy=False)
     prepare(cast(Any, state), batch, Mock(), rope_state=object())
-    packed = hash_kernel.call_args.kwargs["packed_output"]
-    assert (packed is not None) == (route == "cpu" and storage == "bf16")
-    assert hasattr(state, "_engram_packed_hash_storage") == (route == "cpu" and storage == "bf16")
-    assert cpu.call_count == (route == "cpu")
-    if route == "cpu":
-        assert cpu.call_args.args[3] is packed
-    if mapped == 4 and tp == 1 and storage == "bf16":
+    assert hash_kernel.call_args.kwargs["packed_output"] is None
+    if tp == 1 and storage == "bf16":
         fused.assert_called_once_with(hashes, (0, 1, 2, 3), (100, 101, 102, 103), rows)
     else:
         fused.assert_not_called()
@@ -652,47 +648,46 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, m
             embedding.prefetch_rows.assert_not_called()
 
 
-@pytest.mark.parametrize("n", [0, 1, 8, 32])
 @pytest.mark.parametrize("precise", [False, True])
-@pytest.mark.parametrize("mask", ["none", "decode", "mixed"])
-def test_fields_match_original_and_groups_remain_independent(n, precise, mask):
-    meta = SimpleNamespace(
+@pytest.mark.parametrize("mask", [None, [], [True] * 4, [False] * 4, [True, False, True, False]])
+def test_fields_match_original_and_groups_remain_independent(precise, mask):
+    n = 0 if mask == [] else 4
+    common = SimpleNamespace(
         num_reqs=n,
         query_start_loc_cpu=torch.arange(n + 1, dtype=torch.int32) * 6,
         seq_lens_cpu=torch.arange(n, dtype=torch.int32) + 131072,
-        is_prefilling=None
-        if mask == "none"
-        else torch.tensor([mask == "mixed" and i % 2 == 0 for i in range(n)], dtype=torch.bool),
+        is_prefilling=None if mask is None else torch.tensor(mask, dtype=torch.bool),
     )
-    prefill = () if meta.is_prefilling is None else tuple(meta.is_prefilling[:n].tolist())
-    expected = (
-        tuple(meta.query_start_loc_cpu[: n + 1].tolist()),
-        tuple(meta.seq_lens_cpu[:n].tolist()),
-        tuple(not x for x in prefill) if precise else (),
-        prefill,
+    prefill = () if mask is None else tuple(mask)
+    builder = metadata.FlashMetadataBuilder(
+        None, ["attn"], NS(speculative_config=object() if precise else None), torch.device("cpu")
     )
     with metadata.flash_metadata_batch():
-        results = [metadata.flash_request_fields(meta, precise) for _ in range(7)]
-        assert all(x == expected and x is results[0] for x in results)
-        groups = [
-            metadata.FlashAttentionMetadata(
-                results[i][0],
-                results[i][1],
-                torch.tensor([i]),
-                torch.tensor([i + 1]),
-                results[i][2],
-                prefill_reqs=results[i][3],
-            )
-            for i in range(7)
-        ]
-        assert len({id(x) for x in groups}) == 7
-        assert [x.block_table.item() for x in groups] == list(range(7))
-        assert [x.slot_mapping.item() for x in groups] == list(range(1, 8))
+        groups = []
+        for i in range(7):
+            source = NS(**vars(common), block_table_tensor=torch.tensor([i]), slot_mapping=torch.tensor([i + 1]))
+            group = builder.build(0, source)
+            assert group.block_table is source.block_table_tensor
+            assert group.slot_mapping is source.slot_mapping
+            assert group.query_start_loc == tuple(common.query_start_loc_cpu.tolist())
+            assert group.seq_lens == tuple(common.seq_lens_cpu.tolist())
+            assert group.precise_decode_reqs == (tuple(not x for x in prefill) if precise else ())
+            assert group.prefill_reqs == prefill
+            groups.append(group)
+        assert len({id(group) for group in groups}) == 7
+        for group in groups[1:]:
+            assert group.query_start_loc is groups[0].query_start_loc
+            assert group.seq_lens is groups[0].seq_lens
+            assert group.precise_decode_reqs is groups[0].precise_decode_reqs
+            assert group.prefill_reqs is groups[0].prefill_reqs
+        assert [group.block_table.item() for group in groups] == list(range(7))
+        assert [group.slot_mapping.item() for group in groups] == list(range(1, 8))
     assert metadata._metadata_batch_fields.get() is None
-    # Same buffers contain the next batch: old values must never survive the scope.
-    meta.seq_lens_cpu.add_(1)
+    # Reused request buffers must acquire fresh fields in the next batch.
+    common.seq_lens_cpu.add_(1)
     with metadata.flash_metadata_batch():
-        assert metadata.flash_request_fields(meta, precise)[1] == tuple(meta.seq_lens_cpu.tolist())
+        source = NS(**vars(common), block_table_tensor=torch.tensor([0]), slot_mapping=torch.tensor([1]))
+        assert builder.build(0, source).seq_lens == tuple(common.seq_lens_cpu.tolist())
 
 
 def test_distinct_sources_and_request_counts_do_not_alias():

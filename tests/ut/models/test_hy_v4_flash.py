@@ -1096,8 +1096,7 @@ def test_fp32_attention_preserves_kv_and_sink(tuple_kv):
 
 
 @pytest.mark.parametrize("prompt_tokens", [1, 17, 64, 65, 512, 513, 705, 4096, 4643])
-@pytest.mark.parametrize("cached_pages", [0, 1, 8])
-def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens, cached_pages):
+def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     nn.Module.__init__(layer)
     layer.cache_width, layer.window = 1000, 512
@@ -1145,31 +1144,32 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens, cached_pages)
     keep = (512 + 1 + 63) // 64 + 1
     assert remote_suffix == remote_full[max(0, pages - keep) :]
     local_pages = (prompt_tokens + 63) // 64 + 1  # Include Decode lookahead allocation.
-    start = min(pages, max(first_required, cached_pages))
     local_full = list(range(100, 100 + local_pages))
     consumer = MooncakePullRecvingThread.__new__(MooncakePullRecvingThread)
     consumer.dcp_size = 1
     consumer.dcp_rank = 0
-    result = consumer._compute_group_block_ids(
-        "request",
-        [[0]],
-        1,
-        0,
-        64,
-        64,
-        local_full[start:],
-        local_full,
-        remote_suffix,
-        prompt_tokens,
-        transferred_tokens,
-        start * 64,
-        1,
-        1,
-        spec,
-        0,
-        remote_interleave_size=64,
-    )
-    assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]
+    starts = sorted({min(pages, max(first_required, cached_pages)) for cached_pages in (0, 1, 8)})
+    for start in starts:
+        result = consumer._compute_group_block_ids(
+            "request",
+            [[0]],
+            1,
+            0,
+            64,
+            64,
+            local_full[start:],
+            local_full,
+            remote_suffix,
+            prompt_tokens,
+            transferred_tokens,
+            start * 64,
+            1,
+            1,
+            spec,
+            0,
+            remote_interleave_size=64,
+        )
+        assert result == [(0, list(range(100 + start, 100 + pages)), list(range(200 + start, 200 + pages)))]
 
 
 def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch):
