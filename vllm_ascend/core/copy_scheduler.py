@@ -32,6 +32,15 @@ class _CopyOwnership:
 class AscendCopyScheduler(AsyncScheduler):
     def schedule(self, *args, **kwargs):
         manager = self.kv_cache_manager
+        self._give_decode_turn = (
+            getattr(self, "_busy_mixed", 0) >= 2
+            and self.connector is None
+            and bool(self.waiting)
+            and self.num_spec_tokens > 0
+            and self.mamba_has_prefill_checkpoint_blocks
+            and self.mamba_partial_cache_hit
+            and sum(r.num_computed_tokens >= r.num_prompt_tokens for r in self.running) >= 32
+        )
         probe = _CopyOwnership(manager)
         self.kv_cache_manager = probe
         try:
@@ -43,11 +52,33 @@ class AscendCopyScheduler(AsyncScheduler):
                     m._ascend_cross_plan.clear()
         if probe.owners and out.kv_cache_block_copies:
             out._ascend_cow_owners = probe.owners
+        if self.mamba_has_prefill_checkpoint_blocks and self.mamba_partial_cache_hit:
+            width = 1 + self.num_spec_tokens
+            tokens = out.num_scheduled_tokens
+            if (
+                not self._give_decode_turn
+                and len(tokens) >= 32
+                and any(t > width for t in tokens.values())
+                and sum(t <= width for t in tokens.values()) >= 24
+            ):
+                self._busy_mixed = min(2, getattr(self, "_busy_mixed", 0) + 1)
+            else:
+                self._busy_mixed = 0
         return out
 
     def _mamba_block_aligned_split(
         self, request, num_new_tokens, num_new_local_computed_tokens=0, num_external_computed_tokens=0
     ):
+        # Allow one decode graph after consecutive crowded mixed steps.
+        # Only new local cached admissions can wait. No running row is clipped.
+        if (
+            self._give_decode_turn
+            and not request.num_computed_tokens
+            and num_new_local_computed_tokens
+            and not num_external_computed_tokens
+            and request.num_prompt_tokens - num_new_local_computed_tokens > self.num_spec_tokens + 1
+        ):
+            return 0
         original = super()._mamba_block_aligned_split(
             request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
         )
