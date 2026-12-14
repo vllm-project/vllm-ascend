@@ -797,10 +797,18 @@ def test_protected_handoff_pins_full_blocks_and_tail_for_native_ttl(monkeypatch,
     full = ReqMeta(
         "p", block_ids_by_group=[[1, 2]], block_hashes=req.block_hashes, can_save=True, save_end_token=(length // 4) * 4
     )
-    meta = PoolPDMetadata(step(full), tails=[req])
+    empty = PoolPDRequest("empty", 0, "empty", [[]], [], handoff_ttl_s=60)
+    meta = PoolPDMetadata(step(full), tails=[empty, req])
     worker.prepare(meta)
     worker.start_load(meta)
     monkeypatch.setattr(backend, "batch_get_key_info", lambda *a, **k: pytest.fail("handoff queried copy addresses"))
+    readable = backend.batch_is_readable
+
+    def check_readable(keys):
+        assert keys, "Empty handoffs must not query the backend"
+        return readable(keys)
+
+    monkeypatch.setattr(backend, "batch_is_readable", check_readable)
     worker.finish()
     keys = {p.key for p in worker._plans(req, tail_only=False, writing=True)}
     assert keys == set(worker._plans(req, tail_only=False, writing=True, keys_only=True))

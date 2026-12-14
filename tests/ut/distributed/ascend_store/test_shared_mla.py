@@ -24,7 +24,7 @@ from .test_shared_layout import attention, copy_modes
 @pytest.mark.parametrize("valid", [1, 2, 3, 4, 5, 7, 8])
 @pytest.mark.parametrize("layerwise", [False, True])
 @pytest.mark.parametrize("compressed_only", [False, True])
-def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise, compressed_only):
+def test_mixed_compressed_mla_rows_and_empty_rope(monkeypatch, valid, layerwise, compressed_only):
     """Logical pages contain two kernel pages and mixed compression ratios.
 
     A partial compressed row is NOT a prefix value: its live values reside
@@ -85,6 +85,12 @@ def test_mixed_compressed_mla_rows_and_empty_rope(valid, layerwise, compressed_o
             assert set(worker._plans(request, tail_only=True, writing=source, keys_only=True)) == {
                 plan.key for plan in plans
             }
+            if source and not plans:
+                worker.handoff_requests = [request]
+                with monkeypatch.context() as patch:
+                    for method in ("batch_is_readable", "soft_pin_add"):
+                        patch.setattr(backend, method, lambda *args: pytest.fail("empty handoff accessed backend"))
+                    worker._protect_handoffs()
         if not source and valid < 8:
             worker._restore(request)
         else:

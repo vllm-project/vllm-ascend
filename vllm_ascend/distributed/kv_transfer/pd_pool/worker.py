@@ -130,6 +130,8 @@ class PoolPDWorker:
         for request in self.handoff_requests:
             ttl_ms = int(request.handoff_ttl_s * 1000)
             keys = self._plans(request, tail_only=False, writing=True, keys_only=True)
+            if not keys:
+                continue
             # Soft pins may be mocked and cannot establish publication. A full
             # block allocation may have been skipped in an earlier prefill step.
             unique_keys = list(dict.fromkeys(keys))

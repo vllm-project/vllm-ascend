@@ -278,7 +278,7 @@ def test_flash_kda_allocated_page_layout(monkeypatch, layerwise):
 
 
 @pytest.mark.parametrize("kv_heads,reader_tp", [(2, 4), (4, 4), (4, 2), (8, 4)])
-@pytest.mark.parametrize("valid_tokens", [3, 4])
+@pytest.mark.parametrize("valid_tokens", [1, 2, 3, 4])
 def test_pd_eight_writers_hnd_replica_ownership(kv_heads, reader_tp, valid_tokens):
     backend = MemoryBackend()
     written_keys: set[str] = set()

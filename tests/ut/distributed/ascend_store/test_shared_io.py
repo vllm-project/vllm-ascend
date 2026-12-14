@@ -403,9 +403,10 @@ def test_partial_allocation_exception_leaves_write_lease_to_ttl(monkeypatch):
     assert backend.leases == {"shared-key"} and not backend.readable
 
 
-def test_incomplete_readability_response_is_not_a_hit(monkeypatch):
+@pytest.mark.parametrize("response", [None, [], [1, 1]])
+def test_incomplete_readability_response_is_not_a_hit(monkeypatch, response):
     backend = MemoryBackend()
-    monkeypatch.setattr(backend, "batch_is_readable", lambda keys: [])
+    monkeypatch.setattr(backend, "batch_is_readable", lambda keys: response)
     with pytest.raises(RuntimeError, match="incomplete readability"):
         MemcacheStoreLayoutIO(backend).batch_is_exist(["missing"])
 
