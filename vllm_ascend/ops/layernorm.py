@@ -129,7 +129,86 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         return x
 
 
+def _layer_norm_fwd_reshape(
+    x,
+    weight,
+    bias,
+    z=None,
+    eps=1e-6,
+    group_size=None,
+    norm_before_gate=True,
+    is_rms_norm=False,
+    activation: str = "swish",
+    *,
+    return_stats: bool,
+):
+    x_shape_og = x.shape
+    # reshape input data into 2D tensor
+    x = x.reshape(-1, x.shape[-1])
+    if x.stride(-1) != 1:
+        x = x.contiguous()
+    if z is not None:
+        assert z.shape == x_shape_og
+        z = z.reshape(-1, z.shape[-1])
+        if z.stride(-1) != 1:
+            z = z.contiguous()
+    weight = weight.contiguous()
+    if bias is not None:
+        bias = bias.contiguous()
+    y, mean, rstd = layer_norm_fwd_npu(
+        x,
+        weight,
+        bias,
+        eps,
+        z=z,
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=is_rms_norm,
+        activation=activation,
+        return_stats=return_stats,
+    )
+    return y.reshape(x_shape_og), x, weight, bias, mean, rstd, z, x_shape_og
+
+
 class LayerNormFn(torch.autograd.Function):
+    @classmethod
+    def apply(
+        cls,
+        x,
+        weight,
+        bias,
+        z=None,
+        eps=1e-6,
+        group_size=None,
+        norm_before_gate=True,
+        is_rms_norm=False,
+        activation: str = "swish",
+    ):
+        if not torch.is_grad_enabled():
+            return _layer_norm_fwd_reshape(
+                x,
+                weight,
+                bias,
+                z=z,
+                eps=eps,
+                group_size=group_size,
+                norm_before_gate=norm_before_gate,
+                is_rms_norm=is_rms_norm,
+                activation=activation,
+                return_stats=False,
+            )[0]
+        return super().apply(
+            x,
+            weight,
+            bias,
+            z,
+            eps,
+            group_size,
+            norm_before_gate,
+            is_rms_norm,
+            activation,
+        )
+
     @staticmethod
     def forward(
         ctx,
@@ -144,38 +223,27 @@ class LayerNormFn(torch.autograd.Function):
         activation: str = "swish",
     ):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
-
-        x_shape_og = x.shape
-        # reshape input data into 2D tensor
-        x = x.reshape(-1, x.shape[-1])
-        if x.stride(-1) != 1:
-            x = x.contiguous()
-        if z is not None:
-            assert z.shape == x_shape_og
-            z = z.reshape(-1, z.shape[-1])
-            if z.stride(-1) != 1:
-                z = z.contiguous()
-        weight = weight.contiguous()
-        if bias is not None:
-            bias = bias.contiguous()
-        y, mean, rstd = layer_norm_fwd_npu(
+        return_stats = any(ctx.needs_input_grad)
+        y, x, weight, bias, mean, rstd, z, x_shape_og = _layer_norm_fwd_reshape(
             x,
             weight,
             bias,
-            eps,
             z=z,
+            eps=eps,
             group_size=group_size,
             norm_before_gate=norm_before_gate,
             is_rms_norm=is_rms_norm,
             activation=activation,
+            return_stats=return_stats,
         )
-        ctx.save_for_backward(x, weight, bias, mean, rstd, z)
-        ctx.x_shape_og = x_shape_og
-        ctx.eps = eps
-        ctx.group_size = group_size
-        ctx.norm_before_gate = norm_before_gate
-        ctx.is_rms_norm = is_rms_norm
-        return y.reshape(x_shape_og)
+        if return_stats:
+            ctx.save_for_backward(x, weight, bias, mean, rstd, z)
+            ctx.x_shape_og = x_shape_og
+            ctx.eps = eps
+            ctx.group_size = group_size
+            ctx.norm_before_gate = norm_before_gate
+            ctx.is_rms_norm = is_rms_norm
+        return y
 
 
 class AscendRMSNormGated(RMSNormGated):
