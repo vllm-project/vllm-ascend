@@ -20,10 +20,15 @@ a ``workflow_run`` trigger with a writable base-repo token). The review-event
 relay (``.github/workflows/pr_refresh_ci_gate.yaml``) only ships the review
 payload as an artifact: ``GITHUB_TOKEN`` is read-only for every run tied to a
 fork PR regardless of the triggering event (#22134), so the rerun API calls
-must happen here, in the ``workflow_run`` context. All payload fields arrive
-as environment variables and are re-validated against live API state below.
-Instead of producing a second, review-event
-verdict, this re-runs the gate jobs inside the original ``pull_request`` run
+must happen here, in the ``workflow_run`` context.
+
+Input boundaries: the payload is read from a file and schema-validated
+(``load_review_payload``); it never enters this job's environment. The head
+SHA and PR number that drive the rerun come from the ``workflow_run`` event
+context. The validated review metadata only filters whether a re-run is
+worth firing; the verdict itself is always re-derived from live API state
+below. Instead of producing a second, review-event verdict, this re-runs
+the gate jobs inside the original ``pull_request`` run
 so the required ``E2E / ci-gate (pull_request)`` check itself updates in
 place. The job is always fast: it never waits for an in-flight CI run,
 because the CODEOWNERS gate lives inside the ``ci-gate`` job, which runs
@@ -61,9 +66,9 @@ ci-gate job's artifact contract. Two kinds exist:
   when nothing is (PR #21892 is the motivating example). The job signals a
   comment is wanted via the ``needs_comment``/``gate_verdict`` step outputs.
 
-Environment inputs: ``GITHUB_REPOSITORY``, ``HEAD_SHA``, ``GH_TOKEN``,
-``REVIEW_STATE``, ``REVIEW_ACTION``, ``REVIEWER``, ``PR_NUMBER``,
-``PR_AUTHOR``, ``BASE_REF`` and ``RUNNER_TEMP``.
+Environment inputs: ``GITHUB_REPOSITORY``, ``HEAD_SHA``, ``HEAD_BRANCH``,
+``GH_TOKEN``, ``PAYLOAD_FILE``, ``RUNNER_TEMP`` and (set by the runner)
+``GITHUB_OUTPUT``.
 """
 
 import base64
@@ -79,6 +84,22 @@ API_ROOT = "https://api.github.com"
 WORKFLOW_PATH = ".github/workflows/pr_test.yaml"
 IGNORED_RUN_PREFIX = "E2E (ignored label): "
 IN_FLIGHT_STATUSES = ("queued", "requested", "waiting", "in_progress")
+PAYLOAD_PATH = "payload/payload.json"
+# Cap the payload size before parsing.
+MAX_PAYLOAD_BYTES = 65536
+_REVIEW_STATES = frozenset({"approved", "changes_requested", "commented", "dismissed"})
+_REVIEW_ACTIONS = frozenset({"submitted", "dismissed"})
+_LOGIN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+
+
+def _sha_ok(sha: str) -> bool:
+    """A full 40-hex commit SHA, as GitHub generates it for the event."""
+    return len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
+
+
+def _login_ok(login: str) -> bool:
+    """Whether ``login`` is shaped like a GitHub login (ASCII, <=39 chars)."""
+    return 1 <= len(login) <= 39 and all(c in _LOGIN_CHARS for c in login)
 
 
 def _get_json(url: str, token: str) -> dict:
@@ -165,6 +186,94 @@ def rerun_run(repo: str, token: str, run_id: int) -> None:
     _post(f"{API_ROOT}/repos/{repo}/actions/runs/{run_id}/rerun", token)
 
 
+def pr_number_from_head_branch(head_branch: str | None) -> int | None:
+    """The PR number when ``head_branch`` is a pull ref like refs/pull/7/merge.
+
+    For a pull_request_review-triggered relay run, GitHub executes the run on
+    the PR merge branch, so the ``workflow_run`` event carries the PR number
+    inside a GitHub-generated string - the trusted way to learn which PR was
+    reviewed.
+    """
+    if not head_branch:
+        return None
+    prefix = "refs/pull/"
+    for suffix in ("/merge", "/head"):
+        if head_branch.startswith(prefix) and head_branch.endswith(suffix):
+            number = head_branch[len(prefix) : -len(suffix)]
+            if number.isdigit():
+                return int(number)
+    return None
+
+
+def resolve_pr_number(repo: str, token: str, sha: str, head_branch: str | None) -> int | None:
+    """Which PR the triggering relay run belongs to, from trusted sources."""
+    number = pr_number_from_head_branch(head_branch)
+    if number is not None:
+        return number
+    # Not a pull ref: ask the API which PR carries this commit. Only
+    # reachable if GitHub changes the head_branch shape; kept as a safety
+    # net. An unusable answer (network error, empty list) fails closed.
+    try:
+        data = _get_json(f"{API_ROOT}/repos/{repo}/commits/{sha}/pulls?per_page=1", token)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item.get("number"), int):
+                return item["number"]
+    return None
+
+
+def load_review_payload(path: str, trusted_sha: str, trusted_pr: int) -> dict | None:
+    """Parse and validate the relay's payload file.
+
+    Every consumed field is schema-checked and the identifying fields are
+    cross-checked against the ``workflow_run`` event context. On any
+    problem, print a notice and return None: a review that cannot be
+    classified must not fire a re-run, and there is nothing actionable to
+    comment.
+    """
+    try:
+        if os.path.getsize(path) > MAX_PAYLOAD_BYTES:
+            print("::notice::Review payload exceeds the size cap; ignoring the review.")
+            return None
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError) as error:
+        print(f"::notice::Review payload unreadable ({type(error).__name__}); ignoring the review.")
+        return None
+    if not isinstance(payload, dict):
+        print("::notice::Review payload is not a JSON object; ignoring the review.")
+        return None
+    state = payload.get("review_state")
+    action = payload.get("review_action")
+    reviewer = payload.get("reviewer")
+    if (
+        not isinstance(state, str)
+        or not isinstance(action, str)
+        or not isinstance(reviewer, str)
+        or state.lower() not in _REVIEW_STATES
+        or action.lower() not in _REVIEW_ACTIONS
+        or not _login_ok(reviewer)
+    ):
+        print("::notice::Review payload failed validation; ignoring the review.")
+        return None
+    # Identifying fields are advisory cross-checks: a payload naming another
+    # commit or PR does not describe this run, so ignore the whole review.
+    if payload.get("head_sha") not in (None, trusted_sha):
+        print("::notice::Review payload names a different commit than the triggering run; ignoring the review.")
+        return None
+    shipped_pr = payload.get("pr_number")
+    if shipped_pr is not None and (
+        isinstance(shipped_pr, bool) or not isinstance(shipped_pr, int) or shipped_pr != trusted_pr
+    ):
+        print("::notice::Review payload names a different PR than the triggering run; ignoring the review.")
+        return None
+    # Event payloads carry lowercase states ("approved"), while the REST API
+    # used below compares uppercase ("APPROVED"). Normalize here.
+    return {"state": state.upper(), "action": action.upper(), "reviewer": reviewer}
+
+
 def reviewer_in_owner_pool(pr_number: int, pr_author: str, reviewer: str, base_ref: str) -> bool:
     """Whether ``reviewer`` sits in this PR's approver/veto pool.
 
@@ -206,29 +315,49 @@ def failure_message(verdict: str, detail: str, sha: str) -> str:
 
 def main() -> int:
     repo = os.environ["GITHUB_REPOSITORY"]
-    sha = os.environ["HEAD_SHA"]
+    sha = os.environ.get("HEAD_SHA", "")
     token = os.environ["GH_TOKEN"]
-    # Event payloads carry lowercase states ("approved"), while the REST API
-    # used everywhere below compares uppercase ("APPROVED"). Normalize here.
-    action = os.environ["REVIEW_ACTION"].upper()
-    state = os.environ["REVIEW_STATE"].upper()
     failure_file = os.path.join(os.environ["RUNNER_TEMP"], "ci_gate_failure_reason.txt")
 
-    def emit_step_outputs(verdict: str) -> None:
-        # The workflow's Package/Upload steps read these to ship the reason
-        # file even when this script exits 0 (see bot_ci_gate_refresh.yaml).
+    def emit_step_outputs(text: str) -> None:
+        # The workflow's Package/Upload steps read these step outputs to ship
+        # the reason file even when this script exits 0 (see
+        # bot_ci_gate_refresh.yaml).
         output_path = os.environ.get("GITHUB_OUTPUT")
         if not output_path:
             return
         with open(output_path, "a", encoding="utf-8") as f:
-            f.write(f"needs_comment=true\ngate_verdict={verdict}\n")
+            f.write(text)
+
+    def emit_base_outputs() -> None:
+        # Identifying facts for the Package gate result step.
+        emit_step_outputs(f"pr_number={pr_number}\nhead_sha={sha}\n")
+
+    # The head SHA and PR number come from the event context; malformed
+    # trusted input is infra breakage, so fail closed with a red run.
+    if not _sha_ok(sha):
+        print("::error::HEAD_SHA from the triggering workflow run is missing or malformed.")
+        return 1
+    pr_number = resolve_pr_number(repo, token, sha, os.environ.get("HEAD_BRANCH", ""))
+    if pr_number is None:
+        print("::error::Could not resolve the pull request number of the triggering workflow run.")
+        return 1
+    emit_base_outputs()
+
+    payload = load_review_payload(os.environ.get("PAYLOAD_FILE") or PAYLOAD_PATH, sha, pr_number)
+    if payload is None:
+        print("Ignoring the review payload: nothing to re-run.")
+        return 0
+    action = payload["action"]
+    state = payload["state"]
+    reviewer = payload["reviewer"]
 
     def fail(verdict: str, detail: str = "") -> int:
         message = failure_message(verdict, detail, sha)
         with open(failure_file, "w", encoding="utf-8") as f:
             f.write(message + "\n")
         print(f"::error::{message}")
-        emit_step_outputs(verdict)
+        emit_step_outputs(f"needs_comment=true\ngate_verdict={verdict}\n")
         return 1
 
     def notify(verdict: str) -> int:
@@ -242,7 +371,7 @@ def main() -> int:
         with open(failure_file, "w", encoding="utf-8") as f:
             f.write(message + "\n")
         print(f"::notice::{message}")
-        emit_step_outputs(verdict)
+        emit_step_outputs(f"needs_comment=true\ngate_verdict={verdict}\n")
         return 0
 
     # COMMENTED reviews never change the approval state (the job's if already
@@ -255,11 +384,14 @@ def main() -> int:
     # Only reviews from the changed files' CODEOWNERS pool (minus the author)
     # can move the gate; re-running for anyone else is pure churn on busy,
     # widely-commented PRs. Fail open when ownership cannot be determined: a
-    # harmless no-op re-run is better than a suppressed rescue.
-    reviewer = os.environ["REVIEWER"]
-    pr_number = int(os.environ["PR_NUMBER"])
+    # harmless no-op re-run is better than a suppressed rescue. The author
+    # and base branch come from the API, never from the payload.
+    pull: dict = {}
     try:
-        relevant = reviewer_in_owner_pool(pr_number, os.environ["PR_AUTHOR"], reviewer, os.environ["BASE_REF"])
+        pull = owners_gate.gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
+        pr_author = (pull.get("user") or {}).get("login") or ""
+        base_ref = (pull.get("base") or {}).get("ref") or ""
+        relevant = reviewer_in_owner_pool(pr_number, pr_author, reviewer, base_ref)
     except Exception as error:
         print(
             f"::notice::Could not determine CODEOWNERS ownership "
@@ -292,7 +424,8 @@ def main() -> int:
 
         # A push that landed while CI ran re-runs everything on a new head
         # anyway; re-running the stale head would only churn runners.
-        pull = owners_gate.gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
+        # (``pull`` was fetched above for the author/base-ref facts; if that
+        # fetch failed, the empty dict simply skips this comparison.)
         current_head = (pull.get("head") or {}).get("sha")
         if current_head and current_head != run.get("head_sha"):
             print(

@@ -164,12 +164,17 @@ def test_prepare_inputs_uses_pcp_global_coordinates(monkeypatch):
     torch.testing.assert_close(kwargs["block_table"], pcp_context.global_block_tables[0])
 
 
-def test_prepare_inputs_dummy_runs_route_too(monkeypatch):
+@pytest.mark.parametrize("is_dummy,kvpp_is_dummy_run", [(False, True), (True, False)])
+def test_prepare_inputs_dummy_runs_route_too(monkeypatch, is_dummy, kvpp_is_dummy_run):
     """Idle DP ranks must join the engram routing collective or busy ranks hang."""
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda self, batch, reqs: {})
     model = _v41_model()
-    state = _state(model, kvpp_is_dummy_run=True)
+    state = _state(model, kvpp_is_dummy_run=kvpp_is_dummy_run)
+    state.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["model.layers.0.attn"])])
+    state.block_tables = (torch.tensor([[5, 6], [7, 8]]),)
+    state.slot_mappings = torch.arange(8).reshape(1, 8)
     batch = _batch(num_tokens=8)
+    batch.is_dummy = is_dummy
 
     result = state.prepare_inputs(batch, req_states=None)
 

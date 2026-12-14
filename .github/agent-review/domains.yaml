@@ -63,7 +63,7 @@ domains:
     description: draft dispatch, target verification, and speculative state and parallelism
     paths:
       - "vllm_ascend/worker/v2/spec_decode/**"
-      - "vllm_ascend/worker/v2/sample/rejection_greedy.py"
+      - "vllm_ascend/_310p/worker/v2/sample/rejection_greedy.py"
       - "vllm_ascend/worker/spec_decode_utils.py"
       - "vllm_ascend/worker/dspark_utils.py"
       - "vllm_ascend/_310p/worker/v2/spec_decode/**"

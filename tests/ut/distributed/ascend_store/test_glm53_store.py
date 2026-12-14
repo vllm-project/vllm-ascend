@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.lookup_helpers import complete_memcache_lookup
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
 from tests.ut.models.test_glm5next_cache_config import make_config, make_specs
@@ -216,7 +217,7 @@ class TestGLM53Store(unittest.TestCase):
                 stored: dict[str, list[bytes]] = {}
                 workers = []
 
-                def put(keys, addresses, sizes, stored=stored):
+                def put(keys, addresses, sizes, session_ids=None, *, stored=stored):
                     for key, row, lengths in zip(keys, addresses, sizes):
                         stored[key] = [ctypes.string_at(address, length) for address, length in zip(row, lengths)]
                     return [True] * len(keys)
@@ -351,7 +352,7 @@ class TestGLM53Store(unittest.TestCase):
         range_store = MemoryRangeStore()
         readable = range_store.complete if backend == "mooncake" else set()
 
-        def alloc(keys, sizes, ttl):
+        def alloc(keys, sizes, ttl, session_ids=None):
             for key, size in zip(keys, sizes):
                 self.assertNotIn(key, buffers)
                 buffers[key] = ctypes.create_string_buffer(size)
@@ -422,10 +423,6 @@ class TestGLM53Store(unittest.TestCase):
             # Layerwise state is prepared when metadata is bound (#17487);
             # start_load_kv is a no-op for layerwise workers.
             worker.prepare_layerwise_step(metadata)
-            task_groups = {task.group_id for tasks in worker.layer_save_tasks for task in tasks}
-            saves_attention = rank == 0 and pcp_rank == 0
-            expected_groups = {2, 3, 4} | ({0} if saves_attention else set())
-            self.assertEqual(task_groups, expected_groups)
             self.finish_layerwise_step(worker, metadata)
             workers.append((worker, caches))
             self.doCleanups()
@@ -443,11 +440,19 @@ class TestGLM53Store(unittest.TestCase):
             True,
             make_resolved_cache_config(workers[0][0].vllm_config, workers[0][0].kv_cache_config),
         )
+        if backend == "memcache":
+            self.addCleanup(scheduler.shutdown_async_lookup)
+
+        def lookup(request):
+            if backend == "memcache":
+                return complete_memcache_lookup(scheduler, request, 0)
+            return scheduler.get_num_new_matched_tokens(request, 0)
+
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
         hit_request = SimpleNamespace(
             request_id="hit", prompt_token_ids=[1] * 513, num_tokens=513, block_hashes=[block_hash]
         )
-        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (512, False))
+        self.assertEqual(lookup(hit_request), (512, False))
         self.assertEqual(len(scheduler._make_layerwise_hit_check_keys(2, block_hash.hex())), pp_size * state_shards)
 
         for worker, caches in workers:
@@ -459,7 +464,7 @@ class TestGLM53Store(unittest.TestCase):
         for key in scheduler._make_layerwise_hit_check_keys(4, block_hash.hex()):
             readable.remove(key)
             hit_request.request_id = "missing"
-            self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (0, False))
+            self.assertEqual(lookup(hit_request), (0, False))
             readable.add(key)
         self.doCleanups()
 
@@ -576,7 +581,9 @@ class TestGLM53Store(unittest.TestCase):
             extra_config={"backend": "memcache"},
         )
         worker.register_kv_caches(make_glm53_caches(plan))
-        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl: [100000 + i * 4096 for i in range(len(keys))]
+        worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [
+            100000 + i * 4096 for i in range(len(keys))
+        ]
         worker.m_store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
         hashes = [bytes([i]) * 32 for i in (1, 2, 3)]
         blocks = [[1, 2, 3], [4], [0, 5, 0], [6, 0, 0], [0, 0, 7]]

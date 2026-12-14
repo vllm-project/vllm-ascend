@@ -3014,3 +3014,10 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.num_prefills == len(expected_rows)
     assert metadata.prefill_state_indices.numel() == len(expected_rows)
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
+
+
+def test_spec_padding_keeps_existing_token_limit() -> None:
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder)
+    builder.decode_cudagraph_max_bs = 4
+    assert builder._can_pad_spec_decode(4, 4)
+    assert not builder._can_pad_spec_decode(4, 16)

@@ -282,7 +282,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return None
 
     def _use_fused_long_writer(self, local_metadata):
-        return self._pure_decode(local_metadata.swa) and not self.kv_ops.idle_dp_step()
+        return self._pure_decode(local_metadata.swa) and not getattr(local_metadata.swa, "is_runtime_idle_dp", False)
 
     def _store_normalized_long_kv(self, attn, metadata, latent, positions):
         return self.kv_ops.fused_norm_rope_write(
@@ -296,7 +296,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
 
     def _write_decode_swa(self, attn, metadata, latent, positions):
-        if not self.kv_ops.idle_dp_step():
+        if not getattr(metadata, "is_runtime_idle_dp", False):
             slots = metadata.flashmla_write_slots
             if slots is None:
                 slots = metadata.flat_slot_mapping
@@ -488,13 +488,15 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 source_sin = fallback_sin[attn.rotary_emb.layername]
 
         if fused_positions is None:
-            self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+            self._write_flashmla_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
         else:
-            self._write_compressed_caches(
+            self._write_flashmla_compressed_caches(
                 attn, latent, source_cos, source_sin, global_metadata, fused_positions=fused_positions
             )
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None):
+    def _write_flashmla_compressed_caches(
+        self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None
+    ):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
@@ -712,7 +714,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         native_draft = getattr(attn, "is_native_flashmla_draft", False)
         use_fused_wo = getattr(projector.wo_a, "_flashmla_fused_wo", False)
         decode = native_draft or context.cudagraph_runtime_mode is CUDAGraphMode.FULL or self._pure_decode(swa)
-        run_attention = num_tokens and not self.kv_ops.idle_dp_step()
+        run_attention = num_tokens and not getattr(swa, "is_runtime_idle_dp", False)
         if use_fused_wo and run_attention and not native_draft and (swa.num_prefills or not decode):
             raise RuntimeError("FlashMLA fused Wo requires decode-only batches on the PD recompute worker")
 
