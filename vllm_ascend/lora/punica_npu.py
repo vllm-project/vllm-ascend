@@ -29,9 +29,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
-            self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        self._use_custom_lora_ops = get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) and (
+            self.lora_config is None or self.lora_config.max_lora_rank < 128
+        )
+        if not self._use_custom_lora_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -221,6 +222,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             return False
         return not (self.ascend_device_type == AscendDeviceType._310P and self._in_graph_mode())
 
+    def _can_use_custom_expand(self, y: torch.Tensor, x: torch.Tensor, y_offset: int, y_slice_size: int) -> bool:
+        # AscendC bgmv_expand/sgmv_expand kernels only support float16/bfloat16
+        # outputs, LoRA ranks in {8, 16, 32, 64}, hidden_out >= rank, and
+        # 32-byte (16-element) aligned output stride/offset/slice_size
+        # (csrc/torch_binding.cpp, csrc/kernels/bgmv_expand.cpp).
+        rank = x.shape[-1]
+        return (
+            y.dtype in (torch.float16, torch.bfloat16)
+            and rank in (8, 16, 32, 64)
+            and y_slice_size >= rank
+            and y_offset % 16 == 0
+            and y_slice_size % 16 == 0
+            and y.shape[-1] % 16 == 0
+        )
+
     def _apply_expand(
         self,
         y: torch.Tensor,
@@ -235,6 +251,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         computation, which is suitable for the
         GEMM of lora'b.
         """
+        if self._use_custom_lora_ops and not self._can_use_custom_expand(y, x, y_offset, y_slice_size):
+            if self._use_sgmv() and self.no_lora:
+                return
+            from vllm.lora.ops.torch_ops import bgmv_expand_slice as bgmv_expand_slice_torch
+
+            bgmv_expand_slice_torch(
+                x,
+                w_t_all,
+                y,
+                self._get_token_lora_indices(x),
+                y_offset,
+                y_slice_size,
+                add_inputs,
+            )
+            return
 
         expand_slice_fun: Callable = self._expand_slice_prefill if self._use_sgmv() else self._expand_slice_decode
         expand_slice_fun(y, x, w_t_all, y_offset, y_slice_size, add_inputs)
