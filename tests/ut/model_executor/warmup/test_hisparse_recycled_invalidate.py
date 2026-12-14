@@ -105,28 +105,48 @@ def test_ineligible_warmup_keeps_upstream_path(binding, monkeypatch, reason):
     binding.range_launch.assert_not_called()
 
 
-@pytest.mark.parametrize("count", [1, 2, 33, 1024])
-def test_contiguous_blocks_use_one_range_launch(binding, count):
+@pytest.mark.parametrize(
+    "ranges",
+    [
+        [(3, 3)],
+        [(3, 4)],
+        [(3, 35)],
+        [(3, 1026)],
+        [(3, 3), (5, 68)],
+        [(3, 66), (100, 100)],
+        [(1, 1022), (1024, 1026)],
+    ],
+)
+def test_recycled_blocks_launch_exact_ranges(binding, ranges):
     owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
-    blocks = list(reversed(range(3, 3 + count))) + [3]
+    ids = [block for first, last in ranges for block in range(first, last + 1)]
+    blocks = ids[::-1] + [ids[0]]
     binding.worker._pending_invalid_block_ids = blocks
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, blocks, states)
-    binding.range_launch.assert_called_once_with(binding.sentinel, states, 3, count + 2, 3, 10240, 128, 2048)
+    assert [call.args for call in binding.range_launch.call_args_list] == [
+        (binding.sentinel, states, first, last, 3, 10240, 128, 2048) for first, last in ranges
+    ]
     binding.launch.assert_not_called()
     assert binding.upload.call_count == 2
 
 
-@pytest.mark.parametrize("count", [2, 31, 32, 33, 65])
-def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, count):
+@pytest.mark.parametrize(
+    "ids",
+    [
+        *(list(range(0, 2 * count, 2)) for count in (2, 31, 32, 33, 65)),
+        pytest.param([*range(63), 64], id="two-runs-64-ids"),
+        pytest.param([*range(63), 64, 66], id="three-runs-65-ids"),
+    ],
+)
+def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, ids):
     owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
-    ids = list(range(0, 2 * count, 2))
     blocks = ids[::-1] + [0]
     binding.worker._pending_invalid_block_ids = blocks
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, blocks, states)
     binding.range_launch.assert_not_called()
-    padded = ids + [ids[-1]] * (-count % 32)
+    padded = ids + [ids[-1]] * (-len(ids) % 32)
     assert binding.launch.call_count == len(padded) // 32
     for i, call in enumerate(binding.launch.call_args_list):
         assert call.args == (binding.sentinel, states, *padded[i * 32 : (i + 1) * 32], 3, 10240, 128, 2048)

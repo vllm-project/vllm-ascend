@@ -297,6 +297,8 @@ def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, capture)
         (14336, [3], 128),
         (2049, [4, 2, 3, 2], 1792),
         (14336, list(range(1, 1025)), 128),
+        # Put the tail first so the boundary tags also cover the gap at block 1023.
+        (14336, [1024, 1025, 1026, *range(1, 1023)], 128),
         (2049, list(range(64, -1, -2)), 128),
         (2049, [2**24 - 1, 0], 128),
         (2049, [0, 2, 7], 1792),

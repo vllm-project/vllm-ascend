@@ -128,6 +128,21 @@ class RecycledGroupInvalidator:
         if blocks[-1] - blocks[0] + 1 == len(blocks):
             self._range_kernel[grid](self._pointer_table, indices, blocks[0], blocks[-1], *self._constants)
             return True
+        # Two ranges save launches only when sparse batching needs at least three.
+        if len(blocks) > 2 * _BLOCK_BUCKET:
+            # blocks[i] - i increases only at gaps. Find the first, then check the suffix.
+            lo, hi = 0, len(blocks) - 1
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if blocks[mid] == blocks[0] + mid:
+                    lo = mid
+                else:
+                    hi = mid
+            if blocks[-1] - blocks[hi] == len(blocks) - 1 - hi:
+                launch = self._range_kernel[grid]
+                launch(self._pointer_table, indices, blocks[0], blocks[lo], *self._constants)
+                launch(self._pointer_table, indices, blocks[hi], blocks[-1], *self._constants)
+                return True
         launch = self._kernel[grid]
         for start in range(0, len(blocks), _BLOCK_BUCKET):
             chunk = blocks[start : start + _BLOCK_BUCKET]

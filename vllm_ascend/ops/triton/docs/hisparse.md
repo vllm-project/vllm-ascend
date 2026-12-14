@@ -187,8 +187,11 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
   the upstream worker path. The worker sorts and deduplicates recycled IDs.
   A single block or a consecutive run needs one scan using inclusive bounds.
-  For IDs with gaps, the worker passes 32 IDs per launch and repeats the last
-  ID to fill unused arguments. Both kernels are precompiled with a negative
+  For more than 64 distinct IDs in exactly two consecutive runs, the worker
+  finds the gap by binary search and launches one scan per run. This leaves
+  tags in the gap intact and saves at least one launch.
+  Other sparse inputs use 32 IDs per launch and repeat the last ID to fill
+  unused arguments. Both kernels are precompiled with a negative
   state sentinel. Neither path uploads a block-ID tensor.
   For sparse batches with power-of-two page sizes, a bit mask recovers
   the page start from each tag. Other page sizes use inclusive integer slot bounds. Both comparisons
