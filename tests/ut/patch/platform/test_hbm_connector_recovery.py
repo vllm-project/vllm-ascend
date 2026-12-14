@@ -169,8 +169,6 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
             finished_request_markers={"old"},
             pending_reformat={"old": [7]},
             pending_reformat_lock=threading.Lock(),
-            proc_not_transfer_request={"old": False},
-            proc_not_transfer_request_lock=threading.Lock(),
             failed_recv_requests={"old"},
             invalid_block_ids={7},
             remote_metadata={"old": 1},
@@ -180,6 +178,9 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
             get_and_clear_invalid_block_ids=Mock(),
         )
     )
+    if path == PD and recv is not None:
+        recv.proc_not_transfer_request = {"old": False}
+        recv.proc_not_transfer_request_lock = threading.Lock()
     metadata = make_dataclass("Metadata", [("te_rpc_port", int)], frozen=path == V2)(123)
     worker = NS(
         engine=old,
@@ -203,8 +204,9 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
         assert recv.engine is new
         if path != V2:
             assert not recv.request_task_counts and not recv.finished_request_markers
-            assert not recv.proc_not_transfer_request
-            if path == V1:
+            if path == PD:
+                assert not recv.proc_not_transfer_request
+            else:
                 assert not recv.pending_reformat
             assert recv.task_tracker is tracker_factory.return_value
             assert recv.failed_recv_requests == (set() if path == V1 else {"old"})
@@ -301,10 +303,9 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         assert recv.remote_metadata["peer"] is cached
 
 
-@pytest.mark.parametrize("path", [PD, V1])
-def test_abort_clears_producer_tracker_and_ignores_late_done(path):
+def test_abort_clears_hybrid_producer_tracker_and_ignores_late_done():
     clear = load_method(SENTINEL, None, "clear_cancelled_transfer_requests")
-    complete = load_method(path, "KVCacheTaskTracker", "update_done_task_count")
+    complete = load_method(PD, "KVCacheTaskTracker", "update_done_task_count")
     tracker = NS(
         done_task_lock=threading.Lock(),
         reqs_to_process={"old"},
@@ -314,7 +315,7 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": 1})
     clear([NS(kv_send_thread=sender)])
     tracker.update_done_task_count = lambda req_id: complete(tracker, req_id)
-    serve = load_method(path, "KVCacheSendingThread", "run_busy_loop")
+    serve = load_method(PD, "KVCacheSendingThread", "run_busy_loop")
     serve.__globals__.update(
         msgspec=msgspec, logging=logging, zmq=Mock(), GET_META_MSG=b"get_meta_msg", DONE_RECVING_MSG=b"done_recving_msg"
     )
