@@ -1,6 +1,0 @@
-pr: 26049
-entries:
-  - category: performance
-    text: >-
-      With MemFabric and Mooncake V2 Pull or layerwise Push, HiSparse restores imported KV pages on a background stream.
-      Other requests can continue decoding while an incoming request waits for its pages.
