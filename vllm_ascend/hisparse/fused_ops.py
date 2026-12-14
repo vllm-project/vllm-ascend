@@ -151,6 +151,12 @@ class AscendHiSparseFusedOps:
         # compare equal to it and every offloaded page or empty hot entry must.
         self.resident_null_block = 0
         self._native = None
+        self._noncontig_logged = False
+        # One-shot dump of every LIM argument's shape/dtype on the first real
+        # call: the capture-time first invocation allocates ~1.31 GiB inside
+        # the operator and this lets us diff our inputs against the upstream
+        # call site's shapes for the kernel author.
+        self._first_call_logged = False
         self._block_tables: torch.Tensor | None = None
         self._page_ids: torch.Tensor | None = None
         # cache_slots_pool: one row per state row plus a scratch row for the
@@ -517,7 +523,7 @@ class AscendHiSparseFusedOps:
         # The indexer may still hold the query scale in FP32 (deferred cast).
         query_scale = query_scale.view(-1, n_head)[:tokens].to(torch.float16).contiguous()
         index_table = indexer_metadata.block_table[: plan.num_decodes].contiguous()
-        native.fused_quant_lightning_indexer_manage(
+        lim_args = dict(
             index_weights=weights[:tokens].contiguous(),
             query_dequant_scale=query_scale,
             query=query.view(-1, n_head, 128)[:tokens].contiguous(),
@@ -543,6 +549,36 @@ class AscendHiSparseFusedOps:
             miss_dst_slots=self.miss_dst[requests, 0],
             miss_counts=self.miss_counts[: plan.num_decodes],
         )
+        # One-shot bring-up diagnostics, kept at debug level: the kernel
+        # adapter rejects non-contiguous inputs without naming them, and the
+        # shape dump lets us diff inputs against the upstream call site. The
+        # LIM kernel reads stride(0) on the index cache tensors, so their
+        # block-padded strides are expected and not reported.
+        if not self._noncontig_logged:
+            stride_tolerated = {"index_key_cache", "index_key_dequant_scale"}
+            hits = [
+                (name, tuple(value.shape), tuple(value.stride()))
+                for name, value in lim_args.items()
+                if isinstance(value, torch.Tensor)
+                and not value.is_contiguous()
+                and name not in stride_tolerated
+            ]
+            if hits:
+                for name, shape, stride in hits:
+                    logger.debug(
+                        "[hisparse] LIM non-contiguous arg %s shape=%s stride=%s",
+                        name, shape, stride,
+                    )
+                self._noncontig_logged = True
+        if not self._first_call_logged:
+            shapes = {
+                name: (tuple(value.shape), str(value.dtype).replace("torch.", ""))
+                for name, value in lim_args.items()
+                if isinstance(value, torch.Tensor)
+            }
+            logger.debug("[hisparse] LIM first-call arg shapes %s", shapes)
+            self._first_call_logged = True
+        native.fused_quant_lightning_indexer_manage(**lim_args)
         return self.topk_src[rows]
 
     # -------------------------------------------------------------- Copy-SFA
@@ -627,8 +663,10 @@ def create_fused_ops(
         if fused is None:
             raise RuntimeError("Bind the HiSparse leader's fused ops before follower caches.")
         return fused
-    if runtime.hot_block_table is None or runtime.request_state_indices is None:
-        raise RuntimeError("HiSparse fused ops require bound hot tables and request state")
+    # The hot tables and request state bind after the source cache during core
+    # init (bind_source_cache is the only create_cache_ops site). plan_for_batch
+    # re-checks them per forward and falls back to swap_in until they are bound,
+    # so the fused state is constructed without them.
     return AscendHiSparseFusedOps(
         device=runtime.device,
         max_num_reqs=runtime.max_num_reqs,
