@@ -119,7 +119,7 @@ def paths_for_node(defaults: list[str], requested: list[str], node: str) -> list
 def archive_path(sources: list[Path], destination: Path) -> None:
     """Compress files without following links or including common credentials."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(destination, "w:gz") as archive:
+    with tarfile.open(destination, "w:gz", compresslevel=1) as archive:
         for index, source in enumerate(sources, start=1):
             # Keep the existing layout for one path; separate multiple paths
             # so files from different directories cannot overwrite each other.
