@@ -1,0 +1,4 @@
+pr: 25980
+entries:
+  - category: performance
+    text: Ascend 950 HiSparse with MemFabric P/D can coalesce fragmented C8 restores on the Host writer. Its two staging buffers reserve 164 MiB on the eligible rank, which may reduce the available device KV capacity.
