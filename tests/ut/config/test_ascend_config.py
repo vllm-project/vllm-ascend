@@ -141,6 +141,15 @@ class TestRlConfig(TestBase):
             RlConfig(refresh=False)  # type: ignore[call-arg]
 
 
+class TestDisableHeterogeneousKVAlign(TestBase):
+    def test_defaults_and_lax_bool(self):
+        self.assertFalse(AscendConfig().disable_heterogeneous_kv_align)
+        self.assertTrue(AscendConfig(disable_heterogeneous_kv_align=True).disable_heterogeneous_kv_align)
+        self.assertFalse(AscendConfig(disable_heterogeneous_kv_align="false").disable_heterogeneous_kv_align)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            AscendConfig(disable_heterogeneous_kv_align="no")  # type: ignore[arg-type]
+
+
 class TestQuantizedAllReduceConfig(TestBase):
     """Validate communication settings without initializing the upstream runtime."""
 

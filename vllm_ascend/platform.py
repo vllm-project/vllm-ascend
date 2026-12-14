@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config, validate_additional_config_bool
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -778,6 +778,31 @@ class NPUPlatform(Platform):
 
         if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
             cls._validate_explicit_mxfp_block_size(vllm_config)
+
+        # Upstream Phase 3 (_align_heterogeneous_kv_block_size) assumes every
+        # higher-precision padded spec (the bf16 skip layers) has a LARGER
+        # per-token page than the quantized primary, as in the CUDA nvfp4
+        # primary it was designed for. Ascend C8-packed MLA inverts that
+        # direction: with TP8 the bf16 skip-layer page is smaller than the
+        # packed primary page, so the per-token direction assert trips, and
+        # with TP2 the shared page Phase 3 derives cannot cover the skip
+        # layer's native page, so startup dies on the padded-vs-unpadded
+        # page assert. Native unify/fallback reconciles both directions
+        # without a shared page, so allow skipping this hook for skip-layer
+        # models and let the native path take over.
+        if (
+            validate_additional_config_bool(
+                (vllm_config.additional_config or {}).get("disable_heterogeneous_kv_align", False),
+                "additional_config.disable_heterogeneous_kv_align",
+            )
+            and cache_config.kv_cache_dtype_skip_layers
+        ):
+            logger.info_once(
+                "additional_config.disable_heterogeneous_kv_align=true: skipping "
+                "update_block_size_for_backend; heterogeneous skip-layer "
+                "specs fall through to native unify/fallback handling."
+            )
+            return
 
         super().update_block_size_for_backend(vllm_config)
 
