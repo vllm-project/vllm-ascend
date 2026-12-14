@@ -19,6 +19,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -42,6 +43,50 @@ def supports_hisparse_resident_decode_graph(vllm_config: VllmConfig) -> bool:
     return (
         supports_pooled_hisparse(vllm_config)
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    )
+
+
+def _record_row_fetch(cache) -> None:
+    """Name the layers whose rows this layer fetches, for a capture that stops early.
+
+    The first layer of an index group fetches the rows of the whole group and
+    marks every layer of it before those layers run. The capture writes down the
+    group, so that it can clear the mark of the layers that did not run when it
+    fails.
+    """
+    ledger = _EXTRA_CTX.hisparse_offload_graph
+    runtime = cache.runtime
+    ledger.record(runtime)
+    # The leader fetches the rows of these layers too and marks them first.
+    for follower in runtime.index_group.followers:
+        ledger.record(follower)
+
+
+def _resident_decode_capture_allowed(draft_layer: bool, draft_capture: bool, hisparse_for_capture: bool) -> bool:
+    """Whether a decode capture takes the paged KV path instead of fetching rows.
+
+    The row-fetch decode graph of the target model is captured with the capture
+    marker set as well, but it has to keep fetching rows from host memory.
+    """
+    if draft_layer:
+        return draft_capture
+    return hisparse_for_capture and not bool(_EXTRA_CTX.hisparse_offload_graph)
+
+
+def _row_fetch_graph_matches_eager(cache) -> bool:
+    """Whether a captured row-fetch step of ``cache`` does what each eager one does.
+
+    The leader of an index group stages the rows of its followers only for a
+    decode batch, and it marks each follower on the host. A layer of the same
+    forward takes that mark. A follower of another model, such as the draft,
+    would be left marked after an eager step, which a replayed graph cannot do.
+    """
+    if not cache.prefetch_decode_group:
+        return False
+    own_model = bool(getattr(cache, "draft_layer", False))
+    return all(
+        bool(getattr(handle, "draft_layer", False)) == own_model
+        for handle in getattr(cache, "index_group_caches", None) or (cache,)
     )
 
 
@@ -699,7 +744,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # Its dedicated capture marker qualifies the draft path in that case.
         draft_capture = cache.draft_layer and getattr(cache, "_ascend_resident_draft_paged", False)
         if (
-            not (draft_capture if cache.draft_layer else metadata.hisparse_for_capture)
+            not _resident_decode_capture_allowed(cache.draft_layer, draft_capture, metadata.hisparse_for_capture)
             or not self.enable_sparse_sfa_c8
             or self.c8_cache_dtype not in (torch.int8, torch.float8_e4m3fn)
             or self.qk_rope_head_dim != 0
@@ -790,9 +835,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _can_use_paged_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths) -> bool:
         num_prefill_tokens = metadata.num_actual_tokens - metadata.num_decode_tokens
         if self.qk_rope_head_dim:
-            valid_rows = query_rope is not None and min(
-                query.shape[0], query_rope.shape[0], logical_topk.shape[0]
-            ) >= num_prefill_tokens
+            valid_rows = (
+                query_rope is not None
+                and min(query.shape[0], query_rope.shape[0], logical_topk.shape[0]) >= num_prefill_tokens
+            )
         else:
             # The NoPE fast path is qualified only without padded prefill rows.
             valid_rows = query.shape[0] == logical_topk.shape[0] == num_prefill_tokens
@@ -916,6 +962,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
+            if _EXTRA_CTX.hisparse_offload_graph and not _row_fetch_graph_matches_eager(cache):
+                # Fails the capture of the row-fetch graphs; they are dropped.
+                raise RuntimeError(
+                    "HiSparse row-fetch decode graph: the capture batch is not a decode batch "
+                    "for the index group, or the group mixes target and draft layers, so a "
+                    "replayed step would not fetch the rows of every layer as an eager step does."
+                )
+            _record_row_fetch(cache)
             physical = cache.swap_in(
                 metadata.req_id_per_token[:num_decode],
                 block_table=cache.source_block_table,

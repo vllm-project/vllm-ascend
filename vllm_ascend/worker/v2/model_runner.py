@@ -173,6 +173,24 @@ GLM5_NEXT_DEVICE_LENGTH_BACKENDS = frozenset(
 )
 
 
+def hisparse_step_metadata(kv_connector_metadata: Any) -> Any:
+    """Return the HiSparse scheduler-step metadata, or ``None`` when the step carries none.
+
+    A Decode engine runs HiSparseConnector as one child of a MultiConnector, so the
+    ``HiSparseConnectorMetadata`` is nested in a ``MultiKVConnectorMetadata``.
+    """
+    # Core imports this package while it loads HiSparse, so import the connector lazily.
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorMetadata
+
+    if isinstance(kv_connector_metadata, MultiKVConnectorMetadata):
+        return next(
+            (item for item in kv_connector_metadata.metadata if isinstance(item, HiSparseConnectorMetadata)),
+            None,
+        )
+    return kv_connector_metadata if isinstance(kv_connector_metadata, HiSparseConnectorMetadata) else None
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -908,9 +926,9 @@ class NPUModelRunner(GPUModelRunner):
             from vllm_ascend.attention.sfa_hisparse import supports_hisparse_resident_decode_graph
 
             if supports_hisparse_resident_decode_graph(self.vllm_config):
-                metadata = scheduler_output.kv_connector_metadata
+                step_metadata = hisparse_step_metadata(scheduler_output.kv_connector_metadata)
                 graph_manager.force_eager_target = not (
-                    isinstance(metadata, HiSparseConnectorMetadata) and metadata.all_context_pages_resident
+                    isinstance(step_metadata, HiSparseConnectorMetadata) and step_metadata.all_context_pages_resident
                 )
         forward_failed = True
         with dp_coordination_context:

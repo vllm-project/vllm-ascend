@@ -493,6 +493,7 @@ class _ExtraForwardContextProxy:
         "in_profile_run",
         "padded_num_tokens",
         "sinks",
+        "hisparse_offload_graph",
     )
 
     def check_extra_attr(self, name: str):
