@@ -250,11 +250,7 @@ def torch_npu_graph_wrapper(*args, **kwargs):
         with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
         if enable_super_kernel and graph is not None:
-            graph.super_kernel_optimize(
-                optimize_options={
-                    "dcci_after_kernel_end": [".*"],
-                },
-            )
+            graph.super_kernel_optimize()
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:
         weak_ref_workspaces(get_graph_params())

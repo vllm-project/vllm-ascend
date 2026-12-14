@@ -19,7 +19,7 @@ Startup keys (`runtime_config_path`, `runtime_config_hot_reload`, overlay dict) 
 | `report` | object | see below | Report content and truncation |
 | `detector` | object | see below | Detector sections + shared flags |
 
-Hot-reload is **startup-only** (`additional_config.runtime_config_hot_reload`); it is not a JSON field. Sync transport is fixed: **last-PP × all TP** use the merged due bus; other processes poll this JSON file.
+Hot-reload is **startup-only** (`additional_config.runtime_config_hot_reload`); it is not a JSON field. Sync transport is fixed: **last-PP × all TP** use the merged due bus; other processes poll this JSON file. Finally, restoring a valid configuration with different contents takes effect on the next reload, even if the replacement preserves an older modification time.
 
 ## actions
 
@@ -74,7 +74,7 @@ Handlers record a metric when its declared level is less than or equal to this v
 ## detector (shared)
 
 Stop-detect is controlled by `report.max_per_req` (write-full), not a shared detector flag.
-Default `actions.defaults.on_trigger` includes ``report``.
+Default `actions.defaults.on_trigger` includes `report`.
 Detector thresholds are heuristics: see [Runtime Guard — Missed detections and false alerts](../feature_guide/runtime_guard.md#missed-detections-and-false-alerts) for known cases where an incident can be missed or an alert misattributed.
 
 Detector JSON sections are declared on each detector class (`schema`) and
@@ -141,7 +141,7 @@ Not a detector — control-plane for `dump.manual_dump`. Always runs `dump_kv` o
 }
 ```
 
-## Example (detection + dump on repeat)
+## Example (detection and dump on repeat)
 
 ```json
 {

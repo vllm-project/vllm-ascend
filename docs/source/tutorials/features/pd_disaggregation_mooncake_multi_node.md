@@ -1271,7 +1271,7 @@ The proxy points at each node's single API endpoint; the server distributes
 requests across its local DP ranks. Do not also run `launch_online_dp.py` for
 this example. Keep these unauthenticated example endpoints on a trusted network.
 
-## 7. Example Proxy for Deployment
+## 7. Example Proxy for Deployment {: #7-example-proxy-for-deployment}
 
 The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,

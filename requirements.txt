@@ -32,8 +32,8 @@ mindie-motor-coord==3.3.0.dev20261207
 numba
 
 # Required for kvpool supports memcache backend
-memfabric-hybrid===1.5.0.dev20261207
-memcache-hybrid===1.5.0.dev20261207
+memfabric-hybrid===1.5.0.dev20261112
+memcache-hybrid===1.5.0.dev20261112
 
 flashinfer_ascend_a3===0.1.0.dev0
 arctic-inference==0.1.1

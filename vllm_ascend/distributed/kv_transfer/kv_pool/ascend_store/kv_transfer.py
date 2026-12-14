@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import logging
 import queue
 import threading
 import time
@@ -29,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
 )
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
+_MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
 
 
 def get_bulk_by_memory_location(
@@ -217,19 +217,26 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    def _batch_copy(self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int) -> int:
+    def _batch_copy(
+        self,
+        gvas: np.ndarray,
+        addrs: np.ndarray,
+        sizes: np.ndarray,
+        direction: int,
+        *,
+        uses_scheduler_lease: bool = False,
+    ) -> int:
         if len(gvas) == 0:
             return 0
 
-        # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
-        dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        gva_list, size_list = gvas.tolist(), sizes.tolist()
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
-            logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
-        res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
+        batch_copy = self.m_store.store.batch_copy
+        if uses_scheduler_lease and direction == 1:
+            res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
+        else:
+            res = batch_copy(gvas, addrs, sizes, direction)
         if res != 0:
+            dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
             logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
         return res
 
@@ -773,7 +780,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        # Boundary keys belong to the same conversation as normal saves,
+        # so keep session affinity for their placement as well.
+        session_ids = [req_meta.affinity_session_id] * len(keys)
+        result = self.m_store.put(keys, adds, sizes, session_ids)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1064,17 +1074,23 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
+            # Session-affinity placement: all keys in this batch belong to the
+            # same request/conversation. Prefer the vLLM session id so different
+            # turns of one conversation co-locate; fall back to req_id for
+            # legacy callers that do not provide a session.
+            affinity_id = req_meta.affinity_session_id
+            session_ids = [affinity_id] * len(keys)
             put_result: bool | list[bool] | None
             if self.host_memory_group_ids:
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids, memory_location=memory_location)
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                put_result = self.m_store.put(keys, addrs, sizes, session_ids)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
