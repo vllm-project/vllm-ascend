@@ -501,6 +501,44 @@ def test_range_load_retains_exclusive_provider_and_async_completion():
     assert connector._async_load_connectors_to_send == {"range": (1,)}
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Range loading was introduced by vLLM #54240")
+def test_range_load_observer_sees_adopted_prefix_without_joining_async_loads():
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import ConnectorLoad, RequestLoadPlan
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    first, second = _make_connector(), _make_connector()
+    for provider in (first, second):
+        provider.update_state_after_alloc_for_range = MagicMock()
+        provider.get_loaded_kv_cache_group_ids = MagicMock(return_value=(0,))
+    observer = _make_connector(requires_full_blocks=True)
+    unrelated = _make_connector()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._range_load = True
+    connector._connectors = [first, second, observer, unrelated]
+    connector._async_load_connectors_to_send = {}
+    connector._kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(manager_cls=FullAttentionManager)])
+    connector._load_plans = {
+        "range": RequestLoadPlan(
+            assignments=(ConnectorLoad(0, KVLoadRange(16, 32), True), ConnectorLoad(1, KVLoadRange(32, 64), True)),
+            is_async=True,
+            fallback_index=1,
+            load_modes=(True, True, False, False),
+        )
+    }
+    request = SimpleNamespace(request_id="range")
+    blocks = _FakeBlocks()
+    # Only 32 of the 48 matched external tokens were adopted.
+    connector.update_state_after_alloc(request, blocks, 32)
+    first.update_state_after_alloc_for_range.assert_called_once_with(request, blocks, KVLoadRange(16, 32))
+    second.update_state_after_alloc_for_range.assert_called_once_with(request, blocks, KVLoadRange(32, 48))
+    first.update_state_after_alloc.assert_not_called()
+    second.update_state_after_alloc.assert_not_called()
+    observer.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
+    unrelated.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
+    assert connector._async_load_connectors_to_send == {"range": (0, 1)}
+
+
 def test_update_state_after_alloc_forwards_full_blocks_to_observer():
     chosen = _make_connector()
     full_blocks_observer = _make_connector(requires_full_blocks=True)

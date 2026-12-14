@@ -390,12 +390,31 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 hook(layer_name)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
+        req_id = request.request_id
+        assignments = {}
+        chosen_connector = -1
         if not vllm_version_is("0.34.0") and self._range_load:
-            # The parent owns the per-child ranges and async completion tracking.
-            super().update_state_after_alloc(request, blocks, num_external_tokens)
-            return
-        chosen_connector = self._requests_to_connector.get(request.request_id, -1)
+            # Resolve only the adopted prefix. Observers need its full length
+            # but must not participate in async load completion.
+            if num_external_tokens > 0:
+                start = self._load_plans[req_id].assignments[0].load_range.start_token
+                plan = self._resolve_plan_for_prefix(request, start + num_external_tokens)
+                self._load_plans[req_id] = plan
+                if plan.is_async:
+                    self._async_load_connectors_to_send[req_id] = plan.connector_indices
+                assignments = {a.connector_index: a for a in plan.assignments}
+        else:
+            chosen_connector = self._requests_to_connector.get(req_id, -1)
+
         for i, connector in enumerate(self._connectors):
+            assignment = assignments.get(i)
+            if assignment is not None:
+                if assignment.use_range_api:
+                    connector.update_state_after_alloc_for_range(request, blocks, assignment.load_range)
+                else:
+                    connector.update_state_after_alloc(request, blocks, assignment.load_range.num_tokens)
+                continue
+
             # Every child connector observes the request's real blocks, which is
             # the upstream MultiConnector contract (vllm-project/vllm#46865).
             # The offloading scheduler needs them to notice the block IDs that
