@@ -1256,8 +1256,10 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
     def test_send_failure_is_reported_at_attention_boundary(self):
         worker = self.make_worker()
         worker.kv_send_thread.raise_if_failed.side_effect = RuntimeError("send failed")
-        with self.assertRaisesRegex(RuntimeError, "send failed"):
+        with patch("os._exit", side_effect=SystemExit(1)) as terminate, self.assertRaises(SystemExit):
             worker._finish_attention_window()
+        terminate.assert_called_once_with(1)
+        worker.kv_send_thread.raise_if_failed.assert_called_once_with()
         self.assertTrue(worker._layer_load_aborted.is_set())
 
 

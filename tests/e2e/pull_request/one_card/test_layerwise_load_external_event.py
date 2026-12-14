@@ -48,14 +48,14 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
             for layer, completion in enumerate(completions):
                 with torch.npu.stream(load_stream):
                     kv[layer].fill_(step * 2 + layer + 1)
+                load_stream.synchronize()  # Synchronous GET contract, including the ready path.
                 completion.record()
 
         producer = threading.Thread(target=load)
-        # Force both device waits to be submitted before either record.
+        producer.start()
         for layer, completion in enumerate(completions):
             completion.wait()
             observed[layer].copy_(kv[layer])
-        producer.start()
         compute_stream.synchronize()
         producer.join()
         for completion in completions:
@@ -224,13 +224,15 @@ def test_group_load_event_pipeline(kvpp: bool, num_groups: int, block_key: bool)
     ]
 
 
-def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
+def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue, buffers: int) -> None:
     """Use production hooks/threads with stream copies standing in for GET/PUT."""
     torch.npu.set_device(0)
-    num_layers = 3
+    load_wait_stream = torch.npu.Stream()
+    num_layers = 48
     compute_stream = torch.npu.current_stream()
     get_stream, put_stream, signal_stream = (torch.npu.Stream() for _ in range(3))
-    kv = torch.zeros(2, device="npu", dtype=torch.int32)
+    slots = torch.zeros((buffers, 2), device="npu", dtype=torch.int32)
+    slot_bytes = slots[0].numel() * slots.element_size()
     observed = torch.empty((num_layers, 2), device="npu", dtype=torch.int32)
     saved = torch.empty_like(observed)
     torch.npu.synchronize()
@@ -240,15 +242,16 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     next_load_started, next_load_finished = (threading.Event() for _ in range(2))
     transfer_timeout_seconds = 10
     store = SimpleNamespace(set_device=lambda: torch.npu.set_device(0))
-    token_database = SimpleNamespace(group_block_len=[[kv.numel() * kv.element_size()]])
+    token_database = SimpleNamespace(group_block_len=[[slot_bytes]])
 
     def build_addrs(shared, _layer):
+        kv = slots[int(shared.block_ids_arr[0]) % buffers]
         return LayerBatchReqMeta(
             req_ids=[],
             layer_id=int(shared.block_ids_arr[0]),
             gvas_array=shared.block_ids_arr,
             addr_array=np.array([kv.data_ptr()], dtype=np.int64),
-            size_array=np.array([kv.numel() * kv.element_size()], dtype=np.int64),
+            size_array=np.array([slot_bytes], dtype=np.int64),
         )
 
     builder = SimpleNamespace(build_addrs=build_addrs)
@@ -288,6 +291,7 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
         tp_size=1,
         pcp_size=1,
         current_layer=0,
+        _device_prefetch_window=True,
         use_layerwise=True,
         use_layerwise_transfer=True,
         use_block_key_layerwise=False,
@@ -299,13 +303,14 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
         kv_role="kv_both",
         _attention_saved_layers=set(),
         _layer_load_completions={
-            layer: LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream) for layer in range(num_layers)
+            layer: LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream, load_wait_stream)
+            for layer in range(num_layers)
         },
         layer_load_finished_events=None,
         layer_save_finished_events=save_finished,
         sync_save_events=compute_finished,
-        num_prefetch_layers=num_layers - 1,
-        prefetch_layer_map={layer: (layer - 1,) for layer in range(1, num_layers)},
+        num_prefetch_layers=2,
+        prefetch_layer_map={layer: (layer - buffers,) for layer in range(buffers, num_layers)},
         kv_recv_thread=receiver,
         kv_send_thread=sender,
         external_slot_release_waiter=None,
@@ -331,10 +336,11 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     def get(gvas, _addrs, _sizes, direction):
         assert direction == 1
         layer = int(gvas[0])
-        if layer:
+        kv = slots[layer % buffers]
+        if layer >= buffers:
             later_get.set()
         with torch.npu.stream(get_stream):
-            kv[0].fill_(step * 10 + layer + 1)
+            kv[0].fill_(step * 1000 + layer + 1)
             kv[1].zero_()
         get_stream.synchronize()
         return 0
@@ -346,15 +352,15 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
             save_started.set()
             assert release_save.wait(timeout=transfer_timeout_seconds), "controller did not release PUT(0)"
         with torch.npu.stream(put_stream):
-            saved[layer].copy_(kv)
+            saved[layer].copy_(slots[layer % buffers])
         put_stream.synchronize()
         return 0
 
     def release_first_save():
         try:
             assert save_started.wait(timeout=transfer_timeout_seconds), "PUT(0) did not start"
-            assert next_load_started.wait(timeout=transfer_timeout_seconds), "host did not request GET(1)"
-            assert next_load_finished.wait(timeout=transfer_timeout_seconds), "host blocked waiting for GET(1)"
+            assert next_load_started.wait(timeout=transfer_timeout_seconds), "host did not request the first slot reuse"
+            assert next_load_finished.wait(timeout=transfer_timeout_seconds), "host blocked on slot reuse"
             assert not later_get.is_set(), "a GET overwrote the shared buffer before its PUT finished"
         finally:
             release_save.set()
@@ -365,7 +371,7 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     sender.start()
     results = []
     try:
-        for step in range(3):
+        for step in range(32):
             release_save.clear()
             save_started.clear()
             later_get.clear()
@@ -376,12 +382,13 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
                 release_future = controller.submit(release_first_save)
                 try:
                     for layer in range(num_layers):
-                        if layer == 1:
+                        if layer == buffers:
                             next_load_started.set()
                         worker.wait_for_layer_load()
-                        if layer == 1:
+                        if layer == buffers:
                             next_load_finished.set()
-                        kv[1].fill_(100 + step * 10 + layer)
+                        kv = slots[layer % buffers]
+                        kv[1].fill_(100 + step * 1000 + layer)
                         observed[layer].copy_(kv)
                         worker.save_kv_layer(None)
                     release_future.result(timeout=transfer_timeout_seconds)
@@ -390,7 +397,10 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
             worker.wait_for_previous_save()
             compute_stream.synchronize()
             assert torch.equal(saved, observed)
-            results.append(observed.cpu().tolist())
+            assert observed.cpu().tolist() == [
+                [step * 1000 + layer + 1, 100 + step * 1000 + layer] for layer in range(num_layers)
+            ]
+            results.append(step)
     finally:
         release_save.set()
         receiver.stop()
@@ -401,12 +411,13 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     result_queue.put(results)
 
 
-def test_reused_buffer_loads_wait_for_save_before_overwrite() -> None:
+@pytest.mark.parametrize("buffers", [1, 4])
+def test_reused_buffer_loads_wait_for_save_before_overwrite(buffers: int) -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue()
-    process = context.Process(target=_run_reused_buffer_pipeline, args=(result_queue,))
+    process = context.Process(target=_run_reused_buffer_pipeline, args=(result_queue, buffers))
     process.start()
     process.join(timeout=120)
     if process.is_alive():
@@ -414,16 +425,14 @@ def test_reused_buffer_loads_wait_for_save_before_overwrite() -> None:
         process.join()
         pytest.fail("reused-buffer dispatch or transfer completion hung")
     assert process.exitcode == 0
-    assert result_queue.get(timeout=5) == [
-        [[step * 10 + layer + 1, 100 + step * 10 + layer] for layer in range(3)] for step in range(3)
-    ]
+    assert result_queue.get(timeout=5) == list(range(32))
 
 
 def _run_reuse_get_failure(raises: bool, get_started, block_key: bool) -> None:
     torch.npu.set_device(0)
     signal_stream = torch.npu.Stream()
     output = torch.empty(1, device="npu")
-    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream)
+    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream, torch.npu.Stream())
     completion.prepare()
     receiver = KVCacheStoreLayerRecvingThread(
         SimpleNamespace(set_device=lambda: torch.npu.set_device(0)),
@@ -466,8 +475,7 @@ def _run_reuse_get_failure(raises: bool, get_started, block_key: bool) -> None:
     receiver.start()
     completion.wait()
     output.fill_(1)
-    # Failure must terminate the process while compute is still gated. If a
-    # false success signal releases it, this function returns with exit code 0.
+    # A failed GET must terminate the worker before publishing its record.
     torch.npu.synchronize()
     receiver.stop()
     receiver.join(timeout=5)
@@ -515,7 +523,7 @@ def _run_async_reset_pipeline(result_queue: multiprocessing.Queue) -> None:
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.kv_recv_thread = receiver
     worker._device_prefetch_window = True
-    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream)
+    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream, torch.npu.Stream())
     worker._layer_load_completions = {0: completion}
 
     def get(_data):

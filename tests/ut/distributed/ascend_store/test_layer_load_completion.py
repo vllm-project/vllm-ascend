@@ -135,8 +135,8 @@ def test_completion_reuses_event_and_rearms_consumption_for_each_step():
 
     for step in range(3):
         completion.prepare()
-        completion.record()
         completion.wait()
+        completion.record()
         completion.wait()
         assert completion.done is done
         assert done.wait.call_count == step + 1
@@ -159,30 +159,35 @@ def test_completion_rejects_duplicate_submission_and_unconsumed_reset():
         completion.reset()
 
     assert completion.submitted
-    completion.record()
     completion.wait()
+    completion.record()
     with pytest.raises(RuntimeError, match="unconsumed"):
         completion.reset()
     completion.mark_consumed()
     completion.reset()
 
 
-def test_reused_external_event_can_wait_before_record(monkeypatch):
+def test_reused_external_event_alternates_ready_and_pending_gets(monkeypatch):
     done = Mock()
     completion = load_completion.LayerLoadCompletion(done, "load")
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
-    for _ in range(3):
+    for ready in (True, False, False, True, False):
         completion.prepare()
-        consumer = threading.Thread(target=completion.wait, daemon=True)
-        consumer.start()
-        try:
-            consumer.join(timeout=5)
-            assert not consumer.is_alive()
-            done.wait.assert_called_once_with("compute")
-        finally:
+        if ready:
             completion.record()
+        completion.wait()
+        if not ready:
+            completion.record()
+        with pytest.raises(RuntimeError, match="one record"):
+            completion.record()
+        assert completion.wait() == "compute"
         completion.reset_device_event("compute")
-        done.reset.assert_called_once_with("compute")
+        if ready:
+            assert not done.mock_calls
+        else:
+            done.wait.assert_called_once_with("compute")
+            done.record.assert_called_once_with("load")
+            done.reset.assert_called_once_with("compute")
         completion.mark_consumed()
         completion.reset()
         done.reset_mock()
@@ -212,7 +217,6 @@ def test_step_fence_waits_for_each_consumer_stream_before_reuse(monkeypatch):
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", current_stream)
     for completion in worker._layer_load_completions.values():
         completion.prepare()
-        completion.record()
     worker._layer_load_completions[0].wait()
     worker._layer_load_completions[1].wait()
 
@@ -222,25 +226,20 @@ def test_step_fence_waits_for_each_consumer_stream_before_reuse(monkeypatch):
     recorded_streams = []
     synchronized_streams = []
 
-    def make_event():
-        event = SimpleNamespace(stream=None)
-
-        def record(stream):
-            event.stream = stream
-            recorded_streams.append(stream)
-            if len(recorded_streams) == 3:
-                fences_recorded.set()
+    def record_event(stream):
+        recorded_streams.append(stream)
+        if len(recorded_streams) == 3:
+            fences_recorded.set()
 
         def synchronize():
             fence_started.set()
             assert release.wait(timeout=5)
-            synchronized_streams.append(event.stream)
+            synchronized_streams.append(stream)
 
-        event.record = record
-        event.synchronize = synchronize
-        return event
+        return SimpleNamespace(synchronize=synchronize)
 
-    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", make_event)
+    for stream in (compute_stream_a, compute_stream_b, prefetch_stream):
+        stream.record_event.side_effect = lambda stream=stream: record_event(stream)
     errors = []
 
     def finish():
@@ -254,6 +253,8 @@ def test_step_fence_waits_for_each_consumer_stream_before_reuse(monkeypatch):
     try:
         assert fences_recorded.wait(timeout=5)
         assert not fence_started.is_set()
+        for completion in worker._layer_load_completions.values():
+            completion.record()
         receiver.request_queue.get_nowait()
         receiver.request_queue.task_done()
         assert fence_started.wait(timeout=5)
@@ -288,10 +289,9 @@ def test_device_reset_failure_terminates_without_rearming(monkeypatch, failure):
     completion = load_completion.LayerLoadCompletion(Mock(), Mock())
     worker._layer_load_completions = {0: completion}
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
-    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", Mock())
     completion.prepare()
-    completion.record()
     completion.wait()
+    completion.record()
     failing_call = completion.done.reset if failure == "reset" else stream.synchronize
     failing_call.side_effect = RuntimeError("device reset failed")
 
@@ -317,10 +317,9 @@ def test_repeated_step_fence_does_not_reset_event_twice(monkeypatch):
     completion = load_completion.LayerLoadCompletion(Mock(), Mock())
     worker._layer_load_completions = {0: completion}
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
-    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", Mock())
     completion.prepare()
-    completion.record()
     completion.wait()
+    completion.record()
 
     worker._finish_npu_layer_loads()
     worker._finish_npu_layer_loads()
@@ -340,7 +339,6 @@ def test_step_fence_does_not_rearm_until_device_reset_completes(monkeypatch):
     completion = load_completion.LayerLoadCompletion(Mock(), Mock())
     worker._layer_load_completions = {0: completion}
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: stream)
-    monkeypatch.setattr(layerwise_worker.torch.npu, "Event", Mock())
 
     def synchronize():
         reset_started.set()
@@ -348,8 +346,8 @@ def test_step_fence_does_not_rearm_until_device_reset_completes(monkeypatch):
 
     stream.synchronize.side_effect = synchronize
     completion.prepare()
-    completion.record()
     completion.wait()
+    completion.record()
     errors = []
 
     def finish():
@@ -398,6 +396,7 @@ def test_step_binding_preserves_completion_ownership_and_resets_after_drain(kvpp
     worker.wait_for_previous_save = Mock(side_effect=drain)
     for step, layer in enumerate((0, 2, 0)):
         completions[layer].prepare()
+        completions[layer].wait()
         completions[layer].record()
         for event in host_events:
             event.set()
@@ -812,53 +811,64 @@ def test_empty_final_layer_defers_sessions_and_request_completion_until_step_fen
     assert receiver.get_and_clear_finished_requests() == {"request"}
 
 
-def test_compute_wait_tracks_consumer_after_record_submission(monkeypatch):
-    calls = []
+def test_ready_get_tracks_consumer_without_device_event(monkeypatch):
     done = Mock()
-    done.wait.side_effect = lambda stream: calls.append(("wait", stream))
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
     completion = load_completion.LayerLoadCompletion(done, "load")
     completion.prepare()
     completion.record()
-
-    completion.wait()
-    completion.wait()
-
-    assert calls == [("wait", "compute")]
-    done.record.assert_called_once_with("load")
-    done.synchronize.assert_not_called()
+    assert completion.wait() == "compute"
+    assert completion.wait() == "compute"
+    assert not done.mock_calls
     assert completion.consumer_stream == "compute"
 
 
-def test_wait_submission_does_not_block_on_record(monkeypatch):
-    record_started = threading.Event()
-    finish_record = threading.Event()
-    wait_finished = threading.Event()
+def test_record_during_wait_cannot_overtake_submission(monkeypatch):
     done = Mock()
-
-    def record(_stream):
-        record_started.set()
-        assert finish_record.wait(timeout=5)
-
-    done.record.side_effect = record
     completion = load_completion.LayerLoadCompletion(done, "load")
     completion.prepare()
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
-    producer = threading.Thread(target=completion.record, daemon=True)
-    consumer = threading.Thread(target=lambda: (completion.wait(), wait_finished.set()), daemon=True)
-    producer.start()
-    consumer.start()
-    try:
-        assert record_started.wait(timeout=5)
-        assert wait_finished.wait(timeout=5)
-    finally:
-        finish_record.set()
-        producer.join(timeout=5)
-        consumer.join(timeout=5)
+    started = threading.Event()
+    calls = []
+
+    def record():
+        started.set()
+        completion.record()
+
+    producer = threading.Thread(target=record, daemon=True)
+
+    def wait(_stream):
+        producer.start()
+        assert started.wait(timeout=5)
+        calls.append("wait returned")
+
+    done.wait.side_effect = wait
+    done.record.side_effect = lambda _: calls.append("record")
+    completion.wait()
+    producer.join(timeout=5)
     assert not producer.is_alive()
-    assert not consumer.is_alive()
-    assert wait_finished.is_set()
-    done.wait.assert_called_once_with("compute")
+    assert calls == ["wait returned", "record"]
+
+
+def test_bridge_wait_orders_cross_step_reset(monkeypatch):
+    compute, bridge, signal, reset = (Mock() for _ in range(4))
+    done = Mock()
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: compute)
+    completion = load_completion.LayerLoadCompletion(done, signal, bridge)
+    completion.prepare()
+    completion.wait()
+    done.wait.assert_called_once_with(bridge)
+    compute.wait_stream.assert_called_once_with(bridge)
+    completion.record()
+    done.record.assert_called_once_with(signal)
+    completion.reset_device_event(compute)
+    completion.mark_consumed(reset)
+    completion.reset()
+    completion.prepare()
+    completion.wait()
+    bridge.wait_event.assert_called_once_with(reset)
+    assert done.wait.call_count == compute.wait_stream.call_count == 2
+    completion.record()
 
 
 def test_wait_reports_receiver_failure_before_record():
@@ -872,18 +882,16 @@ def test_wait_reports_receiver_failure_before_record():
     completion.done.wait.assert_not_called()
 
 
-def test_failed_record_does_not_release_consumer():
+def test_failed_record_after_wait_is_reported(monkeypatch):
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
     done = Mock()
     done.record.side_effect = RuntimeError("record failed")
     completion = load_completion.LayerLoadCompletion(done, Mock())
     completion.prepare()
-
+    completion.wait()
     with pytest.raises(RuntimeError, match="record failed"):
         completion.record()
-    with pytest.raises(RuntimeError, match="receiver failed"):
-        completion.wait(Mock(side_effect=RuntimeError("receiver failed")))
-
-    done.wait.assert_not_called()
+    done.wait.assert_called_once_with("compute")
 
 
 def test_receiver_proceeds_to_next_layer_without_consumer_acknowledgement():
@@ -910,7 +918,6 @@ def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch):
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
     completion = load_completion.LayerLoadCompletion(done, "load")
     completion.prepare()
-    completion.record()
 
     with (
         patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)) as terminate,
@@ -921,7 +928,7 @@ def test_consumer_event_failure_terminates_worker_without_retry(monkeypatch):
     assert error.value.code == 1
     terminate.assert_called_once_with(1)
     done.wait.assert_called_once_with("compute")
-    done.record.assert_called_once_with("load")
+    done.record.assert_not_called()
 
 
 def test_receiver_event_failure_terminates_instead_of_leaving_a_dead_consumer():
@@ -1281,7 +1288,7 @@ def test_layer_hooks_do_not_create_acknowledgement_events(monkeypatch, block_key
         assert worker._layer_load_completions[layer].consumer_stream == "compute"
         make_event.assert_not_called()
 
-    assert sum(completion.done.wait.call_count for completion in worker._layer_load_completions.values()) == 3
+    assert all(not completion.done.mock_calls for completion in worker._layer_load_completions.values())
     worker._data_plane.finish_sessions.assert_not_called()
 
 
@@ -1660,30 +1667,30 @@ def test_gva_reset_orders_next_get_and_consumer(monkeypatch, failed):
     completion = worker._layer_load_completions[0]
     first, second, fence = Mock(), Mock(), Mock()
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", Mock(side_effect=[first, second]))
-    monkeypatch.setattr(load_completion.torch.npu, "Event", lambda: fence)
+    first.record_event.return_value = fence
     completion.prepare()
-    completion.record()
     completion.wait()
+    completion.record()
     if failed:
         receiver.load_disabled.set()
     worker._finish_npu_layer_loads()
     completion.done.reset.assert_called_once_with(first)
     if failed:
         first.synchronize.assert_called()
-        fence.record.assert_not_called()
+        first.record_event.assert_not_called()
         return
-    fence.record.assert_called_once_with(first)
+    first.record_event.assert_called_once_with()
     first.synchronize.assert_not_called()
     fence.synchronize.assert_not_called()
     completion.reset()
     worker._finish_npu_layer_loads()  # A step with no GET must preserve the fence.
     completion.prepare()
-    completion.wait()
-    second.wait_event.assert_called_once_with(fence)
     order = []
     fence.synchronize.side_effect = lambda: order.append("reset")
     receiver._copy_gva_layers = Mock(side_effect=lambda _: order.append("get") or True)
     receiver.add_request(LayerLoadTask((), [], 0, completion=completion))
     receiver._handle_request(receiver.request_queue.get())
+    completion.wait()
+    second.wait_event.assert_called_once_with(fence)
     receiver.wait_for_load_reset()
     assert order == ["reset", "get"]

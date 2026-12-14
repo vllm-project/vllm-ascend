@@ -81,6 +81,16 @@ if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
 
 
+def _wait_for_transfer_queue(thread: KVTransferThread, backlog_limit: int = 0) -> None:
+    """Like Queue.join(), but detect a failed worker and allow bounded backlog."""
+    queue = thread.request_queue
+    with queue.all_tasks_done:
+        while queue.unfinished_tasks > backlog_limit:
+            thread.raise_if_failed()
+            queue.all_tasks_done.wait(timeout=0.1)
+    thread.raise_if_failed()
+
+
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def __init__(
         self,
@@ -542,11 +552,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
-        # GET is synchronous, but the completion signal must be issued on
-        # a separate stream: the compute stream may already wait for it.
+        # Keep the receiver's completion records independent of compute.
         load_done_stream = torch.npu.Stream()
+        load_wait_stream = torch.npu.Stream()
         self._layer_load_completions = {
-            layer_id: LayerLoadCompletion(torch.npu.ExternalEvent(), load_done_stream)
+            layer_id: LayerLoadCompletion(torch.npu.ExternalEvent(), load_done_stream, load_wait_stream)
             for layer_id in range(self.num_layers)
         }
         # KVPP's broadcast runs on a separate host thread. It still needs
@@ -1593,67 +1603,63 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._check_npu_reuse_forward_complete()
         recv_thread = self.kv_recv_thread
         assert isinstance(recv_thread, KVCacheStoreLayerRecvingThread)
-        consumer_events = []
-        try:
-            consumed_completions = [
-                (completion, stream)
-                for completion in self._layer_load_completions.values()
-                if (stream := completion.wait(recv_thread.raise_if_failed)) is not None
-            ]
-            consumer_streams = {stream for _, stream in consumed_completions}
-            async_reset = (
-                len(consumer_streams) == 1
-                and getattr(self, "_device_prefetch_window", False)
-                and not recv_thread.abort_on_load_failure
-                and recv_thread.external_slot_release_waiter is None
-            )
-            if not async_reset:
-                for stream in consumer_streams:
-                    event = torch.npu.Event()
-                    event.record(stream)
-                    consumer_events.append(event)
-        except Exception:
-            abort_npu_load_protocol("step consumer fence submission")
-        queue = recv_thread.request_queue
-        with queue.all_tasks_done:
-            while queue.unfinished_tasks:
-                recv_thread.raise_if_failed()
-                queue.all_tasks_done.wait(timeout=0.1)
-        recv_thread.raise_if_failed()
-        reset_done = None
-        try:
-            if async_reset and recv_thread.load_disabled.is_set():
-                # Do not return failed pages to recompute while they are in use.
-                async_reset = False
-                for stream in consumer_streams:
-                    stream.synchronize()
-            for event in consumer_events:
-                event.synchronize()
-        except Exception:
-            abort_npu_load_protocol("step consumer fence wait")
-        try:
-            for completion, stream in consumed_completions:
-                completion.reset_device_event(stream)
-            if async_reset:
-                # All GETs have returned. Queue reset after the last consumer
-                # and move the reuse barrier to the next receive, not the CPU
-                # step boundary. No KV leases or blocks are retained here.
-                reset_done = torch.npu.Event()
-                reset_done.record(next(iter(consumer_streams)))
-                recv_thread.arm_load_reset(reset_done)
-            else:
-                for stream in consumer_streams:
-                    stream.synchronize()
-        except Exception:
-            abort_npu_load_protocol("step load event reset")
-        for completion in self._layer_load_completions.values():
-            completion.mark_consumed(reset_done)
+        self._reset_layer_load_events(recv_thread)
         recv_thread.raise_if_async_load_failed()
         if getattr(self, "use_block_key_layerwise", False):
             self._check_hybrid_load_errors()
             self._data_plane.finish_sessions()
             for req_id in self._current_layerwise_last_chunk_req_ids:
                 recv_thread.set_finished_request(req_id)
+
+    def _reset_layer_load_events(self, recv_thread: KVCacheStoreLayerRecvingThread) -> None:
+        """Drain GETs and reset each signal on the stream that consumed it."""
+        # Include prefetched layers that never reached their model hook.
+        try:
+            consumed = [
+                (completion, stream)
+                for completion in self._layer_load_completions.values()
+                if (stream := completion.wait(recv_thread.raise_if_failed)) is not None
+            ]
+            streams = {stream for _, stream in consumed}
+            async_stream = None
+            if (
+                len(streams) == 1
+                and getattr(self, "_device_prefetch_window", False)
+                and not recv_thread.abort_on_load_failure
+                and recv_thread.external_slot_release_waiter is None
+            ):
+                async_stream = next(iter(streams))
+            fences = [] if async_stream is not None else [stream.record_event() for stream in streams]
+        except Exception:
+            abort_npu_load_protocol("step consumer fence submission")
+
+        _wait_for_transfer_queue(recv_thread)
+        try:
+            for fence in fences:
+                fence.synchronize()
+            if async_stream is not None and recv_thread.load_disabled.is_set():
+                # Failed pages must be safe for recomputation before returning.
+                async_stream.synchronize()
+                async_stream = None
+        except Exception:
+            abort_npu_load_protocol("step consumer fence wait")
+
+        try:
+            for completion, stream in consumed:
+                completion.reset_device_event(stream)
+            reset_done = None
+            if async_stream is not None:
+                # Defer the reuse barrier to the next GET without retaining KV blocks.
+                reset_done = async_stream.record_event()
+                recv_thread.arm_load_reset(reset_done)
+            else:
+                for stream in streams:
+                    stream.synchronize()
+        except Exception:
+            abort_npu_load_protocol("step load event reset")
+
+        for completion, _ in consumed:
+            completion.mark_consumed(reset_done)
 
     def _check_npu_reuse_forward_complete(self) -> None:
         """Do not drain device waits whose required save hooks never ran."""
@@ -1791,12 +1797,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if thread is None:
                 continue
             backlog_limit = 0 if (full or channel != "send") else self.layerwise_backend.send_fence_backlog()
-            queue = thread.request_queue
-            with queue.all_tasks_done:
-                while queue.unfinished_tasks > backlog_limit:
-                    thread.raise_if_failed()
-                    queue.all_tasks_done.wait(timeout=0.1)
-            thread.raise_if_failed()
+            _wait_for_transfer_queue(thread, backlog_limit)
         if drain_recv and self.kv_recv_thread is not None:
             # Errors are still surfaced per layer by wait_for_layer_load.
             self._check_hybrid_load_errors()
