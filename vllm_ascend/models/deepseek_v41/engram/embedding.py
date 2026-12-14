@@ -563,9 +563,6 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             return
         if getattr(self, "_shared_pool_client", None) is not None:
             return
-        if self._host_storage_was_replaced(param):
-            self._copy_loaded_rows(param, loaded_weight)
-            return
         if param is self.weight:
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
 
@@ -588,19 +585,6 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         payloads = getattr(self, "_update_payloads", None)
         ref = payloads.get(id(loaded_weight)) if payloads else None
         return ref is not None and ref() is loaded_weight
-
-    def _host_storage_was_replaced(self, param) -> bool:
-        """Whether ``param`` no longer aliases the host range it was built on.
-
-        A layerwise reload rebuilds the parameters as fresh tensors, so this is
-        true during the replay that completes an update - and false for the
-        startup load, where the parameter still aliases the storage the lookup
-        kernel reads. Device-resident tables have no host range, so this is only a
-        host-table fallback on top of the payload tracking above.
-        """
-        holder = self._codes_uva if param is self.weight else self._scales_uva
-        storage = getattr(holder, "tensor", None)
-        return storage is not None and param.data_ptr() != storage.data_ptr()
 
     def _copy_loaded_rows(self, param, loaded_weight) -> None:
         """Install this rank's head bucket from a weight update's tensor.
