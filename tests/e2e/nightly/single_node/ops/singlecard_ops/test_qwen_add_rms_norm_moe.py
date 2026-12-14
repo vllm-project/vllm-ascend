@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""A3 eager/graph smoke with signed W4, tie routing and an independent CPU golden.
+"""A3 eager/PIECEWISE smoke with signed W4, tie routing and an independent CPU golden.
 
 This does not replace real-checkpoint layer/logit acceptance. Run with the
 910C ARM64 wheel installed and TASK_QUEUE_ENABLE=0 before Python starts.
 """
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -37,6 +38,17 @@ def fallback_down(routed):
         split_item=2,
         output_dtype=torch.bfloat16,
     )[0]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def internal_format_enabled():
+    # Match the production NPU worker's NZ policy; restore the caller's setting.
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+    torch.npu.config.allow_internal_format = True
+    try:
+        yield
+    finally:
+        torch.npu.config.allow_internal_format = previous
 
 
 @pytest.fixture(scope="module")
@@ -139,34 +151,79 @@ def test_qwen_adapter_against_cpu(decoder, tokens, top_k):
     torch.testing.assert_close(fallback, expected_down, rtol=0.0156, atol=0.0156)
 
 
+class CapturedPiece(torch.nn.Module):
+    """Capture only a non-splitting FX piece, using stable input addresses."""
+
+    def __init__(self, piece):
+        super().__init__()
+        self.piece = piece
+        self.graph = None
+
+    def forward(self, *args):
+        if self.graph is None:
+            self.inputs = tuple(value.clone() for value in args)
+            for _ in range(3):
+                self.piece(*self.inputs)
+            torch.npu.synchronize()
+            self.graph = torch.npu.NPUGraph()
+            with torch.npu.graph(self.graph):
+                self.outputs = self.piece(*self.inputs)
+        for target, value in zip(self.inputs, args):
+            target.copy_(value)
+        self.graph.replay()
+        return self.outputs
+
+
+@pytest.mark.parametrize("tokens", [1, 128])
 @torch.inference_mode()
-def test_qwen_graph_replay_uses_current_inputs(decoder):
+def test_piecewise_replay_keeps_moe_eager(decoder, tokens):
+    from vllm.compilation.backends import split_graph
+
+    from vllm_ascend.ops.fused_moe import qwen_add_rms_norm_moe as integration
+
     decoder.mlp.experts.router.top_k = 8
-    adapter = QwenMoEAdapter(decoder, "required", load_backend())
+    backend = load_backend()
+    calls = []
+
+    def checked_backend(*args, **kwargs):
+        capturing = torch.npu.is_current_stream_capturing()
+        calls.append(capturing)
+        assert not capturing, "non-capturable FlashInfer must stay outside graph capture"
+        return backend(*args, **kwargs)
+
+    decoder._qwen_moe_adapter = QwenMoEAdapter(decoder, "required", checked_backend)
+
+    class Model(torch.nn.Module):
+        def forward(self, attention, residual):
+            y, r = torch.ops.vllm.ascend_qwen_moe_eager(attention * 2, residual, "test_layer")
+            return y + 1, r + 1
+
+    graph = torch.fx.symbolic_trace(Model())
+    split, pieces = split_graph(graph, ["vllm::ascend_qwen_moe_eager"])
+    assert sum(piece.is_splitting_graph for piece in pieces) == 1
+    captured = []
+    for piece in pieces:
+        if not piece.is_splitting_graph:
+            wrapped = CapturedPiece(piece.graph)
+            setattr(split, piece.submod_name, wrapped)
+            captured.append(wrapped)
+    assert len(captured) == 2
     generator = torch.Generator().manual_seed(6133)
-    inputs = [
-        tuple((torch.randint(-4, 5, (8, 2048), generator=generator) / 16).bfloat16().npu() for _ in range(2))
-        for _ in range(2)
-    ]
-    expected = [tuple(value.clone() for value in adapter(*pair)) for pair in inputs]
-    attention, residual = (value.clone() for value in inputs[0])
-    for _ in range(3):
-        adapter(attention, residual)
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        outputs = adapter(attention, residual)
-    # Mutate inputs at fixed addresses and replay twice. This catches a bridge
-    # that returns stale outputs or only executes eagerly during capture.
-    for pair, reference in zip(inputs, expected):
-        attention.copy_(pair[0])
-        residual.copy_(pair[1])
-        graph.replay()
-        torch.npu.synchronize()
-        torch.testing.assert_close(outputs[0], reference[0], rtol=0.0156, atol=0.0156)
-        torch.testing.assert_close(outputs[1], reference[1], rtol=0, atol=0)
-    assert not torch.equal(expected[0][1], expected[1][1])
-    routed = decoder.mlp.experts.routed_experts
-    for stem in ("w13", "w2"):
-        assert torch_npu.get_npu_format(getattr(routed, stem + "_weight")) == 29
-        assert torch_npu.get_npu_format(getattr(routed._qwen_moe_carriers, stem)) == 2
+    context = SimpleNamespace(no_compile_layers={"test_layer": decoder}, additional_kwargs={})
+    # No whole-graph capture: use the same partitioner as production, leave
+    # the split op eager, and replay the two surrounding captured pieces.
+    with (
+        patch.object(integration, "get_forward_context", return_value=context),
+        patch("vllm_ascend.ascend_forward_context.get_forward_context", return_value=context),
+    ):
+        for _ in range(2):
+            inputs = tuple(
+                (torch.randint(-4, 5, (tokens, 2048), generator=generator) / 16).bfloat16().npu() for _ in range(2)
+            )
+            expected = Model()(*inputs)
+            actual = split(*inputs)
+            torch.npu.synchronize()
+            torch.testing.assert_close(actual[0], expected[0], rtol=0.0156, atol=0.0156)
+            torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
+    assert calls == [False] * 4
+    assert all(piece.graph is not None for piece in captured)

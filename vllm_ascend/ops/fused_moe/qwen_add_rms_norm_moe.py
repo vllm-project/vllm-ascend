@@ -13,7 +13,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
@@ -62,6 +64,35 @@ def configuration_reason(config) -> str | None:
     if config.lora_config is not None:
         return "lora"
     return None
+
+
+def qwen_moe_eager(
+    attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Opaque PIECEWISE split: select fusion/fallback outside graph capture."""
+    if attention.device.type == "npu" and torch.npu.is_current_stream_capturing():
+        raise UnsupportedQwenMoE("Qwen MoE must execute outside capture; use PIECEWISE with the MoE split op")
+    decoder = get_forward_context().no_compile_layers[layer_name]
+    adapter = decoder._qwen_moe_adapter
+    if adapter.can_run(attention, residual):
+        return adapter(attention, residual)
+    normalized, residual_out = decoder.post_attention_layernorm(attention, residual)
+    return decoder.mlp(normalized), residual_out
+
+
+def qwen_moe_eager_fake(
+    attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Both paths return fresh tensors with the same shape/dtype as attention.
+    return torch.empty_like(attention), torch.empty_like(attention)
+
+
+direct_register_custom_op(
+    op_name="ascend_qwen_moe_eager",
+    op_func=qwen_moe_eager,
+    fake_impl=qwen_moe_eager_fake,
+    dispatch_key="PrivateUse1",
+)
 
 
 def load_backend() -> Callable:
@@ -443,6 +474,11 @@ class QwenMoEAdapter(torch.nn.Module):
             logger.info("Qwen fused MoE call uses original path: %s", reason)
         return reason is None
 
+    def run(self, attention: torch.Tensor, residual: torch.Tensor | None):
+        # Keep storage checks, routing policy and FlashInfer out of Dynamo and
+        # out of the captured pieces. The fake preserves symbolic token sizes.
+        return torch.ops.vllm.ascend_qwen_moe_eager(attention, residual, self.layer_name)
+
     def forward(self, attention: torch.Tensor, residual: torch.Tensor):
         # No exception fallback here: errors may be asynchronous after launch.
         return self.backend(
@@ -489,7 +525,13 @@ def initialize_qwen_moe_adapters(model, config) -> None:
             if routed is not None and hasattr(routed, "_qwen_moe_carriers"):
                 del routed._qwen_moe_carriers
             continue
+        layer_name = f"{name}._qwen_moe_boundary"
+        context = config.compilation_config.static_forward_context
+        if layer_name in context:
+            raise UnsupportedQwenMoE(f"duplicate boundary: {layer_name}")
+        adapter.layer_name = layer_name
         decoder._qwen_moe_adapter = adapter
+        context[layer_name] = decoder
         logger.info("Qwen fused MoE prepared for %s (top_k=%d)", name, adapter.top_k)
 
 
