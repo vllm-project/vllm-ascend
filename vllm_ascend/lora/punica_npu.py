@@ -408,18 +408,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             kwargs.get("add_inputs", True),
         )
 
-    def _can_use_narrow_expand(self, x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> bool:
-        # Expand permits width < rank, but the preceding shrink still needs H > rank.
-        rank = b.size(-1)
+    def _can_use_narrow_expand(self, x: torch.Tensor, y: torch.Tensor, lora_b: torch.Tensor) -> bool:
+        # All slices share a rank and dtype. Shrink still needs input width > rank.
         return (
             self._supports_narrow_expand
-            and rank in (8, 16, 32, 64)
-            and x.size(-1) > rank
-            and x.dtype == a.dtype == b.dtype
+            and x.size(-1) > lora_b.size(-1)
+            and x.dtype == lora_b.dtype
             and x.dtype in (torch.float16, torch.bfloat16)
             and x.stride(-1) == 1
-            and a.is_contiguous()
-            and b.is_contiguous()
+            and y.is_contiguous()
         )
 
     def _lora_linear_kernel(
@@ -640,7 +637,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
 
-        if width < r and not (y.is_contiguous() and self._can_use_narrow_expand(x, lora_a_stacked, lora_b_stacked)):
+        if width < r and not self._can_use_narrow_expand(x, y, lora_b_stacked):
             self._add_lora_logits_matmul(y[:, :width], x, lora_a_stacked, lora_b_stacked, scale, indices)
             return
 

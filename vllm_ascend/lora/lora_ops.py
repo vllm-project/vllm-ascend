@@ -500,16 +500,11 @@ def lora_linear(
         return
     packed = len(lora_a_stacked) == 1 or (packed_lora_a is not None and packed_lora_b is not None)
     use_kernel = not wrapper._single_lora_slot or not packed
-    if use_kernel and wrapper._single_lora_mask is not None and min(output_slices) < lora_b_stacked[0].size(-1):
-        # The direct path adds to y and uses the slice width as B's slot stride.
-        use_kernel = (
-            add_inputs
-            and y.is_contiguous()
-            and all(
-                y.dtype == b.dtype and b.size(-2) == size and wrapper._can_use_narrow_expand(x, a, b)
-                for a, b, size in zip(lora_a_stacked, lora_b_stacked, output_slices)
-            )
-        )
+    if use_kernel and wrapper._single_lora_mask is not None:
+        b = lora_b_stacked[0]
+        if min(output_slices) < b.size(-1):
+            # Direct linear adds to y in the weight dtype.
+            use_kernel = add_inputs and y.dtype == b.dtype and wrapper._can_use_narrow_expand(x, y, b)
     if use_kernel:
         wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
     else:
