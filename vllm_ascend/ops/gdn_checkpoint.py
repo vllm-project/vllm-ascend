@@ -2,6 +2,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Export selected GDN chunk-start recurrent states to prefix-cache pages."""
 
+from dataclasses import dataclass
+
 import torch
 from vllm.logger import logger
 
@@ -72,13 +74,57 @@ def ensure_gdn_checkpoint_workspace(layer, tensor):
         layer._ascend_checkpoint_workspace = tensor.new_empty(shape, dtype=torch.float32)
 
 
+@dataclass(frozen=True)
+class FlaCheckpointSelection:
+    chunk_count: int
+    indices: torch.Tensor
+    is_final: torch.Tensor | None
+
+
+def prepare_fla_checkpoint_selection(
+    query_lens: list[int],
+    offsets: list[int],
+    chunk_size: int,
+    device: torch.device,
+) -> FlaCheckpointSelection | None:
+    """Prepare row-local chunk positions once for all layers in this cache group."""
+    chunk_count = sum((length + chunk_size - 1) // chunk_size for length in query_lens)
+    if chunk_count == 0:
+        return None
+    indices, is_final = [], []
+    start_chunk = 0
+    for length, offset in zip(query_lens, offsets, strict=True):
+        indices.append(min(start_chunk + offset // chunk_size, chunk_count - 1))
+        is_final.append(offset == length)
+        start_chunk += (length + chunk_size - 1) // chunk_size
+    return FlaCheckpointSelection(
+        chunk_count,
+        torch.tensor(indices, dtype=torch.int32).to(device, non_blocking=True),
+        torch.tensor(is_final, dtype=torch.bool).to(device, non_blocking=True).view(-1, 1, 1, 1)
+        if any(is_final)
+        else None,
+    )
+
+
 def select_fla_checkpoint_states(
     chunk_states: torch.Tensor,
     final_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     offsets: torch.Tensor,
     chunk_size: int,
+    *,
+    selection: FlaCheckpointSelection | None = None,
 ) -> torch.Tensor:
+    if (
+        selection is not None
+        and selection.chunk_count == chunk_states.shape[1]
+        and selection.indices.numel() == final_state.shape[0]
+    ):
+        selected = chunk_states[0].index_select(0, selection.indices)
+        if selection.is_final is None:
+            return selected
+        return torch.where(selection.is_final, final_state, selected)
+
     # FLA emits the state before each chunk, concatenating chunks across
     # sequences. Empty sequences contribute no chunks. A checkpoint at the
     # end of a sequence uses its final state, not the next sequence's h.
@@ -110,8 +156,9 @@ def export_fla_checkpoint_states(layer, metadata, raw_qkv, chunk_states, final_s
     checkpoint = metadata.checkpoint
     cu_seqlens = metadata.prefill_query_start_loc
     chunk_size = 32 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32) else 64
+    selection = getattr(getattr(metadata, "non_spec_prefill_metadata", None), "fla_checkpoint_selection", None)
     states = select_fla_checkpoint_states(
-        chunk_states, final_state, cu_seqlens, checkpoint.checkpoint_offsets, chunk_size
+        chunk_states, final_state, cu_seqlens, checkpoint.checkpoint_offsets, chunk_size, selection=selection
     )
     _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens)
 
