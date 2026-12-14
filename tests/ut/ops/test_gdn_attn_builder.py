@@ -564,16 +564,18 @@ def test_zero_draft_static_decode_keeps_previous_accepted_state(builder_cls, ful
     assert metadata.spec_state_indices_tensor[1, 1] == 105
 
 
-def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
+@pytest.mark.parametrize("num_actual_reqs,expected_order", [(None, None), (2, True)])
+def test_mixed_prefill_sentinels_do_not_cancel_live_drafts(num_actual_reqs, expected_order):
     config = _make_vllm_config(num_speculative_tokens=3)
     spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
     builder = AscendGDNAttentionMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 8], [2, 8]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4)
-    metadata = builder.build(0, common, torch.tensor([2, 1]), torch.tensor([1, -1]))
+    metadata = builder.build(0, common, torch.tensor([2, 1]), torch.tensor([1, -1]), num_actual_reqs=num_actual_reqs)
     assert metadata.num_spec_decodes == 1
     assert metadata.num_prefills == 1
     assert metadata.num_accepted_tokens.tolist() == [2]
+    assert metadata.grouped_spec_first is expected_order
 
 
 @pytest.fixture(autouse=True)
