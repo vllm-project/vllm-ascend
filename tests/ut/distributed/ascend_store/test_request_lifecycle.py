@@ -337,7 +337,7 @@ def test_raw_sequence_lifecycle(
     # The hit-boundary assertions below exercise dense prefix retention.
     config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.num_gpu_blocks = plan.num_blocks
-    # Match the planner's role annotation so kv_both keeps the EAGLE safety drop.
+    # Match the planner's role annotation for local and external prefix reuse.
     plan.kv_transfer_config = config.kv_transfer_config
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     plan = make_resolved_cache_config(config, plan)
@@ -360,17 +360,13 @@ def test_raw_sequence_lifecycle(
         block_size=block_size,
         hash_block_size=hash_size,
     )
-    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens
+    # This backend is registered as lookahead-capable. Only MTP needs a proof token.
+    expected_lookahead = 1 if speculative_method == "mtp" else 0
+    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens == expected_lookahead
+    if pool.cache_coordinator is not None:
+        assert pool.cache_coordinator.num_hash_lookahead_tokens == expected_lookahead
     if vllm_version_is("0.34.0"):
-        assert config.num_hash_lookahead_tokens == 0
-        assert scheduler.use_eagle_block_drop == (speculative_method == "mtp")
-    else:
-        expected_lookahead = (
-            0 if speculative_method is None else config.speculative_config.speculator_config.num_hash_lookahead_tokens
-        )
-        assert config.num_hash_lookahead_tokens == expected_lookahead
-        if pool.cache_coordinator is not None:
-            assert pool.cache_coordinator.num_hash_lookahead_tokens == expected_lookahead
+        assert not scheduler.use_eagle_block_drop
     producer_tokens = list(range(512))
 
     def run_request(req_id, tokens, expected_hit, expected_local=0):
