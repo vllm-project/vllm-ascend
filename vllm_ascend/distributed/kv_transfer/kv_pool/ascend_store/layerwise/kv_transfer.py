@@ -903,18 +903,15 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
     def _handle_range_request(self, req_meta: LayerRangeReqMeta, shared: SharedBlockData) -> None:
         layer_id = req_meta.layer_id
-        if self._active_load_indices is None or layer_id == 0:
-            self._active_load_indices = set(range(len(req_meta.keys)))
-        assert self._active_load_indices is not None
-        # Read the abort flag once: this comprehension covers every key of the
-        # layer, so an is_set() per key is pure overhead in the receive thread.
+        if layer_id == 0:
+            self._active_load_indices = None
+
         active_indices: range | list[int]
         if self._load_abort_event.is_set():
             active_indices = []
             active_keys = []
-        elif len(self._active_load_indices) == len(req_meta.keys):
-            # The shared row ordering is fixed for the group in this step.
-            # Keep all rows together until a failed read removes an index.
+        elif self._active_load_indices is None:
+            # None selects all shared rows. An empty set means every row failed.
             active_indices = range(len(req_meta.keys))
             active_keys = req_meta.keys
             active_buffers = req_meta.all_buffers
@@ -942,6 +939,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             failed_indices = [index for index, result in zip(active_indices, results, strict=True) if result < 0]
             if failed_indices:
                 self._mark_invalid_range_indices(req_meta, failed_indices)
+                if self._active_load_indices is None:
+                    self._active_load_indices = set(active_indices)
                 self._active_load_indices.difference_update(failed_indices)
 
         if layer_id == self.final_layer_id:
