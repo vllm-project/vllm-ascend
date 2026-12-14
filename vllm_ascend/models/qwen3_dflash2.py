@@ -152,7 +152,15 @@ def _score_edges(
     anchor_token_ids: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
-    successors = successor_table[candidate_ids]
+    # Candidate IDs are global vocabulary IDs from topk. Use a row gather
+    # instead of general advanced indexing on both codebooks.
+    successors = torch.index_select(successor_table, 0, candidate_ids.reshape(-1)).view(
+        *candidate_ids.shape, successor_table.shape[-1]
+    )
+    # Preserve Python-style negative indexing if an anchor is padding.
+    anchor_token_ids = torch.where(
+        anchor_token_ids < 0, anchor_token_ids + predecessor_table.shape[0], anchor_token_ids
+    )
     predecessor_ids = torch.cat(
         (
             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
@@ -160,7 +168,9 @@ def _score_edges(
         ),
         dim=1,
     )
-    predecessors = predecessor_table[predecessor_ids]
+    predecessors = torch.index_select(predecessor_table, 0, predecessor_ids.reshape(-1)).view(
+        *predecessor_ids.shape, predecessor_table.shape[-1]
+    )
     return unary_logits[:, :, None] + torch.einsum("blpr,blcr->blpc", predecessors * hidden[:, :, None], successors)
 
 
