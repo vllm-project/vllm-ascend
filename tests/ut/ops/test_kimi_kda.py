@@ -62,6 +62,21 @@ class _RecordingLinear(nn.Module):
         return self.output, None
 
 
+@pytest.mark.parametrize("backend", ["triton", "flashkda", "flashinfer"])
+def test_ascend_kda_does_not_advertise_internal_prefill_checkpoints(backend):
+    from vllm.model_executor.layers.mamba.abstract import get_kv_cache_checkpoint_alignment
+
+    attention = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
+    nn.Module.__init__(attention)
+    attention.kda_prefill_backend = backend
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        compilation_config=SimpleNamespace(static_forward_context={"kda": attention}),
+    )
+    assert attention.get_cache_checkpoint_alignment() is None
+    assert get_kv_cache_checkpoint_alignment(config) is None
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_kda_backend_selection_is_bound_to_layer_not_ambient_config(enabled):
     from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
