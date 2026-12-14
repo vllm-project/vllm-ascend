@@ -164,12 +164,17 @@ def test_prepare_inputs_uses_pcp_global_coordinates(monkeypatch):
     torch.testing.assert_close(kwargs["block_table"], pcp_context.global_block_tables[0])
 
 
-def test_prepare_inputs_dummy_runs_route_too(monkeypatch):
+@pytest.mark.parametrize("is_dummy,kvpp_is_dummy_run", [(False, True), (True, False)])
+def test_prepare_inputs_dummy_runs_route_too(monkeypatch, is_dummy, kvpp_is_dummy_run):
     """Idle DP ranks must join the engram routing collective or busy ranks hang."""
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda self, batch, reqs: {})
     model = _v41_model()
-    state = _state(model, kvpp_is_dummy_run=True)
+    state = _state(model, kvpp_is_dummy_run=kvpp_is_dummy_run)
+    state.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["model.layers.0.attn"])])
+    state.block_tables = (torch.tensor([[5, 6], [7, 8]]),)
+    state.slot_mappings = torch.arange(8).reshape(1, 8)
     batch = _batch(num_tokens=8)
+    batch.is_dummy = is_dummy
 
     result = state.prepare_inputs(batch, req_states=None)
 
@@ -274,6 +279,7 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
 
     manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
     manager.update_stream = Mock()
+    manager.recovery_replayed_graphs = None
     metadata = Mock()
     manager.model_runner = SimpleNamespace(
         dp_size=2,
@@ -306,3 +312,28 @@ def test_full_replay_refreshes_engram_inside_dp_context(monkeypatch, updatable, 
     assert calls == (["lookup"] if failure == "lookup" else ["lookup", "replay"])
     metadata.finish_replay.assert_called_once_with()
     assert not is_forward_context_available()
+
+
+def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.update_stream = Mock()
+    manager.recovery_replayed_graphs = None
+    prepare_engram = Mock()
+    manager.model_runner = SimpleNamespace(
+        dp_size=8,
+        attn_groups=[],
+        model_state=SimpleNamespace(
+            attn_metadata={}, prepare_engram=prepare_engram, has_pending_engram=False, device_metadata=Mock()
+        ),
+    )
+    manager.vllm_config = SimpleNamespace()
+    monkeypatch.setattr(graph_mod, "set_current_vllm_config", lambda *args: nullcontext())
+    monkeypatch.setattr(graph_mod, "_get_graph_update_backend", lambda *args: object())
+    monkeypatch.setattr(graph_mod, "use_updatable_graph", lambda *args: True)
+    monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
+    manager._updatable_graph_replay = Mock()
+    manager.run_fullgraph(SimpleNamespace(num_tokens=32, cg_mode=CUDAGraphMode.FULL))
+    prepare_engram.assert_not_called()
+    manager._updatable_graph_replay.assert_called_once()

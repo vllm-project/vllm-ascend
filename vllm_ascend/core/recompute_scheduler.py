@@ -137,14 +137,7 @@ class RecomputeScheduler(Scheduler):
             # Mirror the config gate: only a real split (size > 1) forbids the return to P.
             ftpc = get_ascend_config().finegrained_tp_config
             if ftpc.requires_graph(self.vllm_config):
-                logger.error(
-                    "KV offload failed with fine-grained TP enabled; aborting the request instead "
-                    "of returning it to P for recomputation: request_id=%s, "
-                    "num_computed_tokens=%d",
-                    request.request_id,
-                    request.num_computed_tokens,
-                )
-                self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+                self._abort_request_for_fine_grained_tp(request)
                 return False
             if not offload_raised:
                 logger.warning(
@@ -163,6 +156,24 @@ class RecomputeScheduler(Scheduler):
             drop_stale_output=drop_stale_output,
         )
         return True
+
+    def _abort_request_for_fine_grained_tp(self, request: Request) -> None:
+        """Abort a request that cannot be preempted while fine-grained TP is on.
+
+        Fine-grained TP forbids the return to P for recomputation, so the
+        request is aborted instead of being preempted. The abort is a
+        preemption outcome of its own: the request never reaches
+        ``Scheduler._preempt_request``, so the framework counter does not see
+        it.
+        """
+        logger.error(
+            "KV offload failed with fine-grained TP enabled; aborting the request instead "
+            "of returning it to P for recomputation: request_id=%s, "
+            "num_computed_tokens=%d",
+            request.request_id,
+            request.num_computed_tokens,
+        )
+        self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
 
     def _finish_recomputed_request(self, request: Request) -> None:
         self._recomputed_reqs.append(

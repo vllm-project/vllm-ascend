@@ -16,10 +16,7 @@ from vllm_ascend.compilation.acl_graph import (
     weak_ref_workspaces,
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -57,8 +54,10 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv_cache = static_forward_context[layer_name].kv_cache
-                if cache_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
+                layer_obj = static_forward_context[layer_name]
+                kv_cache = layer_obj.kv_cache
+                layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
+                if layer_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
                 layer_caches[layer_name] = kv_cache
         component_count = 1
@@ -125,6 +124,8 @@ class C8VScaleCacheEntry:
     value_scale_cache: torch.Tensor
     kernel_blocks_per_page: int
     value_scale_cpu: torch.Tensor
+    refresh_scale: Callable[[bool], None] | None = None
+    refill_on_reuse: bool = True
 
 
 class C8KVBlockZeroer:
@@ -246,11 +247,7 @@ def torch_npu_graph_wrapper(*args, **kwargs):
         with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
         if enable_super_kernel and graph is not None:
-            graph.super_kernel_optimize(
-                optimize_options={
-                    "dcci_after_kernel_end": [".*"],
-                },
-            )
+            graph.super_kernel_optimize()
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:
         weak_ref_workspaces(get_graph_params())
@@ -272,24 +269,3 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
                 if isinstance(builder, AscendDSAV41PCPMetadataBuilder):
                     pcp_builders.append(builder)
     AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
-
-
-def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Assign live ring pages to dummy requests for V4.1 graph runs."""
-    if ring_state_update_skipped():
-        return
-    for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-        if not is_circular_kv_cache_spec(get_group_layout(group)):
-            continue
-        if num_reqs >= runner.kv_cache_config.num_blocks:
-            raise ValueError("Insufficient ring pages for dummy graph requests")
-        forward_context = runner.compilation_config.static_forward_context
-        block_table = runner.block_tables.input_block_tables[gid]
-        block_table[:num_reqs, 0] = torch.arange(
-            1,
-            num_reqs + 1,
-            dtype=block_table.dtype,
-            device=block_table.device,
-        )
-        for name in group.layer_names:
-            forward_context[name].kv_cache[0][1 : num_reqs + 1].zero_()

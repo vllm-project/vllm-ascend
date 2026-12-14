@@ -1,0 +1,6 @@
+pr: 25717
+entries:
+  - category: bugfix
+    text: Fixed layerwise KV transfer for MiniMax-M3 models so KV pool writes commit properly, pooled prefixes hit across PP stages, and newly computed suffix blocks are saved after partial prefix hits in synchronous layerwise mode.
+    model: MiniMax-M3
+    hardware: [A3, A5]

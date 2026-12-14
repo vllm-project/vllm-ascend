@@ -9,15 +9,16 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
 import vllm.envs as envs
+from packaging.version import InvalidVersion, Version
 from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_dcp_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.utils import get_pp_indices
 from vllm.logger import logger
 from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
@@ -34,6 +35,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -91,15 +93,25 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
     ChunkedTokenDatabase,
 )
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
 from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
+
+
+def _get_hdk_version() -> Version | None:
+    # The torch_npu DRIVER query can return an empty string on older drivers.
+    try:
+        with open("/usr/local/Ascend/driver/version.info", encoding="utf-8", errors="replace") as driver:
+            for line in driver:
+                key, _, value = line.partition("=")
+                if key.strip() == "Version":
+                    return Version(value.strip())
+    except (OSError, InvalidVersion):
+        pass
+    logger.warning("Cannot determine HDK version from driver/version.info. Keeping existing KV pool behavior.")
+    return None
 
 
 class BaseKVPoolWorker(ABC):
@@ -192,24 +204,14 @@ class BaseKVPoolWorker(ABC):
         self.pcp_size = get_pcp_group().world_size
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.kvpp_rank = self.pcp_rank * self.tp_size + self.tp_rank
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        dcp_group = get_dcp_group()
+        self.dcp_size = dcp_group.world_size
+        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
         self.model_name = model_config.model.split("/")[-1]
 
         self.pp_layer_offset = 0
         self.pp_layer_end = None
         self.total_layers = None
-        if self.pp_size > 1 and self.pcp_size > 1:
-            # vLLM 0.33.0 derives the PP stage without the PCP rank dimension.
-            # Fixed upstream: https://github.com/vllm-project/vllm/pull/65539
-            # TODO: Remove once vLLM 0.33.0 support is dropped and PP/PCP
-            # layer-range regression tests pass with the v0.34.0 baseline.
-            self.total_layers = model_config.get_total_num_hidden_layers()
-            start, end = get_pp_indices(self.total_layers, self.pp_rank, self.pp_size)
-            self.pp_layer_offset, self.pp_layer_end = start, end
-            self.num_layers = end - start
-            return
-
         try:
             start, end = model_config.get_layers_start_end_indices(parallel_config)
             self.total_layers = model_config.get_total_num_hidden_layers()
@@ -448,22 +450,23 @@ class BaseKVPoolWorker(ABC):
         real_backend = getattr(backend_module, backend_name)
 
         backend_kwargs = {}
-        # lazy_init is requested for compressed models and for sparse-indexer
-        # models that run the packed C8 cache path. The v0.26 trigger was
-        # fabric memory with c8_enable_reshape_optim; on main the packed path
-        # is the dtype-derived native default (sparse + fp8/int8), so the gate
-        # tracks that condition instead of the removed knob. Each backend owns
-        # the hardware/protocol checks that decide whether it can honor the
-        # request (Mooncake honors it under fabric memory, Memcache under
-        # device_sdma).
-        cache_dtype = self.vllm_config.cache_config.cache_dtype
-        packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
-        # Qwen3.8-Flash-Next also needs deferred setup without compress_ratios,
-        # including cache dtypes outside the packed C8 path.
-        architectures = getattr(self.hf_config, "architectures", None) or []
-        backend_kwargs["lazy_init"] = (
-            self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
-        )
+        # Backends still decide whether their transport supports lazy initialization.
+        is_a5 = is_950()
+        hdk_version = None if is_a5 else _get_hdk_version()
+        if is_a5 or (hdk_version is not None and hdk_version >= Version("26.1.0")):
+            backend_kwargs["lazy_init"] = False
+        else:
+            if hdk_version is not None:
+                assert self.kv_role != "kv_consumer", (
+                    "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
+                    "Remove AscendStoreConnector from the decode node or upgrade HDK."
+                )
+            cache_dtype = self.vllm_config.cache_config.cache_dtype
+            packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
+            architectures = getattr(self.hf_config, "architectures", None) or []
+            backend_kwargs["lazy_init"] = (
+                self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
+            )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
         backend_kwargs["extra_config"] = extra_config
@@ -953,6 +956,7 @@ class BaseKVPoolWorker(ABC):
             else [BufferDescriptor(address=start, size_bytes=end - start) for start, end in registered_regions.values()]
         )
         self.m_store.register_buffer(buffers)
+        self._registered_buffers = buffers
         self._start_kv_transfer_threads()
 
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
@@ -1308,7 +1312,16 @@ class BaseKVPoolWorker(ABC):
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+            # the process-wide roles and this worker sees the AscendStore child role.
+            hit = coordinator.find_partial_hit_tokens(
+                hashes,
+                token_len,
+                pool,
+                hbm_hit_tokens=hbm_hit_tokens,
+                apply_eagle=self.kv_role != "kv_producer",
+            )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
@@ -2036,7 +2049,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             len(missing_keys),
             missing_keys[:3],
         )
-        put_result = self.m_store.put(missing_keys, missing_addrs, missing_sizes)
+        put_result = self.m_store.put(
+            missing_keys, missing_addrs, missing_sizes, [req_meta.affinity_session_id] * len(missing_keys)
+        )
         if isinstance(put_result, list):
             if len(put_result) != len(missing_keys):
                 logger.error(

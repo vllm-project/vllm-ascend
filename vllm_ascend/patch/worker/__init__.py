@@ -20,12 +20,9 @@ from vllm.triton_utils import HAS_TRITON
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-# patch_ascend_ops rebinds causal_conv1d to the AscendC wrappers; the NPU
-# Triton kernel overrides are installed through the official vLLM Triton
-# kernel dispatcher by vllm_ascend/triton_kernel_overrides.py, registered
-# by the platform hook. patch_triton shrank to the one swap the dispatcher
-# cannot express: the triton.next_power_of_2 host-helper shim, consumed
-# at kernel-compile time.
+# The platform hook registers NPU Triton overrides with the vLLM dispatcher
+# through vllm_ascend/triton_kernel_overrides.py. patch_triton supplies the
+# triton.next_power_of_2 host helper used at kernel compile time.
 if HAS_TRITON:
     import vllm_ascend.patch.worker.patch_ascend_ops  # noqa
     import vllm_ascend.patch.worker.patch_triton  # noqa
@@ -49,7 +46,6 @@ else:
 # the MRv1-only vllm_ascend.sample package, so there is no rejection sampler
 # left to rebind on Ascend.
 
-import vllm_ascend.patch.worker.patch_kimi_k25  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
 
 import vllm_ascend.patch.worker.patch_fused_moe  # noqa
@@ -65,19 +61,6 @@ import vllm_ascend.patch.worker.patch_model_runner  # noqa
 import vllm_ascend.patch.worker.patch_eagle_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
-
-# 310P: draft FULL must use AutoRegressiveAclGraphManager310 (no FIA graph_task).
-# patch_eagle_speculator above installs the 910 manager; re-override here.
-if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as _shared_ar_spec
-    from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as _ar_spec
-
-    from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
-        AutoRegressiveAclGraphManager310,
-    )
-
-    _ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
-    _shared_ar_spec.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager310
 
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
