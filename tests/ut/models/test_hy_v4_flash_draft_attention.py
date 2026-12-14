@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from vllm_ascend.models.hy_v4_flash import attention_utils
 from vllm_ascend.models.hy_v4_flash.dfly_attention import dequantize_c8_rows
 from vllm_ascend.utils import vllm_version_is
 
@@ -74,9 +75,6 @@ def test_draft_attention_substitutes_causal_query_rows():
 
 
 def test_draft_c8_codec_uses_shared_packer_without_changing_bytes(monkeypatch):
-    layer = DFlyAttention.__new__(DFlyAttention)
-    torch.nn.Module.__init__(layer)
-    layer.use_fp8_cache = True
     payload = (
         torch.stack((torch.arange(512).remainder(8), -torch.arange(512).remainder(4)))
         .to(torch.float8_e4m3fn)
@@ -84,8 +82,8 @@ def test_draft_c8_codec_uses_shared_packer_without_changing_bytes(monkeypatch):
     )
     scales = torch.tensor([[1.0, 2.0, 4.0, 8.0], [0.5, 1.0, 2.0, 4.0]]).unsqueeze(1)
     rope = torch.stack((torch.arange(64), -torch.arange(64) - 1)).bfloat16()
-    monkeypatch.setattr(layer, "_quantize_c8", lambda latent: (payload, scales))
-    packed = layer._pack_kv(torch.empty(2, 512), rope)
+    monkeypatch.setattr(attention_utils, "quantize_hy4_c8", lambda latent: (payload, scales))
+    packed = attention_utils.pack_hy4_kv(torch.empty(2, 512), rope, use_fp8_cache=True)
     assert packed.dtype == torch.uint8 and packed.shape == (2, 656)
     restored = dequantize_c8_rows(packed)
     expected = payload.float().reshape(2, 4, 128) * scales.reshape(2, 4, 1)
