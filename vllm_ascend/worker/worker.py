@@ -910,6 +910,8 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
+        from vllm_ascend.core.kv_cache_config_builder import MiniMaxM3DraftGroup
+
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
@@ -927,7 +929,7 @@ class NPUWorker(GPUWorker):
             if not configs:
                 return available_memory
             kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
-        if not kv_cache_groups:
+        if not kv_cache_groups or isinstance(kv_cache_groups[-1], MiniMaxM3DraftGroup):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the

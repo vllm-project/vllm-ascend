@@ -13,6 +13,7 @@ from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 
+import torch
 from vllm.config import VllmConfig
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
@@ -32,15 +33,22 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     legacy_group_view,
 )
-from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
+    AscendSFAIndexerCacheSpec,
+    may_override_num_blocks,
+)
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     get_cache_reuse_policy,
     get_layerwise_offload_config,
@@ -120,6 +128,72 @@ def _is_hisparse_enabled(vllm_config: VllmConfig) -> bool:
     return getattr(attention, "hisparse_config", None) is not None
 
 
+@dataclass(kw_only=True)
+class MiniMaxM3DraftGroup(KVCacheGroupSpec):
+    # Separate block tables draw exclusive IDs from one pool of BF16 pages.
+    backing_layers: dict[str, str]
+
+
+def _minimax_m3_dspark_groups(config: VllmConfig, specs: dict[str, KVCacheSpec]) -> list[KVCacheGroupSpec] | None:
+    """Keep the DSpark sliding window local to an indexer-CP decode worker."""
+    if {type(s) for s in specs.values()} != {
+        FullAttentionSpec,
+        AscendMiniMaxM3Int8CacheSpec,
+        AscendSFAIndexerCacheSpec,
+        SlidingWindowSpec,
+    }:
+        return None
+    if (
+        config.kv_transfer_config is not None
+        or config.speculative_config is None
+        or config.speculative_config.method != "dspark"
+        or config.scheduler_config.disable_hybrid_kv_cache_manager
+        or _is_hisparse_enabled(config)
+        or config.parallel_config.pipeline_parallel_size != 1
+        or KVPPConfig.from_vllm_config(config).size != 1
+        or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+    ):
+        return None
+
+    indexers = [s for s in specs.values() if isinstance(s, AscendSFAIndexerCacheSpec)]
+    span = indexers[0].block_size
+    if any(s.indexer_cp_size <= 1 or s.block_size != span for s in indexers) or any(
+        span % s.block_size for s in specs.values()
+    ):
+        return None
+
+    # The indexer spans one logical block across ranks but stores only its local rows.
+    aligned = {
+        name: replace(s, tokens_per_state=s.indexer_cp_size)
+        if isinstance(s, AscendSFAIndexerCacheSpec)
+        else replace(s, block_size=span, page_size_padded=None)
+        for name, s in specs.items()
+    }
+    owners = {name: s for name, s in aligned.items() if type(s) is FullAttentionSpec}
+    windows = {name: s for name, s in aligned.items() if isinstance(s, SlidingWindowSpec)}
+    full, draft = next(iter(owners.values())), next(iter(windows.values()))
+    if (
+        len(owners) < len(windows)
+        or any(s != full or s.is_draft for s in owners.values())
+        or any(s != draft or not s.is_draft for s in windows.values())
+        or not (full.dtype == draft.dtype == torch.bfloat16)
+        or full.num_kv_heads != draft.num_kv_heads
+        or not (full.head_size == full.head_size_v == draft.head_size == draft.head_size_v)
+        or full.page_size_bytes != draft.page_size_bytes
+    ):
+        return None
+
+    # Put the BF16 owners first so Core describes their contiguous region first.
+    target = owners | {name: s for name, s in aligned.items() if name not in windows}
+    target_spec = UniformTypeKVCacheSpecs.from_specs(target)
+    if target_spec is None:
+        return None
+    return [
+        KVCacheGroupSpec(list(target), target_spec),
+        MiniMaxM3DraftGroup(list(windows), draft, backing_layers=dict(zip(windows, owners, strict=False))),
+    ]
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -153,6 +227,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
+        if (groups := _minimax_m3_dspark_groups(vllm_config, kv_cache_spec)) is not None:
+            return groups
         hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, kv_cache_spec)
         if hisparse_groups is not None:
             groups = hisparse_groups
@@ -247,6 +323,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
             is_release = vllm_version_is("0.34.0")
+            if kv_cache_groups and isinstance(kv_cache_groups[-1], MiniMaxM3DraftGroup):
+                # Core cannot mix page sizes across groups in a layer-compact layout.
+                target, draft = kv_cache_groups
+                config = super().get_kv_cache_config_from_groups(vllm_config, [target], num_blocks)
+                config.kv_cache_groups = kv_cache_groups
+                config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
+                return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if hisparse_enabled or (
                 is_release and self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None
             ):

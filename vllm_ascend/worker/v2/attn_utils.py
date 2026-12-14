@@ -1047,6 +1047,8 @@ def _allocate_kv_cache(
     Returns:
         Raw cache tensors or K/V tensor pairs, indexed by layer name.
     """
+    from vllm_ascend.core.kv_cache_config_builder import MiniMaxM3DraftGroup
+
     vllm_config = get_current_vllm_config()
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         caches = allocate_kvpp_cache(vllm_config, kv_cache_config, device)
@@ -1148,9 +1150,12 @@ def _allocate_kv_cache(
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
+    aliases = next(
+        (g.backing_layers for g in kv_cache_config.kv_cache_groups if isinstance(g, MiniMaxM3DraftGroup)), {}
+    )
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
-        if not shared_names:
+        if not shared_names or shared_names[0] in aliases:
             continue
 
         if any(isinstance(layer_kv_cache_spec[name], AscendIndexerKPoolTailSpec) for name in shared_names):
@@ -1377,6 +1382,8 @@ def _allocate_kv_cache(
                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
 
+    for name, owner in aliases.items():
+        kv_cache_raw_tensors[name] = kv_cache_raw_tensors[owner]
     layer_names = {layer_name for group in kv_cache_config.kv_cache_groups for layer_name in group.layer_names}
     assert layer_names == (kv_cache_raw_tensors.keys() | shared_layers.keys()), (
         "Some layers are not correctly initialized"
@@ -1794,7 +1801,12 @@ def _reshape_kv_cache_v2(
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
-        if isinstance(group_spec, AttentionSpec) and group_spec.num_states != group_spec.block_size:
+        if (
+            isinstance(group_spec, AttentionSpec)
+            and group_spec.num_states != group_spec.block_size
+            # The SFA branch splits the local CP span into backend pages below.
+            and not (isinstance(group_spec, AscendSFAIndexerCacheSpec) and group_spec.indexer_cp_size > 1)
+        ):
             kernel_block_size = (
                 group_spec.get_num_kernel_states(selected_kernel_block_size)
                 if getattr(group_spec, "indexes_kv_by_block_stride", False)
