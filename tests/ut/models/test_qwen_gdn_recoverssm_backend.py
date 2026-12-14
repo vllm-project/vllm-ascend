@@ -37,11 +37,15 @@ def _config(tp=8):
     )
 
 
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A5, AscendDeviceType.A2])
-def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
+@pytest.mark.parametrize(
+    "device_type,has_tilelang",
+    [(AscendDeviceType.A5, True), (AscendDeviceType.A5, False), (AscendDeviceType.A2, True)],
+)
+def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(provider, "HAS_TILELANG", has_tilelang)
     cfg = _config()
     conv = torch.empty(4, 6, 1536, dtype=torch.bfloat16)
     checkpoint = torch.empty(4, 8, 128, 128, dtype=torch.bfloat16)
@@ -75,7 +79,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
     gates = torch.empty(4, 8, dtype=torch.bfloat16)
     indices, offsets, accepted = (torch.tensor(values, dtype=torch.int32) for values in ([1], [0, 4], [2]))
-    selected = tilelang if device_type == AscendDeviceType.A5 else triton
+    selected = tilelang if device_type == AscendDeviceType.A5 and has_tilelang else triton
     tilelang.can_use_chunked_verify.return_value = True
     tilelang.verify.return_value = triton.verify.return_value = out
     verify = partial(
@@ -100,7 +104,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
     context = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=16)
     mapping = torch.tensor([0], dtype=torch.int32)
     context.commit(accepted, indices, offsets, request_indices=mapping, commit_conv=False)
-    if device_type == AscendDeviceType.A5:
+    if selected is tilelang:
         # With CPU tensors, leave both defaults to the operator contract.
         resolve.assert_called_once()
         options = resolve.call_args.args[0]
@@ -147,18 +151,13 @@ def test_short_windows_use_tilelang_for_bf16(monkeypatch):
     config.model_config.architecture = "Qwen3NextForCausalLM"
     config.model_config.hf_text_config.model_type = "qwen3_next"
     assert not provider.uses_tilelang_gdn_recovery(config)
-
-
-def test_a5_missing_runtime_is_not_silently_ignored(monkeypatch):
     monkeypatch.setattr(provider, "HAS_TILELANG", False)
-    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    assert not provider._use_tilelang(2) and not provider._use_tilelang(3)
-    assert provider._use_tilelang(4)
-    with pytest.raises(ImportError, match="A5 RecoverSSM"):
-        provider.resolve_tilelang_ops({})
+    for window in (2, 3):
+        assert provider._resolve_ops(state, 2, window) is None
 
 
 def test_checkpoint_contract_and_invalid_geometry(monkeypatch):
+    monkeypatch.setattr(provider, "HAS_TILELANG", True)
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     with pytest.raises(ValueError, match="TP must divide"):
         provider.register_gdn_warmup(_config(tp=3), 1024, [], (), 4, 3, None)

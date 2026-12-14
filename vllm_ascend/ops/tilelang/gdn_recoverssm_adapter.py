@@ -30,13 +30,13 @@ NULL_BLOCK_ID = 0  # vLLM Mamba reserves block zero as the padding/null page.
 _VECTORS_PER_CUBE = 2
 
 
-# W2/W3 are optional accelerations. Preserve the existing W4 runtime requirement.
+# Each window includes the current token and the MTP drafts.
 _SHORT_WINDOWS = (2, 3)
-_MTP3_WINDOW = 4
+_TILELANG_WINDOWS = (*_SHORT_WINDOWS, 4)
 
 
 def _use_tilelang(window: int) -> bool:
-    if window != _MTP3_WINDOW and not (window in _SHORT_WINDOWS and HAS_TILELANG):
+    if not HAS_TILELANG or window not in _TILELANG_WINDOWS:
         return False
     return get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG)
 
@@ -82,7 +82,7 @@ def _resolve_device_core_limits(device: torch.device) -> tuple[int, int] | None:
 
 def resolve_tilelang_ops(options: dict[str, Any], *, device_index: int = 0):
     if not HAS_TILELANG:
-        raise ImportError("A5 RecoverSSM requires upstream TileLang with the Ascend backend")
+        raise ImportError("The TileLang GDN backend requires TileLang with Ascend support")
     tilelang = import_module("vllm_ascend.ops.tilelang.gdn_recoverssm")
     return tilelang.resolve_tilelang_ops(tilelang.GDNRecoverSSMContract(**options), device_index=device_index)
 
