@@ -4,10 +4,11 @@
 
 import ctypes
 import threading
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -41,14 +42,224 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
-WriteAddresses = tuple[list[int], list[int], list[int]]
+
+class _BlockRegion(NamedTuple):
+    base_addr: int
+    block_stride_bytes: int
+
+    def block_addr(self, block_id: int | np.uint64) -> int:
+        return self.base_addr + int(block_id) * self.block_stride_bytes
+
+    def block_addrs(self, block_ids: npt.NDArray[np.uint64]) -> npt.NDArray[np.uint64]:
+        return np.uint64(self.base_addr) + block_ids * np.uint64(self.block_stride_bytes)
+
+
+class _MLAComponent(NamedTuple):
+    region: _BlockRegion  # P-side component base address and block stride.
+    bytes_per_token: int  # Component size per token on both P and D.
+    host_row_offset_bytes: int  # Byte offset within a D-side Host Source row.
+
+
+class _MLAComponentLayout(Enum):
+    # Each token's NoPE and RoPE are adjacent.
+    # (base addr)      [NoPE0, RoPE0, NoPE1, RoPE1, NoPE2, RoPE2, ...]
+    TOKEN_FUSED = auto()
+
+    # (NoPE base addr) [NoPE0, NoPE1, NoPE2, ...]
+    # (RoPE base addr) [RoPE0, RoPE1, RoPE2, ...]
+    COMPONENT_MAJOR = auto()
+
+
+def _mla_component_layout(components: Sequence[_MLAComponent]) -> _MLAComponentLayout:
+    match len(components):
+        case 1:
+            return _MLAComponentLayout.TOKEN_FUSED
+        case 2:
+            return _MLAComponentLayout.COMPONENT_MAJOR
+        case _:
+            raise ValueError("HiSparse MLA requires one or two components")
+
+
+@dataclass(slots=True)
+class _WriteAddresses:
+    """Accumulate the source address, destination address and byte count of each Push write."""
+
+    src_addrs: list[int] = field(default_factory=list, init=False)
+    dst_addrs: list[int] = field(default_factory=list, init=False)
+    lengths: list[int] = field(default_factory=list, init=False)
+
+    def _append_or_merge_into_last(self, src_addr: int, dst_addr: int, length: int, min_merge_index: int) -> None:
+        if len(self.lengths) > min_merge_index:  # Only merge writes within the same request and region.
+            previous_src = self.src_addrs[-1]
+            previous_dst = self.dst_addrs[-1]
+            previous_length = self.lengths[-1]
+            # previous + current
+            if previous_src + previous_length == src_addr and previous_dst + previous_length == dst_addr:
+                self.lengths[-1] += length
+                return
+            # current + previous
+            if src_addr + length == previous_src and dst_addr + length == previous_dst:
+                self.src_addrs[-1], self.dst_addrs[-1] = src_addr, dst_addr
+                self.lengths[-1] += length
+                return
+
+        self.src_addrs.append(src_addr)
+        self.dst_addrs.append(dst_addr)
+        self.lengths.append(length)
+
+    def append_page_writes(
+        self,
+        req: LayerTransferRequest,
+        kernel_block_size: int,
+        source: _BlockRegion,
+        destination: _BlockRegion,
+        component_bytes_per_token: Sequence[int],
+    ) -> None:
+        """Append page writes for token-fused MLA or the Indexer.
+
+        For token-fused MLA, ``component_bytes_per_token`` is ``(row_bytes,)``.
+
+        Indexer's possible ``component_bytes_per_token``:
+        - ``(key_bytes_per_token,)`` for Key only.
+        - ``(scale_bytes_per_token,)`` for Scale only.
+        - ``(key_bytes_per_token, scale_bytes_per_token)`` for packed Key/Scale.
+        """
+        min_merge_index = len(self.lengths)
+
+        def append_page(index: int, start_row: int, stop_row: int) -> None:
+            src_block_addr: int = source.block_addr(int(req.local_block_ids[index]))
+            dst_block_addr: int = destination.block_addr(int(req.remote_block_ids[index]))
+            if start_row == 0 and stop_row == kernel_block_size:
+                page_bytes = kernel_block_size * sum(component_bytes_per_token)
+                self._append_or_merge_into_last(src_block_addr, dst_block_addr, page_bytes, min_merge_index)
+                return
+
+            component_offset_bytes = 0
+            for bytes_per_token in component_bytes_per_token:
+                offset_bytes = component_offset_bytes + start_row * bytes_per_token
+                self._append_or_merge_into_last(
+                    src_block_addr + offset_bytes,
+                    dst_block_addr + offset_bytes,
+                    (stop_row - start_row) * bytes_per_token,
+                    min_merge_index,
+                )
+                component_offset_bytes += kernel_block_size * bytes_per_token
+
+        def append_vectorized_pages(first_page_index: int, page_stop_index: int) -> None:
+            """Vectorize multiple full pages and coalesce contiguous pages."""
+            local_block_ids, remote_block_ids = req.local_block_ids, req.remote_block_ids
+            if first_page_index or page_stop_index < len(local_block_ids):
+                local_block_ids = local_block_ids[first_page_index:page_stop_index]
+                remote_block_ids = remote_block_ids[first_page_index:page_stop_index]
+            page_bytes = kernel_block_size * sum(component_bytes_per_token)
+            if source.block_stride_bytes == destination.block_stride_bytes == page_bytes:
+                local_start_block_ids, remote_start_block_ids, counts = _contiguous_page_ranges(
+                    local_block_ids, remote_block_ids
+                )
+                sizes = counts * page_bytes
+            else:
+                local_start_block_ids, remote_start_block_ids = local_block_ids, remote_block_ids
+                sizes = np.full(len(local_block_ids), page_bytes, dtype=np.int64)
+
+            src_block_addrs: npt.NDArray[np.uint64] = source.block_addrs(local_start_block_ids)
+            dst_block_addrs: npt.NDArray[np.uint64] = destination.block_addrs(remote_start_block_ids)
+            # Only the first range can merge with the preceding write.
+            self._append_or_merge_into_last(
+                int(src_block_addrs[0]), int(dst_block_addrs[0]), int(sizes[0]), min_merge_index
+            )
+            if len(sizes) > 1:
+                self.src_addrs.extend(src_block_addrs[1:].tolist())
+                self.dst_addrs.extend(dst_block_addrs[1:].tolist())
+                self.lengths.extend(sizes[1:].tolist())
+
+        _append_push_pages(req, kernel_block_size, append_page, append_vectorized_pages)
+
+    def append_component_major_mla_page_writes(
+        self,
+        req: LayerTransferRequest,
+        kernel_block_size: int,
+        components: Sequence[_MLAComponent],
+        row_bytes: int,
+        host_region: _BlockRegion,
+    ) -> None:
+        """Write component-major NoPE and RoPE into token-fused Host Source rows."""
+        src_addrs, dst_addrs, lengths = self.src_addrs, self.dst_addrs, self.lengths
+
+        def append_page(index: int, start_row: int, stop_row: int) -> None:
+            local_block_id = int(req.local_block_ids[index])
+            host_page_addr: int = host_region.block_addr(int(req.remote_block_ids[index]))
+            for component in components:
+                src_block_addr = component.region.block_addr(local_block_id)
+                dst_component_addr = host_page_addr + component.host_row_offset_bytes
+                # Hoist attribute lookup out of the hot loop.
+                component_bytes_per_token = component.bytes_per_token
+                for row in range(start_row, stop_row):
+                    src_addrs.append(src_block_addr + row * component_bytes_per_token)
+                    dst_addrs.append(dst_component_addr + row * row_bytes)
+                    lengths.append(component_bytes_per_token)
+
+        def append_full_pages(first_page_index: int, page_stop_index: int) -> None:
+            for index in range(first_page_index, page_stop_index):
+                append_page(index, 0, kernel_block_size)
+
+        _append_push_pages(req, kernel_block_size, append_page, append_full_pages)
+
+
+def _append_push_pages(
+    req: LayerTransferRequest,
+    kernel_block_size: int,
+    append_page: Callable[[int, int, int], None],
+    append_full_pages: Callable[[int, int], None],
+) -> None:
+    """Write the first, full-middle, and last pages.
+
+    Example: ``kernel_block_size=4``, ``[1, 15)``
+    - the first partial page: ``[1, 4)``
+    - full-middle-pages: ``[4, 12)``
+    - the last partial page ``[12, 15)``
+    """
+    page_count = len(req.local_block_ids)
+    if page_count != len(req.remote_block_ids):
+        raise ValueError("HiSparse Push requires matching local and remote block counts")
+    if not page_count:
+        return
+
+    first_page_start_row = req.start_token % kernel_block_size
+    last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1
+    if page_count == 1:
+        append_page(0, first_page_start_row, last_page_stop_row)
+        return
+
+    first_full_page_index = 0
+    # 1. Append the partial first page.
+    if first_page_start_row:
+        append_page(0, first_page_start_row, kernel_block_size)
+        first_full_page_index = 1
+
+    has_partial_last_page = last_page_stop_row < kernel_block_size
+    # 2. Append the full pages.
+    full_page_stop_index = page_count - 1 if has_partial_last_page else page_count
+    full_page_count = full_page_stop_index - first_full_page_index
+    if full_page_count == 1:
+        append_page(first_full_page_index, 0, kernel_block_size)
+    elif full_page_count > 1:
+        append_full_pages(first_full_page_index, full_page_stop_index)
+
+    # 3. Append the partial last page.
+    if has_partial_last_page:
+        append_page(page_count - 1, 0, last_page_stop_row)
 
 
 def _contiguous_page_ranges(
     local_ids: Sequence[int] | npt.NDArray[np.uint64],
     remote_ids: Sequence[int] | npt.NDArray[np.uint64],
 ):
-    """Return the lowest page IDs and page count for each run of matching full pages."""
+    """Return the lowest page IDs and page count for each run of matching full pages.
+
+    Examples:
+    - ``local_ids=[1, 2, 3]``, ``remote_ids=[10, 11, 12]`` -> ``([1], [10], [3])``
+    - ``local_ids=[5, 4, 3]``, ``remote_ids=[12, 11, 10]`` -> ``([3], [10], [3])``
+    """
     local = np.asarray(local_ids, dtype=np.uint64)
     remote = np.asarray(remote_ids, dtype=np.uint64)
     local_steps, remote_steps = np.diff(local.view(np.int64)), np.diff(remote.view(np.int64))
@@ -185,66 +396,62 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         row_bytes, components = self._host_pull_components(
             spec, local_index, remote_index, remote_bases, remote_metadata
         )
+        component_layout = _mla_component_layout(components)
         local_base = self.kv_caches_base_addr[local_index][0]
         local_stride = self.block_strides[local_index][0]
         page_bytes = spec.block_size * row_bytes
-        can_coalesce = len(components) == 1 and local_stride == components[0][1] == page_bytes
-        local_dsts: list[int] = []
-        remote_srcs: list[int] = []
-        lengths: list[int] = []
-        for _, local_blocks, remote_blocks in entries:
-            if can_coalesce:
+        can_coalesce = (
+            component_layout is _MLAComponentLayout.TOKEN_FUSED
+            and local_stride == components[0].region.block_stride_bytes == page_bytes
+        )
+        if can_coalesce:
+            remote_region = components[0].region
+            for _, local_blocks, remote_blocks in entries:
                 if len(local_blocks) != len(remote_blocks):
                     raise ValueError("HiSparse Pull requires matching local and remote block counts")
                 if not local_blocks:
                     continue
-                remote_base, remote_stride, _, _ = components[0]
                 self._append_block_transfer_addresses(
                     _contiguous_page_ranges(local_blocks, remote_blocks),
                     local_base,
-                    remote_base,
+                    remote_region.base_addr,
                     local_stride,
-                    remote_stride,
+                    remote_region.block_stride_bytes,
                     page_bytes,
                     local_chunks,
                     remote_chunks,
                     length_chunks,
                 )
-                continue
-            for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
-                local_page = local_base + local_block * local_stride
-                if self._append_host_page_reads(
-                    local_page, remote_block, components, spec.block_size, row_bytes, local_dsts, remote_srcs, lengths
-                ):
-                    pages_to_reorder[local_page] = (spec.block_size, row_bytes, components[0][2])
+            return
+
+        local_dsts: list[int] = []
+        remote_srcs: list[int] = []
+        lengths: list[int] = []
+        match component_layout:
+            case _MLAComponentLayout.TOKEN_FUSED:
+                remote_region = components[0].region
+                for _, local_blocks, remote_blocks in entries:
+                    for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
+                        local_dsts.append(local_base + local_block * local_stride)
+                        remote_srcs.append(remote_region.block_addr(remote_block))
+                        lengths.append(page_bytes)
+            case _MLAComponentLayout.COMPONENT_MAJOR:
+                reorder_params = (spec.block_size, row_bytes, components[0].bytes_per_token)
+                for _, local_blocks, remote_blocks in entries:
+                    for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
+                        local_page = local_base + local_block * local_stride
+                        offset = 0
+                        for component in components:
+                            component_bytes = spec.block_size * component.bytes_per_token
+                            local_dsts.append(local_page + offset)
+                            remote_srcs.append(component.region.block_addr(remote_block))
+                            lengths.append(component_bytes)
+                            offset += component_bytes
+                        pages_to_reorder[local_page] = reorder_params
         if lengths:
             local_chunks.append(as_uint64_transfer_array(local_dsts))
             remote_chunks.append(as_uint64_transfer_array(remote_srcs))
             length_chunks.append(as_uint64_transfer_array(lengths))
-
-    @staticmethod
-    def _append_host_page_reads(
-        local_page, remote_block, components, tokens_per_page, row_bytes, local_dsts, remote_srcs, lengths
-    ):
-        remote_pages = [
-            (base + remote_block * stride, token_bytes, row_offset)
-            for base, stride, token_bytes, row_offset in components
-        ]
-        # MemFabric READ accepts local destinations before remote sources.
-        if len(remote_pages) == 1:
-            remote_page, _, _ = remote_pages[0]
-            local_dsts.append(local_page)
-            remote_srcs.append(remote_page)
-            lengths.append(tokens_per_page * row_bytes)
-            return
-        offset = 0
-        for remote_page, token_bytes, _ in remote_pages:
-            component_bytes = tokens_per_page * token_bytes
-            local_dsts.append(local_page + offset)
-            remote_srcs.append(remote_page)
-            lengths.append(component_bytes)
-            offset += component_bytes
-        return True
 
     @staticmethod
     def _reorder_host_pages(pages: dict[int, tuple[int, int, int]]) -> None:
@@ -266,7 +473,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
     def _host_pull_components(
         self, spec, local_index, remote_index, bases, remote_metadata: "MooncakePPTransferMetadata"
-    ):
+    ) -> tuple[int, list[_MLAComponent]]:
         """Describe P's MLA components and their offsets within a D Host row."""
         if len(self.kv_caches_base_addr[local_index]) != 1 or len(bases) not in (1, 2):
             raise ValueError("HiSparse Pull requires one Host Source and one or two P components")
@@ -283,14 +490,14 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
 
 def _mla_components(
-    tokens: int,
+    kernel_block_size: int,
     bases: Sequence[int],
     source: MooncakeTransferMetadata | MooncakePPTransferMetadata,
     index: int,
     page_bytes: int,
     spec: AttentionSpec,
     model_config: ModelConfig | None,
-) -> tuple[int, list[tuple[int, int, int, int]]]:
+) -> tuple[int, list[_MLAComponent]]:
     sizes = source.block_lens[index]
     strides = source.block_strides[index]
     if len(bases) == 1 and len(source.block_shapes[index][0]) == 1:
@@ -298,8 +505,8 @@ def _mla_components(
         if model_config is None:
             raise ValueError("HiSparse requires a model configuration to unpack a flat MLA slot")
         hf = model_config.hf_text_config
-        latent_bytes = tokens * hf.kv_lora_rank * spec.dtype.itemsize
-        rope_bytes = tokens * hf.qk_rope_head_dim * spec.dtype.itemsize
+        latent_bytes = kernel_block_size * hf.kv_lora_rank * spec.dtype.itemsize
+        rope_bytes = kernel_block_size * hf.qk_rope_head_dim * spec.dtype.itemsize
         if latent_bytes + rope_bytes > sizes[0]:
             raise ValueError("P MLA slot is smaller than its NoPE/RoPE payload")
         bases = [bases[0], bases[0] + latent_bytes]
@@ -312,14 +519,16 @@ def _mla_components(
             f"HiSparse MLA component sizes {sizes} total {total_bytes} bytes, "
             f"but the Host Source page size is {page_bytes} bytes"
         )
-    if any(size % tokens for size in sizes):
-        raise ValueError(f"HiSparse MLA component sizes {sizes} must each be divisible by {tokens} tokens per page")
+    if any(size % kernel_block_size for size in sizes):
+        raise ValueError(
+            f"HiSparse MLA component sizes {sizes} must each be divisible by {kernel_block_size} tokens per page"
+        )
 
     row_offset = 0
     components = []
     for base, stride, size in zip(bases, strides, sizes, strict=True):
-        token_bytes = size // tokens
-        components.append((base, stride, token_bytes, row_offset))
+        token_bytes = size // kernel_block_size
+        components.append(_MLAComponent(_BlockRegion(base, stride), token_bytes, row_offset))
         row_offset += token_bytes
     return row_offset, components
 
@@ -464,17 +673,17 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 
         local = self.transfer_metadata
         remote_bases = worker.kv_caches_base_addr[remote_index]
-        tokens = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
+        kernel_block_size = local.layer_block_sizes[local_index] // local.block_size_scales[local_index][0]
         if isinstance(spec, AscendSFAIndexerCacheSpec) and not host_layer:
-            src, dst, sizes = self._indexer_write_addresses(
-                batch.requests, tokens, spec, local_index, pp, remote_index, remote_bases
+            addresses = self._indexer_write_addresses(
+                batch.requests, kernel_block_size, spec, local_index, pp, remote_index, remote_bases
             )
         else:
             local_bases = local.kv_caches_base_addr[local_index]
             if len(local_bases) not in (1, 2) or len(remote_bases) != 1:
                 raise ValueError("HiSparse Push requires one Host Source and one or two P components")
             row_bytes, components = _mla_components(
-                tokens,
+                kernel_block_size,
                 local_bases,
                 local,
                 local_index,
@@ -482,170 +691,119 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 spec,
                 self.vllm_config.model_config,
             )
-            src, dst, sizes = self._host_write_addresses(
-                batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
+            addresses = self._host_write_addresses(
+                batch.requests,
+                kernel_block_size,
+                components,
+                row_bytes,
+                _BlockRegion(remote_bases[0], pp.block_strides[remote_index][0]),
             )
-        return np.asarray(src, dtype=np.uint64), np.asarray(dst, dtype=np.uint64), np.asarray(sizes, dtype=np.uint64)
+        return (
+            np.asarray(addresses.src_addrs, dtype=np.uint64),
+            np.asarray(addresses.dst_addrs, dtype=np.uint64),
+            np.asarray(addresses.lengths, dtype=np.uint64),
+        )
 
     @staticmethod
     def _host_write_addresses(
         requests: Sequence[LayerTransferRequest],
-        tokens: int,
-        components: Sequence[tuple[int, int, int, int]],
+        kernel_block_size: int,
+        components: Sequence[_MLAComponent],
         row_bytes: int,
-        host_base: int,
-        host_stride: int,
-    ) -> WriteAddresses:
-        """Write only the valid part of each page directly into token-major Host Source."""
-        addresses: WriteAddresses = ([], [], [])
-        sources, destinations, lengths = addresses
-        for req in requests:
-            if len(components) == 1:
-                base, stride, _, _ = components[0]
-                _append_page_writes(req, tokens, (base, stride), (host_base, host_stride), (row_bytes,), addresses)
-                continue
-            for local_id, remote_id, start, stop in _push_pages(req, tokens):
-                host_page = host_base + remote_id * host_stride
-                for base, stride, width, offset in components:
-                    source_page = base + local_id * stride
-                    for row in range(start, stop):
-                        sources.append(source_page + row * width)
-                        destinations.append(host_page + row * row_bytes + offset)
-                        lengths.append(width)
+        host_region: _BlockRegion,
+    ) -> _WriteAddresses:
+        """Write only the valid rows of each page into the token-fused Host Source."""
+        addresses = _WriteAddresses()
+        match _mla_component_layout(components):
+            case _MLAComponentLayout.TOKEN_FUSED:
+                source = components[0].region
+                mla_component_bytes_per_token = (row_bytes,)
+                for req in requests:
+                    addresses.append_page_writes(
+                        req, kernel_block_size, source, host_region, mla_component_bytes_per_token
+                    )
+            case _MLAComponentLayout.COMPONENT_MAJOR:
+                for req in requests:
+                    addresses.append_component_major_mla_page_writes(
+                        req, kernel_block_size, components, row_bytes, host_region
+                    )
         return addresses
+
+    @staticmethod
+    def _indexer_component_bytes_per_token(spec: AscendSFAIndexerCacheSpec) -> tuple[int] | tuple[int, int]:
+        key_bytes_per_token = spec.num_kv_heads * spec.head_size * spec.dtype.itemsize
+        if not spec.scale_dim:
+            return (key_bytes_per_token,)
+        scale_bytes_per_token = spec.num_kv_heads * spec.scale_dim * spec.scale_dtype.itemsize
+        return key_bytes_per_token, scale_bytes_per_token
 
     def _indexer_write_addresses(
         self,
         requests: Sequence[LayerTransferRequest],
-        tokens: int,
+        kernel_block_size: int,
         spec: AscendSFAIndexerCacheSpec,
         local_index: int,
         pp: MooncakePPTransferMetadata,
         remote_index: int,
         remote_bases: Sequence[int],
-    ) -> WriteAddresses:
-        widths = [spec.num_kv_heads * spec.head_size * spec.dtype.itemsize]
-        if spec.scale_dim:
-            widths.append(spec.num_kv_heads * spec.scale_dim * spec.scale_dtype.itemsize)
-        sizes = [tokens * width for width in widths]
+    ) -> _WriteAddresses:
+        """
+        Consider 3 kinds of Indexer layouts:
+        - Key-Only: [Key0, Key1, Key2, Key3]
+        - Packed Key-Scale: [Key0, Key1, Key2, Key3, Scale0, Scale1, Scale2, Scale3]
+        - Split Key-Scale:
+            key base addr [Key0, Key1, Key2, Key3]
+            scale base addr [Scale0, Scale1, Scale2, Scale3]
+        """
+        local_bases = self.transfer_metadata.kv_caches_base_addr[local_index]
+        indexer_component_bytes_per_token = self._indexer_component_bytes_per_token(spec)
+        component_block_bytes = [
+            kernel_block_size * bytes_per_token for bytes_per_token in indexer_component_bytes_per_token
+        ]
+        packed_block_bytes = sum(component_block_bytes)
 
-        def planes(
-            metadata: MooncakeTransferMetadata | MooncakePPTransferMetadata, index: int, pointers: Sequence[int]
-        ) -> list[tuple[int, int]]:
-            regions = list(zip(pointers, metadata.block_strides[index], strict=True))
-            if metadata.block_lens[index] == sizes and len(regions) == len(sizes):
-                return regions
-            if len(regions) == 1 and metadata.block_lens[index] == [sum(sizes)] and len(sizes) == 2:
-                base, stride = regions[0]
-                return [(base, stride), (base + sizes[0], stride)]
+        single_region_transfer = len(local_bases) == len(remote_bases) == 1
+        if single_region_transfer:  # Both Prefill and Decode's Indexers have only one base address.
+            # Case 1: Prefill Key-Only -> Decode Key-Only
+            # Case 2: Prefill Packed Key-Scale -> Decode Packed Key-Scale
+            bytes_per_token_by_region: list[tuple[int, ...]] = [indexer_component_bytes_per_token]
+        else:  # At least one Key-Scale.
+            # Case 3: Prefill Packed Key-Scale -> Decode Split Key-Scale
+            # Case 4: Prefill Split Key-Scale -> Decode Packed Key-Scale
+            # Case 5: Prefill Split Key-Scale -> Decode Split Key-Scale
+            if len(indexer_component_bytes_per_token) != 2:
+                raise ValueError("HiSparse Push Indexer component sizes differ from the cache spec")
+            key_bytes_per_token, scale_bytes_per_token = indexer_component_bytes_per_token
+            bytes_per_token_by_region = [(key_bytes_per_token,), (scale_bytes_per_token,)]
+
+        def component_regions(
+            metadata: MooncakeTransferMetadata | MooncakePPTransferMetadata, index: int, bases: Sequence[int]
+        ) -> tuple[_BlockRegion, ...]:
+            """Return one region or separate Key and Scale regions, in transfer order."""
+            block_lens = metadata.block_lens[index]
+            strides = metadata.block_strides[index]
+            if len(bases) == len(strides) == len(block_lens) == 1 and block_lens[0] == packed_block_bytes:
+                region = _BlockRegion(bases[0], strides[0])
+                if single_region_transfer:
+                    return (region,)
+                # Packed Key-Scale facing a split peer. Scale follows all Key rows and shares the block stride.
+                key_block_bytes, _ = component_block_bytes
+                return region, _BlockRegion(region.base_addr + key_block_bytes, region.block_stride_bytes)
+
+            if len(bases) == len(strides) == 2 and block_lens == component_block_bytes:
+                # Split Key-Scale. Each component has its own base and stride.
+                return _BlockRegion(bases[0], strides[0]), _BlockRegion(bases[1], strides[1])
             raise ValueError("HiSparse Push Indexer component sizes differ from the cache spec")
 
-        local = self.transfer_metadata
-        local_bases = local.kv_caches_base_addr[local_index]
-        sources = planes(local, local_index, local_bases)
-        destinations = planes(pp, remote_index, remote_bases)
-        if len(local_bases) == len(remote_bases) == 1:
-            transfers = [(sources[0], destinations[0], widths)]
-        else:
-            transfers = [(s, d, [w]) for s, d, w in zip(sources, destinations, widths, strict=True)]
-        addresses: WriteAddresses = ([], [], [])
+        source_regions = component_regions(self.transfer_metadata, local_index, local_bases)
+        destination_regions = component_regions(pp, remote_index, remote_bases)
+        transfers = list(zip(source_regions, destination_regions, bytes_per_token_by_region, strict=True))
+
+        addresses = _WriteAddresses()
         for req in requests:
-            for source, destination, row_widths in transfers:
-                _append_page_writes(req, tokens, source, destination, row_widths, addresses)
+            for source, destination, component_bytes_per_token in transfers:
+                addresses.append_page_writes(req, kernel_block_size, source, destination, component_bytes_per_token)
         return addresses
-
-
-def _push_pages(req: LayerTransferRequest, tokens: int) -> Iterator[tuple[int, int, int, int]]:
-    page_start = req.start_token // tokens * tokens
-    for local_id, remote_id in zip(req.local_block_ids, req.remote_block_ids, strict=True):
-        yield (
-            int(local_id),
-            int(remote_id),
-            max(0, req.start_token - page_start),
-            min(tokens, req.end_token - page_start),
-        )
-        page_start += tokens
-
-
-def _full_push_ranges(
-    local_ids: npt.NDArray[np.uint64],
-    remote_ids: npt.NDArray[np.uint64],
-    source: tuple[int, int],
-    destination: tuple[int, int],
-    page_bytes: int,
-) -> WriteAddresses:
-    """Vectorize whole-page descriptors, including descending physical allocations."""
-    src_base, src_stride = source
-    dst_base, dst_stride = destination
-    if src_stride == dst_stride == page_bytes:
-        local, remote, counts = _contiguous_page_ranges(local_ids, remote_ids)
-        sizes = counts * page_bytes
-    else:
-        local, remote = local_ids, remote_ids
-        sizes = np.full(len(local), page_bytes, dtype=np.int64)
-    sources = np.uint64(src_base) + local * np.uint64(src_stride)
-    destinations = np.uint64(dst_base) + remote * np.uint64(dst_stride)
-    return sources.tolist(), destinations.tolist(), sizes.tolist()
-
-
-def _append_page_writes(
-    req: LayerTransferRequest,
-    tokens: int,
-    source: tuple[int, int],
-    destination: tuple[int, int],
-    widths: Sequence[int],
-    addresses: WriteAddresses,
-) -> None:
-    """Join valid bytes within one request and one registered region on each peer."""
-    sources, destinations, lengths = addresses
-    first = len(lengths)
-
-    def append(src: int, dst: int, size: int) -> None:
-        if len(lengths) > first and sources[-1] + lengths[-1] == src and destinations[-1] + lengths[-1] == dst:
-            lengths[-1] += size
-        elif len(lengths) > first and src + size == sources[-1] and dst + size == destinations[-1]:
-            sources[-1], destinations[-1] = src, dst
-            lengths[-1] += size
-        else:
-            sources.append(src)
-            destinations.append(dst)
-            lengths.append(size)
-
-    def append_page(index: int, start: int, stop: int) -> None:
-        src = source[0] + int(req.local_block_ids[index]) * source[1]
-        dst = destination[0] + int(req.remote_block_ids[index]) * destination[1]
-        # One packed Indexer slot is [all keys][all scales]. Clip each plane
-        # separately on a partial page and send the whole slot on a full page.
-        for width in (sum(widths),) if (start, stop) == (0, tokens) else widths:
-            append(src + start * width, dst + start * width, (stop - start) * width)
-            src += tokens * width
-            dst += tokens * width
-
-    count = len(req.local_block_ids)
-    if count != len(req.remote_block_ids):
-        raise ValueError("HiSparse Push requires matching local and remote block counts")
-    if not count:
-        return
-    head = req.start_token % tokens
-    tail = (req.end_token - 1) % tokens + 1
-    if count == 1:
-        append_page(0, head, tail)
-        return
-    if head:
-        append_page(0, head, tokens)
-    full = slice(int(head > 0), count - int(tail < tokens))
-    if full.stop - full.start == 1:
-        append_page(full.start, 0, tokens)
-    elif full.stop > full.start:
-        src, dst, size = _full_push_ranges(
-            req.local_block_ids[full], req.remote_block_ids[full], source, destination, tokens * sum(widths)
-        )
-        append(src[0], dst[0], size[0])
-        sources.extend(src[1:])
-        destinations.extend(dst[1:])
-        lengths.extend(size[1:])
-    if tail < tokens:
-        append_page(-1, 0, tail)
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
