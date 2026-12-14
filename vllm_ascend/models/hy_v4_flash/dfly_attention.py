@@ -92,7 +92,7 @@ def mla_attention_probs(
     return probs
 
 
-def mxfp8_scale_alg(linear: nn.Module, x: torch.Tensor) -> int | None:
+def get_mxfp8_scale_alg(linear: nn.Module, x: torch.Tensor) -> int | None:
     """Both 950 fusion kernels process pairs of 32-element MXFP8 groups."""
     scheme = getattr(linear.quant_method, "quant_method", None)
     if (
@@ -177,7 +177,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
     def _project_query(self, hidden: torch.Tensor) -> torch.Tensor:
         query = self.q_a_proj(hidden)[0]
         norm = self.q_a_layernorm
-        scale_alg = mxfp8_scale_alg(self.q_b_proj, query)
+        scale_alg = get_mxfp8_scale_alg(self.q_b_proj, query)
         if (
             scale_alg is not None
             and self.fuse_q_norm
@@ -263,7 +263,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
                     query[tokens], query_kv[requests], selected, cache, table, block_size
                 )
             else:
-                context = self._forward_eager_fallback(
+                context = self._forward_reference(
                     query[tokens],
                     query_kv[requests],
                     selected,
@@ -296,7 +296,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             block_size=block_size,
         )
 
-    def _forward_eager_fallback(
+    def _forward_reference(
         self,
         query: torch.Tensor,
         query_kv: torch.Tensor,

@@ -266,10 +266,11 @@ class ModelWithContext(nn.Module):
 
 
 @contextmanager
-def model_capture_wrapper(speculator, is_draft_model_prefill):
-    """Context manager to override speculator's model for speculator capturing."""
+def model_capture_wrapper(speculator, is_draft_model_prefill, *, model_attr: str = "model"):
+    """Inject Ascend context at the forward entry point used during capture."""
+    model = getattr(speculator, model_attr)
+    setattr(speculator, model_attr, ModelWithContext(model, True, is_draft_model_prefill))
     try:
-        speculator.model = ModelWithContext(speculator.model, True, is_draft_model_prefill)
         yield
     finally:
-        speculator.model = speculator.model.get_original_model()
+        setattr(speculator, model_attr, model)

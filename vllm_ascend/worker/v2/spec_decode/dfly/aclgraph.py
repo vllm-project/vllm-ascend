@@ -9,30 +9,21 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateForwardFn, CudaGraphManager
 
 from vllm_ascend.ops.vocab_parallel_embedding import supports_draft_vocab_dp_graph
-from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
+from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin, model_capture_wrapper
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
     from .speculator import AscendFlashDFlySpeculator
 
 
-class DFlyAclGraphManager(CudaGraphManager):
+class DFlyAclGraphManager(AscendGraphManagerMixin, CudaGraphManager):
     @staticmethod
-    def supports_dp(speculator: "AscendFlashDFlySpeculator") -> bool:
-        for parallel in (speculator.vllm_config.parallel_config, speculator.speculative_config.draft_parallel_config):
-            if any(
-                getattr(parallel, field) != 1
-                for field in (
-                    "tensor_parallel_size",
-                    "pipeline_parallel_size",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                )
-            ):
-                return False
-        if not supports_draft_vocab_dp_graph(speculator.target.model.embed_tokens, speculator.target.lm_head):
-            return False
-        return all(getattr(module, "tp_size", 1) == 1 for module in speculator.model.modules())
+    def supports_dp_graph(speculator: "AscendFlashDFlySpeculator") -> bool:
+        # HY4 validates PP/PCP/DCP and matching draft/target TP at model setup.
+        # Only the shared vocabulary may communicate across DP during replay.
+        return speculator.speculative_config.draft_parallel_config.tensor_parallel_size == 1 and (
+            supports_draft_vocab_dp_graph(speculator.target.model.embed_tokens, speculator.target.lm_head)
+        )
 
     def __init__(
         self,
@@ -59,8 +50,8 @@ class DFlyAclGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing HYV4 DFly ACLGraphs",
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        with communicator_switch(), model_capture_wrapper(self.speculator, False):
-            if stream is None and self.speculator._requires_dp_vocab_sync():
+        with communicator_switch(), model_capture_wrapper(self.speculator, False, model_attr="query_model"):
+            if stream is None and self.speculator.requires_dp_vocab_sync():
                 stream = torch.npu.Stream(device=self.device)
             super().capture(create_forward_fn, progress_bar_desc=progress_bar_desc, stream=stream)
 

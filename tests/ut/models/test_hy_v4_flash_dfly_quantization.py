@@ -13,7 +13,7 @@ from vllm_ascend.utils import vllm_version_is
 pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly model APIs require paired vLLM main")
 
 if not vllm_version_is("0.34.0"):
-    from vllm_ascend.worker.v2.spec_decode.dfly.speculator import draft_quant_config
+    from vllm_ascend.worker.v2.spec_decode.dfly.speculator import _get_draft_quant_config
 
 
 def _draft_config(path, hf, quantization):
@@ -43,7 +43,7 @@ def test_draft_loads_modelslim_file_before_mapping_float_layers(tmp_path):
     }
     (tmp_path / "quant_model_description.json").write_text(json.dumps(description))
     config = _draft_config(tmp_path, PretrainedConfig(num_hidden_layers=1), "ascend")
-    quant = draft_quant_config(config)
+    quant = _get_draft_quant_config(config)
     assert quant.quant_description["dfly.layers.0.mlp.gate_proj.weight"] == "FLOAT"
     assert quant.quant_description["model.layers.1.mlp.experts.0.gate_proj.weight"] == "W4A8_MXFP"
     assert (
@@ -64,6 +64,6 @@ def test_draft_preserves_native_fp8_exclusions(tmp_path):
             "modules_to_not_convert": ["model.dfly_layers.0.mlp"],
         },
     )
-    quant = draft_quant_config(_draft_config(tmp_path, hf, "fp8"))
+    quant = _get_draft_quant_config(_draft_config(tmp_path, hf, "fp8"))
     assert tuple(quant.weight_block_size) == (128, 128)
     assert "dfly.layers.0.mlp" in quant.ignored_layers

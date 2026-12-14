@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -16,10 +16,12 @@ pytestmark = pytest.mark.skipif(vllm_version_is("0.34.0"), reason="HY4 DFly mode
 if not vllm_version_is("0.34.0"):
     from vllm.models.hy_v4.common import dfly_speculator as upstream_dfly
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
     from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft, FlashDFlyQueryAdapter
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+    from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
     from vllm_ascend.worker.v2.spec_decode.dfly import attention_metadata, target_reuse
@@ -65,7 +67,7 @@ def cpu_query_inputs(monkeypatch):
     monkeypatch.setattr(attention_metadata, "build_dfly_reuse_indices", indices)
 
 
-def make_speculator(capacity=3):
+def make_speculator(capacity=3, *, shared_vocab=False):
     spec = object.__new__(dfly_speculator.AscendFlashDFlySpeculator)
     parallel = SimpleNamespace(
         tensor_parallel_size=1,
@@ -81,7 +83,9 @@ def make_speculator(capacity=3):
         parallel_config=parallel,
         compilation_config=SimpleNamespace(decode_cudagraph_capture_request_sizes=[1, 3]),
     )
-    spec.speculative_config = SimpleNamespace(enforce_eager=False, draft_parallel_config=copy(parallel))
+    spec.speculative_config = SimpleNamespace(
+        enforce_eager=False, draft_parallel_config=copy(parallel), kv_cache_dtype=None
+    )
     spec.dp_size = 4
     spec.max_num_reqs = capacity
     spec.max_num_tokens = capacity * 6
@@ -93,13 +97,7 @@ def make_speculator(capacity=3):
     spec.cudagraph_manager = None
     spec.model_state = SimpleNamespace(rope_state=None)
     spec.offsets = torch.arange(6)
-    spec.input_buffers = SimpleNamespace(
-        input_ids=torch.zeros(spec.max_num_tokens, dtype=torch.int32),
-        positions=torch.zeros(spec.max_num_tokens, dtype=torch.long),
-        is_padding=torch.zeros(spec.max_num_tokens, dtype=torch.bool),
-        query_start_loc=torch.zeros(capacity + 1, dtype=torch.int32),
-        seq_lens=torch.zeros(capacity, dtype=torch.int32),
-    )
+    spec.input_buffers = InputBuffers(capacity, spec.max_num_tokens, spec.device)
     spec.max_model_len_gpu = torch.tensor(spec.max_model_len, dtype=torch.int32)
     spec.idx_mapping = torch.zeros(capacity, dtype=torch.int32)
     spec.temperature = torch.zeros(capacity)
@@ -112,7 +110,10 @@ def make_speculator(capacity=3):
         model=SimpleNamespace(embed_tokens=SimpleNamespace(tp_size=1, token_exchange_group=None)),
         lm_head=SimpleNamespace(tp_size=1),
     )
-    spec.model = torch.nn.Identity()
+    if shared_vocab:
+        spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
+    spec.model = object.__new__(FlashDFlyDraft)
+    torch.nn.Module.__init__(spec.model)
     spec.model.config = SimpleNamespace(
         mask_token_id=99, target_index_topk=4, context_local_window=2, target_index_layer=[0], target_kv_layers=[0]
     )
@@ -140,6 +141,7 @@ def make_speculator(capacity=3):
     source.topk_snapshot.copy_(torch.tensor([1, 2, -1, 500]).repeat(spec.max_num_tokens, 1))
     spec._storage_validated = False
     spec._real_num_reqs = None
+    spec._target_attn_metadata = None
     return spec
 
 
@@ -255,7 +257,11 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
         calls.append("metadata")
         return build(*args)
 
+    query_model = spec.query_model = torch.nn.Identity()
+
     def model(count, attention, slots, mode):
+        assert isinstance(spec.query_model, ModelWithContext)
+        assert spec.query_model.get_original_model() is query_model
         assert state["switched"] and state["in_graph"] == (mode == CUDAGraphMode.FULL)
         assert count == 18 and attention["draft.0"].indices.eq(-1).all()
         assert spec.input_buffers.is_padding[:count].all()
@@ -270,7 +276,6 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
         state["in_graph"] = False
 
     monkeypatch.setattr(dfly_aclgraph, "communicator_switch", switch)
-    monkeypatch.setattr(dfly_aclgraph, "model_capture_wrapper", lambda *args: nullcontext())
     monkeypatch.setattr(dfly_aclgraph.CudaGraphManager, "capture", capture)
     monkeypatch.setattr(torch.npu, "Stream", lambda *, device: "vocab-capture-stream", raising=False)
     spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
@@ -281,6 +286,7 @@ def test_capture_prepares_metadata_outside_model_graph(monkeypatch):
     manager.needs_capture = lambda: True
     spec.cudagraph_manager = manager
     spec.capture()
+    assert spec.query_model is query_model
     assert calls == ["metadata", "warmup", "metadata", "model"]
 
 
@@ -338,20 +344,14 @@ def test_replay_refreshes_captured_metadata_as_batch_changes():
 
 
 def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
-    spec = make_speculator()
+    spec = make_speculator(shared_vocab=True)
     prior_context = object()
-    manager = SimpleNamespace(dispatch=Mock(side_effect=AssertionError("uncoordinated graph dispatch")))
-    spec.cudagraph_manager = manager
-    spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
-    monkeypatch.setattr(
-        lmhead_tp_utils, "get_dp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0, cpu_all_reduce_=Mock())
-    )
     spec.model.layers[0].self_attn.context = prior_context
     spec._real_num_reqs, spec._lmhead_pad_size = 3, 17
     prior_target_metadata = object()
     spec._target_attn_metadata = prior_target_metadata
 
-    # One live local request and a rank-local skip vote that is not global.
+    # One live request participates in a two-request DP bucket.
     num_local_reqs = 1
     inputs = target_inputs(spec, num_local_reqs)
     batch = SimpleNamespace(
@@ -359,9 +359,10 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
         query_start_loc=inputs.query_start_loc,
         positions=inputs.positions,
         idx_mapping=inputs.idx_mapping,
+        seq_lens_cpu_upper_bound=torch.zeros(num_local_reqs, dtype=torch.int32),
     )
     target_metadata = {"target.0": SimpleNamespace(block_table=torch.zeros(num_local_reqs, 16, dtype=torch.int32))}
-    rank_local_sync = SimpleNamespace(num_reqs=batch.num_reqs, skip_drafts=True)
+    sync = SimpleNamespace(num_reqs=2, skip_drafts=False)
 
     @contextmanager
     def context(attention, config, **kwargs):
@@ -371,8 +372,8 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
     def fail(**kwargs):
         assert spec.model.layers[0].self_attn.context is spec.reuse.metadata["draft.0"]
         assert spec._target_attn_metadata is target_metadata
-        assert spec._real_num_reqs == spec._lmhead_pad_size == num_local_reqs
-        assert spec.cudagraph_manager is None
+        assert spec._real_num_reqs == num_local_reqs and spec._lmhead_pad_size == sync.num_reqs
+        assert spec.active_requests[:2].tolist() == [True, False]
         raise RuntimeError("query failed")
 
     monkeypatch.setattr(upstream_dfly, "set_forward_context", context)
@@ -382,7 +383,7 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
             spec,
             batch,
             attn_metadata=target_metadata,
-            dp_sync_state=rank_local_sync,
+            dp_sync_state=sync,
             last_hidden_states=inputs.last_hidden_states,
             num_sampled=inputs.num_sampled,
             num_rejected=inputs.num_rejected,
@@ -392,7 +393,8 @@ def test_query_failure_restores_attention_and_temporary_state(monkeypatch):
         )
     assert spec.model.layers[0].self_attn.context is prior_context
     assert spec._target_attn_metadata is prior_target_metadata and spec._real_num_reqs == 3
-    assert spec.cudagraph_manager is manager and spec._lmhead_pad_size == 17
+    assert spec._lmhead_pad_size == 17 and batch.num_reqs == num_local_reqs
+    assert spec._dp_batch.positions is spec.input_buffers.positions
 
 
 def test_memory_profile_keeps_mrope_shape_before_attention_binding():
@@ -400,35 +402,46 @@ def test_memory_profile_keeps_mrope_shape_before_attention_binding():
     spec.vllm_config.model_config.uses_mrope = True
     spec.vllm_config.model_config.mrope_num_dims = 3
     spec.target.lm_head = SimpleNamespace(tp_size=4, parallel_mode=VocabParallelMode.FINE_GRAINED)
-    seen = []
-    spec.target.embed_input_ids = lambda ids: torch.zeros(ids.numel(), spec.hidden_size)
-    spec.model.forward = lambda embeddings, positions: seen.append(positions.shape)
+    spec.query_model = Mock()
     result = run_propose(spec, SimpleNamespace(num_reqs=0), dummy_run=True, is_profile=True)
-    assert seen == [torch.Size([3, spec.query_capacity * 6])]
+    inputs = spec.query_model.call_args.kwargs
+    assert inputs["positions"].shape == (3, spec.query_capacity * 6)
+    assert not inputs["active"].any() and spec.idx_mapping.eq(-1).all()
     assert result.shape == (0, 5)
 
 
 def test_idle_rank_joins_the_shared_draft_graph_with_masked_rows():
-    spec = make_speculator(8)
-    spec.target.model.embed_tokens.token_exchange_group = SimpleNamespace(world_size=4)
+    spec = make_speculator(8, shared_vocab=True)
     spec._query_attention_state = Mock(return_value=({}, None))
     desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 48, 8)
     spec.cudagraph_manager = SimpleNamespace(dispatch=Mock(return_value=desc), run_fullgraph=Mock())
     sync = SimpleNamespace(num_reqs=8, skip_drafts=False)
-    spec._coordinated_draft_dp_sync = sync
+    batch = SimpleNamespace(num_reqs=0, query_start_loc=None, positions=None, idx_mapping=None)
     result = run_propose(
         spec,
-        SimpleNamespace(num_reqs=0),
+        batch,
         attn_metadata={},
         slot_mappings={},
-        dp_sync_state=sync,
+        dp_sync_state=copy(sync),
         dummy_run=True,
         num_speculative_tokens=0,
     )
     spec.cudagraph_manager.dispatch.assert_called_once_with(8, 48, uniform_token_count=6, num_active_loras=0)
     spec.cudagraph_manager.run_fullgraph.assert_called_once_with(desc)
     assert spec.active_requests.eq(False).all() and spec.input_buffers.is_padding.all()
-    assert result.shape == (0, 5)
+    assert result.shape == (0, 5) and batch.num_reqs == 0
+
+
+def test_shared_vocab_skip_and_local_warmup_do_not_launch_queries():
+    spec = make_speculator(shared_vocab=True)
+    spec.query_model = Mock()
+    batch = SimpleNamespace(num_reqs=1)
+    sync = SimpleNamespace(num_reqs=2, skip_drafts=True)
+    assert run_propose(spec, batch, dp_sync_state=sync).eq(-1).all()
+    assert run_propose(spec, batch, dummy_run=True).eq(-1).all()
+    with pytest.raises(RuntimeError, match="requires DP coordination"):
+        run_propose(spec, batch)
+    spec.query_model.assert_not_called()
 
 
 def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):

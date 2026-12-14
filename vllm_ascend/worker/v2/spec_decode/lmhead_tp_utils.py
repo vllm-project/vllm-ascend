@@ -3,10 +3,9 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import torch
-from vllm.distributed.parallel_state import get_dp_group
 
 from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits, lmhead_tp_pad_rows
 
@@ -14,18 +13,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-class DraftParticipation(NamedTuple):
-    num_reqs: int
-    local_num_reqs: int
-    skip_drafts: bool
-    requires_vocab_sync: bool
-    use_eager: bool
-
-
-def get_dp_draft_participant(speculator) -> "LmheadTPDraftSamplingMixin | None":
-    if isinstance(speculator, LmheadTPDraftSamplingMixin) and speculator._requires_dp_vocab_sync():
-        return speculator
-    return None
+def requires_draft_dp_sync(speculator: object) -> bool:
+    return isinstance(speculator, LmheadTPDraftSamplingMixin) and speculator.requires_dp_vocab_sync()
 
 
 class LmheadTPDraftSamplingMixin:
@@ -43,48 +32,14 @@ class LmheadTPDraftSamplingMixin:
     max_num_reqs: int
     num_speculative_steps: int
     use_local_argmax_reduction: bool
-    _coordinated_draft_dp_sync: object | None = None
 
     # Speculators bypassing this compute_draft_logits hook need their own
     # alignment (DSpark wraps compute_draft_logits; DFlash2 aligns rows in
     # compute_candidates). Paths without such alignment opt out, e.g. LiLiCorr.
     _lmhead_tp_sample_draft_supported = True
 
-    def _requires_dp_vocab_sync(self) -> bool:
+    def requires_dp_vocab_sync(self) -> bool:
         return False
-
-    def _draft_participation(
-        self, local_num_reqs, capacity, dp_sync, num_speculative_tokens, *, dummy_run=False, is_profile=False
-    ) -> DraftParticipation:
-        """Agree participation before a drafter can take its local early return.
-
-        The runner marks only sync states produced with real DP coordination.
-        An unmarked state may contain locally replicated values: coordinate
-        host counts/votes instead of trusting it. This never reads NPU data.
-        Memory profiling has no real requests and uses a fixed shared capacity.
-        """
-        real = 0 if dummy_run or num_speculative_tokens == 0 else local_num_reqs
-        requires_vocab_sync = self._requires_dp_vocab_sync()
-        coordinated = dp_sync is not None and dp_sync is getattr(self, "_coordinated_draft_dp_sync", None)
-        if not requires_vocab_sync:
-            skip = local_num_reqs == 0 or num_speculative_tokens == 0 or (dummy_run and not is_profile)
-            batch = min(local_num_reqs, capacity) if is_profile else local_num_reqs
-        elif coordinated:
-            batch, skip = dp_sync.num_reqs, dp_sync.skip_drafts
-        elif is_profile:
-            batch, skip = capacity, False
-        else:
-            group = get_dp_group()
-            votes = torch.zeros((2, group.world_size), dtype=torch.int32, device="cpu")
-            votes[0, group.rank_in_group] = local_num_reqs
-            votes[1, group.rank_in_group] = int(num_speculative_tokens == 0 or (local_num_reqs == 0 and not dummy_run))
-            group.cpu_all_reduce_(votes)
-            batch, skip = int(votes[0].max()), bool(torch.all(votes[1] == 1))
-        if batch > capacity and not skip:
-            raise ValueError("Draft query block exceeds max_num_batched_tokens")
-        # A fallback vote agrees on rows and participation only. Replay also
-        # needs a graph mode from the runner's DP coordination.
-        return DraftParticipation(batch, real, skip, requires_vocab_sync, requires_vocab_sync and not coordinated)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         return lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps + 1)

@@ -12,6 +12,17 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
 
     @classmethod
+    def apply_options(cls, spec) -> None:
+        if spec.kv_cache_dtype not in (None, "auto", "bfloat16", "fp8"):
+            raise ValueError("HY4 DFly on Ascend supports auto, bfloat16 or fp8 KV cache")
+        if spec.kv_cache_dtype == "fp8":
+            # Upstream only recognizes CUDA's FP8 layout. Validate as inherited
+            # here and check the explicit dtype against the target in the worker.
+            spec = copy(spec)
+            spec.kv_cache_dtype = None
+        super().apply_options(spec)
+
+    @classmethod
     def adapt_draft_model_config(cls, spec):
         target, draft = spec.target_model_config, spec.draft_model_config
         if target.quantization != "ascend":

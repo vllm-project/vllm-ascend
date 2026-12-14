@@ -22,7 +22,7 @@ from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, mxfp8_scale_alg
+from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, get_mxfp8_scale_alg
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
@@ -73,7 +73,7 @@ class DFlyFeedForward(HYV4DFlyFeedForward):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        scale_alg = mxfp8_scale_alg(self.down_proj, gate_up)
+        scale_alg = get_mxfp8_scale_alg(self.down_proj, gate_up)
         if scale_alg is None:
             return self.down_proj(self.act_fn(gate_up))[0]
         quantized, scale = torch_npu.npu_swiglu_mx_quant(
@@ -157,10 +157,9 @@ class FlashDFlyDraft(nn.Module):
     def bind_lm_head(self, head: nn.Module) -> None:
         self._lm_head = ref(head)
 
-    @staticmethod
     @contextmanager
-    def use_attention_metadata(layers: nn.ModuleList, metadata: dict) -> Iterator[None]:
-        contexts = [(layer.self_attn, layer.self_attn.context) for layer in layers]
+    def use_attention_metadata(self, metadata: dict) -> Iterator[None]:
+        contexts = [(layer.self_attn, layer.self_attn.context) for layer in self.layers]
         try:
             for attention, _ in contexts:
                 attention.context = metadata[attention.layer_name]

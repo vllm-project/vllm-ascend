@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
-from types import SimpleNamespace
+from typing import Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.utils import get_draft_load_config, process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlyQueryModel, HYV4DFlySpeculator
-from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs, HYV4DFlyQueryModel, HYV4DFlySpeculator
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype, set_default_torch_dtype
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 from vllm_ascend.logger import init_logger_ascend
@@ -30,7 +33,7 @@ from .target_reuse import AscendDFlyTargetReuse
 logger = init_logger_ascend(__name__)
 
 
-def draft_quant_config(config):
+def _get_draft_quant_config(config: VllmConfig):
     """Load checkpoint quantization metadata before mapping the draft namespace."""
     quant = VllmConfig.get_quantization_config(config.model_config, config.load_config)
     if quant is not None:
@@ -47,11 +50,20 @@ def draft_quant_config(config):
 class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     can_reuse_target_attn_metadata = False
 
-    def __init__(self, vllm_config, device):
+    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         # Upstream __init__ hard-codes CUDA KV dtype/connector validation,
         # rejecting Ascend's `fp8` name. Keep backend construction local;
         # propose, query preparation and the sampling loop use upstream methods.
         DraftModelSpeculator.__init__(self, vllm_config, device)
+        draft_dtype = self.speculative_config.kv_cache_dtype
+        if draft_dtype is not None:
+            target_dtype = vllm_config.cache_config.cache_dtype
+            model = vllm_config.model_config
+            if kv_cache_dtype_str_to_dtype(draft_dtype, model) != kv_cache_dtype_str_to_dtype(target_dtype, model):
+                raise ValueError(
+                    f"HY4 DFly shares the target KV cache ({target_dtype}), but the draft requested {draft_dtype}. "
+                    "Omit speculative_config.kv_cache_dtype to inherit the target dtype."
+                )
         self._lmhead_tp_validate_draft_sampling()
         self.num_query_per_req = self.num_speculative_steps + 1
         self.offsets = torch.arange(self.num_query_per_req, device=device)
@@ -66,14 +78,13 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         # Bound during load_draft_model, before proposals and graph capture.
         self.reuse: AscendDFlyTargetReuse
         self._storage_validated = False
-        self._real_num_reqs = None
-        self._target_attn_metadata = None
+        self._real_num_reqs: int | None = None
+        self._target_attn_metadata: dict[str, Any] | None = None
         self.query_model = None
 
-    def _init_query_buffers(self):
+    def _init_query_buffers(self) -> None:
         self.query_capacity = min(self.max_num_reqs, self.max_num_tokens // self.num_query_per_req)
-        # C8 metadata uses device-side lengths. Upstream still expects a host input.
-        self._proposal_seq_lens = torch.zeros(self.query_capacity, dtype=torch.int32, device="cpu")
+        self._dp_batch: InputBatch | None = None
         self.target_hidden_states = torch.zeros(
             (self.query_capacity, self.hidden_size), dtype=self.dtype, device=self.device
         )
@@ -87,7 +98,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         config.load_config = get_draft_load_config(config)
         # The target loader has already mapped checkpoint prefixes into the
         # language-model wrapper. Resolve the draft's exclusions from HF again.
-        config.quant_config = draft_quant_config(config)
+        config.quant_config = _get_draft_quant_config(config)
 
         if config.load_config.load_format not in ("auto", "safetensors", "fastsafetensors"):
             raise ValueError("DFly draft loading requires safetensors")
@@ -123,6 +134,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     ):
         self.model_state = model_state
         self.reuse.bind_block_tables(kv_cache_config, block_tables)
+        if self.requires_dp_vocab_sync():
+            # Upstream dispatches on InputBatch.num_reqs. Reserve a draft-only
+            # batch for ranks with fewer requests than the shared vocabulary group.
+            self._dp_batch = InputBatch.make_dummy(self.query_capacity, self.query_capacity, self.input_buffers)
+            self._dp_batch.seq_lens_cpu_upper_bound.fill_(self.max_model_len)
         rope = getattr(model_state, "rope_state", None)
         if rope is not None:
             if rope.num_dims <= 0 or rope.prefill_delta.gpu.ndim != 1:
@@ -131,10 +147,10 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 (rope.num_dims, self.max_num_tokens), dtype=torch.long, device=self.device
             )
 
-    def init_cudagraph_manager(self, cudagraph_mode):
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if not cudagraph_mode.has_full_cudagraphs() or self.speculative_config.enforce_eager:
             return
-        if self.dp_size > 1 and not DFlyAclGraphManager.supports_dp(self):
+        if self.dp_size > 1 and not DFlyAclGraphManager.supports_dp_graph(self):
             logger.warning_once(
                 "HYV4 DFly DP ACLGraph requires a local TP1 draft; keeping eager drafting for this layout."
             )
@@ -162,11 +178,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 graph_batches,
             )
 
-    def _requires_dp_vocab_sync(self) -> bool:
+    def requires_dp_vocab_sync(self) -> bool:
         return self.dp_size > 1 and requires_draft_vocab_dp_sync(self.target.model.embed_tokens, self.target.lm_head)
 
     @torch.inference_mode()
-    def capture(self):
+    def capture(self) -> None:
         manager = self.cudagraph_manager
         if manager is None or not manager.needs_capture():
             return
@@ -181,20 +197,19 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
 
         manager.capture(create_forward_fn)
 
-    def _prepare_query(self, inputs, num_reqs, padded_batch, write_slots=False):
+    def _prepare_query(
+        self, inputs: DFlyProposeInputs | None, num_reqs: int, padded_batch: int, write_slots: bool = False
+    ) -> None:
         # C8 draft queries have no writable target KV slots. The reuse adapter
         # builds C8/Top-K metadata after upstream has filled accepted query rows.
-        real = getattr(self, "_real_num_reqs", None)
-        num_reqs = num_reqs if real is None else min(num_reqs, real)
-        super()._prepare_query(
-            self._dummy_propose_inputs() if inputs is None else inputs,
-            num_reqs,
-            padded_batch,
-            write_slots=False,
-        )
+        if self._real_num_reqs is not None:
+            num_reqs = min(num_reqs, self._real_num_reqs)
+        if not num_reqs or inputs is None:
+            inputs = self._dummy_propose_inputs()
+        super()._prepare_query(inputs, num_reqs, padded_batch, write_slots=False)
         self.reuse.build_metadata(
             self.input_buffers.positions,
-            getattr(self, "_target_attn_metadata", None),
+            self._target_attn_metadata,
             self.active_requests,
             self.source_rows,
             self.anchors,
@@ -205,95 +220,102 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     def _query_attention_state(self, desc, seq_lens_cpu_upper_bound):
         return self.reuse.metadata, None
 
-    def _profile_query_model(self, batch):
+    def _profile_query_model(self, batch: int) -> None:
         if batch == 0:
             return
         positions = self.offsets.repeat(batch)
         if self.vllm_config.model_config.uses_mrope:
             positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, -1)
         token_ids = positions[0] if positions.ndim == 2 else positions
-        self.model(self.target.embed_input_ids(token_ids), positions)
+        # Exercise fusion, correction and sampling before target KV is bound.
+        # Padding rows never write real request state or draft logits.
+        self.idx_mapping[:batch].fill_(-1)
+        with self._lmhead_pad_size_context(pad_size=batch):
+            self.query_model(
+                input_ids=token_ids,
+                positions=positions,
+                target_hidden=self.target_hidden_states[:batch],
+                active=self.active_requests[:batch].zero_(),
+            )
 
     def _run_query_model(self, count, metadata, slots, cg_mode):
         with (
             self._lmhead_pad_size_context(pad_size=count // self.num_query_per_req),
-            FlashDFlyDraft.use_attention_metadata(self.model.layers, metadata),
+            self.model.use_attention_metadata(metadata),
         ):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
     @contextmanager
-    def _proposal_context(self, local_num_reqs, attn_metadata, *, use_eager):
-        previous = self._real_num_reqs, getattr(self, "_target_attn_metadata", None), self.cudagraph_manager
-        self._real_num_reqs = local_num_reqs
-        self._target_attn_metadata = attn_metadata
-        if use_eager:
-            self.cudagraph_manager = None
+    def _proposal_context(
+        self, batch: InputBatch, local_reqs: int, num_reqs: int, attn_metadata: dict[str, Any]
+    ) -> Iterator[InputBatch]:
+        draft = batch if batch.num_reqs == num_reqs else self._dp_batch
+        assert draft is not None
+        if draft is not batch:
+            draft.num_reqs = num_reqs
+            # Only live rows need the three target views read by DFlyProposeInputs.
+            if local_reqs:
+                draft.query_start_loc = batch.query_start_loc
+                draft.positions = batch.positions
+                draft.idx_mapping = batch.idx_mapping
+
+        previous = self._real_num_reqs, self._target_attn_metadata
+        self._real_num_reqs, self._target_attn_metadata = local_reqs, attn_metadata
         try:
-            yield
+            yield draft
         finally:
-            self._real_num_reqs, self._target_attn_metadata, self.cudagraph_manager = previous
+            self._real_num_reqs, self._target_attn_metadata = previous
+            if draft is not batch and local_reqs:
+                draft.query_start_loc = self.input_buffers.query_start_loc
+                draft.positions = self.input_buffers.positions
+                draft.idx_mapping = self.idx_mapping
 
     def propose(
         self,
-        input_batch,
-        attn_metadata,
-        slot_mappings,
-        last_hidden_states,
-        aux_hidden_states,
-        num_sampled,
-        num_rejected,
-        last_sampled,
-        next_prefill_tokens,
-        temperature,
-        seeds,
-        dp_sync_state=None,
-        dummy_run=False,
-        skip_attn_for_dummy_run=False,
-        mm_inputs=None,
-        is_profile=False,
-        num_speculative_tokens=None,
-    ):
-        result = self.draft_tokens[: input_batch.num_reqs]
-        participation = self._draft_participation(
-            input_batch.num_reqs,
-            self.query_capacity,
-            dp_sync_state,
-            num_speculative_tokens,
-            dummy_run=dummy_run,
-            is_profile=is_profile,
-        )
-        if participation.skip_drafts:
-            return result.fill_(-1)
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: DPSyncState | None = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        num_reqs = input_batch.num_reqs
+        result = self.draft_tokens[:num_reqs]
+        shared_vocab = self.requires_dp_vocab_sync()
         if dummy_run and is_profile:
-            # Target KV is not allocated during memory profiling.
-            self._profile_query_model(participation.num_reqs)
+            self._profile_query_model(self.query_capacity if shared_vocab else min(num_reqs, self.query_capacity))
             return result.fill_(-1)
 
-        if participation.requires_vocab_sync:
-            query_inputs = input_batch
-            if not participation.local_num_reqs:
-                query_inputs = self._dummy_propose_inputs()
-                num_sampled = query_inputs.num_sampled
-                num_rejected = query_inputs.num_rejected
-                last_sampled = query_inputs.last_sampled
-                last_hidden_states = query_inputs.last_hidden_states
-                temperature = query_inputs.temperature
-                seeds = query_inputs.seeds
-            input_batch = SimpleNamespace(
-                num_reqs=participation.num_reqs,
-                query_start_loc=query_inputs.query_start_loc,
-                positions=query_inputs.positions,
-                idx_mapping=query_inputs.idx_mapping,
-                seq_lens_cpu_upper_bound=self._proposal_seq_lens[: participation.num_reqs],
-            )
+        local_reqs = 0 if dummy_run or num_speculative_tokens == 0 else num_reqs
+        if shared_vocab:
+            if dp_sync_state is None:
+                if dummy_run:
+                    return result.fill_(-1)
+                raise RuntimeError("DFly with shared vocabulary requires DP coordination during inference")
+            if dp_sync_state.skip_drafts:
+                return result.fill_(-1)
+            # Every rank runs the shared bucket. _prepare_query masks local K=0
+            # and idle ranks before the upstream query model reads their inputs.
+            num_reqs = dp_sync_state.num_reqs
             dummy_run, num_speculative_tokens = False, None
+        elif not local_reqs:
+            return result.fill_(-1)
 
-        if participation.use_eager:
-            dp_sync_state = None
-        with self._proposal_context(participation.local_num_reqs, attn_metadata, use_eager=participation.use_eager):
+        with self._proposal_context(input_batch, local_reqs, num_reqs, attn_metadata) as draft_batch:
             super().propose(
-                input_batch,
+                draft_batch,
                 attn_metadata,
                 slot_mappings,
                 last_hidden_states,
@@ -311,6 +333,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 is_profile=is_profile,
                 num_speculative_tokens=num_speculative_tokens,
             )
-        if not participation.local_num_reqs:
+        if not local_reqs:
             result.fill_(-1)
         return result

@@ -642,10 +642,11 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
-        projection_hook = getattr(lm_head, "projection_hook", None)
-        if projection_hook is None:
-            projection_hook = self.projection_hook
-        # The hook decides if its kernel supports the local vocabulary shard.
+        # A draft processor may project a local shard. Existing head-owned
+        # kernels expect the full vocabulary and only run with TP=1.
+        projection_hook = self.projection_hook
+        if projection_hook is None and lm_head.tp_size == 1:
+            projection_hook = getattr(lm_head, "projection_hook", None)
         if projection_hook is not None and embedding_bias is None:
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)
             if logits is not None:
