@@ -1,5 +1,3 @@
-{% set vllm_ascend_version = "nightly-releases-v0.32.0rc" %}
-
 # GLM-5.3-Flash
 
 ## 1 Introduction
@@ -15,10 +13,7 @@
 This document shows the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node deployment, Prefill-Decode (PD) disaggregated deployment, multi-node deployment, and accuracy and performance evaluation.
 
 GLM-5.3-Flash is supported in **vLLM-Ascend v0.30.0 and later**.
-This guide follows the deployment configurations on the vLLM-Ascend
-`releases/v0.32.0rc` branch.
-To use the latest features, use the latest supported release candidate or
-official version of vLLM-Ascend.
+Section 4 lists the vLLM-Ascend `{{ vllm_ascend_version }}` images for each platform.
 
 Use the matching upstream vLLM revision for the selected vLLM-Ascend version.
 For source builds, use the upstream vLLM tag recorded in
