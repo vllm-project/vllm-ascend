@@ -7,28 +7,32 @@ This guide describes how to register and precompile TileLang kernels during vLLM
 | Component | Responsibility |
 | --- | --- |
 | vLLM `JitWarmupRegistry` | Collect registrations, expand compile keys, deduplicate them per wrapper, and invoke `compile_many` serially for non-Triton kernels. |
-| vLLM `VllmTileLangJitKernel` | Reuse the declarative `@kernel_launcher` spec for compile-only warmup via `compile_tilelang`, populating TileLang's native `_kernel_cache`. |
+| vLLM `VllmTileLangJitKernel` | For `@tilelang.jit` wrappers, reuse the `@kernel_launcher` spec for compile-only warmup via `compile_tilelang` and populate the JIT object's native `_kernel_cache`. |
 | Ascend runner | Activate `jit_warmup_registry` during component initialization. |
 | `AscendTileLangJitKernel` | Enforce single-device wrapper ownership and reject uncached compilation misses during ACL Graph capture. |
 | Ascend `kernel_warmup()` | Prune non-Ascend registrations independently per backend (`HAS_TRITON`, `HAS_TILELANG`) and run `registry.warmup()` before graph capture. |
 
-Register an `AscendTileLangJitKernel` instance inside the runner's active window. Registration outside a window is a no-op; `kernel_warmup()` removes registrations that do not belong to an available Ascend base class.
+The flow below describes the upstream TileLang launcher. For wrappers that compile a PrimFunc directly or load an external cache, see [Custom launchers and caches](#custom-launchers-and-caches).
 
 ## Startup and execution flow
 
-1. **Initialize and register.** The model runner activates `jit_warmup_registry` while constructing model layers, attention metadata builders, and KV-cache-dependent components. Each `register_warmup(...)` call records the wrapper and registration arguments without importing `tilelang` or compiling kernels.
-2. **Run configured dummy inputs.** The worker (`vllm_ascend/worker/worker.py`) runs configured model dummy inputs before graph capture. Any TileLang call executed here compiles lazily outside graph capture and populates TileLang's call cache.
+1. **Initialize and register.** The model runner activates `jit_warmup_registry` while constructing model layers, attention metadata builders, and KV-cache-dependent components. Each `register_warmup(...)` call records a wrapper and its arguments in the active registry. A call outside an active window has no effect.
+2. **Run configured dummy inputs.** In `NPUWorker.compile_or_warm_up_model()`, configured model dummy runs precede `kernel_warmup()`. A lazy JIT call here can populate the call cache. A wrapper that requires a warmed key can decline the call. Dummy runs may skip branches used by real batches.
 3. **Prune unavailable backends.** The worker calls `kernel_warmup(worker)` (`vllm_ascend/model_executor/warmup/kernel_warmup.py`). `_prune_unlaunchable_registrations()` retains `AscendTileLangJitKernel` instances whenever `HAS_TILELANG` is true (independent of `HAS_TRITON`) and drops foreign CUDA registrations.
-4. **Compile required variants.** `registry.warmup()` expands each wrapper's `get_warmup_keys(...)`, deduplicates keys per wrapper, and compiles them serially via `compile_tilelang(jit_impl, *args, **kwargs)`. Compilation materializes the executable and inserts it into `jit_impl._kernel_cache` without allocating NPU buffers or launching the kernel.
+4. **Compile required variants.** The registry expands `get_warmup_keys(...)` once per distinct registration on a wrapper and calls `compile_many` on its unique keys. The default TileLang helper compiles serially, using `warmup_inputs(key)` and the same launcher as runtime. It can build or load an executable without allocating input storage or running the operator.
 5. **Capture and serve.** The worker captures ACL Graphs when enabled. During capture, `AscendTileLangJitKernel.launch()` verifies device ownership and confirms the specialization key already exists in `jit_impl._kernel_cache`, raising a `RuntimeError` on a miss instead of compiling inside capture.
 
-`CompileKey` deduplicates warmup work; TileLang's native parsed argument key (`jit_impl.func.parse_args(...)`) governs runtime `_kernel_cache` reuse.
+### Cache identity
+
+The registry deduplicates `(wrapper, CompileKey)` pairs. Equivalent layers sharing a wrapper benefit from that deduplication. Separate wrapper instances have separate registrations.
+
+The [upstream helper](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/warmup/jit_warmup_tilelang_helper.py) stores the compiled executable under the native key returned by `jit_impl.func.parse_args(...)`. The Ascend capture check looks up that key on the same JIT object, including tuning arguments. A persistent artifact can shorten startup in a fresh process. The new process still needs its own populated call cache before capture.
 
 ## Integration steps
 
 ### 1. Define the warmup domain
 
-List the supported dtypes, shapes, strides, tiling parameters, optional arguments, and compiler options that alter generated code. Keep request counts and token rows as runtime arguments when supported; otherwise enumerate the bounded compile-key set covering all reachable ACL Graph buckets. See [JIT specialization and recompilation](../contribution/contributing_tilelang_operators.md#jit-specialization-and-recompilation).
+Derive keys from the same `dispatch(...)` that selects the runtime specialization. A frozen key contains only inputs that change the generated program or compiler settings for this wrapper. For a fixed layout, check that every graph bucket maps to a warmed key or a documented fallback. Several buckets can use the same key. See [JIT specialization and recompilation](../contribution/contributing_tilelang_operators.md#jit-specialization-and-recompilation).
 
 ### 2. Implement the Ascend wrapper
 
@@ -36,31 +40,91 @@ Derive the wrapper from `AscendTileLangJitKernel` (`vllm_ascend/ops/tilelang/asc
 
 | Member | Requirement |
 | --- | --- |
-| `kernel(*kernel_args)` | Return the TileLang JIT implementation (`@tilelang.jit(target="ascend", execution_backend="tvm_ffi", ...)`). Import `tilelang` lazily inside this method and cache the JIT object on the wrapper so `_kernel_cache` is reused across warmup and runtime. |
-| `get_warmup_keys(*args, **kwargs)` | Return the compile keys to precompile for the registered configuration. |
-| `warmup_inputs(compile_key)` | Return a dict of `__call__` arguments using `TileLangWarmupTensor` / `make_tilelang_warmup_tensor(...)` for tensor inputs, with no device allocation or kernel launch. |
-| `__call__(...)` | Decorate with `@kernel_launcher` from `vllm.model_executor.warmup.jit_warmup_tilelang_helper`; return `(kernel_args, launch_args)` (optionally followed by `launch_kwargs` and `output`). |
+| `dispatch(...)` | Map one runtime choice to a hashable `CompileKey`. |
+| `get_warmup_keys(...)` | Expand representative choices through `_trace_dispatch(self.dispatch)`. Use explicit keys for a fixed list such as the copy example below. |
+| `kernel(*kernel_args)` | Return the selected `@tilelang.jit(target="ascend", execution_backend="tvm_ffi", ...)` object. Retain it across calls. |
+| `warmup_inputs(compile_key)` | Reconstruct the keyword arguments to `__call__`. For tensor arguments use `make_tilelang_warmup_tensor(...)` with representative shape, dtype and strides. |
+| `__call__(...)` | Use `@kernel_launcher` from `vllm.model_executor.warmup.jit_warmup_tilelang_helper`. Return `(kernel_args, launch_args)`, optionally followed by `launch_kwargs` and `output`. |
 
-Use `HAS_TILELANG` from `vllm_ascend.ops.tilelang` for package detection without importing the compiler, and gate hardware eligibility separately (for example via `is_950()`).
+Use `HAS_TILELANG` from `vllm_ascend.ops.tilelang` for package detection without importing the compiler, and gate hardware eligibility separately before registering the selected wrapper.
+
+#### Launcher forms
+
+`kernel_args` select the JIT object. `launch_args` are passed to that object. During warmup the upstream decorator accepts `kernel_args` equal to `(compile_key,)` or `()`.
+
+- **Tensor arguments.** The [copy example](#example-copykernel) returns `(key,), (source, destination)`. Warmup substitutes tensor descriptors. The launcher checks the key derived from those descriptors against the registered key.
+- **Lazy kernel factory.** A factory can take only static arguments and return a compiled callable. The launcher selects a single JIT object with `kernel()`, then passes the static fields to it. Call the returned executable with real tensors only at runtime.
+
+For example, suppose a factory takes `(scale, head_tile)`. The owner supplies the JIT object and the finite set of supported head tiles. The factory declares the number of rows and the launch grid as runtime values.
+
+```python
+from typing import NamedTuple
+
+from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
+
+from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
+
+
+class TileKey(NamedTuple):
+    scale: float
+    head_tile: int
+
+
+class HeadTileKernel(AscendTileLangJitKernel[TileKey]):
+    CompileKey = TileKey
+
+    def __init__(self, factory, head_tiles):
+        super().__init__()
+        self._factory = factory
+        self.head_tiles = tuple(head_tiles)
+
+    def dispatch(self, *, scale, head_tile):
+        return self.CompileKey(scale=scale, head_tile=head_tile)
+
+    def get_warmup_keys(self, scale):
+        return self._trace_dispatch(self.dispatch)(scale=scale, head_tile=self.head_tiles)
+
+    def warmup_inputs(self, compile_key):
+        return {"key": compile_key}
+
+    def kernel(self):
+        return self._factory
+
+    @kernel_launcher
+    def __call__(self, key):
+        return (), (key.scale, key.head_tile)
+```
+
+For a fixed scale and head tiles `(16, 32, 64)`, warmup yields three keys regardless of how many row counts the scheduler admits. At runtime the owner selects a tile, calls `self.dispatch(...)` and obtains the executable with `self(key)`. Passing `()` for `kernel_args` skips the comparison with the registered key. Test that the native arguments for every runtime choice match the warmed entries.
 
 ### 3. Connect runtime calls, streams, and workspaces
 
-- Create one wrapper per worker device and reuse the same wrapper instance for registration and runtime calls.
-- TileLang's TVM FFI adapter installs the Torch NPU stream callback automatically and launches on the current PyTorch NPU stream.
-- Allocate persistent scratchpad or output buffers through `current_workspace_manager()` before memory profiling and ACL Graph capture so buffer addresses remain stable across graph replay.
-- Expose production operators through `@torch.library.custom_op` with matching FakeTensor and `mutates_args` declarations for `torch.compile`.
+- Share the selected wrapper across equivalent layers on one device. Keep separate wrappers for different NPU devices and incompatible immutable layouts.
+- TileLang's TVM FFI adapter launches on the current PyTorch NPU stream. Test non-default streams.
+- Reserve persistent workspace through `current_workspace_manager()` before profiling. Retain the storage needed for replay and update batch-dependent metadata in place. Document when a caller must copy a borrowed output.
+- Keep an existing CustomOp or attention boundary where it already covers the operation. For a new boundary, match the schema, FakeTensor behavior and mutation declarations to the implementation.
 
 ### 4. Register in the selected component
 
-Place `register_warmup(...)` in the initialization path of the component that selects and owns the operator:
+The component calls the [operator initializer](../contribution/contributing_tilelang_operators.md#operator-eligibility) when its configuration or cache layout is known. The operator can call `register_warmup(...)` inside that binding. Keep kernel-specific checks out of the generic worker. A disabled or unsupported implementation contributes no registrations.
 
 | Operator owner | Where to register |
 | --- | --- |
 | Model layer | Register in the layer's `__init__`, while `NPUModelRunner.load_model()` holds the upstream `jit_warmup_registry` window open. |
 | Attention / metadata builder | Register in the metadata builder's `__init__` (inside `NPUModelRunner.initialize_kv_cache()`'s active registry window). |
-| Cache-dependent layouts | Register inside `kernel_warmup()` with `with registry.activate():` if compile keys depend on final allocated KV-cache strides or block-table widths. |
+| Cache-dependent layouts | Register when the allocated cache is bound inside the runner's active KV initialization window. Use the actual strides and dtype. If a key becomes known only later, use the same registry's `activate()` around that initialization step before worker warmup. |
 
-If a new initialization path runs outside an active window, enclose it in `with runner.jit_warmup_registry.activate():`. Ordinary component registration does not call `registry.warmup()` directly; the worker owns compilation timing.
+If a new initialization path runs outside an active window, enclose it in `with runner.jit_warmup_registry.activate():`. Let the worker call `kernel_warmup()` to compile registered keys. If a component explicitly warms a kernel outside this flow, document when and why it does so and how it handles disabled registry warmup.
+
+Keep eligibility separate from `dispatch(...)`, which maps an admitted call to a compile key. The presence of a compiled key cannot establish that a particular cache view or batch is safe. An optional path that requires precompiled kernels should check for a cached specialization before launch and decline if it is absent. Do not catch a launch failure and retry a stateful operation.
+
+For a captured segment, Python dispatch normally runs at capture time. A replay with the same graph bucket must remain valid for every allowed change in metadata. If the choice can change within a bucket, select the path outside that segment, express the variation on device or restrict capture to a compatible path.
+
+## Custom launchers and caches
+
+A wrapper that compiles an explicit PrimFunc can still register warmup keys. If it bypasses `AscendTileLangJitKernel.launch()`, the wrapper must check device ownership and look up the executable before launch. During ACL Graph capture, a miss must take a compatible fallback before any state changes or raise a clear error. Document whether the wrapper can compile on demand outside capture.
+
+For an external cache, identify the variants the model can select and verify that the runtime loader can retrieve each required executable on the target device. Registry coverage alone cannot establish that the external cache contains those variants.
 
 ## Example: CopyKernel
 
@@ -150,13 +214,13 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/model_executor/warmup/test_as
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 ```
 
-- For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing) and place single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. Verify cold compilation and second-process persistent-cache reuse when changing compiler integration or dependencies.
+- For production operators, follow the [TileLang testing guidance](../contribution/contributing_tilelang_operators.md#testing). Check that repeated registrations across equivalent layers produce the expected key set. Count compile calls separately from real launches. Exercise cold keys, changed metadata and replay with different inputs. For a split graph, verify both the surrounding graph replays and the eager call between them. For compiler integration or dependency changes, verify reuse in a fresh process.
 
 ## Configuration and troubleshooting
 
 | Setting | Behavior |
 | --- | --- |
-| `kernel_config.enable_jit_warmup` | Enables `kernel_warmup()` registry compilation; defaults to `True`. When `False`, `tilelang` is not loaded during warmup. |
+| `kernel_config.enable_jit_warmup` | Defaults to `True`. With `enforce_eager`, upstream normally disables JIT warmup unless fault tolerance is enabled. Check the effective worker value. When disabled, `kernel_warmup()` returns immediately. Other worker code can still import TileLang or compile lazily outside capture. |
 | `HAS_TILELANG` (`vllm_ascend.ops.tilelang`) | Package availability probe via `find_spec("tilelang")` without importing the compiler; controls whether `AscendTileLangJitKernel` registrations are retained by `kernel_warmup()`. |
 
 `JitWarmupRegistry.warmup()` compiles `VllmTileLangJitKernel` subclasses serially rather than through the Triton thread pool.
@@ -170,5 +234,5 @@ The table below lists common TileLang JIT warmup issues during startup, ACL Grap
 | Empty registry warning at startup | Confirm `register_warmup(...)` ran inside an active `jit_warmup_registry` window and the wrapper subclasses `AscendTileLangJitKernel`. |
 | `TileLang specialization was not warmed before ACL Graph capture.` | Warmup key space missed a runtime dtype, stride, shape, or tuning bucket, or `kernel()` returned a fresh `@tilelang.jit` object whose `_kernel_cache` was empty. |
 | `Use a separate TileLang kernel wrapper for each NPU worker device.` | Do not share one wrapper instance across multiple NPU devices in the same process. |
-| `TileLang warmup inputs produced a different compile key` | Ensure `warmup_inputs(compile_key)` reproduces the exact `kernel_args` returned by `@kernel_launcher __call__`. |
+| `TileLang warmup inputs produced a different compile key` | For a keyed launcher, check that `warmup_inputs(key)` leads to `kernel_args == (key,)`. For a factory using `kernel_args == ()`, inspect the actual static arguments and native cache entries. |
 | Compilation during serving | Inspect `jit_impl.func.parse_args(...)` keys for unaligned strides, unexpected shapes, or missing graph buckets. |

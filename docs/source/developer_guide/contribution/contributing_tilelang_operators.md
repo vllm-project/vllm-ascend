@@ -18,21 +18,17 @@ everything the PR description must state — is in the
 
 - [ ] PR description, stating everything required by
     [What your PR must include](operator_quality_bar.md#what-your-pr-must-include).
-- [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`.
-- [ ] Markdown operator document: `vllm_ascend/ops/tilelang/docs/<operator>.md`, covering functionality, algorithm, parameters, constraints, origin and test entry points per `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`.
-- [ ] Single-card NPU operator tests: `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend the operator's existing test file for additional cases. The directory is reserved for these tests: no scheduled job collects it yet. Register it as an A5-only target in `nightly_config.yaml` when the first operator test is added. Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture so pytest can collect the module when the package is unavailable.
-- [ ] CPU unit tests, when applicable: `tests/ut/model_executor/warmup/` for warmup and wrapper logic, named after the component they exercise; unit tests mirror the source path under `tests/ut/` (see [Write and run tests](testing.md)).
+- [ ] Kernel source and a public Python wrapper under `vllm_ascend/ops/tilelang/`. Update the [operator inventory](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/README.md) with the production caller and operator document.
+- [ ] As the operator author, add or update `vllm_ascend/ops/tilelang/docs/<operator>.md` in the same PR. Follow the [operator documentation template](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md) to describe the algorithm, interface, constraints, origin and tests.
+- [ ] Single-card NPU accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/`. See [Testing](#testing) for placement, collection and guards.
+- [ ] CPU tests for operator logic under `tests/ut/ops/tilelang/` and for shared warmup behavior under `tests/ut/model_executor/warmup/`, as applicable. Cover dispatch at the model or attention entry point that selects the implementation.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md) and [release note guide](https://github.com/vllm-project/vllm-ascend/blob/main/release_notes/README.md).
 
 ## CustomOp and torch.compile registration
 
-- Integrate the operator through an existing CustomOp or attention entry
-    point. The implementation matches the documented inputs, outputs and
-    behavior, including dispatch conditions for hardware, dtype, shape,
-    strides and configuration.
-- Provide the operator schema, FakeTensor implementation and mutation
-    declarations (`mutates_args`) that `torch.compile` requires, matching
-    the runtime behavior.
+Reuse the existing CustomOp or attention entry point when it already owns the graph boundary. Document which code runs during capture, on replay, or eagerly between captured segments. Keep the public signature and output ownership compatible with the fallback.
+
+For a new or changed graph-visible operator, keep its schema, FakeTensor implementation and `mutates_args` consistent with the real outputs, aliases and writes. An internal helper can rely on the existing boundary if it already accounts for all observable effects, including writes to persistent state.
 
 ## TileLang operator coding guidelines { #tilelang-operator-coding-guidelines }
 
@@ -41,29 +37,36 @@ applies. In addition:
 
 ### Public interface and integration
 
-- Expose a Python wrapper; callers use it instead of compiling or launching a PrimFunc directly.
-- Encapsulate input validation, output allocation, compile-key construction and tiling in the wrapper.
-- Keep compiler imports inside worker-side methods. Use `HAS_TILELANG` from `vllm_ascend.ops.tilelang` for package detection and check hardware and operator support separately.
+Keep the algorithm, communication and fallback in the model layer or attention backend. For example, an attention backend can choose packed sparse attention and supply a logical cache view and a block table. The TileLang implementation owns its supported head counts, packed widths, strides and tiling choices. Adding support for another head count should normally change only the operator and its tests.
 
-### Interface structure example
+Keep batch preparation with the component that owns the data. When removing empty requests, use the same row mapping for offsets, state indices and initial-state flags. Refresh the contents of persistent buffers for each batch.
 
-The following pseudocode shows the interface boundaries; it is not a runnable operator implementation. The component retains one JIT wrapper per worker device.
+### Operator eligibility
+
+Evaluate a condition when its inputs become available. Give each rule one owner. The following stages describe when to check conditions. They do not require separate classes or a common registry.
+
+| When | What to decide | Where |
+| --- | --- | --- |
+| Layer construction | Can this implementation serve the configured role, parallel layout, model dimensions and dtypes on this worker? | A lightweight initializer in the operator package. Use the [hardware profile](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/device/hardware_profile.py) for device capabilities. `HAS_TILELANG` only checks package discovery. Defer compiler imports until needed. |
+| Cache binding | Does the allocated state have a supported dtype, page stride and layout? | The operator's binding code. Register reachable keys when the required fields are final. Invalidate any previous binding when the cache changes. |
+| Batch preparation | Which requests are active and how are they laid out? | The metadata builder prepares facts shared across layers. The operator decides whether it supports that batch and whether to use the fast path. |
+| Launch | Are the actual views, offsets, devices, execution mode and selected specialization usable? | The public wrapper. Check the actual operands before copying, allocating temporary outputs or writing state. Use host metadata without reading device tensor values back to the CPU. |
+
+For an optional implementation, the initializer can return a callable or `None`. On a valid but unsupported batch the callable can decline before changing caller-visible state. The caller then invokes the existing implementation once with compatible inputs. Use an unambiguous status if `None` already means a successful in-place update. Invalid public inputs and unexpected compilation or execution failures must retain their diagnostics.
+
+The following pseudocode illustrates the call site after binding. The caller resolves the logical cache and any block-table override for both implementations.
 
 ```python
-class YourOp:
-    def __init__(self):
-        self._kernel = YourOpJitKernel()
-
-    def register_warmup(self, inputs):
-        self._kernel.register_warmup(inputs)
-
-    def __call__(self, input):
-        output = ...
-        self._kernel(input, output)
-        return output
+if self.fast_attention is not None:
+    result = self.fast_attention(query, cache, indices, table, metadata)
+    if result is not None:
+        return result
+return native_attention(query, cache, indices, table, metadata)
 ```
 
-Call `register_warmup(...)` during the active registry window, then use the same component's public entry point for runtime calls.
+Pass the facts the operator needs through existing typed inputs. Avoid passing the entire attention implementation or runner to a predicate. If a decision changes earlier work, such as how a convolution packs its output, expose a small compiler-free predicate from the operator package and reuse it at both sites. Check actual views again when the earlier decision cannot guarantee their layout.
+
+Separate correctness constraints from performance thresholds. For a threshold, document the workload and test both sides. A small batch can be legal for a kernel and still run faster on the native path. Keep tuning constants with the code that makes that choice.
 
 ### 950PR&950DT Products kernel design
 
@@ -78,7 +81,7 @@ See [Writing Ascend Kernels](https://github.com/tile-ai/tilelang/blob/v0.1.15/ti
 
 ## JIT specialization and recompilation { #jit-specialization-and-recompilation }
 
-`AscendTileLangJitKernel` reuses the upstream `VllmTileLangJitKernel`. An immutable compile key deduplicates warmup work; TileLang's native specialization keys control runtime cache reuse. Include every input or option that changes the PrimFunc or compilation settings:
+`AscendTileLangJitKernel` reuses the upstream `VllmTileLangJitKernel`. Use a frozen, hashable `CompileKey` and one `dispatch(...)` method to map runtime inputs to that key. In `get_warmup_keys(...)`, prefer `self._trace_dispatch(self.dispatch)(...)` with the reachable choices. The registry deduplicates keys per wrapper. The key must distinguish all choices that change the PrimFunc or compilation settings for a given wrapper.
 
 | Input or configuration | Compile-key requirement |
 | --- | --- |
@@ -87,7 +90,7 @@ See [Writing Ascend Kernels](https://github.com/tile-ai/tilelang/blob/v0.1.15/ti
 | Optional arguments | Include presence or mode when it changes the PrimFunc interface or implementation. |
 | Compiler options | Include choices affecting pass configuration, compiler flags or the executor interface, such as `out_idx`. |
 
-Do not add launch-time tensor contents or full addresses to the key unless the implementation embeds them into the compiled program. Source, compiler, target and cache-state changes can also affect TileLang's persistent artifact reuse; a wrapper cache hit and a persistent-cache load are distinct from compilation.
+Classify a field by how the kernel uses it. A page stride embedded in indexing belongs in the key. A stride passed through `T.StridedTensor` as a dynamic scalar can vary between calls. Likewise, a core count that changes tiling or generated code belongs in the key or the immutable wrapper layout. A runtime grid size alone does not. Keep tensor contents and addresses out of the key unless the generated program embeds them.
 
 Keep request counts and token rows as runtime inputs when the operator and backend support them. If they must affect code generation, document the bounded set of compile keys, how inputs map to them, and what happens outside that set.
 
@@ -99,22 +102,15 @@ See [TileLang JIT warmup on Ascend](../Design_Documents/tilelang_jit_warmup.md) 
 
 ### Implement the JIT wrapper
 
-Subclass `AscendTileLangJitKernel` from `vllm_ascend.ops.tilelang.ascend_jit_warmup` and implement:
-
-| Method | Purpose |
-| --- | --- |
-| `kernel(key)` | Return the selected TileLang JIT implementation. Import TileLang lazily and retain the JIT instance for runtime cache reuse. |
-| `get_warmup_keys(...)` | Return the compile keys for the registered warmup inputs. |
-| `warmup_inputs(key)` | Supply every `__call__` argument using upstream `TileLangWarmupTensor` metadata where tensors are required. |
-| `__call__` | Use upstream `@kernel_launcher` to describe kernel selection and launch arguments. |
+For a new `@tilelang.jit` operator, subclass `AscendTileLangJitKernel` from `vllm_ascend.ops.tilelang.ascend_jit_warmup`. Implement `dispatch`, `get_warmup_keys`, `warmup_inputs`, `kernel` and a `__call__` decorated with `@kernel_launcher`. Follow the [launcher examples](../Design_Documents/tilelang_jit_warmup.md#launcher-forms) for tensor arguments and kernel factories. Reuse the inherited compile and warmup methods.
 
 Use upstream TileLang's `tilelang.ascend.language` dialect. Configure the JIT implementation with `target="ascend"` and `execution_backend="tvm_ffi"`, together with the operator's compiler options. Keep the warmup path free of tensor-data access, device allocations and kernel execution.
 
 ### Register warmup and reuse the wrapper
 
-Create one wrapper per worker device. Call `register_warmup(...)` inside the model runner's active `JitWarmupRegistry` window and register all reachable graph buckets. Registration outside an active registry window is a no-op. Call the same wrapper with real tensors for runtime execution.
+Share a wrapper across equivalent layers on one worker device. Use separate wrappers for incompatible immutable layouts or roles. Register the selected wrapper inside an active `JitWarmupRegistry` window once the inputs to dispatch are known. For strides determined by the allocated cache, register at cache binding. Registration outside a window is a no-op.
 
-The worker compiles registered TileLang kernels before ACL Graph capture. Upstream `compile(key)` reuses the wrapper's launch specification to compile without executing the operator and populates TileLang's native call cache. The Ascend adapter checks device ownership and rejects a compilation miss during ACL Graph capture.
+Cover the distinct keys reachable from all graph buckets. Reuse the same wrapper and JIT object at runtime. Define what happens when the key is absent. An optional path may select a compatible fallback before launch. The Ascend launcher rejects a miss during capture.
 
 ### Integrate execution
 
@@ -144,4 +140,8 @@ pytest -q tests/e2e/pull_request/one_card/test_tilelang_integration.py
 
 These tests cover compilation, cache reuse, device ownership, stream and graph execution, workspace reuse, and FakeTensor integration. The smoke test in the PR suite uses example kernels to exercise the infrastructure. Validate each production operator with its own single-card accuracy tests and the model coverage described above.
 
-Single-card accuracy tests belong in `tests/e2e/nightly/single_node/ops/tilelang/`, deliberately outside the shared `singlecard_ops/` directory that the A3 and A5 nightly jobs both collect. The directory is reserved for TileLang operator tests and is not collected by any nightly job; register it as an A5-only nightly target when the first operator test lands. See [Testing](testing.md) for PR coverage requirements and runner selection.
+For new single-card accuracy tests, use `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend an existing operator test in place. Use a module-level `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")`, check any additional dependencies, and defer compiler imports until the test or fixture runs.
+
+Before claiming scheduled coverage, check [nightly test selection](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/nightly_config.yaml) and the test's skip guards. A job selecting `singlecard_ops/` does not collect tests in its sibling `tilelang/` directory. Report which tests actually ran.
+
+Check that a statically unsupported layer registers no keys. Exercise an accepted call, a declined batch and a missing specialization. Verify which implementation ran, that fallback ran at most once and that the declined path left inputs and state intact. Check padding and untouched state slots as well as valid outputs. During graph replay, vary input data and metadata, verify which backend ran and check that no new compilation occurred. Report cold compilation, persistent-cache loading and steady execution separately.

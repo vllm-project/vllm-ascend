@@ -4,12 +4,19 @@ Use the [TileLang operator contribution guide](../../../../docs/source/developer
 when reviewing kernels, their public wrappers, callers and tests. Trace each
 finding to a changed line and a concrete input or execution path.
 
-- `L2-tilelang#dispatch-contract` [Default: MUST-FIX]: Follow each changed dispatch branch into its
-  wrapper and check hardware, dtype, shape, stride and config gates. For a valid
-  input outside the TileLang path's supported range, verify the documented
-  fallback can consume the same input. Verify `torch.library.custom_op` schema,
-  FakeTensor implementation and `mutates_args` declarations match the runtime
-  behavior.
+- `L2-tilelang#dispatch-contract` [Default: MUST-FIX]: Trace an accepted and a declined call
+  through the changed selector and wrapper. Check device, configuration, cache
+  layout, batch and actual tensor views. Verify that fallback accepts the same
+  logical inputs and cannot repeat a caller-visible write after a partial launch.
+  For graph-visible changes, check the schema, FakeTensor behavior and mutation
+  declarations at the owning boundary. Report a correctness defect only with
+  a concrete input or execution path.
+- `L2-tilelang#eligibility-ownership` [Default: SHOULD-FIX]: Check for TileLang-only
+  layout constants or tuning thresholds duplicated in a shared backend. Identify
+  the rule, the affected sites and how a parameter change could cause drift.
+  A shared predicate needed before input preparation and a later check of a
+  dynamic view can both be necessary. Do not prescribe helper names or flag a
+  condition solely because it appears in the caller.
 - `L2-tilelang#kernel-design` [Default: MUST-FIX]: Check `T.Kernel` block ownership, partial tiles,
   padding and write boundaries. Verify Cube vs Vector (`T.SimtVF` / `T.SimdVF`)
   division (noting `T.Parallel` inside `T.SimtVF` does not auto-tensorize to
@@ -27,20 +34,26 @@ finding to a changed line and a concrete input or execution path.
   allocated via `current_workspace_manager()`, verify storage is retained across
   ACL Graph replay, output addresses stay stable, and writes stay within
   allocated bounds without clobbering adjacent slots across non-default streams
-  or repeated invocations.
+  or repeated invocations. For recurrent updates, trace a subsequent call
+  that consumes the written state. Check that a test reset does not hide
+  incorrect writeback.
 - `L2-tilelang#numerics` [Default: MUST-FIX]: Compare accumulator dtype, reductions, casts and
-  rounding points against an independent reference implementation. For data
-  movement or integer/index outputs, require exact comparison.
+  rounding points against an independent reference implementation. When
+  several operations share an accumulator, check which one initializes it
+  and which must preserve earlier contributions. For data movement or
+  integer/index outputs, require exact comparison.
 - `L2-tilelang#warmup-and-specialization` [Default: SHOULD-FIX]: Check that `tilelang` is imported
   lazily inside worker-side methods and package detection uses `HAS_TILELANG`.
-  Verify that the wrapper subclasses `AscendTileLangJitKernel` and configures
+  For the standard launcher, verify the wrapper subclasses
+  `AscendTileLangJitKernel` and configures
   `target="ascend"` with `execution_backend="tvm_ffi"`.
   Trace changing shapes, dtypes, strides, tiling choices, optional arguments and
   compiler options into the compile key and verify request counts or token rows
-  are kept runtime where supported (or bounded and documented). Where warmup is
-  used, verify `AscendTileLangJitKernel` registers all reachable ACL Graph
-  buckets inside an active `JitWarmupRegistry` window and reuses the same
-  wrapper at runtime so capture does not miss.
+  stay dynamic where supported (or bounded and documented). For registry
+  warmup, check registration inside an active `JitWarmupRegistry` window
+  and wrapper reuse at runtime. For each reachable graph bucket, verify a
+  warmed key or a safe fallback. For [custom launchers and caches](../../../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md#custom-launchers-and-caches),
+  check which cache the launcher actually uses and how it handles a miss.
 - `L2-tilelang#performance-evidence` [Default: SHOULD-FIX]: Match each speedup claim to its baseline,
   shapes, device and measurement methodology. Check that cold compilation,
   cache restoration and steady execution are separated, and persistent workspace

@@ -22,7 +22,7 @@
 ## Parameters
 
 > [!NOTE]
-> All parameters are required.
+> Mark optional arguments and state what happens when they are omitted. For output buffers, specify who owns the storage and how long it remains valid.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -31,7 +31,11 @@
 
 - Shape, dtype, stride, alignment, and value-range constraints of each input and output parameter
 - On-chip buffer/UB limits, persistent workspace requirements, graph-mode (`ACL Graph`) and `torch.compile` support
-- Compile-key domain, specialization boundaries, and JIT warmup scope/configuration
+- Which conditions are checked at initialization, cache binding, batch preparation and launch
+- Which thresholds select among valid implementations and the workloads that justify them
+- When keys are registered and which device and layouts share a wrapper
+- Compile-key fields, dynamic arguments, reachable variants and the source of compiled executables
+- Fallback for valid unsupported inputs, how a declined call preserves state, and behavior on disabled warmup or cache misses inside and outside capture
 
 ## Origin and Differences
 
@@ -45,10 +49,12 @@
 > [!NOTE]
 > **Test Case Instructions**
 >
-> - Place single-operator accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`, outside the shared `singlecard_ops/` suite.
+> - Place new single-operator accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`, outside the shared `singlecard_ops/` suite.
 > - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.
-> - Specify the reference implementation and apply the unified precision tolerance criteria from `docs/source/developer_guide/contribution/contributing_tilelang_operators.md`.
+> - Specify the reference implementation and apply the [reference accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). Check copied data, indices and untouched state exactly.
+> - For an optional implementation, identify a case that runs the kernel and one that takes the fallback. Show how the test distinguishes the two paths.
+> - For stateful updates, check the next call using the state written by the first call. Resetting the state between calls only tests independent executions.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py
@@ -56,9 +62,6 @@ pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py
 
 ## Example
 
-Until the first production TileLang operator lands under `vllm_ascend/ops/tilelang/`, refer to the committed infrastructure smoke test as the working reference:
+Show one representative input from a production caller, the selected implementation and the expected output or state update. Link the operator test that checks this case. If the operator can decline a call, give an input that takes the fallback and explain which condition changed.
 
-- **Integration reference**: `tests/e2e/pull_request/one_card/test_tilelang_integration.py` (`CopyKernel` and `MatmulKernel`)
-- **Warmup design guide**: `docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md`
-
-The reference test exercises `AscendTileLangJitKernel` warmup registration, cache reuse, persistent workspaces, non-default streams, ACL Graph capture/replay, and `torch.compile` FakeTensor integration. Replace this section with a worked production operator doc under `vllm_ascend/ops/tilelang/docs/<operator>.md` and its single-card accuracy test under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py` once the first production operator merges.
+For the default launcher, see [TileLang JIT warmup on Ascend](../../../../docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md) and the [CopyKernel and MatmulKernel integration tests](../../../../tests/e2e/pull_request/one_card/test_tilelang_integration.py).
