@@ -1574,6 +1574,17 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         with self.assertRaises(ValueError):
             RejectionSamplerConfig(posterior_threshold=1.5)
 
+        # Lax float parsing turns "NaN"/"inf" into nan/inf, and nan < 0 is
+        # False: an explicit finiteness check is required or non-finite
+        # alphas slip through (a NaN only fails later in the sampler; +inf
+        # reaches the kernel's POSTERIOR_ALPHA).
+        for value in ("NaN", "Infinity", "-Infinity", float("nan"), float("inf"), float("-inf"), -1):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "posterior_alpha must be finite"):
+                RejectionSamplerConfig(posterior_alpha=value)
+        for value in (0, "0", 0.4, "1.5"):
+            with self.subTest(value=value):
+                self.assertEqual(RejectionSamplerConfig(posterior_alpha=value).posterior_alpha, float(value))
+
     def test_finegrained_tp_config_rejects_negative_size(self):
         with self.assertRaisesRegex(ValueError, "lmhead_tensor_parallel_size must be non-negative"):
             FinegrainedTPConfig(lmhead_tensor_parallel_size=-1)
