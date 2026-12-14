@@ -777,13 +777,26 @@ class BigTensorLoader(BigTensorDefaultLoader):
         return tmp_blob
 
     def _publish_snapshot(self, blob_path: str, manifest_path: str, tmp_blob: str, manifest: dict) -> None:
-        """Atomically install the blob, then its manifest, and report the result."""
-        os.replace(tmp_blob, blob_path)
+        """Install the blob and its manifest without ever pairing a new blob
+        with a stale manifest.
+
+        The manifest is written completely to its temporary file first, so a
+        disk error cannot leave a half-written final manifest. The stale
+        manifest is then removed before the new blob is renamed into place:
+        from that point on, any failure or interruption leaves the directory
+        without a manifest, which the loader treats as "no usable snapshot"
+        and falls back to a fresh load. The reverse pairing (new blob
+        described by the old manifest's offsets) would silently corrupt
+        weights at the next restore.
+        """
         directory = os.path.dirname(manifest_path) or "."
         manifest_fd, tmp_manifest = tempfile.mkstemp(prefix=".bigtensor-", suffix=".json.tmp", dir=directory)
         try:
             with os.fdopen(manifest_fd, "w") as f:
                 json.dump(manifest, f)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(manifest_path)
+            os.replace(tmp_blob, blob_path)
             os.replace(tmp_manifest, manifest_path)
         except BaseException:
             with contextlib.suppress(OSError):
