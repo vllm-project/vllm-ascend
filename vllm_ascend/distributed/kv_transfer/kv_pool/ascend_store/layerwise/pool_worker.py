@@ -1595,8 +1595,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _expand_gva_ranges(self, layers: list[list[LayerTransferTask]]) -> None:
         # Reuse the selection only. Workers own each task's ranges and completion keys.
-        last = getattr(self, "group_num_layers", {}).get(0, self.num_layers) - 1
         for src in layers[0]:
+            last = getattr(self, "group_num_layers", {}).get(src.group_id, self.num_layers) - 1
             for i in range(1, self.num_layers):
                 layers[i].append(
                     LayerTransferTask(
@@ -1605,7 +1605,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                             LayerBlockRange(b.request, b.start_block, b.end_block, b.partial_block_index)
                             for b in src.block_ranges
                         ],
+                        group_id=src.group_id,
                         layer_idx_in_group=i,
+                        use_key_major_ranges=src.use_key_major_ranges,
                         final_group_layer=i == last,
                     )
                 )

@@ -3432,6 +3432,20 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 )
                 self.assertEqual(worker._reuse_gva_ranges, enabled)
 
+    def test_expand_gva_ranges_preserves_source_metadata(self):
+        worker = self._make_worker()
+        # Non-default values make it observable if expansion relies on constructor defaults.
+        worker.group_num_layers = {0: 1, 1: 2}
+        source = LayerTransferTask(layer_id=0, block_ranges=[], group_id=1, use_key_major_ranges=True)
+        layers = [[source], []]
+
+        worker._expand_gva_ranges(layers)
+
+        (expanded,) = layers[1]
+        self.assertEqual(expanded.group_id, source.group_id)
+        self.assertTrue(expanded.use_key_major_ranges)
+        self.assertTrue(expanded.final_group_layer)
+
     def test_reuse_gva_ranges_keeps_independent_step_and_layer_tasks(self):
         worker = self._make_worker()
         worker.group_num_layers = {0: 2}
