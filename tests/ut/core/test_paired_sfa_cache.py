@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -124,6 +125,40 @@ def test_pipeline_projection_retains_only_local_slot_cost():
         KVCacheGroupSpec([n for n in g.layer_names if int(n.split(".")[2]) < 24], g.kv_cache_spec) for g in groups
     ]
     assert paired_sfa_pool_bytes(projected) == 6 * (1007616 + 202752)
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires native KV cache manager configs")
+def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    config = make_config()
+    config.model_config.max_model_len = 8192
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    inputs = make_layer_cache_configs(make_specs())
+    layout = kvi.AttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, page_size_padded=1536 * 656
+    )
+    names = [f"model.layers.{index}.attn" for index in range(93, 96)]
+    for name, lookahead in zip(names, (4, 4, 5), strict=True):
+        manager = DFlashSlidingWindowManager.config(
+            sliding_window=2048, num_speculative_tokens=3, num_lookahead_tokens=lookahead
+        )
+        layer = kvi.KVCacheLayerConfig(manager, layout, is_draft=True)
+        inputs[name] = replace(layer, spec=bridge_attention_layout(layer))
+
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, inputs)
+    assert [group.layer_names for group in groups[4:]] == [names[:2], names[2:]]
+    assert [group.manager_config for group in groups[4:]] == [
+        inputs[names[0]].manager_config,
+        inputs[names[2]].manager_config,
+    ]
+
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=12)
+    regions = plan.kv_cache_tensors[-len(names) :]
+    page_bytes = 2 * 128 * 64 * torch.bfloat16.itemsize
+    assert [region.layers for region in regions] == [[name] for name in names]
+    assert [region.block_stride for region in regions] == [page_bytes] * len(names)
 
 
 def test_dspark_preserves_target_recurrent_budget_and_order():
@@ -454,28 +489,20 @@ def test_window_page_sizing_preserves_ownership_and_policy(target_block, overrid
     assert original == before
 
 
-@pytest.mark.parametrize(
-    "connector,nested,native,expected_blocks",
-    [
-        ("MooncakeConnectorV2", False, False, [128, 128]),
-        ("MooncakeConnectorV2", True, False, [128, 128]),
-        ("MooncakeConnectorV2", True, True, [128, 128]),
-        ("DecodeBenchConnector", True, False, [1536, 128]),
-    ],
-)
-def test_window_transfer_peers_preserve_compatible_blocks(connector, nested, native, expected_blocks):
+@pytest.mark.parametrize("native,expected_blocks", [(False, [1536, 128]), (True, [128, 128])])
+def test_window_transfer_peers_keep_local_manager_blocks(native, expected_blocks):
     if native and vllm_version_is("0.34.0"):
         pytest.skip("Native manager configs require vLLM main.")
-    transfer = {"kv_connector": connector}
-    if nested:
-        transfer = {
-            "kv_connector": "MultiConnector",
-            "kv_connector_extra_config": {"connectors": [transfer, {"kv_connector": "PreemptOffloadConnector"}]},
-        }
+    transfer = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "PreemptOffloadConnector"}]
+        },
+    )
     blocks = []
     for target_block, dcp in [(12288, 8), (1536, 1)]:
         config, target, draft = _window_case(target_block, dcp=dcp)
-        config.kv_transfer_config = SimpleNamespace(**transfer)
+        config.kv_transfer_config = transfer
         groups, _ = _window_groups(config, target | {"model.layers.93.attn": draft}, native=native)
         assert groups[-1].layer_names == ["model.layers.93.attn"]
         blocks.append(groups[-1].kv_cache_spec.block_size)
@@ -509,6 +536,94 @@ def test_window_layers_use_dense_regions_in_one_shared_pool():
         assert (tensor.offset, tensor.block_stride, tensor.layer_stride) == (cursor, page, page * 65)
         cursor += tensor.layer_stride
     assert cursor == plan.kv_cache_tensors[0].size
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Only spec-owned manager blocks can be resized.")
+@pytest.mark.parametrize(
+    "batch,partition,prefix,dcp,interleave,expected",
+    [
+        (12288, "24,24,24,21", None, 8, 128, 512),
+        (24576, "24,24,24,21", None, 8, 128, 768),
+        (12288, "24,24,24,21", 384, 8, 128, 384),
+        # The target interleave does not apply to replicated draft pages.
+        (12288, "24,24,24,21", None, 4, 1536, 384),
+        # A target-heavy first stage must also back every ID used by the draft.
+        (12288, "60,12,12,9", None, 8, 128, 768),
+    ],
+)
+def test_pp_prefill_gqa_uses_window_budget_and_local_pool_cost(
+    monkeypatch, batch, partition, prefix, dcp, interleave, expected
+):
+    config, target, draft = _window_case(1536, dcp=dcp, extra_retained_tokens=0)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    config.model_config.get_total_num_hidden_layers = lambda: 93
+    config.model_config.max_model_len = 1 << 20
+    config.parallel_config.pipeline_parallel_size = 4
+    config.parallel_config.cp_kv_cache_interleave_size = interleave
+    config.cache_config.prefix_match_unit = prefix
+    config.max_in_flight_tokens = 5 * batch
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_producer",
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}]},
+    )
+    drafts = {f"model.layers.{i}.attn": draft for i in range(93, 98)}
+    groups = paired_sfa_cache_groups(config, target | drafts)
+    assert groups[:-1] == paired_sfa_cache_groups(config, target)
+    assert groups[-1].kv_cache_spec.kv_cache_specs == {name: replace(draft, block_size=expected) for name in drafts}
+    assert draft.block_size == 128
+    if dcp == 4:
+        from vllm.model_executor.models.utils import extract_layer_index
+        from vllm.v1.core import kv_cache_planning as planning
+
+        # The final stage holds the draft and must admit a full request within 7 GiB.
+        local = {name: spec for name, spec in target.items() if extract_layer_index(name) >= 72} | drafts
+        projected = planning._project_kv_cache_groups_to_worker(groups, local)
+        required = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, projected)
+        assert required <= 7 * (1 << 30)
+
+
+@pytest.mark.parametrize("role,override", [("kv_consumer", None), ("kv_both", None), ("kv_producer", 500)])
+def test_pp_prefill_gqa_preserves_other_roles_and_explicit_pool_sizes(role, override):
+    config, target, draft = _window_case(1536, dcp=8)
+    config.parallel_config.pipeline_parallel_size = 4
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role)
+    config.cache_config.num_gpu_blocks_override = override
+    groups = paired_sfa_cache_groups(config, target | {"model.layers.93.attn": draft})
+    assert groups[-1].kv_cache_spec.block_size == draft.block_size
+
+
+@pytest.mark.parametrize("override", [None, 169])
+def test_mooncake_gqa_pool_capacity_for_128k_requests(record_property, override):
+    config, target, draft = _window_case()
+    config.cache_config.num_gpu_blocks_override = override
+    config.model_config.max_model_len = 131072 + 1024
+    config.cache_config.mamba_cache_mode = "none"
+    # Prefix caching is off in this deployment: recurrent groups retain one
+    # live state, while their manager alignment follows the service's 140K cap.
+    target = {
+        name: replace(spec, block_size=143360, mamba_cache_mode="none") if isinstance(spec, MambaSpec) else spec
+        for name, spec in target.items()
+    }
+    config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+    drafts = {f"model.layers.{layer}.attn": draft for layer in range(93, 98)}
+    groups = paired_sfa_cache_groups(config, target | drafts)
+    budget = int(37.2 * (1 << 30))
+    pool_blocks = budget // paired_sfa_pool_bytes(groups)
+    request_blocks = sum(
+        (group.kv_cache_spec.max_memory_usage_bytes(config) + group.kv_cache_spec.page_size_bytes - 1)
+        // group.kv_cache_spec.page_size_bytes
+        for group in groups
+    )
+    record_property("pool_blocks", pool_blocks)
+    record_property("blocks_per_128k_request", request_blocks)
+    record_property("draft_manager_block_size", groups[-1].kv_cache_spec.block_size)
+    if override is None:
+        assert pool_blocks >= 8 * request_blocks
+    else:
+        assert groups[-1].kv_cache_spec.block_size == draft.block_size == 128
+        plan = paired_sfa_cache_config(config, groups, num_blocks=override)
+        assert max(t.size for t in plan.kv_cache_tensors) <= budget
 
 
 @pytest.mark.parametrize("dcp,sharded,block_size", [(1, False, 128), (8, False, 128), (8, True, 1536)])

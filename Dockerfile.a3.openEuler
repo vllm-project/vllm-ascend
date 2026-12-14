@@ -78,7 +78,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     python3 -m pip cache purge
 
 # ===== Install FLA and flash_attn_npu =====
-ARG FLA_VERSION="26.11.0.dev20261126"
+ARG FLA_VERSION="26.11.0.dev20261210"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_VERSION="0.3.14.post1"
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
