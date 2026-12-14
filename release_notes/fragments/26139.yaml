@@ -1,0 +1,6 @@
+pr: 26139
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 GDN prefill on eight A5 NPUs can now overlap input gathering with BF16 QKVZ projection
+      for 16,384-token chunks in eager TP8 sequence parallelism with HCCL_OP_EXPANSION_MODE=CCU_SCHED.
