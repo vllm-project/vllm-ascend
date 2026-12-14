@@ -800,3 +800,17 @@ def test_arch22_repeated_selection(delta):
                 assert not expected[3][:, 0].any()
                 assert expected[3][0, 2].item() == topk + 3 * shift + int(change != 0)
                 torch.testing.assert_close(actual, expected)
+
+        # Replay the same graph with different page layouts and token orders.
+        # The union fits both capacities even when the windows share no tiles.
+        pages = source.clone()
+        permuted = (original * 17) % topk
+        for layout in (pages.flip(1), pages):
+            source.copy_(layout)
+            for tokens in (original, permuted):
+                logical.copy_(tokens + offsets * 512)
+                graph.replay()
+                expected = run(2 * topk)
+                assert not expected[3][:, 0].any()
+                assert expected[3][0, 2].item() == topk + 3 * 512
+                torch.testing.assert_close(actual, expected)
