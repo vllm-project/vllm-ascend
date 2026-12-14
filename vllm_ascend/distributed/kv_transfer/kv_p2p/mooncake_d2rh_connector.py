@@ -21,7 +21,6 @@ import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core import kv_cache_utils
@@ -35,7 +34,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     KVCacheSendingThread,
     KVCacheTaskTracker,
     MooncakeAgentMetadata,
-    MooncakeConnectorMetadata,
     RemotePortInfo,
     SizedDict,
     build_layer_name_to_metadata_idx,
@@ -2561,35 +2559,9 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
 class MooncakeD2RHConnectorV1(BaseMooncakeConnector):
     """V1 connector interface with D Host staging scheduler/worker extensions."""
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        role: KVConnectorRole,
-        kv_cache_config: KVCacheConfig | None = None,
-    ):
-        assert vllm_config.kv_transfer_config is not None
-        self._kv_transfer_config = vllm_config.kv_transfer_config
-        self.engine_id = self._kv_transfer_config.engine_id
-        self._connector_metadata = MooncakeConnectorMetadata()
-        self.connector_scheduler: MooncakeConnectorScheduler | None
-        self.connector_worker: MooncakeConnectorWorker | None
-
-        if role == KVConnectorRole.SCHEDULER:
-            assert kv_cache_config is not None
-            self.connector_scheduler = MooncakeConnectorScheduler(
-                vllm_config,
-                str(self.engine_id),
-                kv_cache_config,
-            )
-            self.connector_worker = None
-        elif role == KVConnectorRole.WORKER:
-            assert kv_cache_config is not None
-            self.connector_scheduler = None
-            self.connector_worker = MooncakeConnectorWorker(
-                vllm_config,
-                str(self.engine_id),
-                kv_cache_config,
-            )
+    @staticmethod
+    def _get_connector_classes() -> tuple[type[MooncakeConnectorScheduler], type[MooncakeConnectorWorker]]:
+        return MooncakeConnectorScheduler, MooncakeConnectorWorker
 
 
 # Preserve the configured connector name for external plugin loading.
