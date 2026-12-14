@@ -5,7 +5,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 import zmq
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_layerwise_connector as layerwise_connector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common import transport
+
+
+def test_layerwise_group_ids_behavior():
+    src_groups, dst_groups = layerwise_connector.group_contiguous_ids([1, 2, 3, 5, 6], [10, 11, 12, 14, 15])
+    assert src_groups == [[1, 2, 3], [5, 6]]
+    assert dst_groups == [[10, 11, 12], [14, 15]]
 
 
 def test_zmq_ctx_rejects_unknown_type():
