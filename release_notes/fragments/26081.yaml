@@ -1,0 +1,8 @@
+pr: 26081
+entries:
+  - category: performance
+    text: >-
+      MiniMax M3 on Ascend A5 skips one full output copy per FP8 Union
+      prefill call when the destination is contiguous BF16. Install a wheel
+      with the updated Ascend extension or rebuild it from source to enable
+      direct output. Older extensions keep the existing copy path.
