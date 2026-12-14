@@ -6,8 +6,9 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1 import kv_cache_interface as kvi
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
 
@@ -43,21 +44,23 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
 
     def test_owner_map_survives_real_config_copy(self):
         def make_config(layer_names):
-            return KVCacheConfig(
-                num_blocks=1,
-                kv_cache_tensors=[],
-                kv_cache_groups=[
-                    KVCacheGroupSpec(
-                        layer_names=layer_names,
-                        kv_cache_spec=FullAttentionSpec(
-                            block_size=16,
-                            num_kv_heads=1,
-                            head_size=1,
-                            dtype="uint8",
-                        ),
-                    )
-                ],
+            spec = FullAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=1,
+                dtype="uint8",
             )
+            if hasattr(kvi, "KVCacheGroup"):
+                from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+                group = kvi.KVCacheGroup(
+                    {name: spec for name in layer_names},
+                    FullAttentionManager.config(),
+                    spec.block_size,
+                )
+            else:
+                group = kvi.KVCacheGroupSpec(layer_names, spec)
+            return kvi.KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[group])
 
         configs = [make_config([]), make_config(["layer.0"])]
         vllm_config = SimpleNamespace(
