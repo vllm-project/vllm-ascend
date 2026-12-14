@@ -1,0 +1,9 @@
+pr: 26078
+entries:
+  - category: breaking
+    text: >-
+      With automatic prefix caching on vLLM v0.34.0, supported Mooncake P/D
+      and AscendStore connectors now include the following tokens required
+      by MTP in prefix hashes by default. Prefixes stored with the old hashes
+      can miss. Upgrade prefill and decode together, use matching drafter and
+      hash settings, and let the cache warm up again.
