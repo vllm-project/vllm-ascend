@@ -64,6 +64,8 @@ def expert_factory(load_hook_class, monkeypatch):
         top_k=2,
         slots=2,
         layer_name="model.layers.0.mlp.experts",
+        router=None,
+        substitution_threshold=None,
         **cache_options,
     ):
         is_fp8 = kind == "mxfp8"
@@ -104,6 +106,7 @@ def expert_factory(load_hook_class, monkeypatch):
         layer = torch.nn.Module()
         layer.layer_name, layer.local_num_experts, layer.top_k, layer.activation = layer_name, experts, top_k, "silu"
         layer.moe_config = SimpleNamespace(device="cpu", is_sequence_parallel=False, has_bias=False)
+        layer.router = router
         for name in MXFPExpertAdapter.tensor_names:
             output = 128 if name.startswith("w13") else 64
             width = 2 if name.endswith("_scale") else (64 if is_fp8 else 32)
@@ -113,7 +116,9 @@ def expert_factory(load_hook_class, monkeypatch):
         layer._expert_offload_binding = LayerOffloadBinding(
             layer,
             scheme,
-            ExpertOffloadConfig(enabled=True, num_device_experts=slots),
+            ExpertOffloadConfig(
+                enabled=True, num_device_experts=slots, resident_substitution_threshold=substitution_threshold
+            ),
             **cache_options,
         )
         for name, param in layer.named_parameters():
