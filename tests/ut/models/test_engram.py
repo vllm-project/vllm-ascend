@@ -324,6 +324,21 @@ def test_edp_row_shard_loads_checkpoint_offset_and_preserves_padding(
         assert table.weight_scale_inv is None
 
 
+def test_deep_ep_offload_rejects_conflicting_host_backend():
+    with pytest.raises(ValueError, match="cannot be combined with another host storage backend"):
+        embedding_mod.AscendParallelEngramEmbedding(
+            130,
+            64,
+            (32, 32, 32, 34),
+            0,
+            storage_dtype=torch.float8_e4m3fn,
+            cpu_offload=True,
+            dp_shared_memory=True,
+            deep_ep_offload=True,
+            remote_reader=object(),
+        )
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
 def test_loader_preserves_checkpoint_shards_across_dp_pcp_tp(tmp_path, monkeypatch, quantized, shared):

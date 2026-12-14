@@ -2,11 +2,92 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """EDP-row-sharded Engram storage and lookup."""
 
+import inspect
 from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
+from vllm.distributed.parallel_state import get_engram_dp_group, in_the_same_node_as
 from vllm.logger import logger
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+
+def deep_ep_host_storage_supported() -> bool:
+    """Return whether the installed deep_ep wheel supports host Engram storage."""
+    try:
+        from deep_ep import EngramBuffer, get_physical_domain_size  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    if get_physical_domain_size is None:
+        return False
+    explicit = getattr(EngramBuffer, "SUPPORTS_CPU_RDMA_STORAGE", None)
+    if isinstance(explicit, bool):
+        return explicit
+    try:
+        sig = inspect.signature(EngramBuffer.__init__)
+    except (TypeError, ValueError):
+        return False
+    if "use_cpu_rdma_storage" not in sig.parameters:
+        return False
+    # Upstream DeepEP-Ascend v1.1 accepts use_cpu_rdma_storage but rejects True
+    # at the top of __init__. Probe with zero sizes so a compatible build fails
+    # argument validation without touching NPU or distributed state.
+    try:
+        EngramBuffer(
+            group=None,
+            num_gpu_bytes=0,
+            num_rdma_storage_bytes=0,
+            use_cpu_rdma_storage=True,
+            num_allocated_qps=0,
+            qp_depth=0,
+        )
+    except (NotImplementedError, TypeError):
+        return False
+    except Exception:
+        return True
+    return False
+
+
+def should_use_deep_ep_host_offload(
+    vllm_config,
+    *,
+    cpu_offload: bool,
+    dp_shared_memory: bool,
+    storage_dtypes: Sequence[torch.dtype],
+    has_shared_pool: bool,
+) -> bool:
+    """Select DeepEP shared host storage by default on eligible A5 MXFP8 setups."""
+    if not (cpu_offload and dp_shared_memory) or has_shared_pool or not storage_dtypes:
+        return False
+    if not all(dtype == torch.float8_e4m3fn for dtype in storage_dtypes):
+        return False
+    profile = get_current_hardware_profile()
+    if not (
+        profile.supports(HardwareCapability.ENGRAM_MXFP8) and profile.supports(HardwareCapability.CROSS_DP_HBM_ENGRAM)
+    ):
+        return False
+    if getattr(vllm_config.model_config, "enable_sleep_mode", False):
+        return False
+    pc = vllm_config.parallel_config
+    if pc.tensor_parallel_size != 1 or pc.prefill_context_parallel_size != 1 or pc.data_parallel_size <= 1:
+        return False
+    group = get_engram_dp_group()
+    if (
+        group is None
+        or group.world_size <= 1
+        or getattr(group, "device_group", None) is None
+        or getattr(group, "cpu_group", None) is None
+        or not all(in_the_same_node_as(group.cpu_group))
+    ):
+        return False
+    if not deep_ep_host_storage_supported():
+        logger.info(
+            "DeepEP Engram host storage is unavailable in the installed deep_ep wheel; "
+            "using native HostRegister UVA offload."
+        )
+        return False
+    return True
 
 
 def allocate_mxfp8_lookup(tokens, heads, width, device):
@@ -115,12 +196,27 @@ class EngramEpdBuffer:
                 restrict_rd_atomic=restrict_rd_atomic,
                 explicitly_destroy=True,
             )
+        except TypeError as exc:
+            if "use_cpu_rdma_storage" not in str(exc):
+                raise
+            if host_storage:
+                raise RuntimeError(
+                    "DeepEP Engram host storage requires an Ascend EngramBuffer with use_cpu_rdma_storage=True."
+                ) from exc
+            runtime = EngramBuffer(
+                group=self.group.device_group,
+                num_gpu_bytes=num_gpu_bytes,
+                num_rdma_storage_bytes=num_storage_bytes,
+                num_allocated_qps=num_qps,
+                qp_depth=qp_depth,
+                restrict_rd_atomic=restrict_rd_atomic,
+                explicitly_destroy=True,
+            )
         except NotImplementedError as exc:
             if not host_storage:
                 raise
             raise RuntimeError(
-                "DeepEP Engram offload requires an Ascend EngramBuffer with use_cpu_rdma_storage=True. "
-                "Install a compatible wheel or set engram_cpu_offload_backend to native."
+                "DeepEP Engram host storage requires an Ascend EngramBuffer with use_cpu_rdma_storage=True."
             ) from exc
         self.runtime = runtime
         try:
@@ -131,10 +227,10 @@ class EngramEpdBuffer:
             ]
             scales = self._gather_scales(device) if num_sf_packs else None
             runtime.write(weights, sfs=scales)
-            # The source tensors may be host-UVA aliases.  Fence the HBM copy
-            # before dropping those aliases so the buffer owns the only live
-            # storage used after model loading.
+            # Fence the device copy before dropping staging tensors so the
+            # DeepEP buffer owns the only live storage after model loading.
             torch.npu.synchronize()
+            del weights, scales
             for table in tables:
                 table._release_edp_source_storage()
         except BaseException:

@@ -88,10 +88,11 @@ def make_model():
     return model
 
 
-@pytest.mark.parametrize("supported", [True, False])
-def test_engram_deep_ep_host_storage(monkeypatch, supported):
+@pytest.mark.parametrize("mode", ["supported", "not_implemented", "legacy_host", "legacy_hbm"])
+def test_engram_deep_ep_host_storage(monkeypatch, mode):
     from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
 
+    host = mode != "legacy_hbm"
     group = SimpleNamespace(world_size=8, device_group=object())
     tables = [
         SimpleNamespace(
@@ -99,7 +100,7 @@ def test_engram_deep_ep_host_storage(monkeypatch, supported):
             n_hash_cols=24,
             dim=256,
             storage_dtype=torch.float8_e4m3fn,
-            cpu_offload=True,
+            cpu_offload=host,
             part_num_embeddings=32,
             weight=torch.zeros(32, 256, dtype=torch.float8_e4m3fn),
             _release_edp_source_storage=Mock(),
@@ -117,13 +118,29 @@ def test_engram_deep_ep_host_storage(monkeypatch, supported):
     monkeypatch.setattr(torch, "device", lambda kind, *_: device("meta" if kind == "npu" else kind))
     gather = Mock(return_value=[object(), object()])
     monkeypatch.setattr(EngramEpdBuffer, "_gather_scales", gather)
-    if not supported:
-        allocator.side_effect = NotImplementedError
+    if mode in ("not_implemented", "legacy_host"):
+        allocator.side_effect = (
+            NotImplementedError
+            if mode == "not_implemented"
+            else TypeError("__init__() got an unexpected keyword argument 'use_cpu_rdma_storage'")
+        )
         with pytest.raises(RuntimeError, match="use_cpu_rdma_storage=True"):
             EngramEpdBuffer(tables, max_tokens=16)
         gather.assert_not_called()
         for table in tables:
             table._release_edp_source_storage.assert_not_called()
+        return
+    if mode == "legacy_hbm":
+        runtime = Mock()
+        allocator.side_effect = [
+            TypeError("__init__() got an unexpected keyword argument 'use_cpu_rdma_storage'"),
+            runtime,
+        ]
+        buf = EngramEpdBuffer(tables, max_tokens=16)
+        assert allocator.call_count == 2
+        assert "use_cpu_rdma_storage" not in allocator.call_args.kwargs
+        buf.close()
+        runtime.destroy.assert_called_once_with()
         return
 
     buf = EngramEpdBuffer(tables, max_tokens=16)
@@ -173,11 +190,11 @@ def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint
         worker = NPUWorker.__new__(NPUWorker)
         worker.model_runner = Mock()
         worker.model_runner.get_model.return_value = model
-        with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
+        with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
             worker.reload_weights(**reload_args)
         worker.model_runner.reload_weights.assert_not_called()
     else:
-        with pytest.raises(RuntimeError, match="Cross-DP HBM Engram does not support weight reload"):
+        with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
             reload_weights(SimpleNamespace(), model, **reload_args)
     assert not checkpoint.mock_calls
 

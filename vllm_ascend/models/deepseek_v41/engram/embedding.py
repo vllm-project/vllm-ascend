@@ -133,6 +133,10 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_timeout: int | None = None,
         deep_ep_offload: bool = False,
     ) -> None:
+        if deep_ep_offload and (
+            offload_pool is not None or local_vmm or remote_reader is not None or shared_pool_endpoint
+        ):
+            raise ValueError("DeepEP Engram offload cannot be combined with another host storage backend")
         if offload_pool is not None and (local_vmm or remote_reader is not None or shared_pool_endpoint):
             raise ValueError("MemFabric Engram cannot be combined with another host storage backend")
         if local_vmm and (remote_reader is not None or shared_pool_endpoint):

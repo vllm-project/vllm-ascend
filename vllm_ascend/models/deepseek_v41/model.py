@@ -140,7 +140,7 @@ from .engram import (
     engram_enabled,
 )
 from .engram.common import load_engram_rotation_block
-from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup
+from .engram.edp_buffer import EngramEpdBuffer, allocate_mxfp8_lookup, should_use_deep_ep_host_offload
 from .engram.embedding import (
     AscendParallelEngramEmbedding,
     EngramSharedLoadError,
@@ -1630,6 +1630,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                         torch.device("npu", torch.npu.current_device()),
                     )
                     self.engram_dp_shared_memory = True
+                deep_ep_offload = should_use_deep_ep_host_offload(
+                    vllm_config,
+                    cpu_offload=cpu_offload,
+                    dp_shared_memory=self.engram_dp_shared_memory,
+                    storage_dtypes=tuple(storage_dtypes.values()),
+                    has_shared_pool=shared_config is not None or offload_config is not None,
+                )
                 for slot, (layer_id, rows) in enumerate(zip(config.engram_layer_ids, config.engram_num_embeddings)):
                     if layer_id not in self.local_engram_layer_ids:
                         continue
@@ -1644,7 +1651,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             checkpoint_layer_id=layer_id,
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
-                            deep_ep_offload=get_ascend_config().engram_cpu_offload_backend == "deep_ep",
+                            deep_ep_offload=deep_ep_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
                             # Mapped storage requires an explicit pool backend.
                             local_vmm=False,
@@ -1720,9 +1727,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def validate_weight_reload(self) -> None:
         if self._engram_edp_buffer is not None:
-            raise RuntimeError(
-                "Cross-DP HBM Engram does not support weight reload; restart the model to load new weights"
-            )
+            raise RuntimeError("Cross-DP Engram does not support weight reload; restart the model to load new weights")
 
     def process_weights_after_loading(self) -> None:
         """Publish row-sharded Engram tables into the DeepEP buffer."""

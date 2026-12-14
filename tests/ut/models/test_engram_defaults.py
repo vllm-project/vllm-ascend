@@ -32,7 +32,6 @@ def test_remote_engram_rejects_invalid_endpoint(endpoint):
 def test_remote_engram_is_opt_in():
     config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     assert config.shared_engram is None
-    assert config.engram_cpu_offload_backend == "native"
     assert SharedEngramConfig(backend="a2", endpoints=["127.0.0.1:29500"]).capacity == 65536
 
 
@@ -85,32 +84,122 @@ def test_remote_engram_rejects_conflicting_hixl_options():
 
 
 @pytest.mark.parametrize(
-    ("shared", "dp", "tp", "pcp", "sleep", "message"),
+    ("device", "cpu", "shared", "dtypes", "pool", "sleep", "tp", "pcp", "dp", "same_node", "wheel_ok", "expected"),
     [
-        (False, 8, 1, 1, False, "dp_shared_memory"),
-        (True, 1, 1, 1, False, "DP > 1"),
-        (True, 8, 2, 1, False, "TP=PCP=1"),
-        (True, 8, 1, 2, False, "TP=PCP=1"),
-        (True, 8, 1, 1, True, "sleep mode"),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, True),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, False, False),
+        (AscendDeviceType.A2, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, False, True, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, False, ("fp8", "fp8"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("bf16", "bf16"), False, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), True, False, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, True, 1, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 2, 1, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 2, 8, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 1, True, True, False),
+        (AscendDeviceType.A5, True, True, ("fp8", "fp8"), False, False, 1, 1, 8, False, True, False),
     ],
 )
-def test_deep_ep_engram_offload_constraints(monkeypatch, shared, dp, tp, pcp, sleep, message):
-    monkeypatch.setattr("vllm_ascend.ascend_config.is_950", lambda: True)
-    config = AscendConfig(engram_cpu_offload_backend="deep_ep", sparse_kv_offload_config=SimpleNamespace(enabled=False))
+def test_deep_ep_engram_host_offload_auto_selection(
+    monkeypatch, device, cpu, shared, dtypes, pool, sleep, tp, pcp, dp, same_node, wheel_ok, expected
+):
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.engram import edp_buffer
+
+    dtype_map = {"fp8": torch.float8_e4m3fn, "bf16": torch.bfloat16}
+    group = SimpleNamespace(world_size=dp, device_group=object(), cpu_group=object()) if dp > 1 else None
+    monkeypatch.setattr(edp_buffer, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(edp_buffer, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(edp_buffer, "in_the_same_node_as", lambda _group: [same_node] * max(dp, 1))
+    monkeypatch.setattr(edp_buffer, "deep_ep_host_storage_supported", lambda: wheel_ok)
     vc = SimpleNamespace(
-        speculative_config=None,
-        model_config=SimpleNamespace(
-            architecture="DeepseekV41ForCausalLM",
-            hf_text_config=SimpleNamespace(engram_layer_ids=[1, 14]),
-            enable_sleep_mode=sleep,
-        ),
-        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=shared),
+        model_config=SimpleNamespace(enable_sleep_mode=sleep),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp, prefill_context_parallel_size=pcp, data_parallel_size=dp
         ),
     )
-    with pytest.raises(ValueError, match=message):
-        config.derive_and_validate(vc)
+    assert (
+        edp_buffer.should_use_deep_ep_host_offload(
+            vc,
+            cpu_offload=cpu,
+            dp_shared_memory=shared,
+            storage_dtypes=tuple(dtype_map[d] for d in dtypes),
+            has_shared_pool=pool,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("missing", False),
+        ("flag_true", True),
+        ("flag_false", False),
+        ("hbm_only", False),
+        ("legacy_no_kwarg", False),
+        ("probe_supported", True),
+    ],
+)
+def test_deep_ep_host_storage_probe(monkeypatch, mode, expected):
+    import sys
+
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import deep_ep_host_storage_supported
+
+    if mode == "missing":
+        monkeypatch.setitem(sys.modules, "deep_ep", None)
+    else:
+        if mode == "flag_true":
+
+            class Buf:
+                SUPPORTS_CPU_RDMA_STORAGE = True
+
+        elif mode == "flag_false":
+
+            class Buf:
+                SUPPORTS_CPU_RDMA_STORAGE = False
+
+        elif mode == "hbm_only":
+
+            class Buf:
+                def __init__(
+                    self,
+                    group,
+                    num_gpu_bytes,
+                    num_rdma_storage_bytes,
+                    use_cpu_rdma_storage,
+                    num_allocated_qps,
+                    qp_depth,
+                ):
+                    if use_cpu_rdma_storage:
+                        raise NotImplementedError
+
+        elif mode == "legacy_no_kwarg":
+
+            class Buf:
+                def __init__(self, group, num_gpu_bytes, num_rdma_storage_bytes, num_allocated_qps, qp_depth):
+                    pass
+
+        else:
+
+            class Buf:
+                def __init__(
+                    self,
+                    group,
+                    num_gpu_bytes,
+                    num_rdma_storage_bytes,
+                    use_cpu_rdma_storage,
+                    num_allocated_qps,
+                    qp_depth,
+                ):
+                    assert num_gpu_bytes > 0
+
+        monkeypatch.setitem(
+            sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=Buf, get_physical_domain_size=lambda _: (1, 8))
+        )
+
+    assert deep_ep_host_storage_supported() is expected
 
 
 def test_shared_reader_rejects_immediate_shutdown(monkeypatch):
