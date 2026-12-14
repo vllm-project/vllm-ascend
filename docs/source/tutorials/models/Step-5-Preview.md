@@ -4,9 +4,11 @@
 
 !!! note
 
-    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+    1. In addition to the configuration shown in this tutorial, you can deploy the model using the configurations and scripts provided by [vLLM Recipes](https://recipes.vllm.ai/stepfun-ai/Step-5-Preview).
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
+    2. The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+
+        **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 **Step-5-Preview** is a next-generation flagship Mixture-of-Experts (MoE) model
 developed by StepFun. It has **600B** total parameters with **27B** active per
