@@ -1,0 +1,4 @@
+pr: 26102
+entries:
+  - category: bugfix
+    text: Fixed a decode worker crash on repeated long prompts when a KV connector and prefix caching are enabled and the local sliding-window cache has lost part of the prompt.
