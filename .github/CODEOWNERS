@@ -215,7 +215,7 @@
 /vllm_ascend/worker/utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 
 # Worker sentinel
-/vllm_ascend/worker/sentinel/ @fangyuchu
+/vllm_ascend/worker/sentinel/ @fangyuchu @zWaNg3
 
 # Worker V2
 /vllm_ascend/worker/v2/model_states @zzzzwwjj
