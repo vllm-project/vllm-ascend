@@ -10,6 +10,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
+from vllm_ascend.ops.triton.mamba.joint_state import try_store_gdn_states
 from vllm_ascend.utils import get_mamba_cache_mode
 
 GDN_CHECKPOINT_ALIGNMENT = 64
@@ -152,15 +153,36 @@ def _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens) -> Non
     )
 
 
-def export_fla_checkpoint_states(layer, metadata, raw_qkv, chunk_states, final_state) -> None:
+def export_fla_checkpoint_states(layer, metadata, raw_qkv, chunk_states, final_state) -> bool:
+    """Return True when the active states were written alongside checkpoints."""
     checkpoint = metadata.checkpoint
     cu_seqlens = metadata.prefill_query_start_loc
     chunk_size = 32 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32) else 64
     selection = getattr(getattr(metadata, "non_spec_prefill_metadata", None), "fla_checkpoint_selection", None)
+    if (
+        chunk_size == 32
+        and selection is not None
+        and selection.is_final is None
+        and selection.chunk_count == chunk_states.shape[1]
+        and try_store_gdn_states(
+            raw_qkv,
+            layer.kv_cache[0],
+            chunk_states[0],
+            layer.kv_cache[1],
+            final_state,
+            cu_seqlens,
+            checkpoint,
+            selection.indices,
+            metadata.prefill_state_indices,
+            layer.conv_kernel_size - 1,
+        )
+    ):
+        return True
     states = select_fla_checkpoint_states(
         chunk_states, final_state, cu_seqlens, checkpoint.checkpoint_offsets, chunk_size, selection=selection
     )
     _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens)
+    return False
 
 
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):

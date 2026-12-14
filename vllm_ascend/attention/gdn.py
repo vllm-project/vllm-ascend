@@ -1333,15 +1333,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     fused_fwd=fla_gdn_prefill_op,
                     return_intermediate_states=prefill_checkpoint is not None,
                 )
+                stored = False
                 if prefill_checkpoint is not None:
-                    export_fla_checkpoint_states(
+                    stored = export_fla_checkpoint_states(
                         self, attn_metadata, raw_prefill_qkv, chunk_states[0], last_recurrent_state
                     )
-                scatter_ssm_states_(
-                    ssm_state,
-                    prefill_state_indices,
-                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
-                )
+                if stored is not True:
+                    scatter_ssm_states_(
+                        ssm_state,
+                        prefill_state_indices,
+                        last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                    )
             elif use_fused_chunk:
                 # Gather only the selected rows. Generic advanced indexing first
                 # materializes the complete cache when ssm_state has a padded
