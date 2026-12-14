@@ -1,0 +1,8 @@
+pr: 25973
+entries:
+  - category: feature
+    text: >-
+      The HIF8 C8 KV cache now works with prefill context parallel
+      (--prefill-context-parallel-size) on Ascend 950PR/950DT. Decode
+      context parallel is still rejected until the DCP attention path
+      covers the HIF8 cache layout.
