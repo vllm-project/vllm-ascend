@@ -1,0 +1,6 @@
+pr: 26022
+entries:
+  - category: dependency
+    text: >-
+      Building or installing vLLM Ascend now requires version 1.5.0.dev20261213
+      of both memfabric-hybrid and memcache-hybrid.
