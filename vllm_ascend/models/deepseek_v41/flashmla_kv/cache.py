@@ -19,12 +19,6 @@ fp4_cache_kernel_kwargs = cache_common.fp4_cache_kernel_kwargs
 split_kv_cache = cache_common.split_kv_cache
 
 
-def idle_dp_step():
-    from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
-
-    return ring_state_update_skipped()
-
-
 def layout(cache):
     if cache.dtype != torch.uint8 or cache.ndim != 4 or cache.shape[-2] != 1:
         raise ValueError("FlashMLA cache must be [pages, rows, 1, bytes] in uint8")
@@ -36,8 +30,9 @@ def layout(cache):
 
 
 def write(cache, slots, values):
-    if values.shape[0] == 0 or idle_dp_step():
+    if values.shape[0] == 0:
         return
+    # The write kernel masks PAD_SLOT_ID (-1) on device.
     fmt = layout(cache)
     store_kv_cache_tl(fmt, cache.shape[1])(
         values.reshape(-1, fmt.num_elements).contiguous(),

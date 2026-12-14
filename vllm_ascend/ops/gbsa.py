@@ -30,6 +30,9 @@ class GBSAQuantMode(IntEnum):
     FP4_E2M1_DYNAMIC_CX = 4
     FP8_E4M3_STATIC_CAST_P = 5
     MXFP8 = 6
+    # Dynamic per-token-head INT8 Q/K, static per-channel FP32 V scale, FP32 P scale
+    # (A2/A3 QSA INT8 C8; see ops/triton/docs/qwen4_exp_c8.md).
+    INT8_QK_DYNAMIC_V_STATIC = 7
 
 
 def generic_block_sparse_attention_metadata(

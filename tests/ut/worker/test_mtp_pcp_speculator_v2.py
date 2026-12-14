@@ -642,3 +642,16 @@ def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_conf
     assert speculator.vllm_config is eplb_worker_config
     assert seen == ["eagle_head"]
     assert backends.model_tag == original_tag
+
+    # A dense EAGLE draft must not inherit the target's redundant experts: give the target
+    # a count and check the draft config built from it. Scoped so the target is unchanged.
+    target_eplb = eplb_worker_config.parallel_config.eplb_config
+    marker = "_vllm_ascend_eplb_auto_selected"
+    with patch.object(target_eplb, "num_redundant_experts", 16):
+        draft = speculator._create_draft_vllm_config().parallel_config
+        assert draft.enable_expert_parallel is False
+        assert draft.enable_eplb is False
+        assert draft.eplb_config.num_redundant_experts == 0
+        assert marker not in vars(draft.eplb_config)
+        assert target_eplb.num_redundant_experts == 16
+        assert vars(target_eplb)[marker] is True
