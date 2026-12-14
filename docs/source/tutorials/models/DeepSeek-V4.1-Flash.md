@@ -1390,10 +1390,10 @@ that includes that change to get the optimization with the same serving flags.
       model in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model
       and allows graph execution for the DSpark draft model as well.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
-      Engram table in host memory and lets local DP ranks share the host-memory
-      allocation. `dp_shared_memory` is required on A3 because the model's 24
-      Engram heads cannot be evenly divided across 16 logical devices. Both A3
-      containers use `--ipc=host` so the local DP ranks can share the allocation.
+      Engram tables in host memory. Under MRV2, only non-dummy DP ranks compute
+      Engram hashes. In this A3 deployment, `dp_shared_memory` is required so
+      that local DP and PCP ranks can share the host tables, avoiding per-step
+      lookup collectives and redundant host-side copies.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
       Decode path while Prefill remains outside the captured graph.
     - Prefix caching is enabled only on Prefill. Decode disables it and enables
