@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 import torch_npu
@@ -132,11 +132,11 @@ except ModuleNotFoundError as exc:
     can_reuse_qsa_dynamic_quant = _qsa_projection_optimization_unavailable
     can_share_qsa_quant_input = _qsa_projection_optimization_unavailable
 
-    def prepare_qsa_dynamic_quant(*args, **kwargs):
+    def _qsa_projection_quant_unavailable(*args, **kwargs) -> NoReturn:
         raise RuntimeError("QSA projection optimization is unavailable")
 
-    def qsa_dynamic_quant_prefix(prepared_input, num_tokens):
-        raise RuntimeError("QSA projection optimization is unavailable")
+    prepare_qsa_dynamic_quant = _qsa_projection_quant_unavailable
+    qsa_dynamic_quant_prefix = _qsa_projection_quant_unavailable
 
 
 from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
