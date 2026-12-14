@@ -766,6 +766,7 @@ def run_pool_ab(
     pool_first: bool = False,
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = True,
+    throughput_limit: float = AB_THROUGHPUT_LIMIT,
 ) -> PoolABReport:
     perf_tokens = perf_prompt_tokens or prompt_tokens
     perf_probe: dict[str, dict[str, int]] = {}
@@ -777,54 +778,66 @@ def run_pool_ab(
         raise AssertionError(f"ENV_BLOCKED: {blocked}")
 
     def _run(use_pool: bool, leg: str) -> LegOutcome:
-        phase = "build"
-        try:
-            with build_leg(use_pool, f"{case_name}_{leg}") as runner:
-                phase = "accuracy"
-                rates = accuracy(runner)
-                phase = "hit"
-                if use_pool:
-                    summary = hit(runner) if hit is not None else {}
-                    outputs = summary.get("hit_outputs", [])
-                    hits = float(summary.get("r3", 0.0))
-                    local_hits = 0.0
-                else:
-                    outputs, local_hits = _control_hit_outputs(runner, prompt_tokens, max_tokens, prompt_ids)
-                    # B leg records local-hit output, not pool hits.
-                    hits = 0.0
-                phase = "perf"
-                probe: dict[str, int] = {}
-                throughput = _collect_perf(
-                    runner,
-                    perf_tokens,
-                    reset_local_cache=perf_reset_local and use_pool,
-                    seed_concurrency=perf_seed_concurrency,
-                    shared_tokens=perf_shared_tokens,
-                    seed_block_tokens=perf_seed_block_tokens,
-                    probe_hits=probe if perf_assert_equal_hits else None,
-                    pool_leg=use_pool,
-                    trim_waves=trim_perf_waves,
-                )
-                perf_probe[leg] = probe
-                if perf_assert_equal_hits:
-                    print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
-                result = LegResult(
-                    True,
-                    hits,
-                    outputs,
-                    throughput,
-                    _env_fingerprint(),
-                    local_hit_tokens=local_hits,
-                    acceptance=list(rates) if rates else [],
-                )
-                return LegOutcome(result=result)
-        except AssertionError as exc:
-            # An assertion while starting the leg is an environment problem;
-            # later assertions belong to the accuracy/hit phase.
-            return LegOutcome(error=str(exc), phase=phase, env=phase == "build")
-        except Exception as exc:
-            # Engine/store failures are ENV_BLOCKED, not pool assertions.
-            return LegOutcome(error=f"{type(exc).__name__}: {exc}", phase=phase, env=True)
+        attempt = 0
+        while True:
+            phase = "build"
+            try:
+                with build_leg(use_pool, f"{case_name}_{leg}") as runner:
+                    phase = "accuracy"
+                    rates = accuracy(runner)
+                    phase = "hit"
+                    if use_pool:
+                        summary = hit(runner) if hit is not None else {}
+                        outputs = summary.get("hit_outputs", [])
+                        hits = float(summary.get("r3", 0.0))
+                        local_hits = 0.0
+                    else:
+                        outputs, local_hits = _control_hit_outputs(runner, prompt_tokens, max_tokens, prompt_ids)
+                        # B leg records local-hit output, not pool hits.
+                        hits = 0.0
+                    phase = "perf"
+                    probe: dict[str, int] = {}
+                    throughput = _collect_perf(
+                        runner,
+                        perf_tokens,
+                        reset_local_cache=perf_reset_local and use_pool,
+                        seed_concurrency=perf_seed_concurrency,
+                        shared_tokens=perf_shared_tokens,
+                        seed_block_tokens=perf_seed_block_tokens,
+                        probe_hits=probe if perf_assert_equal_hits else None,
+                        pool_leg=use_pool,
+                        trim_waves=trim_perf_waves,
+                    )
+                    perf_probe[leg] = probe
+                    if perf_assert_equal_hits:
+                        print(f"[kv_pool_perf] leg={leg} hit={probe.get('hits', -1)}", flush=True)
+                    result = LegResult(
+                        True,
+                        hits,
+                        outputs,
+                        throughput,
+                        _env_fingerprint(),
+                        local_hit_tokens=local_hits,
+                        acceptance=list(rates) if rates else [],
+                    )
+                    return LegOutcome(result=result)
+            except AssertionError as exc:
+                # An assertion while starting the leg is an environment problem;
+                # later assertions belong to the accuracy/hit phase.
+                outcome = LegOutcome(error=str(exc), phase=phase, env=phase == "build")
+            except Exception as exc:
+                # Engine/store failures are ENV_BLOCKED, not pool assertions.
+                outcome = LegOutcome(error=f"{type(exc).__name__}: {exc}", phase=phase, env=True)
+            if not outcome.env or attempt:
+                return outcome
+            # A startup failure can leave the device or host resources of the
+            # previous leg unsettled; retry once after the normal inter-leg gap.
+            print(
+                f"[kv_pool] {leg} leg environment failure ({outcome.error}); retrying once",
+                flush=True,
+            )
+            attempt += 1
+            time.sleep(AB_LEG_GAP_SECONDS)
 
     if pool_first:
         # Diagnostic order: surface a pool-leg hang without waiting for the
@@ -863,9 +876,7 @@ def run_pool_ab(
             flush=True,
         )
     perf_bad = (not perf_invalid) and (
-        a.result is not None
-        and b.result is not None
-        and a_result.throughput < b_result.throughput * AB_THROUGHPUT_LIMIT
+        a.result is not None and b.result is not None and a_result.throughput < b_result.throughput * throughput_limit
     )
     if token_diff:
         _report_token_diff(a_result, b_result)

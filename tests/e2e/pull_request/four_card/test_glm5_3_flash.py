@@ -29,6 +29,7 @@ from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.kv_pool_watch import (
+    AB_THROUGHPUT_LIMIT,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     run_pool_ab,
@@ -353,6 +354,11 @@ def test_glm53flash_tp4_pool(tmp_path, monkeypatch):
         print(f"[kv_pool_gap] {tag} pool={pool_hit} local={local_hit}", flush=True)
         return summary
 
+    # The legacy v0.34 mamba align mode reloads the recurrent state after each
+    # layer, so the pool leg runs below the dense-model 0.85 throughput floor
+    # even when every timed wave hits. Keep a sanity floor that still rejects a
+    # regression larger than 25%; main keeps the shared floor.
+    throughput_limit = 0.75 if vllm_version_is("0.34.0") else AB_THROUGHPUT_LIMIT
     run_pool_ab(
         case_name=CASE_NAME,
         build_leg=partial(_pool_leg, model=model),
@@ -363,4 +369,5 @@ def test_glm53flash_tp4_pool(tmp_path, monkeypatch):
         perf_reset_local=True,  # hybrid A leg also caches locally
         perf_assert_equal_hits=True,
         gate=True,  # P11 is gated too; dummy weights do not exempt A/B perf.
+        throughput_limit=throughput_limit,
     )
