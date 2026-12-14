@@ -71,6 +71,7 @@ from vllm_ascend.utils import (
     get_potential_max_tokens,
     npu_stream_switch,
     oproj_tp_enable,
+    vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -844,7 +845,12 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         )
         spec = self.speculative_config
         # Draft graphs can still run when the target skips verification.
-        spec_token_num = spec.speculator_config.num_scheduled_spec_tokens if spec is not None else 0
+        if spec is None:
+            spec_token_num = 0
+        elif vllm_version_is("0.34.0"):
+            spec_token_num = spec.num_speculative_tokens or 0
+        else:
+            spec_token_num = spec.speculator_config.num_scheduled_spec_tokens
         if spec_token_num:
             self.spec_slot_mapping = [
                 torch.zeros(self.slot_mapping_shape, dtype=torch.int32, device=self.device)

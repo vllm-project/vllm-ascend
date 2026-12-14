@@ -62,6 +62,7 @@ from vllm_ascend.models.deepseek_v4.indexer import (
 from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_static import AscendW8A8LinearMethod
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
@@ -305,6 +306,7 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="num_scheduled_spec_tokens requires vLLM main")
 @pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(16, 0), (5, 5)])
 def test_prefill_dsa_buffers_follow_drafter_when_target_skips_verification(configured_tokens, draft_steps):
     config = _make_vllm_config(num_speculative_tokens=configured_tokens)

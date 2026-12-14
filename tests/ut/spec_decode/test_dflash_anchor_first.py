@@ -33,6 +33,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport
 
 from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer, DFlashQwen3DecoderLayer
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorrSpeculator
 
@@ -136,6 +137,7 @@ def _make_cfg(
     return vllm_cfg, hf_cfg
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="prefill_context_kv_only requires vLLM main")
 def test_lilicorr_context_only_skips_sampling_and_graph(monkeypatch):
     config, _ = _make_cfg(3, arch="LiLiCorrDraftModel")
     config.speculative_config.prefill_context_kv_only = True
@@ -150,6 +152,7 @@ def test_lilicorr_context_only_skips_sampling_and_graph(monkeypatch):
     assert manager.call_args.args[2] == CUDAGraphMode.NONE
 
 
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="prefill_context_kv_only requires vLLM main")
 def test_dspark_prefill_propose_stores_context_kv(monkeypatch):
     config, _ = _make_cfg(3, method="dspark", arch="Qwen3DSparkForCausalLM")
     config.speculative_config.prefill_context_kv_only = True

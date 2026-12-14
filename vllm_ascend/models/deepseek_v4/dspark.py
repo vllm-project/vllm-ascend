@@ -51,6 +51,7 @@ from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV4MoE,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+from vllm_ascend.utils import vllm_version_is
 
 
 def _apply_dsv4_rope(
@@ -108,7 +109,10 @@ def _duplicate_context_wkv_weights(
 
 def _init_draft_oproj_pool(layers: nn.ModuleDict, vllm_config: VllmConfig) -> OProjBufferPool:
     pool = OProjBufferPool()
-    if getattr(vllm_config.speculative_config, "prefill_context_kv_only", False) is True:
+    if (
+        not vllm_version_is("0.34.0")
+        and getattr(vllm_config.speculative_config, "prefill_context_kv_only", False) is True
+    ):
         return pool
     for layer in layers.values():
         impl = layer.self_attn.dsa_attn.dsa_attn.impl
