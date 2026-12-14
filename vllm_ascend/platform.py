@@ -33,7 +33,7 @@ from vllm.platforms import Platform, PlatformEnum
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
-from vllm_ascend.attention.context_parallel.producer_dcp import (
+from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )

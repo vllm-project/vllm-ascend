@@ -42,7 +42,7 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.context_parallel.producer_dcp import get_producer_dcp_validator
+from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
