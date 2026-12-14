@@ -128,8 +128,9 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     python3 -m pip cache purge
 
 # ===== Install deep-build wheels & precompiled JIT cache (Ascend 950 aarch64) =====
-# Published by https://github.com/vllm-ascend/deep-build CI to the Ascend PyPI repo.
+# Install deep-build wheels and deep-gemm-pod from the Ascend PyPI repository.
 ARG DEEP_GEMM_ASCEND_VERSION="0.1.6+gfd5d22d.cann9.3.0.20261203200000"
+ARG DEEP_GEMM_POD_VERSION="0.1.6+gd488218.cann9.3.0.20261203200000"
 ARG DEEP_EP_ASCEND_VERSION="1.1.0+ga161447.cann9.3.0.20261203200000"
 ARG DEEP_SELECT_ASCEND_VERSION="1.0.0+gbfa4507.cann9.3.0.20261203200000"
 ARG FLASH_MLA_ASCEND_VERSION="0.1.0+gbfba1fd.cann9.3.0.20261203200000"
@@ -139,8 +140,9 @@ RUN case "$(uname -m)" in \
   aarch64) \
     source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" \
-    python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
+    python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
       "deep-gemm-ascend===${DEEP_GEMM_ASCEND_VERSION}" \
+      "deep-gemm-pod===${DEEP_GEMM_POD_VERSION}" \
       "deep-ep-ascend===${DEEP_EP_ASCEND_VERSION}" \
       "deep-select-ascend===${DEEP_SELECT_ASCEND_VERSION}" \
       "flash-mla-ascend===${FLASH_MLA_ASCEND_VERSION}" \
@@ -149,7 +151,7 @@ RUN case "$(uname -m)" in \
     ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')" /opt/deep-build-cache && \
     install -d -m 1777 /tmp/deep_gemm_jit /tmp/deep_ep_jit && \
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
-      "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5" && \
+      "import deep_gemm, deep_gemm_pod, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5" && \
     python3 -m pip cache purge ;; \
   *) echo "Skipping deep-build on $(uname -m)" ;; \
 esac
