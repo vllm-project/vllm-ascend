@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -18,7 +19,7 @@ import requests
 import torch
 from vllm.assets.image import ImageAsset
 from vllm.multimodal.utils import encode_image_url
-from vllm.utils.network_utils import get_open_port
+from vllm.utils.network_utils import get_open_port, get_open_ports_list
 
 from tests.e2e.conftest import (
     RemoteEPDServer,
@@ -272,9 +273,7 @@ def _common_server_args() -> list[str]:
 
 
 def _run_epd(baseline_outputs: dict[str, str]) -> None:
-    encode_port = get_open_port()
-    pd_port = get_open_port()
-    reservation_port = get_open_port()
+    encode_port, pd_port, reservation_port = get_open_ports_list(3)
 
     producer_config = {
         "ec_connector": "ECMooncakeConnector",
@@ -335,6 +334,8 @@ def baseline_outputs() -> dict[str, str]:
     baseline_args = [
         "--port",
         str(baseline_port),
+        "--shutdown-timeout",
+        "30",
         "--trust-remote-code",
         "--dtype",
         "bfloat16",
@@ -354,9 +355,7 @@ def baseline_outputs() -> dict[str, str]:
         baseline_args,
         server_port=baseline_port,
         auto_port=False,
-        env_dict={
-            "ASCEND_RT_VISIBLE_DEVICES": "0",
-        },
+        env_dict={"ASCEND_RT_VISIBLE_DEVICES": os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0").split(",")[0]},
     ) as baseline_server:
         return _run_requests(baseline_server)
 

@@ -29,6 +29,7 @@ import multiprocessing
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -842,9 +843,7 @@ class DisaggPDProxy(RemotePDServer):
 
 
 class RemoteEPDServer(RemoteOpenAIServer):
-    def _start_server(self, model: str, server_cmd: list[str], env_dict: dict[str, str] | None) -> None:
-        """Subclasses override this method to customize server process launch"""
-        raise NotImplementedError("RemoteEPDServer should use _start_server_with_prefix instead")
+    """Run one TP=1 service per allocated device and own its subprocesses."""
 
     def __init__(
         self,
@@ -853,125 +852,172 @@ class RemoteEPDServer(RemoteOpenAIServer):
         env_dict: dict[str, str] | None = None,
         max_wait_seconds: float | None = 2800,
     ) -> None:
-        self._proc_list = []
+        if not vllm_serve_args:
+            raise ValueError("Expected at least one EPD service")
+        commands = vllm_serve_args if isinstance(vllm_serve_args[0], list) else [vllm_serve_args]
+        self.vllm_serve_args_list = [[str(arg) for arg in args] for args in commands]
+        self.env_dict = {
+            **(env_dict or {}),
+            "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+            "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        }
+        visible = self.env_dict.get("ASCEND_RT_VISIBLE_DEVICES", os.environ.get("ASCEND_RT_VISIBLE_DEVICES", ""))
+        devices = [device.strip() for device in visible.split(",") if device.strip()]
+        if not devices:
+            devices = [str(i) for i in range(len(self.vllm_serve_args_list))]
+        if len(set(devices[: len(self.vllm_serve_args_list)])) < len(self.vllm_serve_args_list):
+            raise ValueError(f"Need one allocated NPU per EPD instance, got {devices}")
+        launches = [
+            (["vllm", "serve", *args], {**self.env_dict, "ASCEND_RT_VISIBLE_DEVICES": devices[i]}, f"[VLLM_{i}] ")
+            for i, args in enumerate(self.vllm_serve_args_list)
+        ]
+        self._launch(launches, server_host, "health", max_wait_seconds)
 
-        self.env_dict: dict[str, str] = {}
-        if env_dict is not None:
-            self.env_dict.update(env_dict)
+    def _launch(
+        self,
+        launches: list[tuple[list[str], dict[str, str], str]],
+        host: str,
+        health_endpoint: str,
+        max_wait_seconds: float | None,
+    ) -> None:
+        self.host = host
+        self._proc_list: list[subprocess.Popen[str]] = []
+        self._output_threads: list[threading.Thread] = []
+        self._workers: set[psutil.Process] = set()
+        self.health_url_list: list[str] = []
+        self.shutdown_errors: list[str] = []
+        ports = []
+        for cmd, _, _ in launches:
+            if cmd.count("--port") != 1 or cmd[-1] == "--port":
+                raise ValueError("Each EPD service must specify one --port")
+            port = int(cmd[cmd.index("--port") + 1])
+            if not 1 <= port <= 65535 or port in ports:
+                raise ValueError(f"Invalid or duplicate EPD port: {port}")
+            # An unrelated listener must not satisfy this service's health probe.
+            with socket.create_server((host, port)):
+                pass
+            ports.append(port)
 
-        self.env_dict["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
-        self.env_dict["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
-        self.env_dict["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-
-        self.vllm_serve_args_list = []
-        self.health_url_list = []
-        self.host = server_host
-
-        if isinstance(vllm_serve_args, list):
-            if not all(isinstance(item, list) for item in vllm_serve_args):
-                args_copy = copy.deepcopy(vllm_serve_args)
-                self.vllm_serve_args_list.append([str(arg) for arg in args_copy])
-            else:
-                self.vllm_serve_args_list = [
-                    [str(arg) for arg in sublist] for sublist in copy.deepcopy(vllm_serve_args)
-                ]
-        else:
-            raise RuntimeError("vllm_serves_args must be a list")
-
-        serve_arg_cmd = ["vllm", "serve"]
-
-        for i, vllm_serve_arg in enumerate(self.vllm_serve_args_list):
-            self.env_dict["ASCEND_RT_VISIBLE_DEVICES"] = str(i)
-            if isinstance(vllm_serve_arg, list):
-                if "--port" not in vllm_serve_arg:
-                    raise ValueError("You have to manually specify the port")
-                else:
-                    port_arg = "--port"
-                    try:
-                        index = vllm_serve_arg.index(port_arg)
-                    except ValueError:
-                        raise ValueError(f"--port not found in args: {vllm_serve_arg}")
-                    port_str = vllm_serve_arg[index + 1]
-                    self.port = int(port_str)
-            else:
-                vllm_serve_arg_str = str(vllm_serve_arg)
-                if "--port" not in vllm_serve_arg_str:
-                    raise ValueError("You have to manually specify the port")
-                else:
-                    raise ValueError(f"Unexpected type for vllm_serve_arg: {type(vllm_serve_arg)}")
-
-            self.health_url_list.append(super().url_for("health"))
-            vllm_serve_arg = [*serve_arg_cmd, *vllm_serve_arg]
-            proc = self._start_server_with_prefix(vllm_serve_arg, self.env_dict, f"[VLLM_{i}] ")
-            self._proc_list.append(proc)
-
-        timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
-        super()._wait_for_multiple_servers(
-            [(self.host, url) for url in self.health_url_list], timeout=timeout_value, always_check_nodes=True
-        )
+        try:
+            for self.port, (cmd, env, prefix) in zip(ports, launches, strict=True):
+                self.health_url_list.append(self.url_for(health_endpoint))
+                proc = self._start_server_with_prefix(cmd, env, prefix)
+                self._proc_list.append(proc)
+            self._wait_for_epd(max_wait_seconds if max_wait_seconds is not None else 2800)
+        except BaseException:
+            # A constructor failure skips __exit__, including when a later launch fails.
+            self._terminate_server()
+            raise
 
     def _poll(self) -> int | None:
+        for proc in self._proc_list:
+            code = proc.poll()
+            if code is not None:
+                return code
         return None
 
-    def _delete_shm(self) -> None:
-        for i, arg in enumerate(self.vllm_serve_args_list):
-            if "--ec-transfer-config" in arg:
-                index = arg.index("--ec-transfer-config")
-                config_str = arg[index + 1]
-                config_dict = json.loads(config_str)
-                ec_connector_extra_config = config_dict.get("ec_connector_extra_config", {})
-                shm_path = ec_connector_extra_config.get("shared_storage_path")
-                if shm_path:
-                    args = ["rm", "-r", "-f", str(shm_path)]
-                    print(f"delete shm_path is: {shm_path}")
-                    self._start_server_with_prefix(args, None, "[DELETE] ")
+    def _wait_for_epd(self, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            pending = []
+            for url in self.health_url_list:
+                code = self._poll()
+                if code is not None:
+                    raise RuntimeError(f"EPD service exited during startup with status {code}")
+                with contextlib.suppress(RequestException):
+                    if requests.get(url, timeout=max(0.01, min(5, deadline - time.monotonic()))).status_code == 200:
+                        continue
+                pending.append(url)
+            # Retain process identities in case an API server exits before its workers.
+            for proc in self._proc_list:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    self._workers.update(psutil.Process(proc.pid).children(recursive=True))
+            code = self._poll()
+            if code is not None:
+                raise RuntimeError(f"EPD service exited during startup with status {code}")
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"EPD services did not become ready: {pending}")
+            time.sleep(min(1, remaining))
+
+    def _observe_output_line(self, line: str, prefix: str) -> None:
+        """Capture connector shutdown failures even after the API server reaps its workers."""
+        if any(marker in line for marker in ("force killing", "sending SIGKILL count=", "unregistration failed")):
+            self.shutdown_errors.append(f"{prefix}{line.strip()}")
 
     def _read_output(self, pipe, prefix):
         try:
             with pipe:
-                for line in iter(pipe.readline, ""):
-                    if line:
-                        print(f"{prefix}: {line}", end="")
-
-        except Exception as e:
-            print(f"error: {e}")
-            traceback.print_exc()
+                for line in pipe:
+                    self._observe_output_line(line, prefix)
+                    print(f"{prefix}: {line}", end="")
+        except Exception as exc:
+            self.shutdown_errors.append(f"{prefix}output reader failed: {exc}")
 
     def _start_server_with_prefix(self, server_cmd: list[str], env_dict: dict[str, str] | None, log_prefix: str):
-        env = os.environ.copy()
-        if env_dict is not None:
-            env.update(env_dict)
         proc = subprocess.Popen(
             server_cmd,
-            env=env,
+            env={**os.environ, **(env_dict or {})},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
+            text=True,
+            errors="replace",
             bufsize=1,
         )
-        stdout_thread = threading.Thread(target=self._read_output, args=(proc.stdout, log_prefix), daemon=True)
-        stderr_thread = threading.Thread(target=self._read_output, args=(proc.stderr, log_prefix), daemon=True)
-
-        stdout_thread.start()
-        stderr_thread.start()
+        try:
+            for pipe in (proc.stdout, proc.stderr):
+                thread = threading.Thread(target=self._read_output, args=(pipe, log_prefix), daemon=True)
+                thread.start()
+                self._output_threads.append(thread)
+        except BaseException:
+            self._terminate_process_tree(proc)
+            raise
         return proc
 
     def _terminate_server(self) -> None:
-        """Kill server processes and their children."""
-        print("vllm instance is stopping")
-        for proc in self._proc_list:
-            self._terminate_process_tree(proc)
-
-    def __enter__(self):
-        """Context manager entry point."""
-        return self
+        """Drain consumers before producers, then reap workers that outlived their API server."""
+        for proc in reversed(self._proc_list):
+            if proc.poll() is not None:
+                continue
+            with contextlib.suppress(psutil.NoSuchProcess):
+                self._workers.update(psutil.Process(proc.pid).children(recursive=True))
+            proc.terminate()
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.shutdown_errors.append(f"EPD server {proc.pid} required SIGKILL")
+                proc.kill()
+                proc.wait(timeout=10)
+        for worker in self._workers:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                worker.terminate()
+        _, alive = psutil.wait_procs(self._workers, timeout=10)
+        for worker in alive:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                worker.kill()
+                self.shutdown_errors.append(f"EPD worker {worker.pid} required SIGKILL")
+        if alive:
+            psutil.wait_procs(alive, timeout=5)
+        self._workers.clear()
+        for thread in self._output_threads:
+            thread.join(timeout=5)
+            if thread.is_alive():
+                self.shutdown_errors.append(f"EPD output reader {thread.name} did not stop")
+        self._output_threads.clear()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit point - clean up all processes."""
         self._terminate_server()
+        if exc_type is None:
+            assert not self.shutdown_errors, self.shutdown_errors
 
 
 class DisaggEpdProxy(RemoteEPDServer):
+    script = DISAGG_EPD_PROXY_SCRIPT
+    health_endpoint = "health"
+
     def __init__(
         self,
         proxy_args: list[str] | str | None = None,
@@ -979,45 +1025,10 @@ class DisaggEpdProxy(RemoteEPDServer):
         server_host: str = "0.0.0.0",
         max_wait_seconds: float | None = 2800,
     ) -> None:
-        if proxy_args is None:
-            proxy_args_list: list[str] = []
-        elif isinstance(proxy_args, str):
-            proxy_args_list = shlex.split(proxy_args)
-        else:
-            proxy_args_list = proxy_args
-
-        self.proxy_args = proxy_args_list
-        self.env_dict: dict[str, str] = {}
-        if env_dict is not None:
-            self.env_dict.update(env_dict)
-        self._proc_list = list()
-        self.host = server_host
-
-        print(f"proxy param is: {self.proxy_args}")
-        proxy_cmd = ["python", str(DISAGG_EPD_PROXY_SCRIPT), *self.proxy_args]
-        proc = self._start_server_with_prefix(proxy_cmd, self.env_dict, "[PROXY] ")
-        self._proc_list.append(proc)
-
-        if "--port" not in self.proxy_args:
-            raise ValueError("You have manually specified the port ")
-        else:
-            try:
-                index = self.proxy_args.index("--port")
-            except ValueError:
-                raise ValueError("--port not found in proxy args")
-            port_str = self.proxy_args[index + 1]
-            self.port = int(port_str)
-
-        timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
-        super()._wait_for_multiple_servers([(self.host, super().url_for("health"))], timeout=timeout_value)
-
-    def __enter__(self):
-        """Context manager entry point."""
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit point - clean up all processes."""
-        super()._terminate_server()
+        self.proxy_args = shlex.split(proxy_args) if isinstance(proxy_args, str) else list(proxy_args or [])
+        self.env_dict = dict(env_dict or {})
+        proxy_cmd = [sys.executable, str(self.script), *self.proxy_args]
+        self._launch([(proxy_cmd, self.env_dict, "[PROXY] ")], server_host, self.health_endpoint, max_wait_seconds)
 
 
 _DP_RUNNER_START_TIMEOUT_SECONDS = 900.0

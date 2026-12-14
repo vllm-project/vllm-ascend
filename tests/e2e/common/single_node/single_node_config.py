@@ -1,11 +1,14 @@
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import regex as re
 import yaml
-from vllm.utils.network_utils import get_open_port
+from vllm.utils.network_utils import get_open_port, get_open_ports_list
 
 from tests.e2e.common.kv_pool.config import KVPoolConfig, parse_kv_pool_config
 
@@ -51,8 +54,21 @@ class SingleNodeConfig:
 
     def __post_init__(self) -> None:
         port_keys = ["SERVER_PORT", "ENCODE_PORT", "PD_PORT", "PROXY_PORT", "PREFILL_PORT", "DECODE_PORT"]
-        for env_key in port_keys:
-            if self.envs.get(env_key) in ["DEFAULT_PORT", None]:
+        default_keys = [key for key in port_keys if self.envs.get(key) in ("DEFAULT_PORT", None)]
+        if self.service_mode == "epd":
+            # YAML accepts integer port overrides, but Popen needs strings in env.
+            for key in port_keys:
+                if key not in default_keys:
+                    self.envs[key] = str(self.envs[key])
+        if self.service_mode == "epd" and default_keys:
+            # Before any service binds, individual probes can all return VLLM_PORT.
+            # Request a full group so excluding explicitly configured ports leaves enough candidates.
+            configured = {int(self.envs[key]) for key in port_keys if key not in default_keys}
+            available = (port for port in get_open_ports_list(len(port_keys)) if port not in configured)
+            for key in default_keys:
+                self.envs[key] = str(next(available))
+        else:
+            for env_key in default_keys:
                 self.envs[env_key] = str(get_open_port())
 
         if self.prompts is None:
@@ -76,6 +92,18 @@ class SingleNodeConfig:
 
         for key, value in self.extra_config.items():
             setattr(self, key, value)
+
+    @contextmanager
+    def epd_server_commands(self) -> Iterator[list[list[str]]]:
+        """Share an opt-in temporary EC directory across this round's servers."""
+        placeholder = "{TEMP_EC_STORAGE}"
+        if not any(placeholder in arg for cmd in self.epd_server_cmds for arg in cmd):
+            yield self.epd_server_cmds
+            return
+
+        # Expand on each launch. Never remove an explicitly configured directory.
+        with TemporaryDirectory(prefix="epd_", dir="/dev/shm") as storage:
+            yield [[arg.replace(placeholder, storage) for arg in cmd] for cmd in self.epd_server_cmds]
 
     @staticmethod
     def _expand_values(values: list[str], envs: dict[str, Any]) -> list[str]:
