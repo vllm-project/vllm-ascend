@@ -207,13 +207,13 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     },
+    "bailing_moe_v3_vl": {"fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"]},
     "bailing_hybrid": {
         "gate_up_proj": [
             "gate_proj",
             "up_proj",
         ],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-        "o_proj": ["dense"],
     },
     # The step3.5 MTP draft (speculative.py sets model_type="step3p5_mtp")
     # reuses the same fused module layout as the verifier.
@@ -920,11 +920,13 @@ class AscendModelSlimConfig(QuantizationConfig):
                     parts = parts[: exp_idx + 1]
                     prefix = ".".join(parts)
 
-        if model_type in ["bailing_hybrid"]:
-            # Adapt to bailing_hybrid architecture: update layer names to MoE convention
+        self._update_packed_modules_mapping(model_type)
+        if model_type == "bailing_hybrid" and not self._mapper_applied:
+            # V2.5 has no name mapper. V3 already mapped attention to self_attn
+            # and uses separate o_proj (KDA) and dense (MLA) weights.
             prefix = prefix.replace("linear_attn", "attention")
             prefix = prefix.replace("self_attn", "attention")
-        self._update_packed_modules_mapping(model_type)
+            self.packed_modules_mapping["o_proj"] = ["dense"]
         runtime_prefix = prefix
         prefix = self.quant_prefix_mapper(model_type, prefix)
 
