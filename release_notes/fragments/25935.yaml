@@ -2,4 +2,5 @@ pr: 25935
 entries:
   - category: performance
     text: >-
-      DeepSeek V4.1 on Atlas A3 now computes flat cache slots and page coordinates\n      together, reducing kernel launches during attention metadata preparation.
+      DeepSeek V4.1 on Atlas A3 now computes flat cache slots and page coordinates
+      together, reducing kernel launches during attention metadata preparation.
