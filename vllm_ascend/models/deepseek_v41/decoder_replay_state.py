@@ -22,6 +22,7 @@ from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.observability.kv_pipeline_diagnostics import trace_method_phase
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.ops.triton.decoder_replay import gather_replay_batch
 from vllm_ascend.utils import should_skip_allreduce_across_dp_group
@@ -330,6 +331,7 @@ class DecoderReplayState:
             uses_pcp_replay=False,
         )
 
+    @trace_method_phase("replay_dp_sync")
     def _coordinate_replay_across_dp(self, plan: _DecoderReplayPlan) -> bool:
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size == 1:

@@ -1,0 +1,4 @@
+{
+  "core_sha": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+  "guard": "if not request_queue or (not loads_only and input_budget <= draft_slots):\n    if _admission_debug is not None:\n        _admission_debug.record_branch(('active_and_token_limit' if token_budget <= 0 and num_running >= self.max_num_active_reqs else 'active_request_limit' if num_running >= self.max_num_active_reqs else 'token_budget_exhausted') if loads_only else 'no_eligible_waiting_queue' if not request_queue else 'input_budget_exhausted', None, 'break', token_budget, input_budget)\n    break"
+}

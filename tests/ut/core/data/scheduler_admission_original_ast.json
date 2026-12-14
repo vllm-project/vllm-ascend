@@ -1,0 +1,18 @@
+{
+  "vllm/v1/core/sched/scheduler.py": {
+    "class": "Scheduler",
+    "ast_sha256": "bc1a5cd80636746c202c9f52df3889ddfffacfa5fe70f5e806fdd75b25ee1de2"
+  },
+  "vllm_ascend/core/recompute_scheduler.py": {
+    "class": "RecomputeScheduler",
+    "ast_sha256": "2860ec589bee3a80c7e837f86e12d2f37f900495f293957cfb45d2edbe8a5173"
+  },
+  "vllm_ascend/core/dyntra_lb_scheduler.py": {
+    "class": "DyntraLBScheduler",
+    "ast_sha256": "27a5f25c820e3caf5a134cdb4922ae3e5c0ac7e4916d774e84b66a7094363407"
+  },
+  "vllm_ascend/patch/platform/patch_balance_schedule.py": {
+    "class": "BalanceScheduler",
+    "ast_sha256": "69eb198ec857ca5004a050db2441897662f2aec46165e82ab4aa62cfc252aa89"
+  }
+}

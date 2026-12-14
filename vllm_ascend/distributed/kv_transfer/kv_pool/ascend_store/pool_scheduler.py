@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     normalize_block_ids_by_group,
     uses_hybrid_kv_cache,
 )
+from vllm_ascend.observability.kv_pipeline_diagnostics import PipelineTrace, trace_lookup
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -86,6 +87,14 @@ class BaseKVPoolScheduler(ABC):
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
         self.load_async = vllm_config.kv_transfer_config.kv_connector_extra_config.get("load_async", False)
+        self._kv_pipeline_trace = PipelineTrace.create(
+            vllm_config,
+            role="scheduler",
+            dp=vllm_config.parallel_config.data_parallel_rank,
+            local_prefix_caching=bool(vllm_config.cache_config.enable_prefix_caching),
+            lookup_enabled=self.enable_lookup,
+            load_async=self.load_async,
+        )
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(kv_event_config and kv_event_config.enable_kv_cache_events)
         self.retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
@@ -254,6 +263,7 @@ class BaseKVPoolScheduler(ABC):
                 num_mamba_speculative_blocks_by_group[group_id] = kv_cache_spec.num_speculative_blocks
         return num_mamba_speculative_blocks_by_group
 
+    @trace_lookup
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -282,6 +292,9 @@ class BaseKVPoolScheduler(ABC):
         # extends it.
 
         lookup_result = self._lookup_external_hit_tokens(request, num_computed_tokens)
+        trace = getattr(self, "_kv_pipeline_trace", None)
+        if trace is not None:
+            trace.emit("lookup_hit", hit_tokens=0 if lookup_result is None else lookup_result.hit_length)
         if lookup_result is None or not lookup_result.hit_length:
             return 0, False
         num_external_hit_tokens = lookup_result.hit_length

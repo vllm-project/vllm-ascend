@@ -36,6 +36,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
+from vllm_ascend.observability.kv_pipeline_diagnostics import KVPipelineDiagnosticsConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -732,6 +733,9 @@ class AscendConfig:
     npu_op_timeout_seconds: int = 60
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
+    kv_pipeline_diagnostics: KVPipelineDiagnosticsConfig = dataclasses.field(
+        default_factory=KVPipelineDiagnosticsConfig
+    )
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)

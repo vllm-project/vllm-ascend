@@ -1586,3 +1586,22 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# * worker/patch_model_runner.py (temporary KV pipeline diagnostics):
+#   Target: GroupCoordinator.cpu_all_reduce_ and the existing DP dispatch shim.
+#   Why: Separate DP padding wait from upstream Store save/queue/PUT skew.
+#   How: Context-scoped CPU metadata/timings only, activated by the additional
+#        config and ENABLE file. No device reads or added collectives.
+#   Related PR: this opt-in diagnostic integration; no performance claim.
+#   Future plan: Remove after save-tail attribution, or replace with a supported
+#                upstream observability hook. NPU validation remains required.
+
+# ** File: platform/patch_scheduler_admission_diagnostics.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Target: the original vLLM Scheduler constructor, including Ascend subclasses.
+# Why: correlate real waiting-path stops with Store saves and Worker execution.
+# How: constructor-only config check; enabled schedulers own bounded trace state.
+#      The paired, fingerprint-checked core source patch adds branch probes only.
+# Related upstream PR: this opt-in release diagnostic; no scheduling policy fix.
+# Future plan: replace the constructor/source hooks with upstream scheduler
+#             observers, then remove the temporary probes and patch installer.

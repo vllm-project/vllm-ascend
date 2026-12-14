@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.observability.kv_pipeline_diagnostics import PipelineTrace, job_fields, phase, trace_transfer_request
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
 _MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
@@ -397,6 +398,7 @@ class KVCacheStoreBatch:
 
     def __init__(self) -> None:
         self.done = threading.Event()
+        self.pipeline_diag_id: int | None = None
 
 
 class _WholeBlockKVTransferThread(KVTransferThread):
@@ -430,6 +432,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         sharded_mamba_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
         num_hash_lookahead_tokens: int = 0,
+        pipeline_trace: PipelineTrace | None = None,
     ):
         super().__init__(
             m_store,
@@ -441,6 +444,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             name="KVCacheSendingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        self._kv_pipeline_trace = pipeline_trace
         self.pcp_rank = pcp_rank
         self.pcp_size = pcp_size
         self.put_step = put_step
@@ -537,6 +541,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 return save_batch
             for request in requests:
                 self.add_stored_request(request)
+            trace = getattr(self, "_kv_pipeline_trace", None)
+            if trace is not None:
+                save_batch.pipeline_diag_id = trace.next_id()
+                trace.emit(
+                    "save_batch_enqueue",
+                    batch=save_batch.pipeline_diag_id,
+                    jobs=[job_fields(request) for request in requests],
+                )
             for request in requests:
                 self.request_queue.put(request)
             self.request_queue.put(save_batch)
@@ -672,6 +684,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             finish_failed_request(queued_request)
             self.request_queue.task_done()
 
+    @trace_transfer_request
     def _handle_request(self, req_meta: ReqMeta | KVCacheStoreBatch):
         if isinstance(req_meta, KVCacheStoreBatch):
             req_meta.done.set()
@@ -733,7 +746,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         # A boundary value is a complete physical page/checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
         if current_event is not None:
-            current_event.synchronize()
+            with phase("save_event_wait"):
+                current_event.synchronize()
         boundary_values = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
@@ -755,7 +769,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         keys = [keys[index] for index in missing_indices]
         adds = [boundary_values[key][0] for key in keys]
         sizes = [boundary_values[key][1] for key in keys]
-        result = self.m_store.put(keys, adds, sizes)
+        with phase("save_group_put", group="boundary"):
+            result = self.m_store.put(keys, adds, sizes)
         if isinstance(result, list):
             if len(result) != len(keys) or not all(result):
                 return False
@@ -1043,7 +1058,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 )
                 return False
             if current_event is not None:
-                current_event.synchronize()
+                with phase("save_event_wait"):
+                    current_event.synchronize()
                 # This request's readiness event covers all subsequent group PUTs.
                 current_event = None
             put_result: bool | list[bool] | None
@@ -1051,12 +1067,14 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 memory_location = (
                     MemoryLocation.HOST if group_id in self.host_memory_group_ids else MemoryLocation.DEVICE
                 )
-                put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
+                with phase("save_group_put", group=group_id):
+                    put_result = self.m_store.put(keys, addrs, sizes, memory_location=memory_location)
                 if put_result is None:
                     logger.error("KV store returned no bulk PUT status for request %s", req_id)
                     return False
             else:
-                put_result = self.m_store.put(keys, addrs, sizes)
+                with phase("save_group_put", group=group_id):
+                    put_result = self.m_store.put(keys, addrs, sizes)
             if isinstance(put_result, list):
                 if len(put_result) != len(keys):
                     logger.error("KV store backend returned %s results for %s keys", len(put_result), len(keys))
@@ -1094,6 +1112,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        pipeline_trace: PipelineTrace | None = None,
     ):
         super().__init__(
             m_store,
@@ -1105,6 +1124,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             name="KVCacheStoreRecvingThread",
         )
         self.host_memory_group_ids = host_memory_group_ids
+        self._kv_pipeline_trace = pipeline_trace
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
@@ -1152,6 +1172,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             self.failed_requests.difference_update(failed)
         return finished, failed
 
+    @trace_transfer_request
     def _handle_request(self, req_meta: ReqMeta):
         try:
             load_spec = req_meta.load_spec

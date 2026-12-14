@@ -88,6 +88,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.observability.kv_pipeline_diagnostics import PipelineTrace, trace_save_wait, trace_store_load
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -149,6 +150,17 @@ class BaseKVPoolWorker(ABC):
         self._transfer_threads_started = False
         self._kv_stats = AscendStoreKVConnectorStats()
         self._kv_stats_lock = threading.Lock()
+        self._kv_pipeline_trace = PipelineTrace.create(
+            vllm_config,
+            role="worker",
+            dp=self.dp_rank,
+            tp=self.tp_rank,
+            pcp=self.pcp_rank,
+            dp_size=parallel_config.data_parallel_size,
+            tp_size=self.tp_size,
+            local_prefix_caching=bool(vllm_config.cache_config.enable_prefix_caching),
+            load_async=self.load_async,
+        )
 
     @abstractmethod
     def _start_kv_transfer_threads(self) -> None:
@@ -970,6 +982,7 @@ class BaseKVPoolWorker(ABC):
             self._invalid_block_ids.clear()
         return invalid_blocks
 
+    @trace_save_wait
     def wait_for_previous_save(self) -> None:
         save_batch = self._previous_save_batch
         if save_batch is None:
@@ -1565,6 +1578,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 worker=self if self.tp_mismatch else None,
                 sharded_mamba_group_ids=self.sharded_mamba_group_ids,
                 host_memory_group_ids=host_memory_group_ids,
+                pipeline_trace=getattr(self, "_kv_pipeline_trace", None),
             )
         if self.load_async:
             self.kv_recv_thread = KVCacheStoreRecvingThread(
@@ -1578,6 +1592,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
+                pipeline_trace=getattr(self, "_kv_pipeline_trace", None),
             )
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):
@@ -1590,6 +1605,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise
         self._transfer_threads_started = True
 
+    @trace_store_load
     def start_load_kv(self, metadata: AscendConnectorMetadata):
         self.current_layer = 0
         logger.debug("KV pool worker start_load_kv requests=%d", len(metadata.requests))

@@ -29,6 +29,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
+from vllm_ascend.observability.kv_pipeline_diagnostics import trace_method_phase
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
@@ -134,6 +135,7 @@ class EngramModelState(AscendModelState):
         finally:
             super().finish_execution(failed=failed)
 
+    @trace_method_phase("metadata_prepare")
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,

@@ -1,0 +1,323 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -714,6 +714,7 @@
+         return max(num_new_tokens, 0)
+ 
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
++        _admission_debug = getattr(self, "_ascend_admission_diagnostics", None)
+         self.current_step += 1
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+@@ -1063,6 +1064,10 @@
+             assert len(scheduled_loras) <= self.lora_config.max_loras
+ 
+         # Next, schedule the WAITING requests.
++        if _admission_debug is not None:
++            _admission_debug.enter_schedule_source(
++                "vllm/v1/core/sched/scheduler.py:Scheduler.schedule"
++            )
+         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+             if self.cache_aware_window and not defer_prefills:
+                 self._reorder_waiting_by_cached_prefix()
+@@ -1106,10 +1111,52 @@
+                     # only, which take neither until their KV has arrived.
+                     request_queue = self.async_kv_waiting
+                 else:
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            (
++                                "active_and_token_limit"
++                                if token_budget <= 0
++                                and num_running >= self.max_num_active_reqs
++                                else (
++                                    "active_request_limit"
++                                    if num_running >= self.max_num_active_reqs
++                                    else "token_budget_exhausted"
++                                )
++                            )
++                            if loads_only
++                            else "no_eligible_waiting_queue",
++                            None,
++                            "break",
++                            token_budget,
++                            input_budget,
++                        )
+                     break
+                 if not request_queue or (
+                     not loads_only and input_budget <= draft_slots
+                 ):
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            (
++                                "active_and_token_limit"
++                                if token_budget <= 0
++                                and num_running >= self.max_num_active_reqs
++                                else (
++                                    "active_request_limit"
++                                    if num_running >= self.max_num_active_reqs
++                                    else "token_budget_exhausted"
++                                )
++                            )
++                            if loads_only
++                            else (
++                                "no_eligible_waiting_queue"
++                                if not request_queue
++                                else "input_budget_exhausted"
++                            ),
++                            None,
++                            "break",
++                            token_budget,
++                            input_budget,
++                        )
+                     break
+ 
+                 request = request_queue.peek_request()
+@@ -1118,6 +1165,14 @@
+                 ready_to_schedule = self._handle_blocked_waiting_request(request)
+                 if not ready_to_schedule:
+                     skip_request(request_queue)
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "request_state_not_ready",
++                            request,
++                            "continue",
++                            token_budget,
++                            input_budget,
++                        )
+                     continue
+ 
+                 if request.num_stale_output_tokens and not request.drop_stale_output:
+@@ -1125,6 +1180,14 @@
+                     # could resample a position that output later delivers.
+                     # It drains within the pipeline depth.
+                     skip_request(request_queue)
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "pending_output_tokens",
++                            request,
++                            "continue",
++                            token_budget,
++                            input_budget,
++                        )
+                     continue
+ 
+                 # Check that adding the request still respects the max_loras constraint.
+@@ -1138,6 +1201,14 @@
+                 ):
+                     # Scheduling would exceed max_loras, skip.
+                     skip_request(request_queue)
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "lora_limit",
++                            request,
++                            "continue",
++                            token_budget,
++                            input_budget,
++                        )
+                     continue
+ 
+                 num_external_computed_tokens = 0
+@@ -1187,6 +1258,14 @@
+                             # the KVConnector couldn't determine
+                             # the number of matched tokens.
+                             skip_request(request_queue)
++                            if _admission_debug is not None:
++                                _admission_debug.record_branch(
++                                    "cache_lookup_pending",
++                                    request,
++                                    "continue",
++                                    token_budget,
++                                    input_budget,
++                                )
+                             continue
+ 
+                         if self.prefix_replay_tokens and not (
+@@ -1285,6 +1364,14 @@
+                         )
+                     if self._ec_transfer_pending(request, ec_computed_tokens):
+                         skip_request(request_queue)
++                        if _admission_debug is not None:
++                            _admission_debug.record_branch(
++                                "encoder_cache_pending",
++                                request,
++                                "continue",
++                                token_budget,
++                                input_budget,
++                            )
+                         continue
+ 
+                     # Track first scheduled prefill, not post-preemption repeat prefills
+@@ -1309,6 +1396,14 @@
+ 
+                     if self._ec_transfer_pending(request, num_computed_tokens):
+                         skip_request(request_queue)
++                        if _admission_debug is not None:
++                            _admission_debug.record_branch(
++                                "encoder_cache_pending",
++                                request,
++                                "continue",
++                                token_budget,
++                                input_budget,
++                            )
+                         continue
+ 
+                 encoder_inputs_to_schedule = None
+@@ -1329,8 +1424,36 @@
+                     # while none is free. It waits at the head of its queue;
+                     # other queues may still admit.
+                     if request_queue is not self.async_kv_waiting:
++                        if _admission_debug is not None:
++                            _admission_debug.record_branch(
++                                "inflight_kv_load_limit"
++                                if load_kv_async
++                                else (
++                                    "active_request_limit"
++                                    if num_running >= self.max_num_active_reqs
++                                    else "token_budget_exhausted"
++                                ),
++                                request,
++                                "break",
++                                token_budget,
++                                input_budget,
++                            )
+                         break
+                     take_async_kv = False
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "inflight_kv_load_limit"
++                            if load_kv_async
++                            else (
++                                "active_request_limit"
++                                if num_running >= self.max_num_active_reqs
++                                else "token_budget_exhausted"
++                            ),
++                            request,
++                            "continue",
++                            token_budget,
++                            input_budget,
++                        )
+                     continue
+ 
+                 if load_kv_async:
+@@ -1340,6 +1463,14 @@
+                 elif defer_prefills and num_computed_tokens < request.num_tokens - 1:
+                     # DP prefill balancing: defer this step's local prefill
+                     # compute to a cadence-aligned step.
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "prefill_cadence_gate",
++                            request,
++                            "break",
++                            token_budget,
++                            input_budget,
++                        )
+                     break
+                 else:
+                     request_token_budget = min(token_budget, input_budget - draft_slots)
+@@ -1375,6 +1506,14 @@
+                         ):
+                             if padded_num_tokens > request_token_budget:
+                                 # Prefer to not schedule than schedule un-padded.
++                                if _admission_debug is not None:
++                                    _admission_debug.record_branch(
++                                        "speculative_padding_budget",
++                                        request,
++                                        "break",
++                                        token_budget,
++                                        input_budget,
++                                    )
+                                 break
+                             num_new_tokens = padded_num_tokens
+                             pad_spec_decode = True
+@@ -1391,6 +1530,14 @@
+                     ):
+                         # If chunked_prefill is disabled,
+                         # we can stop the scheduling here.
++                        if _admission_debug is not None:
++                            _admission_debug.record_branch(
++                                "unchunked_prefill_budget",
++                                request,
++                                "break",
++                                token_budget,
++                                input_budget,
++                            )
+                         break
+ 
+                     num_new_tokens = min(num_new_tokens, request_token_budget)
+@@ -1405,6 +1552,14 @@
+                             num_external_computed_tokens,
+                         )
+                         if num_new_tokens == 0:
++                            if _admission_debug is not None:
++                                _admission_debug.record_branch(
++                                    "mamba_alignment_no_tokens",
++                                    request,
++                                    "break",
++                                    token_budget,
++                                    input_budget,
++                                )
+                             break
+                         if (
+                             pad_spec_decode
+@@ -1457,6 +1612,14 @@
+                         # The request cannot be scheduled. Requeue it so it does
+                         # not stall the requests behind it.
+                         skip_request(request_queue)
++                        if _admission_debug is not None:
++                            _admission_debug.record_branch(
++                                "no_schedulable_tokens",
++                                request,
++                                "continue",
++                                token_budget,
++                                input_budget,
++                            )
+                         continue
+ 
+                 # During async KV load, no forward pass is run yet.
+@@ -1520,6 +1683,14 @@
+                     # manager
+                     if request.has_encoder_inputs:
+                         self.encoder_cache_manager.free(request)
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "kv_allocation_failed",
++                            request,
++                            "break",
++                            token_budget,
++                            input_budget,
++                        )
+                     break
+ 
+                 # KVTransfer: the connector uses this info to determine
+@@ -1604,6 +1775,14 @@
+                     self._reserve_parked(request)
+                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                     skip_request(request_queue)
++                    if _admission_debug is not None:
++                        _admission_debug.record_branch(
++                            "remote_kv_load_in_progress",
++                            request,
++                            "continue",
++                            token_budget,
++                            input_budget,
++                        )
+                     continue
+ 
+                 request = request_queue.pop_request()
+@@ -1687,6 +1866,15 @@
+             if not defer_prefills:
+                 _, num_waiting = self.get_request_counts()
+                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
++        else:
++            if _admission_debug is not None:
++                _admission_debug.record_branch(
++                    "preemption_in_step" if preempted_reqs else "scheduler_paused",
++                    None,
++                    "skip_waiting",
++                    token_budget,
++                    input_budget,
++                )
+ 
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
