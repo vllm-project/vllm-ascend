@@ -152,6 +152,7 @@ class _Ascend310PModelStateMixin:
             vocab_size=vocab_size,
             req_states=getattr(sampler, "req_states", None),
             draft_temperature_scale=draft_temperature_scale,
+            logprobs_mode=getattr(sampler, "logprobs_mode", "raw_logprobs"),
         )
         if spec_config is None:
             return base_sampler, None
