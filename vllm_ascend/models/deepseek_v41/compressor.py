@@ -97,4 +97,7 @@ class DeepseekV41Compressor(nn.Module):
 
     def forward(self, x):
         """Project an uncompressed source; ratio-2 uses ``pool_projected``."""
+        if x.shape[0] == 0:
+            out_dtype = getattr(getattr(self.norm, "weight", None), "dtype", x.dtype)
+            return x.new_empty((0, self.width), dtype=out_dtype)
         return self.norm(self.wkv(x))

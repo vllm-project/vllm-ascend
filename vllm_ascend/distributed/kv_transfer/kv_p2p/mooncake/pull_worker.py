@@ -5,9 +5,9 @@
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any, TypeVar
 
 import msgspec
@@ -35,6 +35,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
+    PartialKVHandoffDescriptor,
     is_circular_kv_cache_spec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
@@ -77,6 +78,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     submission belong in the selected queue-processing strategy.
     """
 
+    partial_kv_handoff: PartialKVHandoffDescriptor | None = None
+    _partial_transferable_groups: frozenset[int] = frozenset()
+    _partial_rebuild_groups: frozenset[int] = frozenset()
+    _partial_transferable_layers: frozenset[str] = frozenset()
+    _allow_missing_rebuild_layers: bool = False
+
     def __init__(
         self,
         engine: Any,
@@ -98,6 +105,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         dcp_size: int,
         device: Any,
         ready_event: threading.Event,
+        partial_kv_handoff: PartialKVHandoffDescriptor | None = None,
     ) -> None:
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
@@ -174,7 +182,67 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
+        self.partial_kv_handoff = partial_kv_handoff
+        self._partial_transferable_groups: frozenset[int] = (
+            frozenset(partial_kv_handoff.transferable_group_ids) if partial_kv_handoff is not None else frozenset()
+        )
+        self._partial_rebuild_groups: frozenset[int] = (
+            frozenset(partial_kv_handoff.rebuild_group_ids) if partial_kv_handoff is not None else frozenset()
+        )
+        self._partial_transferable_layers: frozenset[str] = (
+            frozenset(partial_kv_handoff.transferable_layer_names) if partial_kv_handoff is not None else frozenset()
+        )
+        self._allow_missing_rebuild_layers = False
         assert self.local_metadata is not None
+
+    @contextmanager
+    def _allow_missing_rebuild_layers_ctx(self, enabled: bool) -> Iterator[None]:
+        prev = self._allow_missing_rebuild_layers
+        self._allow_missing_rebuild_layers = enabled
+        try:
+            yield
+        finally:
+            self._allow_missing_rebuild_layers = prev
+
+    def _is_transferable_local_layer(self, local_layer_index: int) -> bool:
+        """Return whether a local layer belongs to the partial-KV transferable set."""
+        return (
+            self.group_indices[local_layer_index] in self._partial_transferable_groups
+            and self.layer_names[local_layer_index] in self._partial_transferable_layers
+        )
+
+    def _validate_matched_local_layers(
+        self,
+        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
+        *,
+        allow_missing_rebuild_layers: bool = False,
+    ) -> None:
+        """Ensure producer metadata covers every layer required by this pull."""
+        matched_local_layer_indices = {
+            local_layer_index for layer_pairs in layer_pairs_by_pp_rank.values() for local_layer_index, _ in layer_pairs
+        }
+        missing_local_layer_indices = set(range(len(self.layer_names))) - matched_local_layer_indices
+        if not missing_local_layer_indices:
+            return
+
+        if allow_missing_rebuild_layers and self.partial_kv_handoff is not None:
+            disallowed_missing = [
+                layer_index
+                for layer_index in sorted(missing_local_layer_indices)
+                if self.group_indices[layer_index] not in self._partial_rebuild_groups
+            ]
+            if not disallowed_missing:
+                return
+            missing_transferable_layers = [self.layer_names[layer_index] for layer_index in disallowed_missing]
+            raise ValueError(
+                "Mooncake producer metadata is missing transferable layers required by this worker: "
+                f"{missing_transferable_layers}"
+            )
+
+        missing_local_layers = [self.layer_names[layer_index] for layer_index in sorted(missing_local_layer_indices)]
+        raise ValueError(
+            f"Mooncake producer metadata is missing layers required by this worker: {missing_local_layers}"
+        )
 
     def add_not_transfer_request(self, request_id: str) -> None:
         """Complete a health probe without reading producer KV cache."""
@@ -230,7 +298,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
-                remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                allow_missing_rebuild = bool(requests) and all(request.partial_kv for request in requests.values())
+                with self._allow_missing_rebuild_layers_ctx(allow_missing_rebuild):
+                    remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
             except Exception:
                 # No READs have been submitted, so all requests can finish immediately.
                 logger.exception("Mooncake request metadata lookup failed for remote engine %s", remote_engine_id)
@@ -267,7 +337,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             try:
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
-                remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                allow_missing_rebuild = bool(requests) and all(request.partial_kv for request in requests.values())
+                with self._allow_missing_rebuild_layers_ctx(allow_missing_rebuild):
+                    remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
                 future_to_task, submission_error = self._submit_transfer_group(
                     remote_engine_id, remote_metadata, requests
                 )
@@ -476,14 +548,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             layer_pairs_by_pp_rank[remote_pp_rank] = layer_index_pairs
             groups_by_pp_rank[remote_pp_rank] = groups_by_layer_pair
 
-        missing_local_layer_indices = set(range(len(self.layer_names))) - matched_local_layer_indices
-        if missing_local_layer_indices:
-            missing_local_layers = [
-                self.layer_names[layer_index] for layer_index in sorted(missing_local_layer_indices)
-            ]
-            raise ValueError(
-                f"Mooncake producer metadata is missing layers required by this worker: {missing_local_layers}"
-            )
+        self._validate_matched_local_layers(
+            layer_pairs_by_pp_rank,
+            allow_missing_rebuild_layers=self._allow_missing_rebuild_layers,
+        )
         return groups_by_pp_rank, layer_pairs_by_pp_rank
 
     def _get_layer_remote_tp_rank_groups(
@@ -771,8 +839,18 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         for selection_index, (request_id, request_metadata) in enumerate(
             requests.items(), start=selection_index_offset
         ):
+            if request_metadata.partial_kv:
+                if self.partial_kv_handoff is None:
+                    raise ValueError(
+                        f"Mooncake received partial-KV request {request_id!r} without a handoff descriptor"
+                    )
+                partial_kv_end: int | None = request_metadata.num_computed_tokens + request_metadata.num_external_tokens
+            else:
+                partial_kv_end = None
             request_block_ids_by_spec = transfer_block_ids_by_spec.setdefault(request_id, {})
             for local_layer_index, remote_layer_index in layer_pairs:
+                if request_metadata.partial_kv and not self._is_transferable_local_layer(local_layer_index):
+                    continue
                 spec_index = self.spec_indices[local_layer_index]
                 spec = self.kv_cache_specs[spec_index]
                 layer_pair = (local_layer_index, remote_layer_index)
@@ -811,6 +889,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             local_kernel_block_size,
                             remote_kernel_block_size,
                         )
+                    compute_kwargs: dict[str, Any] = (
+                        {"partial_kv_end": partial_kv_end} if partial_kv_end is not None else {}
+                    )
                     transfer_block_ids = self._compute_group_block_ids(
                         request_id,
                         remote_tp_rank_groups,
@@ -832,6 +913,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
                         include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
+                        **compute_kwargs,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -883,6 +965,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_indexer_replication_size: int = 1,
         *,
         include_last_prompt_token: bool = False,
+        partial_kv_end: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         if local_dcp_size is None:
@@ -987,9 +1070,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 #    all remote tokens are required.
                 # 2) Decode consumers like HiSparse Host Source must restore all
                 #    blocks, including the tail block (include_last_prompt_token=True).
-                end_token = min(
-                    local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
-                    remote_num_prompt_tokens,
+                end_token = (
+                    partial_kv_end
+                    if partial_kv_end is not None
+                    else min(
+                        local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
+                        remote_num_prompt_tokens,
+                    )
                 )
                 if end_token <= num_computed_tokens:
                     return []
@@ -1046,11 +1133,23 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
-            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
             kernel_block_size = local_block_size // local_block_size_scale
             remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            if partial_kv_end is not None:
+                local_kernel_block_ids, remote_kernel_block_ids = self._slice_partial_kv_blocks(
+                    request_id=request_id,
+                    local_full_group_block_ids=local_full_group_block_ids,
+                    remote_group_block_ids=remote_group_block_ids,
+                    local_block_size_scale=local_block_size_scale,
+                    remote_block_size_scale=remote_block_size_scale,
+                    kernel_block_size=kernel_block_size,
+                    num_computed_tokens=num_computed_tokens,
+                    partial_kv_end=partial_kv_end,
+                )
+            else:
+                local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
+                remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
+                remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
         elif isinstance(spec, MambaSpec):
             local_kernel_block_ids = [local_group_block_ids[-spec.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
@@ -1070,6 +1169,40 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
             for candidate_tp_ranks in remote_tp_rank_groups
         ]
+
+    def _slice_partial_kv_blocks(
+        self,
+        *,
+        request_id: str,
+        local_full_group_block_ids: list[int],
+        remote_group_block_ids: list[int],
+        local_block_size_scale: int,
+        remote_block_size_scale: int,
+        kernel_block_size: int,
+        num_computed_tokens: int,
+        partial_kv_end: int,
+    ) -> tuple[list[int], list[int]]:
+        """Align and slice local/remote kernel blocks for a partial-KV range."""
+        if num_computed_tokens % kernel_block_size != 0 or partial_kv_end % kernel_block_size != 0:
+            raise ValueError(
+                "Mooncake partial-KV token boundaries must align to kernel_block_size: "
+                f"request={request_id!r}, start={num_computed_tokens}, end={partial_kv_end}, "
+                f"kernel_block_size={kernel_block_size}"
+            )
+        start_block_idx = num_computed_tokens // kernel_block_size
+        end_block_idx = partial_kv_end // kernel_block_size
+        local_full_kernel_ids = self._expand_block_ids(local_full_group_block_ids, local_block_size_scale)
+        remote_full_kernel_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
+        if end_block_idx > len(local_full_kernel_ids) or end_block_idx > len(remote_full_kernel_ids):
+            raise ValueError(
+                "Mooncake partial-KV block tables do not cover the requested token range: "
+                f"request={request_id!r}, end_block_idx={end_block_idx}, "
+                f"local={len(local_full_kernel_ids)}, remote={len(remote_full_kernel_ids)}"
+            )
+        return (
+            local_full_kernel_ids[start_block_idx:end_block_idx],
+            remote_full_kernel_ids[start_block_idx:end_block_idx],
+        )
 
     @staticmethod
     def _prepare_block_transfer_ranges(
@@ -1550,12 +1683,18 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         # Refresh all three LRUs together; re-fetch an incomplete layout.
         with self.remote_metadata_lock:
             cached_metadata = self.remote_metadata.get(remote_engine_id)
-            if (
-                cached_metadata is not None
-                and self.remote_tp_rank_groups.get(remote_engine_id) is not None
-                and self.remote_layer_index_pairs.get(remote_engine_id) is not None
-            ):
-                return cached_metadata
+            cached_layer_pairs = (
+                self.remote_layer_index_pairs.get(remote_engine_id)
+                if cached_metadata is not None and self.remote_tp_rank_groups.get(remote_engine_id) is not None
+                else None
+            )
+        if cached_metadata is not None and cached_layer_pairs is not None:
+            if getattr(self, "partial_kv_handoff", None) is not None:
+                self._validate_matched_local_layers(
+                    cached_layer_pairs,
+                    allow_missing_rebuild_layers=self._allow_missing_rebuild_layers,
+                )
+            return cached_metadata
 
         path = make_zmq_path("tcp", remote_host, remote_port)
         with zmq_ctx(zmq.REQ, path) as sock:  # type: ignore[attr-defined]
@@ -1595,6 +1734,7 @@ _ReceivingThreadT = TypeVar("_ReceivingThreadT", bound=MooncakePullRecvingThread
 class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     """Worker-side framework for Mooncake pull transfers."""
 
+    supports_kv_both: bool = True
     receiving_thread_cls: type[MooncakePullRecvingThread] | None = None
 
     def __init__(
@@ -1612,6 +1752,8 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         metadata = self.xfer_handshake_metadata
         if not isinstance(metadata, MooncakeTransferMetadata):
             raise RuntimeError("Mooncake KV caches were registered without transfer metadata")
+        if self.partial_kv_handoff is not None:
+            kwargs.setdefault("partial_kv_handoff", self.partial_kv_handoff)
         return thread_cls(
             engine=self.engine,
             vllm_config=self.vllm_config,
@@ -1694,4 +1836,4 @@ __all__ = [
 
 
 class _MemFabricPullWorker(_MemFabricTransport, MooncakePullConnectorWorker):
-    pass
+    supports_kv_both: bool = False

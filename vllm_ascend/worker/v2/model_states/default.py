@@ -106,6 +106,7 @@ class AscendModelState(DefaultModelState):
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
     is_runtime_idle_dp_run: bool = False
+    global_kv_prefill: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
     _slot_mapping_rows: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, ...]]] | None = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
@@ -256,6 +257,8 @@ class AscendModelState(DefaultModelState):
         )
 
     def _prepare_decoder_replay(self, input_batch, cudagraph_mode, attn_groups, kv_cache_config) -> None:
+        if self.global_kv_prefill:
+            return
         layers = self.decoder_replay
         if layers is None:
             return
@@ -514,6 +517,8 @@ class AscendModelState(DefaultModelState):
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
+        if self.global_kv_prefill:
+            model_inputs["global_kv_prefill"] = True
         return model_inputs
 
     def prepare_engram_inputs(self, input_batch, req_states) -> dict[str, Any]:
@@ -532,6 +537,8 @@ class AscendModelState(DefaultModelState):
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         model_inputs.update(self.prepare_engram_dummy_inputs(num_reqs, num_tokens))
+        if self.global_kv_prefill:
+            model_inputs["global_kv_prefill"] = True
         return model_inputs
 
     def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
