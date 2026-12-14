@@ -119,11 +119,12 @@ from full-model accuracy and ITL.
 
 ### Operator file consolidation
 
-The HY4 directory has 28 implementation modules, excluding `__init__.py`.
-The 67 JIT definitions, including device helpers, are retained. This
+The HY4 directory has 20 implementation modules, excluding `__init__.py`.
+The 69 JIT definitions, including device helpers, are retained. This
 organization changes imports and placement only: numerical function bodies,
-wrapper contracts, allocations, guards, launch grids and compile options
-remain unchanged.
+wrapper contracts, allocations, launch grids and compile options
+remain unchanged by the consolidation. The later device-check cleanup removes
+redundant NPU predicates in the model backend; operator capability checks remain.
 
 - `engram_lookup.py` owns the HY4 grouped-RMSNorm adapters; both existing
   common RMSNorm modes and their output/mask behavior are retained.
@@ -222,3 +223,12 @@ source-copy audit do not qualify dataset accuracy or performance.
 
 `test_hy4_engram_gate.py` retains the three independent Prefill residual cases,
 including the optional precomputed inverse.
+
+## Per-operator interface documents
+
+The overview is not a substitute for the operator contracts. Each implementation
+module has a linked interface document in the [HY4 inventory](../README.md#hy4-flash-operators).
+These record public signatures, parameters, mutation/alias rules, graph lifetime,
+JIT specialization inputs, references and actual test entry points. Modules with
+no dedicated NPU test state that coverage gap explicitly. `attention_geometry.py`
+contains constants only and is covered by this layout overview.

@@ -232,6 +232,11 @@ the `ENGRAM_MXFP8` hardware capability. This test does not exercise RDMA or URMA
 
 ## HY4 Flash adapter
 
+Detailed HY4 interfaces are documented separately for [hash preparation](hy4_engram_hash.md),
+[mapped lookup and grouped RMSNorm](hy4_engram_lookup.md), and
+[gate/residual updates](hy4_engram_gate.md). The shared DSv4.1 interfaces below
+retain their existing contracts.
+
 The HY4 operators are organized by operation under [hy_v4_flash/](../hy_v4_flash/),
 in three modules: `engram_hash.py` for history/hash preparation,
 `engram_lookup.py` for lookup, grouped RMSNorm adapters and persistent-buffer
