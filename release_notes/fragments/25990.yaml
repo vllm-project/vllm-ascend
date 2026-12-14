@@ -1,0 +1,5 @@
+pr: 25990
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect KV cache layouts during speculative decoding when an MXFP8 target uses a draft model with a separate unquantized cache.
