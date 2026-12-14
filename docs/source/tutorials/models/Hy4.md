@@ -215,7 +215,7 @@ Run the following commands inside the prepared containers. Replace paths beginni
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
         --enable-chunked-prefill \
-        --no-async-scheduling \
+        --async-scheduling \
         --seed 0 \
         --compilation-config '{
           "cudagraph_mode": "FULL_DECODE_ONLY"
