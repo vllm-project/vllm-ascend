@@ -551,6 +551,17 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         if params is None or not params.get("do_remote_prefill"):
             return
 
+        if self._local_decode_benchmark:
+            if num_external_tokens > 0:
+                self._reqs_need_recv[request.request_id] = (
+                    request,
+                    blocks.get_unhashed_block_ids_all_groups(),
+                    blocks.get_block_ids(),
+                    num_external_tokens,
+                )
+            params["do_remote_prefill"] = False
+            return
+
         if params.get("remote_block_ids"):
             required_remote_fields = (
                 "remote_engine_id",
@@ -564,7 +575,6 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                     params["remote_port"],
                     params["remote_request_id"],
                 )
-                is_local_only = self._local_decode_benchmark or params.get("do_virtual", False)
                 if num_external_tokens > 0:
                     self._reqs_need_recv[request.request_id] = (
                         request,
@@ -572,9 +582,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                         blocks.get_block_ids(),
                         num_external_tokens,
                     )
-                    if not is_local_only:
+                    if not params.get("do_virtual", False):
                         self._reqs_recv_info[request.request_id] = remote
-                elif not is_local_only:
+                elif not params.get("do_virtual", False):
                     if self._recving_thread is None:
                         raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
                     self._recving_thread.add_request(*remote)
@@ -596,13 +606,24 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             (req, block_ids, full_block_ids, num_external_tokens),
         ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
+            kv_params = req.kv_transfer_params
+            if self._local_decode_benchmark:
+                kv_params = {
+                    "remote_block_ids": (),
+                    "remote_host": "",
+                    "remote_port": 0,
+                    "remote_engine_id": "",
+                    "remote_request_id": req_id,
+                    "remote_num_prompt_tokens": req.num_prompt_tokens,
+                    **kv_params,
+                }
             meta.add_new_req(
                 request_id=req_id,
                 local_block_ids=block_ids,
                 local_full_block_ids=full_block_ids,
                 local_num_prompt_tokens=req.num_prompt_tokens,
                 num_external_tokens=num_external_tokens,
-                kv_transfer_params=req.kv_transfer_params,
+                kv_transfer_params=kv_params,
             )
 
         self._reqs_need_recv.clear()

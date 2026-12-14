@@ -8,6 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
+    MooncakePullConnectorScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
 )
@@ -148,3 +151,38 @@ class TestMooncakeV2LocalDecodeBenchmark(unittest.TestCase):
                     ValueError, "Local Decode benchmark requires a KV consumer with TP1 and PP1"
                 ):
                     MooncakePullConnectorWorker(cfg, "d-0", kv_cache_config)
+
+    def test_pull_scheduler_local_decode_benchmark_allows_minimal_kv_transfer_params(self):
+        vllm_config = self._make_vllm_config(local_bench=True, is_consumer=True, tp_size=1, pp_size=1)
+        scheduler = object.__new__(MooncakePullConnectorScheduler)
+        scheduler.kv_transfer_config = vllm_config.kv_transfer_config
+        scheduler._local_decode_benchmark = True
+        scheduler._recving_thread = None
+        scheduler._heartbeat_thread = None
+        scheduler._reqs_need_recv = {}
+        scheduler._reqs_recv_info = {}
+        scheduler._reqs_in_batch = set()
+        scheduler._log_mamba_request_allocation = MagicMock()
+
+        request = MagicMock(
+            request_id="req-minimal",
+            num_prompt_tokens=1024,
+            kv_transfer_params={"do_remote_prefill": True},
+        )
+        blocks = MagicMock()
+        blocks.get_unhashed_block_ids_all_groups.return_value = ([1, 2],)
+        blocks.get_block_ids.return_value = ([1, 2],)
+
+        scheduler.update_state_after_alloc(request, blocks, num_external_tokens=1024)
+        self.assertEqual(request.kv_transfer_params["do_remote_prefill"], False)
+        self.assertEqual(scheduler._reqs_recv_info, {})
+
+        meta = scheduler.build_connector_meta(MagicMock())
+        self.assertIn("req-minimal", meta.requests)
+        req_meta = meta.requests["req-minimal"]
+        self.assertEqual(req_meta.local_block_ids, ([1, 2],))
+        self.assertEqual(req_meta.remote_num_prompt_tokens, 1024)
+
+        delay_free, finished_params = scheduler.request_finished(request, ([1, 2],))
+        self.assertFalse(delay_free)
+        self.assertIsNone(finished_params)
