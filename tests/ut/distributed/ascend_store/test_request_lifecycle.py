@@ -334,7 +334,7 @@ def test_raw_sequence_lifecycle(
     # The hit-boundary assertions below exercise dense prefix retention.
     config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.num_gpu_blocks = plan.num_blocks
-    # Match the planner's role annotation so kv_both keeps the EAGLE safety drop.
+    # Match the planner's role annotation for local and external prefix reuse.
     plan.kv_transfer_config = config.kv_transfer_config
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     plan = make_resolved_cache_config(config, plan)
@@ -357,10 +357,12 @@ def test_raw_sequence_lifecycle(
         block_size=block_size,
         hash_block_size=hash_size,
     )
-    # #65448 makes core lookahead hashing opt-out. AscendStore's masks still
-    # use the legacy EAGLE drop, so both hashing and local lookup must agree.
-    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens == 0
-    assert scheduler.use_eagle_block_drop == (speculative_method == "mtp")
+    # This backend is registered as lookahead-capable. Only MTP needs a proof token.
+    expected_lookahead = 1 if speculative_method == "mtp" else 0
+    assert config.num_hash_lookahead_tokens == scheduler.num_hash_lookahead_tokens == expected_lookahead
+    if pool.cache_coordinator is not None:
+        assert pool.cache_coordinator.num_hash_lookahead_tokens == expected_lookahead
+    assert not scheduler.use_eagle_block_drop
     producer_tokens = list(range(512))
 
     def run_request(req_id, tokens, expected_hit, expected_local=0):
@@ -369,7 +371,7 @@ def test_raw_sequence_lifecycle(
             prompt_token_ids=tokens,
             sampling_params=SamplingParams(max_tokens=10 if speculative_method else 2),
             pooling_params=None,
-            block_hasher=get_request_block_hasher(hash_size, sha256),
+            block_hasher=get_request_block_hasher(hash_size, sha256, config.num_hash_lookahead_tokens),
         )
         scheduler.add_request(request)
         seen_load = False
@@ -479,7 +481,13 @@ def test_raw_sequence_lifecycle(
         return list(request.all_token_ids)
 
     try:
-        run_request("producer", producer_tokens, 0)
+        produced = run_request("producer", producer_tokens, 0)
+        lookahead = config.num_hash_lookahead_tokens
+        matching_long_prompt = produced[:513] if lookahead else list(range(513))
+        # A hash-dependent page ending at the prompt boundary becomes
+        # available after prefill, when its lookahead token is known.
+        saved_prefix = len(producer_tokens) if save_decode_cache else (len(producer_tokens) - lookahead) // 128 * 128
+        can_reuse_partial_page = not has_private_state and not speculative_method
         saved = dict(MemoryBackend.payloads)
         assert saved
         # Clear the real local prefix cache; the next request must use the Store.
@@ -506,12 +514,17 @@ def test_raw_sequence_lifecycle(
             pool.m_store.loads.clear()
             for _, _, _, tensor in cache_entries(plan, caches):
                 tensor.fill_(-3)
-            tokens = list(range(length))
+            tokens = matching_long_prompt.copy() if length == 513 else list(range(length))
             if fork is not None:
                 tokens[fork] += 1000
-            if not has_private_state and not speculative_method and fork is None:
-                # Legacy full hits still reserve only the final token.
+                # A divergence in the hash lookahead also invalidates the
+                # preceding block ending at that token boundary.
+                if hit and lookahead and fork % 128 < lookahead:
+                    hit = max(0, hit - 128)
+            if can_reuse_partial_page and fork is None:
+                # A full stored page can be loaded while reserving the final token.
                 hit = {125: 0, 126: 0, 127: 0, 128: 127, 129: 128, 256: 255, 257: 256, 512: 511, 513: 512}[length]
+            hit = min(hit, saved_prefix)
             generated = run_request(f"consumer-{case}", tokens, hit)
             assert bool(pool.m_store.loads) == bool(hit)
             if speculative_method and length in (125, 126):
@@ -525,12 +538,12 @@ def test_raw_sequence_lifecycle(
         assert scheduler.reset_prefix_cache()
         MemoryBackend.payloads = dict(saved)
         seed_length = 256 if speculative_method else 128
-        seed_hit = 128 if speculative_method else (0 if has_private_state else 127)
+        seed_hit = seed_length - 1 if can_reuse_partial_page else seed_length - 128
         run_request("local-prefix", producer_tokens[:seed_length], seed_hit)
         # DSpark does not drop trailing blocks, so all layouts keep both seeded
         # blocks in HBM.
         mixed_local = 256 if speculative_method == "dspark" else 128
-        run_request("mixed-local-remote", list(range(513)), 512, expected_local=mixed_local)
+        run_request("mixed-local-remote", matching_long_prompt, saved_prefix, expected_local=mixed_local)
         assert scheduler.reset_prefix_cache()
         missing_group = len(plan.kv_cache_groups) - 1
         MemoryBackend.payloads = {key: value for key, value in saved.items() if f"@group:{missing_group}@" not in key}
