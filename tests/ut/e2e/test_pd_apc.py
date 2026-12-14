@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
+from tests.e2e.common import prefix_cache_performance as perf
 from tests.e2e.common.multi_node import dp_mode
 from tests.e2e.common.multi_node.external_dp import pd_apc
 from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
@@ -59,6 +60,25 @@ def test_pd_apc_case_reuses_original_topology(monkeypatch, name, scenario):
             if index == 1:
                 transfer = json.loads(args[args.index("--kv-transfer-config") + 1])
                 assert transfer["kv_load_failure_policy"] == "fail"
+
+
+def test_pd_performance_primer_preserves_shared_checkpoint():
+    config = ExternalDPConfigLoader.from_yaml(
+        str(CONFIG_DIR / PERFORMANCE_CASE), cluster_ips=["10.20.0.1", "10.20.0.2"]
+    )
+    assert config.pd_apc is not None
+    options = config.pd_apc["performance_args"]
+    pool = list(range(32))
+    off = perf._make_workload(pool, {**options, "apc_enabled": False})
+    on = perf._make_workload(pool, {**options, "apc_enabled": True})
+    assert off == on
+    primer = on["prime"][0]
+    # Mooncake leaves the last token to D. P needs one more for logits.
+    prefill = primer[:-1]
+    assert len(prefill) == 13825
+    assert (len(prefill) - 1) // 768 * 768 == 13824
+    assert all(prompt[:13824] == prefill[:13824] for prompt in on["hot"])
+    assert all(len(prompt) == 16384 for prompt in on["cold"] + on["hot"])
 
 
 def test_rendezvous_ignores_an_earlier_trial(tmp_path):

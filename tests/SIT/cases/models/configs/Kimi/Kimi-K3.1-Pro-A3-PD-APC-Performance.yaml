@@ -8,6 +8,8 @@ pd_apc:
     mode: calibrate
     input_tokens: 16384
     prefix_tokens: 13824
+    # Mooncake leaves the last prompt token for Decode on Kimi K3.1 Pro.
+    prefill_truncates_last_token: true
     output_tokens: 128
     concurrency: 4
     request_count: 128

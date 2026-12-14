@@ -35,6 +35,12 @@ def test_workload_has_equal_lengths_and_distinct_cold_first_blocks():
     assert tuple(hot[0][:8]) not in cold
 
 
+def test_truncated_prefill_requires_two_primer_suffix_tokens():
+    options = {**_CALIBRATION, "input_tokens": 17, "prefill_truncates_last_token": True}
+    with pytest.raises(AssertionError, match="primer"):
+        perf._make_workload(list(range(64)), options)
+
+
 def test_metric_parsing_distinguishes_missing_measurements_and_counter_resets():
     with pytest.raises(AssertionError, match="Missing APC counters"):
         perf._parse_counters("vllm:prefix_cache_hits_total 0\n", perf._LOCAL_METRICS)
@@ -94,12 +100,12 @@ def test_stream_latency_uses_token_ids_and_rejects_partial_stream(monkeypatch):
 def test_calibration_records_both_roles_and_gate_rejects_regression(monkeypatch, tmp_path):
     real_client = httpx.AsyncClient
 
-    def run_arm(enabled, report_one_miss=False):
+    def run_arm(enabled, first_hot_hits=None):
         seen = set()
         requests = queries = hits = external = 0
 
         def handle(request):
-            nonlocal requests, queries, hits, external
+            nonlocal requests, queries, hits, external, first_hot_hits
             if request.url.path == "/tokenize":
                 return httpx.Response(200, json={"tokens": list(range(20)), "max_model_len": 512})
             if request.url.path == "/metrics":
@@ -115,6 +121,8 @@ def test_calibration_records_both_roles_and_gate_rejects_regression(monkeypatch,
             external += len(payload["prompt"])
             queries += enabled * len(payload["prompt"])
             cached = enabled * (prefix in seen) * len(prefix)
+            if cached and first_hot_hits is not None:
+                cached, first_hot_hits = first_hot_hits, None
             hits += cached
             seen.add(prefix)
             completion_tokens = payload["max_tokens"]
@@ -133,9 +141,7 @@ def test_calibration_records_both_roles_and_gate_rejects_regression(monkeypatch,
                         "usage": {
                             "prompt_tokens": len(payload["prompt"]),
                             "completion_tokens": completion_tokens,
-                            "prompt_tokens_details": {
-                                "cached_tokens": 0 if report_one_miss and requests == 24 else cached
-                            },
+                            "prompt_tokens_details": {"cached_tokens": cached},
                         },
                     }
                 )
@@ -147,7 +153,7 @@ def test_calibration_records_both_roles_and_gate_rejects_regression(monkeypatch,
         )
         return asyncio.run(
             perf.run_apc_performance_round(
-                {**_CALIBRATION, "apc_enabled": enabled},
+                {**_CALIBRATION, "apc_enabled": enabled, "expected_warm_cache_min": 16},
                 model="kimi",
                 server_url="http://proxy",
                 tokenize_url="http://p",
@@ -205,5 +211,6 @@ def test_calibration_records_both_roles_and_gate_rejects_regression(monkeypatch,
     on["workload"]["corpus_sha256"] = "mismatch"
     with pytest.raises(AssertionError, match="arms differ in workload"):
         perf.validate_apc_performance_pair(off, on, options, output_dir=tmp_path)
-    with pytest.raises(AssertionError, match="expected at least 1 cached tokens per request"):
-        run_arm(True, report_one_miss=True)
+    for hits in (0, 8):
+        with pytest.raises(AssertionError, match="expected at least 16 cached tokens per request"):
+            run_arm(True, first_hot_hits=hits)
