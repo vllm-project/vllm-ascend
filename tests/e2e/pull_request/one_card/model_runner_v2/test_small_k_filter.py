@@ -93,6 +93,56 @@ def test_small_k_rounding_guard(small_k, top_p, count, cooperative):
     torch.testing.assert_close(out.cpu(), logits, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8, 16, 32])
+def test_small_k_graph_latency(small_k, rows):
+    """Compare eager and captured calls in bursts; exclude input preparation and capture."""
+    torch.manual_seed(25107)
+    x = torch.randn(rows, 248320, dtype=torch.float32, device="npu")
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        # Capture once per implementation. Keep both graphs and outputs live.
+        graphs = []
+        captured = []
+        for cooperative in (False, True):
+            small_k(x, 20, 0.95, cooperative)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                result = small_k(x, 20, 0.95, cooperative)
+            graphs.append(graph)
+            captured.append(result)
+        # Replay must consume new data, not return the capture-time result.
+        x.normal_()
+        expected, counts = small_k(x, 20, 0.95)
+        if not (counts[:, 0] > 0).all().item():
+            pytest.skip("timing requires all rows to be accepted")
+        ops = [
+            ("bitwalk-eager", lambda: small_k(x, 20, 0.95)),
+            ("stripe-eager", lambda: small_k(x, 20, 0.95, True)),
+            ("bitwalk-replay", graphs[0].replay),
+            ("stripe-replay", graphs[1].replay),
+        ]
+        samples: dict[str, list[float]] = {name: [] for name, _ in ops}
+        burst = 16
+        start = torch.npu.Event(enable_timing=True)
+        end = torch.npu.Event(enable_timing=True)
+        for i in range(12):
+            shift = i % len(ops)
+            for name, op in ops[shift:] + ops[:shift]:
+                start.record()
+                for _ in range(burst):
+                    op()
+                end.record()
+                end.synchronize()
+                if i >= 4:
+                    samples[name].append(start.elapsed_time(end) * 1000 / burst)
+        for out, status in captured:
+            assert torch.equal(status, counts)
+            torch.testing.assert_close(out.cpu(), expected.cpu(), rtol=0, atol=0)
+        for name, values in samples.items():
+            print(f"B={rows} {name} median burst time (us/call): {median(values):.2f}")
+
+
 @pytest.mark.parametrize(
     ("rows", "top_k", "top_p"),
     [(rows, 20, 0.95) for rows in (1, 2, 4, 8, 16, 32, 64, 96)]
