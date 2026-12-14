@@ -2,6 +2,10 @@ pr: 22162
 entries:
   - category: bugfix
     text: >-
-      DeepSeek-V4.1 Engram tables served from CPU memory could be materialized on the
-      device during a weight reload or update, which could exhaust device memory with
-      released-size tables.
+      DeepSeek-V4.1 Engram weights are now installed by a weight update; previously
+      the table kept the checkpoint's rows while every other parameter was updated.
+  - category: bugfix
+    text: >-
+      A CPU-offloaded DeepSeek-V4.1 Engram table is no longer materialized on the
+      device during a weight reload on the pinned vLLM, which could exhaust device
+      memory with released-size tables.
