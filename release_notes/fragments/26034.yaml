@@ -4,5 +4,6 @@ entries:
     text: >-
       On Ascend with vLLM 0.34.0, HiSparse now automatically restores imported
       prefix pages into available device memory during disaggregated inference.
+      It also batches CPU bookkeeping when reusing and releasing cached pages.
       This can reduce time per output token for long prompts while increasing
       time to first token. No launch changes are required.

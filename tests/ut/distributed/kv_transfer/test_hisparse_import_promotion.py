@@ -137,3 +137,107 @@ def test_batched_restore_addresses_and_completion(monkeypatch):
     with pytest.raises(RuntimeError, match="destination is out of range"):
         worker._restore_pages([NS(host_block_id=0, resident_block_ids=(0, -1))])
     worker.backend.swap_blocks_batch.assert_called_once()
+
+
+def _residency_fixture():
+    null = NS(is_null=True)
+    pool = NS(null_block=null, touch=Mock(), unpin_blocks=Mock())
+    managers = [NS(block_pool=pool, req_to_blocks={"r": [null] * 6}, residency_changes={"r": {}}) for _ in range(2)]
+    for manager in managers:
+        manager.get_residency_row = lambda rid, m=manager: [
+            m.residency_changes[rid].get(i, b) for i, b in enumerate(m.req_to_blocks[rid])
+        ]
+    blocks = [NS(is_null=False, block_id=i) for i in range(12)]
+    state = NS(
+        pinned_clean=set(),
+        synced_pages=3,
+        stale_pages=set(),
+        valid_pages=set(range(6)),
+        pending_pages={},
+        unpinned_pages=set(),
+        publication=None,
+    )
+    coordinator = NS(
+        gpu_pool=pool,
+        resident_managers=managers,
+        copies={i: tuple(blocks[2 * i : 2 * i + 2]) for i in range(6)},
+        request_states={"r": state},
+        _owners={},
+        _on_block_reused=Mock(),
+        _resident_requests={"r"},
+        _pending_imports={"r": 6},
+        _import_pages={"r": 6},
+        _set_import_reservation=Mock(),
+    )
+    connector.bind_residency_batches(coordinator)
+    return coordinator, state, blocks
+
+
+def test_batch_touches_only_new_slots_in_page_order():
+    c, state, blocks = _residency_fixture()
+    first, second = c.resident_managers
+    first.req_to_blocks["r"][0] = blocks[0]
+    second.req_to_blocks["r"][1] = blocks[3]
+    second.residency_changes["r"][1] = c.gpu_pool.null_block
+    second.req_to_blocks["r"].pop()
+    hosts = [NS(is_null=False, block_hash=i) for i in range(6)]
+    hosts[2].is_null = True
+    hosts[3].block_hash = None
+    del c.copies[4]
+    c._adopt_copies("r", state, hosts)
+    c._adopt_copies("r", state, hosts)
+    c.gpu_pool.touch.assert_called_once_with([blocks[1], blocks[2], blocks[3], blocks[10]])
+    assert first.residency_changes["r"] == {1: blocks[2], 5: blocks[10]}
+    assert second.residency_changes["r"] == {0: blocks[1], 1: blocks[3]}
+    assert state.pinned_clean == {0, 1, 5}
+    assert state.stale_pages == {0, 1}
+
+
+def test_batch_unpin_then_free_preserves_queue_and_other_owners():
+    c, state, blocks = _residency_fixture()
+    c._adopt_copies("r", state, [NS(is_null=False, block_hash=i) for i in range(6)])
+    state.pending_pages[1] = 99
+    state.valid_pages.remove(2)
+    c._owners[0] = {("other", 0)}
+    c._unpin_clean_pages("r", state)
+    unpin = c.gpu_pool.unpin_blocks
+    unpin.assert_called_once_with([blocks[6], blocks[7], blocks[0], blocks[1]], c._on_block_reused)
+    assert state.pinned_clean == {1, 2, 4, 5}
+    assert state.unpinned_pages == {0, 3}
+    assert c._owners[0] == {("other", 0), ("r", 0)}
+    c.free("r")
+    assert unpin.call_args_list[1:] == [
+        call([blocks[10], blocks[8]], c._on_block_reused),
+        call([blocks[11], blocks[9]], c._on_block_reused),
+    ]
+    assert c._owners[0] == {("other", 0)}
+    assert not c._owners[1] and not c._owners[6] and not c._owners[7]
+    assert not c._resident_requests and not c.request_states and not c._pending_imports and not c._import_pages
+    c._set_import_reservation.assert_called_once_with("r", 0)
+    for manager in c.resident_managers:
+        assert [b.is_null for b in manager.get_residency_row("r")] == [True, False, False, True, True, True]
+
+
+def test_batch_unpin_keeps_incomplete_groups_pinned():
+    c, state, _ = _residency_fixture()
+    c._adopt_copies("r", state, [NS(is_null=False, block_hash=i) for i in range(2)])
+    c.resident_managers[0].residency_changes["r"][0] = c.gpu_pool.null_block
+    c.resident_managers[1].req_to_blocks["r"] = [c.gpu_pool.null_block] * 3
+    c._unpin_clean_pages("r", state)
+    c.gpu_pool.unpin_blocks.assert_not_called()
+    assert state.pinned_clean == {0, 1}
+
+
+def test_pending_publication_and_separate_pools_keep_core_behavior(monkeypatch):
+    c, state, _ = _residency_fixture()
+    state.publication = NS()
+    free = Mock()
+    monkeypatch.setattr(connector.HiSparseCoordinator, "free", free)
+    c.free("r")
+    free.assert_called_once_with(c, "r")
+    assert c.request_states["r"] is state
+    separate = NS(gpu_pool=c.gpu_pool, resident_managers=[NS(block_pool=NS())])
+    connector.bind_residency_batches(separate)
+    assert not hasattr(separate, "_adopt_copies")
+    assert not hasattr(separate, "_unpin_clean_pages")
+    assert not hasattr(separate, "free")

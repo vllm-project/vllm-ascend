@@ -10,6 +10,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
+from vllm_ascend.hisparse.residency import bind_residency_batches
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 
@@ -40,6 +41,7 @@ class HiSparseConnector(CoreHiSparseConnector):
             assert coordinator is not None
             # Only this scheduler instance owns the override. Other engines keep Core behavior.
             coordinator.complete_host_import = MethodType(_complete_host_import, coordinator)
+            bind_residency_batches(coordinator)
 
 
 # Adapted from vllm-project/vllm#65888 (Apache-2.0), vllm/v1/hisparse/coordinator.py.
