@@ -46,12 +46,12 @@ def test_thinking_budget_history_and_marker_scans(max_num_seqs, max_model_len, o
         device=DEVICE,
     )
     tokens = [1, 10, 11, 12, 13] if operation == "no_markers" else [1, START, 10, 11, 12]
-    state.add_request("req", 1, tokens, len(tokens), 3)
+    # Exercise an interior row and the highest row independently of allocation order.
+    slot = 1 if max_num_seqs == 3 else max_num_seqs - 1
+    state.all_token_ids.stage_write(slot, 0, tokens)
+    state.total_len.stage_write_elem(slot, len(tokens))
     state.apply_staged_writes()
-    slot = state.req_id_to_index["req"]
     history = state.all_token_ids.gpu
-    assert state.num_reqs == 1
-    assert slot == max_num_seqs - 1
     assert history.is_contiguous()
     assert history.shape == (max_num_seqs, max_model_len)
     assert history.stride() == (max_model_len, 1)
@@ -76,11 +76,17 @@ def test_thinking_budget_history_and_marker_scans(max_num_seqs, max_model_len, o
         state.total_len.stage_write_elem(slot, 6)
         state.apply_staged_writes()
 
-    expected_starts = [17] * slot + [1 if incremental else -1]
-    expected_ends = [19] * slot + [-1]
-    expected_scans = [21] * slot + [5 if incremental else 0]
+    expected_starts = [17] * max_num_seqs
+    expected_ends = [19] * max_num_seqs
+    expected_scans = [21] * max_num_seqs
+    expected_starts[slot] = 1 if incremental else -1
+    expected_ends[slot] = -1
+    expected_scans[slot] = 5 if incremental else 0
     starts, ends, scans = map(tensor, (expected_starts, expected_ends, expected_scans))
-    budgets = tensor([-1] * slot + [-1 if operation == "disabled" else 3])
+    budget_values = [-1] * max_num_seqs
+    if operation != "disabled":
+        budget_values[slot] = 3
+    budgets = tensor(budget_values)
     _update_committed_marker_cache_kernel_ascend[(1,)](
         requests,
         budgets,
