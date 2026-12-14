@@ -789,6 +789,18 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    def recapture_model(self) -> int:
+        # Recovery must preserve live KV and reuse the existing cost tables.
+        self._skip_adaptive_verification_profile = True
+        try:
+            return self.capture_model()
+        finally:
+            self._skip_adaptive_verification_profile = False
+
+    def profile_adaptive_verification(self) -> None:
+        if not getattr(self, "_skip_adaptive_verification_profile", False):
+            super().profile_adaptive_verification()
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""

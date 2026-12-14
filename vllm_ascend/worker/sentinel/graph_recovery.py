@@ -44,6 +44,10 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     if graph_manager is None:
         raise RuntimeError("Retry graph recovery requires a V2 graph manager")
     descriptors = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
+    draft_plans = [
+        (gm, [desc for descs in gm._capture_descs.values() for desc in descs])
+        for gm in _iter_speculator_graph_managers(runner)
+    ]
     # _dummy_run cannot reproduce arbitrary descriptor shapes, LoRA counts
     # or microbatch layouts. Its limitations must not restrict recapture.
     verify_decode_replay = bool(descriptors) and all(
@@ -60,7 +64,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
         # sleep() alone does not release breakable PIECEWISE graphs.
         graph_manager.release_graphs()
-        for spec_gm in _iter_speculator_graph_managers(runner):
+        for spec_gm, _ in draft_plans:
             spec_gm.release_graphs()
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
@@ -69,7 +73,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         graph_manager.hidden_states = None
         graph_manager.aux_hidden_states = []
         graph_manager.intermediate_tensors = None
-        for spec_gm in _iter_speculator_graph_managers(runner):
+        for spec_gm, _ in draft_plans:
             if hasattr(spec_gm, "hidden_states"):
                 spec_gm.hidden_states = None
             if hasattr(spec_gm, "aux_hidden_states"):
@@ -77,7 +81,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
             if hasattr(spec_gm, "intermediate_tensors"):
                 spec_gm.intermediate_tensors = None
         try:
-            runner.capture_model()
+            runner.recapture_model()
             torch.npu.synchronize()
             rebuilt = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
             if rebuilt != descriptors or (descriptors and not graph_manager._graphs_captured):
@@ -85,6 +89,13 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
             full_descriptors = {desc for desc in descriptors if desc.cg_mode == CUDAGraphMode.FULL}
             if not full_descriptors.issubset(graph_manager.graphs):
                 raise RuntimeError("Retry recovery is missing recaptured V2 FULL graphs")
+            for spec_gm, plan in draft_plans:
+                rebuilt = [desc for descs in spec_gm._capture_descs.values() for desc in descs]
+                if rebuilt != plan or (plan and not spec_gm._graphs_captured):
+                    raise RuntimeError("Retry recovery did not rebuild the original draft capture plan")
+                full_descriptors = {desc for desc in plan if desc.cg_mode == CUDAGraphMode.FULL}
+                if not full_descriptors.issubset(spec_gm.graphs):
+                    raise RuntimeError("Retry recovery is missing recaptured draft FULL graphs")
             if verify_decode_replay:
                 graph_manager.recovery_replayed_graphs = set()
                 for desc in descriptors:

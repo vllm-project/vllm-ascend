@@ -84,7 +84,7 @@ def recovery():
         model_state=NS(supports_mm_inputs=False),
         decode_query_len=1,
         cudagraph_manager=graph,
-        capture_model=Mock(side_effect=capture),
+        recapture_model=Mock(side_effect=capture),
     )
 
     def replay(n, **kwargs):
@@ -372,12 +372,17 @@ def test_encoder_recovery_rejected_before_teardown(recovery, mode):
     assert events == []
 
 
-def test_recapture_releases_and_renews_speculator_draft_graphs(recovery):
+@pytest.mark.parametrize("failure", [None, "missing_graph", "changed_plan", "not_captured"])
+def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure):
     ns, worker, events = recovery
     runner = worker.model_runner
     old_pool = object()
     new_pool = object()
+    desc = DESC(MODES.FULL, 4, 1, 0, 2)
     draft_gm = NS(
+        _capture_descs={MODES.FULL: [desc]},
+        _graphs_captured=False,
+        graphs={},
         pool=old_pool,
         hidden_states=object(),
         aux_hidden_states=[object()],
@@ -385,6 +390,16 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery):
         release_graphs=Mock(side_effect=lambda: events.append("release_draft_graphs")),
     )
     runner.speculator = NS(query_cudagraph_manager=draft_gm)
+    target_capture = runner.recapture_model.side_effect
+
+    def capture():
+        target_capture()
+        draft_gm._graphs_captured = failure != "not_captured"
+        draft_gm.graphs = {} if failure == "missing_graph" else {desc: object()}
+        if failure == "changed_plan":
+            draft_gm._capture_descs = {}
+
+    runner.recapture_model.side_effect = capture
 
     class FakePlatform:
         # v0.34.0's vLLM has no reset_global_graph_pool; _discard_cached_graph_pool
@@ -405,7 +420,12 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery):
     )
     ns["_renew_graph_pool"] = pool_ns["_renew_graph_pool"]
 
-    ns["recover_acl_graphs"](worker, "round")
+    if failure:
+        with pytest.raises(RuntimeError, match="draft"):
+            ns["recover_acl_graphs"](worker, "round")
+        assert runner.cudagraph_manager._graphs_captured
+    else:
+        ns["recover_acl_graphs"](worker, "round")
 
     draft_gm.release_graphs.assert_called_once()
     assert (
@@ -460,3 +480,43 @@ def test_peer_non_kv_rejection_keeps_worker_eligible_for_scale_down(retry_worker
     sentinel.retry(NS(instruction="scale_down", request_id="scale"))
     assert events == ["reset", "groups"]
     assert not sentinel.worker_faulted
+
+
+@pytest.mark.parametrize("capture_fails", [False, True])
+def test_retry_skips_adaptive_profiling_and_restores_startup_behavior(capture_fails):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
+    runner_class = next(
+        n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner"
+    )
+    runner_class.body = [
+        n
+        for n in runner_class.body
+        if isinstance(n, ast.FunctionDef) and n.name in {"recapture_model", "profile_adaptive_verification"}
+    ]
+    runner_class.bases = [ast.Name(id="Base", ctx=ast.Load())]
+    profile = Mock()
+    namespace = {"Base": type("Base", (), {"profile_adaptive_verification": profile})}
+    exec(
+        compile(ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[])), str(path), "exec"),
+        namespace,
+    )
+    runner = namespace["NPUModelRunner"]()
+    runner.adaptive_verification = object()
+    costs = runner.adaptive_verification
+
+    def capture():
+        runner.profile_adaptive_verification()
+        assert runner.adaptive_verification is costs
+        if capture_fails:
+            raise RuntimeError("capture failed")
+        return 42
+
+    runner.capture_model = capture
+    if capture_fails:
+        with pytest.raises(RuntimeError, match="capture failed"):
+            runner.recapture_model()
+    else:
+        assert runner.recapture_model() == 42
+    profile.assert_not_called()
+    runner.profile_adaptive_verification()
+    profile.assert_called_once()
