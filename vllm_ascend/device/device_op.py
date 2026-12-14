@@ -113,51 +113,49 @@ class BaseDeviceAdaptor:
     @classmethod
     @cache
     def _get_dsa_cann_qli_ops(cls):
-        """Select one compatible producer and consumer for DeepSeek V4."""
+        """Load the official Metadata and TopK operators as a pair."""
+        package_error = "DeepSeek V4 QLI requires the CANN 9.3.0 cann_ops_transformer Metadata and TopK operators"
         ascend_home = os.environ.get("ASCEND_HOME_PATH")
-        if not ascend_home or not torch.npu.is_available():
-            return None
+        if not ascend_home:
+            raise RuntimeError(package_error)
         manifest = Path(ascend_home) / "aarch64-linux/ascend_ops_install.info"
         try:
             lines = manifest.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeError):
-            return None
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(package_error) from error
         version = next((line.partition("=")[2] for line in lines if line.startswith("version=")), "")
         release, patch_marker, patch = version.partition(".P")
-        if release != "9.3.0" or (patch_marker and not patch.isdecimal()) or _has_legacy_qli_symbols():
-            return None
+        if release != "9.3.0" or (patch_marker and not patch.isdecimal()):
+            raise RuntimeError(package_error)
+        if _has_legacy_qli_symbols():
+            raise RuntimeError("An older custom OPP overrides the official CANN QLI symbols. Rebuild the custom OPP.")
         try:
             metadata, indexer = cls._load_cann_quant_lightning_indexer_ops()
-        except (AttributeError, ImportError, OSError, RuntimeError):
-            return None
-        if callable(metadata) and callable(indexer):
-            return metadata, indexer
-        return None
+        except (AttributeError, ImportError, OSError, RuntimeError) as error:
+            raise RuntimeError(package_error) from error
+        if not callable(metadata) or not callable(indexer):
+            raise RuntimeError(package_error)
+        return metadata, indexer
 
     @classmethod
     def get_dsa_qli_metadata_size(cls, device: torch.device) -> int:
-        if device.type != "npu" or cls._get_dsa_cann_qli_ops() is None:
+        if device.type != "npu":
             return DSA_QLI_METADATA_ALIGNMENT
+        cls._get_dsa_cann_qli_ops()
         properties = torch.npu.get_device_properties(device)
         # The CANN V2 plan reserves eight int32 entries for each Cube or Vector core.
         cores = properties.cube_core_num + properties.vector_core_num
         return round_up(_DSA_QLI_METADATA_ITEMS_PER_CORE * cores, DSA_QLI_METADATA_ALIGNMENT)
 
     @classmethod
-    def dsa_quant_lightning_indexer_metadata(cls, *, device, **kwargs):
-        ops = cls._get_dsa_cann_qli_ops()
-        if ops is not None:
-            metadata, _ = ops
-            return metadata(**kwargs)
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(device=device, **kwargs)
+    def dsa_quant_lightning_indexer_metadata(cls, **kwargs):
+        metadata, _ = cls._get_dsa_cann_qli_ops()
+        return metadata(**kwargs)
 
     @classmethod
     def dsa_quant_lightning_indexer(cls, **kwargs):
-        ops = cls._get_dsa_cann_qli_ops()
-        if ops is not None:
-            _, indexer = ops
-            return indexer(**kwargs)
-        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(**kwargs)
+        _, indexer = cls._get_dsa_cann_qli_ops()
+        return indexer(**kwargs)
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

@@ -616,7 +616,6 @@ def test_qli_metadata_uses_provider_size_in_the_fixed_buffer(builder_cls):
     torch.testing.assert_close(output, generated_metadata)
     metadata_op.assert_called_once()
     kwargs = metadata_op.call_args.kwargs
-    assert kwargs["device"] == str(device)
     assert kwargs["cu_seqlens_q"] is query_start_loc
     assert kwargs["max_seqlen_q"] == 7
     assert kwargs["max_seqlen_k"] == 321 // 4

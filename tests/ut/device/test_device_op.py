@@ -13,13 +13,12 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
-@pytest.mark.parametrize("official", [False, True], ids=["legacy", "official"])
-def test_dsa_qli_uses_one_provider_for_metadata_and_indexer(official):
+def test_dsa_qli_uses_the_official_pair_for_metadata_and_indexer():
     metadata = torch.zeros(1024, dtype=torch.int32)
     selection = (mock.sentinel.indices, mock.sentinel.values)
     metadata_op = mock.Mock(return_value=metadata)
     indexer_op = mock.Mock(return_value=selection)
-    pair = (metadata_op, indexer_op) if official else None
+    pair = (metadata_op, indexer_op)
 
     key = torch.empty((4, 16, 1, 128), dtype=torch.int8)[::2]
     key_scale = torch.empty((4, 16, 1), dtype=torch.float16)[::2]
@@ -40,29 +39,13 @@ def test_dsa_qli_uses_one_provider_for_metadata_and_indexer(official):
         "metadata": metadata,
         "return_value": 0,
     }
-    with (
-        mock.patch.object(BaseDeviceAdaptor, "_get_dsa_cann_qli_ops", return_value=pair) as get_pair,
-        mock.patch.object(
-            torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", create=True, return_value=metadata
-        ) as legacy_metadata,
-        mock.patch.object(
-            torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", create=True, return_value=selection
-        ) as legacy_indexer,
-    ):
-        assert DeviceOperator.dsa_quant_lightning_indexer_metadata(device="cpu", **metadata_kwargs) is metadata
+    with mock.patch.object(BaseDeviceAdaptor, "_get_dsa_cann_qli_ops", return_value=pair) as get_pair:
+        assert DeviceOperator.dsa_quant_lightning_indexer_metadata(**metadata_kwargs) is metadata
         assert DeviceOperator.dsa_quant_lightning_indexer(**indexer_kwargs) is selection
 
     assert get_pair.call_count == 2
-    if official:
-        metadata_op.assert_called_once_with(**metadata_kwargs)
-        indexer_op.assert_called_once_with(**indexer_kwargs)
-        legacy_metadata.assert_not_called()
-        legacy_indexer.assert_not_called()
-    else:
-        legacy_metadata.assert_called_once_with(device="cpu", **metadata_kwargs)
-        legacy_indexer.assert_called_once_with(**indexer_kwargs)
-        metadata_op.assert_not_called()
-        indexer_op.assert_not_called()
+    metadata_op.assert_called_once_with(**metadata_kwargs)
+    indexer_op.assert_called_once_with(**indexer_kwargs)
 
 
 @pytest.mark.parametrize("available", [False, True], ids=["incomplete", "complete"])
@@ -78,24 +61,27 @@ def test_dsa_qli_pair_resolution_is_cached(tmp_path, monkeypatch, available):
     get_pair.cache_clear()
     try:
         with (
-            mock.patch.object(torch.npu, "is_available", return_value=True),
             mock.patch("vllm_ascend.device.device_op._has_legacy_qli_symbols", return_value=False),
             mock.patch.object(BaseDeviceAdaptor, "_load_cann_quant_lightning_indexer_ops", return_value=pair) as load,
         ):
-            selected = get_pair()
-            assert get_pair() is selected
-            assert selected == (pair if available else None)
+            if available:
+                selected = get_pair()
+                assert get_pair() is selected
+                assert selected == pair
+            else:
+                with pytest.raises(RuntimeError, match="requires the CANN 9.3.0"):
+                    get_pair()
             load.assert_called_once_with()
     finally:
         get_pair.cache_clear()
 
 
 @pytest.mark.parametrize(
-    ("official", "cube_cores", "expected_size"),
-    [(False, 48, 1024), (True, 36, 1024), (True, 48, 2048)],
+    ("cube_cores", "expected_size"),
+    [(36, 1024), (48, 2048)],
 )
-def test_dsa_qli_metadata_size_matches_the_selected_provider(official, cube_cores, expected_size):
-    pair = (mock.Mock(), mock.Mock()) if official else None
+def test_dsa_qli_metadata_size_matches_the_official_provider(cube_cores, expected_size):
+    pair = (mock.Mock(), mock.Mock())
     device = torch.device("npu:0")
     properties = SimpleNamespace(cube_core_num=cube_cores, vector_core_num=2 * cube_cores)
     with (
@@ -104,10 +90,7 @@ def test_dsa_qli_metadata_size_matches_the_selected_provider(official, cube_core
     ):
         assert DeviceOperator.get_dsa_qli_metadata_size(device) == expected_size
 
-    if official:
-        get_properties.assert_called_once_with(device)
-    else:
-        get_properties.assert_not_called()
+    get_properties.assert_called_once_with(device)
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])

@@ -2046,7 +2046,6 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 layout_k="PA_BBND",
                 mask_mode=3,
                 cmp_ratio=4,
-                device=str(self.seqused_q.device),
             )
             metadata_cache["qli"] = qli_metadata
 
