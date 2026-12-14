@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
-"""Compare eager DFlash2 FlashAttn with explicit matmul/softmax."""
+"""Compare eager FlashAttn with explicit matmul/softmax for local and PCP metadata."""
 
 from types import SimpleNamespace
 
@@ -45,7 +45,8 @@ def golden(query, key, value, block_table, lengths, window, query_len, causal):
 @pytest.mark.parametrize("layout", ["PA_BBND", "PA_BNBD"])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("head_dim", [128, 192])
-def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, head_dim):
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, head_dim, pcp_size):
     torch.npu.set_device(0)
     torch.manual_seed(42)
     device = "npu"
@@ -69,7 +70,9 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
     rejected = torch.tensor([0, 2, 0], dtype=torch.int32, device=device)
     mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8, device=device), diagonal=1)
     builder = AscendFlashAttentionMetadataBuilder.__new__(AscendFlashAttentionMetadataBuilder)
-    builder.use_pcp = False
+    builder.use_pcp = pcp_size > 1
+    builder.pcp_size = pcp_size
+    builder.decode_threshold = query_len
     builder.model_config = SimpleNamespace(runner_type="draft")
     builder.num_heads, builder.num_kv_heads, builder.head_size = 8, 1, physical_dim
     builder.sliding_window, builder.layout_kv = window, layout
@@ -82,11 +85,17 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
         num_actual_tokens=query.shape[0],
         query_start_loc=torch.tensor([0, 6, 12, 12], dtype=torch.int32, device=device),
         block_table_tensor=block_table,
-        slot_mapping=torch.arange(query.shape[0], dtype=torch.int32, device=device),
+        slot_mapping=torch.arange(pcp_size * query.shape[0], dtype=torch.int32, device=device),
         max_query_len=query_len,
         causal=causal,
         attn_state=AscendAttentionState.ChunkedPrefill,
     )
+    if builder.use_pcp:
+        # One rank of a mixed batch with a short prefill and a padded request.
+        common.pcp_context = object()
+        common.num_actual_tokens = 2 * query_len
+        common.query_start_loc_cpu = common.query_start_loc.cpu()
+        common.is_prefilling = torch.tensor([False, True, False])
     k_view, v_view = (key, value) if layout == "PA_BBND" else (key.transpose(1, 2), value.transpose(1, 2))
     impl = AscendFlashAttentionImpl.__new__(AscendFlashAttentionImpl)
     impl.key_cache, impl.value_cache = k_view, v_view
@@ -98,6 +107,11 @@ def test_strided_paged_flash_attn_matches_golden(dtype, window, layout, causal, 
     def run():
         common.seq_lens = optimistic - rejected
         metadata = builder.build(0, common)
+        if builder.use_pcp:
+            assert metadata.uses_pcp_sharded_layout
+            assert metadata.num_decode_tokens == query_len
+            assert metadata.pcp_local_num_input_tokens == query.shape[0]
+            assert metadata.slot_mapping is common.slot_mapping
         return impl.forward_impl(query, None, None, (k_view, v_view), metadata, output)
 
     result = run()
