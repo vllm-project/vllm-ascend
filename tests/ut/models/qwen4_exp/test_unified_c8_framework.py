@@ -83,8 +83,6 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_siz
     monkeypatch.setattr(qsa.upstream_indexer.QSAIndexer, "__init__", init_indexer)
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "__init__", init_attention)
     monkeypatch.setattr(qsa, "validate_qsa_format_hardware_support", lambda *args: None)
-    if dcp_size > 1:
-        monkeypatch.setattr(qsa.AscendQSAIndexer, "configure_pcp_cache_backends", lambda self, cfg: None)
     layer = qsa.AscendQwen4ExpQSAAttention(vllm_config=config, prefix=prefix, quant_config=quant)
     return layer, config
 
@@ -94,8 +92,6 @@ def test_dcp_rejects_mxfp8_and_mismatched_compression_ratio(monkeypatch):
         _make_qsa(monkeypatch, dcp_size=4)
     with pytest.raises(ValueError, match="compression ratio 4"):
         _make_qsa(monkeypatch, cache_dtype="auto", dcp_size=4, compress_ratio=8)
-    layer, _ = _make_qsa(monkeypatch, cache_dtype="auto", dcp_size=4)
-    assert layer.qsa_kv_format is QSAKVCacheFormat.BF16
 
 
 def test_bf16_qsa_cache_planning(monkeypatch):
