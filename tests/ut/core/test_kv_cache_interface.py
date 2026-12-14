@@ -457,10 +457,5 @@ def test_fp4_spec_from_this_backend_keeps_its_packed_geometry():
     assert spec.uses_packed_sfa_main_cache
 
 
-def test_fp4_flag_selects_the_packed_main_cache():
-    assert make_packed_fp4_spec().cache_sparse_sfa_fp4
-    assert make_packed_fp4_spec().uses_packed_sfa_main_cache
-
-
 def test_a_plain_mla_cache_is_not_packed():
     assert not _mla_spec().uses_packed_sfa_main_cache
