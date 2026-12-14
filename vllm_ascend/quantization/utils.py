@@ -322,8 +322,8 @@ def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "Quanti
         else:
             return True
     raise ValueError(
-        "The current MLA‑related models adopt static quantization. "
-        "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
+        "The current MLA-related models adopt static quantization. "
+        "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
         "and the corresponding quantized weights are required."
     )
 
