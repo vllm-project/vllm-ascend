@@ -103,10 +103,10 @@ separate devices.
 
 | Route | req/s | output tok/s | TTFT P50 / P99 (ms) | Mean E / P / D (ms) | HTTP body bytes | Process HBM by stage (MiB) |
 | --- | ---: | ---: | ---: | --- | ---: | --- |
-| Colocated | 7.608 | 26.629 | 268 / 281 | — | 42,854 | 26,182 |
-| E + PD | 7.220 | 25.269 | 265 / 348 | 21.2 / — / 453.3 | 117,161 | 4,594 / 26,200 |
-| E + P + D | 4.568 | 15.990 | 627 / 784 | 24.3 / 147.1 / 655.0 | 169,822 | 4,594 / 25,863 / 26,341 |
-| E + P + D fanout | 4.670 | 16.346 | 575 / 742 | 26.5 / 142.2 / 602.5 | 171,517 | 4,594 / 25,865 / 26,341 |
+| Colocated | 7.678 | 26.874 | 254 / 280 | — | 42,854 | 26,182 |
+| E + PD | 6.947 | 24.313 | 289 / 376 | 25.7 / — / 472.3 | 117,161 | 4,594 / 26,200 |
+| E + P + D | 4.641 | 16.244 | 600 / 760 | 20.7 / 144.2 / 632.6 | 169,822 | 4,594 / 25,863 / 25,719 |
+| E + P + D fanout | 4.715 | 16.503 | 561 / 643 | 23.6 / 149.9 / 587.6 | 171,517 | 4,594 / 25,865 / 25,719 |
 
 Stage means include full responses per proxy attempt. HTTP totals count
 both directions once per hop, excluding headers, EC files and KV data.
@@ -134,6 +134,10 @@ across the runs, 19–290 input and 2–32 output tokens. Across 1,152
 responses including warmup, outputs matched the reference. Medians over
 eight timed rounds per revision changed from 3.402 to 3.435 requests/s,
 47.63 to 48.09 output tokens/s and 171.45 to 170.79 ms TTFT P50.
+A second card with one start per revision matched 576/576 responses.
+Throughput went from 3.272 to 3.383 requests/s and P50 TTFT from 172.40
+to 171.84 ms. Both comparisons used the ordinary text path. The final
+five-device replay above also includes the Pull cancellation fix.
 
 Current main no longer runs MRV1. A separate historical control (Ascend
 `17f07e31`, vLLM `4ba787ec`) matched its recorded outputs on 224 requests.

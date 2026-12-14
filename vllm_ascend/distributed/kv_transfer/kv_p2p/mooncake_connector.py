@@ -12,7 +12,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -777,7 +777,11 @@ class KVCacheRecvingThread(threading.Thread):
         except RuntimeError as exc:
             fail_queued(exc)
         else:
-            future.add_done_callback(lambda done: fail_queued(done.exception()))
+            future.add_done_callback(
+                lambda done: fail_queued(
+                    CancelledError("pull handler cancelled") if done.cancelled() else done.exception()
+                )
+            )
 
     def _handle_peer_request(self, peer_key: tuple[str, int], request: dict[str, Any]) -> None:
         try:

@@ -8,6 +8,7 @@ import time
 import types
 import unittest
 from collections import defaultdict, deque
+from concurrent.futures import Future
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -1807,6 +1808,12 @@ class TestMainThreadLoop(unittest.TestCase):
         socket.context.term.assert_called_once_with()
         self.assertEqual(receiver.get_and_clear_finished_requests(), {"0", "1"})
         self.assertEqual(receiver.get_and_clear_invalid_block_ids(), {0, 1})
+
+    def test_shutdown_drains_cancelled_peer_handler(self):
+        future: Future[None] = Future()
+        self.assertTrue(future.cancel())
+        with patch.object(self.thread.executor, "submit", return_value=future):
+            self._check_rejected_request(awaiting_kvs=True)
 
     def test_shutdown_after_pool_initializer_failure(self):
         self.set_device.side_effect = RuntimeError("cannot initialize device")
