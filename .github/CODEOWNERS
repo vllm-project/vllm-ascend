@@ -76,7 +76,6 @@
 # c++ source code
 /cmake @ZT-AIA
 /csrc @ZT-AIA
-/csrc/observability/runtime_guard/token_repeat @ZT-AIA @wenjinhust @djh95
 /CMakeLists.txt @ZT-AIA
 /vllm_ascend/_cann_ops_custom @ZT-AIA
 
