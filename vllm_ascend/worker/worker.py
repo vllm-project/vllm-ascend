@@ -420,7 +420,7 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
-        require_private_weights(self.load_config, "sleep")
+        require_private_weights(self._loaded_model(), "sleep")
         # Resolve the backend before cleanup or KV unregistration so a bad
         # backend configuration leaves the worker state intact.
         backend = self.sleep_mode_backend
@@ -534,7 +534,7 @@ class NPUWorker(GPUWorker):
             )
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
-        require_private_weights(self.load_config, "start_weight_update")
+        require_private_weights(self._loaded_model(), "start_weight_update")
         self._check_nz_disabled()
         # TODO: remove this local preflight when the pinned vLLM includes
         # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
@@ -555,7 +555,7 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def update_weights(self, update_info: dict | list[dict]) -> None:
-        require_private_weights(self.load_config, "update_weights")
+        require_private_weights(self._loaded_model(), "update_weights")
         super().update_weights(update_info)
 
     def shutdown(self) -> None:
@@ -715,9 +715,8 @@ class NPUWorker(GPUWorker):
         query_external_memory = getattr(loader, "get_external_weight_memory", None)
         charges = getattr(self, "_external_weight_charges", None)
         if self.load_config.load_format == "ipc_cache" and charges is None:
-            # Require upstream tracking for preload while allowing older
-            # worker processes to initialize ordinary model loaders.
-            from vllm.model_executor.model_loader.weight_cache.utils import ExternalWeightCharges
+            # Platform validation already rejected ipc_cache on unsupported vLLM.
+            from vllm.preload.utils import ExternalWeightCharges
 
             charges = ExternalWeightCharges()
         with charges.track() if charges is not None else nullcontext():
@@ -725,7 +724,6 @@ class NPUWorker(GPUWorker):
         self._external_weight_charges = charges
         self._preload_external_weight_memory = external_weight_memory
         self._preload_daemon_process = getattr(loader, "preload_daemon_process", None)
-        self._preload_copy_cache_memory = getattr(loader, "resident_cache_memory", 0)
         self.init_snapshot = MemorySnapshot(device=device)
         if external_weight_memory:
             self.requested_memory = request_memory(self.init_snapshot, self.cache_config, external_weight_memory)
@@ -1168,17 +1166,6 @@ class NPUWorker(GPUWorker):
             self.requested_memory = request_memory(snapshot, self.cache_config, charges.current_bytes)
             self.init_snapshot = snapshot
 
-        if copy_cache_memory := getattr(self, "_preload_copy_cache_memory", 0):
-            model = self.model_runner.get_model()
-            released = model.__dict__.pop("_ascend_preload_released_cache_bytes", 0)
-            # A producer release is not negative engine overhead. Rebase
-            # only the cache known to exist at startup and actually freed;
-            # a failed release or disk fallback must not receive this credit.
-            correction = min(copy_cache_memory, released)
-            self.init_snapshot.free_memory += correction
-            self.init_snapshot.cuda_memory -= correction
-            self.init_snapshot.non_torch_memory -= correction
-
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
@@ -1494,8 +1481,12 @@ class NPUWorker(GPUWorker):
         c = torch.rand((4, 4), dtype=torch.float32).npu()
         torch_npu._npu_matmul_add_fp32(x, weight, c)
 
+    def _loaded_model(self) -> torch.nn.Module | None:
+        runner = getattr(self, "model_runner", None)
+        return None if runner is None else runner.get_model()
+
     def reset_weights(self) -> None:
-        require_private_weights(self.load_config, "reset_weights")
+        require_private_weights(self._loaded_model(), "reset_weights")
         super().reset_weights()
 
     def get_kv_connector_handshake_metadata(
@@ -1795,7 +1786,7 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        require_private_weights(self.load_config, "reload_weights")
+        require_private_weights(self._loaded_model(), "reload_weights")
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 

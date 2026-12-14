@@ -12,47 +12,63 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.model_loader.preload.transport import NPUTensorEntry
+from vllm_ascend.model_loader.preload import PRELOAD_REQUIREMENT, preload_supported
 
 from .helpers import (
     MEMORY_DRIFT_LIMIT_BYTES,
     ZERO_COPY_MAX_WEIGHT_FRACTION,
-    cached_bytes,
     check_preload_result,
     check_rope_state,
     check_serve_api,
     check_tokens,
     expect_engine_failure,
     free_device_memory,
-    ipc_alias_consumer,
-    ipc_consumer,
+    ipc_storage_consumer,
     run_engine,
 )
 
 RESTART_COUNT = 5
+requires_preload = pytest.mark.skipif(not preload_supported(), reason=f"Ascend preload requires {PRELOAD_REQUIREMENT}")
 
 
 class TestPreloadPR:
     """Basic IPC, model loading, failure handling and public serve API."""
 
+    def test_default_load_format_starts(self, npu_environment, preload_model, tmp_path):
+        # Plain serving must start whether or not the installed vLLM supports preload.
+        baseline = run_engine(tmp_path, preload_model, "disk-default")
+        check_serve_api(tmp_path, preload_model, baseline)
+
+    @pytest.mark.skipif(preload_supported(), reason="Checks the rejection on vLLM without vllm.preload")
+    def test_ipc_cache_rejected_on_unsupported_vllm(self, npu_environment, preload_model, tmp_path):
+        with tempfile.TemporaryDirectory(prefix="ap-", dir="/tmp") as socket_dir:
+            expect_engine_failure(
+                tmp_path,
+                preload_model,
+                "unsupported-vllm",
+                "requires a vLLM build that provides vllm.preload",
+                mode="zero_copy",
+                socket_dir=socket_dir,
+            )
+
+    @requires_preload
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-    @pytest.mark.parametrize("view", ["contiguous", "transpose", "offset"])
-    def test_nd_ipc_views_and_repeated_consumers(self, dtype, view):
+    def test_npu_storage_ipc_repeated_consumers(self, dtype):
+        from vllm_ascend.model_loader.preload.npu_ipc import NPUStorageEntry
+
         torch.npu.set_device(0)
-        torch.npu.config.allow_internal_format = True
-        base = torch.arange(256, dtype=torch.float32).to(dtype).npu().reshape(16, 16)
-        tensor = base if view == "contiguous" else base.T if view == "transpose" else base[2:10, 1:9]
         context = multiprocessing.get_context("spawn")
         for _ in range(3):
-            expected = tensor.cpu().tolist()
-            entry = NPUTensorEntry.from_tensor(tensor, "param")
+            tensor = torch.arange(256, dtype=torch.float32).to(dtype).npu()
+            expected = tensor.cpu().view(torch.uint8).tolist()
+            entry = NPUStorageEntry.from_storage(tensor.untyped_storage())
             parent, child = context.Pipe()
-            process = context.Process(target=ipc_consumer, args=(child,))
+            process = context.Process(target=ipc_storage_consumer, args=(child,))
             process.start()
             child.close()
             try:
-                parent.send((entry, expected, tensor.stride(), tensor.storage_offset()))
-                assert parent.poll(120), "NPU IPC consumer timed out"
+                parent.send((entry, expected))
+                assert parent.poll(120), "NPU IPC storage consumer timed out"
                 assert parent.recv() == "released"
                 process.join(30)
                 assert process.exitcode == 0
@@ -62,67 +78,29 @@ class TestPreloadPR:
                     process.terminate()
                     process.join(30)
             torch.npu.synchronize()
-            assert bool(torch.all(tensor == 7).item())
-        del tensor, base
-        gc.collect()
-        torch.npu.empty_cache()
+            assert bool(torch.all(tensor == 0).item())
+            del tensor
+            gc.collect()
+            torch.npu.empty_cache()
 
-    def test_nz_ipc_fails_explicitly(
-        self,
-    ):
-        torch.npu.set_device(0)
-        torch.npu.config.allow_internal_format = True
-        tensor = torch_npu.npu_format_cast(torch.ones(32, 32, dtype=torch.bfloat16, device="npu"), 29)
-        with pytest.raises(ValueError, match="NZ IPC"):
-            NPUTensorEntry.from_tensor(tensor, "param")
-
-    def test_npu_ipc_preserves_tied_parameters_and_shared_views(
-        self,
-    ):
-        from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheState
+    @requires_preload
+    def test_nz_storage_export_fails_explicitly(self):
+        from vllm_ascend.model_loader.preload.npu_ipc import check_nd_tensors
 
         torch.npu.set_device(0)
         torch.npu.config.allow_internal_format = True
-        tensor = torch.zeros(16, 16, dtype=torch.bfloat16, device="npu")
-        state = WeightCacheState(
-            entries={
-                "weight": NPUTensorEntry.from_tensor(tensor, "param"),
-                "view": NPUTensorEntry.from_tensor(tensor[2:10, 1:9], "buffer"),
-            },
-            aliases={"tied": "weight"},
-            attrs={},
-        )
-        context = multiprocessing.get_context("spawn")
-        parent, child = context.Pipe()
-        process = context.Process(target=ipc_alias_consumer, args=(child,))
-        process.start()
-        child.close()
-        try:
-            parent.send(state)
-            assert parent.poll(120), "NPU IPC alias consumer timed out"
-            assert parent.recv() == "released"
-            process.join(30)
-            assert process.exitcode == 0
-        finally:
-            parent.close()
-            if process.is_alive():
-                process.terminate()
-                process.join(30)
-        torch.npu.synchronize()
-        torch.testing.assert_close(tensor[2:10, 1:9], torch.full_like(tensor[2:10, 1:9], 7))
-        del tensor
-        gc.collect()
-        torch.npu.empty_cache()
+        layer = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16, device="npu")
+        layer.weight.data = torch_npu.npu_format_cast(layer.weight.data, 29)
+        with pytest.raises(ValueError, match="ND tensors"):
+            check_nd_tensors(layer)
 
-    @pytest.mark.parametrize("mode", ["zero_copy", "copy"])
-    def test_preload_loading(self, preload_baseline, preload_daemon, preload_run, mode):
+    @requires_preload
+    def test_preload_loading(self, preload_baseline, preload_daemon, preload_run):
         baseline = preload_baseline()
         socket_dir = preload_daemon()
-        before_free = free_device_memory()
-        before_bytes = cached_bytes(socket_dir)
-        actual = preload_run(mode, mode=mode, socket_dir=socket_dir)
-        check_preload_result(actual, baseline, mode, socket_dir, before_free, before_bytes)
+        check_preload_result(preload_run("zero_copy", mode="zero_copy", socket_dir=socket_dir), baseline)
 
+    @requires_preload
     @pytest.mark.parametrize("scenario", ["missing_daemon", "dtype_mismatch"])
     @pytest.mark.parametrize("fallback", [False, True], ids=["strict", "fallback"])
     def test_preload_failure_modes(
@@ -147,31 +125,29 @@ class TestPreloadPR:
                 expected = "WeightCacheKey mismatch" if scenario == "dtype_mismatch" else "did not become ready within"
                 expect_engine_failure(tmp_path, preload_model, scenario, expected, **kwargs)
 
+    @requires_preload
     def test_preload_serve(self, preload_baseline, preload_daemon, preload_model, tmp_path):
         baseline = preload_baseline()
         socket_dir = preload_daemon()
         check_serve_api(tmp_path, preload_model, baseline, socket_dir)
 
 
+@requires_preload
 class TestPreloadNightly:
     """Representative graph/YaRN combinations, restarts and NZ compatibility."""
 
     @pytest.mark.parametrize(
-        "dtype,graph,mode",
+        "dtype,graph",
         [
-            pytest.param("bfloat16", True, "zero_copy", id="bf16-graph-zero_copy"),
-            pytest.param("bfloat16", True, "copy", id="bf16-graph-copy"),
-            pytest.param("float16", False, "copy", id="fp16-eager-copy"),
-            pytest.param("float16", True, "zero_copy", id="fp16-graph-zero_copy"),
+            pytest.param("bfloat16", True, id="bf16-graph"),
+            pytest.param("float16", True, id="fp16-graph"),
         ],
     )
-    def test_preload_matrix(self, preload_baseline, preload_daemon, preload_run, dtype, graph, mode):
+    def test_preload_matrix(self, preload_baseline, preload_daemon, preload_run, dtype, graph):
         baseline = preload_baseline(dtype=dtype, graph=graph)
         socket_dir = preload_daemon(dtype=dtype)
-        before_free = free_device_memory()
-        before_bytes = cached_bytes(socket_dir)
-        actual = preload_run(mode, mode=mode, dtype=dtype, graph=graph, socket_dir=socket_dir)
-        check_preload_result(actual, baseline, mode, socket_dir, before_free, before_bytes)
+        actual = preload_run("zero_copy", mode="zero_copy", dtype=dtype, graph=graph, socket_dir=socket_dir)
+        check_preload_result(actual, baseline)
 
     def test_preload_repeated_restarts(self, preload_baseline, preload_daemon, preload_run, tmp_path):
         baseline = preload_baseline()
@@ -190,20 +166,11 @@ class TestPreloadNightly:
     def test_disk_nz_loading(self, npu_environment, preload_model, tmp_path):
         run_engine(tmp_path, preload_model, "disk-nz", nz=2)
 
-    @pytest.mark.parametrize(
-        "dtype,graph,mode",
-        [
-            pytest.param("bfloat16", False, "zero_copy", id="bf16-eager-zero_copy"),
-            pytest.param("float16", True, "copy", id="fp16-graph-copy"),
-        ],
-    )
-    def test_preload_yarn(self, preload_baseline, preload_daemon, preload_run, yarn_overrides, dtype, graph, mode):
-        common = dict(dtype=dtype, graph=graph, hf_overrides=yarn_overrides)
+    def test_preload_yarn(self, preload_baseline, preload_daemon, preload_run, yarn_overrides):
+        common = dict(dtype="bfloat16", graph=False, hf_overrides=yarn_overrides)
         baseline = preload_baseline(**common)
         check_rope_state(baseline)
-        socket_dir = preload_daemon(dtype=dtype, hf_overrides=yarn_overrides)
-        actual = preload_run(mode, mode=mode, socket_dir=socket_dir, **common)
+        socket_dir = preload_daemon(dtype="bfloat16", hf_overrides=yarn_overrides)
+        actual = preload_run("zero_copy", mode="zero_copy", socket_dir=socket_dir, **common)
         check_rope_state(actual)
         check_tokens(actual, baseline)
-        if mode == "copy":
-            assert cached_bytes(socket_dir) == 0

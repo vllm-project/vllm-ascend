@@ -1,54 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Device-only adapters around upstream's IPC weight cache."""
+"""Device-only adapters around upstream's ``vllm.preload`` IPC weight cache."""
 
 import sys
 
+from vllm_ascend.model_loader.preload import preload_supported
+
+_CLI_MODULE = "vllm.entrypoints.cli.preload"
+
 
 def apply_preload_patch() -> None:
-    # Lazy imports avoid the loader/platform import cycle during discovery.
-    from vllm.model_executor.model_loader.weight_cache import daemon, ipc_loader, protocol
-
-    # exported_weight_bytes and WeightCacheDaemon.release_distributed were
-    # introduced in vllm-project/vllm#54921. Use their presence to detect the
-    # required weight-cache support and skip this patch on older vLLM versions.
-    if not hasattr(daemon, "exported_weight_bytes") or not hasattr(daemon.WeightCacheDaemon, "release_distributed"):
+    if not preload_supported():
         return
+    # Lazy imports avoid the loader/platform import cycle during discovery.
+    from vllm.preload import daemon, protocol
+    from vllm.preload.ipc_backends import IPC_BACKENDS
 
     from vllm_ascend.model_loader.preload.daemon import AscendWeightCacheDaemon, run_ascend_daemon
-    from vllm_ascend.model_loader.preload.transport import NPUTensorEntry
+    from vllm_ascend.model_loader.preload.npu_ipc import NPU_IPC_BACKEND, NPUIPCBackend
 
     if hasattr(daemon, "_run_daemon_original"):
         return
+    # The loader accepts any backend name present here, and the CLI resolves
+    # --weight-cache-backend choices against the same dict at parse time.
+    IPC_BACKENDS[NPU_IPC_BACKEND] = NPUIPCBackend
     daemon._run_daemon_original = daemon._run_daemon
     protocol._check_ipc_platform_support_original = protocol.check_ipc_platform_support
-    daemon._exported_weight_bytes_original = daemon.exported_weight_bytes
     daemon._run_daemon = run_ascend_daemon
     daemon.WeightCacheDaemon = AscendWeightCacheDaemon
-    daemon.TensorEntry = NPUTensorEntry
-    daemon.exported_weight_bytes = exported_weight_bytes
+    # check_weight_cache_loader_support resolves this name in protocol.
     protocol.check_ipc_platform_support = check_ipc_platform_support
-    ipc_loader.check_ipc_platform_support = check_ipc_platform_support
-    cli = sys.modules.get("vllm.entrypoints.cli.preload")
+    cli = sys.modules.get(_CLI_MODULE)
     if cli is not None:
         cli.__dict__["check_ipc_platform_support"] = check_ipc_platform_support
 
 
 def check_ipc_platform_support() -> None:
-    from vllm.model_executor.model_loader.weight_cache import protocol
     from vllm.platforms import current_platform
+    from vllm.preload import protocol
 
     if current_platform.device_type == "npu":
         return
     protocol._check_ipc_platform_support_original()
-
-
-def exported_weight_bytes(model) -> int:
-    from vllm.model_executor.model_loader.weight_cache import daemon
-
-    from vllm_ascend.model_loader.preload.transport import exported_npu_weight_bytes
-
-    return daemon._exported_weight_bytes_original(model) + exported_npu_weight_bytes(model)
 
 
 apply_preload_patch()

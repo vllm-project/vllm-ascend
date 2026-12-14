@@ -20,22 +20,17 @@ def npu_environment():
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+        patch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         torch.npu.set_device(0)
         yield
 
 
 @pytest.fixture(scope="module")
 def preload_environment(npu_environment):
-    from vllm.model_executor.model_loader.weight_cache import daemon
-    from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
+    from vllm_ascend.model_loader.preload import PRELOAD_REQUIREMENT, preload_supported
 
-    required = (
-        hasattr(daemon, "exported_weight_bytes"),
-        hasattr(daemon.WeightCacheDaemon, "release_distributed"),
-        hasattr(IpcModelLoader, "_daemon_memory"),
-    )
-    if not all(required):
-        pytest.skip("Installed vLLM lacks the preload memory accounting and release interfaces")
+    if not preload_supported():
+        pytest.skip(f"Ascend preload requires {PRELOAD_REQUIREMENT}")
 
 
 @pytest.fixture(scope="module")

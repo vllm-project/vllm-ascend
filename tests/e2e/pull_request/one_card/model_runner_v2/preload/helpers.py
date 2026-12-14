@@ -19,16 +19,13 @@ RUNNER_MODULE = "tests.e2e.pull_request.one_card.model_runner_v2.preload.runner"
 DAEMON_READY_TIMEOUT_S = 600
 ENGINE_TIMEOUT_S = 900
 MEMORY_DRIFT_LIMIT_BYTES = 256 * 1024 * 1024
-KV_BUDGET_TOLERANCE_BYTES = 64 * 1024 * 1024
 ZERO_COPY_MAX_WEIGHT_FRACTION = 0.2
-COPY_MIN_RELEASE_FRACTION = 0.8
 PROCESS_SHUTDOWN_TIMEOUT_S = 60
-MEMORY_RELEASE_TIMEOUT_S = 30
-MEMORY_RELEASE_POLL_INTERVAL_S = 0.5
 
 
 def cached_bytes(socket_dir):
-    from vllm.model_executor.model_loader.weight_cache.protocol import get_socket_path, recv_msg, send_msg
+    from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
+    from vllm.preload.protocol import get_socket_path
 
     from vllm_ascend.platform import NPUPlatform
 
@@ -193,28 +190,11 @@ def free_device_memory():
     return torch.npu.mem_get_info(0)[0]
 
 
-def check_preload_result(actual, baseline, mode, socket_dir, before_free, before_bytes):
+def check_preload_result(actual, baseline):
     check_tokens(actual, baseline)
     memory = actual["worker_memory"][0]
     baseline_memory = baseline["worker_memory"][0]
-    if mode == "zero_copy":
-        assert memory["model_memory_usage"] < baseline_memory["model_memory_usage"] * ZERO_COPY_MAX_WEIGHT_FRACTION
-    else:
-        assert memory["kv_cache_memory"] <= baseline_memory["kv_cache_memory"] + KV_BUDGET_TOLERANCE_BYTES
-        assert memory["model_memory_usage"] + memory["kv_cache_memory"] <= memory["requested_memory"]
-        assert cached_bytes(socket_dir) == 0, "copy handoff did not release the daemon cache"
-        # Graph process exit can precede the driver's device-memory reclamation.
-        # Keep the release threshold, but allow that reclamation to finish.
-        required_release = before_bytes * COPY_MIN_RELEASE_FRACTION
-        deadline = time.monotonic() + MEMORY_RELEASE_TIMEOUT_S
-        after_free = free_device_memory()
-        while after_free - before_free < required_release and time.monotonic() < deadline:
-            time.sleep(MEMORY_RELEASE_POLL_INTERVAL_S)
-            after_free = free_device_memory()
-        assert after_free - before_free >= required_release, (
-            f"daemon retained most weight storage after copy: released {after_free - before_free} bytes, "
-            f"expected at least {required_release:.0f} within {MEMORY_RELEASE_TIMEOUT_S}s"
-        )
+    assert memory["model_memory_usage"] < baseline_memory["model_memory_usage"] * ZERO_COPY_MAX_WEIGHT_FRACTION
 
 
 def expect_engine_failure(output_dir, model, name, expected, **kwargs):
@@ -228,12 +208,13 @@ def expect_engine_failure(output_dir, model, name, expected, **kwargs):
         raise AssertionError(f"{name} unexpectedly loaded a model")
 
 
-def check_serve_api(output_dir, model, baseline, socket_dir):
+def check_serve_api(output_dir, model, baseline, socket_dir=None):
     """Check repeated HTTP requests against the same offline disk baseline."""
     with socket.socket() as port_socket:
         port_socket.bind(("127.0.0.1", 0))
         port = port_socket.getsockname()[1]
-    name = "serve-zero"
+
+    name = "serve-disk" if socket_dir is None else "serve-zero"
     command = [
         sys.executable,
         "-m",
@@ -253,10 +234,10 @@ def check_serve_api(output_dir, model, baseline, socket_dir):
         "--no-enable-prefix-caching",
         "--additional-config",
         '{"weight_nz_mode":0}',
-        "--load-format=ipc_cache",
-        "--model-loader-extra-config",
-        json.dumps({"socket_dir": socket_dir, "mode": "zero_copy", "fallback": False}),
     ]
+    if socket_dir is not None:
+        extra_config = {"socket_dir": socket_dir, "fallback": False}
+        command.extend(["--load-format=ipc_cache", "--model-loader-extra-config", json.dumps(extra_config)])
     log_path = output_dir / f"{name}.log"
     with managed_process(command, log_path, graceful=True) as process:
         ready_s = wait_for_health(process, port, log_path)
@@ -283,51 +264,23 @@ def check_serve_api(output_dir, model, baseline, socket_dir):
             assert result["choices"][0]["token_ids"] == expected, "Serve tokens differ from ND baseline"
         result["server_ready_s"] = ready_s
         (output_dir / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-        print(f"PASS zero_copy serve API, ready={ready_s:.2f}s", flush=True)
+        print(f"PASS {name} API, ready={ready_s:.2f}s", flush=True)
 
 
-def ipc_consumer(connection):
+def ipc_storage_consumer(connection):
     import torch
     import torch_npu  # noqa: F401
+    from vllm.preload.ipc_backends.base import record_bytes
 
     torch.npu.set_device(0)
-    torch.npu.config.allow_internal_format = True
-    entry, expected, stride, offset = connection.recv()
-    tensor = entry.rebuild(0)
-    torch.testing.assert_close(tensor.cpu(), torch.tensor(expected, dtype=tensor.dtype))
-    assert tensor.stride() == stride
-    assert tensor.storage_offset() == offset
-    tensor.fill_(7)
+    entry, expected = connection.recv()
+    record = entry.rebuild(0)
+    buffer = record_bytes(record, len(expected))
+    assert buffer.device.type == "npu"
+    assert buffer.cpu().tolist() == expected
+    buffer.zero_()
     torch.npu.synchronize()
-    del tensor
-    gc.collect()
-    connection.send("released")
-    connection.close()
-
-
-def ipc_alias_consumer(connection):
-    import torch
-    import torch_npu  # noqa: F401
-    from vllm.config.load import LoadConfig
-
-    from vllm_ascend.model_loader.preload.loader import AscendIpcModelLoader
-
-    torch.npu.set_device(0)
-    torch.npu.config.allow_internal_format = True
-    state = connection.recv()
-    model = torch.nn.Module()
-    model.weight = torch.nn.Parameter(torch.empty(16, 16, dtype=torch.bfloat16, device="meta"))
-    model.tied = model.weight
-    model.register_buffer("view", torch.empty(8, 8, dtype=torch.bfloat16, device="meta"))
-    loader = AscendIpcModelLoader(LoadConfig(load_format="ipc_cache", model_loader_extra_config={"fallback": False}))
-    loader._apply_entries(model, state, 0)
-    assert model.weight is model.tied
-    assert model.weight.untyped_storage().data_ptr() == model.view.untyped_storage().data_ptr()
-    assert model.view.stride() == (16, 1) and model.view.storage_offset() == 33
-    model.view.fill_(7)
-    torch.npu.synchronize()
-    torch.testing.assert_close(model.weight[2:10, 1:9], torch.full_like(model.view, 7))
-    del model
+    del buffer, record
     gc.collect()
     connection.send("released")
     connection.close()
