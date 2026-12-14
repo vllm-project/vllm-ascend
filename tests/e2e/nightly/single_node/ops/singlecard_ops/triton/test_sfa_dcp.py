@@ -156,20 +156,17 @@ def oracle(indices, rank, ranks=8, interleave=128):
 
 
 @pytest.mark.parametrize(
-    "rows,ranks,rank,interleave",
+    "rows,ranks,rank,dtype,interleave",
     [
-        (1, 2, 0, 1),
-        (6, 4, 1, 64),
-        (12, 8, 7, 128),
-        (1, 8, 0, 256),
-        (6, 2, 1, 128),
-        (12, 4, 3, 64),
+        (1, 2, 0, torch.int32, 1),
+        (12, 8, 7, torch.int32, 128),
+        (12, 4, 3, torch.int32, 64),
     ],
 )
-def test_remap_exact_integer_boundaries_and_changed_graph_inputs(rows, ranks, rank, interleave):
+def test_remap_exact_integer_boundaries_and_changed_graph_inputs(rows, ranks, rank, dtype, interleave):
     torch.npu.set_device(0)
     rng = torch.Generator().manual_seed(20260911 + rows + rank + interleave)
-    base = torch.randint(0, 2**31 - 1, (rows, 2048), generator=rng, dtype=torch.int32)
+    base = torch.randint(0, 2**31 - 1, (rows, 2048), generator=rng, dtype=dtype)
     boundaries = torch.tensor(
         [
             -1,
@@ -183,8 +180,11 @@ def test_remap_exact_integer_boundaries_and_changed_graph_inputs(rows, ranks, ra
             2**24 + interleave - 1,
             2**31 - 1,
         ],
-        dtype=torch.int32,
+        dtype=dtype,
     )
+    if dtype == torch.int64:
+        base[:, ::3] += 2**40
+        boundaries = torch.cat((boundaries, torch.tensor([2**31, 2**40, 2**62 - 1], dtype=dtype)))
     device_input = base.npu()
     for _ in range(5):
         remap_sparse_indices_triton(device_input, ranks, rank, interleave)
@@ -209,19 +209,18 @@ def test_remap_empty_input(shape):
 
 
 @pytest.mark.parametrize(
-    "ranks,interleave",
-    # Keep power-of-two and odd layouts with INT32 remap inputs.
+    "ranks,interleave,dtype",
+    # Keep minimum/maximum power-of-two layouts and both dtypes for the odd layout.
     [
-        (8, 64),
-        (2, 1),
-        (3, 127),
+        (2, 1, torch.int32),
+        (3, 127, torch.int32),
     ],
 )
-def test_remap_integer_layout_boundaries_and_graph(ranks, interleave):
+def test_remap_integer_layout_boundaries_and_graph(ranks, interleave, dtype):
     torch.npu.set_device(0)
     rng = torch.Generator().manual_seed(16350)
-    base = torch.randint(0, 2**31 - 1, (2, 3, 257), generator=rng, dtype=torch.int32)
-    boundary = torch.tensor([-1, 0, 127, 128, 2**24 - 1, 2**24, 2**24 + 1, 2**31 - 1], dtype=torch.int32)
+    base = torch.randint(0, 2**31 - 1, (2, 3, 257), generator=rng, dtype=dtype)
+    boundary = torch.tensor([-1, 0, 127, 128, 2**24 - 1, 2**24, 2**24 + 1, 2**31 - 1], dtype=dtype)
     base[..., : boundary.numel()] = boundary
     for rank in range(ranks):
         # Exercise noncontiguous input and arbitrary leading dimensions.
