@@ -19,7 +19,6 @@
 
 import sys
 from copy import deepcopy
-from dataclasses import fields
 
 import vllm.v1.core.kv_cache_planning as _planning
 
@@ -31,18 +30,18 @@ def _with_builder_attributes(plan_kv_cache):
     group ids to the configs it materializes, and the scheduler's coordinator and
     connectors read them. Before vLLM #71176 the scheduler's config was a deep
     copy of worker 0's and carried them along. Since #71176 planning builds that
-    config itself, so the attributes of the first worker's config are copied
-    onto it. Its fields are not: they describe that worker's stage. Neither are
-    values the class declares, such as cached properties.
+    config itself, so what the first worker's config holds beyond it is copied
+    onto it. What the scheduler's config already holds is not touched: its
+    fields describe the whole model, not that worker's stage. Neither are values
+    the class declares, such as cached properties.
     """
 
     def plan_kv_cache_with_builder_attributes(*args, **kwargs):
         scheduler_config, worker_configs = plan_kv_cache(*args, **kwargs)
         if worker_configs:
-            config_type = type(scheduler_config)
-            declared = set(dir(config_type)) | {field.name for field in fields(config_type)}
+            held = set(vars(scheduler_config)) | set(dir(type(scheduler_config)))
             for name, value in vars(worker_configs[0]).items():
-                if name not in declared:
+                if name not in held:
                     setattr(scheduler_config, name, deepcopy(value))
         return scheduler_config, worker_configs
 
