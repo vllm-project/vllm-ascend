@@ -21,16 +21,16 @@ from tests.e2e.conftest import wait_until_npu_memory_free
 
 GLM53_MODEL = os.environ.get("GLM53_FLASH_PD_MODEL_PATH", "Eco-Tech/GLM-5.3-Flash-w8a8")
 
-# C8 prefill attention and recurrent states use 640-token pages on A3.
-GLM53_LCM_BLOCK_SIZE = 640
+# Pool transfer granularity on A3: 1152-token blocks.
+GLM53_LCM_BLOCK_SIZE = 1152
 # Accuracy/hit input: ~130K tokens aligned to the prefill chunk.
 GLM53_PROMPT_TOKENS = 130180
 GLM53_CONTROL_PORT = 19558
 
-# Perf input: 128K per request with a 90% prefix hit. 184 whole blocks
-# (117,760 = 89.8%) are shared; the seed ends one block past the prefix.
+# Perf input: 128K per request with a 90% prefix hit. 102 whole blocks
+# (117,504 = 89.6%) are shared; the seed ends one block past the prefix.
 GLM53_PERF_PROMPT_TOKENS = 128 * 1024
-GLM53_PERF_SHARED_TOKENS = 184 * GLM53_LCM_BLOCK_SIZE  # 117,760
+GLM53_PERF_SHARED_TOKENS = 102 * GLM53_LCM_BLOCK_SIZE  # 117,504
 GLM53_PERF_SEED_BLOCK_TOKENS = GLM53_LCM_BLOCK_SIZE
 
 GLM53_ENV_COMMON = {
@@ -81,9 +81,9 @@ GLM53_PREFILL_ARGS = [
     "32",
     "--max-model-len",
     "132096",
-    # 25 x 640: aligned prefill chunks keep the cold/hit outputs identical.
+    # 14 x lcm(1152): aligned prefill chunks keep the cold/hit outputs identical.
     "--max-num-batched-tokens",
-    "16000",
+    "16128",
     "--trust-remote-code",
     "--quantization",
     "ascend",
