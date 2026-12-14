@@ -1,0 +1,7 @@
+pr: 26114
+entries:
+  - category: bugfix
+    text: >-
+      Fixed token-sharded O-projection shard misalignment on padded NoPE
+      prefills by padding the trimmed attention output back to the full
+      bucket before projecting.
