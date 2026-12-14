@@ -5,6 +5,7 @@ import os
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -2109,7 +2110,7 @@ class TestNPUPlatform(TestBase):
 
         config = TestNPUPlatform.mock_vllm_config()
         config.model_config.is_hybrid = True
-        store = {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}
+        store: dict[str, Any] = {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}
         children = [{"kv_connector": "MooncakeConnectorV1", "kv_role": "kv_producer"}, store]
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="MultiConnector",
