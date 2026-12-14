@@ -746,59 +746,49 @@ class NPUModelRunner(GPUModelRunner):
         """Agree on local batch metadata once for the whole DP group, including idle ranks."""
         from vllm.distributed import get_dp_group
 
+        from vllm_ascend.ascend_config import is_deepgemm_mega_moe_requested
+
         cfg = self.vllm_config
+        kv = cfg.kv_transfer_config
         replay = getattr(self.model_state, "decoder_replay_state", None)
         if replay is not None:
             replay.local_batch_dp_only = False
-        # These are deployment-wide settings. Never branch on a local batch
-        # or local model capabilities before the group vote.
+        # Only deployment-wide settings can gate participation in the vote.
         if not (
-            cfg.parallel_config.data_parallel_size == 8
-            and cfg.kv_transfer_config is None
+            cfg.parallel_config.data_parallel_size > 1
+            and cfg.parallel_config.enable_expert_parallel
             and cfg.model_config.enforce_eager
             and cfg.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
             and is_deepseek_v41(cfg.model_config.hf_config)
+            and is_deepgemm_mega_moe_requested(cfg)
+            and (kv is None or (kv.is_kv_producer and not kv.is_kv_consumer))
         ):
             return
 
         dp = get_dp_group()
-        requested = self.ascend_config.enable_standalone_prefill_local_batch
         try:
-            ready = requested and replay is not None and self._prefill_mega_ready()
+            ready = replay is not None and self._prefill_mega_ready()
         except (AttributeError, ImportError) as exc:
             logger.warning("Local prefill batch metadata disabled on rank %d: %s", dp.rank_in_group, exc)
             ready = False
         vote = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
         torch.distributed.all_reduce(vote, group=dp.cpu_group)
-        enabled = vote.item() == dp.world_size == 8
         if replay is not None:
-            replay.local_batch_dp_only = enabled
-        logger.info(
-            "Local prefill batch metadata rank=%d requested=%s ready=%s votes=%d local_batch_dp_only=%s",
-            dp.rank_in_group,
-            requested,
-            ready,
-            vote.item(),
-            enabled,
-        )
+            replay.local_batch_dp_only = vote.item() == dp.world_size
 
     def _prefill_mega_ready(self) -> bool:
         from vllm.distributed import get_ep_group
 
-        from vllm_ascend.ascend_config import is_deepgemm_mega_moe_requested
         from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
         from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
-        from vllm_ascend.ops.fused_moe.moe_comm_method import DeepGemmFusedMC2CommImpl, get_moe_comm_method
+        from vllm_ascend.ops.fused_moe.moe_comm_method import DeepGemmFusedMC2CommImpl
 
         cfg = self.vllm_config
         p = cfg.parallel_config
         fg = self.ascend_config.finegrained_tp_config
+        # Sharded Engram and other collectives can still require a common token width.
         if not (
-            p.enable_expert_parallel
-            # A sharded Engram exchange would need an agreed DP token width.
-            and cfg.engram_config.cpu_offload
-            and cfg.engram_config.dp_shared_memory
-            and not cfg.engram_config.embedding_across_dp
+            not getattr(getattr(cfg, "engram_config", None), "embedding_across_dp", False)
             and p.tensor_parallel_size == p.pipeline_parallel_size == 1
             and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
             and not p.enable_fault_tolerance
@@ -812,36 +802,23 @@ class NPUModelRunner(GPUModelRunner):
             and not requires_lmhead_dp_sync(cfg)
             and not should_skip_allreduce_across_dp_group(cfg)
         ):
-            logger.warning("Local prefill batch metadata requires the standalone EP8 shared Engram configuration")
             return False
 
         # On this policy DeepGEMM is selected before any token threshold.
         kind = MoECommType.FUSED_MC2
-        if not (
-            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
-            and is_deepgemm_mega_moe_requested(cfg)
-            and get_ep_group().world_size == 8
-            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
-            and select_moe_comm_method(cfg.scheduler_config.max_num_batched_tokens, cfg) == kind
-            and isinstance(get_moe_comm_method(kind), DeepGemmFusedMC2CommImpl)
-        ):
-            logger.warning("Local prefill batch metadata requires unconditional DeepGEMM MegaMoE dispatch")
-            return False
         model = self.get_model()
-        # The V4.1 multimodal wrapper delegates MoE execution to its language model.
         model = getattr(model, "language_model", model)
         experts = getattr(model, "moe_layers", ())
-        if not (
-            len(experts) == getattr(model, "num_moe_layers", 0) > 0
+        return (
+            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
+            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+            and select_moe_comm_method(cfg.scheduler_config.max_num_batched_tokens, cfg) == kind
             and isinstance(getattr(model, "moe_comm_methods", {}).get(kind), DeepGemmFusedMC2CommImpl)
-        ):
-            logger.warning(
-                "Local prefill batch metadata rejected %s with %d MoE layers", type(model).__name__, len(experts)
+            and len(experts) == getattr(model, "num_moe_layers", 0) > 0
+            and all(
+                isinstance(getattr(getattr(layer, "routed_experts", None), "_deepgemm_mega_moe", None), DeepGemmExperts)
+                for layer in experts
             )
-            return False
-        return all(
-            isinstance(getattr(getattr(layer, "routed_experts", None), "_deepgemm_mega_moe", None), DeepGemmExperts)
-            for layer in experts
         )
 
     def _fill_c8_mxfp_v_scale_caches(self) -> None:

@@ -1,9 +1,8 @@
 pr: 26103
 entries:
-  - category: config
+  - category: performance
     text: >-
-      Dedicated DeepSeek V4.1 eager prefill deployments on A5 with DP8/EP8,
-      shared CPU Engram, DeepGEMM MegaMoE and no KV connector can set
-      `enable_standalone_prefill_local_batch` to `true` in `--additional-config`
-      to skip per-step batch metadata exchange while retaining replay synchronization.
-      The option defaults to `false`. Leave it disabled for mixed serving or decode.
+      Eligible DeepSeek V4.1 MRv2 workers running eager DeepGEMM MegaMoE
+      automatically skip per-step DP batch metadata exchange while retaining
+      SWA replay synchronization. This applies to standalone workers and
+      KV producers without requiring a new configuration option.

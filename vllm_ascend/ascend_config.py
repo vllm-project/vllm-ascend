@@ -681,7 +681,6 @@ class AscendConfig:
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
-            "enable_standalone_prefill_local_batch": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
@@ -818,8 +817,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    # Opt in only on dedicated eager prefill workers without a KV connector.
-    enable_standalone_prefill_local_batch: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
