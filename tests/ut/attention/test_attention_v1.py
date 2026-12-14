@@ -141,9 +141,8 @@ class TestAscendAttentionBackend(TestBase):
             DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
 
     def test_get_kv_cache_shape(self):
-        config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
         with (
-            patch("vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=config),
+            patch("vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=None),
             patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None),
         ):
             result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
@@ -414,14 +413,19 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.config_patcher = patch(
             "vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=self.mock_vllm_config
         )
+        self.optional_config_patcher = patch(
+            "vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=self.mock_vllm_config
+        )
         self.utils_config_patcher = patch(
             "vllm_ascend.attention.utils.get_current_vllm_config", return_value=self.mock_vllm_config
         )
         self.config_patcher.start()
+        self.optional_config_patcher.start()
         self.utils_config_patcher.start()
         needs_layer_aware_fia_graph_replay.cache_clear()
         self.addCleanup(needs_layer_aware_fia_graph_replay.cache_clear)
         self.addCleanup(self.utils_config_patcher.stop)
+        self.addCleanup(self.optional_config_patcher.stop)
         self.addCleanup(self.config_patcher.stop)
 
         self.impl = AscendAttentionBackendImpl(
