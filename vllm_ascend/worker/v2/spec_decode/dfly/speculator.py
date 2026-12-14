@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
 
@@ -221,6 +222,17 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
+    @contextmanager
+    def _proposal_context(self, local_num_reqs, *, use_eager):
+        previous = self._real_num_reqs, self.cudagraph_manager
+        self._real_num_reqs = local_num_reqs
+        if use_eager:
+            self.cudagraph_manager = None
+        try:
+            yield
+        finally:
+            self._real_num_reqs, self.cudagraph_manager = previous
+
     def propose(
         self,
         input_batch,
@@ -276,34 +288,31 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             )
             dummy_run, num_speculative_tokens = False, None
 
-        previous = self._real_num_reqs, self.cudagraph_manager
-        self._real_num_reqs = participation.local_num_reqs
         if participation.use_eager:
             dp_sync_state = None
-            self.cudagraph_manager = None
-        try:
-            with self.reuse.use_target_metadata(attn_metadata):
-                super().propose(
-                    input_batch,
-                    attn_metadata,
-                    slot_mappings,
-                    last_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
-                    last_sampled,
-                    next_prefill_tokens,
-                    temperature,
-                    seeds,
-                    dp_sync_state=dp_sync_state,
-                    dummy_run=dummy_run,
-                    skip_attn_for_dummy_run=False,
-                    mm_inputs=mm_inputs,
-                    is_profile=is_profile,
-                    num_speculative_tokens=num_speculative_tokens,
-                )
-        finally:
-            self._real_num_reqs, self.cudagraph_manager = previous
+        with (
+            self._proposal_context(participation.local_num_reqs, use_eager=participation.use_eager),
+            self.reuse.use_target_metadata(attn_metadata),
+        ):
+            super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                dp_sync_state=dp_sync_state,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=False,
+                mm_inputs=mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
         if not participation.local_num_reqs:
             result.fill_(-1)
         return result
