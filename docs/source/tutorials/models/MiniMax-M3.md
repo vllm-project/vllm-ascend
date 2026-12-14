@@ -2990,7 +2990,7 @@ Use the following adjustments as starting points for the target workload. Rechec
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers issues specific to MiniMax-M3 and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers issues specific to MiniMax-M3 and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How can I reinstall vLLM Ascend?**
 
@@ -3014,6 +3014,6 @@ For common environment, installation, and general parameter issues, please refer
   }
   ```
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
