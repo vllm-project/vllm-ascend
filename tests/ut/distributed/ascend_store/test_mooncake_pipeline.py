@@ -56,6 +56,7 @@ class TestMooncakePipeline(unittest.TestCase):
         layers=None,
         num_layers=None,
         pp_partition=(3, 4),
+        use_kvpp=False,
     ):
         # Uneven PP partition; the last stage optionally owns an extra draft
         # layer that is not part of get_num_layers().
@@ -91,6 +92,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 num_hidden_layers=7,
                 kv_cache_config=config,
                 use_layerwise=True,
+                use_kvpp=use_kvpp,
                 pp_rank=stage,
                 pp_partition=pp_partition,
                 tp_size=tp_size,

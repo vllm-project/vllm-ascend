@@ -176,7 +176,7 @@ def make_connector(padded_tokens=3):
     gathered_slots = torch.full((3, padded_tokens * 2), -1)
     manager = NS(
         global_batch=global_batch,
-        is_decode_sharded=False,
+        shard_decode_requests=False,
         _gathered_kv_slot_mappings=gathered_slots,
         _local_block_tables=original_tables,
     )
@@ -217,7 +217,7 @@ def test_host_mirror_mapping_shared_across_groups_and_scheduling_steps(monkeypat
         (False, ["B", "C"], [9, 7], [0, 3, 7], [4, 0, 0, 3, 1, 0], [1, 0, -1, 1, 0, -1]),
     ]:
         batch.is_prefilling_np[:] = is_prefill
-        manager.is_decode_sharded = not is_prefill
+        manager.shard_decode_requests = not is_prefill
         batch.req_ids = requests
         batch.idx_mapping.copy_(torch.tensor(states))
         batch.query_start_loc = torch.tensor(starts, dtype=torch.int32)

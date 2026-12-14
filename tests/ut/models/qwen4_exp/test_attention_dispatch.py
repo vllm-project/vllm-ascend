@@ -309,6 +309,17 @@ def test_full_graph_query_offsets_require_padded_request_span(starts, valid):
         assert not hasattr(meta, "qsa_graph_query_offsets")
 
 
+@pytest.mark.parametrize(
+    ("starts", "tokens", "covered"),
+    [([0, 2, 4], 4, 4), ([0, 2, 8], 4, 4), ([1, 4], 4, -1), ([0, 2], 4, 2), ([0, 3, 2, 4], 4, -1), ([0, 0], 0, 0)],
+)
+def test_output_row_coverage_is_conservative(implementation, starts, tokens, covered):
+    build = implementation["build_qsa_request_plan"]
+    phases = torch.ones(len(starts) - 1, dtype=torch.bool)
+    plan = build(torch.tensor(starts), tokens, phases)
+    assert plan.covered_rows == covered
+
+
 def test_idle_attention_is_scoped_and_never_captured():
     from vllm_ascend.worker.v2.attn_utils import skip_ring_state_update
 

@@ -568,3 +568,52 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
     assert calls["gbsa"] == []
     assert main.qsa_gbsa_metadata is None
+
+
+def test_lightning_metadata_does_not_alias_between_bf16_and_fp8(monkeypatch):
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
+
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    quant_meta = []
+
+    def quant_metadata(*args, **kwargs):
+        quant_meta.append(kwargs)
+        return torch.tensor([2, 4, 6], dtype=torch.int32)
+
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer, "quant_lightning_indexer_metadata", quant_metadata, raising=False
+    )
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    metadata = SimpleNamespace(seq_lens=torch.tensor([9]), query_start_loc=torch.tensor([0, 2]), num_actual_tokens=2)
+    prepared: dict[tuple[object, ...], torch.Tensor] = {}
+    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+    bf16 = metadata.qsa_lightning_v2_metadata
+    layer.indexer.qsa_indexer_format = QSAIndexerFormat.FP8_E4M3
+    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+    fp8 = metadata.qsa_quant_lightning_v2_metadata
+    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+    assert calls["li"] == 1 and len(quant_meta) == 1
+    assert quant_meta[0]["quant_mode"] == 1
+    assert bf16.data_ptr() != fp8.data_ptr()
+    assert metadata.qsa_quant_lightning_v2_metadata is fp8
+
+
+def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    adapter_cls, calls = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = adapter_cls([layer])
+    metadata = SimpleNamespace(seq_lens=torch.tensor([9]), query_start_loc=torch.tensor([0, 2]), num_actual_tokens=2)
+    prepared: dict[tuple[object, ...], torch.Tensor] = {}
+    adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+
+    class NoDerivedLengths(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert not any(name in str(func) for name in ("floor_divide", "remainder", "clamp"))
+            return func(*args, **(kwargs or {}))
+
+    with NoDerivedLengths():
+        adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
+    assert calls["li"] == 1
