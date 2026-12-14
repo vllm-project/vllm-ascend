@@ -3633,10 +3633,6 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     )
 
     def test_pcp_stagger_rotates_only_paired_shared_reads(self):
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
-            KVCacheStoreLayerRecvingThread,
-        )
-
         worker = make_worker(
             self,
             use_layerwise=True,
@@ -3663,19 +3659,36 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(shared.load_keys, ["lease"])
 
     def test_pcp_stagger_preserves_unsupported_reads(self):
-        worker = self._make_worker()
-        self.assertFalse(worker._stagger_gva_reads)
-        worker.pcp_size = 2
-        for rank, leased, blocks in [(0, True, [1, 2]), (1, False, [1, 2]), (1, True, [2]), (1, True, [2, 1, 2])]:
-            with self.subTest(rank=rank, leased=leased, blocks=blocks):
-                worker.pcp_rank = rank
+        config = {"backend": "memcache", "pcp_stagger_gva_reads": True}
+        worker = make_worker(self, use_layerwise=True, pcp_size=2, pcp_rank=1, extra_config=config)
+        self.assertTrue(worker._stagger_gva_reads)
+        worker.kv_recv_thread = object.__new__(KVCacheStoreLayerRecvingThread)
+        worker.layer_load_tasks = [[LayerTransferTask(i, [])] for i in range(worker.num_layers)]
+        for leased, waiter, blocks in [
+            (False, None, [1, 2]),
+            (True, None, [2]),
+            (True, None, [2, 1, 2]),
+            (True, MagicMock(), [1, 2]),
+        ]:
+            with self.subTest(leased=leased, waiter=waiter, blocks=blocks):
                 worker._uses_scheduler_lease = leased
+                if waiter is not None:
+                    worker.set_external_slot_release_waiter(waiter)
                 ids = np.array(blocks)
                 gvas = np.arange(len(ids))
                 shared = SharedBlockData(ids, gvas, ["r1"], [True])
-                worker._stagger_shared_read(shared)
+                worker.kv_recv_thread.build_shared_data = MagicMock(return_value=shared)
+                worker._build_shared_load_data()
                 self.assertIs(shared.block_ids_arr, ids)
                 self.assertIs(shared.block_gvas_arr, gvas)
+
+    def test_pcp_stagger_defaults_off_and_skips_rank_zero(self):
+        for rank, options in [(1, {}), (0, {"pcp_stagger_gva_reads": True}), (1, {"pcp_stagger_gva_reads": "true"})]:
+            with self.subTest(rank=rank, options=options):
+                worker = make_worker(
+                    self, use_layerwise=True, pcp_size=2, pcp_rank=rank, extra_config={"backend": "memcache", **options}
+                )
+                self.assertFalse(worker._stagger_gva_reads)
 
     def test_shared_load_data_without_reuse_keeps_single_build_per_group(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (

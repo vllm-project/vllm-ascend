@@ -129,7 +129,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._step_load_keys: set[str] = set()
         self._scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self._uses_scheduler_lease = False
-        self._stagger_gva_reads = backend_name == "memcache" and extra_config.get("pcp_stagger_gva_reads") is True
         # Pending scheduler read lease completions: event_id -> 1 for this worker.
         # build_connector_worker_meta() drains these so each completion is reported once.
         self._completed_scheduler_read_leases: dict[int, int] = {}
@@ -373,6 +372,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
                 if self.num_prefetch_layers <= 0:
                     raise ValueError("layerwise_prefetch_layers must be a positive integer")
+        # Rank zero (including PCP size one) keeps the original order.
+        self._stagger_gva_reads = (
+            self._extra_config.get("pcp_stagger_gva_reads", False) is True
+            and self.backend_name == "memcache"
+            and self.pcp_rank > 0
+            and self.num_kv_cache_groups == 1
+            and not self.has_shared_kv
+            and not self.use_kvpp
+            and not self._recurrent_layers
+            and not self._enable_early_tail_save
+            and self._dflash_draft_start_layer is None
+        )
         self.sync_save_events: list[torch.npu.Event] | None = None
 
         logger.info(
@@ -1467,25 +1478,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _stagger_shared_read(self, shared: SharedBlockData) -> None:
         """Spread PCP readers over one leased GVA batch before publishing it to the layers."""
-        if (
-            not self.use_layerwise_transfer
-            or not self._uses_scheduler_lease
-            or self.pcp_size <= 1
-            or not self.pcp_rank
-            or self.num_kv_cache_groups != 1
-            or self.has_shared_kv
-            or self.use_kvpp
-            or self.prefetch_layer_map
-            or self._recurrent_layers
-            or self._enable_early_tail_save
-            or self._dflash_draft_start_layer is not None
-            or self.external_slot_release_waiter is not None
-            or self.num_layers != self._get_num_local_layers()
-        ):
-            return
-
         ids, gvas = shared.block_ids_arr, shared.block_gvas_arr
-        if shared.block_keys is not None or gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
+        if gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
             return
         # With repeated destinations the copy order can affect the result.
         if ids.size < self.pcp_size or np.unique(ids).size != ids.size:
@@ -1514,7 +1508,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     continue
                 shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
-                    if getattr(self, "_stagger_gva_reads", False):
+                    if (
+                        self._stagger_gva_reads
+                        and self._uses_scheduler_lease
+                        and self.external_slot_release_waiter is None
+                    ):
                         self._stagger_shared_read(shared)
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
