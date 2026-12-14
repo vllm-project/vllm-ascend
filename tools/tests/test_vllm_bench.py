@@ -34,8 +34,14 @@ def test_bench_ignore_eos_is_a_flag(config_key, enabled):
     "counts, expected_error",
     [
         pytest.param({"completed": 499, "failed": 1}, "1 failed", id="partial-failure"),
+        pytest.param({"completed": 499, "failed": "1"}, "1 failed", id="string-failure"),
         pytest.param({"completed": 500, "failed": 0}, None, id="all-completed"),
+        pytest.param({"completed": 500, "failed": "0"}, None, id="string-zero"),
+        pytest.param({"completed": 500, "failed": None}, None, id="unreported-count"),
         pytest.param({"completed": 500}, None, id="legacy-result"),
+        pytest.param({"completed": 500, "failed": 0.5}, "Invalid failed count", id="fractional-count"),
+        pytest.param({"completed": 500, "failed": False}, "Invalid failed count", id="boolean-count"),
+        pytest.param({"completed": 500, "failed": ""}, "Invalid failed count", id="empty-count"),
     ],
 )
 def test_bench_checks_failed_requests_even_when_throughput_passes(tmp_path, counts, expected_error):
