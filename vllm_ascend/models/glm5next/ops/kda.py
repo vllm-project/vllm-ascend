@@ -52,22 +52,22 @@ def recurrent_kda(
             compute_gate=True,
             sigmoid_beta=True,
         )
-        return output
-    output = run_recurrent_kda(
-        q,
-        k,
-        v,
-        raw_gate,
-        raw_beta,
-        state,
-        cu_seqlens,
-        state_indices,
-        a_log,
-        dt_bias,
-        lower_bound=lower_bound,
-        beta_is_preprocessed=False,
-        num_accepted_tokens=num_accepted_tokens,
-    )
+    else:
+        output = run_recurrent_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            raw_beta,
+            state,
+            cu_seqlens,
+            state_indices,
+            a_log,
+            dt_bias,
+            lower_bound=lower_bound,
+            beta_is_preprocessed=False,
+            num_accepted_tokens=num_accepted_tokens,
+        )
     if output_buffer is not None:
         write_recurrent_output(output, output_buffer, cu_seqlens)
         return output_buffer

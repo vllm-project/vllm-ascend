@@ -629,6 +629,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             seq_lens_cpu=seq_lens_cpu,
             parallel_config=self.draft_vllm_config.parallel_config,
             offload_kwargs=offload_kwargs,
+            draft_index=step,
         ):
             attn_metadata = super()._build_attn_metadata(
                 num_reqs,

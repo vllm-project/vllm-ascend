@@ -642,6 +642,7 @@ def test_build_attn_metadata_delegates_offload_kwargs_once():
     def factory(*args, **kwargs):
         calls.append("factory")
         assert kwargs["offload_kwargs"] is offload_kwargs
+        assert kwargs["draft_index"] == 1
         return nullcontext()
 
     def parent(*args, **kwargs):

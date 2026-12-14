@@ -744,6 +744,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        draft_index: int | None = None,
         **kwargs,
     ) -> AscendIndexerKPoolTailMetadata:
         del common_prefix_len, fast_build
@@ -776,7 +777,12 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             }
         max_query_len = getattr(write_common, "max_query_len", self.block_size)
         spec = getattr(self.vllm_config, "speculative_config", None)
-        if getattr(spec, "enable_adaptive_verification", False):
+        # V2 builds metadata directly. Only later autoregressive steps are
+        # fixed at one token, even when the initial pass captured one token.
+        if draft_index is None:
+            draft_index = getattr(common_attn_metadata, "draft_index", 0)
+        single_token_draft = draft_index > 0 and max_query_len == 1
+        if getattr(spec, "enable_adaptive_verification", False) and not single_token_draft:
             max_query_len = max(max_query_len, max_decode_query_len(self.vllm_config))
         retained_width = min(self.block_size, max_query_len) if self._lookahead else 0
         cann_inputs = build_tail_inputs(
@@ -812,8 +818,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         draft_index: int,
         **kwargs,
     ) -> AscendIndexerKPoolTailMetadata:
-        del draft_index
-        return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
+        return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
 class AscendIndexerKPoolTailBackend(AttentionBackend):

@@ -83,7 +83,8 @@ def test_recurrent_raw_gates_rollback_slots_and_padding(monkeypatch, accepted, q
         assert torch.isnan(out[:, 3:]).all()
 
 
-def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verification(monkeypatch):
+@pytest.mark.parametrize("direct_output", [False, True])
+def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verification(monkeypatch, direct_output):
     q, k, v, gate = torch.ones(4, 1, 2, 1, 128, dtype=torch.bfloat16).unbind()
     beta = torch.zeros(1, 2, 1, dtype=torch.bfloat16)
     state = torch.zeros(7, 1, 128, 128)
@@ -96,12 +97,33 @@ def test_upstream_recurrent_preserves_previous_checkpoint_for_shorter_verificati
     upstream = MagicMock()
     upstream.fused_recurrent_kda.return_value = (expected, state)
     monkeypatch.setitem(sys.modules, "vllm.models.glm5next.nvidia.ops.third_party.kda", upstream)
+    destination = torch.empty(1, 4, 1, 128, dtype=q.dtype) if direct_output else None
+    writeback = MagicMock()
+    monkeypatch.setattr(kda, "write_recurrent_output", writeback)
 
     out = kda.recurrent_kda(
-        q, k, v, gate, beta, state, starts, slots, a_log, bias, -4.0, accepted, use_upstream_recurrent=True
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        state,
+        starts,
+        slots,
+        a_log,
+        bias,
+        -4.0,
+        accepted,
+        output_buffer=destination,
+        use_upstream_recurrent=True,
     )
 
-    assert out is expected
+    if direct_output:
+        assert out is destination
+        writeback.assert_called_once_with(expected, destination, starts)
+    else:
+        assert out is expected
+        writeback.assert_not_called()
     upstream.fused_recurrent_kda.assert_called_once()
     args = upstream.fused_recurrent_kda.call_args.kwargs
     assert args["q"] is q and args["k"] is k and args["v"] is v

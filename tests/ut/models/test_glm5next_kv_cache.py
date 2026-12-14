@@ -915,9 +915,17 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
     first_buffers = args[5]
     other = _Common(**vars(common))
     other.slot_mapping = common.slot_mapping.clone()
+    builder.build_for_drafting(other, 0)
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == expected_width
     isolated = builder.build_for_drafting(other, 1)
+    draft_width = 1 if width == 1 else expected_width
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == draft_width
     other_buffers = keypool_kernels.build_tail_inputs.call_args.args[5]
     assert other_buffers["writes"].data_ptr() != first_buffers["writes"].data_ptr()
+    # V2 passes the step through common metadata, bypassing build_for_drafting.
+    other.draft_index = 2
+    builder.build_for_cudagraph_capture(other)
+    assert keypool_kernels.build_tail_inputs.call_args.args[4] == draft_width
     common.query_start_loc[-1] = -1
     common.num_actual_tokens = width
     builder.build_for_graph_capture(common)
