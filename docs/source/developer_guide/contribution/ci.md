@@ -133,7 +133,7 @@ Workflows with a native cron trigger:
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
-| `schedule_lint_image_build.yaml` | `pull_request`, `workflow_dispatch`, `push` |
+| `schedule_lint_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_stale_manage.yaml` | `issue_comment` |
 
 Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
@@ -162,17 +162,14 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 
 ### Lightweight CI images
 
-Test selection, nightly and weekly matrix planning, csrc cache preparation,
-doctest planning, PR commands and recipe dispatch use
-`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`.
-Coverage and build reports use
-the same image to upload to OBS. The AMD64 and ARM64 builds include Python 3.12,
-PyYAML, regex, the OBS Python SDK, GitHub CLI, Git, curl, jq and archive tools.
+CI helper jobs use
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
+for test planning, workflow orchestration, PR automation, artifact processing
+and report uploads. The image supports AMD64 and ARM64.
 
-Publish the image to Quay with **Image Build Tools**
-(`.github/workflows/tools_image_build.yaml`). Its manual `tag` input defaults to
-`lite-tools`. Wait for the image to sync to SWR before merging changes that
-require new tools. PR builds validate both architectures without publishing.
+Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
+to `lite-tools`. Wait for the image to sync to SWR before merging changes that
+require new tools. PRs validate both architectures without publishing.
 
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.

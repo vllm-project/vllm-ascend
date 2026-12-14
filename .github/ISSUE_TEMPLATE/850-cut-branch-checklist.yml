@@ -53,6 +53,8 @@ body:
       CI/CD configuration changes on the release branch.
     label: Release Branch CI Updates (on release branch)
     value: >
+      - [ ] Verify that **Image Build Lint** published the new branch's `lint-releases-v*` image and that it is available on SWR before opening the first PR.
+
       - [ ] pr_test.yaml / pr_e2e_command.yml: No manual edit needed. CI detects the PR base branch automatically: `main` / `*-dev` test the verified vLLM main commit, `releases/v*` test only the pinned vLLM release tag.
 
       - [ ] Keep `.github/vllm-main-verified.commit` on the release branch: `pre-commit`/mypy still checks out that commit on every branch. Only test execution switches to the release tag.

@@ -8,11 +8,6 @@ on:
     paths:
       - '.github/workflows/dockerfiles/dockerfile.tools'
       - '.github/workflows/tools_image_build.yaml'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/dockerfiles/dockerfile.tools'
-      - '.github/workflows/tools_image_build.yaml'
   workflow_dispatch:
     inputs:
       tag:

@@ -1,5 +1,6 @@
 name: Image Build Lint
 on:
+  create:
   pull_request:
     branches:
       - main
@@ -38,11 +39,11 @@ env:
 
 jobs:
   build:
-    # PRs only build; maintained branches may publish.
+    # Only new release branches need an initial image on creation.
     if: >-
       github.event_name == 'pull_request' ||
-      github.ref == 'refs/heads/main' ||
-      startsWith(github.ref, 'refs/heads/releases/v')
+      startsWith(github.ref, 'refs/heads/releases/v') ||
+      (github.event_name != 'create' && github.ref == 'refs/heads/main')
     name: vllm-ascend lint image build
     runs-on: ubuntu-24.04
     timeout-minutes: 90

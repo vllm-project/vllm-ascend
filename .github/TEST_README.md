@@ -67,10 +67,11 @@ Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
 - Release branches: `lint-releases-v*`, selected from the PR target branch or
   cache workflow branch.
 
-**Image Build Lint** (`schedule_lint_image_build.yaml`) builds AMD64 lint images.
-Pushes to `main` that change the build inputs and the daily schedule publish
-`lint-main`. For each release branch, run the workflow manually and wait for
-its tag to sync to SWR before switching the branch's pre-commit workflows.
+**Image Build Lint** publishes `lint-main` daily and when build inputs change
+on `main`. Creating a `releases/v*` branch publishes its own AMD64 lint image.
+Wait for the tag to sync to SWR before opening the first PR. To rebuild an
+image, run the workflow manually on the target branch. PRs that change build
+inputs only validate the build.
 
 Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
 repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
