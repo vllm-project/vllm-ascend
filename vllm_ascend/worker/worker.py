@@ -1681,7 +1681,12 @@ class NPUWorker(GPUWorker):
                 validate = getattr(module, "validate_weight_reload", None)
                 if validate is not None:
                     validate()
-        self.model_runner.reload_weights(*args, **kwargs)
+        # Keep direct model_runner delegation instead of super().reload_weights()
+        # because GPUWorker.reload_weights() forwards positional args and evaluates
+        # model_runner.get_model() for kv_cache_loan, which diverges from Ascend's
+        # kwargs forwarding and lazy-model reload path.
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
         self._refresh_c8_mxfp_v_scale_cpu_copies()
 
