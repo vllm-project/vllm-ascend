@@ -46,21 +46,33 @@ def torch_apply_temperature(
     "num_tokens, vocab_size",
     [(random.randint(1, 64), vocab_size) for vocab_size in VOCAB_SIZES],
 )
-def test_temperature_kernel(num_tokens, vocab_size):
+@pytest.mark.parametrize(
+    "dtype,tolerance",
+    [
+        (torch.float32, dict(atol=1e-4, rtol=1e-5)),
+        (torch.float16, dict(atol=1e-3, rtol=1e-3)),
+        (torch.bfloat16, dict(atol=1e-2, rtol=1e-2)),
+    ],
+)
+def test_temperature_kernel(num_tokens, vocab_size, dtype, tolerance):
     """
     Test the Triton _temperature_kernel against a pure PyTorch reference.
 
     The kernel divides logits by per-request temperature values. Tokens
-    whose temperature is 0.0 or 1.0 are skipped (logits unchanged).
+    whose temperature is 0.0 or 1.0 are skipped (logits unchanged). 16-bit
+    logits exercise the dtype dependent tile size: they need room for both the
+    loaded tile and the FP32 working copy inside the same UB budget.
 
     Args:
         num_tokens: Number of tokens (rows) in the logits tensor.
         vocab_size: Vocabulary size (columns) in the logits tensor.
+        dtype: Logits dtype; the tile size adapts to it.
+        tolerance: ``torch.allclose`` bounds for this dtype.
     """
     torch.manual_seed(42)
 
     # Build input tensors
-    logits_triton = torch.randn((num_tokens, vocab_size), dtype=torch.float32).npu()
+    logits_triton = torch.randn((num_tokens, vocab_size), dtype=dtype).npu()
     logits_ref = logits_triton.clone()
 
     num_requests = num_tokens
@@ -80,7 +92,7 @@ def test_temperature_kernel(num_tokens, vocab_size):
     torch_apply_temperature(logits_ref, expanded_idx_mapping, temperature)
 
     # ========== Verify results ==========
-    assert torch.allclose(logits_triton, logits_ref, atol=1e-4, rtol=1e-5), (
+    assert torch.allclose(logits_triton, logits_ref, **tolerance), (
         f"Triton temperature kernel output differs from torch reference.\n"
         f"Max diff: {torch.max(torch.abs(logits_triton - logits_ref))}\n"
         f"Mean diff: {torch.mean(torch.abs(logits_triton - logits_ref).float())}"
