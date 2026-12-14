@@ -6,8 +6,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.models.qwen4_exp import qsa
+
+# The prepared-lengths path below launches a real Triton kernel, and the
+# without-device CI leg has no triton installed: `kernel[grid](...)` then
+# indexes a plain function and raises TypeError. Marked per test so the cases
+# that stub the ops module keep running on that leg.
+requires_triton = pytest.mark.skipif(not HAS_TRITON, reason="triton is not installed")
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -424,6 +431,7 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
     layer.normalize_compressed_keys.assert_not_called()
 
 
+@requires_triton
 @pytest.mark.parametrize("selection_width", [259, 131])
 def test_step_metadata_prepares_new_union_contract_with_shared_lengths(selection_width):
     from unittest.mock import Mock
