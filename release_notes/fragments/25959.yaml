@@ -1,4 +1,4 @@
-pr: 22276
+pr: 25959
 entries:
   - category: bugfix
     text: The consolidated scale-and-add Triton operator now raises `ValueError` on
