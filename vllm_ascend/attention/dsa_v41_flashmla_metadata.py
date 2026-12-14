@@ -14,7 +14,6 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheBackend,
     DeepseekV41CacheLayer,
     DeepseekV41SWABackend,
-    _config_value,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import FLASHMLA_LONG_BYTES
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup, can_batch
@@ -23,10 +22,18 @@ from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     build_row_owner,
     build_swa_rows,
 )
+from vllm_ascend.utils import get_config_value
 
 
 class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
-    def _build_flashmla_decode_rows(self, req, *, full_graph: bool, swa_groups: list[SWAGroup] | None = None) -> None:
+    def _build_flashmla_decode_rows(
+        self,
+        req,
+        *,
+        full_graph: bool,
+        swa_groups: list[SWAGroup] | None = None,
+        packed_slot_groups: list | None = None,
+    ) -> None:
         req.flashmla_decode_rows = req.flashmla_write_slots = None
         req.flashmla_long_topk = 0
         if (
@@ -41,7 +48,7 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
         ):
             return
 
-        req.flashmla_long_topk = int(_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
+        req.flashmla_long_topk = int(get_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
         indices = req.ori_sparse_indices
         width = indices.flatten(1).shape[1]
         tensors = (
@@ -72,6 +79,11 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
             if swa_groups is not None and can_batch(req, self):
                 swa_groups.append((self, req, rows, write_slots))
             else:
+                if packed_slot_groups:
+                    from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+                    # The immediate SWA fallback reads the flat slot buffer.
+                    flush_packed_cache_slot_mappings(packed_slot_groups)
                 build_swa_rows(
                     req,
                     indices,
@@ -101,7 +113,10 @@ class FlashMLASWAMetadataBuilder(_FlashMLASWAMetadata, _FlashMLAQueryMetadata, A
         req.flashmla_long_topk = 0
         if self._build_query_metadata and build_query and update_cache:
             self._build_flashmla_decode_rows(
-                req, full_graph=kwargs.get("full_graph_mode", False), swa_groups=kwargs.get("flashmla_swa_groups")
+                req,
+                full_graph=kwargs.get("full_graph_mode", False),
+                swa_groups=kwargs.get("flashmla_swa_groups"),
+                packed_slot_groups=kwargs.get("packed_slot_groups"),
             )
         return req
 

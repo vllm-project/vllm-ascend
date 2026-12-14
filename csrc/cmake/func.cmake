@@ -675,6 +675,14 @@ function(add_bin_compile_target)
             if (EXISTS ${VLLM_ASCEND_CANN_COMPAT_HEADER})
                 list(APPEND _CACHE_SHARED_COMPILER_INPUTS ${VLLM_ASCEND_CANN_COMPAT_HEADER})
             endif()
+            # The 310P GDN launchers include this header from moe/common, outside
+            # the staged operator source trees.
+            if (op_file STREQUAL "chunk_fwd_o_vllm" OR
+                op_file STREQUAL "chunk_gated_delta_rule_compute_wy" OR
+                op_file STREQUAL "chunk_gated_delta_rule_fwd_h_vllm")
+                list(APPEND _CACHE_SHARED_COMPILER_INPUTS
+                     "${OPS_TRANSFORMER_DIR}/moe/common/kernel_utils/arch20/compat_310p.h")
+            endif()
 
             set(
                 _CACHE_PREPARED_INPUTS

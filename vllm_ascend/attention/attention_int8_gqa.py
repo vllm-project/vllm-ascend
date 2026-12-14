@@ -37,6 +37,9 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    attention_transfer_window,
+)
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
 from vllm_ascend.worker.utils import make_page_strided_cache_view
 
@@ -435,7 +438,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:
-            return output
+            # The window contract holds on an idle step too: a layer that
+            # returns without recording its load gate leaves the layerwise
+            # pool waiting for it. attention_v1.forward_impl() enters the
+            # window before its own zero-token return for the same reason.
+            with attention_transfer_window():
+                return output
 
         k_nz, k_descale_4d, v_nz = kv_cache
         # The operator expects the 3-D (Bn, N, Bs) descale; the trailing
@@ -465,28 +473,29 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         batch_size = cu_seqlens_q.shape[0] - 1
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
-        # The metadata op and the main call must see the same geometry
-        # (lengths, heads, mask, layouts); both consume these slices.
-        paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+        with attention_transfer_window():
+            # The metadata op and the main call must see the same geometry
+            # (lengths, heads, mask, layouts); both consume these slices.
+            paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
 
-        options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
-        attn_out, _ = flashinfer.quant_flash_attn(
-            q_int8,
-            k_nz,
-            v_nz,
-            q_descale_nt,
-            k_descale,
-            v_scale,
-            block_table=self._qfa_block_table(attn_metadata, batch_size),
-            p_scale=p_scale,
-            metadata=paged_metadata,
-            softmax_scale=self.scale,
-            win_left=-1,
-            win_right=-1,
-            **options,
-        )
-        output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
-        return output
+            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            attn_out, _ = flashinfer.quant_flash_attn(
+                q_int8,
+                k_nz,
+                v_nz,
+                q_descale_nt,
+                k_descale,
+                v_scale,
+                block_table=self._qfa_block_table(attn_metadata, batch_size),
+                p_scale=p_scale,
+                metadata=paged_metadata,
+                softmax_scale=self.scale,
+                win_left=-1,
+                win_right=-1,
+                **options,
+            )
+            output[:num_tokens] = attn_out.view(num_tokens, self.num_heads, self.head_size)
+            return output
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:
         """block_table at kernel-block granularity, passed through.

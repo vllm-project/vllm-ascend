@@ -20,20 +20,21 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler imp
 
 
 class TestMooncakePCP(unittest.TestCase):
+    @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "3,4"})
     def test_single_group_pcp_pp_and_mtp_roundtrip(self):
         store = hybrid_tests.MemoryRangeStore()
         workers = []
         for stage in range(2):
-            for pcp_rank in (1, 0):
+            for pcp_rank in (2, 1, 0):
                 worker, arrays = pipeline_tests.TestMooncakePipeline.make_stage(
-                    self, stage, store, hybrid=False, draft=True, mla=True, pcp_size=2, pcp_rank=pcp_rank
+                    self, stage, store, hybrid=False, draft=True, mla=True, tp_size=1, pcp_size=3, pcp_rank=pcp_rank
                 )
                 workers.append((worker, arrays, {name: array.copy() for name, array in arrays.items()}))
         scheduler = pipeline_tests.TestMooncakePipeline.make_scheduler(self, workers[0][0], store)
         keys = scheduler._make_layerwise_hit_check_keys(0, b"h0".hex())
         self.assertEqual(len(set(keys)), 2)
-        for index, (worker, _, _) in enumerate(workers):
-            before = set(store.objects)
+        for worker, _, _ in workers:
+            before = len(store.complete)
             request = ReqMeta(
                 "save",
                 token_len_chunk=32,
@@ -43,9 +44,8 @@ class TestMooncakePCP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            if worker.pcp_rank != 0:
-                self.assertEqual(set(store.objects), before)
-            self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [index == 3])
+            self.assertLess(len(store.complete) - before, 2)
+            self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [set(keys) <= store.complete])
         self.assertEqual(len(store.complete), 4)
         for worker, arrays, saved in workers:
             for array in arrays.values():
@@ -71,7 +71,7 @@ class TestMooncakePCP(unittest.TestCase):
         self.assertFalse(errors)
 
     def test_hybrid_roundtrip_requires_all_pcp_or_tp_head_shards(self):
-        for tp_size, pcp_size in ((1, 4), (2, 1)):
+        for tp_size, pcp_size in ((1, 4), (2, 1), (2, 2)):
             with self.subTest(tp_size=tp_size, pcp_size=pcp_size):
                 store = hybrid_tests.MemoryRangeStore()
                 workers = []
@@ -127,7 +127,11 @@ class TestMooncakePCP(unittest.TestCase):
                             worker._make_layerwise_full_key(group, b"h0".hex()),
                             scheduler._make_layerwise_hit_check_keys(group, b"h0".hex()),
                         )
+                    before = store.complete.copy()
                     hybrid_tests.TestMooncakeHybrid.save_prefix(self, worker)
+                    if pcp_size > 1:
+                        attention_keys = {worker._make_layerwise_full_key(0, f"h{i}".encode().hex()) for i in range(4)}
+                        self.assertTrue(attention_keys & (store.complete - before))
                     # Missing the last PCP/TP state keeps the snapshot a miss.
                     self.assertEqual(scheduler._query_layerwise_block_hits([state_keys]), [index == len(workers) - 1])
                 self.assertEqual(len(store.complete), 4 + 2 + pcp_size * tp_size)
