@@ -129,6 +129,7 @@ variants:
       - '{"image":1,"video":0}'
       - '--additional-config'
       - '{"enable_cpu_binding":true,"ascend_compilation_config":{"fuse_qknorm_rope":false,"fuse_norm_quant":false},"multistream_overlap_shared_expert":true,"enable_shared_expert_dp":true,"enable_flashcomm1":true}'
+      - '--disable-hybrid-kv-cache-manager'
     extra_env:
       HCCL_BUFFSIZE: '512'
     hardware_overrides:
@@ -164,8 +165,8 @@ guide_sections:
     | A3, 128K, TP8 / DP2 | BF16 | [ascend_bf16](?hardware=ascend_910c&variant=ascend_bf16&strategy=single_node_tp&nodes=1) |
     | A5, 128K, TP4 / DP2 | MXFP8 | [ascend_mxfp8_128k](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_128k) |
     | A3, 1M, TP4 / PP4 | W8A8 | [ascend_w8a8_1m](?hardware=ascend_910c&variant=ascend_w8a8&strategy=single_node_tp&nodes=1&preset=ascend_w8a8_1m) |
-    | A5, 1M, TP8 / PP1 | MXFP8 | [ascend_mxfp8_1m_tp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m_tp8) |
-    | A5, 1M, TP4 / PP2 | MXFP8 | [ascend_mxfp8_1m_pp2](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m_pp2) |
+    | A5, 1M, TP8 / PP1 | MXFP8 | [ascend_mxfp8_1m / tp8](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m&point=tp8) |
+    | A5, 1M, TP4 / PP2 | MXFP8 | [ascend_mxfp8_1m / pp2](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=single_node_tp&nodes=1&preset=ascend_mxfp8_1m&point=pp2) |
 
     #### Install
 
@@ -215,7 +216,17 @@ guide_sections:
     | 128K PD | Ascend proxy | 8009 |
     | A3 1M PD | Ascend proxy | 18919 |
 
-    For PD, use the proxy's `ROUTER_PORT` if you changed it.
+    For PD, use the proxy's `ROUTER_PORT` if you changed it. To test the local
+    128K single-node server, run the following command. For other layouts,
+    set `HOST` and `PORT` using the table above.
+
+    ```bash
+    HOST=127.0.0.1
+    PORT=11223
+    curl -sS "http://${HOST}:${PORT}/v1/chat/completions" \
+      -H 'Content-Type: application/json' \
+      -d '{"model":"minimax-m3","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+    ```
 
     #### 1M context
 
@@ -237,7 +248,7 @@ guide_sections:
     (`--language-model-only`), splits the 60 layers as
     `VLLM_PP_LAYER_PARTITION="15,15,15,15"`, sets `--gpu-memory-utilization 0.95`
     and a `8192` long-prefill threshold, and needs
-    `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`. The 950DT presets keep layers 0-2 in the
+    `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`. Both 950DT layouts keep layers 0-2 in the
     default KV dtype (`--kv-cache-dtype-skip-layers 0 1 2`) and prefetch
     safetensors. TP8 also disables multimodal inputs. TP4/PP2 keeps the
     tutorial's multimodal defaults.
@@ -251,8 +262,8 @@ guide_sections:
     | A3, 2 nodes, TP8 / DP4 / local DP2 | BF16 | [A3 BF16 dual-node](?hardware=ascend_910c&variant=ascend_bf16&strategy=multi_node_tp_dp&nodes=2&preset=ascend_bf16_dual_node) |
     | A3, 2 nodes, TP4 / DP8 / local DP4 | W8A8 | [A3 W8A8 dual-node](?hardware=ascend_910c&variant=ascend_w8a8&strategy=multi_node_tp_dp&nodes=2&preset=ascend_w8a8_dual_node) |
     | A3, 1 P + 2 D nodes, P TP4 / PP4 and D TP4 / DP8 | W8A8 | [A3 W8A8 PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd) |
-    | 950DT, 1 P + 1 D node, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD (2 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd) |
-    | 950DT, 1 P + 2 D nodes, P TP4 / DP2 and D TP4 / DP4 | MXFP8 | [950DT MXFP8 PD (3 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_3node) |
+    | 950DT, 1 P + 1 D node, TP4 / DP2 per role | MXFP8 | [950DT MXFP8 PD (2 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd&point=two_nodes) |
+    | 950DT, 1 P + 2 D nodes, P TP4 / DP2 and D TP4 / DP4 | MXFP8 | [950DT MXFP8 PD (3 nodes)](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd&point=three_nodes) |
     | A3, 1 P + 2 D nodes, KV cache pool | W8A8 | [A3 W8A8 pooled PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_pd_pool) |
     | 950DT, 1 P + 1 D node, KV cache pool | MXFP8 | [950DT MXFP8 pooled PD](?hardware=ascend_950dt_8x&variant=ascend_mxfp8&strategy=pd_cluster&preset=ascend_mxfp8_pd_pool) |
     | A3, 1 P + 2 D nodes, P TP8 / PP2 and D TP8 / DP4 | W8A8 | [A3 W8A8 1M PD](?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_w8a8_1m_pd) |
@@ -278,9 +289,9 @@ guide_sections:
     the Ascend proxy. The default `ROUTER_PORT` is 8009 for the sub-1M presets
     and 18919 for A3 1M.
 
-    The direct 950DT SuperPod (UB) presets default to one Prefill and one Decode
-    node. The three-node preset adds a second Decode node for 24 NPUs in
-    total. Each Decode node runs two TP4 ranks in the same DP4 group.
+    The 950DT SuperPod (UB) PD preset defaults to one Prefill and one Decode
+    node. Select the three-node point to add a second Decode node for 24 NPUs
+    in total. Each Decode node runs two TP4 ranks in the same DP4 group.
     Start Decode ranks 0–1 on `$DECODE_NODE_1` first. Once the DP coordinator
     starts, launch ranks 2–3 on `$DECODE_NODE_2`. The generated commands
     and proxy use ports 31060 and 31061 on each distinct Decode host.
@@ -290,9 +301,10 @@ guide_sections:
 
     Set up the CANN/Mooncake library paths and host devices as described in
     [the 950DT tutorial](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html#531-prefill-decode-disaggregation).
-    Before running the generated shell or Docker commands, run
-    `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in the same shell.
-    Follow the tutorial's RoCE instructions when deploying on a RoCE fabric.
+    On SuperPod (UB), run `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`
+    in the same shell before starting each worker. For RoCE, mount
+    `/etc/hixlep/` and set `ascend_local_comm_res_path` in the Mooncake
+    connector instead, as described in the tutorial.
 
     The A3 1M preset uses text-only serving and a fixed Decode KV cache budget
     of 47620449894 bytes per NPU, from
@@ -354,7 +366,7 @@ hardware_notes:
       label: MiniMax-M3 on vLLM-Ascend
   ascend_950dt_8x:
     title: vLLM Ascend A5 image required
-    body: This profile is the tutorial's 950DT products - pick ascend_mxfp8 for 128K (TP4 + DP2) or one of the two 1M presets (TP8 or TP4 + PP2). Pin quay.io/ascend/vllm-ascend:v0.34.0rc1-a5; the MXFP8 checkpoint needs --quantization mxfp8 and --kv-cache-dtype fp8, the 1M presets also skip KV layers 0-2. The single-node presets use HCCL_BUFFSIZE=256 for 1M and the 128K baseline uses 512.
+    body: Choose the 128K preset (TP4 + DP2) or a point in the 1M preset (TP8 or TP4 + PP2). Use quay.io/ascend/vllm-ascend:v0.34.0rc1-a5 with --quantization mxfp8 and --kv-cache-dtype fp8. Both 1M layouts skip KV layers 0-2. Single-node HCCL_BUFFSIZE is 256 for 1M and 512 for 128K.
     link:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/MiniMax-M3.html
       label: MiniMax-M3 on vLLM-Ascend
@@ -399,7 +411,6 @@ presets:
     default: true
     env: *ascend_aiv
     args:
-      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - &ascend_a5_dspark '{"model":"nv-community/MiniMax-M3-DSpark","method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","enforce_eager":true}'
   ascend_w8a8_1m:
@@ -432,58 +443,45 @@ presets:
       --additional-config:
         ascend_compilation_config: {enable_static_kernel: false}
         enable_shared_expert_dp: false
-  ascend_mxfp8_1m_tp8:
-    label: 950DT MXFP8 1M TP8
+  ascend_mxfp8_1m:
+    label: 950DT MXFP8 1M
     source: *ascend_1m_source
     hardware: ascend_950dt_8x
     strategy: single_node_tp
     variants: [ascend_mxfp8]
-    tp: 8
     select: *ascend_single_1m_select
     remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching]
     args: [
-      --disable-hybrid-kv-cache-manager,
-      --port, '31050', --pipeline-parallel-size, '1',
-      --data-parallel-size, '1', --kv-cache-dtype-skip-layers, '0', '1', '2',
-      --max-model-len, '1048576', --max-num-seqs, '1', --max-num-batched-tokens, '2048',
+      --port, '31050', --data-parallel-size, '1',
+      --kv-cache-dtype-skip-layers, '0', '1', '2',
+      --max-model-len, '1048576', --max-num-seqs, '1',
       --no-enable-prefix-caching, --no-async-scheduling,
     ]
     env:
-      HCCL_OP_EXPANSION_MODE: AIV
       HCCL_BUFFSIZE: '256'
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
     json_args:
-      --limit-mm-per-prompt: {image: 0, video: 0}
-      --additional-config: &ascend_mxfp8_1m_config
+      --additional-config:
         ascend_compilation_config: {enable_static_kernel: false}
         multistream_overlap_shared_expert: false
         enable_shared_expert_dp: false
         enable_flashcomm1: false
-  ascend_mxfp8_1m_pp2:
-    label: 950DT MXFP8 1M TP4 / PP2
-    source: *ascend_1m_source
-    hardware: ascend_950dt_8x
-    strategy: single_node_tp
-    variants: [ascend_mxfp8]
-    tp: 4
-    select: *ascend_single_1m_select
-    remove_args: [--enable-expert-parallel, --async-scheduling, --enable-prefix-caching, --limit-mm-per-prompt]
-    args: [
-      --disable-hybrid-kv-cache-manager,
-      --port, '31050', --pipeline-parallel-size, '2', --data-parallel-size, '1',
-      --kv-cache-dtype-skip-layers, '0', '1', '2', --max-model-len, '1048576',
-      --max-num-seqs, '1', --max-num-batched-tokens, '8192',
-      --no-enable-prefix-caching, --no-async-scheduling,
-    ]
-    env:
-      HCCL_BUFFSIZE: '256'
-      HCCL_SOCKET_IFNAME: $IFACE_NAME
-      GLOO_SOCKET_IFNAME: $IFACE_NAME
-      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
-    json_args:
-      --additional-config: *ascend_mxfp8_1m_config
+    points:
+      tp8:
+        label: TP8 / PP1
+        default: true
+        tp: 8
+        args: [--pipeline-parallel-size, '1', --max-num-batched-tokens, '2048']
+        env: *ascend_aiv
+        json_args:
+          --limit-mm-per-prompt: {image: 0, video: 0}
+      pp2:
+        label: TP4 / PP2
+        tp: 4
+        args: [--pipeline-parallel-size, '2', --max-num-batched-tokens, '8192']
+        remove_args: [--limit-mm-per-prompt]
   ascend_bf16_dual_node:
     label: A3 BF16 dual-node
     source: &ascend_dual_node_source
@@ -623,7 +621,7 @@ presets:
             kv_buffer_device: npu
             kv_connector_extra_config: *ascend_a3_pd_link
   ascend_mxfp8_pd:
-    label: 950DT MXFP8 PD (2 nodes)
+    label: 950DT MXFP8 PD
     source: *ascend_pd_source
     hardware: ascend_950dt_8x
     strategy: pd_cluster
@@ -632,7 +630,6 @@ presets:
     default: true
     select: *ascend_pd_select
     args: &ascend_a5_pd_args
-      - --disable-hybrid-kv-cache-manager
       - --speculative-config
       - *ascend_a5_dspark
       - --host
@@ -648,7 +645,7 @@ presets:
       ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
       HCCL_OP_EXPANSION_MODE: AIV
     roles:
-      prefill: &ascend_a5_prefill
+      prefill:
         nodes: 1
         parallelism: dep
         tp: 4
@@ -690,7 +687,7 @@ presets:
         env: &ascend_a5_decode_env
           HCCL_IF_IP: $DECODE_NODE_1
           HCCL_BUFFSIZE: '2048'
-        json_args: &ascend_a5_decode_json
+        json_args:
           --additional-config:
             # Remove the inherited false so Decode uses the runtime default.
             ascend_compilation_config: {fuse_qknorm_rope: null}
@@ -698,27 +695,15 @@ presets:
             kv_connector: MooncakeConnectorV1
             kv_port: '26900'
             kv_connector_extra_config: {use_ascend_direct: true}
-  ascend_mxfp8_pd_3node:
-    label: 950DT MXFP8 PD (3 nodes)
-    source: *ascend_pd_source
-    hardware: ascend_950dt_8x
-    strategy: pd_cluster
-    router_port: 8009
-    variants: [ascend_mxfp8]
-    select: *ascend_pd_select
-    args: *ascend_a5_pd_args
-    remove_args: *ascend_a5_pd_remove
-    env: *ascend_a5_pd_env
-    roles:
-      prefill: *ascend_a5_prefill
-      decode:
-        nodes: 2
-        parallelism: dep
-        tp: 4
-        args: *ascend_a5_decode_args
-        remove_args: *ascend_a5_decode_remove
-        env: *ascend_a5_decode_env
-        json_args: *ascend_a5_decode_json
+    points:
+      two_nodes:
+        label: 2 nodes (1 P + 1 D)
+        default: true
+      three_nodes:
+        label: 3 nodes (1 P + 2 D)
+        roles:
+          decode:
+            nodes: 2
   # The renderer merges json_args into the default PD connector. Clear its
   # port and topology at the top level and put them on the transfer child.
   ascend_w8a8_pd_pool:
@@ -737,12 +722,13 @@ presets:
     env:
       VLLM_SERVER_DEV_MODE: '1'
       ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-      MOONCAKE_CONFIG_PATH: /etc/mooncake/mooncake.json
-      PYTHONHASHSEED: '0'
-      MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824'
-      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '10737418240'
-      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '10737418240'
-      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
+      <<: &ascend_pool_env
+        MOONCAKE_CONFIG_PATH: /etc/mooncake/mooncake.json
+        PYTHONHASHSEED: '0'
+        MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824'
+        MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '10737418240'
+        MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '10737418240'
+        MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
     roles:
       prefill:
         nodes: 1
@@ -816,15 +802,8 @@ presets:
     args: *ascend_a5_pd_args
     remove_args: *ascend_a5_pd_remove
     env:
-      ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
+      <<: [*ascend_a5_pd_env, *ascend_pool_env]
       ASCEND_LOCAL_COMM_RES_PATH: /etc/hixlep/
-      HCCL_OP_EXPANSION_MODE: AIV
-      MOONCAKE_CONFIG_PATH: /etc/mooncake/mooncake.json
-      PYTHONHASHSEED: '0'
-      MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824'
-      MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '10737418240'
-      MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '10737418240'
-      MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY: lru
     roles:
       prefill:
         nodes: 1
@@ -865,7 +844,7 @@ presets:
         tp: 4
         args: *ascend_a5_decode_args
         env: *ascend_a5_decode_env
-        remove_args: [--enable-chunked-prefill, --enable-prefix-caching]
+        remove_args: *ascend_a5_decode_remove
         json_args:
           --additional-config:
             ascend_compilation_config: {fuse_qknorm_rope: null}
