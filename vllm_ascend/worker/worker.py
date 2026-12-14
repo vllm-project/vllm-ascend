@@ -551,6 +551,13 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
+        from vllm_ascend.hisparse.urma_group import is_urma_prefetch_available
+
+        if is_urma_prefetch_available():
+            from vllm_ascend.hisparse.urma_prefetch import shutdown
+
+            # Finish graph reads and descriptor work before KV transfer frees the pool.
+            shutdown()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
