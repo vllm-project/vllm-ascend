@@ -67,6 +67,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self.reuse: AscendDFlyTargetReuse
         self._storage_validated = False
         self._real_num_reqs = None
+        self._target_attn_metadata = None
         self.query_model = None
 
     def _init_query_buffers(self):
@@ -97,9 +98,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             loader.load_weights(draft, self.draft_model_config)
             process_weights_after_loading(draft, self.draft_model_config, self.device)
         self._draft_vllm_config = config
-        self.reuse = AscendDFlyTargetReuse(
-            target_model, draft, self.vllm_config, self.max_num_tokens, self.query_capacity, self.device
-        )
+        self.reuse = AscendDFlyTargetReuse(target_model, draft, self.max_num_tokens, self.query_capacity, self.device)
         self.target = self.reuse.target
         draft.bind_lm_head(self.target.lm_head)
         self.query_model = HYV4DFlyQueryModel(
@@ -187,12 +186,20 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         # builds C8/Top-K metadata after upstream has filled accepted query rows.
         real = getattr(self, "_real_num_reqs", None)
         num_reqs = num_reqs if real is None else min(num_reqs, real)
-        self.reuse.prepare_query(num_reqs, self.input_buffers.positions)
         super()._prepare_query(
             self._dummy_propose_inputs() if inputs is None else inputs,
             num_reqs,
             padded_batch,
             write_slots=False,
+        )
+        self.reuse.build_metadata(
+            self.input_buffers.positions,
+            getattr(self, "_target_attn_metadata", None),
+            self.active_requests,
+            self.source_rows,
+            self.anchors,
+            num_reqs,
+            padded_batch,
         )
 
     def _query_attention_state(self, desc, seq_lens_cpu_upper_bound):
@@ -210,21 +217,22 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     def _run_query_model(self, count, metadata, slots, cg_mode):
         with (
             self._lmhead_pad_size_context(pad_size=count // self.num_query_per_req),
-            self.reuse.use_draft_metadata(self.model.layers, metadata),
+            FlashDFlyDraft.use_attention_metadata(self.model.layers, metadata),
         ):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
     @contextmanager
-    def _proposal_context(self, local_num_reqs, *, use_eager):
-        previous = self._real_num_reqs, self.cudagraph_manager
+    def _proposal_context(self, local_num_reqs, attn_metadata, *, use_eager):
+        previous = self._real_num_reqs, getattr(self, "_target_attn_metadata", None), self.cudagraph_manager
         self._real_num_reqs = local_num_reqs
+        self._target_attn_metadata = attn_metadata
         if use_eager:
             self.cudagraph_manager = None
         try:
             yield
         finally:
-            self._real_num_reqs, self.cudagraph_manager = previous
+            self._real_num_reqs, self._target_attn_metadata, self.cudagraph_manager = previous
 
     def propose(
         self,
@@ -283,10 +291,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
 
         if participation.use_eager:
             dp_sync_state = None
-        with (
-            self._proposal_context(participation.local_num_reqs, use_eager=participation.use_eager),
-            self.reuse.use_target_metadata(attn_metadata),
-        ):
+        with self._proposal_context(participation.local_num_reqs, attn_metadata, use_eager=participation.use_eager):
             super().propose(
                 input_batch,
                 attn_metadata,
