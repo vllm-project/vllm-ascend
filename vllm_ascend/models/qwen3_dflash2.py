@@ -2,9 +2,11 @@ from dataclasses import replace
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -27,6 +29,10 @@ from vllm.model_executor.models.qwen3_dflash2 import (
     dflash2_grouped_conv,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.v1.spec_decode.dynamic.utils import (
+    build_dynamic_sd_schedule_lookup,
+    validate_and_normalize_dynamic_sd_schedule,
+)
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
@@ -45,9 +51,92 @@ from vllm_ascend.utils import get_rotation_path
 _MAX_EXACT_FP32_TOKEN_ID = 1 << 24
 
 
+def _uses_dynamic_draft_block_size(vllm_config: VllmConfig) -> bool:
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    uses_dynamic = getattr(speculative_config, "uses_dynamic_speculative_decoding", None)
+    if speculative_config is None or not callable(uses_dynamic) or not uses_dynamic():
+        return False
+    # Match AscendDFlash2Speculator._can_narrow_draft_block(): only exact
+    # DFlash2SpeculatorConfig narrows block width, so LiLiCorr (which reuses
+    # DFlash2Qwen3DecoderLayer), DSpine, DFlash, and DSpark keep fused Triton.
+    if type(getattr(speculative_config, "speculator_config", None)) is not DFlash2SpeculatorConfig:
+        return False
+    if getattr(speculative_config, "prefill_context_kv_only", False):
+        return False
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if getattr(parallel_config, "data_parallel_size", 1) > 1:
+        return False
+    max_steps = getattr(speculative_config, "num_speculative_tokens", None)
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps <= 0:
+        return False
+    schedule = getattr(speculative_config, "num_speculative_tokens_per_batch_size", None)
+    parsed_schedule = validate_and_normalize_dynamic_sd_schedule(schedule)
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    max_num_seqs = getattr(scheduler_config, "max_num_seqs", None)
+    max_batch_size = (
+        max_num_seqs
+        if not isinstance(max_num_seqs, bool) and isinstance(max_num_seqs, int) and max_num_seqs > 0
+        else max(range_end for _, range_end, _ in parsed_schedule)
+    )
+    dense_schedule = build_dynamic_sd_schedule_lookup(
+        parsed_schedule,
+        vllm_max_batch_size=max_batch_size,
+        vllm_num_speculative_tokens=max_steps,
+    )
+    return any(0 < int(k) < max_steps for k in dense_schedule[1:])
+
+
+def _grouped_conv(
+    hidden_states: torch.Tensor,
+    delta: torch.Tensor,
+    base: torch.Tensor,
+    block_size: torch.Tensor,
+    num_groups: int,
+    group_size: int,
+    taps: int,
+) -> torch.Tensor:
+    # Match upstream fused Triton dflash2_grouped_conv by promoting operands to
+    # FP32 so finite FP16 coefficient sums/products do not overflow to inf/NaN.
+    blocks = hidden_states.float().unflatten(-1, (num_groups, group_size))
+    coefficients = base.float().view(1, taps, num_groups, group_size) + delta.float().unsqueeze(-1)
+    output = coefficients[:, 0] * blocks
+    num_tokens = hidden_states.shape[0]
+    position = torch.remainder(torch.arange(num_tokens, device=hidden_states.device), block_size)
+    # Taps outside the current query block cannot contribute. Slicing a padded
+    # prefix also keeps single-request short drafts from outgrowing the input.
+    for tap in range(1, taps):
+        shifted = F.pad(blocks, (0, 0, 0, 0, tap, 0))[:num_tokens]
+        # Mask the full tap contribution so invalid taps (including tap >= block_size)
+        # cannot turn an overflowing/NaN coefficient or cross-request value into NaN.
+        output += torch.where((position >= tap).view(-1, 1, 1), coefficients[:, tap] * shifted, 0.0)
+    return output.flatten(-2).to(hidden_states.dtype)
+
+
 class DFlashGroupedConv(UpstreamDFlashGroupedConv):
+    _dynamic_block_size: bool = False
+    runtime_block_size: torch.Tensor
+
+    def __init__(self, *args, dynamic_block_size: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._dynamic_block_size = dynamic_block_size
+        self.register_buffer(
+            "runtime_block_size",
+            torch.full((1,), self.block_size, dtype=torch.int64, device=self.base_kernel.device),
+            persistent=False,
+        )
+
     def _convolve(self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
-        return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        if not self._dynamic_block_size:
+            return dflash2_grouped_conv(hidden_states, delta, self.base_kernel[side], self.block_size, self.group_size)
+        return _grouped_conv(
+            hidden_states,
+            delta,
+            self.base_kernel[side],
+            self.runtime_block_size,
+            self.num_groups,
+            self.group_size,
+            self.taps,
+        )
 
 
 def _resolve_dflash_query_width(speculative_config: Any) -> int:
@@ -116,6 +205,7 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
             block_size=_resolve_dflash_query_width(speculative_config),
             params_dtype=vllm_config.model_config.dtype,
             quant_config=quant_config,
+            dynamic_block_size=_uses_dynamic_draft_block_size(vllm_config),
         )
         self.attention_conv = DFlashGroupedConv(**conv_args, prefix=maybe_prefix(prefix, "attention_conv"))
         self.mlp_conv = DFlashGroupedConv(**conv_args, prefix=maybe_prefix(prefix, "mlp_conv"))
@@ -217,11 +307,36 @@ class CandidateSelector(nn.Module):
         )
 
 
+def _validate_dflash2_vocab_size(vllm_config: VllmConfig, draft_vocab_size: int) -> None:
+    """Fail fast when target token IDs could exceed the draft selector codebook."""
+    target_vocab_size = vllm_config.model_config.get_vocab_size()
+    if target_vocab_size > draft_vocab_size:
+        raise ValueError(
+            "DFlash2 requires target_vocab_size <= draft_vocab_size so target anchor "
+            "tokens stay within CandidateSelector.predecessor_codebook "
+            f"(got target_vocab_size={target_vocab_size}, draft_vocab_size={draft_vocab_size})."
+        )
+
+
+def _rebind_dynamic_compile_prefix(model: Any, compile_prefix: str) -> None:
+    """Isolate VllmBackend's piecewise cache without changing model_tag during attention init."""
+    if getattr(model, "do_not_compile", True):
+        return
+    if hasattr(model, "_compile_tag"):
+        model._compile_tag = compile_prefix
+    TorchCompileWithNoGuardsWrapper.__init__(
+        model,
+        compile_prefix=compile_prefix,
+        is_encoder=False,
+    )
+
+
 class DFlash2Qwen3Model(DFlashQwen3Model):
     # vLLM #52816 switched the parent constructor from its module global to
     # this class factory. Declare the main-lane factory so DFlash2 decoder
     # layers are built.
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
+    _dynamic_compile_prefix: str = ""
 
     def __init__(
         self,
@@ -230,11 +345,25 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
         start_layer_id: int = 0,
         prefix: str = "",
     ) -> None:
+        # Validate target/draft vocab bounds before super().__init__() so a
+        # rejected checkpoint never registers @support_torch_compile hooks.
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        draft_model_config = getattr(speculative_config, "draft_model_config", None)
+        draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        draft_vocab_size = getattr(draft_hf_config, "vocab_size", None)
+        validated_pre_init = isinstance(draft_vocab_size, int) and not isinstance(draft_vocab_size, bool)
+        if validated_pre_init:
+            assert isinstance(draft_vocab_size, int)
+            _validate_dflash2_vocab_size(vllm_config, draft_vocab_size)
         super().__init__(
             vllm_config=vllm_config,
             start_layer_id=start_layer_id,
             prefix=prefix,
         )
+        if not validated_pre_init:
+            _validate_dflash2_vocab_size(vllm_config, self.config.vocab_size)
+        if self._dynamic_compile_prefix:
+            _rebind_dynamic_compile_prefix(self, self._dynamic_compile_prefix)
 
         draft_config = self.config.dflash_config
         self.input_embedding_scale = float(draft_config.get("input_embedding_scale", 1.0))
@@ -249,6 +378,13 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
                 params_dtype=vllm_config.model_config.dtype,
                 prefix=maybe_prefix(prefix, "candidate_selector"),
             )
+        self._grouped_convs = tuple(module for module in self.modules() if isinstance(module, DFlashGroupedConv))
+
+    def set_draft_block_size(self, block_size: int) -> None:
+        """Update the active query-block width used by DFlash2 grouped convolutions."""
+        for conv in self._grouped_convs:
+            if conv._dynamic_block_size:
+                conv.runtime_block_size.fill_(block_size)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return super().embed_input_ids(input_ids) * self.input_embedding_scale
@@ -409,9 +545,36 @@ class DFlash2Qwen3MLAModel(DFlash2Qwen3Model):
         store_mla_draft_context_kv(self.layers, self.hidden_norm(context_states), cos, sin, context_slot_mapping)
 
 
+class _DynamicDFlash2Qwen3Model(DFlash2Qwen3Model):
+    # Distinct forward qualname + compile_prefix isolate vLLM's AOT and
+    # piecewise compile caches from the static fused-Triton path while keeping
+    # backends.model_tag ("dflash_head") intact during attention construction.
+    _dynamic_compile_prefix = "dflash2_dynamic_head"
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return super().forward(input_ids, positions, input_embeds)
+
+
+class _DynamicDFlash2Qwen3MLAModel(DFlash2Qwen3MLAModel):
+    _dynamic_compile_prefix = "dflash2_dynamic_head"
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return super().forward(input_ids, positions, input_embeds)
+
+
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     # vLLM #52816 likewise routes the draft model through this class factory.
-    model_cls = DFlash2Qwen3Model
+    model_cls: type[DFlash2Qwen3Model] = DFlash2Qwen3Model
 
     speculator_config_class = DFlash2SpeculatorConfig
 
@@ -423,7 +586,10 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         assert speculative_config is not None
         draft_hf_config = speculative_config.draft_model_config.hf_config
         dflash_config = getattr(draft_hf_config, "dflash_config", None) or {}
-        if dflash_config.get("attention_mode") == "mla":
+        is_mla = dflash_config.get("attention_mode") == "mla"
+        if _uses_dynamic_draft_block_size(vllm_config):
+            self.model_cls = _DynamicDFlash2Qwen3MLAModel if is_mla else _DynamicDFlash2Qwen3Model
+        elif is_mla:
             self.model_cls = DFlash2Qwen3MLAModel
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
