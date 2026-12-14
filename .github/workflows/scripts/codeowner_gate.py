@@ -35,7 +35,12 @@ Two subcommands used by the CODEOWNERS gate steps of the ``ci-gate`` job in
       ownerless TODO entries - unless it is explicitly marked as deliberately
       unowned with a ``SKIP(owner)`` comment;
     - a non-comment entry matches no tracked file (stale entry: deleted file,
-      removed directory, glob with zero hits);
+      removed directory, glob with zero hits). Files deleted or renamed away
+      by the PR itself (``--pr`` / ``--deleted-json``) count as gone, and
+      files it adds count as present; when the PR edits CODEOWNERS, its own
+      version of the file is what is judged. So a PR that removes a file is
+      asked to remove its CODEOWNERS entry in the same PR, and a PR that
+      does both is not flagged for an entry it already cleaned up;
     - an active entry has no owners (GitHub ignores it silently).
 
 Comments carry two markers parsed from comment lines:
@@ -46,6 +51,7 @@ Comments carry two markers parsed from comment lines:
 """
 
 import argparse
+import base64
 import fnmatch
 import json
 import os
@@ -237,9 +243,57 @@ def _next_link(link_header: str) -> str | None:
     return None
 
 
+def get_pr_file_entries(pr_number: int) -> list[dict]:
+    return gh_api("repos/{owner}/{repo}/pulls/{pr}/files", pr=pr_number)
+
+
 def get_pr_files(pr_number: int) -> list[str]:
-    data = gh_api("repos/{owner}/{repo}/pulls/{pr}/files", pr=pr_number)
-    return sorted({item["filename"] for item in data})
+    return sorted({item["filename"] for item in get_pr_file_entries(pr_number)})
+
+
+def get_pr_deleted_files(pr_number: int) -> tuple[list[str], list[str]]:
+    """Paths this PR deletes/renames away, and paths it adds/renames in.
+
+    ``check-coverage`` judges staleness against the base branch tree, where
+    a file deleted by the PR still exists - so a PR that removes a tracked
+    file without removing its CODEOWNERS entry passed CI and only broke the
+    gate for every later PR after merging. Deleted paths are subtracted
+    from, and added paths unioned into, the tracked set so the gate judges
+    the PR's resulting tree and flags a stale entry on the PR itself.
+    """
+    deleted = []
+    added = []
+    for item in get_pr_file_entries(pr_number):
+        if item["status"] == "removed":
+            deleted.append(item["filename"])
+        elif item["status"] == "renamed":
+            deleted.append(item["previous_filename"])
+            added.append(item["filename"])
+        elif item["status"] == "added":
+            added.append(item["filename"])
+    return sorted(set(deleted)), sorted(set(added))
+
+
+def fetch_codeowners_at(ref: str) -> str:
+    """CODEOWNERS content at ``ref`` (a PR head SHA) via the contents API."""
+    data = gh_api("repos/{owner}/{repo}/contents/.github/CODEOWNERS", ref=ref)
+    return base64.b64decode(data["content"]).decode()
+
+
+def coverage_rules_for_pr(pr_number: int, base_rules: list[Rule]) -> list[Rule]:
+    """Rules the coverage check judges: the PR's CODEOWNERS when the PR
+    edits it, else the base rules.
+
+    A PR that deletes a file and removes its CODEOWNERS entry in the same
+    PR has already fixed the staleness; judging it against the base rules
+    would still report the removed entry as stale. The approval gate keeps
+    parsing the base CODEOWNERS on purpose - approvals authorize against
+    what is live on the base branch, not against the PR's proposal.
+    """
+    if CODEOWNERS_PATH not in get_pr_files(pr_number):
+        return base_rules
+    pr_data = gh_api("repos/{owner}/{repo}/pulls/{pr}", pr=pr_number)
+    return parse_codeowners(fetch_codeowners_at(pr_data["head"]["sha"]))
 
 
 def get_pr_reviews(pr_number: int) -> dict[str, str]:
@@ -450,8 +504,20 @@ def is_contentless_file(path: str) -> bool:
         return False
 
 
-def check_coverage(rules: list[Rule], tracked: list[str]) -> tuple[list[str], list[str]]:
+def check_coverage(
+    rules: list[Rule],
+    tracked: list[str],
+    deleted: list[str] | None = None,
+    added: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """CODEOWNERS health: ownership of tracked files + stale entries.
+
+    ``deleted`` names files the PR removes (or renames away); ``added``
+    names files it adds (or renames in). The tracked list comes from the
+    base branch checkout, so the deleted ones still exist there and the
+    added ones are missing: subtract the former and union the latter to
+    judge the PR's resulting tree - a stale entry then lands on the PR
+    that caused it, and an entry for a newly added file is not stale.
 
     Returns ``(errors, warnings)``:
 
@@ -467,7 +533,7 @@ def check_coverage(rules: list[Rule], tracked: list[str]) -> tuple[list[str], li
     errors: list[str] = []
     warnings: list[str] = []
 
-    for path in tracked:
+    for path in tracked + (added or []):
         if path == CODEOWNERS_PATH or is_contentless_file(path):
             continue
         owners, skipped = resolve_owners(rules, path)
@@ -475,7 +541,8 @@ def check_coverage(rules: list[Rule], tracked: list[str]) -> tuple[list[str], li
             continue
         warnings.append(f"file has no CODEOWNERS owner: {path}")
 
-    tracked_set = set(tracked)
+    tracked_set = (set(tracked) | set(added or [])) - set(deleted or [])
+    deleted_set = set(deleted or [])
     for rule in rules:
         if rule.status != "active":
             continue
@@ -484,7 +551,12 @@ def check_coverage(rules: list[Rule], tracked: list[str]) -> tuple[list[str], li
             continue
         hit = any(pattern_matches(rule.pattern, path) for path in tracked_set)
         if not hit:
-            errors.append(f"stale CODEOWNERS entry (line {rule.line}): /{rule.pattern} matches no tracked file")
+            note = ""
+            if any(pattern_matches(rule.pattern, path) for path in deleted_set):
+                # The entry only became stale because this PR deleted its
+                # file: tell the author to fix CODEOWNERS in the same PR.
+                note = " - its file is deleted by this PR; remove or update this entry in the same PR"
+            errors.append(f"stale CODEOWNERS entry (line {rule.line}): /{rule.pattern} matches no tracked file{note}")
     return errors, warnings
 
 
@@ -510,6 +582,8 @@ def main() -> int:
     p_approvals.add_argument("--ignore-json", help="local fixture: ignore spec [kind, paths] JSON")
 
     p_cov = sub.add_parser("check-coverage", help="CODEOWNERS health check")
+    p_cov.add_argument("--pr", type=int, help="PR number: also treat files it deletes/renames as gone")
+    p_cov.add_argument("--deleted-json", help="local fixture: JSON list of paths deleted by the PR")
     p_cov.add_argument("--files-json", help="local fixture: tracked files JSON")
     p_cov.add_argument("--repo-root", default=".")
 
@@ -577,7 +651,18 @@ def main() -> int:
             tracked = load_files_from_file(args.files_json)
         else:
             tracked = list_tracked_files(args.repo_root)
-        errors, warnings = check_coverage(rules, tracked)
+        added: list[str] = []
+        if args.deleted_json:
+            deleted = load_files_from_file(args.deleted_json)
+        elif args.pr:
+            deleted, added = get_pr_deleted_files(args.pr)
+            # Judge the PR's own CODEOWNERS when it edits the file, so a PR
+            # that deletes a file and removes its entry is not flagged for
+            # the entry it just cleaned up.
+            rules = coverage_rules_for_pr(args.pr, rules)
+        else:
+            deleted = []
+        errors, warnings = check_coverage(rules, tracked, deleted, added)
         cov_out = os.environ.get("COVERAGE_ERRORS_OUT")
         if cov_out is not None:
             with open(cov_out, "w") as f:

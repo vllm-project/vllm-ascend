@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 import torch_npu
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.cache import CacheDType
@@ -53,7 +54,6 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
-    record_attention_compute_start,
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
@@ -2343,6 +2343,25 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             (exchange_num_tokens, self.wo_b.output_size), dtype, device
         )
 
+    @staticmethod
+    def _can_bypass_module_call(layer: Any) -> bool:
+        """Return whether calling ``layer.custom_op.apply_into`` directly preserves module semantics."""
+        if not isinstance(layer, nn.Module):
+            return True
+        module = nn.modules.module
+        return not (
+            layer._forward_hooks
+            or layer._forward_pre_hooks
+            or layer._backward_hooks
+            or layer._backward_pre_hooks
+            or module._global_forward_hooks
+            or module._global_forward_pre_hooks
+            or module._global_backward_hooks
+            or module._global_backward_pre_hooks
+            or "forward" in vars(layer)
+            or getattr(layer, "_compiled_call_impl", None) is not None
+        )
+
     def _forward_o_proj(self, o_proj_input: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         num_tokens = o_proj_input.shape[0]
         group_hidden_dim = o_proj_input.shape[1] * o_proj_input.shape[2] // self.n_local_groups
@@ -2411,7 +2430,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         else:
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(num_tokens, -1)
-            output[...] = self.wo_b(o_proj_input)
+            custom_op = getattr(self.wo_b, "custom_op", None)
+            if custom_op is not None and hasattr(custom_op, "apply_into") and self._can_bypass_module_call(self.wo_b):
+                custom_op.apply_into(o_proj_input, output)
+            else:
+                output[...] = self.wo_b(o_proj_input)
         return output
 
     def _prepare_caches_and_query(self, layer_name, hidden_states, kv_cache, attn_metadata, layer_metadata):
@@ -2655,8 +2678,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         else:
             q_quant, q_pertoken_scale = self.cv_wq_a.quantize(hidden_states)
             e_q_quant_done = main_stream.record_event()
+            # Fork from the capturing stream so torch-npu tracks auxiliary
+            # allocations in the graph pool on replay.
+            aux_stream.wait_event(e_q_quant_done)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_q_quant_done)
                 kv_quant, kv_pertoken_scale = self.cv_wkv.quantize(hidden_states)
                 e_kv_quant_done = torch.npu.current_stream().record_event()
 
@@ -2667,8 +2692,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if e_kv_quant_done is not None:
             main_stream.wait_event(e_kv_quant_done)
 
+        aux_stream.wait_event(e_part2_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(e_part2_start)
             kv = self.cv_wkv.matmul(kv_quant, kv_pertoken_scale)
             e_kv_matmul_done = torch.npu.current_stream().record_event()
 
@@ -2697,8 +2722,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         # unaffected as it overlaps with q_b_matmul.
         main_stream.wait_event(e_kv_matmul_done)
 
+        aux_stream.wait_event(e_part3_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(e_part3_start)
             kv = self.kv_norm(kv)
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
@@ -2732,8 +2757,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         tail_overlap_output: CompressorOverlapOutput | None = None
         if tail_overlap_fn is not None:
             e_tail_start = main_stream.record_event()
+            aux_stream.wait_event(e_tail_start)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_tail_start)
                 overlap_result = tail_overlap_fn()
                 e_tail_overlap_done = torch.npu.current_stream().record_event()
             tail_overlap_output = overlap_result, e_tail_overlap_done
@@ -2928,7 +2953,6 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         notify_kv_cache_written(layer_name)
         wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(common_metadata.sas_metadata))
-        record_attention_compute_start()
         kv_plan = self.get_kv_plan()
         attn_op = kv_plan.get_dsa_sparse_attn_op()
         attn_kwargs = kv_plan.get_dsa_sparse_attn_base_kwargs()

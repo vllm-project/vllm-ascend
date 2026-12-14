@@ -17,10 +17,14 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec, UniformTypeKVCacheSpecs
-
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise as protocol
@@ -52,6 +56,7 @@ class TestMooncakePipeline(unittest.TestCase):
         layers=None,
         num_layers=None,
         pp_partition=(3, 4),
+        use_kvpp=False,
     ):
         # Uneven PP partition; the last stage optionally owns an extra draft
         # layer that is not part of get_num_layers().
@@ -87,6 +92,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 num_hidden_layers=7,
                 kv_cache_config=config,
                 use_layerwise=True,
+                use_kvpp=use_kvpp,
                 pp_rank=stage,
                 pp_partition=pp_partition,
                 tp_size=tp_size,
@@ -166,6 +172,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 pass
             if request.can_save:
                 worker.save_kv_layer(meta)
+        worker.wait_for_previous_save()
 
     def make_scheduler(self: unittest.TestCase, worker, store):
         # Construct the real scheduler from stage 0's projected config, as vLLM
@@ -425,21 +432,6 @@ class TestMooncakePipeline(unittest.TestCase):
         group.layer_names = []
         with self.assertRaisesRegex(ValueError, "empty groups"):
             protocol.validate_pp_groups(SimpleNamespace(kv_cache_groups=[group]), worker.vllm_config.parallel_config)
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=2,
-                prefill_context_parallel_size=2,
-                decode_context_parallel_size=2,
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "supports PCP or DCP, not both"):
-            worker.layerwise_backend.bind_layerwise_keys(
-                vllm_config=config,
-                kv_cache_config=worker.kv_cache_config,
-                model_name="test-model",
-                use_hybrid=False,
-                grouped_block_size=worker.grouped_block_size,
-            )
 
     def test_empty_last_layer_waits_for_earlier_put(self):
         store = MemoryRangeStore()

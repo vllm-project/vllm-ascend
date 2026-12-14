@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import _MAX_TEMP, SamplingParams
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
@@ -37,6 +37,8 @@ from vllm_ascend._310p.worker.v2.sample.random_sample import random_sample
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
 _SAMPLING_EPS = 1e-5
+_ALL_LOGPROBS = -1
+_NO_LOGPROBS = -2
 
 
 class Ascend310PSampler:
@@ -53,6 +55,7 @@ class Ascend310PSampler:
         device: torch.device | str | None = None,
         vocab_size: int | None = None,
         req_states: Any | None = None,
+        draft_temperature_scale: float | None = None,
     ) -> None:
         register_sampling_kernel_overrides()
         # Keep attribute for upstream post_update compatibility (no persistent bins).
@@ -104,6 +107,12 @@ class Ascend310PSampler:
             presence_penalty=SimpleNamespace(gpu=presence_gpu),
             vocab_size=self.vocab_size,
         )
+        self.draft_temperature_scale = 1.0 if draft_temperature_scale is None else draft_temperature_scale
+        self.draft_temperature_cpu = self.temperature_cpu
+        self.sampling_states.draft_temperature = self.sampling_states.temperature
+        if self.draft_temperature_scale != 1.0:
+            self.draft_temperature_cpu = torch.zeros_like(self.temperature_cpu)
+            self.sampling_states.draft_temperature = SimpleNamespace(gpu=torch.zeros_like(temperature_gpu))
         self._temperature_np = np.zeros(max_num_reqs, dtype=np.float32)
         self._top_k_np = np.full(max_num_reqs, fill_value=max(self.vocab_size, 1), dtype=np.int32)
         self._top_p_np = np.ones(max_num_reqs, dtype=np.float32)
@@ -119,7 +128,7 @@ class Ascend310PSampler:
         self._logit_bias: dict[int, dict[int, float]] = {}
         self._use_bad_words = np.zeros(max_num_reqs, dtype=bool)
         self._bad_words_token_ids: dict[int, list[list[int]]] = {}
-        self._num_logprobs = np.full(max_num_reqs, fill_value=-1, dtype=np.int32)
+        self._num_logprobs = np.full(max_num_reqs, fill_value=_NO_LOGPROBS, dtype=np.int32)
         self._seeds_set = np.zeros(max_num_reqs, dtype=bool)
         # Source generators keyed by req_idx (request-owned device RNG).
         self._source_generators: dict[int, torch.Generator] = {}
@@ -165,6 +174,12 @@ class Ascend310PSampler:
         self._top_p_np[req_idx] = top_p
         self._top_k_np[req_idx] = top_k
         self.temperature_cpu[req_idx] = temperature
+        if self.draft_temperature_cpu is not self.temperature_cpu:
+            self.draft_temperature_cpu[req_idx] = (
+                max(temperature * self.draft_temperature_scale, _MAX_TEMP)
+                if temperature != 0.0 and self.draft_temperature_scale != 0.0
+                else 0.0
+            )
         self.top_p_cpu[req_idx] = top_p
         self.top_k_cpu[req_idx] = top_k
         self._stage_postprocess_params(req_idx, sampling_params)
@@ -194,7 +209,7 @@ class Ascend310PSampler:
             self._use_bad_words[req_idx] = False
 
         logprobs = sampling_params.logprobs
-        self._num_logprobs[req_idx] = -1 if logprobs is None else int(logprobs)
+        self._num_logprobs[req_idx] = _NO_LOGPROBS if logprobs is None else int(logprobs)
 
         seed = getattr(sampling_params, "seed", None)
         self._seeds_set[req_idx] = seed is not None
@@ -228,6 +243,8 @@ class Ascend310PSampler:
         # MTP proposer is first device consumer. Bulk H2D copies replace
         # per-request scalar assignments.
         self.sampling_states.temperature.gpu.copy_(self.temperature_cpu, non_blocking=True)
+        if self.draft_temperature_cpu is not self.temperature_cpu:
+            self.sampling_states.draft_temperature.gpu.copy_(self.draft_temperature_cpu, non_blocking=True)
         self.sampling_states.seeds.gpu.copy_(self.seeds_cpu, non_blocking=True)
         self.sampling_states.top_k.gpu.copy_(self.top_k_cpu, non_blocking=True)
         self.sampling_states.top_p.gpu.copy_(self.top_p_cpu, non_blocking=True)
@@ -266,10 +283,10 @@ class Ascend310PSampler:
 
     def _batch_max_num_logprobs(self, idx_mapping_np: np.ndarray) -> int | None:
         vals = self._num_logprobs[idx_mapping_np]
-        active = vals[vals >= 0]
-        if active.size == 0:
-            return None
-        return int(active.max())
+        if np.any(vals == _ALL_LOGPROBS):
+            return self.vocab_size
+        max_num_logprobs = int(vals.max(initial=_NO_LOGPROBS))
+        return None if max_num_logprobs == _NO_LOGPROBS else max_num_logprobs
 
     def _apply_penalties(
         self,

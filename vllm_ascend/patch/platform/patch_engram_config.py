@@ -17,6 +17,8 @@
 """Allow Engram host table sharing across PCP replicas."""
 
 import importlib.util
+from dataclasses import replace
+from functools import wraps
 
 # Older vLLM builds have no Engram config to patch.
 if importlib.util.find_spec("vllm.config.engram") is not None:
@@ -37,3 +39,29 @@ if importlib.util.find_spec("vllm.config.engram") is not None:
             raise ValueError("Engram embedding_across_dp is not supported with elastic EP yet.")
 
     EngramConfig.verify_parallel_config = verify_parallel_config
+
+    from vllm.config import VllmConfig
+
+    from vllm_ascend.ascend_config import has_deepseek_v41_engram, normalize_engram_config
+
+    _resolve_engram_config = VllmConfig._resolve_and_verify_engram_config
+
+    @wraps(_resolve_engram_config)
+    def resolve_engram_config(self):
+        normalize_engram_config(self)
+        # Upstream only counts DP peers when it resolves an omitted sharing option.
+        parallel = self.parallel_config
+        if (
+            parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size > 1
+            and has_deepseek_v41_engram(self)
+        ):
+            engram = self.engram_config
+            if engram is None:
+                self.engram_config = EngramConfig(dp_shared_memory=True)
+            elif engram.cpu_offload and engram.dp_shared_memory is None:
+                self.engram_config = replace(engram, dp_shared_memory=True)
+        return _resolve_engram_config(self)
+
+    # Remove this adapter once upstream handles unified input and PCP sharing defaults.
+    VllmConfig._resolve_and_verify_engram_config = resolve_engram_config

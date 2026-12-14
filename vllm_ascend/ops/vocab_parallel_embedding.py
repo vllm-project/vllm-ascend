@@ -254,11 +254,6 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        # Mirror the upstream attribute surface: online-quantized lm_head
-        # copies derive their own head from these source attributes.
-        self.prefix = prefix
-        # Keep a preselected method (e.g. an online-quantized lm_head copy)
-        # instead of overriding it with the generic config-based dispatch.
         if quant_method is None and quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
@@ -290,13 +285,12 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         self.num_added_embeddings_per_partition = (
             self.shard_indices.added_vocab_end_index - self.shard_indices.added_vocab_start_index
         )
-        # Mirror the upstream linear-metadata surface: online-quantized
-        # lm_head copies read these from the layer after construction.
+
         self.input_size = self.input_size_per_partition = self.embedding_dim
         self.output_size = self.num_embeddings_padded
         self.output_size_per_partition = self.num_embeddings_per_partition
-        self.output_partition_sizes = [self.output_size_per_partition]
-
+        self.output_partition_sizes = [self.num_embeddings_per_partition]
+        self.prefix = prefix
         self.quant_method.create_weights(
             self,
             self.embedding_dim,
@@ -600,6 +594,11 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
+        projection_hook = getattr(lm_head, "projection_hook", None)
+        if projection_hook is not None and lm_head.tp_size == 1 and embedding_bias is None:
+            logits = projection_hook(lm_head, hidden_states, self.head_dtype)
+            if logits is not None:
+                return logits
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
     def _get_logits(

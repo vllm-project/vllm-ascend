@@ -77,6 +77,11 @@ _MXFP_C8_UNUSED_FA_SUFFIXES = (
     ".fa_k.offset",
 )
 _HIF8_C8_LAYER_QUANT_TYPE = "QK_HIF8_PER_TENSOR"
+# QFA INT8-GQA KV cache: per-layer quant_type in the ModelSlim description
+# (Q dynamic per-token, K dynamic per-token, V static per-head). The dtype
+# is the generic "int8"; the scheme is weight-driven.
+_QFA_INT8_LAYER_QUANT_TYPE = "QK_INT8_DYNAMIC_V_INT8"
+_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX = ".self_attn.quant_type"
 
 
 def _map_modelslim_moe_weight_name(weight_name: str) -> str:
@@ -325,7 +330,7 @@ QUANT_MODEL_SUBSTR_MAPPINGS = {
 
 
 def _is_missing_v_shard(shard_key: str, quant_description: dict[str, Any]) -> bool:
-    """Return whether the missing shard is Gemma4's replicated v_proj.
+    """Check whether a K=V layer has the Q and K entries needed to omit V.
 
     k_eq_v layers do not have a dedicated v_proj entry because v_proj is
     replicated from k_proj at load time. Keep q_proj/k_proj mandatory so other
@@ -334,7 +339,10 @@ def _is_missing_v_shard(shard_key: str, quant_description: dict[str, Any]) -> bo
     if not shard_key.endswith(".v_proj.weight"):
         return False
     shard_prefix = shard_key[: -len("v_proj.weight")]
-    return f"{shard_prefix}q_proj.weight" in quant_description and f"{shard_prefix}k_proj.weight" in quant_description
+    return all(
+        _find_quant_description_key(quant_description, f"{shard_prefix}{projection}") is not None
+        for projection in ("q_proj", "k_proj")
+    )
 
 
 def _find_quant_description_key(quant_description: dict[str, Any], prefix: str) -> str | None:
@@ -386,6 +394,8 @@ def get_quant_type_for_layer(
     prefix: str,
     packed_modules_mapping: dict[str, Any] | None = None,
     prefix_mapper: Callable[[str], str] | None = None,
+    *,
+    allow_missing_v: bool = False,
 ) -> str | None:
     """Determine the quantization type for a layer.
 
@@ -394,6 +404,7 @@ def get_quant_type_for_layer(
         prefix: The layer prefix.
         packed_modules_mapping: Mapping for packed/fused modules.
         prefix_mapper: Map expanded module names to quantization description keys.
+        allow_missing_v: Whether the layer reuses K as V and can omit v_proj.
 
     Returns:
         The quantization type string (e.g., "W8A8_DYNAMIC").
@@ -415,7 +426,7 @@ def get_quant_type_for_layer(
             shard_prefixes = [prefix_mapper(shard_prefix) for shard_prefix in shard_prefixes]
         shard_keys = [_find_quant_description_key(quant_description, shard_prefix) for shard_prefix in shard_prefixes]
         missing_v_shards = [
-            key is None and _is_missing_v_shard(shard_prefix + ".weight", quant_description)
+            allow_missing_v and key is None and _is_missing_v_shard(shard_prefix + ".weight", quant_description)
             for key, shard_prefix in zip(shard_keys, shard_prefixes)
         ]
         normal_keys = [key for key in shard_keys if key is not None]
@@ -512,6 +523,11 @@ class AscendModelSlimConfig(QuantizationConfig):
     indexer_quant_layers: list[int]
     enable_c8_quant: bool
     c8_quant_layers: list[int]
+    # Backing fields of the quant_description property (the derived QFA flag
+    # is recomputed on every assignment so the hot read stays a scan-free
+    # attribute lookup).
+    _quant_description: dict[str, Any]
+    _qfa_int8_quant: bool
 
     def __init__(self, quant_config: dict[str, Any] | None = None):
         super().__init__()
@@ -524,6 +540,27 @@ class AscendModelSlimConfig(QuantizationConfig):
         self.hf_to_vllm_mapper: WeightsMapper | None = None
         self._mapper_applied = False
         self._add_kvcache_quant_metadata()
+
+    @property
+    def quant_description(self) -> dict[str, Any]:
+        return self._quant_description
+
+    @quant_description.setter
+    def quant_description(self, value: dict[str, Any]) -> None:
+        self._quant_description = value
+        self._qfa_int8_quant = self._scan_qfa_int8_quant(value)
+
+    @staticmethod
+    def _scan_qfa_int8_quant(description: dict[str, Any]) -> bool:
+        return any(
+            key.endswith(_QFA_INT8_LAYER_QUANT_TYPE_SUFFIX) and value == _QFA_INT8_LAYER_QUANT_TYPE
+            for key, value in description.items()
+        )
+
+    def _update_quant_description(self, extra: dict[str, Any]) -> None:
+        """In-place extend that keeps the derived QFA flag in sync."""
+        self._quant_description.update(extra)
+        self._qfa_int8_quant = self._scan_qfa_int8_quant(self._quant_description)
 
     def __repr__(self) -> str:
         return "AscendModelSlimConfig:\n" + super().__repr__()
@@ -618,6 +655,17 @@ class AscendModelSlimConfig(QuantizationConfig):
                 self.quant_description.get("fa_quant_type", ""),
             )
             self.enable_fa_quant = False
+        if self.enable_qfa_int8_quant and self.enable_fa_quant:
+            # Same conflict as the MXFP8 case above: a ModelSlim fa3
+            # checkpoint declares fa_quant_type (FAKQuant legacy), which
+            # installs the fa_* -> MLA submodule regex renames that this
+            # dense GQA model has no consumer for. QFA INT8 owns fa_v.scale
+            # through the suffix map; stand FAKQuant down.
+            logger.warning_once(
+                "[quantization] fa_quant_type=%s is declared alongside the INT8-GQA KV cache; ignoring FAKQuant.",
+                self.quant_description.get("fa_quant_type", ""),
+            )
+            self.enable_fa_quant = False
         if self.enable_c8_quant:
             suffix_map.update(
                 {
@@ -635,6 +683,12 @@ class AscendModelSlimConfig(QuantizationConfig):
             # The remaining FAKQuant legacy tensors have no MXFP8 consumer.
             suffix_map[".fa_v.offset"] = None
             suffix_map.update(dict.fromkeys(_MXFP_C8_UNUSED_FA_SUFFIXES, None))
+        if self.enable_qfa_int8_quant:
+            # QFA INT8 keeps K dynamic (per-token descale inside the packet
+            # cache) but V uses the static per-head FP32 scale (fa_v.scale,
+            # the calibration channel; reuses FAKQuant's key name).
+            suffix_map[".fa_v.scale"] = ".attn.v_cache_scale"
+            suffix_map[".fa_v.offset"] = None
         if self.hif8_quant_layers:
             # The HIF8 recipe's symmetric per-tensor fa scales only have a
             # consumer (the HIF8 scheme) when hif8 is the selected cache
@@ -879,11 +933,26 @@ class AscendModelSlimConfig(QuantizationConfig):
                     **packed_modules_mapping,
                     "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa", "g_proj"],
                 }
+            allow_missing_v = False
+            if model_type in ("gemma4", "gemma4_text") and (
+                match := re.search(r"(?:^|\.)layers\.(\d+)\.self_attn\.qkv_proj$", runtime_prefix)
+            ):
+                # Resolve this from the text config because the packed linear
+                # layer queries its quant method during construction.
+                text_config = vllm_config.model_config.hf_text_config
+                layer_idx = int(match[1])
+                layer_types = getattr(text_config, "layer_types", ())
+                allow_missing_v = (
+                    getattr(text_config, "attention_k_eq_v", False)
+                    and layer_idx < len(layer_types)
+                    and layer_types[layer_idx] == "full_attention"
+                )
             quant_type = get_quant_type_for_layer(
                 self.quant_description,
                 runtime_prefix,
                 packed_modules_mapping,
                 prefix_mapper=lambda name: self.quant_prefix_mapper(model_type, name),
+                allow_missing_v=allow_missing_v,
             )
 
         if isinstance(layer, LinearBase):
@@ -927,6 +996,12 @@ class AscendModelSlimConfig(QuantizationConfig):
                 from ..methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
                 scheme = AscendC8MXFPKVCacheAttentionMethod(self.quant_description, prefix)
+            elif self.enable_qfa_int8_quant and self._is_full_attention_layer(layer):
+                # QFA INT8 KV cache: no recipe gate (the mxfp8 precedent);
+                # the checkpoint's fa_v.scale (per-head FP32) maps onto
+                # layer.v_cache_scale, or stays ones without those keys
+                # (uncalibrated fallback).
+                scheme = create_scheme_for_layer(_QFA_INT8_LAYER_QUANT_TYPE, prefix, "attention")
             elif self.is_hif8_quant_layer(runtime_prefix):
                 scheme = create_scheme_for_layer(_HIF8_C8_LAYER_QUANT_TYPE, prefix, "attention")
             else:
@@ -1022,6 +1097,23 @@ class AscendModelSlimConfig(QuantizationConfig):
         if vllm_config is None:
             return False
         return vllm_config.cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+    @property
+    def enable_qfa_int8_quant(self) -> bool:
+        """QFA INT8-GQA KV cache: weight-driven scheme detection.
+
+        True when the checkpoint's quant_model_description.json declares
+        QK_INT8_DYNAMIC_V_INT8 on attention layers. The dtype check
+        (``--kv-cache-dtype int8``) is the caller's responsibility -- this
+        property intentionally has no global-config dependency so it works
+        in any execution context (planning, worker, tests).
+
+        Computed once when quant_description is assigned (and refreshed on
+        every in-place extension) so hot-path readers -- the per-step
+        ``get_impl_cls`` resolution during graph replay -- pay an attribute
+        lookup instead of a full description scan.
+        """
+        return self._qfa_int8_quant
 
     @property
     def _has_mxfp_c8_recipe(self) -> bool:
@@ -1184,7 +1276,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if not name.startswith("model"):
                     new_name = f"model.{name}"
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
             extra_quant_dict = {}
             for name in self.quant_description:
@@ -1192,7 +1284,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if "attn" in name and "self_attn" not in name:
                     new_name = name.replace(".attn.", ".self_attn.")
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
             extra_quant_dict = {}
             for name in self.quant_description:
@@ -1200,7 +1292,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if "ffn" in name:
                     new_name = name.replace("ffn", "mlp")
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
             extra_quant_dict = {}
             for name in self.quant_description:
@@ -1217,7 +1309,7 @@ class AscendModelSlimConfig(QuantizationConfig):
                 if "embed" in name and "embed_tokens" not in name:
                     new_name = name.replace("embed", "embed_tokens")
                 extra_quant_dict[new_name] = self.quant_description[name]
-            self.quant_description.update(extra_quant_dict)
+            self._update_quant_description(extra_quant_dict)
 
         extra_quant_dict = {}
         for k in self.quant_description:
@@ -1242,7 +1334,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             if "weight_packed" in k:
                 new_k = k.replace("weight_packed", "weight")
                 extra_quant_dict[new_k] = self.quant_description[k]
-        self.quant_description.update(extra_quant_dict)
+        self._update_quant_description(extra_quant_dict)
 
     def _add_kvcache_quant_metadata(self):
         fa_quant_type = self.quant_description.get("fa_quant_type", "")

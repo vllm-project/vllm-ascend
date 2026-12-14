@@ -75,7 +75,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$BUILD_INFO_WORK/build-info-images"
-          for bundle in "$BUILD_INFO_WORK"/previous-build-info-bundles/build-info-run-*/reports; do
+          bundles="$BUILD_INFO_WORK/previous-build-info-bundles"
+          # download-artifact extracts a single matching bundle directly into its destination.
+          for bundle in "$bundles/reports" "$bundles"/build-info-run-*/reports; do
             [ -d "$bundle" ] || continue
             cp -R "$bundle/." "$BUILD_INFO_WORK/build-info-images/"
           done
@@ -84,7 +86,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$BUILD_INFO_WORK/build-info-sources"
-          for bundle in "$BUILD_INFO_WORK"/previous-build-info-bundles/build-info-run-*/sources; do
+          bundles="$BUILD_INFO_WORK/previous-build-info-bundles"
+          # download-artifact extracts a single matching bundle directly into its destination.
+          for bundle in "$bundles/sources" "$bundles"/build-info-run-*/sources; do
             [ -d "$bundle" ] || continue
             cp -R "$bundle/." "$BUILD_INFO_WORK/build-info-sources/"
           done
