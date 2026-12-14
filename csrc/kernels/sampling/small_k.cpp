@@ -166,27 +166,31 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
     int groupCount = size / unit;
     uint64_t mask = ~uint64_t(0);
     if (base != 0) {
-      // CompareScalar requires a full 256-byte vector. The short tail
-      // uses 40 of 64 lanes; the rest still hold previous packet data
-      // and are never visited by the bounded group loop below.
+      // CompareScalar needs 64 lanes. Clear stale bits before searching
+      // the final partial tile (40 valid lanes, two per group).
       CompareScalar(b.ReinterpretCast<uint8_t>(), peaks[second ? 64 : 0], threshold, CMPMODE::GE, 64);
       SetFlag<HardEvent::V_S>(ready);
       WaitFlag<HardEvent::V_S>(ready);
       mask = b.ReinterpretCast<uint64_t>().GetValue(0);
+      if (size < tile) mask &= (uint64_t(1) << (2 * groupCount)) - 1;
     }
     // Pack sorted runs, not input scores. Source indices stay global.
     auto ids = b.ReinterpretCast<int32_t>();
     Adds(ids, localIds, int32_t(base), size);
     PipeBarrier<PIPE_V>();
     int packed = 0;
-    for (int j = 0; j < groupCount;) {
-      int start = j++;
-      if (!(mask & (uint64_t(3) << (2 * start)))) continue;
+    // BitWalk: the least set bit identifies the first active 128-score
+    // group. Coalesce consecutive groups and discard the consumed prefix.
+    while (mask) {
+      int start = GetSFFValue<1>(mask) >> 1;
+      int j = start + 1;
       while (j < groupCount && (mask & (uint64_t(3) << (2 * j)))) ++j;
       int offset = start * unit;
       int count = (j - start) * unit;
       Sort32(a[2 * packed], scores[offset], ids.ReinterpretCast<uint32_t>()[offset], count / 32);
       packed += count;
+      if (j == groupCount) break;  // Avoid shifting by 64 on a full tile.
+      mask &= ~uint64_t(0) << (2 * j);
     }
     size = packed;
     if (release) in.FreeTensor(pair);
