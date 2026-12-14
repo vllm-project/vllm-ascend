@@ -13,8 +13,10 @@ entries:
   - category: bugfix
     text: Hybrid PD decode checks the cached token count of each full-attention group before reusing a prefix, including partially cached blocks.
   - category: bugfix
+    text: Balance scheduling now preserves partially cached KV blocks when resuming requests and avoids conflicting writes when the remote cache holds a longer prefix.
+  - category: bugfix
     text: DFlash2 keeps placeholder tokens and candidates from a larger target vocabulary within the draft codebook bounds.
   - category: bugfix
     text: Kimi models using YaRN now apply the configured attention scale in the A3 MLA adapter.
   - category: bugfix
-    text: Kimi speculative decoding on A3 now reads the committed recurrent state when a verification step shrinks near the context limit.
+    text: Kimi speculative decoding on A3 now reads the committed recurrent state for each request when verification lengths differ within a batch or shrink near the context limit.

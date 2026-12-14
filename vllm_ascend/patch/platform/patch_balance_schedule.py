@@ -77,7 +77,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import init_ascend_config
-from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
+from vllm_ascend.core.scheduler_output import get_prefix_cache_hit, make_cached_request_data, take_step_cache_operations
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -153,8 +153,7 @@ class BalanceScheduler(Scheduler):
         # A suffix transfer can restore Mamba state but cannot fill a hole in
         # another attention prefix. Block counts lose the partial tail length.
         limit = request.get_max_cache_hit_length(max_cache_hit_length)
-        args = () if vllm_version_is("0.34.0") else (request.num_tokens,)
-        blocks, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, limit, *args)
+        blocks, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, limit, request.num_tokens)
         local = hits[coordinator.full_attention_group_id]
         if max(hits) > local or any(hits[gid] < local for gid in other_groups):
             return (*cache.get_computed_blocks(request, limit), False)
@@ -562,40 +561,17 @@ class BalanceScheduler(Scheduler):
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
-                    max_cache_hit_length = None
-                    if not vllm_version_is("0.35.0") and self.prefill_chunk_alignment > 1:
-                        # A one-token tail would run on the decode kernel.
-                        max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
+                    hit = get_prefix_cache_hit(self, request)
+                    if hit is None:
+                        _skip_request(request_queue)
+                        continue
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
-                        request.shared_prefix_boundary,
-                        hit_diverged,
-                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
-
-                    # Get externally-cached tokens if using a KVConnector.
+                        num_external_computed_tokens,
+                        load_kv_async,
+                    ) = hit
                     if self.connector is not None:
-                        ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
-                            request, num_new_local_computed_tokens
-                        )
-
-                        if ext_tokens is None:
-                            # The request cannot be scheduled because
-                            # the KVConnector couldn't determine
-                            # the number of matched tokens.
-                            _skip_request(request_queue)
-                            continue
-
-                        num_external_computed_tokens = ext_tokens
-                        if hit_diverged and not ext_tokens:
-                            # Without a transfer there is no remote state to
-                            # back the divergent local attention prefix.
-                            (
-                                new_computed_blocks,
-                                num_new_local_computed_tokens,
-                                request.shared_prefix_boundary,
-                            ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
-
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
 
@@ -769,6 +745,14 @@ class BalanceScheduler(Scheduler):
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
 
+                skip_zeroing_group_ids: tuple[int, ...] = ()
+                if load_kv_async and self.connector is not None:
+                    if vllm_version_is("0.35.0"):
+                        skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids(request)
+                    else:
+                        skip_zeroing_group_ids = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                            request, num_computed_tokens
+                        )
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
@@ -777,11 +761,7 @@ class BalanceScheduler(Scheduler):
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
-                        if load_kv_async and self.connector is not None and not vllm_version_is("0.35.0")
-                        else ()
-                    ),
+                    skip_zeroing_group_ids=skip_zeroing_group_ids,
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,

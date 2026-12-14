@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""vLLM release/main output construction shared by copied schedulers."""
+"""Prefix lookup and output construction shared by copied schedulers."""
 
 from __future__ import annotations
 
@@ -10,7 +10,43 @@ from vllm.v1.core.sched.output import CachedRequestData, IterationDetails
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import Request
+
+
+def get_prefix_cache_hit(scheduler: Scheduler, request: Request) -> tuple[KVCacheBlocks, int, int, bool] | None:
+    """Return blocks, local tokens, external tokens and async load mode, or defer a pending lookup."""
+    max_cache_hit_length = None
+    if not vllm_version_is("0.35.0") and scheduler.prefill_chunk_alignment > 1:
+        # A one-token tail would run on the decode kernel.
+        max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
+    blocks, local, request.shared_prefix_boundary, hit_diverged = scheduler._get_local_prefix_cache_hit(
+        request, max_cache_hit_length
+    )
+    connector = scheduler.connector
+    if connector is None:
+        return blocks, local, 0, False
+
+    # The connector loads whole pages. Only a strictly longer remote hit
+    # replaces the local tail, so the load and CoW never share a destination.
+    tail = local % scheduler.block_size
+    aligned = local - tail
+    external, load_async = connector.get_num_new_matched_tokens(request, aligned)
+    if external is None:
+        return None
+    if tail and external > tail:
+        blocks = scheduler.kv_cache_manager.truncate_computed_blocks(blocks, aligned)
+        local = aligned
+    elif tail:
+        external, load_async = 0, False
+
+    if hit_diverged and not external:
+        # Without a transfer the deeper attention prefix lacks its Mamba state.
+        blocks, local, request.shared_prefix_boundary = scheduler.kv_cache_manager.get_computed_blocks(
+            request, max_cache_hit_length
+        )
+    return blocks, local, external, load_async
 
 
 def make_cached_request_data(
