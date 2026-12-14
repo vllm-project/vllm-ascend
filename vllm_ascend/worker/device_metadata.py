@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -42,8 +42,15 @@ def _device_metadata_submission_scope() -> Iterator[None]:
 
 class DeviceMetadataStage(IntEnum):
     COMPRESSOR = 0
-    ATTENTION = 1
-    INDEXER = 2
+    PREPARE = 1
+    ATTENTION = 2
+    INDEXER = 3
+
+
+class DeviceMetadataPriority(IntEnum):
+    FIRST_CONSUMER_METADATA = 0
+    FIRST_CONSUMER_SLOT = 1
+    DEFAULT = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +58,7 @@ class DeviceMetadataTask:
     stage: DeviceMetadataStage
     run: Callable[[], None]
     group_id: int
+    priority: DeviceMetadataPriority = DeviceMetadataPriority.DEFAULT
 
 
 @runtime_checkable
@@ -88,6 +96,23 @@ class DeviceMetadataExecutor:
     def uses_external_events(self) -> bool:
         return self._batch_descriptor is not None
 
+    def _task_sort_key(self, task: DeviceMetadataTask) -> tuple[int, int, int]:
+        if (
+            task.priority == DeviceMetadataPriority.FIRST_CONSUMER_METADATA
+            and task.stage == DeviceMetadataStage.ATTENTION
+        ):
+            bucket = int(DeviceMetadataPriority.FIRST_CONSUMER_METADATA)
+        elif task.priority == DeviceMetadataPriority.FIRST_CONSUMER_SLOT and task.stage == DeviceMetadataStage.PREPARE:
+            bucket = int(DeviceMetadataPriority.FIRST_CONSUMER_SLOT)
+        else:
+            bucket = int(DeviceMetadataPriority.DEFAULT)
+        attention_order = (
+            self._attention_order.get(task.group_id, len(self._attention_order))
+            if task.stage == DeviceMetadataStage.ATTENTION
+            else 0
+        )
+        return bucket, int(task.stage), attention_order
+
     def submit(
         self,
         tasks: Iterable[DeviceMetadataTask],
@@ -97,15 +122,7 @@ class DeviceMetadataExecutor:
             raise ValueError("Graph-side producers must not use graph-external events")
         if self._submission_in_flight:
             raise RuntimeError("The previous device metadata submission has not been released")
-        ordered_tasks = sorted(
-            tasks,
-            key=lambda task: (
-                task.stage,
-                self._attention_order.get(task.group_id, len(self._attention_order))
-                if task.stage == DeviceMetadataStage.ATTENTION
-                else 0,
-            ),
-        )
+        ordered_tasks = sorted(tasks, key=self._task_sort_key)
         if not ordered_tasks:
             raise ValueError("At least one device metadata task is required")
         # Graph waits bind to event keys, independently of producer order.
@@ -132,17 +149,13 @@ class DeviceMetadataExecutor:
             if self._has_reuse_fence and not self.capture_producers:
                 self.stream.wait_event(self._buffer_reusable)
 
-            task_index = 0
-            for stage in DeviceMetadataStage:
-                while task_index < len(ordered_tasks) and ordered_tasks[task_index].stage == stage:
-                    task = ordered_tasks[task_index]
-                    task.run()
-                    frontier = (stage, task.group_id)
-                    if batch_descriptor is None:
-                        self._stage_ready[frontier].record(self.stream)
-                    else:
-                        self._external_stage_ready[(batch_descriptor, *frontier)].record(self.stream)
-                    task_index += 1
+            for task in ordered_tasks:
+                task.run()
+                frontier = (task.stage, task.group_id)
+                if batch_descriptor is None:
+                    self._stage_ready[frontier].record(self.stream)
+                else:
+                    self._external_stage_ready[(batch_descriptor, *frontier)].record(self.stream)
 
     def wait(self, stage: DeviceMetadataStage, group_id: int) -> None:
         if not self._submission_in_flight:
@@ -195,6 +208,14 @@ def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
         executor.wait(stage, group_id)
 
 
+def _is_target_group(layer_names: frozenset[str], draft_names: frozenset[str]) -> bool:
+    if layer_names & draft_names:
+        if not layer_names <= draft_names:
+            raise ValueError(f"Mixed target/draft attention group requires separate ownership: {sorted(layer_names)}")
+        return False
+    return True
+
+
 class TargetDeviceMetadata:
     """Target-owned producer stream, isolated from DSpark's metadata builders.
 
@@ -204,17 +225,22 @@ class TargetDeviceMetadata:
     Every producer is joined before the next async step may reuse its inputs.
     """
 
-    def __init__(self):
+    def __init__(self, *, draft_layer_names: Collection[str] = (), full_graph_only: bool = False) -> None:
         self.executor = DeviceMetadataExecutor(capture_producers=True)
+        self._draft_layer_names = frozenset(draft_layer_names)
+        self.full_graph_only = full_graph_only
         self._tasks: tuple[DeviceMetadataTask, ...] = ()
         self._failed = False
 
     def run_build(self, build_fn, **kwargs):
         full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+        if self.full_graph_only and not full_graph:
+            return build_fn(**kwargs)
         with self.build(kwargs["attn_groups"], full_graph):
             metadata = build_fn(**kwargs)
-            for resource in metadata.values():
-                resource.device_metadata_executor = self.executor
+            for name, resource in metadata.items():
+                if name not in self._draft_layer_names:
+                    resource.device_metadata_executor = self.executor
             return metadata
 
     @contextmanager
@@ -223,15 +249,24 @@ class TargetDeviceMetadata:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
         if self.executor.submission_in_flight or self._tasks:
             raise RuntimeError("Target metadata was not retired before rebuilding inputs")
-        providers = {
-            id(builder): builder
+        target_groups = [
+            group
             for groups in attn_groups
             for group in groups
+            if _is_target_group(frozenset(getattr(group, "layer_names", ())), self._draft_layer_names)
+        ]
+        target_layer_names = frozenset(name for group in target_groups for name in getattr(group, "layer_names", ()))
+        providers = {
+            id(builder): builder
+            for group in target_groups
             for builder in (group.get_metadata_builder(0),)
             if hasattr(builder, "defer_device_metadata")
         }
         with ExitStack() as stack:
             for provider in providers.values():
+                bind_target_layers = getattr(provider, "bind_target_layers", None)
+                if callable(bind_target_layers):
+                    stack.enter_context(bind_target_layers(target_layer_names))
                 stack.enter_context(provider.defer_device_metadata(in_graph=full_graph))
             try:
                 yield
