@@ -319,6 +319,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
+        spec = vllm_config.speculative_config
+        self._adaptive_verification = spec is not None and spec.enable_adaptive_verification
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
         self._packed_conv_eligible = False
         fine_tp = getattr(vllm_config, "additional_config", {}).get("finegrained_tp_config", {})
@@ -880,6 +882,30 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         *,
         num_accepted_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # A3 FLA bounds each accepted offset by this request's query length,
+        # even though it selects a slot from the previous verification step.
+        # Fixed-width batches filling every slot need no copy. Adaptive
+        # graphs can replay shorter queries in a full-sized token buffer.
+        if (
+            num_accepted_tokens is not None
+            and (q.shape[1] != state_indices.numel() or self._adaptive_verification)
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            # Convolution used the original offsets. Rebase only recurrence
+            # inputs for active short rows, preserving the output slot table.
+            width = state_indices.shape[1]
+            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            count = num_accepted_tokens
+            col = (count.long() - 1).clamp(0, width - 1)
+            src = state_indices.gather(1, col[:, None]).squeeze(1)
+            dst = state_indices[:, 0]
+            move = (lengths > 0) & (count > lengths) & (count <= width) & (src > 0) & (dst > 0)
+            state_copy = self._ascend_kda_state_copy
+            if state_copy is None:
+                raise RuntimeError("Short KDA verification requires an initialized state copy plan")
+            selected = state_copy.gather(recurrent_state, torch.where(move, src, -1), None)
+            state_copy.scatter(recurrent_state, selected, torch.where(move, dst, -1))
+            num_accepted_tokens = torch.where(move, 1, count)
         return run_recurrent_kda(
             q,
             k,

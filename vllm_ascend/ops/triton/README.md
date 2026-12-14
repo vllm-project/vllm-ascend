@@ -71,6 +71,7 @@ configuration rather than the runner input or sampling interface.
 
 | Module | Functional area |
 | --- | --- |
+| [a3_mla_mask_transpose.py](a3_mla_mask_transpose.py) | Attention ([A3 MLA mask and transpose](docs/a3_mla_mask_transpose.md)) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |

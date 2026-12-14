@@ -8,6 +8,7 @@ Core so that batching does not change which cached page is recycled next.
 """
 
 from types import MethodType
+from typing import Any
 
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
@@ -34,7 +35,7 @@ def _adopt_copies(self, request_id: str, state, host_blocks) -> None:
         (m.req_to_blocks.get(request_id, ()), m.residency_changes.setdefault(request_id, {}))
         for m in self.resident_managers
     ]
-    touched = []
+    touched: list[Any] = []
     for idx, host in enumerate(host_blocks):
         if host.is_null or host.block_hash is None:
             continue

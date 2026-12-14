@@ -1369,9 +1369,10 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyInKvOptimized(int64_t& mte2
         return;
     }
 
-    int64_t sparseBlockSrcStride =
-        ((keyBNBOffset1 > keyBNBOffset2 ? (keyBNBOffset1 - keyBNBOffset2) : (keyBNBOffset2 - keyBNBOffset1)) -
-         sparseBlockSize_);
+    // Keep the Top-K lane order independent of physical KV page allocation.
+    // A descending pair cannot be represented by a forward strided DMA.
+    const int64_t sparseBlockSrcStride =
+        keyBNBOffset2 - keyBNBOffset1 - static_cast<int64_t>(sparseBlockSize_);
     int64_t keySrcStride = sparseBlockSrcStride * static_cast<int64_t>(combineBytes_);
     if (unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 ||
                  realS2Idx1 + constInfo.sparseBlockSize >= s2IdLimit ||
@@ -1387,10 +1388,7 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyInKvOptimized(int64_t& mte2
         intriParams.srcStride = keySrcStride;
         DataCopyPadExtParams<KV_T> padParams;
 
-        int64_t startGmOffset = keyBNBOffset1 > -1 ? keyBNBOffset1 : keyBNBOffset2;
-        if (keyBNBOffset2 > -1 && keyBNBOffset2 < keyBNBOffset1) {
-            startGmOffset = keyBNBOffset2;
-        }
+        const int64_t startGmOffset = keyBNBOffset1 > -1 ? keyBNBOffset1 : keyBNBOffset2;
 
         // 当前仅支持COMBINE模式
         if (constInfo.quantScaleRepoMode == QUANT_SCALE_REPO_MODE::COMBINE) {
@@ -1815,13 +1813,12 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeWorkspaceKv(
             const int64_t first = offsets.GetValue(r + j);
             const int64_t second = j + 1 < rows ? offsets.GetValue(r + j + 1) : -1;
             DataCopyExtParams gm{1, dims * sizeof(K_ROPE_T), 0, 0, 0};
-            if (first >= 0 && second >= 0 && first != second) {
-                const int64_t lower = first < second ? first : second;
-                const int64_t upper = first < second ? second : first;
+            // Preserve the same Top-K order as the packed INT8 gather.
+            const int64_t stride = (second - first - 1) * dims * static_cast<int64_t>(sizeof(K_ROPE_T));
+            if (first >= 0 && second > first && stride < INT32_MAX) {
                 gm.blockCount = 2;
-                gm.srcStride = (upper - lower - 1) * dims * sizeof(K_ROPE_T);
-                // Match the physical-row order used by the packed INT8 gather.
-                DataCopyPad(src[j * dims], workspaceKvGm_[lower * dims], gm, padding);
+                gm.srcStride = static_cast<uint32_t>(stride);
+                DataCopyPad(src[j * dims], workspaceKvGm_[first * dims], gm, padding);
             } else {
                 if (first >= 0) {
                     DataCopyPad(src[j * dims], workspaceKvGm_[first * dims], gm, padding);
@@ -1969,13 +1966,11 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                     for (; j + 1 < rows; j += 2) {
                         const int64_t first = physicalRows.GetValue(j);
                         const int64_t second = physicalRows.GetValue(j + 1);
-                        const int64_t lower = first < second ? first : second;
-                        const int64_t gap = first > second ? first - second : second - first;
-                        const int64_t stride = (gap - 1) * combineBytes_;
+                        const int64_t stride = (second - first - 1) * static_cast<int64_t>(combineBytes_);
                         LocalTensor<KV_T> dst = kvMergUb_[ubBase + j * combineDimAlign_];
                         if (stride >= 0 && stride < INT32_MAX) {
                             rowPair.srcStride = static_cast<uint32_t>(stride);
-                            DataCopyPad(dst, keyGm_[lower * combineBytes_], rowPair, kvPadding);
+                            DataCopyPad(dst, keyGm_[first * combineBytes_], rowPair, kvPadding);
                         } else {
                             DataCopyPad(dst, keyGm_[first * combineBytes_], singleRow, kvPadding);
                             DataCopyPad(dst[combineDimAlign_], keyGm_[second * combineBytes_], singleRow, kvPadding);
