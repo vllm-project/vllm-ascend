@@ -10,9 +10,7 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 from vllm.v1.worker.gpu.input_batch import set_dummy_context as _set_dummy_context
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
-from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -50,11 +48,13 @@ def set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max
         is_scalar = isinstance(num_kv_blocks, int)
         total_blocks = num_kv_blocks if is_scalar else num_kv_blocks[ring_groups[0]]
         # Ring groups occupy the tail of the pool. Attention reads only IDs below this boundary.
-        available_blocks_for_ring_groups = total_blocks - input_batch.num_reqs * len(ring_groups)
-        if available_blocks_for_ring_groups <= 0:
+        available_blocks_for_non_ring_groups = total_blocks - input_batch.num_reqs * len(ring_groups)
+        if available_blocks_for_non_ring_groups <= 0:
             raise ValueError("Insufficient ring pages for dummy graph requests")
         num_kv_blocks = (
-            available_blocks_for_ring_groups if is_scalar else [available_blocks_for_ring_groups] * len(tables)
+            available_blocks_for_non_ring_groups
+            if is_scalar
+            else [min(limit, available_blocks_for_non_ring_groups) for limit in num_kv_blocks]
         )
     return _set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables)
 
@@ -177,12 +177,6 @@ def initialize_kv_cache(
         dcp_sharded=dcp_sharded,
         sliding_window_reach=sliding_window_reach,
     )
-    if is_deepseek_v41_cache(kv_cache_config.kv_cache_groups):
-        self.block_tables.v41_shared_ring_groups = tuple(
-            gid
-            for gid, group in enumerate(kv_cache_config.kv_cache_groups)
-            if is_circular_kv_cache_spec(get_group_layout(group))
-        )
     if self.pcp_manager is not None:
         self.pcp_manager.set_block_tables(self.block_tables)
     self.ubatch_runner = upstream.maybe_build_ubatch_runner(
