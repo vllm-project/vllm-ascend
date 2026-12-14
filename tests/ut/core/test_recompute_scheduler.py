@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
@@ -258,8 +259,47 @@ def test_preempt_without_computed_kv_still_uses_recompute_fallback():
 
 
 def test_recomputed_output_precedes_regular_output():
+    control = _recomputed_control(None, SamplingParams())
+    assert control.finish_reason == FinishReason.STOP
+    assert control.stop_reason == "recomputed"
+    assert control.kv_transfer_params is None
+
+
+@pytest.mark.parametrize(
+    "params, sampling, reason",
+    [
+        (None, SamplingParams(stop=["recomputed"]), FinishReason.ABORT),
+        ({"allow_recompute": True}, SamplingParams(), FinishReason.STOP),
+        ({"allow_recompute": True}, SamplingParams(stop=["recomputed"]), FinishReason.ABORT),
+        ({"allow_recompute": False}, SamplingParams(), FinishReason.ERROR),
+        ({"allow_recompute": True}, None, FinishReason.ERROR),
+        ({"allow_recompute": True}, SamplingParams(frequency_penalty=1), FinishReason.ERROR),
+        ({"allow_recompute": True}, SamplingParams(presence_penalty=-1), FinishReason.ERROR),
+    ],
+)
+def test_recomputed_output_respects_sampling_and_routing(params, sampling, reason):
+    control = _recomputed_control(params, sampling)
+    assert control.finish_reason == reason
+    assert control.stop_reason == (None if reason == FinishReason.ERROR else "recomputed")
+    expected = {"recompute_max_tokens": 4, "recompute_prompt_token_ids": [120, 65, 66, 240]}
+    assert control.kv_transfer_params == (expected if params and reason != FinishReason.ERROR else None)
+
+
+def _recomputed_control(params, sampling):
     scheduler = RecomputeScheduler.__new__(RecomputeScheduler)
-    scheduler_output = SimpleNamespace(recomputed_reqs=[RecomputeReqInfo("recomputed-request", 0)])
+    scheduler._recomputed_reqs = []
+    request = SimpleNamespace(
+        request_id="recomputed-request",
+        client_index=0,
+        sampling_params=sampling,
+        kv_transfer_params=params,
+        max_tokens=4,
+        num_output_tokens=3,
+        all_token_ids=[120, 65, 66, 240],
+    )
+    scheduler.finish_requests = MagicMock(return_value=[request])
+    scheduler._finish_recomputed_request(request)
+    scheduler_output = SimpleNamespace(recomputed_reqs=scheduler._recomputed_reqs)
     regular_output = EngineCoreOutput(
         request_id="regular-request",
         new_token_ids=[1],
@@ -280,7 +320,7 @@ def test_recomputed_output_precedes_regular_output():
         "recomputed-request",
         "regular-request",
     ]
-    assert outputs[0].outputs[0].stop_reason == "recomputed"
+    return outputs[0].outputs[0]
 
 
 def test_recompute_scheduler_variants_keep_offload_preemption():
