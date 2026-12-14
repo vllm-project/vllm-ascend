@@ -83,7 +83,7 @@ def _make_chunked_verify_jit() -> Any:
         hv = key.hv
         L = key.window
         blocks = key.cube_block_cap
-        norm = key.normalize
+        normalize = key.normalize
         scale = key.scale
         sp_beta = key.sp_beta
         threshold = key.threshold
@@ -125,16 +125,16 @@ def _make_chunked_verify_jit() -> Any:
                 raw_page = T.min(T.max(T.cast(PageIds[row * ids_strides[0]], "int32"), 0), pages - 1)
                 page = T.if_then_else(active_task, raw_page, 0)
                 base = page * (ss_strides[0] // 128) + head * ratio * 128
-                lhs = T.alloc_l1((height, 128), "bfloat16")
-                rhs = T.alloc_l1((16, 128), "bfloat16")
-                small = T.alloc_l0c((16, 16), "float32")
-                large = T.alloc_l0c((16, height), "float32")
-                yub = T.alloc_shared((8, height), "float32")
-                gub = T.alloc_shared((8, 16), "float32")
+                state_l1 = T.alloc_l1((height, 128), "bfloat16")
+                probes_l1 = T.alloc_l1((16, 128), "bfloat16")
+                gram_l0c = T.alloc_l0c((16, 16), "float32")
+                projection_l0c = T.alloc_l0c((16, height), "float32")
+                projection_ub = T.alloc_shared((8, height), "float32")
+                gram_ub = T.alloc_shared((8, 16), "float32")
                 decay_ub = T.alloc_shared((ratio * L,), "float32")
                 beta_ub = T.alloc_shared((ratio * L,), "float32")
-                kn_ub = T.alloc_shared((L,), "float32")
-                qn_ub = T.alloc_shared((L,), "float32")
+                key_inv_norm_ub = T.alloc_shared((L,), "float32")
+                query_inv_norm_ub = T.alloc_shared((L,), "float32")
                 # Captured buffers and tail blocks beyond total_tasks clamp to
                 # read-only page 0 and empty [0, 0) token ranges so cross-core
                 # dual_copy remains uniform while tail blocks write no outputs.
@@ -142,23 +142,25 @@ def _make_chunked_verify_jit() -> Any:
                 end = T.if_then_else(active_task, T.cast(Off[(row + 1) * off_strides[0]], "int64"), T.int64(0))
                 if active_task and begin == row * 4 and row * 4 + 4 <= nt:
                     for copy in T.unroll(2):
-                        T.copy(K[row * 4 : row * 4 + 4, head, 0:128], rhs[copy * 8 : copy * 8 + 4, 0:128])
-                        T.copy(Q[row * 4 : row * 4 + 4, head, 0:128], rhs[copy * 8 + 4 : copy * 8 + 8, 0:128])
+                        T.copy(K[row * 4 : row * 4 + 4, head, 0:128], probes_l1[copy * 8 : copy * 8 + 4, 0:128])
+                        T.copy(Q[row * 4 : row * 4 + 4, head, 0:128], probes_l1[copy * 8 + 4 : copy * 8 + 8, 0:128])
                 elif begin + 4 <= nt:
                     for copy in T.unroll(2):
-                        T.copy(K[begin : begin + 4, head, 0:128], rhs[copy * 8 : copy * 8 + 4, 0:128])
-                        T.copy(Q[begin : begin + 4, head, 0:128], rhs[copy * 8 + 4 : copy * 8 + 8, 0:128])
+                        T.copy(K[begin : begin + 4, head, 0:128], probes_l1[copy * 8 : copy * 8 + 4, 0:128])
+                        T.copy(Q[begin : begin + 4, head, 0:128], probes_l1[copy * 8 + 4 : copy * 8 + 8, 0:128])
                 else:
                     for copy in T.unroll(2):
                         for pos in T.unroll(4):
                             valid_row = T.if_then_else(begin + pos < end, begin + pos, 0)
-                            T.copy(K[valid_row, head, 0:128], rhs[copy * 8 + pos, 0:128])
-                            T.copy(Q[valid_row, head, 0:128], rhs[copy * 8 + 4 + pos, 0:128])
-                T.copy(S[base : base + height, 0:128], lhs)
-                T.gemm(rhs, lhs, large, transpose_B=True, clear_accum=True)
-                T.dual_copy(large, yub)
-                T.gemm(rhs, rhs, small, transpose_B=True, clear_accum=True)
-                T.dual_copy(small, gub)
+                            T.copy(K[valid_row, head, 0:128], probes_l1[copy * 8 + pos, 0:128])
+                            T.copy(Q[valid_row, head, 0:128], probes_l1[copy * 8 + 4 + pos, 0:128])
+                T.copy(S[base : base + height, 0:128], state_l1)
+                # Each AIV gets a copy of the K/Q rows projected onto the initial state.
+                T.gemm(probes_l1, state_l1, projection_l0c, transpose_B=True, clear_accum=True)
+                T.dual_copy(projection_l0c, projection_ub)
+                # Gram entries [j, t] and [j, L + t] give K_j dot K_t and K_j dot Q_t.
+                T.gemm(probes_l1, probes_l1, gram_l0c, transpose_B=True, clear_accum=True)
+                T.dual_copy(gram_l0c, gram_ub)
 
                 with T.SimtVF(threads=256):
                     tid = get_thread_binding(0)
@@ -167,24 +169,24 @@ def _make_chunked_verify_jit() -> Any:
                     # Produce them once in this same VF, then share across all
                     # 64 value rows of a head without another kernel or launch.
                     if tid < ratio * L:
-                        gh = head * ratio + tid // L
+                        gate_head = head * ratio + tid // L
                         pos = tid % L
                         token = begin + pos
                         gate_decay = T.alloc_var("float32", init=1.0)
                         gate_beta = T.alloc_var("float32", init=0.0)
                         if token < end and gate_page > 0 and gate_page < pages:
-                            gx = T.cast(G[token * ga_strides[0] + gh * ga_strides[1]], "float32") + T.cast(
-                                Bias[gh * bias_strides[0]], "float32"
+                            gate_input = T.cast(
+                                G[token * ga_strides[0] + gate_head * ga_strides[1]], "float32"
+                            ) + T.cast(Bias[gate_head * bias_strides[0]], "float32")
+                            scaled_input = gate_input * sp_beta
+                            softplus = T.if_then_else(
+                                scaled_input > threshold,
+                                gate_input,
+                                (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
                             )
-                            gz = gx * sp_beta
-                            gsp = T.if_then_else(
-                                gz > threshold,
-                                gx,
-                                (T.max(gz, 0.0) + T.log1p(T.exp(-T.abs(gz)))) / sp_beta,
-                            )
-                            gate_decay = T.exp(-T.exp(T.cast(A[gh * al_strides[0]], "float32")) * gsp)
+                            gate_decay = T.exp(-T.exp(T.cast(A[gate_head * al_strides[0]], "float32")) * softplus)
                             gate_beta = 1.0 / (
-                                1.0 + T.exp(-T.cast(B[token * gb_strides[0] + gh * gb_strides[1]], "float32"))
+                                1.0 + T.exp(-T.cast(B[token * gb_strides[0] + gate_head * gb_strides[1]], "float32"))
                             )
                         # Exactly one shared-memory write per producer and
                         # buffer; initialize registers rather than writing a
@@ -192,13 +194,13 @@ def _make_chunked_verify_jit() -> Any:
                         decay_ub[tid] = gate_decay
                         beta_ub[tid] = gate_beta
                     if tid < L:
-                        key_norm = T.alloc_var("float32", init=1.0)
-                        query_norm = T.alloc_var("float32", init=1.0)
+                        key_inv_norm = T.alloc_var("float32", init=1.0)
+                        query_inv_norm = T.alloc_var("float32", init=1.0)
                         if begin + tid < end and gate_page > 0 and gate_page < pages:
-                            key_norm = T.rsqrt(gub[tid, tid] + 1e-6) if norm else 1.0
-                            query_norm = T.rsqrt(gub[L + tid, L + tid] + 1e-6) if norm else 1.0
-                        kn_ub[tid] = key_norm
-                        qn_ub[tid] = query_norm
+                            key_inv_norm = T.rsqrt(gram_ub[tid, tid] + 1e-6) if normalize else 1.0
+                            query_inv_norm = T.rsqrt(gram_ub[L + tid, L + tid] + 1e-6) if normalize else 1.0
+                        key_inv_norm_ub[tid] = key_inv_norm
+                        query_inv_norm_ub[tid] = query_inv_norm
                     # All threads, including padded value lanes, participate.
                     T.evaluate(T.tvm_storage_sync("shared"))
                     if tid < ratio * 64:
@@ -207,40 +209,42 @@ def _make_chunked_verify_jit() -> Any:
                         begin = T.if_then_else(active_task, T.cast(Off[row * off_strides[0]], "int64"), T.int64(0))
                         end = T.if_then_else(active_task, T.cast(Off[(row + 1) * off_strides[0]], "int64"), T.int64(0))
                         page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
-                        weights = T.alloc_local((L,), "float32")
+                        update_weights = T.alloc_local((L,), "float32")
                         for z0 in T.unroll(L):
-                            weights[z0] = 0.0
-                        kn = T.alloc_local((L,), "float32")
-                        initial = T.alloc_var("float32", init=1.0)
+                            update_weights[z0] = 0.0
+                        key_inv_norms = T.alloc_local((L,), "float32")
+                        cumulative_decay = T.alloc_var("float32", init=1.0)
                         for t in T.unroll(L):
                             if begin + t < end:
                                 token = begin + t
                                 if page > 0 and page < pages:
-                                    d = decay_ub[(h % ratio) * L + t]
+                                    decay = decay_ub[(h % ratio) * L + t]
                                     beta = beta_ub[(h % ratio) * L + t]
-                                    initial = initial * d
-                                    kn[t] = kn_ub[t]
-                                    qn = qn_ub[t]
+                                    cumulative_decay = cumulative_decay * decay
+                                    key_inv_norms[t] = key_inv_norm_ub[t]
+                                    step_query_inv_norm = query_inv_norm_ub[t]
                                     prediction = T.alloc_var(
                                         "float32",
-                                        init=initial * yub[t, (h % ratio) * 128 + v],
+                                        init=cumulative_decay * projection_ub[t, (h % ratio) * 128 + v],
                                     )
                                     output = T.alloc_var(
                                         "float32",
-                                        init=initial * yub[L + t, (h % ratio) * 128 + v],
+                                        init=cumulative_decay * projection_ub[L + t, (h % ratio) * 128 + v],
                                     )
                                     for j in T.unroll(t):
-                                        weights[j] = weights[j] * d
-                                        prediction = prediction + weights[j] * gub[j, t]
-                                        output = output + weights[j] * gub[j, L + t]
+                                        update_weights[j] = update_weights[j] * decay
+                                        prediction = prediction + update_weights[j] * gram_ub[j, t]
+                                        output = output + update_weights[j] * gram_ub[j, L + t]
                                     correction = (
                                         T.cast(
                                             V[token * vs_strides[0] + h * vs_strides[1] + v * vs_strides[2]], "float32"
                                         )
-                                        - prediction * kn[t]
+                                        - prediction * key_inv_norms[t]
                                     ) * beta
-                                    weights[t] = correction * kn[t]
-                                    output = (output + weights[t] * gub[t, L + t]) * qn * scale
+                                    update_weights[t] = correction * key_inv_norms[t]
+                                    output = (
+                                        (output + update_weights[t] * gram_ub[t, L + t]) * step_query_inv_norm * scale
+                                    )
                                     record = page * rs_strides[0] + h * rs_strides[1] + t * rs_strides[2]
                                     R[record + v * rs_strides[3]] = correction
                                     R[record + (128 + v) * rs_strides[3]] = (
@@ -248,10 +252,10 @@ def _make_chunked_verify_jit() -> Any:
                                             K[token, head, v],
                                             "float32",
                                         )
-                                        * kn[t]
+                                        * key_inv_norms[t]
                                     )
                                     if v == 0:
-                                        R[record + 256 * rs_strides[3]] = d
+                                        R[record + 256 * rs_strides[3]] = decay
                                     Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = T.cast(
                                         output, "bfloat16"
                                     )
@@ -322,8 +326,9 @@ def _make_recurrent_verify_jit() -> Any:
                         state = T.alloc_local((4,), "float32")
                         key_vec = T.alloc_local((4,), "float32")
                         query = T.alloc_local((4,), "float32")
-                        kn = T.alloc_local((1,), "float32")
-                        qn = T.alloc_local((1,), "float32")
+                        # Accumulate squared norms, then reuse each scalar for its reciprocal square root.
+                        key_norm_acc = T.alloc_local((1,), "float32")
+                        query_norm_acc = T.alloc_local((1,), "float32")
                         dot = T.alloc_local((1,), "float32")
                         if page > 0 and page < pages and begin < end:
                             for j in T.unroll(4):
@@ -332,34 +337,38 @@ def _make_recurrent_verify_jit() -> Any:
                                 )
                             for pos in T.serial(end - begin):
                                 t = begin + pos
-                                kn[0] = 0.0
-                                qn[0] = 0.0
+                                key_norm_acc[0] = 0.0
+                                query_norm_acc[0] = 0.0
                                 for j in T.unroll(4):
                                     col = lane + j * 32
                                     key_vec[j] = T.cast(K[t * ks[0] + kh * ks[1] + col * ks[2]], "float32")
                                     query[j] = T.cast(Q[t * qs[0] + kh * qs[1] + col * qs[2]], "float32")
                                     if normalize:
-                                        kn[0] += key_vec[j] * key_vec[j]
-                                        qn[0] += query[j] * query[j]
+                                        key_norm_acc[0] += key_vec[j] * key_vec[j]
+                                        query_norm_acc[0] += query[j] * query[j]
                                 if normalize:
-                                    warp_sum(kn)
-                                    warp_sum(qn)
-                                    kn[0] = T.rsqrt(kn[0] + 1e-6)
-                                    qn[0] = T.rsqrt(qn[0] + 1e-6)
-                                x = T.cast(G[t * ga[0] + h * ga[1]], "float32") + T.cast(Bias[h * bias[0]], "float32")
-                                z = x * sp_beta
-                                # max(z,0) + log(1+exp(-abs(z))) is overflow safe.
-                                sp = T.if_then_else(
-                                    z > threshold, x, (T.max(z, 0.0) + T.log1p(T.exp(-T.abs(z)))) / sp_beta
+                                    warp_sum(key_norm_acc)
+                                    warp_sum(query_norm_acc)
+                                    key_norm_acc[0] = T.rsqrt(key_norm_acc[0] + 1e-6)
+                                    query_norm_acc[0] = T.rsqrt(query_norm_acc[0] + 1e-6)
+                                gate_input = T.cast(G[t * ga[0] + h * ga[1]], "float32") + T.cast(
+                                    Bias[h * bias[0]], "float32"
                                 )
-                                decay = T.exp(-T.exp(T.cast(A[h * al[0]], "float32")) * sp)
+                                scaled_input = gate_input * sp_beta
+                                # The absolute value keeps the softplus exponential from overflowing.
+                                softplus = T.if_then_else(
+                                    scaled_input > threshold,
+                                    gate_input,
+                                    (T.max(scaled_input, 0.0) + T.log1p(T.exp(-T.abs(scaled_input)))) / sp_beta,
+                                )
+                                decay = T.exp(-T.exp(T.cast(A[h * al[0]], "float32")) * softplus)
                                 gate = T.cast(B[t * gb[0] + h * gb[1]], "float32")
                                 beta = 1.0 / (1.0 + T.exp(-gate))
                                 dot[0] = 0.0
                                 for j in T.unroll(4):
                                     if normalize:
-                                        key_vec[j] *= kn[0]
-                                        query[j] *= qn[0]
+                                        key_vec[j] *= key_norm_acc[0]
+                                        query[j] *= query_norm_acc[0]
                                     state[j] *= decay
                                     dot[0] += state[j] * key_vec[j]
                                 warp_sum(dot)

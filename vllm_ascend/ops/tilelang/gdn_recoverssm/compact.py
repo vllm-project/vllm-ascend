@@ -101,9 +101,16 @@ def _make_compact_jit() -> Any:
                     if count > 0:
                         src = T.cast(PageIds[row * index_stride[0]], "int64")
                         dst = T.cast(P[3 * capacity + row], "int64")
-                        mid = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
-                        cut = P[5 * capacity + row] if align else 0
-                        boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
+                        boundary_page = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
+                        boundary_step = P[5 * capacity + row] if align else 0
+                        write_boundary = (
+                            align
+                            and boundary_page > 0
+                            and boundary_page < pages
+                            and boundary_step > 0
+                            and boundary_step <= count
+                            and boundary_page != dst
+                        )
                         if src > 0 and src < pages and dst > 0 and dst < pages:
                             if CT[2 * layers + layer] == 1 if shared_dim_stride is None else shared_dim_stride == 1:
                                 cache = T.make_tensor_from_addr(
@@ -117,18 +124,24 @@ def _make_compact_jit() -> Any:
                                     cache[src, count - 1 : count - 1 + hist, cbase : cbase + width],
                                     final_ub[slot, :, 0:width],
                                 )
-                                if boundary and cut < count:
+                                if write_boundary and boundary_step < count:
                                     T.copy(
-                                        cache[src, cut - 1 : cut - 1 + hist, cbase : cbase + width],
+                                        cache[src, boundary_step - 1 : boundary_step - 1 + hist, cbase : cbase + width],
                                         boundary_ub[slot, :, 0:width],
                                     )
                                 T.ascend_set_flag("MTE2_MTE3", slot)
                                 T.ascend_wait_flag("MTE2_MTE3", slot)
-                                if boundary:
-                                    if cut == count:
-                                        T.copy(final_ub[slot, :, 0:width], cache[mid, 0:hist, cbase : cbase + width])
+                                if write_boundary:
+                                    if boundary_step == count:
+                                        T.copy(
+                                            final_ub[slot, :, 0:width],
+                                            cache[boundary_page, 0:hist, cbase : cbase + width],
+                                        )
                                     else:
-                                        T.copy(boundary_ub[slot, :, 0:width], cache[mid, 0:hist, cbase : cbase + width])
+                                        T.copy(
+                                            boundary_ub[slot, :, 0:width],
+                                            cache[boundary_page, 0:hist, cbase : cbase + width],
+                                        )
                                 T.copy(final_ub[slot, :, 0:width], cache[dst, 0:hist, cbase : cbase + width])
                                 T.ascend_set_flag("MTE3_MTE2", slot)
                             else:
@@ -143,17 +156,19 @@ def _make_compact_jit() -> Any:
                                     for ci in T.unroll(channel_tile // threads):
                                         channel = cbase + tid + ci * threads
                                         if channel < channels:
-                                            final = T.alloc_local((hist,), conv_dtype)
-                                            saved = T.alloc_local((hist,), conv_dtype)
+                                            final_hist = T.alloc_local((hist,), conv_dtype)
+                                            boundary_hist = T.alloc_local((hist,), conv_dtype)
                                             for j in T.unroll(hist):
-                                                final[j] = cache_fallback[src, channel, count - 1 + j]
-                                                if boundary:
-                                                    saved[j] = cache_fallback[src, channel, cut - 1 + j]
-                                            if boundary:
+                                                final_hist[j] = cache_fallback[src, channel, count - 1 + j]
+                                                if write_boundary:
+                                                    boundary_hist[j] = cache_fallback[
+                                                        src, channel, boundary_step - 1 + j
+                                                    ]
+                                            if write_boundary:
                                                 for j in T.unroll(hist):
-                                                    cache_fallback[mid, channel, j] = saved[j]
+                                                    cache_fallback[boundary_page, channel, j] = boundary_hist[j]
                                             for j in T.unroll(hist):
-                                                cache_fallback[dst, channel, j] = final[j]
+                                                cache_fallback[dst, channel, j] = final_hist[j]
                                 T.ascend_pipe_barrier("PIPE_ALL")
             for slot in T.unroll(2):
                 T.ascend_wait_flag("MTE3_MTE2", slot)

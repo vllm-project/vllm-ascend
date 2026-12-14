@@ -235,33 +235,33 @@ def _make_plan_jit() -> Any:
                                 Offsets[(row + 1) * strides[2][0]] - Offsets[row * strides[2][0]],
                             ),
                         )
-                        boundary = T.alloc_var("int32", init=0)
-                        recovery = T.alloc_var("int32", init=0)
-                        final = T.alloc_var("int32", init=T.cast(source, "int32"))
+                        boundary_page = T.alloc_var("int32", init=0)
+                        boundary_step = T.alloc_var("int32", init=0)
+                        final_page = T.alloc_var("int32", init=T.cast(source, "int32"))
                         if align:
                             start = T.cast(N[request * strides[4][0]], "int64")
                             end = start + length
                             col = T.min(T.max(end - 1, 0) // block_size, width - 1)
-                            final = T.cast(Table[request * table_stride0 + col * table_col_stride], "int32")
+                            final_page = T.cast(Table[request * table_stride0 + col * table_col_stride], "int32")
                             boundary_col = start // block_size
                             next_end = (boundary_col + 1) * block_size
-                            recovery = T.cast(next_end - start, "int32")
+                            boundary_step = T.cast(next_end - start, "int32")
                             if end >= next_end and boundary_col < width:
-                                boundary = T.cast(
+                                boundary_page = T.cast(
                                     Table[request * table_stride0 + boundary_col * table_col_stride], "int32"
                                 )
                         valid = source > 0 and length > 0
-                        has_boundary = boundary > 0 and recovery > 0
+                        has_boundary = boundary_page > 0 and boundary_step > 0
                         # At an exact block end the boundary page is the final
                         # destination. It needs only the ordinary final write.
                         # Preserve boundary metadata for the common compact ABI.
-                        needs_snapshot = has_boundary and boundary != final
+                        needs_snapshot = has_boundary and boundary_page != final_page
                         P[row] = T.cast(T.if_then_else(valid, length, 0), "int32")
                         P[capacity + row] = T.cast(T.if_then_else(valid and not needs_snapshot, length, 0), "int32")
                         P[2 * capacity + row] = T.cast(T.if_then_else(valid and needs_snapshot, length, 0), "int32")
-                        P[3 * capacity + row] = T.if_then_else(valid, final, 0)
-                        P[4 * capacity + row] = T.if_then_else(valid, boundary, 0)
-                        P[5 * capacity + row] = T.if_then_else(valid, recovery, 0)
+                        P[3 * capacity + row] = T.if_then_else(valid, final_page, 0)
+                        P[4 * capacity + row] = T.if_then_else(valid, boundary_page, 0)
+                        P[5 * capacity + row] = T.if_then_else(valid, boundary_step, 0)
 
     return gdn_recoverssm_plan
 
@@ -271,17 +271,17 @@ def _make_state_commit_jit() -> Any:
     import tilelang.ascend.language as T
 
     @T.macro
-    def recur(state_ub, smid, records, slot, count, vbase, snapshot, window, value_tile, row_group):
+    def recur(state_ub, boundary_state_ub, replay_ub, slot, count, vbase, snapshot, window, value_tile, row_group):
         with T.SimdVF():
             keys0 = T.simd.alloc_local((window,), "float32")
             keys1 = T.simd.alloc_local((window,), "float32")
             decays = T.simd.alloc_local((window,), "float32")
             for pos in T.unroll(window, explicit=True):
                 if pos < count:
-                    decays[pos] = T.simd.vld(records[slot, pos, 256], dist="BRC_B32")
+                    decays[pos] = T.simd.vld(replay_ub[slot, pos, 256], dist="BRC_B32")
                     key0, key1 = T.simd.vdintlv(
-                        T.simd.vld(records[slot, pos, 128]),
-                        T.simd.vld(records[slot, pos, 192]),
+                        T.simd.vld(replay_ub[slot, pos, 128]),
+                        T.simd.vld(replay_ub[slot, pos, 192]),
                     )
                     keys0[pos] = key0
                     keys1[pos] = key1
@@ -298,7 +298,7 @@ def _make_state_commit_jit() -> Any:
                         key0 = keys0[pos]
                         key1 = keys1[pos]
                         for r in T.unroll(row_group, explicit=True):
-                            delta = T.simd.vld(records[slot, pos, vbase + vr * row_group + r], dist="BRC_B32")
+                            delta = T.simd.vld(replay_ub[slot, pos, vbase + vr * row_group + r], dist="BRC_B32")
                             even_state[r] = T.simd.vadd(T.simd.vmul(even_state[r], decay), T.simd.vmul(delta, key0))
                             odd_state[r] = T.simd.vadd(T.simd.vmul(odd_state[r], decay), T.simd.vmul(delta, key1))
                         if snapshot > 0 and pos + 1 == snapshot:
@@ -306,7 +306,7 @@ def _make_state_commit_jit() -> Any:
                                 even = T.reinterpret("uint16x128", T.simd.vcvt(even_state[r], "bfloat16", part=0))
                                 odd = T.reinterpret("uint16x128", T.simd.vcvt(odd_state[r], "bfloat16", part=1))
                                 T.simd.vsts(
-                                    smid[slot, vr * row_group + r, 0],
+                                    boundary_state_ub[slot, vr * row_group + r, 0],
                                     T.reinterpret("bfloat16x128", T.simd.vor(even, odd)),  # codespell:ignore vor
                                     dist="NORM_B16",
                                 )
@@ -350,8 +350,8 @@ def _make_state_commit_jit() -> Any:
         tasks = batch * (layers * part_groups)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve TileLang scopes
             state_ub = T.alloc_shared((2, value_tile, 128), state_dtype)
-            smid = T.alloc_shared((2, value_tile, 128), state_dtype)
-            records = T.alloc_shared((2, window, 264), "float32")
+            boundary_state_ub = T.alloc_shared((2, value_tile, 128), state_dtype)
+            replay_ub = T.alloc_shared((2, window, 264), "float32")
             # A 264-float pitch keeps each packed 257-float replay row 32-byte aligned.
             # The checkpoint is read and updated in the same slot. A previous
             # writeback must finish before that slot is reused two waves later.
@@ -368,9 +368,16 @@ def _make_state_commit_jit() -> Any:
                     if count > 0:
                         src = T.cast(PageIds[row * index_stride[0]], "int64")
                         dst = T.cast(P[3 * capacity + row], "int64")
-                        mid = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
-                        cut = P[5 * capacity + row] if align else 0
-                        boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
+                        boundary_page = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
+                        boundary_step = P[5 * capacity + row] if align else 0
+                        write_boundary = (
+                            align
+                            and boundary_page > 0
+                            and boundary_page < pages
+                            and boundary_step > 0
+                            and boundary_step <= count
+                            and boundary_page != dst
+                        )
                         if src > 0 and src < pages and dst > 0 and dst < pages:
                             state = T.make_tensor_from_addr(
                                 ST[layer],
@@ -393,16 +400,16 @@ def _make_state_commit_jit() -> Any:
                                 T.copy(state[src, head, vbase : vbase + value_tile, 0:128], state_ub[slot, :, :])
                                 # One strided DMA of the accepted records, not window
                                 # separate copies and not reads of rejected records.
-                                T.copy(replay[src, head, 0:count, 0:257], records[slot, 0:count, 0:257])
+                                T.copy(replay[src, head, 0:count, 0:257], replay_ub[slot, 0:count, 0:257])
                                 T.ascend_set_flag("MTE2_V", slot)
                                 T.ascend_wait_flag("MTE2_V", slot)
-                                if boundary and cut < count:
+                                if write_boundary and boundary_step < count:
                                     for snapshot in T.unroll(1, window, explicit=True):
-                                        if cut == snapshot:
+                                        if boundary_step == snapshot:
                                             recur(
                                                 state_ub,
-                                                smid,
-                                                records,
+                                                boundary_state_ub,
+                                                replay_ub,
                                                 slot,
                                                 count,
                                                 vbase,
@@ -412,23 +419,36 @@ def _make_state_commit_jit() -> Any:
                                                 row_group,
                                             )
                                 else:
-                                    recur(state_ub, smid, records, slot, count, vbase, 0, window, value_tile, row_group)
+                                    recur(
+                                        state_ub,
+                                        boundary_state_ub,
+                                        replay_ub,
+                                        slot,
+                                        count,
+                                        vbase,
+                                        0,
+                                        window,
+                                        value_tile,
+                                        row_group,
+                                    )
                                 T.ascend_set_flag("V_MTE3", slot)
                                 T.ascend_wait_flag("V_MTE3", slot)
-                                if boundary:
+                                if write_boundary:
                                     if window == 1:
                                         T.copy(
-                                            state_ub[slot, :, :], state[mid, head, vbase : vbase + value_tile, 0:128]
+                                            state_ub[slot, :, :],
+                                            state[boundary_page, head, vbase : vbase + value_tile, 0:128],
                                         )
                                     else:
-                                        if cut == count:
+                                        if boundary_step == count:
                                             T.copy(
                                                 state_ub[slot, :, :],
-                                                state[mid, head, vbase : vbase + value_tile, 0:128],
+                                                state[boundary_page, head, vbase : vbase + value_tile, 0:128],
                                             )
                                         else:
                                             T.copy(
-                                                smid[slot, :, :], state[mid, head, vbase : vbase + value_tile, 0:128]
+                                                boundary_state_ub[slot, :, :],
+                                                state[boundary_page, head, vbase : vbase + value_tile, 0:128],
                                             )
                                 T.copy(state_ub[slot, :, :], state[dst, head, vbase : vbase + value_tile, 0:128])
                                 T.ascend_set_flag("MTE3_MTE2", slot)
@@ -487,9 +507,16 @@ def _make_generic_commit_jit() -> Any:
                         count = P[row]
                         src = T.cast(PageIds[row * index_stride[0]], "int64")
                         dst = T.cast(P[3 * capacity + row], "int64")
-                        mid = T.cast(P[4 * capacity + row], "int64")
-                        cut = P[5 * capacity + row]
-                        boundary = align and mid > 0 and mid < pages and cut > 0 and cut <= count and mid != dst
+                        boundary_page = T.cast(P[4 * capacity + row], "int64")
+                        boundary_step = P[5 * capacity + row]
+                        write_boundary = (
+                            align
+                            and boundary_page > 0
+                            and boundary_page < pages
+                            and boundary_step > 0
+                            and boundary_step <= count
+                            and boundary_page != dst
+                        )
                         if count > 0 and src > 0 and src < pages and dst > 0 and dst < pages:
                             if part < state_tasks:
                                 head = part // (128 // value_tile)
@@ -506,25 +533,29 @@ def _make_generic_commit_jit() -> Any:
                                     "float32",
                                     strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
                                 )
-                                reg = T.alloc_local((reg_rows,), "float32")
+                                state_values = T.alloc_local((reg_rows,), "float32")
                                 for j in T.unroll(reg_rows):
-                                    reg[j] = T.cast(state[src, head, v0 + j * rows_per_warp_group, lane], "float32")
+                                    state_values[j] = T.cast(
+                                        state[src, head, v0 + j * rows_per_warp_group, lane], "float32"
+                                    )
                                 for pos in T.unroll(window) if window <= 4 else T.serial(count):
                                     if window > 4 or pos < count:
                                         decay = replay[src, head, pos, 256]
                                         key_val = replay[src, head, pos, 128 + lane]
                                         for j in T.unroll(reg_rows):
-                                            reg[j] = (
-                                                reg[j] * decay
+                                            state_values[j] = (
+                                                state_values[j] * decay
                                                 + replay[src, head, pos, v0 + j * rows_per_warp_group] * key_val
                                             )
-                                        if boundary and pos + 1 == cut:
+                                        if write_boundary and pos + 1 == boundary_step:
                                             for j in T.unroll(reg_rows):
-                                                state[mid, head, v0 + j * rows_per_warp_group, lane] = T.cast(
-                                                    reg[j], state_dtype
+                                                state[boundary_page, head, v0 + j * rows_per_warp_group, lane] = T.cast(
+                                                    state_values[j], state_dtype
                                                 )
                                 for j in T.unroll(reg_rows):
-                                    state[dst, head, v0 + j * rows_per_warp_group, lane] = T.cast(reg[j], state_dtype)
+                                    state[dst, head, v0 + j * rows_per_warp_group, lane] = T.cast(
+                                        state_values[j], state_dtype
+                                    )
                             elif conv:
                                 channel = (part - state_tasks) * threads + tid
                                 if channel < channels:
@@ -539,14 +570,14 @@ def _make_generic_commit_jit() -> Any:
                                         ),
                                     )
                                     final_hist = T.alloc_local((hist,), conv_dtype)
-                                    mid_hist = T.alloc_local((hist,), conv_dtype)
+                                    boundary_hist = T.alloc_local((hist,), conv_dtype)
                                     for j in T.unroll(hist):
                                         final_hist[j] = cache[src, channel, count - 1 + j]
-                                        if boundary:
-                                            mid_hist[j] = cache[src, channel, cut - 1 + j]
-                                    if boundary:
+                                        if write_boundary:
+                                            boundary_hist[j] = cache[src, channel, boundary_step - 1 + j]
+                                    if write_boundary:
                                         for j in T.unroll(hist):
-                                            cache[mid, channel, j] = mid_hist[j]
+                                            cache[boundary_page, channel, j] = boundary_hist[j]
                                     for j in T.unroll(hist):
                                         cache[dst, channel, j] = final_hist[j]
 
