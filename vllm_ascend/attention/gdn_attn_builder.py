@@ -301,6 +301,41 @@ def _build_non_spec_chunked_prefill_metadata(
     device: torch.device,
     build_device_metadata: bool = True,
 ) -> GDNChunkedPrefillMetadata:
+    # Only the A5 BF16 fused checkpoint route consumes these host pairs.
+    # Fall through for empty rows, PCP, non-FLA and wider checkpoints.
+    if (
+        type(builder) is AscendGDNHostMetadataBuilder
+        and builder._ascend_gdn_checkpoints
+        and device.type == "npu"
+        and cu_seqlens_cpu.device.type == "cpu"
+        and builder.vllm_config.model_config.dtype == torch.bfloat16
+        and getattr(builder.kv_cache_spec, "dtypes", ())[-1:] == (torch.bfloat16,)
+        and builder.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+    ):
+        from vllm_ascend.attention.gdn import _fla_prefill_exports_checkpoints, _get_fla_gdn_prefill_op
+
+        cu = tuple(cu_seqlens_cpu.tolist())
+        lengths = [b - a for a, b in zip(cu, cu[1:])]
+        if lengths and min(lengths) > 0 and _fla_prefill_exports_checkpoints(_get_fla_gdn_prefill_op(), torch.bfloat16):
+
+            def pairs(size):
+                return tuple(x for i, n in enumerate(lengths) for j in range((n + size - 1) // size) for x in (i, j))
+
+            return GDNChunkedPrefillMetadata(
+                cu_seqlens_host=cu,
+                chunk_indices_chunk64_host=pairs(_GDN_CHUNK_SIZE),
+                chunk_indices_chunk32_host=pairs(_GDN_CHUNK32_SIZE),
+                chunk_indices_chunk64=None,
+                chunk_offsets_chunk64=None,
+                update_chunk_offsets_chunk64=None,
+                final_chunk_indices_chunk64=None,
+                chunk_indices_large_block=None,
+                block_indices_cumsum=None,
+                cu_seqlens_kern=None,
+                keep_meta=None,
+                head_sharded_pcp=False,
+            )
     chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
     head_sharded_pcp = isinstance(builder, AscendGDNPCPMetadataBuilder)
     if build_device_metadata:
