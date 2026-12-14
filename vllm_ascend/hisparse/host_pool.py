@@ -26,6 +26,7 @@ import torch
 from vllm.triton_utils import triton
 
 from vllm_ascend.hisparse import avsg_enabled
+
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
 
@@ -185,6 +186,7 @@ class MemFabricSharedHostRegion:
                 status = register(compute_addr, pool_size, 0x10000002)
                 if status:
                     raise RuntimeError(f"aclrtHostRegisterV2 returned {status}")
+
                 def unregister_compute(mapped_view):
                     address = ctypes.addressof(ctypes.c_char.from_buffer(mapped_view))
                     status = unregister(address)
@@ -207,11 +209,14 @@ class MemFabricSharedHostRegion:
             group.cpu_all_reduce_(failures)
             if failures.item():
                 raise RuntimeError(f"A2 HiSparse Host mapping failed: {error or 'on another TP rank'}")
-            from vllm.logger import init_logger
+            from vllm.logger import logger
 
-            init_logger(__name__).info(
+            logger.info(
                 "A2 HiSparse PD pool rank=%d inode=%d bytes=%d transport_alias=%s",
-                group.rank_in_group, os.fstat(fd).st_ino, pool_size, leader,
+                group.rank_in_group,
+                os.fstat(fd).st_ino,
+                pool_size,
+                leader,
             )
             mapping._memfabric_cleanup = cleanup.pop_all()
             self.base_tensor = owner
@@ -420,7 +425,7 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
         if child.get("kv_connector") != "MooncakeConnectorV2" or child.get("kv_role") not in ("kv_consumer", "kv_both"):
             continue
         extra = child.get("kv_connector_extra_config") or {}
-        if extra.get("transfer_backend") == "memfabric" and not extra.get("use_layerwise", False):
+        if extra.get("transfer_backend") == "memfabric":
             return True
     return False
 
@@ -509,7 +514,9 @@ def install() -> None:
             and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
         )
         manager = AscendHiSparseOffloadManager(
-            size, shared=shared, a2_pd=a2_pd,
+            size,
+            shared=shared,
+            a2_pd=a2_pd,
             place_pages=shared and avsg,
         )
         registration = manager.source._hisparse_registration

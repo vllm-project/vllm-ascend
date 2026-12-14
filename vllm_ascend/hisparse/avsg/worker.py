@@ -24,8 +24,11 @@ class AVSGConnectorWorker(HiSparseConnectorWorker):
         handles = [impl.avsg_layer for impl in impls]
         with self._register_host_pool(pool, handles):
             states = handles[0].request_state_indices
-            if (states is None or states.numel() != self.vllm_config.scheduler_config.max_num_seqs
-                    or any(h.request_state_indices is not states for h in handles)):
+            if (
+                states is None
+                or states.numel() != self.vllm_config.scheduler_config.max_num_seqs
+                or any(h.request_state_indices is not states for h in handles)
+            ):
                 raise ValueError("AVSG requires one shared request-state mapping")
             self.request_state_indices = states
             self._group_leaders = [(name, h) for name, h in zip(names, handles, strict=True) if h.is_group_leader]

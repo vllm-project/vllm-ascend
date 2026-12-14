@@ -14,6 +14,7 @@ from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
 from vllm_ascend.patch.platform import patch_speculative_config
 from vllm_ascend.patch.platform.patch_speculative_config import _normalize_deepseek_dspark_draft
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_legacy_qwen3_dspark_config_uses_qwen3_loader():
@@ -89,6 +90,9 @@ class _DraftModelConfig(SimpleNamespace):
     # Kimi/Qwen model classes; None would select the DeepSeek target-config path.
     speculator_config_class = "vllm.v1.worker.gpu.spec_decode.dspark.config.DSparkSpeculatorConfig"
 
+    if not vllm_version_is("0.34.0"):
+        verify_eplb_config = ModelConfig.verify_eplb_config
+
     @property
     def architectures(self):
         return self.model_arch_config.architectures
@@ -113,7 +117,9 @@ class _DraftModelConfig(SimpleNamespace):
 
 @pytest.fixture
 def initialize_dspark(monkeypatch):
-    def initialize(hf_config, *, dcp_size=8, pcp_size=1, tp_size=8, model="/test/local-draft", num_heads=8):
+    def initialize(
+        hf_config, *, dcp_size=8, pcp_size=1, tp_size=8, model="/test/local-draft", num_heads=8, revision=None
+    ):
         arch = ModelArchitectureConfig(
             architectures=hf_config.architectures,
             model_type=hf_config.model_type,
@@ -134,6 +140,7 @@ def initialize_dspark(monkeypatch):
         )
         draft = _DraftModelConfig(
             model=model,
+            revision=revision,
             hf_config=hf_config,
             hf_text_config=hf_config,
             model_arch_config=arch,
@@ -182,6 +189,7 @@ def initialize_dspark(monkeypatch):
             config = SpeculativeConfig(
                 method="dspark",
                 model=model,
+                revision=revision,
                 num_speculative_tokens=3,
                 target_model_config=target,
                 target_parallel_config=target_pc,
@@ -252,6 +260,26 @@ def test_glm_speculators_restores_mla_before_real_after_validator(initialize_dsp
     assert draft._architecture == "Glm5DSparkForCausalLM"
     assert draft.hf_config.ptd_token_id == 1023
     draft.registry.inspect_model_cls.assert_called_once_with(["Glm5DSparkForCausalLM"], draft)
+
+
+def test_glm_speculators_rereads_the_draft_model_revision(monkeypatch, initialize_dspark, glm_dspark_checkpoint):
+    hf_config = SpeculatorsConfig.from_pretrained(glm_dspark_checkpoint, local_files_only=True)
+    model_id = "example/glm-dspark"
+    pinned_revision = "pinned-weights"
+    source = json.loads((glm_dspark_checkpoint / "config.json").read_text())
+
+    def get_config_dict(model, revision=None):
+        assert model == model_id
+        if revision == pinned_revision:
+            return source, {}
+        return {"architectures": ["Qwen3DSparkModel"]}, {}
+
+    monkeypatch.setattr(SpeculatorsConfig, "get_config_dict", get_config_dict)
+
+    config = initialize_dspark(hf_config, model=model_id, revision=pinned_revision)
+
+    assert config.draft_model_config.architectures == ["Glm5DSparkForCausalLM"]
+    assert config.draft_model_config.use_mla
 
 
 @pytest.mark.parametrize("q_lora_rank", [None, 0, "16"])
@@ -369,9 +397,8 @@ def test_deepseek_v41_dspark_keeps_expert_count_when_optional_field_is_absent():
     assert draft_model_config.model_arch_config.num_experts_per_token == 6
 
 
-def test_minimax_dspark_draft_config_short_circuits_the_generic_override(monkeypatch):
-    # The generic override rewrites minimax_m3_vl configs into MTP drafts;
-    # the DSpark draft must be normalized before it reaches that branch.
+def test_minimax_dspark_draft_config_uses_upstream_override(monkeypatch):
+    # Native MiniMax DSpark normalization is delegated to upstream.
     seen = []
 
     def record_and_return(config, *args, **kwargs):
@@ -379,14 +406,11 @@ def test_minimax_dspark_draft_config_short_circuits_the_generic_override(monkeyp
         return config
 
     monkeypatch.setattr(patch_speculative_config, "_orig_hf_config_override", record_and_return)
-    monkeypatch.setattr(
-        "vllm_ascend.models.minimax_m3.minimax_m3_dspark.draft_hf_override", lambda hf_config: "normalized"
-    )
 
     draft = SimpleNamespace(model_type="minimax_m3_vl", architectures=["DSparkMiniMaxDraftModel"])
-    assert patch_speculative_config.SpeculativeConfig.hf_config_override(draft) == "normalized"
+    assert patch_speculative_config.SpeculativeConfig.hf_config_override(draft) is draft
 
     # Non-draft minimax configs keep going through the generic override.
     target = SimpleNamespace(model_type="minimax_m3_vl", architectures=["MiniMaxM3SparseForConditionalGeneration"])
     patch_speculative_config.SpeculativeConfig.hf_config_override(target)
-    assert seen == [target]
+    assert seen == [draft, target]

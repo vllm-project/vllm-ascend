@@ -13,18 +13,29 @@ import torch
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from vllm_ascend.distributed.eplb import eplb_communicator
+from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
+from vllm_ascend.utils import vllm_version_is
 
 
 class _Tensor:
-    def __init__(self, address, device, shape=(2, 4), nbytes=32):
+    def __init__(self, address, device, shape=(2, 4), nbytes=32, dtype=torch.int8):
         self._address = address
         self.device = device
         self.shape = shape
         self.ndim = len(shape)
         self.nbytes = nbytes
+        self.dtype = dtype
 
     def data_ptr(self):
         return self._address
+
+    def stride(self):
+        strides: list[int] = []
+        stride_so_far = 1
+        for dim in reversed(self.shape):
+            strides.insert(0, stride_so_far)
+            stride_so_far *= dim
+        return tuple(strides)
 
     def untyped_storage(self):
         return SimpleNamespace(data_ptr=self.data_ptr, nbytes=lambda: self.nbytes)
@@ -567,9 +578,11 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         worker=SimpleNamespace(rebuild=lambda: communicator.initialize({"main": model_communicator})),
         handle_output=MagicMock(),
     )
+    payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
+    rpc_request = payload if vllm_version_is("0.34.0") else (1, *payload)
     if rollback_fails:
         with pytest.raises(SystemExit, match="worker must terminate") as fatal:
-            WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+            WorkerProc._execute_worker_rpc(rpc, rpc_request)
         rpc.handle_output.assert_not_called()
         cause = fatal.value.__cause__
         assert cause is not None and hasattr(cause, "hixl_session")
@@ -581,8 +594,10 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
         assert storage_ref is not None
         assert storage_ref() is not None
     else:
-        WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+        WorkerProc._execute_worker_rpc(rpc, rpc_request)
         assert isinstance(rpc.handle_output.call_args.args[0], RuntimeError)
+        if not vllm_version_is("0.34.0"):
+            assert rpc.handle_output.call_args.args[1] == 1
         assert communicator._engine is None
         assert communicator._storage_refs == []
 
@@ -617,7 +632,9 @@ def _shared_models(monkeypatch, *, peer_metadata=None):
     device = session._device
     models = {
         "draft": eplb_communicator.AscendHixlEplbCommunicator(
-            session._cpu_group, [[_Tensor(1100, device, (2, 8), 64)]], [_Tensor(2100, device, (2, 8), 64)]
+            session._cpu_group,
+            [[_Tensor(1100, device, (2, 8), 64)], [_Tensor(1200, device, (2, 8), 64)]],
+            [_Tensor(2100, device, (2, 8), 64)],
         ),
         "main": eplb_communicator.AscendHixlEplbCommunicator(
             session._cpu_group, [[_Tensor(1000, device)], [_Tensor(3000, device)]], [_Tensor(2000, device)]
@@ -635,7 +652,7 @@ def test_main_and_draft_share_registration_but_keep_transfer_metadata(monkeypatc
     assert engine.initializations == 1
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
-    assert len(session._storage_refs) == 5
+    assert len(session._storage_refs) == 6
     assert engine.connected == [("192.0.2.2:12346", 300_000)]
 
     for model, layer, destination in (("draft", 0, 2100), ("main", 1, 2000), ("draft", 0, 2100)):
@@ -751,3 +768,90 @@ def test_partial_registration_rolls_back_only_successful_handles(monkeypatch):
     assert engine.finalizations == 1
     assert not session._registered_handles
     assert not session._storage_refs
+
+
+_LOCAL_EXPERTS = 2
+# Per-expert shapes of one quant format's EPLB views: weight, weight, scale, scale.
+_W8A8_SHAPES = [(2, 4), (4, 2), (2, 1), (4, 1)]
+# An int4-packed format exports narrower weights and two more scale_bias views.
+_W4A8_SHAPES = [(2, 2), (2, 2), (2, 1), (4, 1), (2, 1), (4, 1)]
+
+
+def _cpu_layer_views(shapes):
+    return [
+        EplbExpertTensorList(
+            torch.full(shape, 0, dtype=torch.int8 if index < 2 else torch.float32) for _ in range(_LOCAL_EXPERTS)
+        )
+        for index, shape in enumerate(shapes)
+    ]
+
+
+def test_hixl_layers_of_another_expert_layout_get_their_own_receive_buffer():
+    """A model mixing quantization formats exports a different expert layout per group of layers.
+
+    The buffer allocated from the first layer cannot receive another layout, so each further layout gets a buffer of
+    its own. HIXL READs land in the buffers directly, so the session has to register every one of them.
+    """
+    layers = [_cpu_layer_views(_W8A8_SHAPES), _cpu_layer_views(_W4A8_SHAPES), _cpu_layer_views(_W8A8_SHAPES)]
+    shared = [torch.empty_like(view) for view in layers[0]]
+    communicator = eplb_communicator.AscendHixlEplbCommunicator(MagicMock(), layers, shared)
+
+    assert communicator.expert_buffer_for_layer(0) is shared
+    assert communicator.expert_buffer_for_layer(2) is shared
+    packed = communicator.expert_buffer_for_layer(1)
+    assert packed is not shared
+    assert [(tuple(row.shape), row.dtype) for view in packed for row in view] == [
+        (shape, torch.int8 if index < 2 else torch.float32)
+        for index, shape in enumerate(_W4A8_SHAPES)
+        for _ in range(_LOCAL_EXPERTS)
+    ]
+    assert list(communicator._expert_buffer) == [*shared, *packed]
+
+
+def test_hixl_refuses_a_layer_zero_buffer_of_another_layout(monkeypatch):
+    """A buffer of another layout than layer 0 is refused before registration."""
+    session, _models, _engine = _shared_models(monkeypatch)
+    device = session._device
+    layers = [[_Tensor(1000, device), _Tensor(1100, device, (2, 4), 16)]]
+    mismatched = [_Tensor(5000, device, (2, 2), 8)]
+
+    with pytest.raises(ValueError, match="does not match the expert layout"):
+        eplb_communicator.AscendHixlEplbCommunicator(session._cpu_group, layers, mismatched)
+
+    assert len(session._storage_refs) == 0
+
+
+def test_hixl_session_registers_and_reads_into_every_layout_buffer(monkeypatch):
+    session, _models, engine = _shared_models(monkeypatch)
+    device = session._device
+    # Stacked views: [num_local_experts, ...] with one storage per view.
+    layers = [
+        [_Tensor(1000, device), _Tensor(1100, device, (2, 4), 16)],
+        [_Tensor(2000, device, (2, 2), 8), _Tensor(2100, device, (2, 2), 8), _Tensor(2200, device, (2, 4), 16)],
+    ]
+    shared = [_Tensor(5000, device), _Tensor(5100, device, (2, 4), 16)]
+    packed = [
+        _Tensor(6000, device, (2, 2), 8),
+        _Tensor(6100, device, (2, 2), 8),
+        _Tensor(6200, device, (2, 4), 16),
+    ]
+    monkeypatch.setattr(eplb_communicator, "_allocate_receive_buffer", lambda _layer_views: packed)
+    communicator = eplb_communicator.AscendHixlEplbCommunicator(session._cpu_group, layers, shared)
+
+    session.initialize({"main": communicator})
+
+    assert len(session._storage_refs) == 10
+    assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
+    # The session drops its own buffer references once the storage is pinned.
+    assert communicator._expert_buffer == ()
+    assert communicator.expert_buffer_for_layer(0) is shared
+    assert communicator.expert_buffer_for_layer(1) is packed
+
+    communicator.set_stream(None)
+    communicator.set_transfer_context(np.arange(4), layer_idx=1)
+    communicator.add_recv([_Tensor(6000, device, (2,), 4)], src_rank=1, expert_id=2)
+    communicator.execute()
+    _, operation, descriptors = engine.transfers[0]
+    assert [(descriptor.local_addr, descriptor.remote_addr, descriptor.len) for descriptor in descriptors] == [
+        (6000, 12000, 4)
+    ]

@@ -1,0 +1,7 @@
+pr: 24578
+entries:
+  - category: bugfix
+    text: >-
+      Fixed invalid remote page mappings when transferring hybrid KV caches
+      with sliding-window attention, small per-group pages, or circular-buffer
+      state caches.

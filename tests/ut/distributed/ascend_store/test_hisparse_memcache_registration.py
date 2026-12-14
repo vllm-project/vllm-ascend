@@ -3,23 +3,23 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
-    KVCacheGroupSpec,
     KVCacheLayout,
     KVCacheTensor,
     SparseCacheRole,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
@@ -34,6 +34,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import get_bulk_by_memory_location
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.utils import vllm_version_is
 
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
@@ -52,6 +53,8 @@ def _checkpoint(model, revision=None, *, model_weights=""):
 def _key_config(target, draft=None):
     return SimpleNamespace(
         model_config=target,
+        cache_config=SimpleNamespace(block_size=128),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         speculative_config=SimpleNamespace(draft_model_config=draft, draft_load_config=None)
         if draft is not None
         else None,
@@ -236,6 +239,51 @@ def aligned_tensor(size: int) -> torch.Tensor:
     return backing[offset : offset + size]
 
 
+class _DirectStore:
+    direct_registration_alignment = SLAB_ALIGNMENT
+
+
+@pytest.mark.parametrize("direct,hisparse", [(True, True), (True, False), (False, True)])
+def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse):
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore() if direct else Mock()
+    worker.use_hybrid = True
+    worker._transfer_layout = SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None
+    slab = aligned_tensor(2 * SLAB_ALIGNMENT)
+    first, second = slab[13:30], slab[SLAB_ALIGNMENT + 29 : SLAB_ALIGNMENT + 63]
+    regions: dict[int, tuple[int, int]] = {}
+    for view in (first, second):
+        worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
+    if direct and hisparse:
+        start, end = slab.data_ptr(), slab.data_ptr() + slab.numel()
+    else:
+        start, end = first.data_ptr(), second.data_ptr() + second.numel()
+    assert regions == {slab.untyped_storage().data_ptr(): (start, end)}
+    if direct and hisparse:
+        tracked = MagicMock(spec=dict, wraps=regions)
+        worker._align_kv_ptrs(tracked)
+        tracked.__iter__.assert_not_called()
+    else:
+        worker._align_kv_ptrs(regions)
+        assert regions == {slab.untyped_storage().data_ptr(): (slab.data_ptr(), end)}
+
+
+@pytest.mark.parametrize("trim_start,trim_end", [(1, 0), (0, 1)])
+def test_direct_registration_rejects_padding_outside_storage(trim_start, trim_end):
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore()
+    worker._transfer_layout = object()
+    slab = aligned_tensor(SLAB_ALIGNMENT)
+    start = slab.storage_offset()
+    # set_ retains precisely the sliced owner, as in the Runner's device layout.
+    owner = slab.untyped_storage()[start + trim_start : start + SLAB_ALIGNMENT - trim_end]
+    view = torch.empty(0, dtype=torch.int8).set_(owner, 17, (32,), (1,))
+    regions: dict[int, tuple[int, int]] = {}
+    with pytest.raises(ValueError, match="owning cache storage"):
+        worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
+    assert regions == {}
+
+
 @pytest.fixture
 def memcache_backend() -> MemcacheBackend:
     backend = MemcacheBackend.__new__(MemcacheBackend)
@@ -282,6 +330,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     )
     hf_text_config = SimpleNamespace(index_topk=128)
     config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, tensor_parallel_size=1),
         attention_config=SimpleNamespace(
             hisparse_config=SimpleNamespace(device_buffer_size=256, eager_host_mirror=True),
         ),
@@ -289,8 +338,15 @@ def test_hisparse_groups_register_with_independent_host_blocks(
         load_config=SimpleNamespace(load_format="auto"),
         speculative_config=None,
     )
-    groups = get_hisparse_kv_cache_groups(config, {source_name: source_spec, indexer_name: indexer_spec})
-    assert groups is not None
+    specs = {source_name: replace(source_spec, cache_role=SparseCacheRole.SPARSE), indexer_name: indexer_spec}
+    if vllm_version_is("0.34.0"):
+        groups = get_hisparse_kv_cache_groups(config, specs)
+        assert groups is not None
+    else:
+        groups = get_hisparse_kv_cache_groups(
+            config, {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+        )
+        assert groups is not None
     resident_name = groups[2].layer_names[0]
     hot_name = groups[3].layer_names[0]
     indexer_stride = 17408 if indexer_c8 else 98304
@@ -414,13 +470,16 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     worker.kv_cache_config.kv_cache_tensors[1].block_stride += 512
     assert pool_key() != original_key
     worker.kv_cache_config.kv_cache_tensors[1].block_stride -= 512
-    spec = groups[1].kv_cache_spec
     replacement = replace(indexer_spec, block_size=64)
-    groups[1].kv_cache_spec = (
-        replace(spec, block_size=64, kv_cache_specs={indexer_name: replacement})
-        if isinstance(spec, UniformTypeKVCacheSpecs)
-        else replacement
-    )
+    if vllm_version_is("0.34.0"):
+        spec = groups[1].kv_cache_spec
+        groups[1].kv_cache_spec = (
+            replace(spec, block_size=64, kv_cache_specs={indexer_name: replacement})
+            if isinstance(spec, UniformTypeKVCacheSpecs)
+            else replacement
+        )
+    else:
+        groups[1] = replace(groups[1], block_size=64, kv_cache_specs={indexer_name: replacement})
     assert pool_key() != original_key
 
 
@@ -467,7 +526,13 @@ def test_buffer_descriptor_rejects_invalid_geometry(overrides, message):
 
 def test_register_hisparse_views_requires_sized_host_pool():
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
-    source = KVCacheGroupSpec(["source"], spec, host_resident=True, role=KVCacheGroupRole.HISPARSE_SOURCE)
+    if vllm_version_is("0.34.0"):
+        source = KVCacheGroupSpec(["source"], spec, host_resident=True, role=KVCacheGroupRole.HISPARSE_SOURCE)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        source = KVCacheGroup.from_layers({"source": HiSparseSourceManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.use_recoverssm = False
     worker.kv_cache_config = KVCacheConfig(1, [], [source])
@@ -888,3 +953,45 @@ def test_memcache_hisparse_rollback_keeps_earlier_registration_and_allows_retry(
         call(200, 20),
         call(100, 11),
     ]
+
+
+def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
+    config = _key_config(_checkpoint("org/glm", "r1"))
+    cache = KVCacheConfig(2, [], [], hisparse_host_num_blocks=3)
+    parallel = config.parallel_config
+    parallel.tensor_parallel_size = 4
+
+    def key(sharding=()):
+        return build_pool_key_namespace(config, cache, 1, 128, group_sharding=sharding)
+
+    # Frozen from the legacy namespace, before PCP added topology fields.
+    legacy = key()
+    assert legacy == "hisparse-ascendstore-v1:a0f2221f77f31e551d92afee"
+
+    parallel.prefill_context_parallel_size = 2
+    groups = ((0, 1), (1, 2))
+    original = key(groups)
+    assert original == "hisparse-ascendstore-v1:2d5e5c1271c51b04417fc585"
+    assert key(groups[::-1]) == original
+    assert key((groups[0], (1, 1))) != original
+    parallel.prefill_context_parallel_size = 4
+    assert key(groups) != original
+
+
+def test_pcp_sharding_uses_cacheable_groups():
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.pcp_size, worker.tp_size = 2, 4
+    source_role = KVCacheGroupRole.HISPARSE_SOURCE if vllm_version_is("0.34.0") else KVCacheGroupRole.DEFAULT
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(role=source_role, host_resident=True),
+            SimpleNamespace(role=KVCacheGroupRole.HISPARSE_INDEXER, host_resident=False),
+            SimpleNamespace(role=KVCacheGroupRole.DEFAULT, host_resident=False),
+        ],
+    )
+    worker.cacheable_group_ids = [1, 0]
+    with patch.object(worker, "get_group_tp_size", side_effect={0: 1, 1: 2}.__getitem__):
+        assert set(worker._hisparse_pcp_group_sharding()) == {(0, 1), (1, 2)}
+    worker.cacheable_group_ids = [2]
+    with pytest.raises(ValueError, match="Invalid HiSparse PCP group 2"):
+        worker._hisparse_pcp_group_sharding()
