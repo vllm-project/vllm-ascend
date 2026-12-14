@@ -203,7 +203,7 @@ def _combine_prefill_indices_kernel(
     base = tl.load(geometry_ptr + owner * PLAN_COLUMNS + 2, valid_owner, other=0)
 
     if WHOLE_ROWS:
-        # Share the request lookup across the SWA tile and four compressed tiles.
+        # Share the request lookup across the SWA tile and any compressed tiles.
         cols = tl.arange(0, BLOCK_K)
         out = output_ptr + rows[:, None] * OUT_ROW_STRIDE
         ptr = swa_ptr + rows[:, None] * SWA_ROW_STRIDE + cols[None, :] * SWA_COL_STRIDE
@@ -213,6 +213,9 @@ def _combine_prefill_indices_kernel(
             length = tl.load(swa_lens_ptr + rows * SWA_LENS_STRIDE, valid_rows, other=0)
             valid &= cols[None, :] < length[:, None]
         tl.store(out + cols[None, :], tl.where(valid, idx + (base - first)[:, None], -1), valid_rows[:, None])
+
+        if LONG_WIDTH == 0:
+            return
 
         long_end = tl.load(geometry_ptr + owner * PLAN_COLUMNS + 3, valid_owner, other=0)
         long_base = base + end - first
@@ -326,18 +329,16 @@ def combine_prefill_indices(
     rows, width = output.shape
     block_q, block_k = _DEFAULT_QUERY_TILE, _DEFAULT_INDEX_TILE
     whole_rows = (
-        long is not None
-        and rows >= _MIN_ROWS_FOR_WIDE_TILE
-        and num_reqs <= _MAX_REQUESTS_FOR_ROW_TILE
-        and swa.dtype == long.dtype == torch.int32
+        num_reqs <= _MAX_REQUESTS_FOR_ROW_TILE
+        and swa.dtype == torch.int32
         and swa.shape[1] == _SWA_WIDTH
-        and long.shape[1] == _LONG_WIDTH
-        and width == _SWA_WIDTH + _LONG_WIDTH
+        and (long is None or (long.dtype == torch.int32 and long.shape[1] == _LONG_WIDTH))
+        and width == (_SWA_WIDTH if long is None else _SWA_WIDTH + _LONG_WIDTH)
     )
     # Wider tiles amortize the owner lookup for large chunks with a small
     # number of requests. INT64 inputs use fewer query rows per tile.
     if whole_rows:
-        block_q, block_k = 16, _SWA_WIDTH
+        block_q, block_k = (64 if long is None else 16), _SWA_WIDTH
     elif long is not None and rows >= _MIN_ROWS_FOR_WIDE_TILE and 2 <= num_reqs <= _MAX_REQUESTS_FOR_WIDE_TILE:
         block_q = 8 if swa.dtype == torch.int64 or long.dtype == torch.int64 else 16
         block_k = _WIDE_INDEX_TILE
