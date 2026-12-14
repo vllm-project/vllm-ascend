@@ -1240,7 +1240,11 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
-def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, device_type):
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+    )
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1259,18 +1263,26 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
             lambda *args, _name=helper_name, **kwargs: pytest.fail(f"unexpected {_name} call"),
         )
     original_prepare_indices = ascend_gdn_attn_builder.prepare_chunk_indices
+    chunk_sizes = []
 
-    def prepare_indices_once(cu, chunk_size):
-        assert chunk_size == ascend_gdn_attn_builder._GDN_CHUNK_SIZE
+    def record_prepare_indices(cu, chunk_size):
+        chunk_sizes.append(chunk_size)
         return original_prepare_indices(cu, chunk_size)
 
-    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices_once)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", record_prepare_indices)
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder,
         cu_seqlens,
         torch.device("cpu"),
         build_device_metadata=False,
     )
+
+    assert chunk_sizes == ([64, 32] if device_type == AscendDeviceType.A5 else [64])
+    if device_type == AscendDeviceType.A5:
+        expected_chunk32 = original_prepare_indices(cu_seqlens, 32)
+        assert chunk_meta.chunk_indices_chunk32_host == tuple(expected_chunk32.to(torch.int64).flatten().tolist())
+    else:
+        assert chunk_meta.chunk_indices_chunk32_host is None
 
     assert chunk_meta.chunk_indices_chunk64 is None
     assert chunk_meta.chunk_offsets_chunk64 is None
