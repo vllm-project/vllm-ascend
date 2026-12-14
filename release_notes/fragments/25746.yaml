@@ -1,0 +1,10 @@
+pr: 25746
+entries:
+  - category: performance
+    text: >-
+      DeepSeek-V4.1 DSpark draft now reuses the target's packed Q-A/WKV projection,
+      takes the fused decode input projection, and writes its context KV through a
+      fused norm/RoPE/cast/store kernel. The draft's write coordinates are kept in
+      graph-stable buffers so FULL decode replay publishes the block KV. Measured on
+      a 950DT 1P1D deployment: unchanged draft acceptance (mean acceptance length
+      3.84, 56.7%) with a 200-prompt decode finishing in 20.3 s instead of 120.2 s.
