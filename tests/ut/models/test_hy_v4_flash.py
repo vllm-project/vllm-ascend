@@ -1051,26 +1051,20 @@ def test_flash_backend_uses_public_full_graph_replay():
     manager.model_runner.speculative_config = None
     manager.recovery_replayed_graphs = None
     descriptor = MagicMock(num_tokens=2, cg_mode=CUDAGraphMode.FULL)
-    forward_context = object()
+    # HY4 registers no host-side graph update tasks; replay must fall back to
+    # the public full-graph replay path.
+    manager.graphs = {descriptor: SimpleNamespace(tasks=[])}
     output = torch.tensor([7.0])
     with (
         patch.object(aclgraph_utils, "set_current_vllm_config", side_effect=lambda _: nullcontext()),
         patch("vllm.config.set_current_vllm_config", side_effect=lambda _: nullcontext()),
         patch.object(aclgraph_utils, "set_forward_context", return_value=nullcontext()),
-        patch.object(aclgraph_utils, "get_forward_context", return_value=forward_context),
+        patch.object(aclgraph_utils, "get_forward_context", return_value=object()),
         patch.object(aclgraph_utils.ModelCudaGraphManager, "run_fullgraph", return_value=output) as replay,
-        patch.object(
-            attention_backend.FlashAttentionImpl,
-            "update_graph_params",
-            wraps=attention_backend.FlashAttentionImpl.update_graph_params,
-        ) as update,
     ):
         result = manager.run_fullgraph(descriptor)
     assert result is output
     replay.assert_called_once_with(descriptor)
-    update.assert_called_once_with(
-        manager.update_stream, forward_context, 2, manager.vllm_config, None, draft_attn_metadatas=None
-    )
 
 
 @pytest.mark.parametrize("tuple_kv", [False, True])

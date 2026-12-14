@@ -185,11 +185,6 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
 
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod
-    def update_graph_params(*args, **kwargs):
-        # The captured operators read the runner's device metadata directly.
-        pass
-
-    @staticmethod
     def forward_paged(
         layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
     ):
