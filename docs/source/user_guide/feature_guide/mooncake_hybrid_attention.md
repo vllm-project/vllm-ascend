@@ -1,5 +1,7 @@
 # Mooncake Layerwise Hybrid Attention
 
+This document describes Mooncake layerwise hybrid attention, which extends KV cache pooling to models with multiple cache groups by saving and restoring each group's cache layer by layer, for users deploying hybrid-attention models with Mooncake KV cache pooling.
+
 ## Feature Introduction
 
 Mooncake layerwise hybrid attention extends KV cache pooling to models with
@@ -52,8 +54,8 @@ A hybrid model can use different block sizes and cache entries in different
 groups. Mooncake stores one object per group, logical block, and storing
 TP rank or head within each pipeline stage. PCP-sharded Mamba groups also
 include the PCP size and rank in their object keys. Replicated groups share
-objects across PCP ranks. Each object contains that group's layer data;
-range transfers read or write only the entries needed by the current layer.
+objects across PCP ranks. Each object contains that group's layer data.
+Range transfers read or write only the entries needed by the current layer.
 
 For example, a model may have the following layout:
 
