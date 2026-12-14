@@ -3,13 +3,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import torch_npu
+import torch_npu  # noqa: F401 - registers torch.npu
 
 from vllm_ascend.hisparse.avsg import runner
 from vllm_ascend.hisparse.avsg.worker import AVSGConnectorWorker
 
 
-@pytest.mark.skipif(not torch_npu.npu.is_available(), reason="requires an Ascend NPU")
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 @pytest.mark.parametrize("replay", [False, True], ids=["eager", "graph"])
 def test_capture_reset_survives_small_then_large_batch(replay):
     size, page = 8, 128

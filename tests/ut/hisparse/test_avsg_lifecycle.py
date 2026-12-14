@@ -5,8 +5,13 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 import torch
 from vllm.config.attention import HiSparseConfig
+from vllm_ascend.hisparse import avsg_enabled
 from vllm_ascend.hisparse.avsg import runner
 from vllm_ascend.hisparse.avsg import worker
+
+requires_avsg_core = unittest.skipUnless(
+    hasattr(HiSparseConfig(), "enable_avsg"), "AVSG Hot binding requires the companion Core patch"
+)
 
 class TestLifecycle(unittest.TestCase):
     def test_unpatched_core_selects_native_hisparse(self):
@@ -19,8 +24,12 @@ class TestLifecycle(unittest.TestCase):
             self.assertIs(sfa_v1.AscendSFABackend.get_impl_cls(), AscendHiSparseImpl)
 
     def test_opt_in(self):
-        self.assertFalse(HiSparseConfig().enable_avsg)
-        self.assertTrue(HiSparseConfig(enable_avsg=True).enable_avsg)
+        self.assertFalse(avsg_enabled(HiSparseConfig()))
+        if hasattr(HiSparseConfig(), "enable_avsg"):
+            self.assertTrue(avsg_enabled(HiSparseConfig(enable_avsg=True)))
+        else:
+            with self.assertRaises(ValueError):
+                HiSparseConfig(enable_avsg=True)
 
     def test_selected_implementation(self):
         from vllm_ascend.attention import sfa_v1
@@ -30,11 +39,12 @@ class TestLifecycle(unittest.TestCase):
         with patch.object(sfa_v1, "get_current_vllm_config", return_value=cfg):
             self.assertIs(sfa_v1.AscendSFABackend.get_impl_cls(), AscendHiSparseImpl)
             self.assertIs(sfa_v1.AscendSFABackend.get_builder_cls(), AscendHiSparseMetadataBuilder)
-            cfg.attention_config.hisparse_config = HiSparseConfig(enable_avsg=True)
+            cfg.attention_config.hisparse_config = NS(enable_avsg=True)
             self.assertIs(sfa_v1.AscendSFABackend.get_impl_cls(), AVSGImpl)
             self.assertIs(sfa_v1.AscendSFABackend.get_builder_cls(), AscendHiSparseMetadataBuilder)
             self.assertIs(AVSGImpl.forward,sfa_v1.AscendSFAImpl.forward)
 
+    @requires_avsg_core
     def test_native_registration_keeps_the_live_pool_on_duplicate(self):
         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core
         from vllm.v1.kv_cache_interface import HiSparseHotSpec
@@ -73,6 +83,7 @@ class TestLifecycle(unittest.TestCase):
             drop.assert_called_once_with(cfg)
             self.assertFalse(w._initialized)
 
+    @requires_avsg_core
     def test_retry_and_rebuild(self):
         cfg = NS(parallel_config=NS(tensor_parallel_size=1), speculative_config=None,
                  scheduler_config=NS(max_num_seqs=1), model_config=NS(enforce_eager=True))

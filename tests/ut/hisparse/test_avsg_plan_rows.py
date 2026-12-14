@@ -4,12 +4,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch_npu
+import torch_npu  # noqa: F401 - registers torch.npu
 
 from vllm_ascend.hisparse.avsg.lifecycle import update_plan_rows
 
 
-@pytest.mark.skipif(not torch_npu.npu.is_available(), reason="requires an Ascend NPU")
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 def test_plan_rows_invalidate_only_affected_requests():
     def integers(*values):
         return torch.tensor(values, dtype=torch.int32, device="npu")

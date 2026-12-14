@@ -65,6 +65,11 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+def _uses_memfabric(transfer: KVTransferConfig) -> bool:
+    extra_config = transfer.kv_connector_extra_config or {}
+    return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
+
+
 class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
@@ -251,18 +256,21 @@ class MooncakePullConnector(MooncakeBaseConnector):
         super().__init__(vllm_config, role, kv_cache_config)
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = MooncakePullConnectorScheduler(vllm_config, str(self.engine_id), kv_cache_config)
+            self.connector_scheduler = self._create_scheduler(vllm_config, kv_cache_config)
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = self._create_worker(vllm_config, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def _create_scheduler(
+        self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig"
+    ) -> MooncakePullConnectorScheduler:
+        return MooncakePullConnectorScheduler(vllm_config, str(self.engine_id), kv_cache_config)
+
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig") -> MooncakePullConnectorWorker:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
-        if transfer.kv_connector == "MooncakeConnectorV2" and (
-            transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
-        ):
+        if _uses_memfabric(transfer):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
@@ -287,9 +295,24 @@ class MooncakePushConnector(MooncakeBaseConnector):
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = MooncakePushConnectorScheduler(vllm_config, str(self.engine_id), kv_cache_config)
         elif role == KVConnectorRole.WORKER:
-            self.connector_worker = MooncakePushConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+            self.connector_worker = self._create_worker(vllm_config, kv_cache_config)
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
+
+    def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig") -> MooncakePushConnectorWorker:
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None
+        if not _uses_memfabric(transfer):
+            return MooncakePushConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
+
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
+            _HiSparsePushWorker,
+            _MemFabricPushWorker,
+        )
+
+        if transfer.is_kv_consumer and kv_cache_config.hisparse_host_num_blocks is not None:
+            return _HiSparsePushWorker(vllm_config, str(self.engine_id), kv_cache_config)
+        return _MemFabricPushWorker(vllm_config, str(self.engine_id), kv_cache_config)
 
     @property
     def supports_layerwise_buffer_reuse(self) -> bool:

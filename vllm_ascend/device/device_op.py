@@ -199,11 +199,9 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def host_register_flags() -> int:
-        """ACL host registration flags for the standard runtime ABI."""
-        # PINNED prevents paging while MAPPED exposes the host allocation to
-        # NPU kernels. Both flags are required by the standard runtime path.
-        # TODO: unify flags when supported CANN runtimes accept the same ABI.
-        return ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED
+        """ACL host registration flags for all Ascend device families."""
+        # PINNED is unnecessary for UVA and can fail on newer HDK versions.
+        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):
@@ -781,7 +779,8 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        if use_kimi_path or return_lse or rope_head_dim == 0:
+        use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
@@ -1213,12 +1212,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
-    def host_register_flags() -> int:
-        # A5 runtime rejects the redundant PINNED hint with error 107000.
-        # MAPPED works for both malloc-host allocations and shared mappings.
-        return ACL_HOST_REG_MAPPED
-
-    @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
         from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
@@ -1361,7 +1354,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=act_quant_type,
-                scale_alg=get_dynamic_mx_quant_scale_alg(),
+                scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=act_quant_type),
             )
 
         return hidden_states, A5DeviceAdaptor.maybe_normalize_mxfp_scale_layout(dynamic_scale)

@@ -2,6 +2,7 @@
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 variants:
   ascend_w8a8:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3.8-27B-w8a8
     precision: int8
     label: W8A8 (Ascend)
@@ -55,8 +56,6 @@ variants:
           - '0.85'
           - '--compilation-config'
           - '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}'
-        extra_env:
-          VLLM_USE_MODELSCOPE: 'True'
     description: 'ModelSlim INT8 W8A8 for Ascend NPU — 32.1 GB: 1 NPU. Requires --quantization ascend.'
   fp8:
     hardware_overrides:
@@ -91,6 +90,8 @@ features:
               - '--speculative-config'
               - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
 meta:
+  default_variant:
+    ascend_910b: ascend_w8a8
   date_updated: 2026-11-17
   hardware:
     ascend_950pr: verified

@@ -207,9 +207,9 @@ class MemFabricSharedHostRegion:
             group.cpu_all_reduce_(failures)
             if failures.item():
                 raise RuntimeError(f"A2 HiSparse Host mapping failed: {error or 'on another TP rank'}")
-            from vllm.logger import init_logger
+            from vllm.logger import logger
 
-            init_logger(__name__).info(
+            logger.info(
                 "A2 HiSparse PD pool rank=%d inode=%d bytes=%d transport_alias=%s",
                 group.rank_in_group, os.fstat(fd).st_ino, pool_size, leader,
             )
@@ -420,7 +420,7 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
         if child.get("kv_connector") != "MooncakeConnectorV2" or child.get("kv_role") not in ("kv_consumer", "kv_both"):
             continue
         extra = child.get("kv_connector_extra_config") or {}
-        if extra.get("transfer_backend") == "memfabric" and not extra.get("use_layerwise", False):
+        if extra.get("transfer_backend") == "memfabric":
             return True
     return False
 

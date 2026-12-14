@@ -20,7 +20,13 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
+from vllm_ascend.ascend_forward_context import (
+    _EXTRA_CTX,
+    MoECommType,
+    get_mrv2_draft_routing_config,
+    mrv2_draft_routing_context,
+    select_draft_moe_comm_routes,
+)
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
     set_draft_graph_prefill_params,
@@ -64,29 +70,12 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         *,
+        is_draft_model_prefill: bool,
         decode_request_sizes: Sequence[int] | None = None,
     ):
-        # Upstream uses num_speculative_steps + 1 as the draft-prefill query
-        # length and 1 for draft decode.
-        # vLLM #63406 keys uniform decode graphs by request count.
-        decode_query_len = max(decode_query_lens)
-        if (
-            decode_query_len == 1
-            and decode_request_sizes is not None
-            and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and is_drafter_moe_model(vllm_config)
-        ):
-            # Upstream expands this independent draft grid beyond the target
-            # capture bound (#63406). ALLTOALL preprocess synchronizes
-            # dynamic token counts on the host and cannot run in FULL.
-            # Native dispatch keeps larger batches eager, with all their
-            # requests/tokens, when they have no compatible capture size.
-            decode_request_sizes = [
-                size
-                for size in decode_request_sizes
-                if select_moe_comm_method(size, vllm_config) != MoECommType.ALLTOALL
-            ]
-        if decode_query_len > 1:
+        # Draft prefill also has query length one when the target skips verification.
+        self.is_draft_model_prefill = is_draft_model_prefill
+        if self.is_draft_model_prefill:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
         super().__init__(
             vllm_config,
@@ -98,6 +87,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             decode_request_sizes=decode_request_sizes,
         )
 
+        self._exclude_alltoall_full_graphs(vllm_config)
+
         # Upstream constructs graph managers without a speculator reference.
         # AscendTargetDependentARSpeculator attaches it after construction so replay
         # can rebuild draft metadata and update graph parameters.
@@ -107,14 +98,46 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # speculative decoding), so derive them from the capture descriptors
         # instead of the raw config sizes.
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
-        # Upstream uses num_speculative_steps + 1 as the draft-prefill query
-        # length and 1 for draft decode.
-        self.is_draft_model_prefill = decode_query_len > 1
         if super().needs_capture():
             if self.is_draft_model_prefill:
                 set_draft_graph_prefill_params(self.capture_sizes)
             else:
                 set_draft_graph_params(self.capture_sizes)
+
+    def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
+        full_mode = CUDAGraphMode.FULL
+        full_descs = self._capture_descs.get(full_mode, [])
+        if not full_descs or not is_drafter_moe_model(vllm_config):
+            return
+        draft_config = get_mrv2_draft_routing_config() or vllm_config
+        # Prefill descriptors can contain several tokens per request.
+        # AllToAll synchronizes on the host and cannot run in FULL graphs.
+        rejected = set()
+        for num_tokens in {desc.num_tokens for desc in full_descs}:
+            default_route, layer_routes = select_draft_moe_comm_routes(num_tokens, draft_config)
+            routes = layer_routes.values() if layer_routes else (default_route,)
+            if MoECommType.ALLTOALL in routes:
+                rejected.add(num_tokens)
+        if not rejected:
+            return
+        eligible = [desc for desc in full_descs if desc.num_tokens not in rejected]
+        if eligible:
+            self._capture_descs[full_mode] = eligible
+        else:
+            del self._capture_descs[full_mode]
+
+        # The uniform tables are indexed by request count. Truncate at the
+        # first AllToAll descriptor so lookup indices stay valid.
+        for table in self._decode_descs.values():
+            for index, desc in enumerate(table):
+                if desc.cg_mode == full_mode and desc.num_tokens in rejected:
+                    del table[index:]
+                    break
+
+        for candidates in self._candidates.values():
+            candidates[:] = [
+                desc for desc in candidates if desc.cg_mode != full_mode or desc.num_tokens not in rejected
+            ]
 
     def capture(
         self,
@@ -136,8 +159,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
-
-            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
+            # vLLM 0.34 passes warmup. Main prepares the same inputs without it.
+            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (
@@ -165,10 +188,17 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                         num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                     )
                 seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
+                # The parent now passes FULL while recording a full graph.
+                # Record the draft steps directly; FULL on this descriptor
+                # would make _multi_step_decode replay the unfinished graph.
                 return lambda cg_mode: forward_fn(
                     num_reqs,
                     cg_mode == CUDAGraphMode.PIECEWISE,
-                    BatchExecutionDescriptor(cg_mode=cg_mode, num_tokens=num_tokens, num_reqs=num_reqs),
+                    BatchExecutionDescriptor(
+                        cg_mode=CUDAGraphMode.NONE if cg_mode == CUDAGraphMode.FULL else cg_mode,
+                        num_tokens=num_tokens,
+                        num_reqs=num_reqs,
+                    ),
                     num_tokens_across_dp,
                     seq_lens_cpu_upper_bound,
                     # vLLM #60335 added `num_speculative_steps` on main.
@@ -211,6 +241,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # passes VllmConfig directly through the graph-update interfaces.
         with (
             set_current_vllm_config(draft_vllm_config),
+            mrv2_draft_routing_context(draft_vllm_config),
             set_forward_context(
                 attn_metadata,
                 draft_vllm_config,

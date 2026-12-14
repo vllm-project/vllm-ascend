@@ -20,6 +20,7 @@ def config():
     from vllm.config import KVTransferConfig
 
     return NS(
+        attention_config=NS(hisparse_config=None),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",
@@ -94,7 +95,8 @@ def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     tp_group = NS(rank_in_group=rank, world_size=tp_size)
     expected_group = tp_group if tp_size > 1 else None
 
-    def allocate(sizes, *, group):
+    def allocate(sizes, *, group, a2_pd, place_pages):
+        assert not a2_pd and not place_pages
         assert sizes == [64] and group is expected_group
         return region
 
@@ -136,8 +138,9 @@ def test_core_pool_plan_selects_memfabric_allocator(
     import vllm.config as core_config
     import vllm.distributed as distributed
     from vllm.v1.hisparse import layout, runtime
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
@@ -164,7 +167,10 @@ def test_core_pool_plan_selects_memfabric_allocator(
     assert not private_backend.supports_shared_host_pool
     alignment = runtime.SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     page_bytes = alignment + alignment // 2
-    source_group = NS(host_resident=True, kv_cache_spec=NS(page_size_bytes=page_bytes, block_size=128))
+    source_spec = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=1, dtype=torch.int8, page_size_padded=page_bytes
+    )
+    source_group = KVCacheGroupSpec(["source"], source_spec, host_resident=True)
     with host_pool.plan_shared_host_pool(config.kv_transfer_config):
         plan = layout.create_hisparse_layout(config, [source_group], host_budget=7 * alignment)
     assert core_hisparse_backend.get_hisparse_backend() is private_backend
@@ -177,7 +183,8 @@ def test_core_pool_plan_selects_memfabric_allocator(
     region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=0)
 
-    def allocate_shared(sizes, *, group):
+    def allocate_shared(sizes, *, group, a2_pd, place_pages):
+        assert not a2_pd and not place_pages
         assert shared or connector == "pd_memfabric"
         assert sizes == [64]
         assert group is (tp_group if shared else None)
@@ -235,7 +242,7 @@ def test_memfabric_requires_hisparse_connector(monkeypatch, config):
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")
-def test_external_connector_constructs_own_worker(monkeypatch):
+def test_external_connector_constructs_own_worker(monkeypatch, config):
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
 
@@ -245,7 +252,7 @@ def test_external_connector_constructs_own_worker(monkeypatch):
     monkeypatch.setattr(KVConnectorBase_V1, "__init__", lambda *args: None)
     monkeypatch.setattr(core_worker, "get_hisparse_backend", lambda: object())
     cache_config = NS(hisparse_host_num_blocks=64)
-    connector = HiSparseConnector(NS(), KVConnectorRole.WORKER, cache_config)
+    connector = HiSparseConnector(config, KVConnectorRole.WORKER, cache_config)
     assert type(connector.connector_worker) is AscendHiSparseConnectorWorker
     assert connector.connector_worker.kv_cache_config is cache_config
     assert connector.connector_scheduler is None

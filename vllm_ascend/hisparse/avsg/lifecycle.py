@@ -1,6 +1,6 @@
 """Batch the AVSG adapter's per-request metadata comparisons before native AVSG Match."""
-import triton
-import triton.language as tl
+
+from vllm.triton_utils import tl, triton
 
 
 @triton.jit
