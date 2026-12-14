@@ -211,6 +211,8 @@ jobs:
   build:
     needs: generate-matrix
     name: Build nightly-${{ inputs.target }}-${{ matrix.os }}-${{ matrix.arch_name }}
+    # LQDLove 模拟仓库：1号 runner 无 docker，跳过真实构建，由下方 simulate-build 顶替
+    if: ${{ github.repository != 'LQDLove/vllm-ascend' }}
     runs-on: ${{ matrix.arch_runner }}
     strategy:
       fail-fast: false
@@ -338,6 +340,17 @@ jobs:
         if: ${{ inputs.should_push && github.repository_owner == 'vllm-project' && steps.login-swr.conclusion == 'success' }}
         run: |
           echo "nightly test image pushed: ${{ steps.build.outputs.image }}"
+
+  simulate-build:
+    name: Build nightly-${{ inputs.target }} (simulated)
+    if: ${{ github.repository == 'LQDLove/vllm-ascend' }}
+    runs-on: linux-amd64-cpu-4
+    steps:
+      - name: Simulated nightly image build
+        run: |
+          echo "LQDLove 模拟仓库：1号 runner 无 docker，跳过真实 docker 构建"
+          echo "simulated image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-ci-${{ inputs.vllm_ascend_branch }}-${{ inputs.target }}"
+          echo "simulate_build=true"
 
   merge-image:
     name: Merge multi-arch nightly-${{ inputs.target }}
