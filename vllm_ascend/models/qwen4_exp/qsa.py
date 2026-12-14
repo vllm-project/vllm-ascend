@@ -28,6 +28,7 @@ from torch import nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
+    get_dcp_group,
     get_pcp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -57,6 +58,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
@@ -161,7 +163,8 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
 
-from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace
+from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace, use_local_decode_for_step
+from .qsa_local_decode import qsa_local_decode
 from .topk_buffer import share_topk_buffer
 from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
@@ -1239,6 +1242,25 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         key_cache, value_cache = kv_cache[:2]
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
+        table = getattr(attn_metadata, "qsa_local_decode_table", None)
+        if table is not None and getattr(layer, "use_local_decode", False) and not layer.indexer.skip_topk:
+            # Each LI-v2 selection must finish before its gathered indexer workspace is reused.
+            if dcp_topk is not None:
+                for _, select in dcp_topk:
+                    select()
+            qsa_local_decode(
+                query[:num_tokens].contiguous(),
+                key_cache,
+                value_cache,
+                compact_indices,
+                table,
+                token_to_req[:num_tokens],
+                logical_positions[:num_tokens],
+                seq_lens[:num_tokens],
+                output[:num_tokens],
+                get_dcp_group().device_group,
+            )
+            return output
         if batches is not None:
             selected_end = 0
             for batch in batches:
@@ -1425,6 +1447,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
+    local_kv_min_pages: int | None = None
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
@@ -1451,6 +1474,13 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         parallel = getattr(vllm_config, "parallel_config", None)
         if parallel is not None and parallel.decode_context_parallel_size > 1:
             self.supports_draft_decode_metadata_update = False
+            self.local_kv_min_pages = (
+                get_ascend_config().sparse_decode_local_kv_min_pages
+                if getattr(vllm_config.model_config, "enforce_eager", False)
+                and not vllm_config.parallel_config.pcp_shard_decode_requests
+                and vllm_config.speculative_config is None
+                else None
+            )
 
     def prepare_step_metadata(
         self,
@@ -1626,6 +1656,16 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             metadata.qsa_dcp_batches = qsa_gather_batches(
                 common_attn_metadata, self.vllm_config, metadata, GBSA_PAGE_SIZE
             )
+            context = common_attn_metadata.pcp_context
+            if (
+                not for_capture
+                and not full_graph_mode
+                and context is not None
+                and use_local_decode_for_step(context, metadata.qsa_dcp_batches, self.local_kv_min_pages)
+            ):
+                metadata.qsa_local_decode_table = context.global_block_tables[common_attn_metadata.pcp_cache_group_idx][
+                    : context.global_batch.num_reqs
+                ]
             phases = common_attn_metadata.is_prefilling
             if not for_capture and phases is not None and phases.device.type == "cpu":
                 offsets = common_attn_metadata.query_start_loc_cpu
@@ -2081,6 +2121,21 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise ValueError(f"QSA DCP GBSA requires compression ratio {GBSA_COMPRESS_RATIO}")
         self.is_mtp_qsa = "mtp" in prefix.split(".")
         self.qsa_kv_format = kv_format
+        parallel = vllm_config.parallel_config
+        self.use_local_decode = (
+            use_dcp
+            and getattr(vllm_config.model_config, "enforce_eager", False)
+            and get_ascend_config().sparse_decode_local_kv_min_pages is not None
+            and kv_format is QSAKVCacheFormat.BF16
+            and indexer_format is QSAIndexerFormat.BF16
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and not self.is_mtp_qsa
+            and not hisparse
+            and self.head_dim == 256
+            and parallel.decode_context_parallel_size == 2
+            and parallel.cp_kv_cache_interleave_size == GBSA_PAGE_SIZE
+            and get_dcp_group().ranks == get_pcp_group().ranks
+        )
         self.indexer.configure_cache_format(indexer_format)
 
         if use_mxfp8 and self.head_dim != MXFP8_HEAD_DIM:

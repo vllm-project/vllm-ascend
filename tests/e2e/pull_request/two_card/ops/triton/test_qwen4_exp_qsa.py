@@ -63,3 +63,33 @@ def test_qsa_gbsa_preparation_ragged_noncontiguous_table() -> None:
     torch.testing.assert_close(visible.cpu(), torch.tensor([19, 32], dtype=torch.int32), rtol=0, atol=0)
     torch.testing.assert_close(cu_query.cpu(), torch.tensor([0, 1, 2], dtype=torch.int64), rtol=0, atol=0)
     torch.testing.assert_close(row_table.cpu(), block_table.cpu(), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_qsa_dcp_preparation_keeps_only_owned_groups_and_residual() -> None:
+    # Row 0 spans three pages and ends on owner 0. Row 1 has no KV on owner 1.
+    compact = torch.tensor(
+        [[0, 31, 32, 63, 64, 260, -1, -1], [4, 31, -1, -1, -1, -1, -1, -1]], dtype=torch.int32, device="npu"
+    )
+    lengths = torch.tensor([261, 128], dtype=torch.int32, device="npu")
+    table = torch.tensor([[3, 0], [1, 2]], dtype=torch.int32, device="npu")
+    for rank, expected_groups, expected_lengths in (
+        (0, [[0, 31, 32], [4, 31]], [133, 128]),
+        (1, [[0, 31], []], [128, 0]),
+    ):
+        sparse, counts, visible, _, _ = prepare_qsa_gbsa_inputs(
+            compact,
+            lengths.long() - 1,
+            lengths,
+            torch.arange(2, dtype=torch.int32, device="npu"),
+            table,
+            num_kv_heads=1,
+            query_start_loc=torch.arange(3, dtype=torch.int64, device="npu"),
+            saved_row_lengths=True,
+            dcp_size=2,
+            dcp_rank=rank,
+        )
+        assert visible.tolist() == expected_lengths
+        assert counts[0].tolist() == [len(row) for row in expected_groups]
+        for i, expected in enumerate(expected_groups):
+            assert sparse[0, i, : len(expected)].tolist() == expected

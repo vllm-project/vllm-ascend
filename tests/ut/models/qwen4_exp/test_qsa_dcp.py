@@ -4,6 +4,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -45,6 +46,86 @@ def _gather_inputs(page, lengths, table, local, seq_lens, allocated):
     return common, SimpleNamespace(
         num_actual_tokens=n, seq_lens=seq_lens, logical_positions=seq_lens - 1, token_to_req=torch.arange(n)
     )
+
+
+@pytest.mark.parametrize(
+    "changes,pages,threshold,expected",
+    [
+        ({}, [2, 2], 4, True),  # Aggregate the whole step, including multiple gather batches.
+        ({}, [3], 4, False),
+        ({}, [5], 4, True),
+        ({}, [32], None, False),  # No opt-in, even for a large gather.
+        ({"num_draft_tokens": 1}, [4], 4, False),
+        ({"num_tokens_after_padding": 3}, [4], 4, False),
+        ({"is_prefilling_np": np.array([False, True])}, [4], 4, False),
+        ({"is_dummy": True}, [4], 4, False),
+        ({"num_scheduled_tokens": np.array([2, 0])}, [4], 4, False),
+    ],
+)
+def test_local_decode_routes_on_global_gather_extent(changes, pages, threshold, expected):
+    fields = dict(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        num_tokens=2,
+        num_tokens_after_padding=2,
+        is_dummy=False,
+        num_draft_tokens=0,
+        num_scheduled_tokens=np.ones(2, dtype=int),
+        is_prefilling_np=np.zeros(2, dtype=bool),
+    )
+    batch = SimpleNamespace(**(fields | changes))
+    plans = [SimpleNamespace(blocks=torch.empty(n, device="meta")) for n in pages]
+    assert qsa_dcp.use_local_decode_for_step(SimpleNamespace(global_batch=batch), plans, threshold) is expected
+
+
+@pytest.mark.parametrize(
+    "min_pages,for_capture,expected_local", [(2, False, True), (3, False, False), (2, True, False)]
+)
+def test_replicated_decode_builder_keeps_the_owner_table(monkeypatch, min_pages, for_capture, expected_local):
+    # A replicated decode has no partitioned Q view, but still needs the rank's
+    # original physical KV page IDs, not the read table for a gathered workspace.
+    group = 1
+    owner_table = torch.tensor([[7, 3], [9, 4]], dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        num_tokens=2,
+        num_tokens_after_padding=2,
+        is_dummy=False,
+        num_draft_tokens=0,
+        is_prefilling_np=np.zeros(2, dtype=bool),
+        num_scheduled_tokens=np.ones(2, dtype=int),
+        seq_lens_cpu_upper_bound=torch.tensor([127, 129]),
+    )
+    context = SimpleNamespace(
+        global_batch=batch,
+        global_block_tables=(torch.zeros_like(owner_table), owner_table),
+        local_to_global_req_indices=None,
+        global_block_table_num_blocks=None,
+    )
+    offsets = torch.arange(3, dtype=torch.int32)
+    common = SimpleNamespace(
+        pcp_context=context,
+        pcp_cache_group_idx=group,
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+        num_actual_tokens=2,
+        is_prefilling=torch.zeros(2, dtype=torch.bool),
+    )
+    builder = object.__new__(qsa.AscendQSAMetadataBuilder)
+    builder.local_kv_min_pages = min_pages
+    builder.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=128),
+        model_config=SimpleNamespace(max_model_len=4096),
+        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
+    )
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAMetadataBuilder, "build", lambda *_: SimpleNamespace())
+    metadata = builder.build(0, common, for_capture=for_capture)
+    assert metadata.qsa_dcp_batches[0].views
+    if expected_local:
+        torch.testing.assert_close(metadata.qsa_local_decode_table, owner_table)
+    else:
+        assert not hasattr(metadata, "qsa_local_decode_table")
 
 
 @pytest.mark.parametrize(
@@ -152,6 +233,36 @@ def test_topk_overlaps_main_gathers(monkeypatch, index_capacity, main_capacity, 
         indexer.skip_topk = True
         layer._run_qsa(*args)
         assert events == ["store", "sync", "attn", "sync", "attn"]
+
+
+def test_local_decode_consumes_selections_before_workspace_reuse(monkeypatch):
+    # One shared indexer gather buffer is overwritten as the generator advances.
+    topk = torch.full((2, 4), -1, dtype=torch.int32)
+    slot = torch.zeros((), dtype=torch.int32)
+
+    def batches():
+        for row in range(2):
+            slot.fill_(row + 7)
+            yield row + 1, lambda row=row: topk[row].fill_(slot)
+
+    def local(query, key, value, compact, table, requests, positions, lengths, output, group):
+        output.copy_(compact[:, :1, None].expand_as(output))
+
+    monkeypatch.setattr(qsa, "get_dcp_group", lambda: SimpleNamespace(device_group=None))
+    monkeypatch.setattr(qsa, "qsa_local_decode", local)
+    layer = SimpleNamespace(
+        use_local_decode=True,
+        indexer=SimpleNamespace(compress_ratio=4, token_topk=4, skip_topk=False),
+        topk_indices_buffer=topk,
+    )
+    query = torch.ones(2, 2, 1)
+    cache = torch.zeros(1, 128, 1, 1)
+    metadata = SimpleNamespace(num_actual_tokens=2, qsa_local_decode_table=torch.zeros(2, 1))
+    rows = torch.arange(2)
+    result = qsa.AscendQSAImpl._dispatch_qsa(
+        None, layer, query, (cache, cache), metadata, torch.empty_like(query), rows, rows, rows + 1, dcp_topk=batches()
+    )
+    torch.testing.assert_close(result, torch.tensor([[[7.0], [7.0]], [[8.0], [8.0]]]))
 
 
 def _check_gather(rank, interleave, ratio, factor, *, decode=False, hnd=False, heads=1):

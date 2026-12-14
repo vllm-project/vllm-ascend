@@ -4,7 +4,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS
 
 
 @triton.jit
@@ -46,6 +46,9 @@ def _prepare_qsa_gbsa_rows_kernel(
     REQUEST_LAYOUT: tl.constexpr,
     SORT_COMPLETE_GROUPS: tl.constexpr,
     SAVED_ROW_LENGTHS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -63,6 +66,8 @@ def _prepare_qsa_gbsa_rows_kernel(
         other=-1,
     ).to(tl.int32)
     valid_tail = (tail_offsets < RESIDUAL_TOKENS) & (tail_tokens >= 0) & (tail_tokens < length)
+    if DCP_SIZE > 1:
+        valid_tail = valid_tail & (tail_tokens < current_visible)
     tail_end = tl.max(tl.where(valid_tail, tail_tokens + 1, 0), 0)
     # The compact LI-v2 buffer is the selection contract. In MTP skip-topk
     # steps its three tail slots still describe step 0, while positions and
@@ -75,6 +80,15 @@ def _prepare_qsa_gbsa_rows_kernel(
         indices + row * indices_row_stride + columns * indices_column_stride, columns < GROUPS, other=-1
     ).to(tl.int32)
     valid = (columns < GROUPS) & (group >= 0) & (group < visible // COMPRESS_RATIO)
+    if DCP_SIZE > 1:
+        # Main KV is page-striped; the indexer returns global group IDs.
+        GROUPS_PER_PAGE: tl.constexpr = PAGE_SIZE // COMPRESS_RATIO
+        page = group // GROUPS_PER_PAGE
+        valid = valid & (page % DCP_SIZE == DCP_RANK)
+        group = tl.where(valid, page // DCP_SIZE * GROUPS_PER_PAGE + group % GROUPS_PER_PAGE, -1)
+        stripe = visible // (PAGE_SIZE * DCP_SIZE)
+        remainder = visible % (PAGE_SIZE * DCP_SIZE) - PAGE_SIZE * DCP_RANK
+        visible = stripe * PAGE_SIZE + tl.minimum(tl.maximum(remainder, 0), PAGE_SIZE)
     count = tl.sum(valid.to(tl.int32), 0)
     if SORT_COMPLETE_GROUPS:
         # Restore the locality contract from PR #23760. GBSA consumes the
@@ -132,6 +146,8 @@ def prepare_qsa_gbsa_inputs(
     *,
     sort_complete_groups: bool = True,
     saved_row_lengths: bool = False,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -139,10 +155,16 @@ def prepare_qsa_gbsa_inputs(
     are implicit (residual_block_mode=1); explicit indices contain full groups only.
     The packed tail slots define the residual visibility so MTP skip-topk steps
     reuse both parts of the step-0 selection.
+    For page-striped DCP, block_table addresses only this owner's pages.
+    Prepare one row per decode query, not one per request.
     Every output element is written before use. No device-to-host reads or
     process-global tensor cache are introduced; inputs can change every call.
     """
     rows = compact_indices.shape[0]
+    if not 0 <= dcp_rank < dcp_size:
+        raise ValueError("invalid QSA DCP rank/size")
+    if dcp_size > 1 and not saved_row_lengths:
+        raise ValueError("DCP GBSA requires one packed decode query per request")
     if saved_row_lengths and (query_start_loc is None or rows != seq_lens.shape[0]):
         raise ValueError("saved GBSA row lengths require one packed query per request")
     groups = compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS
@@ -207,6 +229,9 @@ def prepare_qsa_gbsa_inputs(
         REQUEST_LAYOUT=query_start_loc is not None,
         SORT_COMPLETE_GROUPS=sort_complete_groups,
         SAVED_ROW_LENGTHS=saved_row_lengths,
+        PAGE_SIZE=GBSA_PAGE_SIZE,
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table

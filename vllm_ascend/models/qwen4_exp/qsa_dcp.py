@@ -20,6 +20,28 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import resolve_qsa_kv_layout
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig
 
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+
+def use_local_decode_for_step(
+    context: "AscendPCPAttentionContext | None", batches: list["QSAGatherBatch"], min_pages: int | None
+) -> bool:
+    """Route on the main gather's global plan, never rank-local views or device values."""
+    if min_pages is None or context is None:
+        return False
+    batch = context.global_batch
+    n = batch.num_reqs
+    return (
+        not batch.is_dummy
+        and batch.num_draft_tokens == 0
+        and 0 < n == batch.num_reqs_after_padding == batch.num_tokens == batch.num_tokens_after_padding
+        # blocks.numel() is host shape metadata. The parent assigns the same
+        # padded send extent to every peer, even when physical page IDs differ.
+        and sum(plan.blocks.numel() for plan in batches) >= min_pages
+        and not batch.is_prefilling_np[:n].any()
+        and bool((batch.num_scheduled_tokens[:n] == 1).all())
+    )
+
 
 def supports_dcp(model_config: "ModelConfig") -> bool:
     if getattr(model_config, "architecture", None) not in (

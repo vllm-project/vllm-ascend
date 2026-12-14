@@ -685,6 +685,7 @@ class AscendConfig:
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
             "sfa_dcp_force_tmajor_restore": false,
+            "sparse_decode_local_kv_min_pages": null,
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -821,6 +822,7 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
+    sparse_decode_local_kv_min_pages: int | None = Field(default=None, gt=0, strict=True)
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
     enable_pcp_o_proj_weight_sharding: bool = True
