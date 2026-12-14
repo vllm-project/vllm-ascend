@@ -35,6 +35,12 @@ per-request history cannot be extended (first LIM call, hot region allocated or
 freed, rewound sequence), 0 when it can. ``num_valid_rows`` bounds the real
 requests; graph padding appends the rest. ``dst_slot = -1`` means "no hot slot"
 (null).
+
+Copy-SFA v2 (``_copysfa_v2_requested``): routing through the rewritten upstream
+operator ``torch.ops.copy_sfa_hisparse``, an independent custom-op package with
+a byte-identical keyword contract; LIM and the host-address view stay on the
+delivered package. The operator is loaded at engine init and requires its vendor
+directory on ``ASCEND_CUSTOM_OPP_PATH`` before process start.
 """
 
 from __future__ import annotations
@@ -88,14 +94,43 @@ def fused_ops_enabled() -> bool:
     return os.environ.get("VLLM_ASCEND_HISPARSE_FUSED", "").lower() in ("1", "copy_sfa", "true")
 
 
-def _missing_native_ops(namespace: Any) -> list[str]:
-    return [name for name in (_NATIVE_LIM, _NATIVE_COPY_SFA, _NATIVE_HOST_VIEW) if not hasattr(namespace, name)]
+# The rewritten upstream Copy-SFA operator: an independent CANN custom-op
+# package whose ``torch.ops.copy_sfa_hisparse`` entry point takes the same
+# keyword arguments as the delivered v1 call. LIM and the host-address view
+# stay on the delivered package either way.
+_COPYSFA_V2_PACKAGE = "hisparse_fused_scatter_copy_quant_sparse_flash_attention"
 
 
-def _native_namespace() -> Any:
+def _copysfa_v2_requested() -> bool:
+    """Whether Copy-SFA routes through the rewritten upstream operator.
+
+    Read once at fused-ops creation, not per call. The typed switch is the
+    HiSparse attention config field ``copysfa_v2``; the environment variable
+    is the transitional operational switch until that field lands in vLLM
+    core config.
+    """
+    try:
+        from vllm.config import get_current_vllm_config
+
+        cfg = get_current_vllm_config().attention_config.hisparse_config
+        if bool(getattr(cfg, "copysfa_v2", False)):
+            return True
+    except Exception:
+        pass
+    return os.environ.get("VLLM_ASCEND_HISPARSE_COPYSFA_V2", "").lower() in ("1", "true")
+
+
+def _missing_native_ops(namespace: Any, *, v2: bool = False) -> list[str]:
+    # With v2, Copy-SFA itself comes from the rewritten package; the delivered
+    # one only has to provide LIM and the host-address view.
+    required = (_NATIVE_LIM, _NATIVE_HOST_VIEW) if v2 else (_NATIVE_LIM, _NATIVE_COPY_SFA, _NATIVE_HOST_VIEW)
+    return [name for name in required if not hasattr(namespace, name)]
+
+
+def _native_namespace(*, v2: bool = False) -> Any:
     """The kernels' torch namespace, importing their package once to register it."""
     namespace = getattr(torch.ops, _NATIVE_NAMESPACE)
-    if _missing_native_ops(namespace):
+    if _missing_native_ops(namespace, v2=v2):
         try:
             # The package publishes the CANN op package path, then imports the
             # extension that registers the namespace.
@@ -151,6 +186,10 @@ class AscendHiSparseFusedOps:
         # compare equal to it and every offloaded page or empty hot entry must.
         self.resident_null_block = 0
         self._native = None
+        # Copy-SFA v2: the decision is made once, here; the operator itself is
+        # loaded during engine init (create_fused_ops), never lazily mid-graph.
+        self._copysfa_v2_requested = _copysfa_v2_requested()
+        self._copysfa_v2 = None
         self._noncontig_logged = False
         # One-shot dump of every LIM argument's shape/dtype on the first real
         # call: the capture-time first invocation allocates ~1.31 GiB inside
@@ -611,7 +650,7 @@ class AscendHiSparseFusedOps:
         dram = host.view(torch.int8).view(-1, LIM_CACHE_BLOCK_SIZE, 1, C8_ROW_BYTES)
         address = cache.runtime.cache_ops.host_mapping.address_of(dram)
         out = self.copy_out[rows][:tokens]
-        native.hisparse_fused_copy_sfa_c8(
+        copy_sfa_args = dict(
             query=torch.cat((query[:tokens], query_rope[:tokens]), dim=-1),
             hbm_kv_bytes=hbm_bytes,
             dram_kv_bytes=native.hisparse_c8_host_view(dram, address, query.device),
@@ -633,13 +672,46 @@ class AscendHiSparseFusedOps:
             # keeps 0 as its null page.
             resident_block_null_value=self.resident_null_block,
         )
+        # The rewritten upstream operator takes the identical keyword contract.
+        if self._copysfa_v2_requested:
+            self._load_copysfa_v2()(**copy_sfa_args)
+        else:
+            native.hisparse_fused_copy_sfa_c8(**copy_sfa_args)
         return out
 
     # -------------------------------------------------------------- kernels
+    def _load_copysfa_v2(self):
+        """Import the rewritten Copy-SFA operator; returns its entry point.
+
+        ``ASCEND_CUSTOM_OPP_PATH`` must already name the operator's vendor
+        directory when the process starts: CANN scans the tiling tables during
+        device init, so the package's import-time append is invisible to that
+        scan and the first call would fail with EZ1008 ("The tiling function
+        does not exist"). Fail fast with the remedy instead.
+        """
+        if self._copysfa_v2 is None:
+            preset = {
+                os.path.realpath(part)
+                for part in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":")
+                if part
+            }
+            module = importlib.import_module(_COPYSFA_V2_PACKAGE)
+            if os.path.realpath(module.vendor) not in preset:
+                raise RuntimeError(
+                    "Copy-SFA v2 needs its vendor directory on ASCEND_CUSTOM_OPP_PATH "
+                    f"before the process starts; {module.vendor} was appended at import "
+                    "time, which CANN's tiling scan cannot see (first call would fail "
+                    "with EZ1008, 'tiling function does not exist'). Export it in the "
+                    "serving script."
+                )
+            self._copysfa_v2 = module.hisparse_fused_scatter_copy_quant_sparse_flash_attention
+            logger.info("[hisparse] Copy-SFA v2 loaded from torch.ops.copy_sfa_hisparse")
+        return self._copysfa_v2
+
     def _load_native(self):
         if self._native is None:
-            namespace = _native_namespace()
-            missing = _missing_native_ops(namespace)
+            namespace = _native_namespace(v2=self._copysfa_v2_requested)
+            missing = _missing_native_ops(namespace, v2=self._copysfa_v2_requested)
             if missing:
                 raise RuntimeError(
                     "Ascend HiSparse fused LIM / Copy-SFA require the delivered kernels: "
@@ -667,8 +739,14 @@ def create_fused_ops(
     # init (bind_source_cache is the only create_cache_ops site). plan_for_batch
     # re-checks them per forward and falls back to swap_in until they are bound,
     # so the fused state is constructed without them.
-    return AscendHiSparseFusedOps(
+    fused = AscendHiSparseFusedOps(
         device=runtime.device,
         max_num_reqs=runtime.max_num_reqs,
         max_rows=runtime.max_swap_rows,
     )
+    if fused._copysfa_v2_requested:
+        # Load during engine init rather than on the first copy_sfa call: the
+        # lazy path could land inside a graph capture, and an OPP/tiling
+        # misconfiguration should fail startup with an actionable message.
+        fused._load_copysfa_v2()
+    return fused
