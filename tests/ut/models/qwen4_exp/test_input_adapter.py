@@ -7,16 +7,26 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import TypedDict
 
 import pytest
 import torch
 
 
+class _MetadataCalls(TypedDict):
+    li: int
+    gbsa: list[str]
+
+
 def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
+    from vllm_ascend.models.qwen4_exp.gbsa import resolve_qsa_kv_layout
+    from vllm_ascend.ops.gbsa import GBSAQuantMode
+
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/input_adapter.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    calls = {"li": 0, "gbsa": 0}
+    calls: _MetadataCalls = {"li": 0, "gbsa": []}
 
     def lightning_metadata(*args, **kwargs):
         del args
@@ -27,7 +37,7 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         )
 
     def gbsa_metadata(*args, **kwargs):
-        calls["gbsa"] += 1
+        calls["gbsa"].append(kwargs["layout_kv"])
         return torch.tensor(
             [args[0].shape[1], int(args[1].sum()), int(kwargs["seqused_kv"].sum())],
             dtype=torch.int32,
@@ -39,8 +49,13 @@ def _load_adapter(monkeypatch, *, load_wrapper: bool = False):
         "torch": torch,
         "os": os,
         "Any": object,
+        "QSAIndexerFormat": QSAIndexerFormat,
+        "QSAKVCacheFormat": QSAKVCacheFormat,
+        "layer_kv_format": layer_kv_format,
+        "GBSAQuantMode": GBSAQuantMode,
         "GBSA_COMPRESS_RATIO": 4,
         "GBSA_PAGE_SIZE": 128,
+        "resolve_qsa_kv_layout": resolve_qsa_kv_layout,
         "generic_block_sparse_attention_metadata": gbsa_metadata,
     }
     exec(compile(module, str(source), "exec"), namespace)
@@ -58,6 +73,8 @@ class AscendQwen4ExpQSAAttention:
         self.num_heads = 4
         self.num_kv_heads = 2
         self.head_dim = 256
+        self.kv_cache_dtype = "auto"
+        self.kv_cache = torch.empty(2, 1, 128, self.num_kv_heads, self.head_dim, device="meta").unbind()
         self.rotary_emb = SimpleNamespace(cos_sin_cache=torch.arange(64 * 8).reshape(64, 8).float())
         self.q_norm = SimpleNamespace(weight=torch.empty(1))
         self.indexer = SimpleNamespace(
@@ -193,7 +210,7 @@ def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch)
     assert not torch.equal(main.qsa_gbsa_metadata, first_gbsa)
     assert compressed.qsa_lightning_v2_metadata[0].item() == 2
     assert main.qsa_gbsa_metadata[0].item() == 4
-    assert calls == {"li": 2, "gbsa": 2}
+    assert calls == {"li": 2, "gbsa": ["PA_BBND"] * 2}
 
 
 def test_full_graph_negative_padding_request_uses_last_sequence(monkeypatch):
@@ -275,7 +292,7 @@ def test_compatible_layers_share_one_schedule_per_step(monkeypatch):
     adapter.prepare_attention_metadata(metadata, full_graph=False)
     adapter.prepare_positions(torch.arange(4), 2)
 
-    assert calls == {"li": 1, "gbsa": 1}
+    assert calls == {"li": 1, "gbsa": ["PA_BBND"]}
     assert main1.qsa_gbsa_metadata.data_ptr() == main2.qsa_gbsa_metadata.data_ptr()
     assert first._qsa_prepared_cos_sin.data_ptr() == second._qsa_prepared_cos_sin.data_ptr()
 
@@ -329,7 +346,7 @@ def test_same_geometry_with_different_dynamic_tensors_does_not_share(monkeypatch
         full_graph=False,
     )
 
-    assert calls == {"li": 2, "gbsa": 2}
+    assert calls == {"li": 2, "gbsa": ["PA_BBND"] * 2}
     assert compressed1.qsa_lightning_v2_metadata.data_ptr() != compressed2.qsa_lightning_v2_metadata.data_ptr()
     assert main1.qsa_gbsa_metadata.data_ptr() != main2.qsa_gbsa_metadata.data_ptr()
 
@@ -455,7 +472,8 @@ def test_gbsa_prepared_metadata_keeps_512_explicit_groups(monkeypatch, tail):
     assert seen[0][1].tolist() == [[512], [512]]
 
 
-def test_graph_query_offsets_slice_oversized_buffer_and_include_mtp(monkeypatch):
+@pytest.mark.parametrize("mixed_cache", [False, True])
+def test_graph_query_offsets_slice_oversized_buffer_and_include_mtp(monkeypatch, mixed_cache):
     adapter_cls, calls = _load_adapter(monkeypatch)
     target = AscendQwen4ExpQSAAttention()
     mtp = AscendQwen4ExpQSAAttention()
@@ -463,6 +481,11 @@ def test_graph_query_offsets_slice_oversized_buffer_and_include_mtp(monkeypatch)
     mtp.rotary_emb = _RotaryDelegate()
     mtp.indexer.raw_key_cache = SimpleNamespace(prefix="mtp_raw")
     mtp.indexer.compressed_key_cache = SimpleNamespace(prefix="mtp_compressed")
+    if mixed_cache:
+        target.kv_cache_dtype = "mxfp8"
+        target.num_kv_heads = 1
+        target.kv_cache = torch.empty(2, 1, 128, 1, 256, device="meta", dtype=torch.float8_e4m3fn).unbind()
+        mtp.kv_cache = tuple(t.transpose(1, 2) for t in mtp.kv_cache)
     adapter = adapter_cls([target, mtp])
     assert isinstance(mtp.rotary_emb, _RotaryDelegate)
 
@@ -504,16 +527,19 @@ def test_graph_query_offsets_slice_oversized_buffer_and_include_mtp(monkeypatch)
     }
     adapter.prepare_attention_metadata(metadata, full_graph=True)
     cu_q_ptr = main.qsa_request_cu_q.data_ptr()
-    gbsa_ptr = main.qsa_gbsa_metadata.data_ptr()
+    field = "qsa_mxfp8_gbsa_metadata" if mixed_cache else "qsa_gbsa_metadata"
+    gbsa_ptr = getattr(main, field).data_ptr()
+    mtp_ptr = mtp_main.qsa_gbsa_metadata.data_ptr()
     torch.testing.assert_close(main.qsa_request_cu_q, torch.tensor([0, 2, 4], dtype=torch.int64))
     assert mtp_main.qsa_request_cu_q.data_ptr() == cu_q_ptr
-    assert mtp_main.qsa_gbsa_metadata.data_ptr() == gbsa_ptr
-    assert calls == {"li": 1, "gbsa": 1}
+    assert (mtp_ptr != gbsa_ptr) == mixed_cache
+    assert calls == {"li": 1, "gbsa": ["PA_BBND", "PA_BNBD"] if mixed_cache else ["PA_BBND"]}
 
     seq_lens.add_(1)
     adapter.prepare_attention_metadata(metadata, full_graph=True)
     assert main.qsa_request_cu_q.data_ptr() == cu_q_ptr
-    assert main.qsa_gbsa_metadata.data_ptr() == gbsa_ptr
+    assert getattr(main, field).data_ptr() == gbsa_ptr
+    assert mtp_main.qsa_gbsa_metadata.data_ptr() == mtp_ptr
     torch.testing.assert_close(main.qsa_request_cu_q, torch.tensor([0, 2, 4], dtype=torch.int64))
 
     # Draft replay has one physical query per request, even when the last KV length is zero.
@@ -540,5 +566,5 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
     adapter_class([layer])._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
 
-    assert calls["gbsa"] == 0
+    assert calls["gbsa"] == []
     assert main.qsa_gbsa_metadata is None

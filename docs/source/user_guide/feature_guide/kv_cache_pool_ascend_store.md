@@ -26,7 +26,7 @@ KV Cache supports the following three external storage backends, choose the stor
 | :--- | :--- |
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
 | Software Dependencies | For HDK/CANN requirements of each series, see the [HDK and CANN Version Compatibility Reference](#hdk-and-cann-version-compatibility-reference). |
-| Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeekV4, Qwen 3.5). |
+| Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeek-V4, Qwen 3.5). |
 | Feature Mutex | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
 
 **Backend-specific**
@@ -43,7 +43,7 @@ KV Cache supports the following three external storage backends, choose the stor
     | Category | Constraints |
     | :--- | :--- |
     | Software Dependencies | • Requires `memfabric-hybrid >= 1.3.0` and `memcache-hybrid >= 1.3.0`.<br>• On A3, using `device_sdma` protocol requires LingQu Computing Network >= 1.5. |
-    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios. [Separated deployment of Memcache and vLLM](#Memcache-and-vLLM-Separated-Deployment) is supported only on A3. |
+    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios. In the default co-located setup, vLLM workers initialize Memcache LocalServices and can contribute pool capacity. On A3, [separated deployment of Memcache and vLLM](#Memcache-and-vLLM-Separated-Deployment) is required when using the Memcache backend. |
 
 === "Yuanrong backend"
 
@@ -58,7 +58,7 @@ Bulk and layerwise pooling transfer MLA components in separate physical-block se
 
 Pool objects written by the older contiguous-range implementation are incompatible with the corrected representation for affected layouts, even though their total byte size is unchanged. Upgrade all writers and readers together, and invalidate the affected pool entries or use a fresh cache namespace. For request-level isolation, use a new `cache_salt` consistently for requests that should share cached prefixes. Restarting vLLM workers alone does not invalidate persisted pool objects.
 
-For non-layerwise complete-block transfers, adjacent MLA components sharing one backing storage are coalesced into one descriptor per physical page, or one descriptor per logical block when the pages have no gaps. Padding is never copied. Layerwise transfers, partial-chunk configurations, align-state groups, decode-cache saving, TP mismatch, DCP and KVPP retain the component-segment fallback. Registration logs report each coalesced layer and its descriptor count.
+For non-layerwise whole-block transfers, adjacent MLA components sharing one backing storage are coalesced into one descriptor per physical page, or one descriptor per logical block when the pages have no gaps. Padding is never copied. Layerwise transfers, partial-chunk configurations, align-state groups, decode-cache saving, TP mismatch, DCP and KVPP retain the component-segment fallback. Registration logs report each coalesced layer and its descriptor count.
 
 This bulk fast path uses physical-page-major object contents instead of the previous component-major segmented contents. A fresh namespace is required even when upgrading from the earlier segmented version of this fix. Writers and readers must agree on transfer mode and cache layout; do not share these objects with layerwise readers or workers using a different component layout.
 
@@ -83,6 +83,8 @@ To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interv
 on the same instances that previously exported the environment variable.
 
 ## Scenario 1: Mooncake Backend
+
+With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
 
@@ -145,7 +147,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     <details markdown="1">
     <summary>mooncake.json Parameters</summary>
 
-    | `Parameter` | Type | Default | Required | Value Range | Description |
+    | Parameter | Type | Default | Required | Value Range | Description |
     | :--- | :--- | :--- | :--- | :--- | :--- |
     | `metadata_server` | str | No default | Yes | P2PHANDSHAKE | Configured as P2PHANDSHAKE. |
     | `protocol` | str | No default | Yes | ascend | Must be set to `ascend` on NPU. |
@@ -502,7 +504,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     echo "vLLM started. Log file: log_mix.log"
     ```
 
-    **Note:** For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, it is recommended to perform a warm-up phase before running actual performance benchmarks. Because HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections require a one-time overhead (4 MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x the number of devices.
+    **Note:** For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, it is recommended to perform a warm-up phase before running actual performance benchmarks. Because HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections require a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x the number of devices.
 
     ```shell
     # Example warm-up request
@@ -515,7 +517,7 @@ The `kv_connector_extra_config` fields used in the scripts above are documented 
 
 In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no separate `mooncake_client` process required.
 
-**Low eviction watermark:** With a 100GB DRAM pool, `eviction_high_watermark_ratio=0.5` triggers eviction at 50GB. If the warmup working set exceeds this threshold, data can be evicted before asynchronous SSD writes finish, leaving the benchmark with a cold cache and a lower initial hit rate.
+**Low eviction watermark:** With a 100GB DRAM pool, `eviction_high_watermark_ratio=0.5` triggers eviction at 50GB. If the warm-up working set exceeds this threshold, data can be evicted before asynchronous SSD writes finish, leaving the benchmark with a cold cache and a lower initial hit rate.
 
 To preserve warmup data under memory pressure, set `enable_ssd_offload=true` in `mooncake.json` and enable offload-on-evict on the master:
 
@@ -642,7 +644,7 @@ done
   ```
 
   If quota is insufficient, some ranks may fail with `Memory_Allocation_Failure(EL0004)` after `global_segment_size` succeeds but `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` allocation fails.
-- `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` defaults to 2 TB which far exceeds real disk capacity. Always set it to the actual per-rank budget. For example, with 800 GB disk and 8 TP ranks:
+- `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` defaults to 2TB which far exceeds real disk capacity. Always set it to the actual per-rank budget. For example, with 800GB disk and 8 TP ranks:
 
   ```shell
   export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=$((100 * 1024 * 1024 * 1024))
@@ -661,9 +663,11 @@ done
 
 #### MooncakeStore Warm-up
 
-For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4 MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
+For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
+
+With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
 
@@ -820,6 +824,8 @@ ubsio.standalone.device_count = 8
 ubsio.standalone.force_new_disk = true
 ```
 
+When using Memcache on A3, apply the [standalone configuration changes in Step 6](#Memcache-and-vLLM-Separated-Deployment) to this template before starting vLLM.
+
 <details markdown="1">
 <summary>mmc-local.conf Parameters</summary>
 
@@ -829,12 +835,13 @@ ubsio.standalone.force_new_disk = true
 | `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url` in mmc-meta.conf. |
 | `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Once ranks are connected, no further modifications are allowed — a meta restart is required. |
 | `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma / device_uboe | Communication protocol. A2 recommended: `device_rdma` (RoCE); A3 HCCS recommended: `device_sdma` (requires LingQu Computing Network >= 1.5); 950PR&950DT Products UB: `device_urma`; UBOE: `device_uboe`. `host_shm` requires DRAM > 0 and HBM = 0. |
-| `ock.mmc.local_service.dram.size` | int | 1GB | Yes | [0, 1TB], auto-aligned to 2MB (`host_*` protocols) or 1GB (`device_*` protocols) | DRAM size allocated per die; supports formats such as 134217728, 2048KB, 200MB, 2.5GB, or 1TB. For example, on A3, to allocate 640GB as KV pool, set this parameter to 640/16=40GB. Set 0GB for A3 when HCCS is available. |
+| `ock.mmc.local_service.dram.size` | int | 1GB | Yes | [0, 1TB], auto-aligned to 2MB (`host_*` protocols) or 1GB (`device_*` protocols) | DRAM contributed by this LocalService. Supported formats include `134217728`, `2048KB`, `200MB`, `2.5GB`, and `1TB`. In Memcache configs for A3 vLLM workers, set this to `0GB`. Set the pool capacity in the standalone provider config. |
+| `ock.mmc.local_service.hbm.size` | int | 0 | No | Non-negative memory size | HBM contributed by this LocalService. In Memcache configs for A3 vLLM workers, set this to `0GB`. |
 | `ock.mmc.local_service.max.dram.size` | int | 1TB | No | [0, 1TB] | Maximum DRAM size. Needed when ranks contribute different sizes of DRAM. The default 1TB is binary 1024^4 bytes. |
-| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. |
+| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. On A3, set this to `false` in vLLM workers; configure SSD caching on the standalone provider. |
 | `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. |
 | `ubsio.mem.size_in_gb` | int | 10 | No | Integer [0, 3072]; SSD cache requires >= 5 | DRAM size requested by UBS IO per die (i.e., per LocalService/process), in GB. Data storage flow: HBM → second-level pooled DRAM → third-level pooled DRAM → SSD. The total allocation must not exceed the node memory available after reserving memory for the operating system, vLLM, and the Memcache DRAM pool. Typically 10; 50 recommended for separated deployment. |
-| `ubsio.standalone.device_count` | int | No default | Yes | Positive integer | Number of DRAM-enabled LocalServices, i.e., the number of vLLM processes on the environment (8 on A2, 16 on A3; if fewer cards are actually used, configure the actual process count, e.g., 4 when only 4 cards are occupied). |
+| `ubsio.standalone.device_count` | int | No default | Required when SSD enabled | Positive integer | Number of DRAM-enabled LocalServices on the host. In a co-located deployment, count the vLLM workers that contribute DRAM. For example, use `8` if eight A2 workers contribute DRAM, or `4` if four do. On A3, set this to `1` when one standalone provider contributes DRAM on the host. |
 | `ubsio.standalone.force_new_disk` | bool | true | No | true / false | Clears the mounted disks each time the service is started. The current version does not support fault recovery; keeping true is recommended. |
 
 </details>
@@ -850,6 +857,10 @@ python -c "from memcache_hybrid import MetaService; MetaService.main()"
 Expected output: MetaService starts successfully with no errors.
 
 #### Step 5: Start vLLM inference service
+
+Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
+
+When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before running the vLLM launcher.
 
 === "PD Disaggregation Scenario"
 
@@ -1070,27 +1081,59 @@ The `kv_connector_extra_config` fields used in the scripts above are documented 
 
 #### Step 6: Memcache and vLLM Separated Deployment {: #Memcache-and-vLLM-Separated-Deployment }
 
-This deployment mode runs Memcache and vLLM in different processes (distinct from vLLM PD disaggregation). In the default co-located mode, vLLM loads the model weights before the KV connector initializes Memcache, so Memcache may not be able to reserve sufficient memory from the remaining available space. Starting a standalone Memcache process before vLLM allows Memcache to reserve a larger memory pool.
+On A3, the Memcache backend requires a standalone LocalService to provide KV pool capacity in both PD Disaggregation and PD-Mixed deployments. Start the provider before vLLM so it can reserve pool memory before model weights are loaded.
 
-Prepare two LocalService configuration files with the same connection and protocol settings: the configuration used by the vLLM process does not contribute DRAM (`dram.size = 0GB`), and the configuration used by the standalone Memcache process specifies the amount of DRAM to contribute. Set `ock.mmc.local_service.max.dram.size` to accommodate the maximum `dram.size` used by the LocalService processes.
+On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standalone.conf`. Use the same MetaService and ConfigStore endpoints, protocol, and `world_size` in both files. Size `world_size` for all providers and vLLM LocalServices in the pool, and set `ock.mmc.local_service.max.dram.size` in both files to accommodate the largest DRAM contribution.
 
-Steps:
-
-1. Start MetaService (same as above).
-2. Use the following `mmc-local-standalone.conf` configuration to start an independent Memcache process on each node:
+1. Start MetaService as described in Step 4.
+2. Set `dram.size` in `mmc-local-standalone.conf` to the amount of host DRAM the provider contributes. If you enable SSD cache, apply the [Step 7 SSD settings](#step-7-enable-memcache-ssd-cache) in the provider file and set `ubsio.standalone.device_count` to `1` when there is one DRAM-enabled LocalService on the host.
 
     ```ini
     ock.mmc.local_service.dram.size = 600GB
     ock.mmc.local_service.max.dram.size = 1TB
     ```
 
-3. Wait for all nodes to report successful initialization.
-4. Use the following `mmc-local.conf` configuration (`dram.size = 0GB`) to start vLLM:
+    On each node, save the following as `memcache_standalone.py` in the
+    same configuration directory as `mmc-local-standalone.conf`.
+    The `0` in `store.init(0)` is the NPU device ID visible to the
+    provider process.
+
+    ```python
+    import time
+
+    from memcache_hybrid import DistributedObjectStore
+
+
+    store = DistributedObjectStore()
+    result = store.init(0)
+    if result != 0:
+        raise RuntimeError(f"Failed to initialize Memcache: {result}")
+    print("Successfully initialized Memcache", flush=True)
+
+    while True:
+        time.sleep(1)
+    ```
+
+    After MetaService is ready, run the script in a separate terminal on
+    each node and leave it running. Replace `<config_dir>` with the absolute
+    path to the configuration directory.
+
+    ```shell
+    export MMC_LOCAL_CONFIG_PATH="<config_dir>/mmc-local-standalone.conf"
+    python3 "<config_dir>/memcache_standalone.py"
+    ```
+
+3. Wait for `Successfully initialized Memcache` on every node. If the installed SDK exposes the MetaService segment API, check `/get_all_segments` and `/query_segment` for the providers' nonzero registered DRAM capacity.
+4. Apply the settings below to the worker's `mmc-local.conf`. Point `MMC_LOCAL_CONFIG_PATH` at this file and start vLLM. vLLM reports a startup error if `dram.size` is omitted, either `dram.size` or `hbm.size` is nonzero, or `storage.enabled` is `true`.
 
     ```ini
     ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1TB
+    ock.mmc.local_service.hbm.size = 0GB
+    ock.mmc.local_service.storage.enabled = false
     ```
+
+The startup check only validates the worker's capacity and local SSD settings; it does not verify that the standalone provider is running.
 
 Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
 
@@ -1108,6 +1151,8 @@ ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
 ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1TB
+ock.mmc.local_service.hbm.size = 0GB
+ock.mmc.local_service.storage.enabled = false
 ```
 
 ##### mmc-local-standalone.conf (used by the standalone Memcache process)
@@ -1614,13 +1659,14 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeekV4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
+| `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
+| `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
 | `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
@@ -1645,7 +1691,7 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 | Hardware Series | HDK Requirement | CANN Requirement | Other Dependencies |
 | :--- | :--- | :--- | :--- |
 | 950PR&950DT Products | >= 25.6 (with Mooncake >= v0.3.11) | >= 9.1.0 | Requires UBOE/UB device and config mounts |
-| 800 I/T A3 | >= 26.0 or >= 25.5 (with Mooncake >= v0.3.11) | >= 9.1.0 | LingQu Computing Network >= 1.5 (required for both Mooncake FabricMem and Memcache `device_sdma`); recommended `ASCEND_ENABLE_USE_FABRIC_MEM=1` |
+| 800I/800T A3 | >= 26.0 or >= 25.5 (with Mooncake >= v0.3.11) | >= 9.1.0 | LingQu Computing Network >= 1.5 (required for both Mooncake FabricMem and Memcache `device_sdma`); recommended `ASCEND_ENABLE_USE_FABRIC_MEM=1` |
 | 800 I/T A2 | >= 25.5 recommended | >= 9.1.0 | `HCCL_INTRA_ROCE_ENABLE=1` direct transfer |
 
 ### QoS Configuration
@@ -1674,6 +1720,8 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
 
 ## FAQ
+
+For fault isolation, log sources, error codes, and performance checks across Memcache and Mooncake stacks, see [KV Cache Pool Troubleshooting](../../developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md).
 
 For common environment, installation, and general parameter issues, see the [Public FAQ](../../faqs.md). This chapter only covers issues specific to this feature.
 
@@ -1753,7 +1801,31 @@ Lazy initialization is requested automatically — no configuration is needed �
 
 | Model family | When lazy init is requested |
 | :--- | :--- |
-| DeepSeek V4 compressed models (checkpoint carries `compress_ratios`) | `ASCEND_ENABLE_USE_FABRIC_MEM=1` (fabric memory enabled) |
+| DeepSeek-V4 compressed models (checkpoint carries `compress_ratios`) | `ASCEND_ENABLE_USE_FABRIC_MEM=1` (fabric memory enabled) |
 | GLM-5.x sparse-indexer (SFA) models with an int8 or fp8 KV cache | `ASCEND_ENABLE_USE_FABRIC_MEM=1` + packed C8 KV cache path active. On v0.26-based releases this path is enabled by `c8_enable_reshape_optim`; on newer releases it is the native default for int8/fp8 KV cache dtype and the switch no longer exists. |
 
 All other models — dense models, and sparse-indexer models with other KV cache dtypes — keep the previous eager store setup unchanged.
+
+### Issue 9: "No device metadata submission is in flight" with Layerwise KV Pool and FULL_DECODE_ONLY Graph Mode
+
+**Problem Description:** In the PD-Mixed scenario with a layerwise-enabled KV pool (`use_layerwise`) and `cudagraph_mode=FULL_DECODE_ONLY`, the service fails during startup. The connector first overrides the graph mode — this override is expected, because layerwise async transfers cannot be captured as full graphs — and the subsequent PIECEWISE graph capture aborts on all ranks (observed with DeepSeek-V4.1):
+
+```text
+WARNING: KV connector AscendStoreConnector requires PIECEWISE CUDA graph mode due to layerwise async operations that cannot be captured in CUDA graphs. Overriding cudagraph_mode from FULL_DECODE_ONLY to PIECEWISE.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/44 [00:57<?, ?it/s]
+RuntimeError: No device metadata submission is in flight
+```
+
+**Root Cause Analysis:** After the override, graph capture runs through the default torch.compile PIECEWISE path with breakable CUDA graphs disabled. On this path, the device-metadata event waits required by the DeepSeek-V4.1 attention layers execute inside the capture pass, where the preceding warmup has already retired the in-flight submission; `wait_for_device_metadata` therefore finds no submission in flight and raises. The breakable CUDA graph path executes these waits on eager steps outside the captured graph and is the supported configuration for this scenario combination (fixed by [vllm-ascend PR #24914](https://github.com/vllm-project/vllm-ascend/pull/24914)).
+
+**Resolution Steps:**
+
+1. Enable breakable CUDA graphs before starting every vLLM instance of the deployment (add it to the launch or test scripts of the mixed instance):
+
+    ```shell
+    export VLLM_USE_BREAKABLE_CUDAGRAPH=1
+    ```
+
+    For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
+
+2. Verify after restart: the startup log shows `Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=1`, PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.

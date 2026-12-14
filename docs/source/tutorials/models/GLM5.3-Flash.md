@@ -67,13 +67,13 @@ variable is required.
 On A2/A3, eligible dynamic W8A8 checkpoints automatically fuse the NoPE SFA
 projections, normalization and INT8 KV-cache write with
 `torch_npu.npu_mla_prolog_v3`. This path requires
-a torch_npu/CANN build that supports `rope_dim=0` for this operator.
+a TorchNPU/CANN build that supports `rope_dim=0` for this operator.
 The MLA down and query-up projections must be INT8; checkpoints that keep those
 projections in BF16 retain native preprocessing. A BF16 indexer retains its original query
 projection and normalization, whose cost remains part of the layer.
 Use BF16 activations and INT8 KV cache in the serving command:
 
-```bash
+```shell
 --dtype bfloat16 --kv-cache-dtype int8
 ```
 
@@ -94,7 +94,7 @@ Download the checkpoint from ModelScope for the hardware shown below. A3 and 950
 | `GLM-5.3-Flash-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype int8` in the serving command to enable INT8 KV cache; no separate C8 checkpoint is required. |
 | `GLM-5.3-Flash-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | / |
 
-- You can use [msmodelslim](https://gitcode.com/Ascend/msmodelslim) to quantize the model directly.
+- You can use [msModelSlim](https://gitcode.com/Ascend/msmodelslim) to quantize the model directly.
 
 The checkpoints linked above are already quantized and can be served directly. For self-quantization, follow the installation and command examples in the [msModelSlim quantization guide](https://www.hiascend.com/document/detail/en/mindstudio/2610/TITools/msModelSlim/docs/en/user_guide/feature_guide/quick_quantization_v1/usage.md) and select the configuration for the exact model and target hardware from the [model recipes](https://gitcode.com/Ascend/msmodelslim/tree/master/lab_practice). Do not reuse a different model's YAML file.
 
@@ -107,6 +107,8 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 ## 4 Installation
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
@@ -224,7 +226,7 @@ list alone does not establish that a container has released its devices.
 
     Before starting the pool, verify the mount inside the container with
     `df -h /mnt/mooncake_offload` and ensure that the path is writable. The
-    `enable_ssd_offload` configuration in the A2 KV Pool section assumes this
+    `enable_ssd_offload` configuration in the A2 KV Cache Pool section assumes this
     host-to-container mount is present.
 
 ## 5 Online Service Deployment
@@ -313,7 +315,7 @@ are not interchangeable.
 
     export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=1024
-
+    # Replace with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
 
     vllm serve "$MODEL_PATH" \
@@ -1456,7 +1458,7 @@ For DP>1, the launcher executes the role script without filtering.
       Prefill uses PCP8 and TP1; Decode keeps PCP1.
       `--device-ids "$1"` binds each engine to the launcher-assigned devices.
       `VLLM_HOST_IP` advertises the IP that peers use to reach each
-      engine for KV transfer. Prefill enables FlashComm1 and shared-expert DP;
+      engine for KV transfer. Prefill enables FlashComm1 and shared-expert DP.
       Decode enables the recompute scheduler and NPU graph extension while
       keeping FlashComm1 disabled and static/super kernels disabled.
     - MTP speculative decoding uses three speculative tokens on A2 series.
@@ -1480,9 +1482,9 @@ For DP>1, the launcher executes the role script without filtering.
 
 ### 5.4 Prefill-Decode Disaggregation with KV Cache Pool
 
-This section uses MemCache as the AscendStoreConnector backend for KV Cache Pooling.
-On A2 series, MooncakeConnectorV2 remains the Prefill-to-Decode KV transfer connector;
-MemCache provides the shared pool. Select the platform subsection that matches the
+This section uses Memcache as the AscendStoreConnector backend for KV Cache Pooling.
+On A2 series, MooncakeConnectorV2 remains the Prefill-to-Decode KV transfer connector.
+Memcache provides the shared pool. Select the platform subsection that matches the
 PD topology in [PD Disaggregated Deployment](#53-1p1d-pd-disaggregated-deployment).
 `MultiConnector` combines two connectors:
 
@@ -1652,9 +1654,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     commands below. Replace `<CONFIG_DIRECTORY>` with the absolute directory
     containing the configuration files on each node.
 
-    This example stores pooled KV cache in DRAM memory on both the Prefill
-    and Decode nodes. The Memcache LocalService initializes within each vLLM
-    worker, and each worker contributes `20GB` of DRAM memory to the pool.
+    This example stores pooled KV cache in DRAM on both the Prefill and Decode
+    nodes. One standalone Memcache LocalService on each node provides its pool capacity.
     Decode receives KV cache through `MooncakeConnectorV2`.
 
     On the Prefill node, create `mmc-meta.conf`:
@@ -1674,20 +1675,19 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 20GB
+    ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    `dram.size` specifies the DRAM capacity allocated per worker. Prefill
-    (DP1/TP1/PCP16) and Decode (DP16/TP1) each start 16 workers. At `20GB` per worker,
-    each node contributes `320GB`, for a total DRAM pool capacity of `640GB`.
-    Reserve sufficient DRAM memory for the operating system and vLLM. For
-    `device_sdma`, keep each non-zero size aligned to `1GB`.
+    Copy it to `mmc-local-standalone.conf` on each node and set `dram.size` to
+    the provider's DRAM budget, for example `320GB` per node for a `640GB` pool.
+    Reserve memory for the operating system and vLLM, and align the provider size
+    to `1GB` for `device_sdma`.
 
     `world_size` is the maximum number of LocalServices supported by Memcache.
-    Keep it consistent across all workers and large enough for the 32 workers
-    in this deployment.
+    Keep it consistent across the pool and large enough for the 32 workers and
+    two providers in this deployment.
 
     ##### Add the Pool Environment Variables
 
@@ -1793,7 +1793,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     ##### Start the Services
 
-    Each vLLM worker initializes its Memcache LocalService during startup.
+    Start the pool before launching the vLLM workers.
 
     1. In a separate terminal in the Prefill container, start MetaService.
        Ensure ports `5000` and `6000` are reachable from both nodes and port
@@ -1807,9 +1807,9 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        python -c "from memcache_hybrid import MetaService; MetaService.main()"
        ```
 
-    2. Start Decode with DP16/TP1. Wait until all 16 engines on ports
-       `9900-9915` are ready and their Memcache LocalServices have reserved
-       the configured DRAM pool memory.
+    2. [Start a standalone Memcache provider on each node](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment)
+       with `mmc-local-standalone.conf` and wait for both providers to register capacity.
+    3. Start Decode with DP16/TP1. Wait until all 16 engines on ports `9900-9915` are ready.
 
        ```shell
        python3 launch_online_dp.py --template ./run_d.sh \
@@ -1817,9 +1817,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
          --vllm-start-port 9900
        ```
 
-    3. Start Prefill with DP1/TP1/PCP16. Wait until the engine on port
-       `9081` is ready and its workers' Memcache LocalServices have reserved
-       the configured DRAM pool memory.
+    4. Start Prefill with DP1/TP1/PCP16. Wait until the engine on port `9081` is ready.
 
        ```shell
        python3 launch_online_dp.py --template ./run_p.sh \
@@ -1827,7 +1825,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
          --vllm-start-port 9081
        ```
 
-    4. In a separate terminal, set `export P_N=1 D_N=16`, then run the
+    5. In a separate terminal, set `export P_N=1 D_N=16`, then run the
        [A3 series proxy script](#glm53-flash-a3-proxy). It uses Prefill port
        `9081` and Decode ports `9900-9915` for this pooling scenario.
        Send requests to `<PREFILL_NODE_IP>:8081` using
@@ -1884,11 +1882,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     | Pool proxy | one proxy instance | listen on 28000; route to both Prefill endpoints and all eight Decode endpoints |
 
     Keep `MooncakeConnectorV2` for Prefill-to-Decode KV transfer and configure
-    `AscendStoreConnector` with the MemCache backend for the shared pool.
+    `AscendStoreConnector` with the Memcache backend for the shared pool.
 
-    ##### Prepare MemCache
+    ##### Prepare Memcache
 
-    Follow the [MemCache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for prerequisites and installation. For A2, check the guide's [HDK/CANN compatibility reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#hdk-and-cann-version-compatibility-reference): HDK 25.5 or later is recommended and CANN 9.1.0 or later is required.
+    Follow the [Memcache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for prerequisites and installation. For A2, check the guide's [HDK/CANN compatibility reference](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#hdk-and-cann-version-compatibility-reference): HDK 25.5 or later is recommended and CANN 9.1.0 or later is required.
     Confirm `/etc/hccn.conf` is visible inside every engine container (mount the host file when needed), and that the Section 5.3 `LOCAL_IP` and `NIC_NAME` match the A2 RoCE interface. This A2 setup uses `device_rdma`; A3 HCCS-specific `device_sdma` and FabricMem settings belong in the A3 instructions. Install `memfabric-hybrid>=1.3.0` and `memcache-hybrid>=1.3.0`. All nodes must reach the same MetaService.
 
     Prepare `mmc-meta.conf` on the MetaService host:
@@ -1930,7 +1928,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     This configuration pools DRAM only; SSD device parameters are not needed.
 
-    On every engine node, use the same MemCache installation/configuration
+    On every engine node, use the same Memcache installation/configuration
     paths and add these pool-related settings to the existing Section 5.3
     wrappers. Use `pip show memcache_hybrid` to find its `Location`; set
     `MEMCACHE_ROOT` to `<Location>/memcache_hybrid`. Set `PYTHON_LIB_DIR` to
@@ -1953,7 +1951,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     `ACL_OP_INIT_MODE=1` selects ACL operator initialization mode to speed up operator compilation.
 
     Start MetaService before the vLLM engines using Step 4 in the
-    [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+    [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
     Set `MMC_META_CONFIG_PATH` on the MetaService host to the configured
     `mmc-meta.conf` file.
 
@@ -2057,14 +2055,14 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ##### Start and verify the pool
 
     Start MetaService using Step 4 in the
-    [MemCache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend),
+    [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend),
     with `MMC_META_CONFIG_PATH` pointing to `mmc-meta.conf`. Ensure the configured
     MetaService ports 5000/6000 and metrics port 8009 are reachable from all
     engine nodes.
 
     Use the Section 5.3 launcher commands for the Prefill and Decode nodes with the pool
     role settings above. Wait for all eight Decode APIs on ports 8000-8003 and
-    both Prefill APIs on port 8000 to become ready, and confirm the MemCache
+    both Prefill APIs on port 8000 to become ready, and confirm the Memcache
     LocalServices initialize before starting the existing proxy on port 28000.
     Route it to both Prefill endpoints and all eight Decode endpoints, then
     send the functional-verification requests from Section 6.
@@ -2200,19 +2198,20 @@ options and constraints, see [Additional Configuration](../../user_guide/configu
 - Enable `scheduler_config.recompute_scheduler_enable` on Decode. Keep it
   disabled on Prefill.
 - For repeated prefixes, use the DRAM KV Cache Pool configuration in
-  [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). Both
-  Prefill and Decode contribute `20GB` per worker. Confirm pool hits when
-  evaluating reuse benefits.
+  [Section 5.4](#54-prefill-decode-disaggregation-with-kv-cache-pool). On A3,
+  the standalone provider on each node contributes the pool DRAM (`320GB`
+  per node in this example); Prefill and Decode workers contribute none.
+  Confirm pool hits when evaluating reuse benefits.
 
-### 9.3 Tool-Assisted Tuning with msmodeling
+### 9.3 Tool-Assisted Tuning with msModeling
 
-The msmodeling tool (MindStudio-Modeling) tunes serving and benchmark parameters
+The msModeling tool (MindStudio-Modeling) tunes serving and benchmark parameters
 using measured results and knowledge-base guidance. For the complete walkthrough,
 refer to [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md).
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 - **Q: How to enable function calling for GLM-5.3-Flash?**
 
@@ -2227,3 +2226,15 @@ For common environment, installation, and general parameter issues, please refer
 - **Q: Does GLM-5.3-Flash support `enable_thinking: false`?**
 
   A: No, GLM-5.3-Flash does not support `enable_thinking`.
+
+- **Q: What should I do if I get an out-of-memory (OOM) error during prefill?**
+
+  A: Start by reserving about 15% of device memory. On an otherwise idle
+  device, try `--gpu-memory-utilization 0.85`. If the error persists, reduce
+  `--max-num-batched-tokens`. Once the workload runs reliably, gradually
+  increase `--gpu-memory-utilization` only if you need more KV cache.
+  Retest with your heaviest workload after each change.
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

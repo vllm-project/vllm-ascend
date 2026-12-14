@@ -120,6 +120,22 @@ class AscendIndexerKPoolRowShard:
 _ROW_SHARD_EXCHANGE_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def _row_shard_exchange_chunk_rows(capacity: int, world_size: int) -> int:
+    """Per-rank row chunk size that bounds the gathered output to O(capacity).
+
+    With ``chunk_rows = ceil(capacity / world_size)``, ``gather_out`` holds
+    ``world_size * chunk_rows`` rows (~1x ``topk_buffer``) and ``scratch``
+    holds ``chunk_rows`` rows (~1/tp), reducing the permanent shared workspace
+    from ``(1 + tp) * capacity`` to ``(1 + 1 / tp) * capacity`` (a ``1 / tp``
+    factor, e.g. -87.5% at TP8). Balanced splits (``max_rows <= chunk_rows``)
+    still run in a single collective; skewed splits exchange in chunks with
+    identical total communication bytes.
+    """
+    if capacity <= 0 or world_size <= 1:
+        return capacity
+    return (capacity + world_size - 1) // world_size
+
+
 def _row_shard_exchange_reservation_supported(parallel_config: Any, cudagraph_mode: Any) -> bool:
     """Config-level precheck: can the sharded exchange ever run here?
 
@@ -143,20 +159,21 @@ def _ensure_row_shard_exchange_workspace(
     Indexer layers execute sequentially within a step, each writing into the
     shared ``topk_indices_buffer``; the exchange transients share that
     lifetime, so one workspace serves all layers (and the MTP draft layers).
-    Slots are sized to the buffer's row capacity because a degenerate cost
-    split can concentrate all but ``world_size - 1`` rows on one rank: worst
-    case ``(1 + tp) * capacity * width * element_size`` bytes (577 MiB at
-    TP8 / 8192 rows / 2051 int32 columns), allocated once per process at
-    backend init -- before the memory profile -- so the KV-cache budget
-    accounts for it on every model runner (MRv2 profiles with skip_attn and
-    never executes the exchange).
+    Slots are sized to ``chunk_rows = ceil(capacity / world_size)`` so the
+    gathered tensor stays ``O(capacity)`` (~1x ``topk_buffer``, matching
+    upstream ``all_gatherv``) instead of ``world_size * capacity``: total
+    workspace is ``(1 + 1 / tp) * capacity * width * element_size`` bytes
+    (72 MiB vs 577 MiB at TP8 / 8192 rows / 2051 int32 columns, -87.5%),
+    allocated once per process at backend init -- before the memory profile --
+    so the KV-cache budget accounts for it on every model runner (MRv2 profiles
+    with skip_attn and never executes the exchange).
     """
     workspace = _ROW_SHARD_EXCHANGE_WORKSPACE.get(topk_buffer.device)
     if workspace is None:
-        capacity = topk_buffer.shape[0]
+        chunk_rows = _row_shard_exchange_chunk_rows(topk_buffer.shape[0], world_size)
         workspace = (
-            torch.empty((capacity, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
-            torch.empty((world_size * capacity, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
+            torch.empty((chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
+            torch.empty((world_size * chunk_rows, width), dtype=topk_buffer.dtype, device=topk_buffer.device),
         )
         _ROW_SHARD_EXCHANGE_WORKSPACE[topk_buffer.device] = workspace
     assert workspace[0].shape[1] == width, "shared exchange workspace width mismatch"
@@ -170,27 +187,40 @@ def _exchange_row_shard_topk(
 ) -> None:
     """Gather per-rank index slices back into the global row order.
 
-    Ascend's TP communicator has no variadic all-gatherv, so pad each rank's
-    slice to the largest per-rank row count and slice the gathered tensor by
-    rank offsets. The padding rows never leave this exchange, and the staging
-    and gather tensors come from the process-wide workspace shared by all
-    indexer layers, so every exchange after model build allocates nothing.
+    Ascend's TP communicator lacks a non-blocking variadic all-gatherv, so
+    pad each rank's slice to the largest per-rank row count and slice the
+    gathered tensor by rank offsets. Slices exceeding ``chunk_rows =
+    ceil(capacity / world_size)`` are exchanged in chunks reusing the same
+    ``O(capacity)`` workspace without extra allocations; balanced splits still
+    execute in a single collective.
     """
-    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, get_tp_group().world_size)
+    tp_group = get_tp_group()
+    scratch, gather_out = _ensure_row_shard_exchange_workspace(topk_buffer, width, tp_group.world_size)
     local_rows = topk_buffer[shard.start : shard.stop, :width]
     num_rows = local_rows.shape[0]
     max_rows = max(shard.sizes)
-    assert scratch.shape[0] >= max_rows and gather_out.shape[0] >= len(shard.sizes) * max_rows
-    local = scratch[:max_rows]
-    local[:num_rows].copy_(local_rows)
-    if num_rows < max_rows:
-        local[num_rows:].fill_(-1)
-    gathered = gather_out[: len(shard.sizes) * max_rows]
-    torch.distributed.all_gather_into_tensor(gathered, local, group=get_tp_group().device_group)
-    offset = 0
-    for rank, size in enumerate(shard.sizes):
-        if size:
-            topk_buffer[offset : offset + size, :width].copy_(gathered[rank * max_rows : rank * max_rows + size])
+    chunk_rows = scratch.shape[0]
+    assert chunk_rows > 0 and gather_out.shape[0] >= len(shard.sizes) * chunk_rows
+    group = tp_group.device_group
+    for row_offset in range(0, max_rows, chunk_rows):
+        chunk_len = min(chunk_rows, max_rows - row_offset)
+        local = scratch[:chunk_len]
+        local_valid = max(0, min(num_rows - row_offset, chunk_len))
+        if local_valid:
+            local[:local_valid].copy_(local_rows[row_offset : row_offset + local_valid])
+        if local_valid < chunk_len:
+            local[local_valid:].fill_(-1)
+        gathered = gather_out[: len(shard.sizes) * chunk_len]
+        torch.distributed.all_gather_into_tensor(gathered, local, group=group)
+        offset = 0
+        for rank, size in enumerate(shard.sizes):
+            rank_valid = max(0, min(size - row_offset, chunk_len))
+            # This rank's slice is already in place at [shard.start:shard.stop],
+            # and peer slices write strictly disjoint [offset:offset+size] ranges.
+            if rank_valid and not (offset == shard.start and offset + size == shard.stop):
+                topk_buffer[offset + row_offset : offset + row_offset + rank_valid, :width].copy_(
+                    gathered[rank * chunk_len : rank * chunk_len + rank_valid]
+                )
             offset += size
 
 
@@ -401,17 +431,29 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         # visible token count; earlier rows follow from CANN's causal mask.
         local_visible = seq_lens_cpu[active] - (query_lens_cpu[active] - local_stops[active]).clamp(min=0)
         active_indices = torch.nonzero(active, as_tuple=False).flatten()
-        block_table = common_attn_metadata.block_table_tensor[:num_reqs].index_select(
-            0, active_indices.to(common_attn_metadata.block_table_tensor.device)
-        )
+        cum_query_lens = torch.cumsum(local_query_lens, dim=0)
+        seq_lens = local_visible // self.compress_ratio
+        pool_tail = local_visible % self.compress_ratio
+        block_table = common_attn_metadata.block_table_tensor[:num_reqs]
+        if self.device.type == "npu" and block_table.device == self.device:
+            # Avoid synchronizing with the preceding step's queued compute.
+            row_metadata = torch.stack((active_indices, cum_query_lens, seq_lens, pool_tail)).pin_memory()
+            device_metadata = row_metadata.to(self.device, non_blocking=True)
+            active_indices, cum_query_lens, seq_lens, pool_tail = device_metadata.unbind(0)
+            block_table = block_table.index_select(0, active_indices)
+        else:
+            block_table = block_table.index_select(0, active_indices.to(block_table.device))
+            cum_query_lens = cum_query_lens.to(self.device)
+            seq_lens = seq_lens.to(self.device)
+            pool_tail = pool_tail.to(self.device)
         return AscendIndexerKPoolRowShard(
             start=start,
             stop=stop,
             sizes=sizes,
             positions=common_attn_metadata.positions[start:stop],
-            cum_query_lens=torch.cumsum(local_query_lens, dim=0).to(self.device),
-            seq_lens=(local_visible // self.compress_ratio).to(self.device),
-            pool_tail=(local_visible % self.compress_ratio).to(self.device),
+            cum_query_lens=cum_query_lens,
+            seq_lens=seq_lens,
+            pool_tail=pool_tail,
             block_table=block_table,
         )
 
@@ -810,6 +852,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     """
 
     _head_weight_f32: torch.Tensor | None
+    _kg_weight: torch.Tensor | None
 
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
         super().__init__()
@@ -859,6 +902,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             )
         self._init_cann_ops()
         self._head_weight_f32 = None
+        self._kg_weight = None
 
     @property
     def topk_output_width(self) -> int:
@@ -878,7 +922,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         return 2 if self.enable_sparse_li_c8 or self.kpool_int8 else 1
 
     def process_weights_after_loading(self) -> None:
-        """Refill the sole derived weight without moving its captured address."""
+        """Refill the derived weights without moving their captured addresses."""
         head_weight = (
             self.wk_weights_proj.weight[self.head_dim :].detach().to(dtype=torch.float32, copy=True).contiguous()
         )
@@ -888,6 +932,61 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._head_weight_f32 = head_weight
         else:
             self._head_weight_f32.copy_(head_weight)
+        tail_cache = self.tail_cache
+        # Only speculative rollback rows are projected here; plain decode
+        # keeps the tail ring at its compress ratio and never reads the
+        # stacked weight, so skip the allocation that would stay unused.
+        # Mirrors the tail metadata builder's `_lookahead` (ring_capacity >
+        # compress_ratio), the condition that makes `retained_indices`
+        # non-None and reaches `_project_tail_key_gate`; keep the two in sync
+        # so that assertion only runs when the stacked weight exists.
+        if getattr(tail_cache, "ring_capacity", 0) <= getattr(tail_cache, "compress_ratio", 0):
+            return
+        # The tail key and gate projections share their input, so stacking the
+        # two [head_dim, hidden] weights along N yields one
+        # [2 * head_dim, hidden] GEMM with no input reshuffle. Concatenate once
+        # here rather than per forward, and refresh in place so the captured
+        # address survives layerwise reloads and refits.
+        kg_weight = torch.cat(
+            (
+                self.wk_weights_proj.weight[: self.head_dim].detach(),
+                self.index_kpool_compress_gate.detach(),
+            ),
+            dim=0,
+        )
+        if self._kg_weight is None:
+            self._kg_weight = kg_weight
+        else:
+            self._kg_weight.copy_(kg_weight)
+
+    def _project_tail_key_gate(
+        self,
+        tail_hidden: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        norm_bias: torch.Tensor | None,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project the MTP rollback rows into the tail key and gate halves.
+
+        The two projections consume the same hidden rows, so one N-concatenated
+        GEMM replaces the two launches. The tail writeback consumes the result
+        through per-row key/gate strides and a gate pointer that already points
+        at the second half: without a norm both halves are views of the fused
+        buffer, with a norm the key is the layer-normed output (a fresh
+        contiguous tensor) and the gate stays a strided view into the tail of
+        the same buffer.
+        """
+        assert self._kg_weight is not None
+        fused = F.linear(tail_hidden, self._kg_weight).float()
+        # The kernel adds `cols - head_dim` to the gate pointer, so it must
+        # start at the second half rather than at the row start.
+        tail_gate = fused[:, self.head_dim :]
+        if norm_weight is None:
+            return fused, tail_gate
+        # layer_norm accepts the strided slice and returns a contiguous key,
+        # so an explicit .contiguous() here would only add a copy per layer.
+        tail_key = F.layer_norm(fused[:, : self.head_dim], (self.head_dim,), norm_weight, norm_bias, norm_eps)
+        return tail_key, tail_gate
 
     @staticmethod
     def _bound_caches(layer: Any) -> tuple[torch.Tensor, ...]:
@@ -1123,10 +1222,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if tail_metadata.cann_inputs.retained_indices is not None:
             # Re-project the live MTP rollback window missing from CANN state.
             tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key = F.linear(tail_hidden, key_weight).float()
-            if norm_weight is not None:
-                tail_key = F.layer_norm(tail_key, (self.head_dim,), norm_weight, norm_bias, norm_eps)
-            tail_gate = F.linear(tail_hidden, gate_weight).float()
+            tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
         self._write_keypool_caches(
             tail_cache,
             indexer_cache,

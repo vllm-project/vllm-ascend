@@ -40,6 +40,12 @@ from tests.e2e.common.rlhf.common import (
     sleep_metrics,
     wake,
 )
+from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper import (
+    run_in_spawned_process,
+    run_partial_kv_wake_while_weights_unmapped,
+)
+
+COLD_START_TIMEOUT_SECONDS = 300.0
 
 # ---------------------------------------------------------------------------
 # TestPhysicalMemory
@@ -55,7 +61,8 @@ class TestPhysicalMemory:
     """
 
     def test_sleep_level1_frees_npu_memory(self):
-        with server() as url:
+        # The first server also initializes the cold NPU and API runtime.
+        with server(timeout=COLD_START_TIMEOUT_SECONDS) as url:
             gen(url)  # warm up — allocate KV blocks
             free_awake = npu_free_bytes()
 
@@ -111,3 +118,8 @@ class TestOutputCorrectness:
 
             resp = gen(url)
             assert resp and resp["choices"][0]["text"] == golden_text
+
+
+def test_partial_kv_wake_while_weights_unmapped_restores_c8_v_scale():
+    """KV-only wake after sleep restores C8_MXFP kv_cache[3] while weights stay unmapped."""
+    run_in_spawned_process(run_partial_kv_wake_while_weights_unmapped)

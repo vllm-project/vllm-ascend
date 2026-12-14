@@ -1,12 +1,21 @@
 # KVPP (Experimental)
 
+**Image availability.** KVPP was added after vLLM Ascend `v0.23.0` and is available in the stable
+[`v0.30.0` release](https://docs.vllm.ai/projects/ascend/en/v0.30.0/user_guide/feature_guide/kvpp.html).
+For 950DT Products (A5) on Ubuntu, the `v0.30.0` image is
+`quay.io/ascend/vllm-ascend:v0.30.0-a5`.
+The [vLLM Ascend `v0.34.0rc1` release candidate](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.34.0rc1)
+pairs with upstream vLLM `v0.34.0`.
+This page follows `main`. Check the KVPP guide for your image's release to confirm which models and
+feature combinations it supports.
+
 ## Overview
 
 KVPP (KV pipeline parallelism) distributes historical KV caches that would otherwise be replicated across TP ranks by layer for non-hybrid MLA/SFA models. This reduces persistent cache storage per rank, allowing the same HBM capacity to accommodate more context tokens or concurrent requests.
 
 KVPP can be combined with TP, EP, PP, and PCP.
 
-The pipeline parallelism in KVPP refers to KV cache storage and communication, while model computation keeps the parallel configuration described above. For the underlying layer-wise KV storage concept, see **LayerSplit** in Z.ai's [Scaling Pain of Coding Agent Serving: Lessons from Debugging GLM-5 at Scale](https://z.ai/blog/scaling-pain).
+The pipeline parallelism in KVPP refers to KV cache storage and communication, while model computation keeps the parallel configuration described above. For the underlying layerwise KV storage concept, see **LayerSplit** in Z.ai's [Scaling Pain of Coding Agent Serving: Lessons from Debugging GLM-5 at Scale](https://z.ai/blog/scaling-pain).
 
 ## Use Cases
 
@@ -120,7 +129,7 @@ Each worker uses a handshake port derived from `kv_port` and its parallel rank. 
 
 KVPP supports `kv_producer` and `kv_both` for Memcache pooling. `kv_consumer` has not been tested and is outside the validated support scope.
 
-Configure the memcache SDK and MetaService as described in [KV Cache Pool (Ascend Store)](kv_cache_pool_ascend_store.md), then add:
+Configure the Memcache SDK and MetaService as described in [KV Cache Pool (Ascend Store)](kv_cache_pool_ascend_store.md), then add:
 
 ```bash
 --kv-transfer-config '{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"lookup_rpc_port":"0","backend":"memcache","use_layerwise":false,"load_async":true}}'

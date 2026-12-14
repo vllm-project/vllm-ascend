@@ -1,6 +1,6 @@
-#### Verify the container environment
+#### Verify the Container environment
 
-Run the following commands in the container. The container is ready when the output includes `vLLM Ascend environment: OK`.
+Run the following commands in the Container. The Container is ready when the output includes `vLLM Ascend environment: OK`.
 
 <!-- doctest: quickstart-container-verify -->
 ```bash

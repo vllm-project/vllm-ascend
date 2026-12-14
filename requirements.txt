@@ -13,10 +13,10 @@ pandas
 psutil
 setuptools>=64
 setuptools-scm>=8
-torch==2.10.0
-torch-npu==2.10.0.post7
-torchvision==0.25.0
-torchaudio==2.10.0
+torch==2.13.0
+torch-npu==2.13.0.post1
+torchvision==0.28.0
+torchaudio==2.11.0
 triton-ascend===3.6.0.post2
 wheel
 xgrammar>=0.1.30
@@ -26,15 +26,16 @@ compressed_tensors>=0.11.0
 # Required for disaggregated prefill
 msgpack
 quart
-mindie-motor-coord==3.3.0.dev20261201
+mindie-motor-coord==3.3.0.dev20261207
 
 # Required for N-gram speculative decoding
 numba
 
 # Required for kvpool supports memcache backend
-memfabric-hybrid===1.5.0.dev20261201
-memcache-hybrid===1.5.0.dev20261201
+memfabric-hybrid===1.5.0.dev20261112
+memcache-hybrid===1.5.0.dev20261112
 
+flashinfer_ascend_a3===0.1.0.dev0
 arctic-inference==0.1.1
 transformers==5.19.0
 fastapi>=0.133.0,<0.137.0
