@@ -156,3 +156,14 @@ def test_bind_gpu_block_pool_idempotent_and_multi_connector_shared_pool() -> Non
     pool.free_blocks(reversed(blocks))
     # Shared GPU pool returns ascending IDs for any consumer sharing the engine pool.
     assert [b.block_id for b in pool.get_new_blocks(4)] == [1, 2, 3, 4]
+
+
+def test_bind_gpu_block_pool_noop_without_scheduler() -> None:
+    pool = BlockPool(num_gpu_blocks=6, enable_caching=False, hash_block_size=16)
+    worker_connector = object.__new__(MooncakeBaseConnector)
+    worker_connector.connector_scheduler = None
+
+    original_get_new_blocks = pool.get_new_blocks
+    worker_connector.bind_gpu_block_pool(pool)
+    assert pool.get_new_blocks == original_get_new_blocks
+    assert not getattr(pool.get_new_blocks, "_mooncake_ascending_alloc", False)
