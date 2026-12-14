@@ -77,10 +77,19 @@ variants:
         docker_shm_size: 1g
         install: *install
       ascend_950dt: &a5_image
+        docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
-        install: *install
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              Prepare the host HIXL endpoints and UB route before Docker mounts them read-only.
+              For the section 4.1 container, add `-v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+              -v /root/host:/root/host -v /var/log/npu:/usr/slog` before the image
+              name for non-pooled runs. The MemCache preset includes these mounts.
 
   # Keep core links on the correct NPU image without applying ModelSlim
   # quantization or changing the checkpoint selected by the caller.
@@ -421,7 +430,7 @@ presets:
       Prefill and NPU 1 for Decode (TP1 each).
 
       Prepare HIXL endpoints for NPUs 0 and 1 as described in section 5.2.
-      Add `-v /etc/hixlep:/etc/hixlep:ro` to both Docker commands. Load the
+      Both Docker commands mount `/etc/hixlep` read-only. Load the
       bundled Mooncake library in each shell and start the workers separately
       with MooncakeConnectorV2. Once ports 30060 and 30050 are ready, start
       the Ascend proxy on port 8000. Set its `--host` to the same service IP
@@ -476,10 +485,15 @@ presets:
         shm_size: 1g
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - ${WEIGHTS_DIR}:/mnt/weight:ro
         passthrough_env: [MEMCACHE_CONFIG_DIR]
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        host_prep: &prepare_pool |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: &reuse_pool |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         note: Set WEIGHTS_DIR to the directory containing Qwen3.6-35B-A3B-w8a8.
       stages:
         - { start: [p, d], wait: http_ready }
@@ -527,7 +541,7 @@ presets:
           id: metaservice
           label: MetaService
           host: pd0
-          ready_when: Wait until MetaService and ConfigStore listen on ports 55037 and 56037.
+          ready_when: Check TCP ports 55037 and 56037 and HTTP 200 from http://127.0.0.1:58037/metrics.
           command: |-
             export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
             python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
@@ -619,6 +633,10 @@ presets:
       Use one A3 host with LingQu Computing Network 1.5 or later. Check free
       host memory and adjust the example 160 GB standalone pool before starting
       LocalService. Keep both embedded clients at 0 GB.
+      Section 5.4 sets `engine_id` on both MultiConnector and its Mooncake
+      child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
+      `engine_id` keyword at startup, remove only the child field in each
+      command so the child inherits the outer ID.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
       in each shell. After startup, repeat a long prefix and verify pool hits
@@ -654,14 +672,13 @@ presets:
         shm_size: 500g
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - /etc/hixlep:/etc/hixlep:ro
-          - /lib/route.conf:/lib/route.conf:ro
-          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
-          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
-        devices: [/dev/ummu, /dev/uburma]
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+          - /root/host:/root/host
+          - /var/log/npu:/usr/slog
         passthrough_env: [MEMCACHE_CONFIG_DIR]
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        host_prep: *prepare_pool
+        reuse_host_prep: *reuse_pool
       stages:
         - { start: [p, d], wait: http_ready }
         - { start: [proxy] }
@@ -757,6 +774,10 @@ presets:
       Prepare HIXL endpoints at `/etc/hixlep` and the UB devices and mounts
       for `device_urma`. Reserve 1 GB per embedded LocalService and check
       the total host memory budget before launch.
+      Section 5.4 sets `engine_id` on both MultiConnector and its Mooncake
+      child (4 for Prefill and 6 for Decode). If RC1 reports a duplicate
+      `engine_id` keyword at startup, remove only the child field in each
+      command so the child inherits the outer ID.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
       on each host. Load the Mooncake, MemCache and MemFabric library paths
       in each shell. After startup, repeat a long prefix and verify pool hits
@@ -799,7 +820,7 @@ guide_sections:
     For direct 1P1D, select `ascend_950dt_pd` (section 5.2, NPUs 0 and 1)
     or `ascend_a3_pd` (section 5.3, NPUs 4–5 and 6–7). Run both workers
     on one host. Use the same service IP for `PREFILL_NODE_1` and
-    `DECODE_NODE_1`. On 950DT, mount `/etc/hixlep` for both workers.
+    `DECODE_NODE_1`. On 950DT, prepare `/etc/hixlep` before launching Docker.
 
     To test section 5.4, choose the matching 1P1D MemCache preset on the
     W8A8 (A3) or W8A8 MXFP8 (950DT) checkpoint. It places both workers on the same host and

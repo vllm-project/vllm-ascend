@@ -34,13 +34,18 @@ variants:
         docker_shm_size: 64g
         install: &install
           pip: false
-          docker: { vllm_version: '0.34.0' }
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              Add `--ulimit memlock=-1` before the image name on each host.
+              Keep `--shm-size=64g` and verify the locked-memory limit inside the container with `ulimit -l`.
       ascend_910c: &a3_image
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 64g
         install: *install
       ascend_950dt: &a5_image
+        docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 64g
@@ -612,8 +617,10 @@ presets:
               prefill: { pp_size: null }
               decode: { pp_size: null }
     runbook: |
-      Mount each host's own HIXL endpoint directory at `/etc/hixlep` inside
-      its container. Use the same W4A8C8 checkpoint revision and tokenizer
+      Add `--ulimit memlock=-1` before the image name on both hosts.
+      Prepare each host's own `/etc/hixlep`, `/etc/hccl_rootinfo.json` and
+      `/lib/route.conf` before launching the containers with read-only UB mounts.
+      Use the same W4A8C8 checkpoint revision and tokenizer
       on both hosts. Confirm the runtime preserves MXFP8 KV scales during
       Mooncake V2 transfers. Check generated answers for repetition and
       accuracy with the procedure in section 5.5.4 before benchmarking.
@@ -650,15 +657,20 @@ presets:
       memcache_client_only: true
       unset_env: [http_proxy, https_proxy, ftp_proxy, HTTP_PROXY, HTTPS_PROXY, FTP_PROXY]
       model_path: ${MODEL_PATH}
-      container:
+      container: &qwen35_pool_container
         name: qwen35-pool
         shm_size: 64g
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - ${MODEL_PATH}:${MODEL_PATH}:ro
         passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH]
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
       stages:
         - { start: [p, d], wait: http_ready }
@@ -704,7 +716,7 @@ presets:
         - id: metaservice
           label: MetaService
           host: pd0
-          ready_when: Wait until MetaService and ConfigStore listen on ports 5000 and 6000.
+          ready_when: Check TCP ports 5000 and 6000 and the HTTP metrics endpoint on port 8001.
           command: |-
             export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
             python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
@@ -843,21 +855,7 @@ presets:
       memcache_storage: dram
       unset_env: [http_proxy, https_proxy, ftp_proxy, HTTP_PROXY, HTTPS_PROXY, FTP_PROXY]
       model_path: ${MODEL_PATH}
-      container:
-        name: qwen35-pool
-        shm_size: 64g
-        volumes:
-          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - ${MODEL_PATH}:${MODEL_PATH}:ro
-          - /etc/hixlep:/etc/hixlep:ro
-          - /lib/route.conf:/lib/route.conf:ro
-          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
-          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
-        devices: [/dev/ummu, /dev/uburma]
-        passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH]
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
-        note: Set MODEL_PATH to the local checkpoint directory. Add --ulimit memlock=-1 before the image name.
+      container: *qwen35_pool_container
       stages:
         - { start: [p, d], wait: http_ready }
         - { start: [proxy] }
@@ -889,7 +887,7 @@ presets:
         - id: metaservice
           label: MetaService
           host: p
-          ready_when: Wait until MetaService and ConfigStore listen on ports 5000 and 6000.
+          ready_when: Check TCP ports 5000 and 6000 and the HTTP metrics endpoint on port 8001.
           command: |-
             export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
             python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
@@ -980,7 +978,8 @@ presets:
         processes:
           - { id: d, host: d, devices: [0, 1, 2, 3, 4, 5, 6, 7], dp_start: 0, local_dp: 4, http_port: 30050 }
     runbook: |
-      Prepare HIXL endpoints at `/etc/hixlep` and the UB devices and mounts
+      Prepare this host's `/etc/hixlep` and `/lib/route.conf` before Docker
+      mounts them read-only. Check the UB devices and mounts
       for `device_urma`. Reserve 1 GB per embedded LocalService and check
       the total host memory budget before launch.
       Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container

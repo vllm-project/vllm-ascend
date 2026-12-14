@@ -55,7 +55,7 @@ variants:
         install:
           docker:
             vllm_version: "0.34.0"
-        docker_shm_size: 512g
+        docker_shm_size: 1g
         docker_serve_command: vllm serve
 
 strategy_hardware:
@@ -306,7 +306,8 @@ presets:
       KV block. At 33 GiB per rank and eight ranks per Decode host, budget
       about 264 GiB of pinned host RAM per host, plus memory for the processes.
       Check the actual offload allocation in the Decode startup logs.
-      `--shm-size=512g` sets the container's shared-memory limit.
+      The tutorial's `--shm-size=1g` limits container shared memory.
+      Budget CPU KV memory separately.
       The runtime must include fine-grained TP, EP weight filtering, and
       multi-port external-DP support.
 
@@ -689,6 +690,19 @@ presets:
 
   ascend_a3_w4a8_memcache:
     label: A3 W4A8 4P4D · 1M with MemCache
+    description: >-
+      Eight A3 engine hosts each run one 1 GiB provider and a zero-capacity
+      engine client. A ninth host runs the proxy and, for a new pool, MetaService.
+    runbook: |
+      Set `HOST_META` to the proxy host's address. For a new pool, start
+      MetaService there first. All eight P/D hosts need access to ports
+      5000 and 6000. Check port 8099 for eight 1 GiB segments before
+      starting the engines. Each engine must use `mmc-local.conf`, separate
+      from the provider's `mmc-local-standalone.conf`.
+      For an existing pool, keep both approved configuration files readable
+      on each engine host for the preflight checks. Reuse the running
+      providers and MetaService. On the proxy host, point the proxy command
+      at the matching Ascend checkout if the image path is unavailable.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -719,8 +733,8 @@ presets:
       setup_url: *kimi_pool_url
       memcache_storage: dram
       memcache_client_only: true
-      hosts: &kimi_hosts [p0, p1, p2, p3, d0, d1, d2, d3]
-      proxy: &kimi_proxy {host: p0, args: [--workers, '1']}
+      hosts: [p0, p1, p2, p3, d0, d1, d2, d3, meta]
+      proxy: &kimi_proxy {host: meta, args: [--workers, '1']}
       model_path: &kimi_model_path ${MODEL_PATH}
       stages: &kimi_stages
         - start: [p0]
@@ -733,7 +747,9 @@ presets:
       container: &kimi_container
         shm_size: 1g
         note: >-
-          Mount the local checkpoint on each host. Prepare the DSpark draft in the ModelScope cache.
+          Use this NPU container on P0–P3 and D0–D3. Prepare the DSpark draft in the ModelScope cache.
+          On meta, skip the worker container. Use a prepared proxy and MetaService environment
+          with MEMCACHE_CONFIG_DIR and runtime_env.sh. No checkpoint is needed there.
           Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
         host_prep: |
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
@@ -750,13 +766,13 @@ presets:
         - &kimi_meta
           id: meta
           label: mmc-meta.conf
-          host: p0
+          host: meta
           path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
           memcache_template: false
           text: |
-            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
-            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:6000
-            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:8099
+            ock.mmc.meta_service_url = tcp://${HOST_IP}:5000
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_IP}:6000
+            ock.mmc.meta_service.metrics_url = http://${HOST_IP}:8099
             ock.mmc.log_level = info
         - &kimi_client
           id: local
@@ -765,8 +781,8 @@ presets:
           path: *kimi_client_path
           memcache_template: false
           text: |
-            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
-            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:6000
+            ock.mmc.meta_service_url = tcp://${HOST_META}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_META}:6000
             ock.mmc.log_level = info
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_sdma
@@ -778,8 +794,8 @@ presets:
           label: mmc-local-standalone.conf (one provider per host)
           path: ${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf
           text: |
-            ock.mmc.meta_service_url = tcp://${HOST_P0}:5000
-            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:6000
+            ock.mmc.meta_service_url = tcp://${HOST_META}:5000
+            ock.mmc.local_service.config_store_url = tcp://${HOST_META}:6000
             ock.mmc.log_level = info
             ock.mmc.local_service.world_size = 256
             ock.mmc.local_service.protocol = device_sdma
@@ -790,7 +806,7 @@ presets:
         - &kimi_meta_service
           id: metaservice
           label: MetaService
-          host: p0
+          host: meta
           ready_when: Check the listeners on ports 5000 and 6000 and the metrics endpoint on port 8099.
           command: |-
             source "${MEMCACHE_CONFIG_DIR}/runtime_env.sh"
@@ -875,6 +891,15 @@ presets:
 
   ascend_a5_mxfp_memcache:
     label: 950DT MXFP 4P4D · 1M with MemCache
+    description: >-
+      Four Prefill hosts use MemCache over device_urma. Each LocalService
+      instance contributes 1GB of host DRAM. Decode receives KV only over Mooncake.
+    runbook: |
+      Start MetaService on P0 for a new pool. Use a node-specific
+      `MEMCACHE_CONFIG_DIR` on each Prefill host. Source `runtime_env.sh`
+      before launching Prefill and check `MMC_LOCAL_CONFIG_PATH` in the
+      worker logs. Check registered capacity in MetaService metrics.
+      Decode needs neither a pool client file nor a standalone provider.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_mxfp]
@@ -898,15 +923,29 @@ presets:
     pd_launch:
       setup_url: *kimi_pool_url
       memcache_storage: dram
-      hosts: *kimi_hosts
-      proxy: *kimi_proxy
+      hosts: [p0, p1, p2, p3, d0, d1, d2, d3]
+      proxy: {<<: *kimi_proxy, host: p0}
       model_path: *kimi_model_path
       stages: *kimi_stages
       container:
         <<: *kimi_container
+        note: >-
+          Prepare the DSpark draft in the ModelScope cache. Check the host UB routes
+          before launch because /lib/route.conf is mounted read-only. Source the MF
+          runtime_env.sh in the MetaService and Prefill shells as in §5.3.1.
         devices: [/dev/ummu, /dev/uburma]
+        volumes:
+          - /usr/bin/urma_admin:/usr/bin/urma_admin:ro
+          - /lib/route.conf:/lib/route.conf:ro
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - ${MODEL_PATH}:${MODEL_PATH}:ro
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /etc/hccn.conf:/etc/hccn.conf:ro
+          - /var/log/npu:/usr/slog
       pool_config:
-        - *kimi_meta
+        - {<<: *kimi_meta, host: p0}
         - <<: *kimi_client
           roles: [prefill]
           text: |
@@ -919,7 +958,7 @@ presets:
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
       pool_service:
-        - *kimi_meta_service
+        - {<<: *kimi_meta_service, host: p0}
     roles:
       prefill:
         <<: *kimi_a5_p
@@ -987,19 +1026,24 @@ guide_sections:
     set `LOCAL_IP` to the current host's data-network address. The separate
     [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2179-L2520)
     uses eight Decode hosts. Its CPU offload can require about 264 GiB per
-    Decode host. The 950DT variant sets a 512g container shared-memory
-    limit for this workload.
+    Decode host, in addition to model and OS memory. Both platforms use
+    the tutorial's `--shm-size=1g`. The direct proxy uses the RC1 default
+    of one worker. The pooled proxy sets `--workers 1` explicitly.
 
     #### 4P4D MemCache presets
 
     Choose the dedicated 1M MemCache preset on A3 or 950DT. Prepare
     the MF libraries and source `runtime_env.sh` in each pool client shell
     following [section 5.3](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#53-pooled-pd).
-    Use a healthy existing pool or prepare fresh files and start MetaService on P0.
+    Check [KV pool prerequisites](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html)
+    and either reuse a healthy pool or prepare fresh files.
 
-    - On A3, the eight engine hosts each run a separate 1 GB capacity provider.
-      Use the zero-capacity client file on both Prefill and Decode.
-    - On 950DT, the four Prefill hosts each contribute 1 GB over device_urma.
+    - On A3, reserve a ninth host for the proxy and new MetaService.
+      Each engine host runs one 1 GiB provider over `device_sdma`, giving
+      8 GiB total. Use the zero-capacity client file on both P and D.
+    - On 950DT, a new MetaService runs on P0. Only Prefill uses
+      `device_urma`. The `1GB` DRAM setting applies per LocalService instance.
+      Check actual registrations before estimating total capacity.
       Decode uses only MooncakeConnectorV2 for live KV transfer.
     - Start P0, its three headless peers, D0, the other Decode ranks and
       the proxy in order. Repeat a long prefix and verify the lookup, load

@@ -39,6 +39,8 @@ hardware_notes:
       example has a documented accuracy loss. Both use FP8 KV caches.
       For MXFP8 PD, use six hosts for 2P1D or four for 1M or MemCache.
       The legacy 135K preset runs DP2 × PCP8 Prefill on two of four hosts.
+      Prepare each host's HIXL endpoints, HCCL topology and UB route
+      before launching the container with read-only mounts.
 strategy_hardware:
   single_node_tp:
     npu: unsupported
@@ -105,15 +107,24 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1
         docker_shm_size: 500g
         docker_serve_command: vllm serve
-        install: &ascend_install
+        install:
           pip: false
-          docker: {vllm_version: '0.34.0'}
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              For non-pooled A2 runs, add `-v /etc/hccn.conf:/etc/hccn.conf:ro
+              -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+              -v /usr/local/sbin:/usr/local/sbin:ro` before the image name.
+              The MemCache preset includes these mounts.
       ascend_910c: &a3
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_shm_size: 1g
         docker_serve_command: vllm serve
-        install: *ascend_install
+        install: &ascend_install
+          pip: false
+          docker: {vllm_version: '0.34.0'}
       ascend_950dt: &a5
+        docker_ub: true
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
@@ -148,7 +159,11 @@ variants:
       ascend_910b: *a2
       ascend_910c: *a3
       ascend_950dt: *a5
-      ascend_950pr_8x: *a5
+      ascend_950pr_8x:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_serve_command: vllm serve
+        docker_shm_size: 1g
+        install: *ascend_install
   ascend_w8a8c8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.3-w8a8c8
@@ -816,6 +831,20 @@ presets:
       hosts: [p0, p1, p2, p3, d0, d1, d2, d3]
       proxy: {host: p0, args: [--workers, '8']}
       setup_url: *a2_pool_url
+      container: &glm_pool_container
+        name: glm53-pool
+        shm_size: 500g
+        note: >-
+          Set MEMCACHE_CONFIG_DIR to a local absolute path. In each worker shell
+          set MMC_LOCAL_CONFIG_PATH to the local file under that directory.
+        volumes:
+          - &glm_config_mount ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - &glm_hccn_mount /etc/hccn.conf:/etc/hccn.conf:ro
+          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+        passthrough_env: [MEMCACHE_CONFIG_DIR]
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
       memcache_storage: dram
       pool_config:
         - &glm_meta
@@ -961,6 +990,10 @@ presets:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy}
       setup_url: *a3_pool_url
+      container: &glm_pool_1g
+        <<: *glm_pool_container
+        shm_size: 1g
+        volumes: [*glm_config_mount, *glm_hccn_mount]
       memcache_storage: dram
       memcache_client_only: true
       pool_config:
@@ -1126,6 +1159,12 @@ presets:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy}
       setup_url: *950dt_pool_url
+      container:
+        <<: *glm_pool_1g
+        note: >-
+          Mount a separate MEMCACHE_CONFIG_DIR on each worker. Prepare /lib/route.conf
+          before launch. On a CPU-only proxy host, skip this NPU container and
+          use the proxy script in a matching vLLM Ascend environment.
       memcache_storage: dram
       unset_env: [HCCL_INTRA_ROCE_ENABLE]
       pool_config:
@@ -1544,7 +1583,9 @@ guide_sections:
     point for [1M](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#52-1m-context-configuration).
     For [MemCache](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#514-memcache-kv-cache-pool-deployment),
     install the MemCache and MemFabric libraries and set their runtime paths
-    in every launch shell. Set `MMC_LOCAL_CONFIG_PATH` on each worker host.
+    in every launch shell. Use an absolute `MEMCACHE_CONFIG_DIR` on every
+    host and set `MMC_LOCAL_CONFIG_PATH` inside that directory for each
+    worker. Keep the 950DT Prefill and Decode files separate.
     Use the existing pool checks for approved files. To prepare a new pool,
     choose unused local file paths and set `MEMCACHE_CONFIG_DIR` on P0 and
     the A3 provider host. All clients must reach P0 at `HOST_P0`. Start

@@ -4,23 +4,27 @@ meta:
     ascend_910b: ascend_w8a8
     ascend_910c: ascend_w8a8
     ascend_950pr: ascend_w8a8
+    ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
   date_updated: 2026-12-14
   hardware:
     ascend_910b: supported
     ascend_910c: supported
     ascend_950pr: supported
+    ascend_950pr_8x: supported
     ascend_950dt: supported
 
 strategy_hardware:
   pd_cluster:
     ascend_910c: supported
+    ascend_950pr_8x: supported
     ascend_950dt: supported
 
 hardware_opt_in_features:
   ascend_910b: [tool_calling]
   ascend_910c: [tool_calling]
   ascend_950pr: [tool_calling, reasoning]
+  ascend_950pr_8x: [tool_calling, reasoning]
   ascend_950dt: [tool_calling, reasoning]
 
 features:
@@ -54,8 +58,27 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 1g
-        install: *install
-      ascend_950dt: *a5
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              Follow section 4.1 and bind /etc/hccl_rootinfo.json, /etc/hixlep,
+              /usr/local/sbin (including npu-smi) and /usr/lib64 to their
+              original paths in every worker container.
+      ascend_950pr_8x: *a5
+      ascend_950dt: &a5_dt
+        <<: *a5
+        docker_ub: true
+        install:
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              Check the UB devices /dev/ummu and /dev/uburma and host files
+              /usr/bin/urma_admin and /lib/route.conf before launch. The UB
+              profile mounts /etc/hccl_rootinfo.json, /etc/hixlep and
+              /usr/local/sbin. Add -v /usr/lib64:/usr/lib64 per section 4.1.
   fp8:
     supported_hardware: [ascend_950pr]
     hardware_overrides:
@@ -122,33 +145,36 @@ variants:
         <<: *a5
         extra_args: ['--gpu-memory-utilization', '0.9']
 
-  # The core MTP mode has a fixed variant list. Keep MTP in the 950DT
+  # The core MTP mode has a fixed variant list. Keep MTP in the MXFP8
   # command and expose only toggles that can change this configuration.
   ascend_w8a8c8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
     min_vllm_version: '0.34.0'
     precision: mxfp8
-    label: W8A8C8 MXFP8 (950DT)
+    label: W8A8C8 MXFP8 (950DT / 950PR 8x)
     description: MXFP8 KV cache for long prompts with three-token MTP.
     # 31.67 GB of ModelScope weights plus 20% estimated headroom.
     vram_minimum_gb: 39
-    supported_hardware: [ascend_950dt]
+    supported_hardware: [ascend_950dt, ascend_950pr_8x]
     supported_frontends: [python]
     supported_features: [tool_calling, reasoning, encoder_parallel, text_only]
-    tp: { ascend_950dt: 1 }
+    tp: { ascend_950dt: 1, ascend_950pr_8x: 1 }
     extra_args: *serve
     extra_env: *runtime
     hardware_overrides:
       ascend_950dt:
-        <<: *a5
-        extra_args:
+        <<: *a5_dt
+        extra_args: &c8_args
           - '--gpu-memory-utilization'
           - '0.85'
           - '--kv-cache-dtype'
           - mxfp8
           - '--speculative-config'
           - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+      ascend_950pr_8x:
+        <<: *a5
+        extra_args: *c8_args
   ascend_w8a8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.8-27B-w8a8-mxfp8
@@ -166,7 +192,7 @@ variants:
     extra_env: *runtime
     hardware_overrides:
       ascend_950dt:
-        <<: *a5
+        <<: *a5_dt
         extra_args:
           - '--gpu-memory-utilization'
           - '0.85'
@@ -194,6 +220,11 @@ presets:
   ascend_950pr_python:
     label: 950PR Python frontend
     hardware: ascend_950pr
+    default: true
+    select: { frontend: python }
+  ascend_950pr_8x_python:
+    label: 950PR 8x Python frontend
+    hardware: ascend_950pr_8x
     default: true
     select: { frontend: python }
   ascend_950dt_python:
@@ -303,10 +334,10 @@ presets:
       `/health` on all three Prefill ports and Decode port 8088, then start
       the proxy on port 8199 and send requests for `qwen3.8`.
 
-  ascend_950dt_4p1d:
+  ascend_950dt_4p1d: &a5_4p1d
     label: 950DT W8A8C8 MXFP8 4P1D (one host, manual Prefill devices)
     description: >-
-      Use one 950DT host and the same IP for all five workers. Before starting
+      Use one eight-NPU host and the same IP for all five workers. Before starting
       each Prefill, export ASCEND_RT_VISIBLE_DEVICES in a separate shell
       for NPU 0, 1, 2 or 3. Decode uses NPU 4.
     hardware: ascend_950dt
@@ -374,13 +405,21 @@ presets:
             kv_port: '58080'
             engine_id: '2'
     runbook: |
-      Run all workers and the Pull proxy on one 950DT host. In Endpoints,
+      Run all workers and the Pull proxy on one eight-NPU 950DT or 950PR host.
+      Use the same W8A8C8 MXFP8 revision, tokenizer and quantization metadata
+      for all five workers. Keep the default C8 block size of 512. In Endpoints,
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell. Follow
-      section 5.3 for host tuning. For Docker, include the section 4.1
-      mounts `-v /etc/hixlep:/etc/hixlep` and
-      `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json` for every worker.
+      section 5.3 for host tuning. Add `-v /usr/lib64:/usr/lib64` before
+      the image in every worker's Docker command as in section 4.1.
+
+      - On 950PR 8x also add `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json`,
+        `-v /etc/hixlep:/etc/hixlep` and `-v /usr/local/sbin:/usr/local/sbin`
+        (including `npu-smi`) to every worker container.
+      - On 950DT those three mounts are included. The generated UB options
+        also require `/dev/ummu`, `/dev/uburma`, `/usr/bin/urma_admin` and
+        `/lib/route.conf` on the host.
 
       Open a separate shell per Prefill. Run the corresponding export
       **before** each generated command. Prefill Docker commands expose
@@ -398,6 +437,12 @@ presets:
       8090 and send requests for `qwen3.8`. For local media, restrict
       `--allowed-local-media-path` to a trusted mounted directory.
 
+  ascend_950pr_4p1d:
+    <<: *a5_4p1d
+    label: 950PR 8x W8A8C8 MXFP8 4P1D (one host, manual Prefill devices)
+    hardware: ascend_950pr_8x
+    default: true
+
 guide_sections:
   ascend: |
     ### Single-node serving with vLLM Ascend v0.34.0rc1
@@ -409,10 +454,10 @@ guide_sections:
     to that directory only.
 
     A2 and A3 use [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
-    with TP2 and AIV. 950PR uses the same weights with TP1.
-    On 950DT, use [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
+    with TP2 and AIV. The single-NPU 950PR profile uses the same weights with TP1.
+    On 950DT or 950PR 8x, use [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
     for long prompts and keep the default block size of 512. For shorter
-    prompts, select [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8)
+    prompts on 950DT, select [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8)
     to use the default KV
     dtype. Both 950DT commands include three-token MTP. FlashComm1 requires
     TP greater than one. The tutorial does not cover the optional BF16
@@ -431,7 +476,8 @@ guide_sections:
       uses `ascend_a3_3p1d` with TP2 per instance. Assign devices 8–9,
       10–11 and 12–13 to Prefill and 14–15 to Decode. Send requests to
       the proxy on port 8199.
-    - [950DT 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products)
-      uses `ascend_950dt_4p1d` with TP1 per instance. Assign devices 0
-      through 3 to four Prefill instances and device 4 to Decode. Use proxy
-      port 8090. For 950PR, follow the tutorial's W8A8C8 scripts directly.
+    - [950DT and 950PR 8x 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products)
+      use `ascend_950dt_4p1d` or `ascend_950pr_4p1d` with TP1 per instance.
+      Select the eight-NPU profile for 950PR (128 GB per NPU). Assign devices
+      0 through 3 to four Prefill instances and device 4 to Decode. Use proxy
+      port 8090 and the section 4.1 Docker mounts listed in the runbook.
