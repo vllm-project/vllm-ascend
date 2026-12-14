@@ -166,20 +166,22 @@ def test_nonstream_truncated_body_returns_error(
         assert body["choices"][0]["message"]["content"] == "hi"
 
 
-@pytest.mark.parametrize("stalled", [False, True])
-def test_done_drains_http_response_with_deadline(stalled: bool) -> None:
+@pytest.mark.parametrize("ending", ["eof", "stalled", "closed"])
+def test_done_drains_http_response_with_deadline(ending: str) -> None:
     async def run():
         reached_eof = False
 
         async def source():
             nonlocal reached_eof
             yield DONE
-            if stalled:
+            if ending == "stalled":
                 await asyncio.Event().wait()
+            if ending == "closed":
+                raise httpx.StreamClosed()
             reached_eof = True
 
         assert [frame.raw async for frame in iter_response_frames(source())] == [DONE]
-        assert reached_eof == (not stalled)
+        assert reached_eof == (ending == "eof")
 
     asyncio.run(asyncio.wait_for(run(), timeout=2))
 
@@ -204,7 +206,12 @@ def test_stream_retry_only_before_first_event(layerwise_proxy_server: str, first
     )
     status, body = _post(layerwise_proxy_server, _chat_req(stream=True), stream=True)
     assert status == 200
-    assert body == (_sse("retry") + DONE if retry else first)
+    if retry or first.endswith(DONE):
+        assert body == (_sse("retry") + DONE if retry else first)
+    else:
+        assert body.startswith(first) and body.endswith(DONE)
+        error = body[len(first) : -len(DONE)]
+        assert json.loads(error.removeprefix(b"data: "))["error"]["code"] == "500"
 
 
 @pytest.mark.parametrize(
@@ -216,38 +223,50 @@ def test_stream_retry_only_before_first_event(layerwise_proxy_server: str, first
         pytest.param({"prompt": [[1], [2]]}, True, id="token-batch"),
     ],
 )
-def test_unresumable_recompute_preserves_choices(layerwise_proxy_server: str, request_data: dict, stream: bool) -> None:
+def test_unresumable_recompute_reports_error(layerwise_proxy_server: str, request_data: dict, stream: bool) -> None:
     document = {"choices": [{"index": 0, "text": "abc", "stop_reason": "recomputed"}]}
     if not stream:
         document["choices"].append({"index": 1, "text": "xyz", "stop_reason": None})
     event = b"data: " + json.dumps(document).encode() + b"\n\n" + DONE
     _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [event]}])
     response = httpx.post(f"{layerwise_proxy_server}/v1/completions", json={**request_data, "stream": stream})
-    assert response.status_code == 200
+    assert response.status_code == (200 if stream else 503)
     if stream:
-        assert response.content == event
+        assert response.content.endswith(DONE)
+        payload = json.loads(response.content.removesuffix(DONE).removeprefix(b"data: "))
     else:
-        assert response.json() == document
+        payload = response.json()
+    assert payload["error"]["code"] == "recompute_unsupported"
+    assert "choices" not in payload
 
 
 def test_recompute_limit_resets_after_progress(layerwise_proxy_server: str) -> None:
     empty = _completion_body("", stop_reason="recomputed")
     progress = _completion_body("gen", stop_reason="recomputed")
-    attempts = [empty] * MAX_RETRIES + [progress] + [empty] * MAX_RETRIES + [{**empty, "id": "limit"}]
+    finished = {**_completion_body("done"), "id": "last"}
+    attempts = [empty] * MAX_RETRIES + [progress] + [empty] * MAX_RETRIES + [finished]
     _set_script(MOCK_DECODE_PORT, [{"kind": "json", "body": attempt} for attempt in attempts])
     status, body = _post(layerwise_proxy_server, _chat_req())
     assert status == 200
-    assert json.loads(body) == {**progress, "id": "limit"}
+    assert json.loads(body) == _completion_body("gendone")
 
 
-def test_nonstream_recompute_in_unterminated_tail_retries(layerwise_proxy_server: str) -> None:
-    """A recompute signal in the unterminated trailing frame still retries.
+@pytest.mark.parametrize("stream", [False, True])
+def test_recompute_limit_reports_incomplete_generation(layerwise_proxy_server: str, stream: bool) -> None:
+    empty = _completion_body("", stop_reason="recomputed")
+    event = b"data: " + json.dumps(empty).encode() + b"\n\n" + DONE
+    attempt = {"kind": "stream", "chunks": [event]} if stream else {"kind": "json", "body": empty}
+    _set_script(MOCK_DECODE_PORT, [attempt] * (MAX_RETRIES + 1))
+    status, body = _post(layerwise_proxy_server, _chat_req(stream=stream), stream=stream)
+    assert status == (200 if stream else 503)
+    if stream:
+        assert body.endswith(DONE)
+        body = body.removesuffix(DONE).removeprefix(b"data: ")
+    assert json.loads(body)["error"]["code"] == "recompute_unsupported"
 
-    A backend may close right after its last frame without sending the
-    terminating blank line, so that frame is only decoded by ``flush()`` at EOF.
-    When it carries ``stop_reason="recomputed"`` the layerwise proxy must retry
-    instead of returning the partial answer.
-    """
+
+def test_nonstream_chat_recompute_in_unterminated_tail_resumes(layerwise_proxy_server: str) -> None:
+    """An EOF-flushed chat recompute signal starts another decode attempt."""
     tail = json.dumps(_completion_body("gen", stop_reason="recomputed")).encode("utf-8")
     _set_script(
         MOCK_DECODE_PORT,
@@ -263,9 +282,7 @@ def test_nonstream_recompute_in_unterminated_tail_retries(layerwise_proxy_server
             headers={"Content-Type": "application/json"},
         )
     assert r.status_code == 200
-    body = r.json()
-    # The retry ran and its content is appended to the aborted attempt.
-    assert body["choices"][0]["message"]["content"] == "genok"
+    assert r.json()["choices"][0]["message"]["content"] == "genok"
 
 
 def test_nonstream_unterminated_usage_frame_merges(layerwise_proxy_server: str) -> None:

@@ -32,6 +32,7 @@ import pytest
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.lookup_helpers import complete_memcache_lookup
 
 # isort: split
 import torch
@@ -1407,8 +1408,14 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(worker.layer_save_tasks[6])  # PCP0 registers only layers 0 through 5.
 
                     if (stage, rank) == (0, 1):
-                        with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
-                            scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
+                        # Lookup threads create their clients lazily, after scheduler construction.
+                        client_patch = patch.object(
+                            worker.layerwise_backend, "create_scheduler_client", return_value=store
+                        )
+                        client_patch.start()
+                        self.addCleanup(client_patch.stop)
+                        scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
+                        self.addCleanup(scheduler.shutdown_async_lookup)
                         store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
@@ -1422,13 +1429,13 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertTrue(events[10].wait(timeout=5))
                         self.assertFalse(events[11].is_set())
                         store.batch_write_finish.assert_not_called()
-                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (0, False))
+                        self.assertEqual(complete_memcache_lookup(scheduler, hit_request, 0), (0, False))
 
                         worker.save_kv_layer(metadata)
                         self.assertTrue(events[11].wait(timeout=5))
                         self.assertFalse(events[41].is_set())
                         self.assertEqual(store.store.batch_copy.call_count, 6)
-                        self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
+                        self.assertEqual(complete_memcache_lookup(scheduler, hit_request, 0), (16, False))
                         self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
 
                     while worker.current_layer < num_layers:
@@ -2597,7 +2604,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             if "wait for draft copy" in trace:
                 host_pages[3] = draft_byte
 
-        def put(keys, addrs, sizes, *, memory_location):
+        def put(keys, addrs, sizes, session_ids=None, *, memory_location):
             self.assertEqual(len(keys), 1)
             self.assertIs(memory_location, MemoryLocation.HOST)
             self.assertEqual(addrs, [[addressof(host_pages) + page_size]])
@@ -3176,7 +3183,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         worker.configure_dspark_prefix_cache(DSparkPrefixKeys("checkpoint", pp_size=1, tp_size=1))
                     expected_groups = [0, 2] if paired else [0, 1, 2]
                     expected_keys = [f"llama-7b@{group}@h0@0" for group in expected_groups]
-                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl: [101] * len(keys)
+                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [101] * len(
+                        keys
+                    )
                     info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
                     worker.m_store.batch_get_key_info.side_effect = lambda keys, info=info, **kwargs: [info] * len(keys)
                     worker.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
@@ -3188,6 +3197,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]],
                         expected_keys,
                     )
+                    for call in worker.m_store.batch_alloc.call_args_list:
+                        self.assertEqual(call.args[3], ["r1"] * len(call.args[0]))
                     self.assertEqual(
                         [blocks.tolist() for blocks in save.transfer.block_ids_by_group_np], [[7], [8], [9]]
                     )
@@ -4656,7 +4667,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
 
         # The committed block is skipped regardless of medium; only the
         # missing block is allocated fresh within this step and transferred.
-        worker.m_store.batch_alloc.assert_called_once_with([fresh_key], [64], LAYERWISE_READ_LEASE_TTL_MS)
+        worker.m_store.batch_alloc.assert_called_once_with([fresh_key], [64], LAYERWISE_READ_LEASE_TTL_MS, ["r1"])
         self.assertEqual(request.transfer.save_keys, [fresh_key])
         self.assertNotIn(committed_key, request.transfer.save_keys)
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [202, 0])
@@ -4717,7 +4728,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save([request])
 
         # Fail open: an unreadable pool costs bandwidth, never the blocks.
-        worker.m_store.batch_alloc.assert_called_once_with([key0, key1], [64, 64], LAYERWISE_READ_LEASE_TTL_MS)
+        worker.m_store.batch_alloc.assert_called_once_with(
+            [key0, key1], [64, 64], LAYERWISE_READ_LEASE_TTL_MS, ["r1", "r1"]
+        )
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [202, 203])
 
     def test_allocation_sentinels_are_filtered_before_int64_conversion(self):
@@ -5124,7 +5137,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         )
                         worker.kv_send_thread = send_thread
                         worker.m_store = MagicMock()
-                        worker.m_store.put.side_effect = lambda keys, addrs, sizes: [True] * len(keys)
+                        worker.m_store.put.side_effect = lambda keys, addrs, sizes, session_ids=None: [True] * len(keys)
                         req = ReqMeta(
                             req_id="r1",
                             token_len_chunk=8,
@@ -5141,6 +5154,7 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
                         if expected_blocks:
                             keys = worker.m_store.put.call_args.args[0]
                             self.assertEqual(len(keys), 2 * len(expected_blocks))
+                            self.assertEqual(worker.m_store.put.call_args.args[3], ["r1"] * len(keys))
                             written.extend(keys)
                             events = worker.kv_send_thread.update_kv_event.call_args.args[0]
                             self.assertEqual(len(events), len(expected_blocks))

@@ -425,10 +425,20 @@ def test_standalone_compression_retains_existing_fused_store(monkeypatch, positi
 
 
 @pytest.mark.parametrize("selection_width", [259, 131])
-def test_step_metadata_prepares_new_union_contract_with_shared_lengths(selection_width):
+def test_step_metadata_prepares_new_union_contract_with_shared_lengths(monkeypatch, selection_width):
+    import sys
+    from types import ModuleType
     from unittest.mock import Mock
 
     from vllm_ascend.models.qwen4_exp.attention_dispatch import build_qsa_request_plan
+
+    # The prepared-lengths op is optional: `prepare_step_metadata` keeps the
+    # persistent buffers and the same integer semantics through its PyTorch
+    # fallback when the module has no `prepare_qsa_lengths`, which is what the
+    # without-device CI leg runs (the fused kernel needs Triton). Same stub
+    # pattern as `test_step_lengths_optional_kernel_preserves_persistent_buffers`.
+    ops = ModuleType("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton")
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
 
     layer = SimpleNamespace(
         indexer=SimpleNamespace(

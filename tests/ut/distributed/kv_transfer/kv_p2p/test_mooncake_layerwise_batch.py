@@ -172,15 +172,17 @@ def test_legacy_batch_preserves_each_decoder_destination(monkeypatch, proxy_stat
         asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("retry", ["recomputed", "http", "read", "partial", "interrupted"])
-def test_decoder_retry_replaces_prefill_destinations(monkeypatch, proxy_state, retry):
+@pytest.mark.parametrize(
+    "retries", [("recomputed",), ("http",), ("read",), ("partial",), ("interrupted",), ("interrupted", "recomputed")]
+)
+def test_decoder_retry_replaces_prefill_destinations(monkeypatch, proxy_state, retries):
     send = AsyncMock()
     monkeypatch.setattr(proxy, "send_request_to_service", send)
     parents = []
 
     class InterruptedResponse(httpx.AsyncByteStream):
         async def __aiter__(self):
-            if retry == "interrupted":
+            if retries[0] == "interrupted":
                 # A complete frame from the failed attempt must not seed the final document.
                 yield b'data: {"id":"old","choices":[{"text":"stale"}]}\n\n'
             else:
@@ -190,31 +192,38 @@ def test_decoder_retry_replaces_prefill_destinations(monkeypatch, proxy_state, r
     async def decode(post):
         parent = post.headers["X-Request-Id"]
         parents.append(parent)
-        if len(parents) == 2:
+        if len(parents) > 1:
             with pytest.raises(HTTPException) as error:
-                await proxy.metaserver(_http_request({"request_id": f"cmpl-{parents[0]}-0"}))
+                await proxy.metaserver(_http_request({"request_id": f"cmpl-{parents[-2]}-0"}))
             assert error.value.status_code == 404
         msg = {"request_id": f"cmpl-{parent}-0", "remote_request_id": f"generation-{len(parents)}"}
         await asyncio.gather(*(proxy.metaserver(_http_request(msg)) for _ in range(2)))
-        if len(parents) == 1:
+        if len(parents) <= len(retries):
+            retry = retries[len(parents) - 1]
             if retry == "http":
                 return httpx.Response(503)
             if retry in ("partial", "interrupted"):
                 return httpx.Response(200, stream=InterruptedResponse())
             if retry == "read":
                 raise httpx.ReadError("response lost")
-            return httpx.Response(200, json={"choices": [{"text": "!", "stop_reason": "recomputed"}]})
-        return httpx.Response(200, json={"choices": [{"text": "done"}]})
+            return httpx.Response(200, json={"id": "first", "choices": [{"text": "!", "stop_reason": "recomputed"}]})
+        return httpx.Response(200, json={"id": "final", "choices": [{"text": "done"}]})
 
     async def exercise():
         async with httpx.AsyncClient(base_url="http://decoder/v1", transport=httpx.MockTransport(decode)) as client:
             proxy_state.decoders[0].client = client
             response = await proxy._handle_completions("/completions", _http_request({"prompt": "hello"}))
-            assert json.loads(response.body) == {"choices": [{"text": "!done" if retry == "recomputed" else "done"}]}
-        assert len(parents) == 2 and parents[0] != parents[1]
+            resumed = "recomputed" in retries
+            assert json.loads(response.body) == {
+                "id": "first" if resumed else "final",
+                "choices": [{"text": "!done" if resumed else "done"}],
+            }
+        assert len(set(parents)) == len(parents) == len(retries) + 1
         prefills = [call.args[3] for call in send.await_args_list]
-        assert [p["prompt"] for p in prefills] == ["hello", "hello!" if retry == "recomputed" else "hello"]
-        assert [p["kv_transfer_params"]["remote_request_id"] for p in prefills] == ["generation-1", "generation-2"]
+        assert [p["prompt"] for p in prefills] == ["hello"] * len(retries) + ["hello!" if resumed else "hello"]
+        assert [p["kv_transfer_params"]["remote_request_id"] for p in prefills] == [
+            f"generation-{i + 1}" for i in range(len(parents))
+        ]
         assert not proxy_state.req_data_dict and not proxy_state.metaserver_dispatch_tasks
 
     asyncio.run(exercise())
