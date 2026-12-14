@@ -13,7 +13,8 @@ DSPARK_DRAFT_TOKENS = 7
 
 
 def is_inkling2_mini(vllm_config: VllmConfig) -> bool:
-    return vllm_config.model_config.hf_config.model_type == "inkling2_loop"
+    hf_config = getattr(vllm_config.model_config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) == "inkling2_loop"
 
 
 def configure_inkling2_mini(vllm_config: VllmConfig) -> None:

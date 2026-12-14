@@ -9,7 +9,7 @@ from vllm.triton_utils import triton
 from vllm_ascend.device.device_config import get_device_config
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.patch.worker.inkling2_mini.eager import short_conv
-from vllm_ascend.patch.worker.inkling2_mini.sconv import _prefill_conv
+from vllm_ascend.patch.worker.inkling2_mini.sconv import _short_conv_prefill_kernel
 
 
 @pytest.mark.parametrize(("rows", "dynamic"), [(33, False), (544, False), (544, True)])
@@ -51,7 +51,7 @@ def test_inkling2_prefill_short_conv_replay(rows, dynamic):
 
     def run():
         row_tile = 1 if dynamic else 8
-        _prefill_conv[(triton.cdiv(rows, row_tile), triton.cdiv(channels, 512))](
+        _short_conv_prefill_kernel[(triton.cdiv(rows, row_tile), triton.cdiv(channels, 512))](
             x,
             weights,
             deltas,

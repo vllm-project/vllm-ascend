@@ -1,0 +1,6 @@
+pr: 25379
+entries:
+  - category: feature
+    text: Added Inkling 2 Mini text and image inference on Ascend 950DT with piecewise graph replay and bundled DSpark speculative decoding.
+    model: Inkling 2 Mini
+    hardware: [A5]

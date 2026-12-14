@@ -36,6 +36,7 @@ from vllm_ascend.compilation.acl_graph import (
     get_graph_params,
     weak_ref_workspaces,
 )
+from vllm_ascend.models.runtime_hooks import get_model_graph_replay_context
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
@@ -55,6 +56,7 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
 
         self.use_eagle = use_eagle
         self.enable_enpu = enable_enpu
+        self._replay_context = get_model_graph_replay_context(vllm_config)
 
     def _capture(
         self,
@@ -105,5 +107,6 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
             is_draft_eagle = _EXTRA_CTX.is_draft_model and self.use_eagle
             if not self.enable_enpu and not is_draft_eagle:
                 torch.npu.current_stream().synchronize()
-        super()._replay(entry, args, kwargs)
+        with self._replay_context():
+            super()._replay(entry, args, kwargs)
         return entry.output

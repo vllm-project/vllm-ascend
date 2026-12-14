@@ -2,6 +2,7 @@
 """Eager Ascend operations for the upstream looped decoder."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property, wraps
 from types import SimpleNamespace
@@ -30,14 +31,20 @@ def host_indices(tensor):
     return cache[key][1]
 
 
+@contextmanager
+def host_metadata_scope():
+    prior = _host_metadata.set({})
+    try:
+        yield
+    finally:
+        _host_metadata.reset(prior)
+
+
 def reuse_host_metadata(forward):
     @wraps(forward)
     def run(*args, **kwargs):
-        prior = _host_metadata.set({})
-        try:
+        with host_metadata_scope():
             return forward(*args, **kwargs)
-        finally:
-            _host_metadata.reset(prior)
 
     return run
 

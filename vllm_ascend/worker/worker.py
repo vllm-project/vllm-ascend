@@ -119,6 +119,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.models.inkling2_mini import is_inkling2_mini
+from vllm_ascend.models.runtime_hooks import get_model_kv_cache_allocator
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -911,8 +912,8 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
-        if is_inkling2_mini(self.vllm_config):
-            # Mini uses upstream allocation and its unscaled cache budget.
+        if get_model_kv_cache_allocator(self.vllm_config) is not None:
+            # The model allocator consumes the pool budget directly.
             return available_memory
 
         if self.vllm_config.attention_config.hisparse_config is not None:

@@ -104,8 +104,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.inkling2_mini import is_inkling2_mini
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
+from vllm_ascend.models.runtime_hooks import get_model_kv_cache_allocator
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -1688,11 +1688,9 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
-    if is_inkling2_mini(vllm_config):
-        # Preserve upstream's packed attention and per-pass convolution views.
-        from vllm.v1.worker.utils import allocate_kv_cache
-
-        return allocate_kv_cache(kv_cache_config, device, layout, kernel_block_sizes)
+    model_allocator = get_model_kv_cache_allocator(vllm_config)
+    if model_allocator is not None:
+        return model_allocator(kv_cache_config, device, layout, kernel_block_sizes)
 
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type in ("deepseek_v4", "deepseek_v41", "deepseek_v41_text"):

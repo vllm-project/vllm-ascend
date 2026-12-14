@@ -54,3 +54,13 @@ def test_inkling2_mini_config(device_type, method, draft_tokens, tp_size, error)
                 configure_inkling2_mini(config)
             if spec is not None:
                 assert not spec.enforce_eager
+
+
+def test_runtime_hooks_default():
+    from contextlib import nullcontext
+
+    from vllm_ascend.models.runtime_hooks import get_model_graph_replay_context, get_model_kv_cache_allocator
+
+    config = SimpleNamespace(model_config=None)
+    assert get_model_kv_cache_allocator(config) is None
+    assert get_model_graph_replay_context(config) is nullcontext
