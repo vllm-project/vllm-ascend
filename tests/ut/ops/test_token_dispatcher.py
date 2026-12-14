@@ -1255,3 +1255,67 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         self.assertIsNotNone(result.group_list)
         self.assertIsNotNone(result.dynamic_scale)
         self.assertEqual(result.group_list_type, 1)
+
+    def test_token_dispatch_quant_pipelines_async_all2all_before_wait(self):
+        hidden_states = torch.randn(8, 16, dtype=torch.bfloat16)
+        topk_weights = torch.rand(8, 4)
+        topk_ids = torch.randint(0, 4, (8, 2)).long()
+        expert_map = torch.tensor([0, 1, 2, 3])
+
+        self.dispatcher.expert_ids_per_ep_rank = torch.tensor([0, 1], dtype=torch.int32)
+        self.dispatcher.local_expert_indices = [0, 1]
+
+        input_splits_cpu = torch.empty(2, dtype=torch.int64)
+        output_splits_cpu = torch.empty(2, dtype=torch.int64)
+        scale_handle = MagicMock()
+        tokens_handle = MagicMock()
+
+        call_order = MagicMock()
+        call_order.attach_mock(self.mock_npu_event.return_value.record, "record")
+        call_order.attach_mock(self.mock_npu_moe_token_permute, "permute")
+        call_order.attach_mock(self.mock_npu_dynamic_quant, "dynamic_quant")
+        call_order.attach_mock(self.mock_npu_event.return_value.synchronize, "split_wait")
+        call_order.attach_mock(self.mock_async_all_to_all, "all2all")
+        call_order.attach_mock(self.mock_repeat_interleave, "repeat_interleave")
+        call_order.attach_mock(scale_handle.wait, "scale_wait")
+        call_order.attach_mock(tokens_handle.wait, "tokens_wait")
+
+        self.mock_async_all_to_all.side_effect = [
+            (None, torch.randn(8), scale_handle),
+            (None, torch.randn(8, 16), tokens_handle),
+        ]
+
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=expert_map,
+            quant_type=QuantType.W8A8,
+        )
+        with patch.object(
+            self.dispatcher,
+            "_get_split_copy_state",
+            return_value=(input_splits_cpu, output_splits_cpu, self.mock_npu_event.return_value),
+        ):
+            result = self.dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+
+        self.assertEqual(
+            [call[0] for call in call_order.mock_calls],
+            [
+                "record",
+                "permute",
+                "dynamic_quant",
+                "split_wait",
+                "all2all",
+                "all2all",
+                "repeat_interleave",
+                "scale_wait",
+                "tokens_wait",
+            ],
+        )
+        self.assertIsInstance(result.combine_metadata.input_splits, list)
+        self.assertIsInstance(result.combine_metadata.output_splits, list)
+        input_splits_cpu.fill_(99)
+        output_splits_cpu.fill_(77)
+        self.assertEqual(result.combine_metadata.input_splits, [4, 4])
+        self.assertEqual(result.combine_metadata.output_splits, [4, 4])
