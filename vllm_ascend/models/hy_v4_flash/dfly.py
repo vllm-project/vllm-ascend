@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from contextlib import contextmanager
 from typing import Protocol, cast
 from weakref import ref
 
@@ -402,6 +403,18 @@ class FlashDFlyDraft(nn.Module):
 
     def bind_lm_head(self, head: nn.Module) -> None:
         self._lm_head = ref(head)
+
+    @staticmethod
+    @contextmanager
+    def use_attention_metadata(layers, metadata):
+        contexts = [(layer.self_attn, layer.self_attn.context) for layer in layers]
+        try:
+            for attention, _ in contexts:
+                attention.context = metadata[attention.layer_name]
+            yield
+        finally:
+            for attention, previous in contexts:
+                attention.context = previous
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         head = self._lm_head() if self._lm_head is not None else None
