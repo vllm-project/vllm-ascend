@@ -119,8 +119,8 @@ def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_fir
     layer_config = MambaManager.layer_config(spec, num_speculative_blocks=draft_depth)
     layer = SimpleNamespace(is_draft_layer=False, get_kv_cache_config=lambda _: layer_config)
     config = SimpleNamespace(
-        additional_config={"tree_spec_config": {"budget": budget, "gdn_ssm_enabled": recover}},
-        cache_config=SimpleNamespace(block_size=128, enable_prefix_caching=False),
+        additional_config={"tree_spec_config": {"budget": budget}},
+        cache_config=SimpleNamespace(block_size=128, enable_prefix_caching=False, use_replayssm=recover),
         speculative_config=SimpleNamespace(num_speculative_tokens=draft_depth),
         attention_config=SimpleNamespace(hisparse_config=None),
     )

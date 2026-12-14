@@ -599,9 +599,13 @@ speculative configuration and add the following to `additional_config`.
 ```
 
 Omit `tree_spec_config` to keep the standard decoding path. When supplied, it
-must be an object with an integer `budget` from 1 through 128. Its only optional
-field is `candidate_size`, which defaults to 64 and must be 64. A null value,
-an empty object, or an `enabled` field raises a configuration error.
+must be an object with an integer `budget` from 1 through 128. The optional
+`candidate_size` defaults to 64 and must be 64. A null value, an empty object,
+or an `enabled` field raises a configuration error.
+
+Enable RecoverSSM with `use_replayssm=True` offline or `--use-replayssm` on
+the CLI. With `tree_spec_config`, this enables tree RecoverSSM and requires
+synchronous scheduling. Omit `tree_spec_config` for chain RecoverSSM.
 
 The budget counts non-root nodes per request. With budget 32, the target
 verifies up to 33 rows per request and the draft runs 16 query rows.

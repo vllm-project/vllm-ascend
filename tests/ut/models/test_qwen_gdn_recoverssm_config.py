@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GDN configuration and model/layer descriptor contract tests."""
 
+import pickle
 import runpy
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -128,6 +129,35 @@ def test_speculative_methods_share_recoverssm_validation():
         config = make_config()
         config.speculative_config.method = method
         helpers["validate_qwen_gdn_recoverssm"](config)
+
+
+@pytest.mark.parametrize("use_tree", [False, True])
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_gdn_recoverssm_switch_selects_chain_or_tree(monkeypatch, use_tree, use_replayssm):
+    from vllm.config import CacheConfig
+
+    from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled
+    from vllm_ascend.patch.platform import patch_replayssm_config
+
+    config = make_config()
+    config.additional_config = {"tree_spec_config": {"budget": 32}} if use_tree else {}
+    cache_config = CacheConfig(use_replayssm=use_replayssm, enable_prefix_caching=False)
+    config.cache_config = cache_config
+    monkeypatch.setattr(patch_replayssm_config, "validate_qwen_gdn_recoverssm", lambda cfg: None)
+    chain_recover = use_replayssm and not use_tree
+    tree_recover = use_replayssm and use_tree
+
+    assert helpers["_uses_gdn_recoverssm"](config) is chain_recover
+    assert gdn_tree_recoverssm_enabled(config) is tree_recover
+    for _ in range(2):
+        assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
+        assert config.cache_config.use_replayssm is chain_recover
+        assert config.cache_config.use_kda_recoverssm is chain_recover
+        assert helpers["_uses_gdn_recoverssm"](config) is chain_recover
+        assert gdn_tree_recoverssm_enabled(config) is tree_recover
+        config.cache_config = pickle.loads(pickle.dumps(config.cache_config))
+    assert gdn_tree_recoverssm_enabled(config) is tree_recover
+    assert cache_config.use_replayssm is use_replayssm
 
 
 @pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])

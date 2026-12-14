@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """RecoverSSM record-based tree verification coverage.
 
-Three angles on the opt-in ``tree_spec_config.gdn_ssm_enabled`` path:
+Three checks for MegaTree with ``use_replayssm`` enabled:
 
 1. the Triton verifier matches a host reference of the gated-delta-rule tree
    recurrence, writes one compact FP32 record per node (correction / key /
@@ -530,13 +530,10 @@ def test_recoverssm_chain_dfs_visit_order_matches_reference():
     torch.testing.assert_close(outs["dfs"][0].cpu().double(), outs["slot"][0].cpu().double(), rtol=1e-2, atol=1e-2)
 
 
-def _make_builder(gdn_ssm_enabled, device):
-    tree_cfg = {"budget": _TREE_WIDTH - 1}
-    if gdn_ssm_enabled:
-        tree_cfg["gdn_ssm_enabled"] = True
+def _make_builder(use_replayssm, device):
     config = SimpleNamespace(
-        additional_config={"tree_spec_config": tree_cfg},
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        additional_config={"tree_spec_config": {"budget": _TREE_WIDTH - 1}},
+        cache_config=SimpleNamespace(mamba_cache_mode="none", use_replayssm=use_replayssm),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
             max_cudagraph_capture_size=3 * _TREE_WIDTH,

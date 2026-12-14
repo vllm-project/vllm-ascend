@@ -684,12 +684,6 @@ class TreeSpecConfig:
 
     budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
-    # Opt-in GDN RecoverSSM direct state-page verification (tree speculation).
-    # When False (default) the baseline MegaTree verify path is untouched.
-    # Opt-in GDN RecoverSSM tree verification. ``None`` (default) follows
-    # ``cache_config.use_replayssm`` so one upstream switch covers both the
-    # linear and the tree paths; set True/False to override explicitly.
-    gdn_ssm_enabled: bool | None = None
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
@@ -732,7 +726,7 @@ class TreeSpecConfig:
             # attention metadata after the forward pass; async scheduling may
             # already have swapped in the next step's tables by then.
             raise ValueError(
-                "tree_spec_config.gdn_ssm_enabled requires synchronous scheduling"
+                "MegaTree with use_replayssm requires synchronous scheduling"
             )
 
 
@@ -2533,14 +2527,11 @@ def get_ascend_config():
 
 
 def gdn_tree_recoverssm_enabled(vllm_config: VllmConfig) -> bool:
-    """Resolve RecoverSSM for an active tree, honoring its explicit override."""
-    tree_cfg = get_tree_spec_config(vllm_config)
-    if tree_cfg is None:
+    """Resolve RecoverSSM for MegaTree before or after platform validation."""
+    if get_tree_spec_config(vllm_config) is None:
         return False
-    if tree_cfg.gdn_ssm_enabled is not None:
-        return tree_cfg.gdn_ssm_enabled
     cache = getattr(vllm_config, "cache_config", None)
-    return bool(getattr(cache, "use_replayssm", False))
+    return bool(getattr(cache, "_ascend_tree_recoverssm", False) or getattr(cache, "use_replayssm", False))
 
 
 def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfig | None:
