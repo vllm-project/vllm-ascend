@@ -434,10 +434,123 @@ def test_pcp_draft_metadata_preserves_other_attention_paths():
     assert other_backend.decode.actual_seq_lengths_q == [4, 8]
 
 
+@pytest.fixture
+def padded_dsa_mtp():
+    speculator = object.__new__(AscendMTPSpeculator)
+    speculator.attn_architecture = "DSA"
+    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
+    speculator.pcp_manager = None
+    speculator.use_dcp = False
+    speculator._eplb_dummy_run = False
+    speculator.input_batch = SimpleNamespace(
+        num_reqs=7,
+        num_reqs_after_padding=8,
+        num_tokens=14,
+        num_tokens_after_padding=16,
+        query_start_loc_np=torch.arange(0, 18, 2, dtype=torch.int32).numpy(),
+        seq_lens_cpu_upper_bound=torch.arange(20, 27, dtype=torch.int32),
+        is_prefilling_np=torch.zeros(7, dtype=torch.bool).numpy(),
+        has_prefill=False,
+    )
+    return speculator
+
+
+def test_eager_mtp_rebuilds_padded_dsa_metadata(padded_dsa_mtp):
+    speculator = padded_dsa_mtp
+    batch = speculator.input_batch
+    target = {"mtp": SimpleNamespace(query_start_loc=torch.from_numpy(batch.query_start_loc_np))}
+    slots = {"mtp": torch.arange(16)}
+    speculator.block_tables = SimpleNamespace(
+        input_block_tables=[torch.zeros(8, 1)], slot_mappings=slots["mtp"].unsqueeze(0)
+    )
+    speculator.input_buffers = SimpleNamespace(
+        positions=torch.arange(16),
+        query_start_loc=torch.arange(0, 16, 2, dtype=torch.int32),
+        seq_lens=batch.seq_lens_cpu_upper_bound.clone(),
+    )
+    speculator.draft_is_prefilling = torch.zeros(8, dtype=torch.bool)
+    speculator.dcp_size = 1
+    speculator.draft_max_seq_len = 128
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=128))
+    speculator.model_state = SimpleNamespace(attn_metadata=target)
+    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
+    speculator._sparse_kv_offload_metadata = MagicMock()
+    speculator._sparse_kv_offload_metadata.build_kwargs.return_value = {}
+    speculator.attn_groups = [["mtp"]]
+    speculator.kv_cache_config = object()
+
+    with (
+        patch("vllm_ascend.worker.v2.attn_utils.build_attn_metadata", return_value={"mtp": SimpleNamespace()}) as build,
+        speculator_module.build_attn_metadata_wrapper(),
+    ):
+        draft, draft_slots = speculator._build_drafter_attn_metadata(batch, target, slots)
+
+    build.assert_called_once()
+    args = build.call_args.kwargs
+    assert args["num_reqs"] == 7 and args["num_tokens"] == 14
+    assert args["query_start_loc_cpu"].tolist() == args["query_start_loc_gpu"].tolist() == list(range(0, 16, 2))
+    assert args["positions"].numel() == args["slot_mappings"].shape[1] == 14
+    assert args["block_tables"][0].shape[0] == args["seq_lens"].numel() == 7
+    assert torch.equal(args["seq_lens_cpu_upper_bound"], batch.seq_lens_cpu_upper_bound)
+    assert draft is build.return_value and draft_slots is slots
+    assert speculator.model_state.attn_metadata is target
+    assert target["mtp"].query_start_loc.tolist() == list(range(0, 18, 2))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unpadded",
+        "zero_width",
+        "idle",
+        "dummy",
+        "prefill",
+        "graph",
+        "capture",
+        "mla",
+        "pcp",
+        "dcp",
+        "ubatch",
+        "fallback",
+    ],
+)
+def test_mtp_preserves_default_metadata_path(padded_dsa_mtp, case):
+    speculator = padded_dsa_mtp
+    batch = speculator.input_batch
+    if case == "unpadded":
+        batch.num_reqs_after_padding = batch.num_reqs
+        batch.query_start_loc_np = batch.query_start_loc_np[:-1]
+    elif case == "zero_width":
+        batch.query_start_loc_np[-1] = batch.num_tokens
+    elif case == "idle":
+        batch.num_reqs = batch.num_tokens = 0
+    elif case == "dummy":
+        speculator._eplb_dummy_run = True
+    elif case == "prefill":
+        batch.has_prefill = True
+    elif case == "mla":
+        speculator.attn_architecture = "MLA"
+    elif case == "pcp":
+        speculator.pcp_manager = object()
+    elif case == "dcp":
+        speculator.use_dcp = True
+    elif case == "ubatch":
+        speculator.can_reuse_target_attn_metadata = False
+    elif case == "fallback":
+        speculator.speculative_config.enforce_eager = False
+    mode = CUDAGraphMode.FULL if case == "graph" else CUDAGraphMode.NONE
+    target, slots = {"mtp": object()}, {"mtp": torch.arange(16)}
+    with patch.object(MTPSpeculator, "_build_drafter_attn_metadata") as parent:
+        result = speculator._build_drafter_attn_metadata(batch, target, slots, mode, for_capture=case == "capture")
+    parent.assert_called_once_with(batch, target, slots, mode, case == "capture")
+    assert result is parent.return_value
+
+
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
 @pytest.mark.parametrize("query_ends", [[2, 4, 6, 8], [2]])
 def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     speculator = object.__new__(AscendMTPSpeculator)
+    speculator.attn_architecture = "MLA"
     speculator.pcp_manager = None
     speculator.draft_attn_layer_names = {"mtp"}
     speculator.dp_size = 1
