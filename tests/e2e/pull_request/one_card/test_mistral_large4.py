@@ -117,6 +117,10 @@ class MistralLarge4Worker:
         assert model.model.specialized_decode is None
         assert model.model.specialized_decode_config is None
 
+        assert model.moe_layers
+        for moe_layer in model.moe_layers:
+            assert moe_layer.ascend_shared_experts.enable_block_fp8_swiglu_mx
+
         # The write skip is on the borrowing layers and nowhere else: a missed
         # layer would overwrite the latent cache it reads, silently.
         shared = [i for i, attn in enumerate(attentions) if has_shared_kv_skip(attn.attn.impl)]
@@ -241,6 +245,7 @@ def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager
         str(model),
         load_format="dummy",
         config_format="mistral",
+        additional_config={"enable_shared_expert_block_fp8_swiglu_mx": False},
         skip_tokenizer_init=True,
         worker_extension_cls=f"{__name__}.MistralLarge4Worker",
         dtype="bfloat16",

@@ -114,6 +114,7 @@ from vllm_ascend.ops.rotary_embedding import (
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, KRoPEFusion
+    from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
 _SHARED_KV_SKIP_MARKER = "_ascend_shared_kv_skip"
 
@@ -1141,6 +1142,11 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
             )
 
         self.extract_moe_parameters(vllm_config)
+        # Mistral enables the eligible block-FP8 fusion on its own shared experts.
+        for moe_layer in self.moe_layers:
+            shared_experts = cast("AscendMoERunner", moe_layer).ascend_shared_experts
+            if shared_experts is not None:
+                shared_experts.enable_block_fp8_swiglu_mx = True
 
     def get_model_state_cls(self):
         # Upstream returns MistralLarge4ModelState solely to construct the

@@ -10,8 +10,8 @@ entries:
   - category: performance
     text: >-
       Added FlashComm1 sequence parallelism and optimized MLA, indexer, and DSpARK execution.
-      Eligible block-FP8 shared experts can opt into fused SwiGLU and MXFP8 activation
-      quantization with enable_shared_expert_block_fp8_swiglu_mx.
+      Eligible block-FP8 shared experts automatically use fused SwiGLU and MXFP8 activation
+      quantization on Mistral Large 4.
     model: mistral-large-4
   - category: bugfix
     text: >-
