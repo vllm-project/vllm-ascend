@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -576,7 +577,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         """
 
         # Check if already transformed to avoid double transformation
-        if getattr(layer, "_mxfp8_transformed", False):
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
         # Store original shapes for RL weight reloading
@@ -597,19 +598,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             self._swiglu_oai_weight_ready = is_internal_npu_format(
                 layer.w13_weight
             ) and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=k)
-            layer._mxfp8_transformed = True
+            layer._already_called_process_weights_after_loading = True
             return
-
-        if not hasattr(layer, "_mxfp8_moe_parameters"):
-            layer._mxfp8_moe_parameters = {
-                name: getattr(layer, name)
-                for name in (
-                    "w13_weight",
-                    "w2_weight",
-                    "w13_weight_scale",
-                    "w2_weight_scale",
-                )
-            }
 
         for weight_name in ("w13_weight", "w2_weight"):
             scale_name = f"{weight_name}_scale"
@@ -631,12 +621,11 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             self._update_expert_list(layer, f"{list_prefix}{weight_name}_list", weight_list)
             self._update_expert_list(layer, f"{list_prefix}{scale_name}_list", scale_list)
 
-        for tensor_name, parameter in layer._mxfp8_moe_parameters.items():
-            dispose_tensor(parameter)
-            delattr(layer, tensor_name)
+        for tensor_name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            replace_parameter(layer, tensor_name, getattr(layer, tensor_name).new_empty(0))
 
         self._swiglu_oai_weight_ready = False
-        layer._mxfp8_transformed = True
+        layer._already_called_process_weights_after_loading = True
         torch.npu.empty_cache()
 
     @staticmethod
@@ -709,7 +698,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         - w2_weight_scale: (g_num, k_size//2, n_size, 2) -> (g_num, n_size, k_size)
         """
 
-        if not getattr(layer, "_mxfp8_transformed", False):
+        if not getattr(layer, "_already_called_process_weights_after_loading", False):
             # Not transformed, nothing to restore
             return
 
@@ -736,9 +725,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
                 )
                 weight.data = weight_nd.transpose(1, 2).contiguous()
                 scale.data = scale.data.transpose(1, 2).reshape(orig_shapes[scale_name]).contiguous()
-            layer._mxfp8_transformed = False
+            layer._already_called_process_weights_after_loading = False
             return
-        parameters = layer._mxfp8_moe_parameters
 
         use_mega_moe = hasattr(layer, "cann_mega_moe_w13_weight_list")
         list_prefix = "cann_mega_moe_" if use_mega_moe else ""
@@ -757,17 +745,15 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             if not use_mega_moe:
                 restored_weight = restored_weight.transpose(1, 2)
                 restored_scale = restored_scale.transpose(1, 2)
-            weight_parameter = parameters[weight_name]
-            scale_parameter = parameters[scale_name]
+            weight_parameter = getattr(layer, weight_name)
+            scale_parameter = getattr(layer, scale_name)
             restored_weight = restored_weight.contiguous().view(weight_parameter.dtype)
             restored_scale = restored_scale.reshape(orig_shapes[scale_name]).contiguous().view(scale_parameter.dtype)
             weight_parameter.data = restored_weight
             scale_parameter.data = restored_scale
-            setattr(layer, weight_name, weight_parameter)
-            setattr(layer, scale_name, scale_parameter)
 
         # Mark as not transformed (ready for weight loading)
-        layer._mxfp8_transformed = False
+        layer._already_called_process_weights_after_loading = False
 
     def _get_weights(self, layer, name):
         """Use per-expert lists only for EPLB; otherwise wrap the batched tensor."""

@@ -143,7 +143,7 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
         raise NotImplementedError("QSA HiSparse requires BF16 KV")
     rows = get_sparse_mla_index_group_max_rows(config)
     # The resolver also needs a slot for each token in the partial group.
-    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.output_width))
+    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS))
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
         True, config, row_width=layer.num_kv_heads * 2 * layer.head_dim, kv_cache_dtype=layer.kv_cache_dtype
     )

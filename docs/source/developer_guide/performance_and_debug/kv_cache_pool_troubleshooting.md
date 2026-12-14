@@ -1,6 +1,6 @@
 # KV Cache Pool Troubleshooting
 
-This guide covers fault isolation and fixes for vLLM Ascend KV cache pooling and Prefill-Decode (PD) disaggregation. It covers two KV pool stacks, cross-node KV transfer, and optional proxy isolation:
+This guide covers fault isolation and fixes for vLLM-Ascend KV cache pooling and Prefill-Decode (PD) disaggregation. It covers two KV pool stacks, cross-node KV transfer, and optional proxy isolation:
 
 - **Route A (`MemCache` and `MemFabric`)**: `AscendStoreConnector` (`backend="memcache"`), `memcache_hybrid` (`MetaService`, `LocalService`, `UBSIO`), and `memfabric_hybrid` (`SMEM`, `HYBM`, `HCOM`).
 - **Route B (`Mooncake` and `HIXL`)**: `AscendStoreConnector` (`backend="mooncake"`), PD connectors (`MooncakeConnectorV1`, `MooncakeConnectorV2`, `MooncakeD2RHConnectorV1`, `MultiConnector`), `Mooncake Store`, `TransferEngine`, and CANN `HIXL` (`HIXL_CS` and `ADXL`).
@@ -208,11 +208,11 @@ Every error belongs to a specific process and log file. Use the first table to l
 | `GET http://<vllm>:<port>/metrics` | vLLM-Ascend | Prometheus cache hit and store latency metrics | `vllm:external_prefix_cache_hits_total` increases; `delayed_release_blocks` stays bounded |
 | `POST http://<vllm>:<port>/reset_prefix_cache` | vLLM-Ascend | Clear HBM cache to verify external KV pool hits | Returns `{"success":true}` (requires `VLLM_SERVER_DEV_MODE=1`) |
 | `GET http://<meta_ip>:<metrics_port>/metrics` | MemCache | Pool capacity, keys, alloc failures, evictions | `memcache_total_capacity_bytes > 0`; `memcache_alloc_failures_total == 0` |
-| `mfcli` (`version`, `kernel info`, `mem scan`, `logs`, `benchmark`) | MemFabric | Check version, AICPU kernel, NUMA memory, logs, raw bandwidth | `state: installed`; per-NUMA free contiguous memory exceeds `dram.size` |
+| `mfcli` (`version`, `kernel info`, `mem scan`, `logs`, `benchmark`) | MemFabric | Check version, AI CPU kernel, NUMA memory, logs, raw bandwidth | `state: installed`; per-NUMA free contiguous memory exceeds `dram.size` |
 | `GET http://<master_ip>:<admin_port>/health` and `/metrics/summary` | Mooncake | Master liveness, clients, mounted memory, evictions | HTTP `200`; `service_ready=true`; `Clients > 0`; `AllocFail=0` |
 | `npu-smi info` | HDK / Driver | Check NPU health, HBM usage, active PIDs | Health `OK`; HBM usage within limit |
 | `msnpureport -f` | CANN / HDK | Export device firmware logs (`device_fw.log`) | No `sdma move COMPERR ERROR` or `error cqe` |
-| `msprof` | CANN | Profile AICPU operators and ACL host API calls | Balanced transfer time; low `aclrtMallocWithCfg` overhead |
+| `msprof` | CANN | Profile AI CPU operators and ACL host API calls | Balanced transfer time; low `aclrtMallocWithCfg` overhead |
 | `hccn_tool` / `urma_admin show` / `urma_perftest` | HDK / UB | Check RoCE, HCCS, or UB links, TLS, PFC, and EIDs | Links `UP` or `ACTIVE`; matching TLS and PFC across nodes |
 | `/proc/buddyinfo`, `/proc/meminfo`, `ss -tulpn`, `ldd` | Linux OS | Check 2 MB buddy blocks, huge pages, ports, `.so` paths | Enough 2 MB blocks; no port conflicts; active `.so` paths match |
 
@@ -357,7 +357,7 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 | **Mooncake / HIXL Env** | Set `HCCL_IF_IP`, mount `/etc/hccn.conf`, match TLS across nodes | `ASCEND_ENABLE_USE_FABRIC_MEM=1` (1 GiB alignment) | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; set `ASCEND_GLOBAL_RESOURCE_CONFIG` only for supported board protocols |
 | **Link Check Tool** | `hccn_tool -i <id> -link -g`, `-ip -g`, `-tls -g`, `-pfc -g` | Same `hccn_tool -i <id> -<cmd> -g` syntax as A2 | Run `urma_admin show` for UB EIDs (`ACTIVE` state). For A5 mode-first `hccn_tool` commands, follow the [HIXL Troubleshooting Handbook](https://gitcode.com/cann/hixl/wiki/HIXL%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98%E5%AE%9A%E4%BD%8D%E6%89%8B%E5%86%8C.md) (`A5常见问题` > `常见网络配置排查`). |
 
-#### Identify the Active HIXL Path (`HIXL_CS` vs. `ADXL`)
+#### Identify the Active HIXL Path (HIXL_CS vs. ADXL)
 
 Search CANN debug `plog` (`ASCEND_GLOBAL_LOG_LEVEL=1`) before inspecting HIXL errors or latency:
 
@@ -406,7 +406,7 @@ grep -rnE 'HixlServer|HixlClient|UbMemEndpoint|AdxlInnerEngine|Connect statistic
 
 <a id="case-te-init-guard"></a>
 
-#### 2. `TransferEngine initialization previously failed`
+#### 2. TransferEngine initialization previously failed
 
 - **Log source**: `vllm serve` stderr.
 - **Cause**: vLLM Ascend blocks repeated `TransferEngine` init calls in the same process to prevent native resource leaks ([Public FAQ #8](../../faqs.md#8-does-vllm-ascend-support-prefill-decode-pd-disaggregation-feature)).
@@ -414,7 +414,7 @@ grep -rnE 'HixlServer|HixlClient|UbMemEndpoint|AdxlInnerEngine|Connect statistic
 
 <a id="case-stream-hang"></a>
 
-#### 3. Device Stream Hang and AICPU Errors (`507018`, `507046`, `107020`, `103901`)
+#### 3. Device Stream Hang and AI CPU Errors (507018, 507046, 107020, 103901)
 
 - **`507018` (`AclrtSynchronizeStream` / `HybmBatchWrite` in CANN `plog`)**:
     1. Run `mfcli kernel info`. Pass criteria: `state: installed` and `cann-hybm-compat.tar.gz` appears in `ascend_package_load.ini`.
@@ -426,7 +426,7 @@ grep -rnE 'HixlServer|HixlClient|UbMemEndpoint|AdxlInnerEngine|Connect statistic
 
 <a id="case-zero-hit"></a>
 
-#### 4. Zero (`0%`) External Prefix Cache Hit Rate
+#### 4. Zero (0%) External Prefix Cache Hit Rate
 
 When the store is healthy (`Clients > 0` and stored keys `> 0`) but `vllm:external_prefix_cache_hits_total` stays `0`, check these five items in order:
 
@@ -491,7 +491,7 @@ flowchart LR
         msprof --output=/home/kvpool_prof --application="python3 <probe_script>"
         ```
 
-        Inspect `op_statistic_*.csv` and `api_statistic_*.csv` in `mindstudio_profiler_output/`. High `aclrtMallocWithCfg` call counts per IO indicate descriptor allocator contention ([cann/hixl#1089](https://gitcode.com/cann/hixl/issues/1089)). Dominant `aclrtSynchronizeStreamWithTimeout` time indicates link congestion or a slow remote peer.
+        Inspect `op_statistic_*.csv` and `api_statistic_*.csv` in `mindstudio_profiler_output/`. High `aclrtMallocWithCfg` call counts per I/O indicate descriptor allocator contention ([cann/hixl#1089](https://gitcode.com/cann/hixl/issues/1089)). Dominant `aclrtSynchronizeStreamWithTimeout` time indicates link congestion or a slow remote peer.
 
     - **MemFabric `mfcli benchmark` and `ptracer`**: Measure raw fabric throughput outside vLLM:
 
@@ -510,7 +510,7 @@ flowchart LR
 
 | Bottleneck | Evidence Source | Root Cause | Fix |
 | :--- | :--- | :--- | :--- |
-| **RoCE incast and PFC/DSCP mismatch** | `hccn_tool -i <id> -pfc -g`, `-dscp_to_tc -g`, and CANN `plog` / `msprof` | Missing or asymmetric PFC or DSCP-to-TC config drops packets under many-to-one traffic. | Align PFC and DSCP-to-TC values across all NPU ports and ToR switch queues. |
+| **RoCE incast and PFC/DSCP mismatch** | `hccn_tool -i <id> -pfc -g`, `-dscp_to_tc -g`, and CANN `plog` / `msprof` | Missing or asymmetric PFC or DSCP-to-TC config drops packets under many-to-one traffic. | Align PFC and DSCP-to-TC values across all NPU ports and TOR switch queues. |
 | **Low URMA / UBoE QoS priority** | MemFabric `ptracer` (`/var/log/memfabric_hybrid/`) showing long copy waits | Default QoS `0` gets low fabric priority under concurrent traffic ([Ascend/memfabric_hybrid#703](https://gitcode.com/Ascend/memfabric_hybrid/issues/703)). | Set `qos_priority` in `kv_connector_extra_config`. See [QoS Configuration](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#qos-configuration). |
 | **Small-IO allocator contention** | `msprof` (`aclrtMallocWithCfg`) and `plog` (`avg size`) | Per-IO device descriptor allocation contends on the ACL allocator lock ([cann/hixl#1089](https://gitcode.com/cann/hixl/issues/1089)). | Coalesce contiguous blocks into larger batch transfers and avoid too many HIXL instances per process. |
 | **Metadata lookup stalls** | `vllm:ascend_store_load_get_duration_seconds` and MetaService / Master metrics | Lock contention during eviction or unbatched `ExistKey` lookups delays scheduling ([Ascend/memcache#424](https://gitcode.com/Ascend/memcache/issues/424)). | Upgrade MemCache/Mooncake and increase free eviction headroom (`evict_threshold_high` / `low`). |
@@ -528,7 +528,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-version-info"></a>
 
-#### Q1: `MemCache (hybm) store initialization failed with return code -1`
+#### Q1: MemCache (hybm) store initialization failed with return code -1
 
 - **Log source**: `vllm serve` stderr.
 - **Symptom**: Startup fails with `detected Innerversion: <unknown>` inside `MemcacheBackend._setup_store()`.
@@ -537,7 +537,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-port-6000"></a>
 
-#### Q2: MemCache worker connects to `127.0.0.1:6000` instead of the configured port
+#### Q2: MemCache worker connects to 127.0.0.1:6000 instead of the configured port
 
 - **Log source**: `vllm serve` stderr or MemCache `LocalService` log (`/var/log/memcache_hybrid/`).
 - **Symptom**: `Trying to connect to 127.0.0.1:6000 errno:111` while `MetaService` listens on another port ([Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381)).
@@ -553,7 +553,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 - **Cause**: `ock.mmc.log_path` is valid only in `mmc-meta.conf`, not in `mmc-local.conf`.
 - **Fix and verify**: Remove `ock.mmc.log_path` from `mmc-local.conf`. Compare remaining keys with the `mmc-local.conf` template shipped with the installed `memcache_hybrid` package, then restart.
 
-#### Q4: Standalone MemCache `LocalService` hangs the device stream on Atlas A3
+#### Q4: Standalone MemCache LocalService hangs the device stream on Atlas A3
 
 - **Log source**: `vllm serve` stderr and CANN host `plog`.
 - **Symptom**: `vllm serve` hangs during startup when a standalone `LocalService` runs on the same A3 host ([Ascend/memcache#412](https://gitcode.com/Ascend/memcache/issues/412)).
@@ -564,14 +564,14 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-207001"></a>
 
-#### Q5: `207001` or `EL0018` host OOM when `free -h` shows free RAM
+#### Q5: 207001 or EL0018 host OOM when free -h shows free RAM
 
 - **Log source**: `vllm serve` stderr (`ascend_allocator.cpp`) and CANN host `plog`.
 - **Symptom**: `aclrtMallocHostWithCfg, error code is 207001` or `EL0018` (`rc=-600`) ([Public FAQ #26](../../faqs.md#faq-host-pinned-memory-207001)).
 - **Cause**: Pinned host memory requires contiguous 2 MB Linux buddy blocks, or total `global_segment_size` exceeds available contiguous RAM.
 - **Fix and verify**: Run the `/proc/buddyinfo` script in Section 2.3. Run `echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory` before starting `vllm serve`, and confirm `free_2mb_blocks` exceeds `(segment_bytes / 2097152) * local_ranks`.
 
-#### Q6: `adxl MallocMem` or `aclrtMapMem` returns `Invalid_Argument` on FabricMem
+#### Q6: adxl MallocMem or aclrtMapMem returns Invalid_Argument on FabricMem
 
 - **Log source**: `vllm serve` stderr and CANN host `plog`.
 - **Symptom**: Startup fails with `Invalid_Argument` when `ASCEND_ENABLE_USE_FABRIC_MEM=1` is active.
@@ -580,7 +580,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-buffer-overflow"></a>
 
-#### Q7: `BUFFER_OVERFLOW (-10)` during Mooncake SSD offload reads
+#### Q7: BUFFER_OVERFLOW (-10) during Mooncake SSD offload reads
 
 - **Log source**: `vllm serve` stderr (Mooncake client glog).
 - **Symptom**: `FileStorage::AllocateBatch` fails with `error_code=-10` ([Mooncake#4758](https://github.com/kvcache-ai/Mooncake/issues/4758)).
@@ -591,14 +591,14 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-hixl-timeout"></a>
 
-#### Q8: Standalone 8-card A5 server hits `HixlCSClientConnect failed` timeout
+#### Q8: Standalone 8-card A5 server hits HixlCSClientConnect failed timeout
 
 - **Log source**: CANN host `plog`.
 - **Symptom**: `[Channel] Create failed` with a `plane_pg_0` scale-out EID, followed by `HixlCSClientConnect failed, timeout:... ms` ([cann/hixl#1059](https://gitcode.com/cann/hixl/issues/1059)).
 - **Cause**: Without an external scale-out switch, HIXL auto-generates a scale-out endpoint that has no peer.
 - **Fix and verify**: Provide a manual `LocalCommRes` that excludes the unused scale-out plane. Follow the [A5 LocalCommRes Configuration Guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md). Do not force an unsupported `protocol_desc` in `ASCEND_GLOBAL_RESOURCE_CONFIG` (this triggers `ErrorNo: 503900`).
 
-#### Q9: `HIXL` returns `ErrorNo: 103900` peer identity failure on multi-NIC hosts
+#### Q9: HIXL returns ErrorNo: 103900 peer identity failure on multi-NIC hosts
 
 - **Log source**: CANN host `plog`.
 - **Symptom**: `ErrorNo: 103900 Failed to validate peer identity` during cross-node HIXL connect ([cann/hixl#1034](https://gitcode.com/cann/hixl/issues/1034)).
@@ -607,28 +607,28 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-insufficient-space"></a>
 
-#### Q10: `NO_AVAILABLE_HANDLE (-200)` or `MMC_NOT_ENOUGH_MEMORY (-3016)` on concurrent writes
+#### Q10: NO_AVAILABLE_HANDLE (-200) or MMC_NOT_ENOUGH_MEMORY (-3016) on concurrent writes
 
 - **Log source**: `vllm serve` stderr, `mooncake_master` log, or MemCache `MetaService` log.
 - **Symptom**: Mooncake logs `insufficient space` (`rc=-200`), or MemCache logs `MMC_NOT_ENOUGH_MEMORY (-3016)` under concurrent `BatchPut`.
 - **Cause**: Free pool capacity after eviction is smaller than the in-flight batch write size.
 - **Fix and verify**: Lower the eviction high watermark, or increase the eviction ratio and DRAM size. Confirm `AllocFail=0` in `/metrics/summary` or `memcache_alloc_failures_total == 0` in MetaService `/metrics`.
 
-#### Q11: `LEASE_EXPIRED (-707)` or `MMC_LEASE_EXPIRED (-3106)` under load
+#### Q11: LEASE_EXPIRED (-707) or MMC_LEASE_EXPIRED (-3106) under load
 
 - **Log source**: `vllm serve` stderr (Mooncake client or MemCache `LocalService` log).
 - **Symptom**: `get` fails with `LEASE_EXPIRED (-707)` or `MMC_LEASE_EXPIRED (-3106)`.
 - **Cause**: Data transfer took longer than the object lease TTL due to fabric congestion or low QoS priority ([Ascend/memfabric_hybrid#703](https://gitcode.com/Ascend/memfabric_hybrid/issues/703)).
 - **Fix and verify**: Raise `mooncake_master --default_kv_lease_ttl` (keep it above `max(ASCEND_CONNECT_TIMEOUT, ASCEND_TRANSFER_TIMEOUT)`) or `ock.mmc.meta.lease_ttl_ms`, raise `qos_priority`, and inspect link congestion.
 
-#### Q12: `MMC_UNMATCHED_KEY (-3102)` in MemCache layerwise writes
+#### Q12: MMC_UNMATCHED_KEY (-3102) in MemCache layerwise writes
 
 - **Log source**: `vllm serve` stderr or MemCache `LocalService` log.
 - **Symptom**: Layerwise transfer fails with `ret:-3102 (MMC_UNMATCHED_KEY)` ([Ascend/memcache#386](https://gitcode.com/Ascend/memcache/issues/386)).
 - **Cause**: A local GVA lease expired before the read or write completed.
 - **Fix and verify**: Increase `ock.mmc.meta.lease_ttl_ms` so local GVAs stay valid across the transfer window, then rerun the workload.
 
-#### Q13: `Can't find remoteBuffer by key` or `TRANSFER_FAIL (-800)` in Mooncake Store
+#### Q13: Can't find remoteBuffer by key or TRANSFER_FAIL (-800) in Mooncake Store
 
 - **Log source**: `vllm serve` stderr (Mooncake client) and CANN host `plog`.
 - **Symptom**: `get` fails with `TRANSFER_FAIL (-800)` or `Can't find remoteBuffer by key`.
@@ -637,14 +637,14 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 
 <a id="case-notify-wait"></a>
 
-#### Q14: `NOTIFY_WAIT` hang (`103901`, `507046`, or `107020`) under concurrency
+#### Q14: NOTIFY_WAIT hang (103901, 507046, or 107020) under concurrency
 
 - **Log source**: CANN host `plog` and device firmware `device_fw.log` (`msnpureport -f`).
 - **Symptom**: Transfers hang until timeout and fail with `103901` / `507046` (HIXL, [cann/hixl#1111](https://gitcode.com/cann/hixl/issues/1111)) or `107020` (HYBM, [Ascend/memfabric_hybrid#741](https://gitcode.com/Ascend/memfabric_hybrid/issues/741)).
 - **Cause**: Network packet drop, dead peer rank, or device-side SDMA/CQE error stalled transfer completion.
 - **Fix and verify**: Run `msnpureport -f` and search `device_fw.log` for `sdma move COMPERR ERROR` or `error cqe`. Verify RoCE PFC/DSCP, confirm `MC_TRANSFER_TIMEOUT > 2 * ASCEND_TRANSFER_TIMEOUT`, and check peer liveness.
 
-#### Q15: Port bind failure (`kv_port` or control channel collision)
+#### Q15: Port bind failure (kv_port or control channel collision)
 
 - **Log source**: `vllm serve` stderr.
 - **Symptom**: Worker fails to bind a ZMQ or Mooncake control port when multiple instances share a host.
@@ -688,7 +688,7 @@ This section lists recurring mechanism-level issues across `vllm-ascend`, `MemCa
 | **HIXL / ADXL** | `103902` (`NOT_CONNECTED`) | CANN host `plog` | Transfer attempted without active channel | Check the earlier `HixlCSClientConnect` error in `plog` |
 | **HIXL / ADXL** | `203900` (`RESOURCE_EXHAUSTED`) | CANN host `plog` | Out of QP, CQ, stream, or descriptor resources | Check `ibv_cmd_create_cq ret 12` (device OS RAM) and connection limits |
 | **HIXL / ADXL** | `503900` (`FAILED`) | CANN host `plog` | Internal HIXL error (`protocol_desc` conflict or connect fail) | Read the exact `[FUNC:...]` line above `503900` in debug `plog` |
-| **CANN Runtime / HCCP** | `507018` / `507046` / `107020` / `207001` (`EL0018`) / `EI0014` | CANN host `plog` + `device_fw.log` | AICPU fail / stream timeout / `NOTIFY_WAIT` / 2 MB host OOM / duplicate ranktable IP | Check `mfcli kernel info`, `msnpureport -f`, `/proc/buddyinfo`, and distinct `listen_port` |
+| **CANN Runtime / HCCP** | `507018` / `507046` / `107020` / `207001` (`EL0018`) / `EI0014` | CANN host `plog` + `device_fw.log` | AI CPU fail / stream timeout / `NOTIFY_WAIT` / 2 MB host OOM / duplicate ranktable IP | Check `mfcli kernel info`, `msnpureport -f`, `/proc/buddyinfo`, and distinct `listen_port` |
 
 ### 6.3 Diagnostic CLI Reference
 
