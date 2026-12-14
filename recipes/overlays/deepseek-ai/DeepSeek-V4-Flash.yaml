@@ -431,7 +431,7 @@ presets:
           HCCL_CONNECT_TIMEOUT: '120'
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeHybridConnector
+            kv_connector: MooncakeConnectorV2
             kv_port: '30000'
             engine_id: '0'
             kv_connector_extra_config:
@@ -473,7 +473,7 @@ presets:
           HCCL_CONNECT_TIMEOUT: '1200'
         json_args:
           --kv-transfer-config:
-            kv_connector: MooncakeHybridConnector
+            kv_connector: MooncakeConnectorV2
             kv_port: '30100'
             engine_id: '1'
             kv_connector_extra_config:

@@ -20,7 +20,6 @@ import pytest
 from .test_hbm_recovery_contract import ROOT, load_method
 
 SENTINEL = "vllm_ascend/worker/sentinel/mooncake_recovery.py"
-PD = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
 BACKEND = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py"
 BASE = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/base.py"
 
@@ -128,10 +127,10 @@ V1 = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"
 V2 = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py"
 
 
-@pytest.mark.parametrize("path", [PD, V1, V2])
+@pytest.mark.parametrize("path", [V1, V2])
 @pytest.mark.parametrize("producer", [False, True])
 def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
-    kind = {PD: "hybrid", V1: "v1", V2: "pull"}[path]
+    kind = "pull" if path == V2 else "v1"
     release = load_method(SENTINEL, None, f"_release_{'pull' if path == V2 else 'receiver'}_transfers")
     restore = load_method(SENTINEL, None, f"_restore_{kind}_transfers")
     tracker_factory = Mock()
@@ -143,12 +142,11 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
         for name in (
             "release_mooncake_transfer_resources",
             "restore_mooncake_transfer_resources",
-            "_restore_receiver_transfers",
         )
     }
     for helper in helpers.values():
         helper.__globals__.update(threading=threading, time=time, global_te=manager)
-    for method in (release, restore, helpers["_restore_receiver_transfers"]):
+    for method in (release, restore):
         method.__globals__.update(
             helpers,
             ThreadPoolExecutor=ThreadPoolExecutor,
@@ -201,14 +199,13 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
         assert metadata.te_rpc_port == 123
     if recv is not None:
         assert recv.engine is new
-        if path != V2:
+        if path == V1:
             assert not recv.request_task_counts and not recv.finished_request_markers
             assert not recv.proc_not_transfer_request
-            if path == V1:
-                assert not recv.pending_reformat
+            assert not recv.pending_reformat
             assert recv.task_tracker is tracker_factory.return_value
-            assert recv.failed_recv_requests == (set() if path == V1 else {"old"})
-            assert recv.invalid_block_ids == (set() if path == V1 else {7})
+            assert not recv.failed_recv_requests
+            assert not recv.invalid_block_ids
         assert recv.executor.submit(lambda: "new request").result(timeout=1) == "new request"
         recv.executor.shutdown()
 
@@ -301,10 +298,9 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         assert recv.remote_metadata["peer"] is cached
 
 
-@pytest.mark.parametrize("path", [PD, V1])
-def test_abort_clears_producer_tracker_and_ignores_late_done(path):
+def test_abort_clears_producer_tracker_and_ignores_late_done():
     clear = load_method(SENTINEL, None, "clear_cancelled_transfer_requests")
-    complete = load_method(path, "KVCacheTaskTracker", "update_done_task_count")
+    complete = load_method(V1, "KVCacheTaskTracker", "update_done_task_count")
     tracker = NS(
         done_task_lock=threading.Lock(),
         reqs_to_process={"old"},
@@ -314,7 +310,7 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": 1})
     clear([NS(kv_send_thread=sender)])
     tracker.update_done_task_count = lambda req_id: complete(tracker, req_id)
-    serve = load_method(path, "KVCacheSendingThread", "run_busy_loop")
+    serve = load_method(V1, "KVCacheSendingThread", "run_busy_loop")
     serve.__globals__.update(
         msgspec=msgspec, logging=logging, zmq=Mock(), GET_META_MSG=b"get_meta_msg", DONE_RECVING_MSG=b"done_recving_msg"
     )

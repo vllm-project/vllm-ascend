@@ -19,7 +19,7 @@ This feature addresses the need to optimize the **Time Per Output Token (TPOT)**
 vLLM Ascend supports the following KV cache transfer modes:
 
 - **MooncakeConnector**: D nodes pull KV cache from P nodes.
-- **MooncakeLayerwiseConnector**: P nodes push KV cache to D nodes in a layered manner.  
+- **MooncakeConnectorV2** (`use_layerwise=true`): P nodes push KV cache to D nodes in a layered manner.
 - **MooncakeD2RHConnectorV1**: D nodes pull KV cache into local host memory before loading it into device memory.
 
 For step-by-step deployment and configuration, refer to the following guide:  
@@ -46,23 +46,6 @@ Our design diagram is shown below, illustrating the pull and push schemes respec
 3. After the P node's scheduler finishes prefill, `update_from_output` invokes the schedule connector's `request_finished` to defer KV cache release, constructs `kv_transfer_params` with `do_remote_prefill=True`, and returns to the Proxy.
 4. The Proxy calls `select_decoder` to choose a D node and forwards the request.
 5. On the D node, the scheduler marks the request as `RequestStatus.WAITING_FOR_REMOTE_KVS`, pre-allocates KV cache, calls `kv_connector_no_forward` to pull the remote KV cache, then notifies the P node to release KV cache and proceeds with decoding to return the result.
-
-#### Mooncake Layerwise Connector
-
-1. The request is sent to the Proxy's `_handle_completions` endpoint.
-2. The Proxy calls `select_decoder` to choose a D node and forwards the request, configuring `kv_transfer_params` with `do_remote_prefill=True` and setting the `metaserver` endpoint.
-3. On the D node, the scheduler uses `kv_transfer_params` to mark the request as `RequestStatus.WAITING_FOR_REMOTE_KVS`, pre-allocates KV cache, then calls `kv_connector_no_forward` to send a request to the metaserver and waits for the KV cache transfer to complete.
-4. The Proxy's `metaserver` endpoint receives the request, calls `select_prefiller` to choose a P node, and forwards it with `kv_transfer_params` set to `do_remote_decode=True`, `max_completion_tokens=1`, and `min_tokens=1`.
-5. During processing, the P node's scheduler pushes KV cache layer-wise; once all layers pushing is complete, it releases the request and notifies the D node to begin decoding.
-6. The D node performs decoding and returns the result.
-
-##### Sparse SFA C8 cache transfer
-
-For SFA models, `MooncakeLayerwiseConnector` can transfer the contiguous packed C8 main cache directly. Attention writes the quantized NoPE data, BF16 RoPE data and dynamic scales before recording the cache-write event. The connector waits for that event and copies the bytes without applying the legacy K/V INT8 quantization again. Indexer K and its scale tensor are transferred as separate components of the same physical layer.
-
-For FP8 main and indexer caches, configure both P and D with `--kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8`. Both ends must use matching cache layouts. This path requires main and indexer components to share one KV cache group with the same block-size scale. Noncontiguous packed main caches, TurboQuant, and DCP-replicated indexer layouts with different component block-size scales remain unsupported.
-
-This transfer path still requires end-to-end validation on Ascend hardware, including configurations that combine it with `AscendStoreConnector` through `MultiConnector`.
 
 #### Mooncake V2 Layerwise Push Connector
 

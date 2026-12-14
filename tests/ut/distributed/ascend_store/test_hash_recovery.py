@@ -211,7 +211,7 @@ def test_legacy_mtp_multi_connector_uses_child_role_for_external_lookup(legacy_m
         kv_connector_extra_config={
             "connectors": [
                 {"kv_connector": pool_config.kv_connector, "kv_role": pool_config.kv_role},
-                {"kv_connector": "MooncakeHybridConnector", "kv_role": "kv_consumer"},
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
             ]
         },
     )

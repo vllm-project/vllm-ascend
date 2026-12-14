@@ -951,7 +951,7 @@ class TestAscendConfig(TestBase):
             ("both_role", dict(kv_connector="MooncakeConnectorV1", kv_role="kv_both"), None, True),
             (
                 "layerwise_consumer_allowed",
-                dict(kv_connector="MooncakeLayerwiseConnector", kv_role="kv_consumer"),
+                dict(kv_connector="MooncakePushConnector", kv_role="kv_consumer"),
                 None,
                 False,
             ),
