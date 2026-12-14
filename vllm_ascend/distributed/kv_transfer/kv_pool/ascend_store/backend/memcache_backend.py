@@ -239,6 +239,14 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
 
+    @staticmethod
+    def uses_device_sdma() -> bool:
+        """Require an unambiguous protocol before enabling SDMA-specific optimizations."""
+        try:
+            return _get_memcache_protocol(reject_duplicates=True) == "device_sdma"
+        except (OSError, ValueError):
+            return False
+
     @classmethod
     def bind_layerwise_keys(
         cls,
