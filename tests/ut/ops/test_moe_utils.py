@@ -50,6 +50,53 @@ class TestCumsumGroupList(unittest.TestCase):
                     cumsum_group_list(self.glist_dict[0], src_list_type, dst_list_type)
                 self.assertIn("This feature is under development.", str(excinfo.exception))
 
+    def test_triton_cumsum_1d_cpu_fallback_and_fake(self):
+        from vllm_ascend.ops.triton.moe_cumsum import _triton_cumsum_1d_fake, triton_cumsum_1d
+
+        x = torch.tensor([1, 3, 0, 5], dtype=torch.int64)
+        with patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op:
+            res = triton_cumsum_1d(x)
+            mock_op.assert_not_called()
+        self.assertTrue(torch.equal(res, x.cumsum(dim=0)))
+
+        fake_out = _triton_cumsum_1d_fake(x)
+        self.assertEqual(fake_out.shape, x.shape)
+        self.assertEqual(fake_out.dtype, x.dtype)
+
+    def test_triton_cumsum_1d_npu_dispatch_boundaries(self):
+        from vllm_ascend.ops.triton import moe_cumsum
+
+        fake_npu = SimpleNamespace(type="npu")
+        mock_tensor = MagicMock(spec=torch.Tensor)
+        mock_tensor.ndim = 1
+        mock_tensor.is_contiguous.return_value = True
+        mock_tensor.device = fake_npu
+        mock_tensor.numel.return_value = 256
+        mock_tensor.dtype = torch.int64
+
+        with (
+            patch.object(moe_cumsum, "HAS_TRITON", True),
+            patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True, return_value="ok") as mock_op,
+        ):
+            self.assertEqual(moe_cumsum.triton_cumsum_1d(mock_tensor), "ok")
+            mock_op.assert_called_once_with(mock_tensor)
+
+        for attr, val in [("numel", 1025), ("ndim", 2), ("dtype", torch.float32)]:
+            bad = MagicMock(spec=torch.Tensor)
+            bad.ndim = 2 if attr == "ndim" else 1
+            bad.is_contiguous.return_value = True
+            bad.device = fake_npu
+            bad.numel.return_value = 1025 if attr == "numel" else 256
+            bad.dtype = val if attr == "dtype" else torch.int64
+            bad.cumsum.return_value = "fallback"
+            with (
+                patch.object(moe_cumsum, "HAS_TRITON", True),
+                patch("torch.ops.vllm.ascend_triton_cumsum_1d", create=True) as mock_op,
+            ):
+                self.assertEqual(moe_cumsum.triton_cumsum_1d(bad), "fallback")
+                mock_op.assert_not_called()
+                bad.cumsum.assert_called_once_with(dim=0)
+
 
 class TestFusionFlags(unittest.TestCase):
     def test_custom_gmm_swiglu_requires_fusion_use_expert_weight_list(self):
