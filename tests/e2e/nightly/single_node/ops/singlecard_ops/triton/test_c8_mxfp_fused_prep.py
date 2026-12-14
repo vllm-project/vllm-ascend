@@ -123,3 +123,35 @@ def test_fused_prep_graph_replay_reads_new_inputs():
         assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
         assert torch.equal(scale_fused.view(torch.uint8), expected_scale)
         assert torch.equal(raw, ref_raw)
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires Ascend 950 NPU")
+def test_fused_prep_int32_slots_beyond_two_gib_cache_offset():
+    """The runner supplies int32 slots even when a page's byte offset exceeds 2 GiB."""
+    tokens = 2
+    block = 4100
+    num_blocks = block + 2
+    pitch = sum(mxfp_packet_section_sizes(2, 512, 256, 256))
+    assert block * pitch > 2**31
+    q = torch.randn((tokens, 16, 256), dtype=torch.bfloat16, device="npu")
+    k = torch.randn((tokens, 2, 256), dtype=torch.bfloat16, device="npu")
+    v = torch.randn((tokens, 2, 256), dtype=torch.bfloat16, device="npu")
+    v_recip = torch.ones((512,), dtype=torch.bfloat16, device="npu")
+    slots = torch.tensor([block * 512 + 4, block * 512 + 5], dtype=torch.int32, device="npu")
+    metadata = SimpleNamespace(num_actual_tokens=tokens, slot_mapping=slots)
+    raw = torch.empty((num_blocks * pitch,), dtype=torch.int8, device="npu")
+    cache = mxfp_paged_cache_views(raw, num_blocks, 2, 256, 256, 512)
+    target_page = raw[block * pitch : (block + 1) * pitch]
+    target_page.fill_(31)
+    assert can_fuse_c8_mxfp_prep(q, k, v, v_recip, cache, metadata)
+
+    k_ref, k_scale_ref = torch_npu.npu_dynamic_mx_quant(k, dst_type=torch.float8_e4m3fn)
+    v_ref = torch_npu.npu_quantize(v.view(tokens, -1), v_recip, None, torch.float8_e4m3fn, -1, False)
+    scatter_mxfp_pa_nz_kv_cache(k_ref, v_ref.view_as(k_ref), cache[0], cache[1], slots)
+    scatter_mxfp_k_scale_cache(k_scale_ref.view(torch.uint8), cache[2], mxfp_k_scale_slot_index(slots, 512))
+    expected_page = target_page.clone()
+
+    target_page.fill_(31)
+    fused_c8_mxfp_prep(q, k, v, v_recip, cache, metadata)
+    torch.npu.synchronize()
+    assert torch.equal(target_page, expected_page)

@@ -55,7 +55,9 @@ def _fused_c8_mxfp_prep_kernel(
         tl.store(q_scale_ptr + scale_base + q_group * (HEAD_DIM // 32) + group, q_exponents)
     elif WRITE_KV:
         kv_head = head - Q_HEADS
-        slot = tl.load(slots_ptr + token)
+        # A scheduler slot is int32, but a cache page's byte offset can exceed
+        # 2 GiB in long-context serving. Widen before multiplying by strides.
+        slot = tl.load(slots_ptr + token).to(tl.int64)
         valid = slot >= 0
         block = tl.maximum(slot, 0) // PAGE_SIZE
         offset = tl.maximum(slot, 0) % PAGE_SIZE
