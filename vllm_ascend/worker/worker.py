@@ -138,6 +138,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+from vllm_ascend.worker.v2.aclgraph_recapture import parse_rpc_bool
 
 if vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu_worker import AsyncIntermediateTensors  # type: ignore[attr-defined]
@@ -1636,24 +1637,57 @@ class NPUWorker(GPUWorker):
             **manager.get_cumulative_stats(),
         }
 
-    def release_acl_graphs(self, *, reset_global_pool: bool = True) -> dict[str, Any]:
-        """Release main-model ACLGraphs on a live worker without disturbing weights or HCCL."""
+    def get_acl_graph_state(self) -> dict[str, Any]:
+        """Inspect target and speculator ACLGraph state via Python or ``/collective_rpc``."""
+        if self.model_runner is None:
+            raise RuntimeError("ACLGraph state inspection requires an initialized model_runner.")
+        state = self.model_runner.get_acl_graph_state()
+        return {
+            **state,
+            "sleeping": bool(self._kv_cache_suspended or self._extra_cleanup_pending),
+            "graph_memory_bytes": int(self.npugraph_memory_bytes),
+        }
+
+    def release_acl_graphs(
+        self,
+        *,
+        reset_global_pool: bool | str = True,
+        include_target: bool | str = True,
+        include_speculator: bool | str = True,
+    ) -> dict[str, Any]:
+        """Release target and/or speculator ACLGraphs without disturbing weights or HCCL."""
         if self._kv_cache_suspended or self._extra_cleanup_pending:
             raise RuntimeError("Cannot release ACL graphs while the worker is in sleep mode.")
-        runner = getattr(self, "model_runner", None)
-        if runner is None or not hasattr(runner, "release_main_model_aclgraphs"):
-            raise NotImplementedError("Main-model ACLGraph release requires V2 NPUModelRunner.")
-        return runner.release_main_model_aclgraphs(reset_global_pool=reset_global_pool)
+        if self.model_runner is None:
+            raise RuntimeError("ACLGraph release requires an initialized model_runner.")
+        return self.model_runner.release_aclgraphs(
+            reset_global_pool=parse_rpc_bool(reset_global_pool, name="reset_global_pool"),
+            include_target=parse_rpc_bool(include_target, name="include_target"),
+            include_speculator=parse_rpc_bool(include_speculator, name="include_speculator"),
+        )
 
-    def recapture_acl_graphs(self, *, reset_global_pool: bool = True) -> dict[str, Any]:
-        """Release and recapture FULL_DECODE_ONLY main-model ACLGraphs on a fresh graph pool."""
+    def recapture_acl_graphs(
+        self,
+        *,
+        reset_global_pool: bool | str = True,
+        include_target: bool | str = True,
+        include_speculator: bool | str = True,
+    ) -> dict[str, Any]:
+        """Release and recapture FULL_DECODE_ONLY target and/or speculator ACLGraphs."""
         if self._kv_cache_suspended or self._extra_cleanup_pending:
             raise RuntimeError("Cannot recapture ACL graphs while the worker is in sleep mode.")
-        runner = getattr(self, "model_runner", None)
-        if runner is None or not hasattr(runner, "recapture_main_model_aclgraphs"):
-            raise NotImplementedError("Main-model ACLGraph recapture requires V2 NPUModelRunner.")
-        result = runner.recapture_main_model_aclgraphs(reset_global_pool=reset_global_pool)
-        self.npugraph_memory_bytes = int(result["graph_memory_bytes"])
+        if self.model_runner is None:
+            raise RuntimeError("ACLGraph recapture requires an initialized model_runner.")
+        parsed_reset_pool = parse_rpc_bool(reset_global_pool, name="reset_global_pool")
+        parsed_include_target = parse_rpc_bool(include_target, name="include_target")
+        parsed_include_speculator = parse_rpc_bool(include_speculator, name="include_speculator")
+        result = self.model_runner.recapture_aclgraphs(
+            reset_global_pool=parsed_reset_pool,
+            include_target=parsed_include_target,
+            include_speculator=parsed_include_speculator,
+        )
+        if parsed_include_target and (parsed_include_speculator or not result["pool_isolated"]):
+            self.npugraph_memory_bytes = int(result["graph_memory_bytes"])
         return result
 
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);

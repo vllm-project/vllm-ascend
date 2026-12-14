@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import gc
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -33,7 +33,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+    ModelCudaGraphManager,
+)
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.pp_utils import PPHandler
@@ -73,6 +77,7 @@ def _get_graph_update_backend(
 class AscendGraphManagerMixin:
     vllm_config: VllmConfig
     breakable_cg_runner: BreakableACLGraphWrapper | None
+    graphs: dict[BatchExecutionDescriptor, torch.npu.NPUGraph]
 
     def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
         if self.vllm_config.attention_config.hisparse_config is not None:
@@ -89,6 +94,12 @@ class AscendGraphManagerMixin:
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
             self.breakable_cg_runner = BreakableACLGraphWrapper(model, self.vllm_config, key_fn=key_fn)
+
+    def release_graphs(self) -> None:
+        """Reset captured ACL/NPUGraph handles before clearing manager state."""
+        for graph in self.graphs.values():
+            graph.reset()
+        super().release_graphs()  # type: ignore[misc]
 
 
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
@@ -222,28 +233,32 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Release captured decoder graphs and drop stale graph-pool output aliases."""
         super().release_graphs()
         self.hidden_states = None
-        self.aux_hidden_states = []
+        self.aux_hidden_states: list[torch.Tensor] = []
         self.intermediate_tensors = None
+        self.intermediate_tensor_rows.clear()
 
     @staticmethod
     def _collect_released_graphs() -> None:
         """Collect released NPUGraph cycles even when GC heap freeze is enabled."""
-        was_frozen = hasattr(gc, "get_freeze_count") and gc.get_freeze_count() > 0
-        if was_frozen and hasattr(gc, "unfreeze"):
+        was_frozen = gc.get_freeze_count() > 0
+        if was_frozen:
             gc.unfreeze()
         try:
             gc.collect()
         finally:
-            if was_frozen and hasattr(gc, "freeze"):
+            if was_frozen:
                 gc.freeze()
 
-    def reset_graph_pool(self) -> Any:
+    def reset_graph_pool(self, *, extra_managers: Iterable[CudaGraphManager] = ()) -> Any:
         """Reset and rebind the global graph pool without moving weights or KV cache."""
         current_platform.reset_global_graph_pool()
         fresh_pool = current_platform.get_global_graph_pool()
         self.pool = fresh_pool
+        for manager in extra_managers:
+            if manager.pool is not None or manager.cudagraph_mode != CUDAGraphMode.NONE:
+                manager.pool = fresh_pool
         ACLGraphWrapper.rebind_global_graph_pool(fresh_pool)
-        for wrapper in list(getattr(BreakableACLGraphWrapper, "_all_instances", ())):
+        for wrapper in list(BreakableACLGraphWrapper._all_instances):
             wrapper.graph_pool = fresh_pool
         return fresh_pool
 
