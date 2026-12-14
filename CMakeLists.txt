@@ -56,6 +56,11 @@ set(VLLM_ASCEND_CUSTOM_OP
     ${KERNEL_FILES}
 )
 
+# This kernel decodes a packed, locally registered host table on Atlas A3.
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/engram_pair79/lookup.cpp)
+endif()
+
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
@@ -90,7 +95,7 @@ else()
     ${CMAKE_CURRENT_SOURCE_DIR}/csrc/aclnn_torch_adapter/*.cpp)
 endif()
 
-# Sparse KV cache offloading is currently supported on Atlas A3 only.
+# A3 sparse KV offload and the Engram host packer use OpenMP.
 if(SOC_VERSION MATCHES "ascend910_93.*")
   find_package(OpenMP REQUIRED)
 endif()
@@ -114,6 +119,7 @@ set(
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")
+  target_sources(vllm_ascend_C PRIVATE csrc/engram_pair79/binding.cpp)
   target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_ENABLE_SPARSE_KV_OFFLOAD)
   target_link_libraries(vllm_ascend_C PRIVATE OpenMP::OpenMP_CXX)
 endif()

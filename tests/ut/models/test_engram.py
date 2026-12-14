@@ -812,3 +812,89 @@ def test_embed_gathered_walks_strided_hashes_without_a_copy(monkeypatch, quantiz
     rows = shard[torch.where(owned, columns - table.vocab_start_idx, 0)]
     expected = torch.where(owned.unsqueeze(-1), rows, torch.zeros(1, dtype=reference.dtype))
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("problem", ["fp8", "scale_dtype", "scale_rows", "width", None])
+def test_pair79_indexed_shard_and_source_checks(tmp_path, monkeypatch, problem):
+    key, scale_key = "layers.1.engram.embed.weight", "layers.1.engram.embed.scale"
+    width = 128 if problem == "width" else 256
+    codes = torch.arange(8, dtype=torch.int8).view(-1, 1).expand(8, width).contiguous()
+    if problem == "fp8":
+        codes = codes.to(torch.float8_e4m3fn)
+    bits = (torch.arange(64).reshape(8, 8) % 24 + 113).byte()
+    scales = bits.float() if problem == "scale_dtype" else bits.view(torch.float8_e8m0fnu)
+    save_file({key: codes}, tmp_path / "codes.safetensors")
+    save_file({scale_key: scales[:7] if problem == "scale_rows" else scales}, tmp_path / "scales.safetensors")
+    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "codes.safetensors", scale_key: "scales.safetensors"}})
+    )
+    if problem:
+        with pytest.raises(ValueError, match="pair79"):
+            embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79=True)
+        return
+
+    embedding_mod.preflight_engram_checkpoint(tmp_path, [1], pair79=True)
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table._pair79 = True
+    table.storage_start_idx, table.storage_end_idx = 2, 7
+    table._shared_group = table._offload_pool = None
+    table.weight = torch.nn.Parameter(torch.zeros(5, 224, dtype=torch.uint8), requires_grad=False)
+
+    def pack(src, raw, dest):
+        dest[:, :1].copy_(src[:, :1])
+        dest[:, -8:].copy_(raw)
+
+    monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_pack", pack, raising=False)
+    table.load_checkpoint(tmp_path, key, chunk_rows=2)
+    torch.testing.assert_close(table.weight[:, 0], codes[2:7, 0].byte())
+    torch.testing.assert_close(table.weight[:, -8:], bits[2:7])
+    table.storage_end_idx = 9
+    with pytest.raises(ValueError, match="complete INT8"):
+        table.load_checkpoint(tmp_path, key)
+
+
+def test_pair79_released_table_cannot_fall_back_to_plain_lookup():
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table._pair79 = True
+    table._codes_uva = table._scales_uva = table._offload_pool = None
+    table.part_n_hash_cols = 1
+    with pytest.raises(RuntimeError, match="released"):
+        table.lookup(torch.zeros((1, 1), dtype=torch.long), torch.empty(1, 1, 256))
+
+
+@pytest.mark.parametrize("case", ["private", "follower", "failure"])
+def test_pair79_host_registration_lifetime(monkeypatch, case):
+    shared = case == "follower"
+    group = SimpleNamespace(cpu_group=object(), rank_in_group=1, world_size=2) if shared else None
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_size", lambda: 1)
+    monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda group: [True, True])
+    holder = SimpleNamespace(tensor=torch.full((7, 224), 31, dtype=torch.uint8), close=Mock())
+
+    def allocate(table):
+        table._codes_uva = holder
+        table.register_buffer("_codes_uva_ptrs", torch.zeros(1, dtype=torch.long), persistent=False)
+        table.register_buffer("_pair79_lut", torch.zeros(1), persistent=False)
+        return holder.tensor, None
+
+    cls = embedding_mod.AscendParallelEngramEmbedding
+    monkeypatch.setattr(cls, "_allocate_weights", allocate)
+    if case == "failure":
+        monkeypatch.setattr(embedding_mod, "register_host_offload_storage", Mock(side_effect=TypeError("registration")))
+        with pytest.raises(TypeError, match="registration"):
+            cls(7, 256, (7,), 0, cpu_offload=True, pair79=True)
+    else:
+        table = cls(7, 256, (7,), 0, cpu_offload=True, dp_shared_memory=shared, pair79=True)
+        assert table.weight_scale_inv is None
+        assert torch.all(table.weight == (31 if shared else 0))
+        assert getattr(table.weight, embedding_mod.HOST_OFFLOAD_STORAGE_ATTR) is holder.tensor
+        table.close_host_offload()
+        table.close_host_offload()
+        assert not table.weight.numel() and table._codes_uva is None
+        assert "_codes_uva_ptrs" not in table._buffers and "_pair79_lut" not in table._buffers
+    holder.close.assert_called_once_with()

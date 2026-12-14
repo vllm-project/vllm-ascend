@@ -219,3 +219,39 @@ def test_unified_engram_rejects_multiple_pools(pools):
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
         normalize_engram_config(vc)
+
+
+def test_pair79_unified_config_is_opt_in():
+    vc = SimpleNamespace(
+        additional_config={"engram_config": {"cpu_offload": True, "host_encoding": "pair79"}},
+        engram_config=None,
+    )
+    normalize_engram_config(vc)
+    assert vc.engram_config.cpu_offload
+    assert vc.additional_config == {"engram_host_encoding": "pair79"}
+    vc.additional_config = {"engram_config": {"host_encoding": "int6"}}
+    with pytest.raises(ValueError, match="pair79"):
+        normalize_engram_config(vc)
+
+
+@pytest.mark.parametrize("case", ["chip", "hbm", "pool", "sleep", "dummy"])
+def test_pair79_rejects_incompatible_storage_before_loading(monkeypatch, case):
+    device = AscendDeviceType.A5 if case == "chip" else AscendDeviceType.A3
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: device)
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+            enable_sleep_mode=case == "sleep",
+        ),
+        speculative_config=None,
+        engram_config=SimpleNamespace(cpu_offload=case != "hbm"),
+        load_config=SimpleNamespace(load_format="dummy" if case == "dummy" else "auto"),
+    )
+    config = AscendConfig(
+        engram_host_encoding="pair79",
+        shared_engram={"backend": "a3", "endpoints": ["owner:29500"]} if case == "pool" else None,
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+    )
+    with pytest.raises(ValueError, match="pair79"):
+        config.derive_and_validate(vc)

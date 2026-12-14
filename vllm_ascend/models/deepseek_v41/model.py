@@ -1548,6 +1548,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
         self.engram_layout = EngramLayout.from_config(config) if self.has_engram else None
         self.engram_offload_pool = None
+        self.engram_pair79 = get_ascend_config().engram_host_encoding == "pair79"
         shared_config = get_ascend_config().shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
@@ -1605,7 +1606,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 # it first.  `dummy` reads no checkpoint at all.
                 if vllm_config.load_config.load_format != "dummy":
                     preflight_engram_checkpoint(
-                        self.engram_weight_root, self.local_engram_layer_ids, AscendParallelEngramEmbedding
+                        self.engram_weight_root,
+                        self.local_engram_layer_ids,
+                        AscendParallelEngramEmbedding,
+                        pair79=self.engram_pair79,
                     )
                 native_mxfp8 = get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8)
                 is_dummy_load = vllm_config.load_config.load_format == "dummy"
@@ -1654,11 +1658,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             shared_pool_identity=shared_pool_identity,
                             shared_pool_key=f"layers.{layer_id}.engram.embed" if shared_pool_endpoint else None,
                             dummy=is_dummy_load,
+                            pair79=self.engram_pair79,
                         )
                     except EngramSharedInitError as init_error:
                         _rollback_local_engram_tables(self, init_error)
                         raise
-                    if shared_pool_endpoint:
+                    if shared_pool_endpoint or self.engram_pair79:
                         rollback.callback(rollback_shared_engram, embed.close_host_offload)
                     embed.bind_checkpoint(self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight")
                     self.layers[layer_id].engram.embed_tokens = embed
@@ -2670,7 +2675,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         with ExitStack() as rollback:
             for module in self.model.modules():
-                if getattr(module, "_shared_pool_client", None) is not None:
+                if getattr(module, "_shared_pool_client", None) is not None or getattr(module, "_pair79", False):
                     rollback.callback(rollback_shared_engram, module.close_host_offload)
             if get_pp_group().is_last_rank:
                 self.lm_head = ParallelLMHead(
@@ -2921,6 +2926,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if "model.lm_head." in name:
                 name = name.replace("model.lm_head.", "lm_head.")
             if name.endswith(".engram.embed.scale"):
+                if self.model.engram_pair79:
+                    # The weight callback streams both source tensors into one parameter.
+                    continue
                 name = name.removesuffix(".scale") + ".weight_scale_inv"
             if "embed." in name and "embed_token." not in name:
                 name = name.replace("embed.", "embed_tokens.")
