@@ -286,9 +286,6 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
 
     context = SimpleNamespace(no_compile_layers={model.decoder_replay_layer_name: replay})
     monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
-    monkeypatch.setattr(
-        torch.ops.vllm, "dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward, raising=False
-    )
     result = DeepseekV41Model.forward(
         model,
         torch.arange(4),

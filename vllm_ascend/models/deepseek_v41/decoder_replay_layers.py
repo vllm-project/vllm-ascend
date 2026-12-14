@@ -10,7 +10,6 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-from vllm.utils.torch_utils import direct_register_custom_op
 
 if TYPE_CHECKING:
     from .model import DeepseekV41Model
@@ -122,14 +121,10 @@ def dsv41_decoder_replay_forward(
     layer_name: str,
     image_token_mask: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
-    """Run the decoder tail outside Dynamo's compiled model graph.
+    """Run the decoder tail using the current forward's replay state.
 
-    The replay rows and attention context are mutable per-forward state. Resolve
-    them only when this custom op executes so the compiler cannot specialize on
-    the warmup value of ``AscendDecoderReplayLayers.rows``. During graph capture,
-    ordinary tail operators remain in the graph; nested Ascend attention ops
-    keep their own capture boundaries. Return all outputs so eager and compiled
-    execution can use the same operator without caller-owned output buffers.
+    During graph capture, tail operators remain in the graph and nested
+    attention operations retain their own capture boundaries.
     """
     forward_context = get_forward_context()
     replay = forward_context.no_compile_layers[layer_name]
@@ -142,32 +137,6 @@ def dsv41_decoder_replay_forward(
     if len(outputs) - 2 != num_late_aux:
         raise RuntimeError(f"Decoder replay returned {len(outputs) - 2} auxiliary outputs, expected {num_late_aux}")
     return list(outputs)
-
-
-def dsv41_decoder_replay_forward_fake(
-    hidden_states: torch.Tensor,
-    pre_mix: torch.Tensor,
-    positions: torch.Tensor,
-    input_ids: torch.Tensor | None,
-    num_late_aux: int,
-    layer_name: str,
-    image_token_mask: torch.Tensor | None = None,
-) -> list[torch.Tensor]:
-    """Fake outputs for decoder replay, including configured auxiliary states."""
-    return [
-        torch.empty_like(hidden_states),
-        torch.empty_like(pre_mix),
-        *(hidden_states.new_empty((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
-    ]
-
-
-direct_register_custom_op(
-    op_name="dsv41_decoder_replay_forward",
-    op_func=dsv41_decoder_replay_forward,
-    mutates_args=[],
-    fake_impl=dsv41_decoder_replay_forward_fake,
-    dispatch_key="PrivateUse1",
-)
 
 
 def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> AscendDecoderReplayLayers | None:
