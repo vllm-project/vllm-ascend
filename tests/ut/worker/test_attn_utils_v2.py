@@ -2456,7 +2456,7 @@ def _make_mla_layer(*, fa_quant: bool = False, sparse_c8: bool = False):
 
 @pytest.mark.parametrize(
     ("cache_dtype", "expected_dtype"),
-    [("int8", torch.int8), ("fp8_ds_mla", torch.float8_e4m3fn)],
+    [("int8", torch.int8), ("fp8", torch.float8_e4m3fn)],
 )
 def test_kpool_sfa_c8_main_cache_spec(monkeypatch, cache_dtype, expected_dtype):
     layer_name = "language_model.model.layers.3.self_attn.attn"
