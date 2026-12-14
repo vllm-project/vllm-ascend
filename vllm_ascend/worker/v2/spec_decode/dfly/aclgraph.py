@@ -8,7 +8,7 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateForwardFn, CudaGraphManager
 
-from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.ops.vocab_parallel_embedding import supports_draft_vocab_dp_graph
 from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -30,14 +30,7 @@ class DFlyAclGraphManager(CudaGraphManager):
                 )
             ):
                 return False
-        embedding = speculator.target.model.embed_tokens
-        head = speculator.target.lm_head
-        if head.tp_size > 1 and getattr(head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
-            return False
-        if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
-            return False
-        reduce_group = getattr(embedding, "output_reduce_group", None)
-        if reduce_group is not None and reduce_group.world_size > 1:
+        if not supports_draft_vocab_dp_graph(speculator.target.model.embed_tokens, speculator.target.lm_head):
             return False
         return all(getattr(module, "tp_size", 1) == 1 for module in speculator.model.modules())
 

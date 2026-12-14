@@ -21,7 +21,7 @@ from vllm_ascend.models.hy_v4_flash.dfly import (
     FlashDFlyDraft,
     FlashDFlyQueryAdapter,
 )
-from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.ops.vocab_parallel_embedding import requires_draft_vocab_dp_sync
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
@@ -163,15 +163,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 graph_batches,
             )
 
-    def _requires_dp_vocab_sync(self):
-        """Inspect the shared target modules, rather than global TP settings."""
-        if self.dp_size <= 1:
-            return False
-        head = self.target.lm_head
-        exchange = getattr(self.target.model.embed_tokens, "token_exchange_group", None)
-        return (getattr(head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and head.tp_size > 1) or (
-            exchange is not None and exchange.world_size > 1
-        )
+    def _requires_dp_vocab_sync(self) -> bool:
+        return self.dp_size > 1 and requires_draft_vocab_dp_sync(self.target.model.embed_tokens, self.target.lm_head)
 
     @torch.inference_mode()
     def capture(self):

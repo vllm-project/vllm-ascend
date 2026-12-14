@@ -498,6 +498,24 @@ class AscendParallelLMHead(ParallelLMHead):
             self.register_parameter("bias", None)
 
 
+def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
+    """Report whether the shared vocabulary modules need aligned draft rows."""
+    exchange_group = getattr(embedding, "token_exchange_group", None)
+    return (getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and lm_head.tp_size > 1) or (
+        exchange_group is not None and exchange_group.world_size > 1
+    )
+
+
+def supports_draft_vocab_dp_graph(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
+    """Check vocab communication for a TP-local draft graph across DP replicas."""
+    if lm_head.tp_size > 1 and getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
+        return False
+    if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
+        return False
+    reduce_group = getattr(embedding, "output_reduce_group", None)
+    return reduce_group is None or reduce_group.world_size <= 1
+
+
 def lmhead_all_to_all(
     logits: torch.Tensor,
     comm_group: GroupCoordinator,
