@@ -296,26 +296,6 @@
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
 #
-# ** 11. File: platform/patch_mamba_block_aligned_split.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.sched.scheduler.Scheduler._mamba_block_aligned_split`
-#    Why:
-#       On a PD decode consumer, a request with one prompt token remaining can
-#       be padded to a `1 + K` speculative verifier window before Mamba
-#       alignment runs. Splitting that window at the next block boundary makes
-#       its physical width smaller than the advertised speculative placeholder
-#       count.
-#    How:
-#       Return the complete requested width on KV consumers. Delegate producers
-#       and non-PD deployments to the original upstream method unchanged.
-#    Related issue:
-#       https://github.com/vllm-project/vllm/issues/54392
-#    Future Plan:
-#       Remove this compatibility patch once upstream preserves speculative
-#       window atomicity for PD-admitted requests.
-#   Sparse index-kpool producers split at the reusable prefix length computed
-#   by the native hash lookahead and their common cache-group boundary.
-#
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
