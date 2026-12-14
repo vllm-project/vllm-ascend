@@ -487,10 +487,12 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
     state._gather.assert_not_called()
 
 
-def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch):
+@pytest.mark.parametrize("local_batch", [False, True])
+def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch, local_batch):
+    state.local_batch_dp_only = local_batch
     state.config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
-    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: False)
+    monkeypatch.setattr(replay_mod, "should_skip_dp_coordination", lambda: local_batch)
     monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
 
     def agree(values, group):

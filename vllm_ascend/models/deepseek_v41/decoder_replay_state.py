@@ -64,6 +64,7 @@ class DecoderReplayState:
     def __init__(self, config: VllmConfig, layers: AscendDecoderReplayLayers, device: torch.device) -> None:
         self.config = config
         self.layers = layers
+        self.local_batch_dp_only = False
         num_reqs = config.scheduler_config.max_num_seqs
         local_reqs = num_reqs * (2 if getattr(config.parallel_config, "prefill_context_parallel_size", 1) > 1 else 1)
         capacity = round_up(config.scheduler_config.max_num_batched_tokens, config.parallel_config.tensor_parallel_size)
@@ -263,7 +264,9 @@ class DecoderReplayState:
         # Compaction requires coordinated execution lengths across DP replicas.
         parallel = self.config.parallel_config
         if parallel.data_parallel_size > 1 and (
-            should_skip_allreduce_across_dp_group(self.config) or should_skip_dp_coordination()
+            should_skip_allreduce_across_dp_group(self.config)
+            # Local batch metadata skips only the runner exchange. Replay lengths still need agreement.
+            or (should_skip_dp_coordination() and not self.local_batch_dp_only)
         ):
             return
 
