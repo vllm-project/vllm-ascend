@@ -425,7 +425,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_config = vllm_config.speculative_config
         if spec_config is None or not spec_config.enable_adaptive_verification:
             return None
-        return 1 + spec_config.num_speculative_tokens
+        if vllm_version_is("0.34.0"):
+            return 1 + spec_config.num_speculative_tokens
+        return 1 + vllm_config.num_spec_tokens_for_verification
 
     def __init__(
         self,
@@ -545,7 +547,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
                     max_tokens=maximum,
                 )
-                register_gdn_prepare_warmup(descriptor)
+                if getattr(layer, "use_packed_gdn", False):
+                    from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import register_packed_gdn_prepare_warmup
+
+                    register_packed_gdn_prepare_warmup(descriptor)
+                else:
+                    register_gdn_prepare_warmup(descriptor)
 
     def _init_reorder_batch_threshold(
         self,
@@ -567,6 +574,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # base token plus N speculative tokens. DSpark's
                 # sample_from_anchor only makes the draft-model forward use N
                 # queries; it must not change target batch reordering.
+                if not vllm_version_is("0.34.0"):
+                    num_spec = self.vllm_config.num_spec_tokens_for_verification
                 self.reorder_batch_threshold = 1 + num_spec
 
     def _copy_sequence_indices_to_device(

@@ -153,10 +153,28 @@ class LoadSpec:
         return max(start_block, self.pool_hit_tokens // block_size)
 
 
+def affinity_session_id_of(request: Any) -> str:
+    """Return the placement identity of ``request``.
+
+    Prefers the ``affinity_session_id`` property of :class:`ReqMeta`, then the
+    raw ``session_id``, and finally the request id. Lightweight request fakes
+    without these attributes fall back to ``req_id``.
+    """
+    affinity = getattr(request, "affinity_session_id", None)
+    if isinstance(affinity, str) and affinity:
+        return affinity
+    session_id = getattr(request, "session_id", None)
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return request.req_id
+
+
 @dataclass(init=False)
 class ReqMeta:
     # Request id
     req_id: str
+    # Conversation/session identity used for MemCache placement affinity.
+    session_id: str | None
     token_len_chunk: int
     # End token for full-block KV save.
     save_end_token: int
@@ -166,8 +184,14 @@ class ReqMeta:
 
     block_hashes: list[BlockHash]
 
+    draft_key_suffixes: list[int | str]
+
     # First token that has not been saved before this metadata was built.
     save_start_token: int = 0
+    # Exact producer-computed boundary for an admitted shared PD handoff.
+    published_prompt_end: int = 0
+    # Prefix found during admission, carried to later save-only steps as a hint.
+    shared_pool_prefix_end: int = 0
 
     # Tokens computed before this step of an uninterrupted running request.
     computed_prefix_tokens: int = 0
@@ -226,7 +250,12 @@ class ReqMeta:
         completed_token_len: int | None = None,
         publish_partial_tail: bool = False,
         computed_prefix_tokens: int = 0,
+        session_id: str | None = None,
         transfer: RequestTransferState | None = None,
+        *,
+        draft_key_suffixes: list[int | str] | None = None,
+        published_prompt_end: int = 0,
+        shared_pool_prefix_end: int = 0,
         **transfer_fields: Any,
     ) -> None:
         if transfer is not None and transfer_fields:
@@ -235,10 +264,14 @@ class ReqMeta:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
         self.req_id = req_id
+        self.session_id = session_id
         self.token_len_chunk = token_len_chunk
         self.save_end_token = token_len_chunk if save_end_token is None else save_end_token
         self.target_token_len = token_len_chunk if target_token_len is None else target_token_len
         self.save_start_token = save_start_token
+        self.published_prompt_end = published_prompt_end
+        self.draft_key_suffixes = draft_key_suffixes or []
+        self.shared_pool_prefix_end = shared_pool_prefix_end
         self.computed_prefix_tokens = computed_prefix_tokens
         if block_ids_by_group is None:
             block_ids_by_group = normalize_block_ids_by_group(block_ids or [])
@@ -277,6 +310,14 @@ class ReqMeta:
     def block_ids(self, block_ids: list[int] | list[list[int]]) -> None:
         self.block_ids_by_group = normalize_block_ids_by_group(block_ids)
 
+    @property
+    def affinity_session_id(self) -> str:
+        """Identity used to co-locate one conversation's KV in MemCache."""
+        session_id = getattr(self, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            return session_id
+        return self.req_id
+
     def get_event_token_ids(self, start: int, end: int) -> list[int] | None:
         """Return token ids for an absolute request range.
 
@@ -313,6 +354,7 @@ class ReqMeta:
         save_partial_block: bool = False,
         hash_block_size: int | None = None,
         enable_partial_hash_hits: bool = False,
+        allow_save_with_load: bool = False,
     ) -> ReqMeta | None:
         """Apply this step's save decision and snapshot the connector payload."""
         block_hashes = [] if block_hashes is None else block_hashes
@@ -325,6 +367,7 @@ class ReqMeta:
             save_partial_block=save_partial_block,
             hash_block_size=hash_block_size,
             enable_partial_hash_hits=enable_partial_hash_hits,
+            allow_save_with_load=allow_save_with_load,
         )
         if decision.skip_save and load_spec is None:
             return None
@@ -344,10 +387,12 @@ class ReqMeta:
         )
         return ReqMeta(
             req_id=tracker.req_id,
+            session_id=tracker.session_id,
             token_len_chunk=decision.save_end_token,
             save_end_token=decision.save_end_token,
             target_token_len=decision.target_token_len,
             save_start_token=decision.previous_saved_tokens,
+            shared_pool_prefix_end=tracker.shared_pool_prefix_end,
             block_ids_by_group=tracker.allocated_block_ids_by_group,
             can_save=not decision.skip_save,
             load_spec=load_spec,
@@ -366,6 +411,15 @@ class ReqMeta:
         )
 
 
+@dataclass(frozen=True)
+class SchedulerGvaReadLease:
+    event_id: int
+    # Public key -> leased base GVA.
+    key_gva_map: dict[str, int]
+    # Estimated wall-clock lease expiry for diagnostics.
+    copy_deadline: float
+
+
 class AscendConnectorMetadata(KVConnectorMetadata):
     def __init__(
         self,
@@ -378,6 +432,7 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
 
     def add_request(self, req_meta: ReqMeta) -> None:

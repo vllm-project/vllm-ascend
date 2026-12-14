@@ -155,6 +155,19 @@ jobs:
       - name: Install vllm-project/vllm from source
         working-directory: ./vllm-empty
         run: |
+          # The container-level UV_EXTRA_INDEX_URL also carries the PyTorch index
+          # (https://download.pytorch.org/whl/cpu/), and uv looks every package up
+          # there, one HTTPS request per package; most of them are not on that index
+          # and end in a 403. That path drops packets for this pool, so the install
+          # stalls or fails (e.g.
+          # https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+          # The mirror is the same PEP 503 index (same packages, same wheel sha256),
+          # so the lookups stay identical and the wheels stay the same, they just no
+          # longer leave the country. Only the 310P branch takes it; every other pool
+          # keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
@@ -210,6 +223,9 @@ jobs:
               - 'cmake/**'
               - 'tests/ut/**'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests). Mirrors pr_test.yaml.
+              - '!tools/tests/**'
               - 'CMakeLists.txt'
               - '!**/*.md'
               - '!vllm_ascend/patch/__init__.py'
@@ -225,7 +241,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Match the cache producer's tracked csrc build inputs exactly.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1
@@ -255,7 +271,6 @@ jobs:
             vllm_ascend/*.so
             vllm_ascend/lib
             vllm_ascend/include
-            ${{ matrix.group.npu_type == 'a5' && 'vllm_ascend/third_party/deep_gemm' || '' }}
           key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.group.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
           # During the rollout, tolerate misses so CI can fall back to the
           # existing NPU build while CPU cache production proves stable.
@@ -291,36 +306,34 @@ jobs:
             libnuma1
           ldconfig
 
-      - name: Install DeepGEMM build dependencies (A5)
-        if: matrix.group.npu_type == 'a5'
-        run: bash tools/deepgemm/install_build_deps.sh
-
       - name: Install vllm-project/vllm-ascend with device
         if: ${{ matrix.group.npu_type != 'cpu' }}
         env:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: the container-level
+          # UV_EXTRA_INDEX_URL carries the PyTorch index, and uv looks every package
+          # up there (226 lookups for requirements-dev.txt, 129 for the editable
+          # install below) even though almost none of them are on it. Pointing that
+          # index at the domestic mirror keeps the same wheels and the same resolved
+          # set, and takes the lookups off the cross-border path.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
           uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0.post2'
-          package=.
-          if [[ "${{ matrix.group.npu_type }}" == a5 ]]; then
-            package='.[deepgemm]'
-          fi
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
             echo "csrc cache hit: skip kernel compilation"
-            COMPILE_CUSTOM_KERNELS=0 uv pip install -e "$package"
+            COMPILE_CUSTOM_KERNELS=0 uv pip install -e .
           else
             echo "csrc cache miss: compile kernels on the NPU runner"
-            if [[ "${{ matrix.group.npu_type }}" == a5 ]]; then
-              uv pip install -r tools/deepgemm/requirements-build.txt
-            fi
-            uv pip install -e "$package" --no-build-isolation
+            uv pip install -e . --no-build-isolation
           fi
 
       - name: Install FLA NPU for selected tests
@@ -329,8 +342,14 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: |
           set -euo pipefail
-          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
+          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
+
+      - name: Install FlashInfer Ascend for A2 and A3 selected tests
+        if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
+        env:
+          NPU_TYPE: ${{ matrix.group.npu_type }}
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0.dev0"
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -350,6 +369,33 @@ jobs:
             "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
             "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"
           cat "$RUNNER_TEMP/tilelang-a5/manifest.json"
+
+      - name: Install A5 deep-build wheels and JIT cache
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 10
+        run: |
+          set -eo pipefail
+          if [[ "$(uname -m)" != "aarch64" ]]; then
+            echo "Skipping deep-build on $(uname -m)"
+            exit 0
+          fi
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
+          python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
+            "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261203200000" \
+            "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261203200000" \
+            "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261203200000" \
+            "flash-mla-ascend===0.1.0+gbfba1fd.cann9.3.0.20261203200000" \
+            "tile-kernels===2.2.0+g370fc7f.cann9.3.0.20261203200000" \
+            "deep-jit-cache-a5===26.12.0+cann9.3.0.20261203200000.tl0115"
+          cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+            "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
+          {
+            echo "DG_JIT_CACHE_DIR=$RUNNER_TEMP/deep_gemm_jit:${cache_dir}/dg_jit"
+            echo "EP_JIT_CACHE_DIR=$RUNNER_TEMP/deep_ep_jit:${cache_dir}/ep_jit"
+            echo "TILELANG_CACHE_DIR=${cache_dir}/tilelang"
+          } >> "$GITHUB_ENV"
 
       - name: Build MemFabric AccOffload for sparse KV lifecycle test
         if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
@@ -405,7 +451,7 @@ jobs:
         run: |
           set -euo pipefail
           uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests
@@ -688,18 +734,6 @@ jobs:
             echo "=== task dir file count ==="
             find "${TASK_DIR}" -type f | wc -l
 
-            echo "=== building test_case_map.json ==="
-            if ! python3 -c "import regex" >/dev/null 2>&1; then
-              python3 -m pip install regex
-            fi
-            python3 .github/workflows/scripts/test_selector.py \
-              --build-map \
-              --coverage-dir "${TASK_DIR}" \
-              --source-dir "${COVERAGE_PKG_DIR}/covstub" \
-              --map-file test_case_map.json
-            test -s test_case_map.json
-            du -h test_case_map.json
-
             tar cf coverage.tar -C coverage vllm-ascend
             echo "Packed coverage/vllm-ascend into coverage.tar"
             du -h coverage.tar
@@ -712,6 +746,22 @@ jobs:
               echo "TASK_DATE=${TASK_DATE}"
               echo "TASK_NAME=${TASK_NAME}"
             } >> "${GITHUB_ENV}"
+
+        - name: Build test case map
+          uses: lb-actions/precision-test@v1.1.4
+          with:
+            operator-repo-root: ${{ github.workspace }}
+            repo: vllm_ascend
+            build-map: true
+            coverage-dir: coverage/vllm-ascend/${{ env.TASK_NAME }}
+            source-dir: coverage/vllm-ascend/covstub
+            map-file: test_case_map.json
+
+        - name: Check test case map
+          run: |
+            set -euo pipefail
+            test -s test_case_map.json
+            du -h test_case_map.json
 
         - name: Record current release coverage branch
           run: |
