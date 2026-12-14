@@ -225,6 +225,13 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
     </details>
 
+    For layerwise pooling, a large `--max-num-batched-tokens` can lengthen a
+    prefill step. If the Mooncake Store read lease expires before all KV block
+    reads finish, those reads can fail. Increase `--default_kv_lease_ttl` (in
+    milliseconds) on `mooncake_master` to cover the time from opening the read
+    session through the last layerwise read. Verify the setting under
+    representative load.
+
 #### Step 3: (Optional) Multi-Tenant Configuration
 
 1. To enable strict multi-tenant isolation, start with:

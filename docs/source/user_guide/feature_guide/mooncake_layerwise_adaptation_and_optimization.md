@@ -236,6 +236,9 @@ For roles, placement, tenancy, and other pool options, see
 
 - Start with the default prefetch distance of `2`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
+- For large prefill batches, see the
+  [Mooncake Store deployment guide](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
+  for read lease tuning.
 - Evaluate time to first token and throughput with representative prompt lengths
   and prefix hit rates. Benefits depend on how much transfer the attention
   computation can hide and on contention with HCCL or expert-parallel traffic.
