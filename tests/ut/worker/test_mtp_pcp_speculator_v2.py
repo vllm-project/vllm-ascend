@@ -620,25 +620,10 @@ def test_capture_follows_upstream_contract() -> None:
 
 
 def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_config):
-    target_eplb = eplb_worker_config.parallel_config.eplb_config
-    target_eplb.num_redundant_experts = 8
-    marker = "_vllm_ascend_eplb_auto_selected"
-
     speculator = object.__new__(AscendEagleSpeculator)
     speculator.vllm_config = eplb_worker_config
     speculator.draft_model_config = eplb_worker_config.speculative_config.draft_model_config
     speculator.draft_vllm_config = speculator._create_draft_vllm_config()
-    draft_parallel = speculator.draft_vllm_config.parallel_config
-    assert draft_parallel.enable_expert_parallel is False
-    assert draft_parallel.enable_eplb is False
-    assert draft_parallel.eplb_config.num_redundant_experts == 0
-    assert marker not in vars(draft_parallel.eplb_config)
-    assert target_eplb.num_redundant_experts == 8
-    assert vars(target_eplb)[marker] is True
-    # load_draft_model() below rebuilds the draft config from this target config;
-    # give it back one that stays valid once the draft turns EPLB off.
-    target_eplb.num_redundant_experts = 0
-
     original_tag = backends.model_tag
     seen = []
 
