@@ -32,7 +32,7 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.distributed.parallel_state import get_pp_group
+from vllm.distributed.parallel_state import get_ep_group, get_pp_group
 from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
@@ -62,7 +62,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -740,87 +740,6 @@ class NPUModelRunner(GPUModelRunner):
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 
-        self._configure_local_prefill_batch()
-
-    def _configure_local_prefill_batch(self) -> None:
-        """Agree on local batch metadata once for the whole DP group, including idle ranks."""
-        from vllm.distributed import get_dp_group
-
-        from vllm_ascend.ascend_config import is_deepgemm_mega_moe_requested
-
-        cfg = self.vllm_config
-        kv = cfg.kv_transfer_config
-        replay = getattr(self.model_state, "decoder_replay_state", None)
-        if replay is not None:
-            replay.local_batch_dp_only = False
-        # Only deployment-wide settings can gate participation in the vote.
-        if not (
-            cfg.parallel_config.data_parallel_size > 1
-            and cfg.parallel_config.enable_expert_parallel
-            and cfg.model_config.enforce_eager
-            and cfg.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            and is_deepseek_v41(cfg.model_config.hf_config)
-            and is_deepgemm_mega_moe_requested(cfg)
-            and (kv is None or (kv.is_kv_producer and not kv.is_kv_consumer))
-        ):
-            return
-
-        dp = get_dp_group()
-        try:
-            ready = replay is not None and self._prefill_mega_ready()
-        except (AttributeError, ImportError) as exc:
-            logger.warning("Local prefill batch metadata disabled on rank %d: %s", dp.rank_in_group, exc)
-            ready = False
-        vote = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
-        torch.distributed.all_reduce(vote, group=dp.cpu_group)
-        if replay is not None:
-            replay.local_batch_dp_only = vote.item() == dp.world_size
-
-    def _prefill_mega_ready(self) -> bool:
-        from vllm.distributed import get_ep_group
-
-        from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
-        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
-        from vllm_ascend.ops.fused_moe.moe_comm_method import DeepGemmFusedMC2CommImpl
-
-        cfg = self.vllm_config
-        p = cfg.parallel_config
-        fg = self.ascend_config.finegrained_tp_config
-        # Sharded Engram and other collectives can still require a common token width.
-        if not (
-            not getattr(getattr(cfg, "engram_config", None), "embedding_across_dp", False)
-            and p.tensor_parallel_size == p.pipeline_parallel_size == 1
-            and p.prefill_context_parallel_size == p.decode_context_parallel_size == 1
-            and not p.enable_fault_tolerance
-            and not p.use_ubatching
-            and self.ubatch_runner is None
-            and cfg.speculative_config is None
-            and cfg.lora_config is None
-            and self.ascend_config.get_mc2_comm_alg() != "hierarchy"
-            and not fg.requires_graph(cfg)
-            and fg.qkv_iproj_tensor_parallel_size == fg.embedding_tensor_parallel_size == 1
-            and not requires_lmhead_dp_sync(cfg)
-            and not should_skip_allreduce_across_dp_group(cfg)
-        ):
-            return False
-
-        # On this policy DeepGEMM is selected before any token threshold.
-        kind = MoECommType.FUSED_MC2
-        model = self.get_model()
-        model = getattr(model, "language_model", model)
-        experts = getattr(model, "moe_layers", ())
-        return (
-            get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
-            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
-            and select_moe_comm_method(cfg.scheduler_config.max_num_batched_tokens, cfg) == kind
-            and isinstance(getattr(model, "moe_comm_methods", {}).get(kind), DeepGemmFusedMC2CommImpl)
-            and len(experts) == getattr(model, "num_moe_layers", 0) > 0
-            and all(
-                isinstance(getattr(getattr(layer, "routed_experts", None), "_deepgemm_mega_moe", None), DeepGemmExperts)
-                for layer in experts
-            )
-        )
-
     def _fill_c8_mxfp_v_scale_caches(self) -> None:
         """Initialize C8 V scales and retain views for page reassignment."""
         self._c8_mxfp_v_scale_caches = []
@@ -1040,18 +959,32 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True
-        ) and not requires_lmhead_dp_sync(self.vllm_config)
+        cfg = self.vllm_config
         replay = getattr(self.model_state, "decoder_replay_state", None)
-        if not is_profile and getattr(replay, "local_batch_dp_only", False) is True:
-            skip_dp_metadata_sync = True
+        # Only the runner's batch metadata can be local. Keep replay lengths coordinated.
+        eager_megamoe = (
+            replay is not None
+            and not is_profile
+            and cfg.model_config.enforce_eager
+            and cfg.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+            and is_deepgemm_mega_moe_requested(cfg)
+            and cfg.parallel_config.enable_expert_parallel
+            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+            and not getattr(getattr(cfg, "engram_config", None), "embedding_across_dp", False)
+        )
+        if eager_megamoe:
+            can_skip = should_skip_allreduce_across_dp_group(cfg, includes_draft_vote=True, eager_megamoe_batch=True)
+        else:
+            can_skip = should_skip_allreduce_across_dp_group(cfg, includes_draft_vote=True)
+        skip_dp_metadata_sync = can_skip and not requires_lmhead_dp_sync(cfg)
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
+                if replay is not None:
+                    replay.local_batch_dp_only = eager_megamoe and skip_dp_metadata_sync
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -1064,6 +997,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if replay is not None:
+                    replay.local_batch_dp_only = False
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)

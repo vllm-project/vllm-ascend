@@ -1601,7 +1601,11 @@ def get_potential_max_tokens() -> int:
 
 
 def should_skip_allreduce_across_dp_group(
-    vllm_config: VllmConfig, is_draft_model: bool = False, *, includes_draft_vote: bool = False
+    vllm_config: VllmConfig,
+    is_draft_model: bool = False,
+    *,
+    includes_draft_vote: bool = False,
+    eager_megamoe_batch: bool = False,
 ) -> bool:
     """Decide whether to skip the all-reduce across the DP group.
 
@@ -1613,8 +1617,10 @@ def should_skip_allreduce_across_dp_group(
     subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
     MC2 capacity selection and decoder replay do not carry it.
 
-    Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
-    that act as KV consumers. We skip the DP all-reduce when either:
+    MoE ranks normally need to be KV consumers. Only MRv2 batch metadata
+    can opt into the eager MegaMoE exception via ``eager_megamoe_batch``.
+    MC2 capacity and replay callers retain the default policy.
+    We skip the DP all-reduce when either:
     - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
     - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
 
@@ -1659,9 +1665,8 @@ def should_skip_allreduce_across_dp_group(
     if not is_draft_model and ascend_config.finegrained_tp_config.requires_graph(vllm_config):
         return False
 
-    # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer:
+    if not is_kv_consumer and not eager_megamoe_batch:
         return False
 
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
