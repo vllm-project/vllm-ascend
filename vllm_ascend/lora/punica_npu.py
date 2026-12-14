@@ -10,6 +10,9 @@ from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_li
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
+# Limit the FP32 copy of per-token LoRA B weights in upstream torch_ops.
+_MAX_EXPAND_FP32_BYTES = 32 * 1024 * 1024
+
 
 # The platforms that are compatible with the PyTorch-native implementation can
 # inherit this class
@@ -652,8 +655,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
         if self._use_torch_ops:
-            # Upstream handles padding and computes in y.dtype. A weight-dtype delta can overflow.
-            self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
+            # Upstream computes in y.dtype, but gathers a full B matrix per token before casting.
+            # Chunk FP32 logits by row to bound that copy without rounding the delta to FP16.
+            row_bytes = width * r * y.element_size()
+            if y.dtype == torch.float32 and y.size(0) * row_bytes > _MAX_EXPAND_FP32_BYTES:
+                rows = max(1, _MAX_EXPAND_FP32_BYTES // row_bytes)
+                for start in range(0, y.size(0), rows):
+                    part = slice(start, start + rows)
+                    self.bgmv_expand(buffer[part], lora_b_stacked, y[part], indices[part], add_inputs=True)
+            else:
+                self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
         elif y.dtype != lora_b_stacked.dtype and not self._can_expand_into(y):
             # Keep a separate delta for layouts or devices without mixed-output support.
             delta = torch.zeros((y.size(0), width), dtype=lora_b_stacked.dtype, device=y.device)

@@ -432,19 +432,27 @@ def test_add_lora_logits_narrow_head(device_type, hidden, logits_dtype, native) 
         assert wrapper.bgmv_expand_slice.call_args.args[4:6] == (0, 3)
 
 
-def test_add_lora_logits_torch_ops_preserves_bf16_range() -> None:
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_add_lora_logits_torch_ops_preserves_output_range(dtype) -> None:
     wrapper = _single_slot_wrapper(AscendDeviceType.A3, max_lora_rank=128)
-    wrapper._sampler_indices = torch.tensor([0, -1])
-    x = torch.zeros(2, 256, dtype=torch.float16)
+    wrapper._sampler_indices = torch.tensor([0, -1, 0])
+    x = torch.zeros(3, 256, dtype=torch.float16)
     a = torch.zeros(1, 1, 128, 256, dtype=torch.float16)
     b = torch.zeros(1, 1, 128, 128, dtype=torch.float16)
-    x[:, 0] = 512
+    x[:, 0] = torch.tensor([512, 128, 256])
     a[0, 0, 0, 0] = 1
     b[0, 0, 0, 0] = 128
-    y = torch.ones(2, 136, dtype=torch.bfloat16)
+    y = torch.ones(3, 136, dtype=dtype)
     expected = y.clone()
-    expected[0, 0] = 65536  # 512 * 128 overflows an FP16 delta but fits in BF16.
-    wrapper.add_lora_logits(y, x, a, b, 1.0)
+    expected[0, 0] += 65536  # Overflows an FP16 delta but fits in BF16 and FP32.
+    expected[2, 0] += 32768
+    # Allow two FP32 rows per call and exercise a partial final chunk.
+    with (
+        patch("vllm_ascend.lora.punica_npu._MAX_EXPAND_FP32_BYTES", 2 * 128 * 128 * 4),
+        patch.object(wrapper, "bgmv_expand", wraps=wrapper.bgmv_expand) as expand,
+    ):
+        wrapper.add_lora_logits(y, x, a, b, 1.0)
+    assert [call.args[0].size(0) for call in expand.call_args_list] == ([2, 1] if dtype == torch.float32 else [3])
     torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 
