@@ -131,10 +131,9 @@ def minimax_m3_sparse_attn_union(
     Group boundaries restart for each request.
     """
     from cann_ops_nn import union_sparse_gen_launch
-    from cann_ops_transformer import generic_block_sparse_attention
 
     key, value = _split_main_kv_cache(kv_cache)
-    quantized = torch.float8_e4m3fn == key.dtype
+    is_fp8 = key.dtype == torch.float8_e4m3fn
     # Reduce directly to the operator's int32 counts, avoiding an int64 result Cast.
     counts = select_num_idx
     if counts is None:
@@ -165,15 +164,12 @@ def minimax_m3_sparse_attn_union(
         totalq_union_num=num_union_groups,
         max_logical_blocks=max_kv_blocks,
     )
-    # Union mask mode requires precision 0, including FP8; the native
-    # non-Union FP8 path's precision 1 is a different operator contract.
-    query = _to_fp8_e4m3(q) if quantized else q
+    query = _to_fp8_e4m3(q) if is_fp8 else q
     # Older extensions only provide the allocating CANN entry point.
-    write_union = getattr(torch.ops._C_ascend, "npu_gbsa_fp8_union_out", None)
+    gbsa_out = getattr(torch.ops._C_ascend, "npu_gbsa_fp8_union_out", None) if is_fp8 else None
     if (
-        write_union is not None
-        and quantized
-        and query.device.type == "npu"
+        gbsa_out is not None
+        and query.device.type in ("npu", "meta")
         and query.ndim == 3
         and query.shape[-1] == 128
         and key.shape[1:] == (128, 1, 128)
@@ -181,7 +177,7 @@ def minimax_m3_sparse_attn_union(
         and output.dtype == torch.bfloat16
         and output.is_contiguous()
     ):
-        write_union(
+        gbsa_out(
             query,
             key,
             value,
@@ -196,6 +192,11 @@ def minimax_m3_sparse_attn_union(
             out=output,
         )
         return
+
+    from cann_ops_transformer import generic_block_sparse_attention
+
+    # Union mask mode requires precision 0, including FP8; the native
+    # non-Union FP8 path's precision 1 is a different operator contract.
     result, _ = generic_block_sparse_attention(
         query,
         key,
@@ -216,7 +217,7 @@ def minimax_m3_sparse_attn_union(
         layout_kv="PA_BBND",
         layout_sparse_pattern=_UNION_LAYOUT,
         mask_mode=_UNION_MASK_MODE,
-        quant_mode=_FP8_STATIC_CAST_P if quantized else _NO_QUANT,
+        quant_mode=_FP8_STATIC_CAST_P if is_fp8 else _NO_QUANT,
         softmax_precision=0,
         win_left=-1,  # No sliding-window limit.
         win_right=-1,
