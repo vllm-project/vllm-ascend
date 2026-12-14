@@ -55,3 +55,40 @@ def test_mixed_projection_strided_beta_uses_fallback(case, monkeypatch):
     monkeypatch.setattr(verify, "_fallback_verify", fallback)
     assert verify.kda_recoverssm_verify(**values) is values["out"]
     fallback.assert_called_once()
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_verify_warmup_keys_are_shared_across_batches(case, monkeypatch, bounded):
+    owner, values = case
+    owner.bind(values["checkpoint_state"], {})
+    register = Mock()
+    monkeypatch.setattr(owner.kernel, "register_warmup", register)
+    owner.register_warmup(bounded)
+    keys = tuple(verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, bounded) for stride in (1, 4))
+    register.assert_called_once_with(keys)
+
+    # Exercise both index layouts at the minimum and maximum active batch.
+    launch = Mock()
+    executor = Mock(return_value=launch)
+    monkeypatch.setattr(owner.kernel, "executor", executor)
+    values["lower_bound"] = -5.0 if bounded else None
+    for batch, starts in [(1, [0, 4]), (3, [0, 4, 6, 7])]:
+        inputs = values.copy()
+        for name in ("q", "k", "v", "raw_g", "raw_beta", "out"):
+            inputs[name] = values[name][:, : starts[-1]]
+        inputs["query_start_loc"] = torch.tensor(starts, dtype=torch.int32)
+        for key in keys:
+            inputs["state_indices"] = torch.ones(batch, key.index_stride, dtype=torch.int32)[:, 0]
+            assert verify.kda_recoverssm_verify(**inputs) is inputs["out"]
+            executor.assert_called_once_with(key)
+            assert launch.call_args.args[8].shape[0] == batch
+            executor.reset_mock()
+
+
+@pytest.mark.parametrize("batch", [0, 4])
+def test_dynamic_batch_outside_capacity_skips_executor(case, monkeypatch, batch):
+    owner, values = case
+    values["state_indices"] = torch.ones(batch, dtype=torch.int32)
+    values["query_start_loc"] = torch.arange(batch + 1, dtype=torch.int32)
+    monkeypatch.setattr(verify.VerifyKernel, "executor", Mock(side_effect=AssertionError("Must not launch")))
+    assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None
