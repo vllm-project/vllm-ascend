@@ -45,19 +45,12 @@ def _fake_dist(monkeypatch, *, world_size: int, min_free_bytes: int | None = Non
     return all_reduce
 
 
-def test_budget_is_unchanged_when_headroom_is_available():
-    assert _warmup_token_budget(HEADROOM, HEADROOM, 1024) == 1024
-    assert _warmup_token_budget(HEADROOM * 2, HEADROOM, 1024) == 1024
-
-
-def test_budget_scales_with_free_memory():
-    # The value measured on the hung run: 2.31 GiB free out of a 16 GiB budget.
-    assert _warmup_token_budget(2_483_011_584, HEADROOM, 1024) == 147
-    assert _warmup_token_budget(2_538_110_976, HEADROOM, 1024) == 151
-
-
-def test_budget_never_drops_to_zero():
-    assert _warmup_token_budget(0, HEADROOM, 1024) == 1
+@pytest.mark.parametrize(
+    "free_bytes,expected_tokens",
+    [(HEADROOM, 1024), (HEADROOM * 2, 1024), (2_483_011_584, 147), (2_538_110_976, 151), (0, 1)],
+)
+def test_warmup_token_budget(free_bytes, expected_tokens):
+    assert _warmup_token_budget(free_bytes, HEADROOM, 1024) == expected_tokens
 
 
 def test_min_free_bytes_without_distributed():
@@ -81,16 +74,11 @@ def test_min_free_bytes_single_rank_skips_the_collective(monkeypatch):
     all_reduce.assert_not_called()
 
 
-def test_min_free_bytes_reduces_across_ranks(monkeypatch):
-    all_reduce = _fake_dist(monkeypatch, world_size=4, min_free_bytes=2_483_011_584)
-    assert _min_free_bytes_across_ranks(2_538_110_976) == 2_483_011_584
-    all_reduce.assert_called_once()
-
-
 def test_all_ranks_derive_the_same_budget(monkeypatch):
     """Two ranks with the free-memory values from the bug report agree after reduction."""
     readings = [2_483_011_584, 2_538_110_976, 2_537_418_752, 2_537_795_584]
-    _fake_dist(monkeypatch, world_size=len(readings), min_free_bytes=min(readings))
+    all_reduce = _fake_dist(monkeypatch, world_size=len(readings), min_free_bytes=min(readings))
 
     budgets = {_warmup_token_budget(_min_free_bytes_across_ranks(read), HEADROOM, 1024) for read in readings}
+    assert all_reduce.call_count == len(readings)
     assert budgets == {147}
