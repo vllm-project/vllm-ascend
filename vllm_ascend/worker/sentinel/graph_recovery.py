@@ -45,7 +45,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         raise RuntimeError("Retry graph recovery requires a V2 graph manager")
     descriptors = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
     draft_plans = [
-        (gm, [desc for descs in gm._capture_descs.values() for desc in descs])
+        (gm, [desc for descs in gm._capture_descs.values() for desc in descs], gm._graphs_captured)
         for gm in _iter_speculator_graph_managers(runner)
     ]
     # _dummy_run cannot reproduce arbitrary descriptor shapes, LoRA counts
@@ -64,7 +64,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         manager = AclGraphSleepWakeupManager(runner.vllm_config, lambda: runner)
         # sleep() alone does not release breakable PIECEWISE graphs.
         graph_manager.release_graphs()
-        for spec_gm, _ in draft_plans:
+        for spec_gm, _, _ in draft_plans:
             spec_gm.release_graphs()
         manager.sleep()
         _rebuild_mc2_after_recovery(worker, request_id)
@@ -73,7 +73,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         graph_manager.hidden_states = None
         graph_manager.aux_hidden_states = []
         graph_manager.intermediate_tensors = None
-        for spec_gm, _ in draft_plans:
+        for spec_gm, _, _ in draft_plans:
             if hasattr(spec_gm, "hidden_states"):
                 spec_gm.hidden_states = None
             if hasattr(spec_gm, "aux_hidden_states"):
@@ -89,7 +89,9 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
             full_descriptors = {desc for desc in descriptors if desc.cg_mode == CUDAGraphMode.FULL}
             if not full_descriptors.issubset(graph_manager.graphs):
                 raise RuntimeError("Retry recovery is missing recaptured V2 FULL graphs")
-            for spec_gm, plan in draft_plans:
+            for spec_gm, plan, was_captured in draft_plans:
+                if not was_captured:
+                    continue
                 rebuilt = [desc for descs in spec_gm._capture_descs.values() for desc in descs]
                 if rebuilt != plan or (plan and not spec_gm._graphs_captured):
                     raise RuntimeError("Retry recovery did not rebuild the original draft capture plan")

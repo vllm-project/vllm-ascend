@@ -379,7 +379,7 @@ def test_encoder_recovery_rejected_before_teardown(recovery, mode):
     assert events == []
 
 
-@pytest.mark.parametrize("failure", [None, "missing_graph", "changed_plan", "not_captured"])
+@pytest.mark.parametrize("failure", [None, "missing_graph", "changed_plan", "not_captured", "never_captured"])
 def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure):
     ns, worker, events = recovery
     runner = worker.model_runner
@@ -388,7 +388,7 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
     desc = DESC(MODES.FULL, 4, 1, 0, 2)
     draft_gm = NS(
         _capture_descs={MODES.FULL: [desc]},
-        _graphs_captured=False,
+        _graphs_captured=failure != "never_captured",
         graphs={},
         pool=old_pool,
         hidden_states=object(),
@@ -401,8 +401,8 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
 
     def capture():
         target_capture()
-        draft_gm._graphs_captured = failure != "not_captured"
-        draft_gm.graphs = {} if failure == "missing_graph" else {desc: object()}
+        draft_gm._graphs_captured = failure not in ("not_captured", "never_captured")
+        draft_gm.graphs = {} if failure in ("missing_graph", "never_captured") else {desc: object()}
         if failure == "changed_plan":
             draft_gm._capture_descs = {}
 
@@ -427,7 +427,7 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
     )
     ns["_renew_graph_pool"] = pool_ns["_renew_graph_pool"]
 
-    if failure:
+    if failure and failure != "never_captured":
         with pytest.raises(RuntimeError, match="draft"):
             ns["recover_acl_graphs"](worker, "round")
         assert runner.cudagraph_manager._graphs_captured
