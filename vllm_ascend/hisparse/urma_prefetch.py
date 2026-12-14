@@ -123,6 +123,11 @@ def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace | None:
     return UrmaPrefetchWorkspace(pool, topk, bank)
 
 
+def has_active_resources() -> bool:
+    """Return whether any rank-local URMA prefetch workspace is active."""
+    return bool(_urma_resources)
+
+
 def shutdown():
     """Drain graph work before KV transfer releases the Host pools."""
     for res in list(_urma_resources):

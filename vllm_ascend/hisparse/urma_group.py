@@ -35,14 +35,14 @@ def is_urma_prefetch_available() -> bool:
 
 def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
     """Profile only groups that can use rank-local URMA during FULL decode."""
-    from .host_pool import uses_memfabric_pd
+    from .host_pool import is_memfabric_pd_deployment
 
     mode = vllm_config.compilation_config.cudagraph_mode
     if (
         vllm_config.model_config.enforce_eager
         or mode is None
         or not mode.has_full_cudagraphs()
-        or uses_memfabric_pd(vllm_config.kv_transfer_config)
+        or is_memfabric_pd_deployment(vllm_config.kv_transfer_config)
         or not is_urma_prefetch_available()
     ):
         return
