@@ -11,12 +11,25 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from tests.ut.kvpp_utils import (
+    layer_name,
+    make_dspark_kvpp_case,
+    make_kvpp_config,
+    make_kvpp_specs,
+    make_layer_cache_configs,
+)
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
+from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_plan
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -2009,63 +2022,80 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
 
 class TestKVPPWorkerBudget(TestBase):
-    def test_complete_spec_and_logical_planner_budget(self):
-        from tests.ut.kvpp_utils import layer_name, make_kvpp_config, make_kvpp_specs
-        from vllm_ascend.worker import worker as worker_module
-
-        specs = make_kvpp_specs()
+    def get_specs(self, config, specs, drafts, pcp_rank, tp_rank):
+        # NPUWorker construction registers device operators. Start at its CPU
+        # cache declaration boundary with the declarations a loaded runner returns.
         worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-        worker.vllm_config = make_kvpp_config()
+        worker.vllm_config = config
         worker.model_runner = SimpleNamespace(
             get_kv_cache_spec=lambda: specs,
-            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs),
-            speculator=SimpleNamespace(draft_attn_layer_names={layer_name(17)}),
+            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs, drafts),
+            speculator=SimpleNamespace(draft_attn_layer_names=set(drafts)),
         )
         worker._kvpp_cache_allocation_plan = None
-        ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
         with (
-            patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=1)),
+            patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=tp_rank)),
+            patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=pcp_rank)),
             patch.object(worker_module, "get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-            patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)),
-            patch.object(worker_module, "get_ascend_config", return_value=ascend_config),
-        ):
-            self.assertEqual(worker.get_kv_cache_spec(), specs)
-        plan = worker._kvpp_cache_allocation_plan
-        assert plan is not None
-        self.assertEqual(plan.logical_cache_spec, specs)
-        for available, expected in ((1175, 952), (1176, 1428)):
-            with self.subTest(available=available):
-                self.assertEqual(worker._apply_kvpp_memory_budget(available), expected)
-                self.assertEqual(worker.available_kv_cache_memory_bytes, available)
-        worker._kvpp_cache_allocation_plan = None
-        self.assertEqual(worker._apply_kvpp_memory_budget(1176), 1176)
-        self.assertEqual(worker.available_kv_cache_memory_bytes, 1176)
-
-    def test_allocation_plan_uses_pcp_tp_kvpp_rank(self):
-        from tests.ut.kvpp_utils import layer_name, make_kvpp_config, make_kvpp_specs
-        from vllm_ascend.worker import worker as worker_module
-
-        specs = make_kvpp_specs()
-        worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-        worker.vllm_config = make_kvpp_config(tp=2, pcp=2)
-        worker.model_runner = SimpleNamespace(
-            get_kv_cache_spec=lambda: specs,
-            get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs),
-            speculator=SimpleNamespace(draft_attn_layer_names={layer_name(17)}),
-        )
-        worker._kvpp_cache_allocation_plan = None
-        ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
-        allocation_plan = MagicMock()
-        with (
-            patch.object(worker_module, "get_tp_group", return_value=SimpleNamespace(rank_in_group=0)),
-            patch.object(worker_module, "get_pp_group", return_value=SimpleNamespace(is_last_rank=True)),
-            patch.object(worker_module, "get_pcp_group", return_value=SimpleNamespace(rank_in_group=1)),
-            patch.object(worker_module, "get_ascend_config", return_value=ascend_config),
             patch.object(
-                worker_module, "create_kvpp_cache_allocation_plan", return_value=allocation_plan
-            ) as create_plan,
+                worker_module,
+                "get_ascend_config",
+                return_value=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
+            ),
         ):
-            self.assertEqual(worker.get_kv_cache_spec(), specs)
+            return worker, worker.get_kv_cache_spec()
 
-        create_plan.assert_called_once_with(worker.vllm_config, specs, 2)
-        self.assertIs(worker._kvpp_cache_allocation_plan, allocation_plan)
+    def test_worker_converts_physical_budget_for_its_pcp_tp_owner(self):
+        # Logical bytes include every layer. Physical bytes include two scratch
+        # buffers, the MTP cache and only the target layers assigned to this rank.
+        for tp, pcp, pcp_rank, tp_rank, cost in ((3, 1, 0, 1, 392), (2, 2, 1, 0, 360), (2, 2, 1, 1, 328)):
+            with self.subTest(tp=tp, pcp=pcp, pcp_rank=pcp_rank, tp_rank=tp_rank):
+                specs = make_kvpp_specs()
+                worker, returned = self.get_specs(make_kvpp_config(tp, pcp), specs, [layer_name(17)], pcp_rank, tp_rank)
+                self.assertEqual(returned, specs)
+                self.assertEqual(worker._kvpp_cache_allocation_plan.logical_cache_spec, specs)
+                for available, expected in ((cost * 3 - 1, 952), (cost * 3, 1428)):
+                    self.assertEqual(worker._apply_kvpp_memory_budget(available), expected)
+                    self.assertEqual(worker.available_kv_cache_memory_bytes, available)
+
+    def test_dspark_windowed_drafts_use_full_layout_only_for_kvpp(self):
+        for rank in range(3):
+            for block_size in (1, 2):
+                for enabled in (False, True):
+                    with self.subTest(rank=rank, block_size=block_size, enabled=enabled):
+                        config, specs, drafts = make_dspark_kvpp_case()
+                        full = create_kvpp_cache_allocation_plan(config, specs, rank)
+                        config.additional_config["enable_kvpp"] = enabled
+                        for name in drafts:
+                            specs[name] = SlidingWindowSpec(
+                                block_size=block_size,
+                                num_kv_heads=2,
+                                head_size=8,
+                                dtype=torch.float16,
+                                sliding_window=4,
+                            )
+                        worker, returned = self.get_specs(config, specs, drafts, 0, rank)
+                        for name in drafts:
+                            self.assertIsInstance(specs[name], SlidingWindowSpec)
+                            self.assertEqual((specs[name].block_size, specs[name].sliding_window), (block_size, 4))
+                        plan = worker._kvpp_cache_allocation_plan
+                        if not enabled:
+                            self.assertIsNone(plan)
+                            self.assertEqual(returned.keys(), specs.keys())
+                            for name, spec in specs.items():
+                                self.assertIs(returned[name], spec)
+                            self.assertEqual(worker._apply_kvpp_memory_budget(1176), 1176)
+                            self.assertEqual(worker.available_kv_cache_memory_bytes, 1176)
+                            continue
+                        self.assertIsNot(returned, specs)
+                        self.assertEqual(plan.logical_cache_spec, returned)
+                        self.assertEqual(plan.layer_owner_ranks, full.layer_owner_ranks)
+                        self.assertEqual(plan.tensor_sizes, full.tensor_sizes)
+                        self.assertEqual(plan.get_num_blocks(8192), full.get_num_blocks(8192))
+                        for name, spec in returned.items():
+                            if name in drafts:
+                                self.assertIsInstance(spec, FullAttentionSpec)
+                                self.assertEqual(spec.block_size, 2)
+                                self.assertNotIn(name, plan.layer_owner_ranks)
+                            else:
+                                self.assertIs(spec, specs[name])
