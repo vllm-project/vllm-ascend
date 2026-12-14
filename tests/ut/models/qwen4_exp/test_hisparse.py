@@ -228,3 +228,52 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
 
     store.assert_not_called()
     cache.swap_in.assert_called_once()
+
+
+def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.token_topk, indexer.compress_ratio = 1024, 4
+    assert indexer.output_width == 259
+    cache = Mock()
+    cache.write_target.return_value = torch.empty(1, 128, 16), torch.empty(0, dtype=torch.int64), 0
+
+    class Builder:
+        def __init__(self, scratch, rows):
+            self.group = Mock(logical_topk_indices=scratch)
+            self.group.cache.return_value = cache
+
+        def register_layer(self, *args, **kwargs):
+            return self.group, None
+
+    monkeypatch.setattr(hisparse, "SparseMLAIndexGroupBuilder", Builder)
+    monkeypatch.setattr(hisparse, "get_sparse_mla_index_group_max_rows", lambda _: 1)
+    layer = SimpleNamespace(
+        indexer=indexer,
+        topk_indices_buffer=torch.empty(1, 259, dtype=torch.int32),
+        kv_cache_torch_dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        num_kv_heads=1,
+        head_dim=8,
+    )
+    hisparse.init_qsa_hisparse(layer, object())
+    assert layer.index_group.logical_topk_indices.shape == (1, 1027)
+    selection = torch.cat((torch.arange(256), torch.tensor([1024, 1025, -1]))).to(torch.int32)[None]
+    cache.swap_in.return_value = torch.zeros(1, 1027, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=1,
+        num_decode_tokens=1,
+        slot_mapping=torch.tensor([0]),
+        block_size=128,
+        req_id_per_token=torch.tensor([0]),
+        query_start_loc=torch.tensor([0, 1]),
+    )
+    monkeypatch.setattr(hisparse, "_attend_resolved_rows", Mock())
+    query = torch.zeros(1, 1, 8)
+    hisparse.run_qsa_hisparse(layer, metadata, None, selection, query, query, query, torch.empty_like(query))
+    logical = cache.swap_in.call_args.kwargs["logical_topk_indices"]
+    torch.testing.assert_close(logical[0, :1026], torch.arange(1026, dtype=torch.int32))
+    assert logical[0, -1] == -1

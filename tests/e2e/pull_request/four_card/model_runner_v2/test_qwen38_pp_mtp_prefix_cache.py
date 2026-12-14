@@ -57,6 +57,7 @@ def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
     from vllm.utils.network_utils import get_open_port
 
     return MemcacheKVPoolConfig(
+        standalone_dram_size="40GB",  # TP2 x PP2 x 10GB
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config={

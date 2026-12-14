@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
-from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
@@ -1241,6 +1241,108 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertEqual(tracker.token_ids, list(range(48)))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_new_request_propagates_session_id_to_tracker(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            prompt_token_ids=list(range(32)),
+            all_token_ids=list(range(32)),
+            block_hashes=[b"h0", b"h1"],
+        )
+        scheduler._unfinished_requests["turn-2"] = (request, [[0, 1]])
+        # scheduled_new_reqs carries NewRequestData, which has no session_id.
+        new_request = NewRequestData(
+            req_id="turn-2",
+            prompt_token_ids=list(range(32)),
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=([0, 1],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=None,
+        )
+        output = MagicMock(num_scheduled_tokens={"turn-2": 32})
+
+        scheduler._process_new_request(new_request, output, force_skip_save=False)
+
+        self.assertEqual(scheduler._request_trackers["turn-2"].session_id, "conversation-A")
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_async_load_propagates_session_id_to_tracker(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            prompt_token_ids=list(range(32)),
+            block_hashes=[b"h0", b"h1"],
+        )
+        scheduler.load_specs["turn-2"] = LoadSpec(0, 16, can_load=True)
+
+        req_meta = scheduler._process_async_load_request("turn-2", request, [[0, 1]])
+
+        self.assertEqual(req_meta.session_id, "conversation-A")
+        self.assertEqual(scheduler._request_trackers["turn-2"].session_id, "conversation-A")
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_boundary_state_offload_keeps_session_affinity(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler.can_put = True
+        scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids={1})
+        request = MagicMock(request_id="turn-2", session_id="conversation-A", block_hashes=[b"h0"])
+        scheduler._unfinished_requests["turn-2"] = (request, [[1]])
+        scheduler._request_trackers["turn-2"] = RequestTracker(
+            req_id="turn-2",
+            token_len=16,
+            allocated_block_ids_by_group=[[1]],
+            prefill_end_tokens=32,
+        )
+        meta = AscendConnectorMetadata(preempted_req_ids=set())
+
+        scheduler._handle_boundary_state_offloads({"turn-2": [(1, 1, 16)]}, meta)
+
+        self.assertEqual([req.session_id for req in meta.requests], ["conversation-A"])
+
+    def test_finished_partial_tail_keeps_session_affinity(self):
+        scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+        scheduler.can_put = True
+        scheduler.grouped_block_size = [16, 16]
+        scheduler.cacheable_group_ids = []
+        scheduler.cache_coordinator = SimpleNamespace(
+            mamba_group_ids={1},
+            eagle_proof_margin_by_group={},
+            lcm_block_size=16,
+            num_hash_lookahead_tokens=0,
+            hash_block_size=16,
+            use_eagle=False,
+        )
+        scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(expected_worker_count=1)
+        scheduler._block_pool = SimpleNamespace(blocks=[MagicMock() for _ in range(4)], touch=MagicMock())
+        scheduler._finished_partial_tail_metas = {}
+        scheduler._request_trackers = {}
+        scheduler._request_trackers["turn-2"] = RequestTracker(
+            req_id="turn-2",
+            token_len=32,
+            allocated_block_ids_by_group=[[1], [2]],
+            prefill_end_tokens=32,
+        )
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            num_prompt_tokens=32,
+            num_computed_tokens=32,
+            block_hashes=[b"h0", b"h1"],
+        )
+
+        scheduler.register_finished_partial_tail(request, ([1], [2]), [(1, 2, 16)])
+
+        self.assertEqual(scheduler._finished_partial_tail_metas["turn-2"].session_id, "conversation-A")
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_consumer_decode_boundary_backfills_missing_prefix(self, mock_client_cls):
         config = self._make_config(
             kv_role="kv_consumer",
@@ -2232,47 +2334,36 @@ class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):
         delay, extra = scheduler.request_finished_all_groups(request, ([1, 2],))
         self.assertFalse(delay)
 
-    def test_no_tracker(self):
-        scheduler = self._make_scheduler()
-        request = MagicMock()
-        request.request_id = "r_nonexist"
-        delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
-        self.assertFalse(delay)
-
-    def test_tracker_not_saved(self):
-        scheduler = self._make_scheduler()
+    def test_tracker_branches_do_not_delay(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
 
-        for request_id, add_tracker in [("missing", False), ("r1", True)]:
-            with self.subTest(request_id=request_id):
+        cases: tuple[tuple[str, RequestTracker | None, list[int]], ...] = (
+            # (description, tracker, blocks)
+            ("missing tracker", None, [1, 2]),
+            (
+                "tracker without saved tokens",
+                RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=0),
+                [1, 2],
+            ),
+            (
+                "saved tokens free immediately",
+                RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32),
+                [1, 2],
+            ),
+            (
+                "saved tokens with empty blocks",
+                RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32),
+                [],
+            ),
+        )
+        for desc, tracker, blocks in cases:
+            with self.subTest(case=desc):
                 scheduler = self._make_scheduler()
-                if add_tracker:
-                    scheduler._request_trackers["r1"] = RequestTracker(
-                        "r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=0
-                    )
-                request = MagicMock(request_id=request_id)
-                delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
+                if tracker is not None:
+                    scheduler._request_trackers["r1"] = tracker
+                request = MagicMock(request_id="r1" if tracker is not None else "r_nonexist")
+                delay, _ = scheduler.request_finished_all_groups(request, (blocks,))
                 self.assertFalse(delay)
-
-    def test_free_immediately_with_blocks(self):
-        scheduler = self._make_scheduler()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
-
-        scheduler._request_trackers["r1"] = RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32)
-        request = MagicMock()
-        request.request_id = "r1"
-        delay, _ = scheduler.request_finished_all_groups(request, ([1, 2],))
-        self.assertFalse(delay)
-
-    def test_no_delay_empty_blocks(self):
-        scheduler = self._make_scheduler()
-        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import RequestTracker
-
-        scheduler._request_trackers["r1"] = RequestTracker("r1", 32, allocated_block_ids=[0, 1], num_saved_tokens=32)
-        request = MagicMock()
-        request.request_id = "r1"
-        delay, _ = scheduler.request_finished_all_groups(request, ([],))
-        self.assertFalse(delay)
 
 
 class TestKVPoolSchedulerMambaGroups(unittest.TestCase):
@@ -3082,3 +3173,21 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     assert load_spec.vllm_cached_tokens == aligned_local_tokens
     assert load_spec.kvpool_cached_tokens == pool_hit_tokens
     assert load_spec.can_load
+
+
+@pytest.mark.parametrize(("use_layerwise", "expected_can_save"), [(True, True), (False, False)])
+def test_partial_hit_save_policy_for_layerwise_vs_async_bulk(use_layerwise, expected_can_save):
+    config = make_config(extra_config={"backend": "mooncake"})
+    scheduler = create_kv_pool_scheduler(
+        config, use_layerwise=use_layerwise, kv_cache_config=make_resolved_cache_config(config)
+    )
+    tracker = RequestTracker(req_id="partial-hit", token_len=64, allocated_block_ids=[[1, 2, 3, 4]], num_saved_tokens=0)
+    request = SimpleNamespace(block_hashes=[b"h0", b"h1", b"h2", b"h3"], all_token_ids=list(range(64)))
+    load_spec = LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=True, kvpool_store_skip_tokens=16)
+
+    meta = scheduler._build_req_meta(tracker, request, load_spec, list(range(64)), skip_save=False)
+    assert meta is not None
+    assert meta.can_save is expected_can_save
+    if expected_can_save:
+        assert (meta.save_start_token, meta.save_end_token) == (0, 64)
+        assert load_spec.clamp_save_start(0, 16) == 1
