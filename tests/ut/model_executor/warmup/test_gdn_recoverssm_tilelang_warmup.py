@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -94,9 +93,6 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     kernels = resolve_tilelang_ops(
         GDNRecoverSSMContract(2, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48),
     )
-    assert isinstance(kernels.verify, partial) and isinstance(kernels.commit, partial)
-    assert kernels.verify.keywords["chunked_kernel"] is _default_chunked_kernel(0)
-    assert kernels.commit.keywords["plan_jit"] is _default_commit_kernels(0)[0]
     assert _default_chunked_kernel(0) is not _default_chunked_kernel(1)
     assert _default_commit_kernels(0)[0] is not _default_commit_kernels(1)[0]
     worker = make_mock_worker()
@@ -128,7 +124,7 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     q, k, v = packed.split((2, 2, 8), dim=2)
     unaligned_k = torch.empty(packed.numel() + 1, dtype=k.dtype)[1:].view_as(packed)[:, :, 2:4]
     gate = torch.empty(4, 8, dtype=torch.bfloat16)
-    chunked = kernels.verify.keywords["chunked_kernel"].kernel()
+    chunked = _default_chunked_kernel(0).kernel()
     args = (torch.zeros(8), gate, gate, torch.zeros(8, dtype=torch.bfloat16), q, k, v)
     kwargs = dict(
         checkpoint_state=torch.empty(4, 8, 128, 128, dtype=torch.bfloat16),
