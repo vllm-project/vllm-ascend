@@ -78,9 +78,26 @@ covers the reference template, index and page migration. Use the same
 functional categories for browsing code and documentation, and keep an
 alphabetical lookup by callable name. Both views can link to the same page.
 
-For now, use `vllm_ascend/ops/triton/docs/<operator>.md` and update the
-package inventory when a wrapper moves. Keep the interface, constraints,
-examples and test instructions in the operator page. Link to that page
-from the inventory instead of copying its contents. Whether categories
-also become URL segments remains open in the child RFC. If paths change,
-update incoming links and preserve a route from the old location.
+### Migrate a reference page
+
+1. Identify the callable, its implementation and a production caller or
+   override binding. For example, the [suffix ingestion wrapper](../operator_reference/triton/launch_suffix_ingest.md)
+   writes the index used by [draft finalization](../operator_reference/triton/launch_suffix_finalize.md).
+   The internal lookup helper has no independent reference entry.
+2. Check that the page describes the current inputs, returned values,
+   modified buffers and constraints. Preserve source attribution, tests,
+   hardware limits and historical results. Split shared descriptions only
+   after identifying which contract owns each section.
+3. Put the page in `docs/source/developer_guide/operator_reference/triton/`.
+   Use the lowercase callable name for the filename and retain the original
+   spelling in the heading. Include the class for a method, as in
+   [GDNGraphStateUpdater.apply](../operator_reference/triton/gdngraphstateupdater.apply.md).
+   Use a short, unambiguous name for a registered operation or a qualified
+   symbol with an existing reference URL. Keep the full name in the index.
+4. Add the callable to the [alphabetical index](../operator_reference/triton/index.md)
+   and its functional group in `mkdocs.yml`. The directory stays flat so that
+   a change in grouping preserves the URL. Update the package inventory,
+   fix incoming links and leave a link at the former location.
+5. Check both documentation builds. Search for the callable, follow the
+   links to its source and caller, and check links from related operators.
+   Keep unresolved entries in the package until their ownership is clear.

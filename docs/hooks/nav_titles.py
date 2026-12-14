@@ -16,6 +16,7 @@ import os
 # ``TITLES`` is a path-keyed lookup: entry order is not significant and does
 # not mirror the nav order in ``mkdocs.yml``.
 TITLES = {
+    "developer_guide/operator_reference/triton/index.md": {"en": "Triton Operators", "zh": "Triton 算子"},
     "community/contributors.md": {"en": "Contributors", "zh": "贡献者"},
     "community/governance.md": {"en": "Governance", "zh": "治理"},
     "community/index.md": {"en": "Overview", "zh": "概览"},

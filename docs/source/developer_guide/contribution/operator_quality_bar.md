@@ -52,7 +52,7 @@ An operator contribution meets quality requirements in four areas:
 - [ ] Source files and a public Python wrapper under the backend package,
       `vllm_ascend/ops/triton/` or `vllm_ascend/ops/tilelang/`.
 - [ ] Markdown operator document named after the operator, filled in per the
-      backend template (`vllm_ascend/ops/triton/docs/triton_description_specification.md`
+      backend template ([Triton template](triton_operator_template.md)
       or `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`);
       exact paths and placement rules on the backend pages.
 - [ ] Test files: single-card operator tests and, when applicable, CPU unit

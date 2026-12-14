@@ -12,15 +12,10 @@ requirements, including everything the PR description must state — is in the
 - [ ] PR description, stating everything required by
     [What your PR must include](operator_quality_bar.md#what-your-pr-must-include).
 - [ ] Source files under `vllm_ascend/ops/triton/`.
-- [ ] Markdown operator document: `vllm_ascend/ops/triton/docs/<operator>.md`,
-    filled in following the template in
-    `vllm_ascend/ops/triton/docs/triton_description_specification.md`. The
-    template defines document content only; where operators and documents
-    are placed, and how they are named, is defined in the layout and
-    inventory in `vllm_ascend/ops/triton/README.md`. Documents in that
-    directory are outside the site's `docs_dir` (`mkdocs.yml` builds
-    `docs/source` only), so they are read on GitHub, not on the
-    documentation site.
+- [ ] Add or update the callable in the [Triton reference](../operator_reference/triton/index.md).
+    Follow the [operator template](triton_operator_template.md) and the
+    [migration criteria](triton_organization.md#migrate-a-reference-page).
+    Check the package inventory for an existing description before adding a page.
 - [ ] Test files: `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`;
     warmup unit tests, when applicable: `tests/ut/model_executor/warmup/`.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md)
