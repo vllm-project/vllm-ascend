@@ -33,6 +33,7 @@ class AscendCopyScheduler(AsyncScheduler):
     def schedule(self, *args, **kwargs):
         manager = self.kv_cache_manager
         self._give_decode_turn = False
+        self._ready_decodes = 0
         if (
             self.connector is None
             and self.num_spec_tokens > 0
@@ -46,6 +47,14 @@ class AscendCopyScheduler(AsyncScheduler):
             finishing = 0
             for r in self.running:
                 if r.num_computed_tokens < r.num_prompt_tokens:
+                    continue
+                # Exclude async requests that Core will skip as already finished.
+                if (
+                    r.num_output_placeholders > 0
+                    and r.num_computed_tokens + 2 - r.num_output_placeholders >= r.num_prompt_tokens + r.max_tokens
+                ):
+                    continue
+                if r.next_decode_eligible_step > self.current_step + 1:
                     continue
                 remaining = r.max_tokens - r.num_output_tokens
                 if remaining > 0:
@@ -84,6 +93,14 @@ class AscendCopyScheduler(AsyncScheduler):
     ):
         if (
             self._give_decode_turn
+            and not num_new_local_computed_tokens
+            and request.num_computed_tokens >= request.num_prompt_tokens
+            and 0 < num_new_tokens <= self.num_spec_tokens + 1
+        ):
+            self._ready_decodes += 1
+        if (
+            self._give_decode_turn
+            and self._ready_decodes
             and not request.num_computed_tokens
             and num_new_local_computed_tokens
             and not num_external_computed_tokens
