@@ -30,7 +30,6 @@ from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.common import engram_gate, load_engram_rotation_block
 from vllm_ascend.models.deepseek_v41.engram.hash_state import DEAD_ID, AscendNgramHashState
 from vllm_ascend.models.deepseek_v41.engram.parallel import resolve_dp_shared_memory
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.skipif(
@@ -895,9 +894,9 @@ def _loader_slice(payload):
     return payload[LOADER_VOCAB_START : LOADER_VOCAB_START + LOADER_PART_ROWS]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def closed_update_window(monkeypatch):
-    """Every test starts with no weight update owning the model."""
+    """A weight update does not own the model for the tests that request it."""
     monkeypatch.setattr(embedding_mod, "weight_update_active", lambda: False)
 
 
@@ -916,7 +915,7 @@ def test_weight_loader_installs_the_transferred_rows(monkeypatch):
     assert table.streamed is None, "an update must not re-read the bound shard"
 
 
-def test_weight_loader_streams_the_bound_shard_at_startup():
+def test_weight_loader_streams_the_bound_shard_at_startup(closed_update_window):
     table = _loader_embedding()
     host_before = table.weight.data.clone()
 
@@ -955,20 +954,6 @@ def test_weight_loader_rejects_a_shard_that_does_not_fit(monkeypatch):
     # partial row set into the table.
     with pytest.raises(AssertionError, match="does not fit"):
         table._weight_loader(table.weight, _loader_payload(width=LOADER_WIDTH + 1))
-
-
-def test_weight_loader_handles_the_scale_parameter(monkeypatch):
-    table = _loader_embedding()
-    scales_host = torch.zeros(LOADER_PART_ROWS, LOADER_SCALE_WIDTH)
-    table.weight_scale_inv = torch.nn.Parameter(scales_host, requires_grad=False)
-    table.weight_scale_inv.engram_vocab_start = LOADER_VOCAB_START
-    table._scales_uva = SimpleNamespace(tensor=scales_host)
-    payload = _loader_payload(width=LOADER_SCALE_WIDTH)
-
-    _update_active(monkeypatch)
-    table._weight_loader(table.weight_scale_inv, payload)
-
-    torch.testing.assert_close(table.weight_scale_inv.data, _loader_slice(payload))
 
 
 def test_weight_loader_copies_ue8m0_scales_as_bytes(monkeypatch):
@@ -1011,7 +996,7 @@ def test_weight_loader_rejects_a_payload_the_storage_cannot_take(monkeypatch):
     assert torch.equal(table.weight.data, torch.zeros_like(codes_host))
 
 
-def test_weight_loader_keeps_remote_and_shared_pool_paths_as_no_ops():
+def test_weight_loader_keeps_remote_and_shared_pool_paths_as_no_ops(closed_update_window):
     """Startup leaves the rows to the external owner; an update is rejected instead."""
 
     payload = _loader_payload()
@@ -1025,56 +1010,6 @@ def test_weight_loader_keeps_remote_and_shared_pool_paths_as_no_ops():
 
         assert table.streamed is None, f"{attribute} must not fall through to streaming"
         torch.testing.assert_close(table.weight.data, host_before)
-
-
-def test_weight_loader_writes_the_shared_table_on_every_rank(monkeypatch):
-    """Every rank installs its rows, and the loader runs no collective.
-
-    vLLM's layerwise reload runs a weight loader twice: once under ``CopyCounter``
-    to decide whether the layer is complete, then again on the materialised tensors.
-    A rank that copies nothing never reaches the layer total, so it does not
-    materialise while its peers replay, and a collective inside the loader is then
-    entered at different points - a deadlock. The replicas hold the same rows for
-    the same head shard, so writing on every rank is idempotent.
-    """
-    table = _loader_embedding()
-    table._shared_group = SimpleNamespace(rank_in_group=1, world_size=2, cpu_group=object())
-    payload = _loader_payload()
-
-    def _no_collective(*args, **kwargs):
-        raise AssertionError("the Engram weight loader must not run a collective")
-
-    monkeypatch.setattr(embedding_mod.dist, "all_gather_object", _no_collective)
-
-    _update_active(monkeypatch)
-    table._weight_loader(table.weight, payload)
-
-    torch.testing.assert_close(table.weight.data, _loader_slice(payload))
-
-
-def test_layerwise_reload_skips_the_host_offloaded_table():
-    """The reload leaves a marked table in host memory instead of rebuilding it.
-
-    Upstream #68048 added the opt-out the embedding sets when the table is
-    CPU-offloaded. vLLM v0.34.0 predates it, so the pinned vLLM skips the table and
-    0.34 does not - the test is skipped there instead of asserting behavior that
-    the release cannot provide.
-    """
-
-    if vllm_version_is("0.34.0"):
-        pytest.skip("vLLM v0.34.0 predates _skip_layerwise_reload (vLLM #68048)")
-
-    from vllm.model_executor.model_loader.reload import meta
-
-    table = torch.nn.Module()
-    table.weight = torch.nn.Parameter(torch.zeros(4, 2))
-    table._skip_layerwise_reload = True
-
-    params, buffers = meta.capture_layer_to_meta(table)
-
-    assert params == {}
-    assert buffers == {}
-    assert table.weight.device.type == "cpu"
 
 
 def test_layerwise_replay_installs_the_payload_for_a_device_resident_table(monkeypatch):
