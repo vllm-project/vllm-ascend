@@ -39,8 +39,10 @@ def _require_int(value: Any, name: str, minimum: int) -> int:
 
 
 def _validate_model_entry(entry: Any, role: str, ep_size: int) -> None:
-    if not isinstance(entry, dict) or set(entry) != _MODEL_KEYS:
-        raise ValueError(f"EPLB {role} placement must contain exactly {sorted(_MODEL_KEYS)}")
+    if not isinstance(entry, dict) or set(entry) - {"source_rank_to_physical_map"} != _MODEL_KEYS:
+        raise ValueError(
+            f"EPLB {role} placement must contain exactly {sorted(_MODEL_KEYS)} and optional source_rank_to_physical_map"
+        )
     num_logical = _require_int(entry["num_logical_experts"], f"{role}.num_logical_experts", 1)
     num_redundant = _require_int(entry["num_redundant_experts"], f"{role}.num_redundant_experts", 0)
     num_physical = num_logical + num_redundant
@@ -49,6 +51,10 @@ def _validate_model_entry(entry: Any, role: str, ep_size: int) -> None:
     mapping = entry["physical_to_logical_map"]
     if not isinstance(mapping, list) or not mapping or any(not isinstance(row, list) for row in mapping):
         raise ValueError(f"EPLB {role}.physical_to_logical_map must be a non-empty list of layer lists")
+
+    routes = entry.get("source_rank_to_physical_map")
+    if "source_rank_to_physical_map" in entry and (not isinstance(routes, list) or len(routes) != len(mapping)):
+        raise ValueError(f"EPLB {role} source routes must cover every layer")
 
     slots_per_rank = num_physical // ep_size
     expected = set(range(num_logical))
@@ -63,6 +69,17 @@ def _validate_model_entry(entry: Any, role: str, ep_size: int) -> None:
             slot_slice = row[rank * slots_per_rank : (rank + 1) * slots_per_rank]
             if len(set(slot_slice)) != slots_per_rank:
                 raise ValueError(f"EPLB {role} layer {layer_idx} contains duplicate logical experts on rank {rank}")
+        if routes is not None:
+            choices = routes[layer_idx]
+            if not isinstance(choices, list) or len(choices) != ep_size:
+                raise ValueError(f"EPLB {role} layer {layer_idx} must cover every source rank")
+            for slots in choices:
+                if (
+                    not isinstance(slots, list)
+                    or len(slots) != num_logical
+                    or any(type(p) is not int or not 0 <= p < num_physical or row[p] != e for e, p in enumerate(slots))
+                ):
+                    raise ValueError(f"EPLB {role} layer {layer_idx} invalid source replica selection")
 
 
 def validate_placement_snapshot(snapshot: Any) -> None:
@@ -481,13 +498,15 @@ def slice_static_role_rows(
     ep_group: Any,
     pp_group: Any | None = None,
     pp_rank: int = 0,
-) -> list[list[int]]:
+) -> tuple[list[list[int]], list[list[int]] | None]:
+    """Return the PP stage's physical layout and any per-layer choices for this EP rank."""
     if snapshot["ep_size"] != ep_group.size():
         raise ValueError(f"EPLB placement ep_size mismatch: file={snapshot['ep_size']}, runtime={ep_group.size()}")
     if role not in snapshot:
         raise ValueError(f"EPLB placement snapshot is missing the expected {role} placement")
     entry = snapshot[role]
     rows: list[list[int]] = entry["physical_to_logical_map"]
+    offset = 0
     local_layers = len(getattr(moe_model, "moe_layers", ())) if moe_model is not None else 0
     if role == "target" and pp_group is not None and pp_group.size() > 1:
         stage_counts: list[int] | None = None
@@ -503,14 +522,17 @@ def slice_static_role_rows(
     elif local_layers != len(rows):
         raise ValueError(f"EPLB {role} layer count mismatch: file={len(rows)}, runtime={local_layers}")
     if local_layers == 0:
-        return []
+        return [], None
     assert moe_model is not None
     if (int(moe_model.num_logical_experts), int(moe_model.num_redundant_experts)) != (
         entry["num_logical_experts"],
         entry["num_redundant_experts"],
     ):
         raise ValueError(f"EPLB {role} expert count mismatch between snapshot and runtime")
-    return rows
+    routes = entry.get("source_rank_to_physical_map")
+    if routes is None:
+        return rows, None
+    return rows, [layer[ep_group.rank()] for layer in routes[offset : offset + local_layers]]
 
 
 def apply_static_rows_to_model(
@@ -520,6 +542,7 @@ def apply_static_rows_to_model(
     ep_rank: int,
     device: torch.device,
     *,
+    source_routes: list[list[int]] | None = None,
     num_ubatches: int = 1,
     log_state: Any | None = None,
     model_config: Any | None = None,
@@ -542,6 +565,7 @@ def apply_static_rows_to_model(
     )
     record_off = torch.zeros((), dtype=torch.bool, device=device) if log_state is None else None
     unpadded = [torch.zeros((), dtype=torch.int32, device=device)] * max(1, num_ubatches) if log_state is None else None
+    fixed = torch.tensor(source_routes, dtype=torch.int32, device=device) if source_routes is not None else None
     slots_per_rank = num_phys // ep_size
     start = ep_rank * slots_per_rank
     for idx, (layer, row) in enumerate(zip(moe_model.moe_layers, rows)):
@@ -550,6 +574,9 @@ def apply_static_rows_to_model(
             eid: slot for slot, eid in enumerate(slot_slice)
         }
         layer.set_eplb_state(idx, load_buf, l2p, rep)
+        if fixed is not None:
+            # AllGather uses a separate common table because all peers see the same tokens.
+            layer.eplb_state.expert_replica_routing_table.copy_(fixed[idx])
         if log_state is None and layer.eplb_state is not None:
             layer.eplb_state.should_record_tensor = record_off
             layer.eplb_state.num_unpadded_tokens_tensors = unpadded

@@ -39,7 +39,8 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         block_size=scheduler_block_size,
         num_kv_heads=1,
         head_size=128,
-        dtype=torch.bfloat16,
+        dtype=torch.int8 if scale_dim else torch.bfloat16,
+        tokens_per_state=indexer_cp_size,
         scale_dim=scale_dim,
         scale_dtype=torch.float32,
         indexer_cp_size=indexer_cp_size,
@@ -57,12 +58,12 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         backend=AscendMiniMaxM3IndexerBackend,
     )
     local_block_size = scheduler_block_size // indexer_cp_size
-    key = torch.arange(2 * local_block_size * 128).to(torch.bfloat16)
+    key = torch.arange(2 * local_block_size * 128).to(spec.dtype)
     raw = [key.view(torch.uint8)]
     if scale_dim:
         scales = torch.arange(2 * local_block_size, dtype=torch.float32)
         raw.append(scales.view(torch.uint8))
-    expected_page_bytes = expected_pages // 2 * 128 * (128 * torch.bfloat16.itemsize + scale_dim * 4)
+    expected_page_bytes = expected_pages // 2 * 128 * (128 * spec.dtype.itemsize + scale_dim * 4)
     assert spec.block_size == scheduler_block_size
     assert spec.page_size_bytes == expected_page_bytes
     assert sum(t.numel() for t in raw) == 2 * expected_page_bytes

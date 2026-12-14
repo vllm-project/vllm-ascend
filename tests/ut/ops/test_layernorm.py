@@ -147,6 +147,18 @@ def test_GemmaRMSNorm_residual_uses_native_op(
     assert torch.allclose(out_residual, 2 * residual)
 
 
+def test_gemma_cached_residual_weight_on_reload(default_vllm_config):
+    norm = GemmaRMSNorm(hidden_size=8, eps=1e-05)
+    norm.cache_residual_weight()
+    cached = norm.residual_weight
+    with torch.no_grad():
+        norm.weight.fill_(0.25)
+    norm.cache_residual_weight()
+    assert norm.residual_weight is cached
+    assert torch.equal(cached, 1.0 + norm.weight)
+    assert "_residual_weight" not in norm.state_dict()
+
+
 def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
     layer = FusedRMSNormGated(hidden_size=8, eps=1e-6, activation="sigmoid")
     x = torch.randn(1, 4, 2, 8)

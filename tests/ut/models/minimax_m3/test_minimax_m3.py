@@ -173,6 +173,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             cache_config=None,
             compilation_config=CompilationConfig(mode=CompilationMode.NONE),
             quant_config=None,
+            kv_transfer_config=None,
             parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
             speculative_config=SimpleNamespace(
                 method="dspark",
@@ -217,6 +218,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 )
                 model = MiniMaxM3Model.__new__(MiniMaxM3Model)
                 nn.Module.__init__(model)
+                model.dp_embedding_layer_name = None
                 model.start_layer, model.end_layer = start, end
                 model.layers = nn.ModuleList([TargetLayer() for _ in range(6)])
                 model._enable_eagle3_aux_hidden_states = True
@@ -263,6 +265,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
                 model_config=SimpleNamespace(hf_text_config=text_config),
                 cache_config=None,
                 quant_config=None,
+                kv_transfer_config=None,
                 parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
                 speculative_config=SimpleNamespace(method=method) if method else None,
                 compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
@@ -420,6 +423,13 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
         self.assertEqual(all_gather.call_count, 2)
         self.assertEqual(output["hidden_states"].shape, torch.Size([3, 2]))
         self.assertEqual(output["residual"].shape, torch.Size([3, 2]))
+
+        model.pp_sharded = True
+        all_gather.reset_mock()
+        local = model(None, torch.arange(3), None, inputs_embeds=torch.ones(3, 2))
+        all_gather.assert_not_called()
+        self.assertEqual(local["hidden_states"].shape, (2, 2))
+        self.assertEqual(local["residual"].shape, (2, 2))
 
     def test_swiglu_without_fusion_uses_clipped_swiglu(self) -> None:
         activation = MiniMaxM3SwiGLUOAI(
@@ -697,6 +707,40 @@ class TestAGMMIntegration(unittest.TestCase):
                     supported_proj.assert_not_called()
                     self.assertFalse(hasattr(attn, "agmm_modules"))
 
+    def test_decode_layout_uses_measured_buckets(self):
+        x, gate = torch.ones(100, 8), torch.randn(8, 4).t()
+        with patch.object(torch.nn.functional, "linear") as linear:
+            m3._m3_decode_gemm(x[:96], gate)
+            self.assertIs(linear.call_args.args[1], gate)
+            m3._m3_decode_gemm(x, gate)
+            self.assertTrue(linear.call_args.args[1].is_contiguous())
+
+        qkv = torch.randn(16, 8, dtype=torch.bfloat16)
+        with patch.object(m3.torch_npu, "npu_format_cast", return_value=qkv) as cast:
+            for rows in (384, 400):
+                m3._m3_decode_gemm(qkv.new_ones(rows, 8), qkv)
+            cast.assert_not_called()
+            m3._m3_decode_gemm(qkv.new_ones(376, 8), qkv)
+            cast.assert_called_once_with(qkv, m3.ascend_utils.ACL_FORMAT_FRACTAL_ND)
+
+    def test_decode_o_validates_layout_and_shape_before_mmrs(self):
+        proj = Mock(return_value=(torch.empty(1), None))
+        op = proj.custom_op
+        md = SimpleNamespace(num_prefills=0)
+        ctx = SimpleNamespace(no_compile_layers={"attn": SimpleNamespace(o_proj=proj)}, attn_metadata={"attn": md})
+        x = torch.empty(384, 2048, dtype=torch.bfloat16)
+        with patch.object(m3, "get_forward_context", return_value=ctx):
+            op._weight_supported.return_value = True
+            self.assertIs(m3._m3_decode_o(x, "attn", 6144, 4), op._run_fused.return_value)
+            self.assertIs(m3._m3_decode_o(x[:-1], "attn", 6144, 4), proj.return_value[0])
+            md.num_prefills = 1
+            self.assertIs(m3._m3_decode_o(x, "attn", 6144, 4), proj.return_value[0])
+            md.num_prefills = 0
+            op._weight_supported.return_value = False
+            self.assertIs(m3._m3_decode_o(x, "attn", 6144, 4), proj.return_value[0])
+            op._run_fused.assert_called_once_with(x)
+        self.assertEqual(m3._m3_decode_o_fake(x[:-1], "attn", 6144, 4).shape, (96, 6144))
+
     def test_m3_agmm_projects_once(self):
         x = torch.ones(512, 8, dtype=torch.bfloat16)
         data, scale = x.to(torch.int8), torch.ones(512)
@@ -751,6 +795,29 @@ class TestAGMMIntegration(unittest.TestCase):
                 self.assertIs(y, proj.return_value[0])
                 self.assertIs(r, updated)
                 mm.assert_not_called()
+
+    def test_bf16_agmm_preserves_unpadded_tokens(self):
+        x = torch.ones(1024, 8, dtype=torch.bfloat16)
+        norm = Mock(weight=x[0], return_value=(x + 1, x + 2))
+        weight = torch.ones(3, 8, dtype=x.dtype)
+        proj = Mock(quant_method=m3.UnquantizedLinearMethod(), custom_op=None, weight=weight)
+        proj.side_effect = lambda rows: (rows @ weight.t(), None)
+        attn = SimpleNamespace(agmm_modules=(norm, proj))
+        with (
+            patch.object(m3, "get_tp_group", return_value=Mock(world_size=4, rank_in_group=1)),
+            patch.object(
+                m3.torch_npu, "get_npu_format", return_value=m3.ascend_utils.ACL_FORMAT_FRACTAL_ND, create=True
+            ),
+            patch.object(m3.torch_npu, "npu_all_gather_base_mm", create=True) as mm,
+            patch.object(m3, "sp_all_gather", side_effect=lambda shard: shard.repeat(4, 1)),
+        ):
+            mm.side_effect = lambda rows, w, *args, **kwargs: (rows.repeat(4, 1) @ w, None)
+            for tokens in (4096, 4095):
+                y, r = MiniMaxM3SparseAttention.agmm_with_residual(attn, x, x, torch.arange(tokens))
+                torch.testing.assert_close(y, x.new_full((tokens, 3), 16))
+                torch.testing.assert_close(r, x + 2)
+            mm.assert_called_once()
+            proj.assert_called_once()
 
     def test_dynamic_graph_reuses_one_projection_node_across_threshold(self):
         graphs = []
@@ -831,6 +898,7 @@ class TestAGMMIntegration(unittest.TestCase):
             compilation_config=CompilationConfig(mode=CompilationMode.NONE),
             quant_config=Mock(),
             speculative_config=None,
+            kv_transfer_config=None,
             parallel_config=SimpleNamespace(use_sequence_parallel_moe=True),
             lora_config=None,
         )
@@ -842,6 +910,7 @@ class TestAGMMIntegration(unittest.TestCase):
         plain.self_attn.qkv_proj = nn.Identity()
         for layer in (first, unsupported, packed):
             layer.self_attn.qkv_proj = Mock(spec=m3.AscendMiniMaxM3QKVParallelLinearWithIndexer)
+        unsupported.self_attn.qkv_proj.quant_method = None
 
         with (
             patch.object(m3, "get_pp_group", return_value=SimpleNamespace(is_first_rank=False, is_last_rank=False)),

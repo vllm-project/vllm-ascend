@@ -27,7 +27,7 @@ from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
-from vllm.forward_context import is_forward_context_available
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -42,6 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     pad_vocab_size,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.distributed.parallel_state import (
     GroupCoordinator,
@@ -55,6 +56,8 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_pad_rows,
 )
+
+DP_EMBEDDING_CAPTURE_BUCKET = "ascend_dp_embedding_capture_bucket"
 
 
 class VocabParallelMode(Enum):
@@ -341,7 +344,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             return self._forward_with_token_exchange(input_)
         return self._forward_standard(input_)
 
-    def _forward_with_token_exchange(self, input_):
+    def _forward_with_token_exchange(self, input_, *, use_dp_bucket: bool = False):
         """Exchange token rows before lookup and restore local token rows.
 
         Fine-grained Embedding TP exchanges rows over its DP-axis group; PCP
@@ -375,9 +378,9 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         # prefill and decode.
         capacity = self.embedding_tp_capacity
         assert capacity is not None
-        exchange_tokens = capacity
-        # PCP ranks share one batch's padded length. Fine-grained embedding
-        # TP spans DP ranks with independent batches, so it uses the capacity.
+        exchange_tokens = num_tokens if use_dp_bucket else capacity
+        # Fine-grained embedding TP normally spans independent DP batches.
+        # Only a coordinated uniform decode graph may use its agreed bucket.
         if self.parallel_mode == VocabParallelMode.PCP_X_TP:
             if is_forward_context_available():
                 # Text forward and dummy/profile/capture inputs already include
@@ -454,6 +457,33 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         return torch.ops.vllm.all_reduce(output_parallel, reduce_group.unique_name)
 
 
+def _dp_bucket_embedding(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:
+    context = get_forward_context()
+    embedding = context.no_compile_layers[layer_name]
+    use_dp_bucket = (
+        context.additional_kwargs.get(DP_EMBEDDING_CAPTURE_BUCKET) == layer_name
+        and context.dp_metadata is not None
+        # The capture descriptor must agree with the input rows on every DP rank.
+        and bool(torch.all(context.dp_metadata.num_tokens_across_dp_cpu == input_ids.shape[0]))
+    )
+    return embedding._forward_with_token_exchange(input_ids, use_dp_bucket=use_dp_bucket)
+
+
+def _dp_bucket_embedding_fake(input_ids: torch.Tensor, weight: torch.Tensor, layer_name: str) -> torch.Tensor:
+    return weight.new_empty((*input_ids.shape, weight.shape[-1]))
+
+
+# Keep the capture decision outside Dynamo's no-guard compiled model. The
+# opaque op sees the current forward context in both graph capture and eager.
+direct_register_custom_op(
+    op_name="ascend_dp_bucket_embedding",
+    op_func=_dp_bucket_embedding,
+    mutates_args=[],
+    fake_impl=_dp_bucket_embedding_fake,
+    dispatch_key="PrivateUse1",
+)
+
+
 class AscendParallelLMHead(ParallelLMHead):
     """
     Register ParallelLMHead as a custom op for Ascend."""
@@ -501,6 +531,8 @@ class AscendParallelLMHead(ParallelLMHead):
 def lmhead_all_to_all(
     logits: torch.Tensor,
     comm_group: GroupCoordinator,
+    *,
+    owner_rows: int | None = None,
 ) -> torch.Tensor:
     """All-to-all for lm-head TP: redistribute `[N, V/P]` (all tokens, partial
     vocab) into `[N/P, V]` (partial tokens, full vocab).
@@ -522,7 +554,7 @@ def lmhead_all_to_all(
     """
     world_size = comm_group.world_size
     if world_size == 1:
-        return logits
+        return logits if owner_rows is None else logits[:owner_rows]
     # all_to_all_single in SPMD mode requires equal split along dim 0:
     # the view [P, N/P, V/P] below needs N divisible by P.
     if logits.shape[0] % world_size != 0:
@@ -535,6 +567,9 @@ def lmhead_all_to_all(
     input_ = logits.contiguous().view(world_size, -1, vocab_per_partition)
     output = torch.empty_like(input_)
     dist.all_to_all_single(output, input_, group=comm_group.device_group)
+    if owner_rows is not None:
+        # Trim after the fixed-size DP exchange. Live rows can differ across DP owners.
+        output = output[:, :owner_rows]
     # [P, N/P, V/P] -> [N/P, P, V/P] -> [N/P, V]
     return output.permute(1, 0, 2).contiguous().view(-1, world_size * vocab_per_partition)
 
@@ -550,6 +585,8 @@ def gather_lm_head_outputs(
     output: torch.Tensor,
     parallel_mode: VocabParallelMode,
     output_gather_group: GroupCoordinator | None = None,
+    *,
+    owner_rows: int | None = None,
 ) -> torch.Tensor:
     """Exchange dense logits or candidates, keeping any trailing score/ID pairs intact.
 
@@ -561,11 +598,12 @@ def gather_lm_head_outputs(
     """
     if parallel_mode is VocabParallelMode.FINE_GRAINED:
         group = get_lmhead_tp_group()
-        exchanged = lmhead_all_to_all(output.flatten(1), group)
-        output = exchanged.reshape(
-            output.shape[0] // group.world_size, output.shape[1] * group.world_size, *output.shape[2:]
-        )
+        exchanged = lmhead_all_to_all(output.flatten(1), group, owner_rows=owner_rows)
+        output = exchanged.reshape(exchanged.shape[0], output.shape[1] * group.world_size, *output.shape[2:])
         if output_gather_group is not None and output_gather_group.world_size > 1:
+            # All TP ranks in this group have the same owner's rows.
+            if owner_rows == 0:
+                return output.new_empty((0, output.shape[1] * output_gather_group.world_size, *output.shape[2:]))
             output = output_gather_group.all_gather(output.contiguous(), dim=1 - output.ndim)
         return output
     # Use the same vocabulary/candidate axis for [rows, vocab] logits and
@@ -639,17 +677,30 @@ class AscendLogitsProcessor(LogitsProcessor):
         hidden_states: torch.Tensor,
         lm_head: AscendParallelLMHead,
         embedding_bias: torch.Tensor | None,
-    ) -> torch.Tensor | None:
+        *,
+        owner_rows: int | None = None,
+    ) -> torch.Tensor:
         # Gather hidden states from all devices in tensor parallel group
         gathered_hidden_states = gather_lm_head_hidden_states(hidden_states)
         logits = self._apply_head(lm_head, gathered_hidden_states, embedding_bias)
         # Gather logits for tensor parallel; a composed head also joins the other
         # TP columns after the all-to-all, so that collective moves local rows only.
-        logits = gather_lm_head_outputs(logits, lm_head.parallel_mode, getattr(lm_head, "output_gather_group", None))
+        logits = gather_lm_head_outputs(
+            logits, lm_head.parallel_mode, getattr(lm_head, "output_gather_group", None), owner_rows=owner_rows
+        )
 
-        # Remove paddings in vocab (if any)
-        if logits is not None:
-            logits = logits[..., : self.org_vocab_size]
+        return logits[..., : self.org_vocab_size]
+
+    def forward_for_owner_rows(
+        self,
+        lm_head: AscendParallelLMHead,
+        padded_hidden_states: torch.Tensor,
+        owner_rows: int,
+    ) -> torch.Tensor:
+        """Score this DP owner's live rows with the fine-grained DSpark head."""
+        logits = self._get_logits_lmheadtp(padded_hidden_states, lm_head, None, owner_rows=owner_rows)
+        if self.scale != 1.0:
+            logits *= self.scale
         return logits
 
     def _get_logits_normal(

@@ -156,6 +156,12 @@ Constraints:
 - `expert_placement_path` is required and must point to a `.json` placement
   snapshot with `version: 1`, `ep_size`, `target` (`num_logical_experts`,
   `num_redundant_experts`, `physical_to_logical_map`), and optional `draft`.
+- Optionally include `source_rank_to_physical_map` in a role to pin replica
+  selection for each source EP rank. The shape is
+  `[MoE layers, EP size, logical experts]`, in the same layer order as
+  `physical_to_logical_map`. Each entry must name a global physical slot
+  holding the corresponding logical expert. Omitting the field keeps the
+  default replica rotation. AllGather uses its shared table in either case.
 - Global rank 0 reads the file, broadcasts it across PP and EP groups, and
   every rank validates `ep_size`, logical/redundant expert counts, and whole-model
   MoE layer counts (slicing layers per PP stage when `pipeline_parallel_size > 1`)

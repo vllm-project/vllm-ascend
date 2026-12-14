@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import get_dcp_group
+from vllm.distributed import get_dcp_group, get_tp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -62,12 +62,136 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     _speculator_name = "DSpark"
     context_kv_only = False
+    shard_dspark_aux = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
     # the group-agreed capacity and trim the logits back (no _sample_sequential
     # override, upstream sampling logic untouched).
     _lmhead_tp_sample_draft_supported = True
+
+    @staticmethod
+    def _can_verify_greedy_target(batch: InputBatch, rejection_sampler) -> bool:
+        """Only the stock, full-length greedy contract permits a TP-local target argmax."""
+        steps = rejection_sampler.num_speculative_steps
+        sampler = rejection_sampler.sampler
+        idx = batch.idx_mapping_np
+        if (
+            not batch.num_reqs
+            or batch.num_draft_tokens != steps * batch.num_reqs
+            or batch.logits_indices.numel() != (steps + 1) * batch.num_reqs
+            or batch.num_tokens != batch.logits_indices.numel()
+            or rejection_sampler.enable_adaptive_verification
+            or rejection_sampler.use_block_verification
+            or rejection_sampler.watermark_key is not None
+            or rejection_sampler.fly_window_size
+            or sampler.use_fp64_gumbel
+            or sampler.compute_nans
+            or sampler.return_sampling_mask
+            or sampler.trace_replay_state is not None
+            or len(sampler.logits_processors) != 3
+            or sampler.get_logprobs_dims(idx) is not None
+        ):
+            return False
+        state = sampler.sampling_states
+        bias, penalties, bad_words = sampler.logits_processors
+        budget = sampler.thinking_budget_state
+        return not (
+            np.any(state.temperature.np[idx])
+            or np.any(state.min_p.np[idx])
+            or np.any(state.top_p.np[idx] != 1)
+            or np.any(state.top_k.np[idx] != state.vocab_size)
+            or np.any(bias.num_allowed_token_ids.np[idx])
+            or np.any(bias.num_logit_bias.np[idx])
+            or np.any(bias.restore_when_all_masked.np[idx])
+            or np.any(penalties.use_penalty[idx])
+            or np.any(bad_words.num_bad_words.np[idx])
+            or (budget.enabled and np.any(budget.use_thinking_budget[idx]))
+        )
+
+    def try_verify_greedy_target(self, target, states: torch.Tensor, batch: InputBatch, rejection_sampler):
+        if (
+            self.draft_logits is not None
+            or self.use_acceptance_estimator
+            or not self._can_verify_greedy_target(batch, rejection_sampler)
+        ):
+            return None
+
+        from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+        from vllm.v1.worker.gpu.sample.output import SamplerOutput
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+
+        from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3SparseForCausalLM
+        from vllm_ascend.models.minimax_m3.minimax_m3_dspark import MiniMaxFlashDSparkForCausalLM
+        from vllm_ascend.ops.triton.spec_decode.dspark_tp_argmax import (
+            dspark_tp_argmax,
+            mask_stop_tokens_,
+            verify_greedy_target,
+        )
+        from vllm_ascend.ops.vocab_parallel_embedding import (
+            VocabParallelMode,
+            gather_lm_head_hidden_states,
+            gather_lm_head_outputs,
+        )
+
+        target = getattr(target, "language_model", target)
+        if not isinstance(self.model, MiniMaxFlashDSparkForCausalLM) or not isinstance(
+            target, MiniMaxM3SparseForCausalLM
+        ):
+            return None
+        head, processor = target.lm_head, target.logits_processor
+        group = head.output_gather_group
+        if (
+            head.parallel_mode is not VocabParallelMode.FINE_GRAINED
+            or group is None
+            or group.world_size != 4
+            or head.num_embeddings_padded != processor.org_vocab_size
+            or processor.scale != 1.0
+            or processor.soft_cap is not None
+            or processor.head_dtype not in (None, torch.bfloat16, torch.float32)
+        ):
+            return None
+
+        # Match the native DP collectives before trimming to the rows shared by this TP group.
+        rows = batch.logits_indices.numel()
+        shard = target.compute_logits_local(gather_lm_head_hidden_states(states))
+        local = gather_lm_head_outputs(shard, head.parallel_mode, owner_rows=rows)
+        sampler = rejection_sampler.sampler
+        prefill = sampler.req_states.prefill_len.gpu
+        draft, pos = gather_draft_sampled(
+            batch.input_ids,
+            batch.positions,
+            batch.logits_indices,
+            batch.expanded_idx_mapping,
+            batch.expanded_local_pos,
+            prefill,
+        )
+        bias = sampler.logits_processors[0]
+        if np.any(bias.num_stop_token_ids.np[batch.idx_mapping_np]):
+            stops = bias.stop_token_ids.gpu
+            mask_stop_tokens_(
+                local,
+                batch.expanded_idx_mapping,
+                pos,
+                bias.min_lens.gpu,
+                bias.num_stop_token_ids.gpu,
+                stops,
+                group.rank_in_group,
+            )
+        sampled, count = verify_greedy_target(
+            dspark_tp_argmax(local, group),
+            draft,
+            batch.cu_num_logits,
+            batch.idx_mapping,
+            pos,
+            sampler.sampling_states.seeds.gpu,
+            rejection_sampler.synthetic_conditional_rates,
+            rejection_sampler.num_speculative_steps,
+        )
+        count, rejected = get_num_sampled_and_rejected(
+            count, batch.seq_lens, batch.cu_num_logits, batch.idx_mapping, prefill
+        )
+        return SamplerOutput(sampled, None, None, count, rejected)
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # NPU draft-logits kernels index the cache by request state.
@@ -113,9 +237,28 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if hasattr(model, "configure_target_aux_hidden_capture"):
             model.configure_target_aux_hidden_capture(target_model)
 
+        self.shard_dspark_aux = getattr(getattr(target_model, "model", None), "pp_sharded", False)
         self._lmhead_tp_wrap_draft_logits(model)
 
         return model
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        if self.shard_dspark_aux and aux_hidden_states:
+            group = get_tp_group()
+            local = torch.cat(aux_hidden_states, dim=-1)
+            if not num_graph_tokens and num_tokens >= 1024 and local.shape[0] * group.world_size == num_tokens:
+                self.hidden_states[:num_tokens].copy_(self.model.combine_sharded_hidden_states(local))
+                return
+            # Crop after gathering so that a partial batch retains global token order.
+            joined = group.all_gather(local, dim=0)[:num_tokens]
+            aux_hidden_states = list(joined.chunk(len(aux_hidden_states), dim=-1))
+        super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
 
     def _lmhead_tp_wrap_draft_logits(self, model: torch.nn.Module) -> None:
         """Pad/trim the DSpark draft LM head around its collectives.
@@ -132,6 +275,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             return
 
         original = model.compute_draft_logits
+        compute_owner_rows = getattr(model, "compute_draft_logits_for_owner_rows", None)
         capacity = lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps)
 
         def aligned(hidden_states: torch.Tensor) -> torch.Tensor:
@@ -145,6 +289,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             if num_logits < capacity:
                 # Zero rows carry no draft token; they are trimmed back off.
                 padded = torch.nn.functional.pad(hidden_states, (0, 0, 0, capacity - num_logits))
+                # Idle owners keep a nonempty outer collective.
+                if compute_owner_rows is not None and num_logits > 0:
+                    return compute_owner_rows(padded, num_logits)
             return original(padded)[:num_logits]
 
         model.compute_draft_logits = aligned

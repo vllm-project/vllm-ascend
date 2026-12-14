@@ -17,6 +17,7 @@ from vllm_ascend.distributed.eplb.placement import (
     apply_static_rows_to_model,
     read_static_placement_snapshot,
     slice_static_role_rows,
+    validate_placement_snapshot,
 )
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -120,7 +121,8 @@ def test_static_snapshot_and_routed_experts(tmp_path):
     ):
         snap = read_static_placement_snapshot(str(path), ep_group.cpu_group)
         model = _FakeMoEModel(2, ep_rank=1)
-        rows = slice_static_role_rows(snap, "target", model, ep_group.cpu_group)
+        rows, routes = slice_static_role_rows(snap, "target", model, ep_group.cpu_group)
+        assert routes is None
         apply_static_rows_to_model(model, rows, 2, 1, torch.device("cpu"), num_ubatches=2)
         assert not hasattr(model.moe_layers[0], "_static_logical_to_local_slot")
         assert len(model.moe_layers[0].eplb_state.num_unpadded_tokens_tensors) == 2
@@ -134,6 +136,24 @@ def test_static_snapshot_and_routed_experts(tmp_path):
             read_static_placement_snapshot(str(tmp_path / "missing.json"), ep_group.cpu_group)
         with pytest.raises(ValueError, match="layer count mismatch"):
             slice_static_role_rows(snap, "target", _FakeMoEModel(1), ep_group.cpu_group)
+
+
+def test_static_source_rank_routes():
+    snap = _payload(with_draft=False)
+    choices = [[[1, 2, 4, 0], [3, 5, 4, 0]], [[2, 0, 1, 3], [5, 4, 1, 3]]]
+    snap["target"]["source_rank_to_physical_map"] = choices
+    validate_placement_snapshot(snap)
+    model = _FakeMoEModel(2, ep_rank=1)
+    ep = SimpleNamespace(world_size=2, rank_in_group=1)
+    rows, routes = slice_static_role_rows(snap, "target", model, _FakeCpuGroup(1))
+    with patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep):
+        apply_static_rows_to_model(model, rows, 2, 1, torch.device("cpu"), source_routes=routes)
+    for layer, by_rank in zip(model.moe_layers, choices):
+        table = layer.eplb_state.expert_replica_routing_table
+        assert torch.equal(table, torch.tensor(by_rank[1], dtype=torch.int32).expand_as(table))
+    choices[0][1][0] = 2
+    with pytest.raises(ValueError, match="invalid source replica"):
+        validate_placement_snapshot(snap)
 
 
 def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
