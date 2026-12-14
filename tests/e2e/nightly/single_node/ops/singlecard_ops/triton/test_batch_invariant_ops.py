@@ -287,9 +287,14 @@ def test_mean_batch_invariant_multiple_dims(dtype, keepdim):
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
 def test_mean_batch_invariant_single_dim_dtype():
-    values = torch.tensor([[1.0, 2.0]], device=DEVICE, dtype=torch.float32)
+    # Storing the mean (2049) in FP16 would round it to 2048.
+    values = torch.tensor([[2048.0, 2050.0]], device=DEVICE, dtype=torch.float32)
     expected = values.cpu().mean(dim=1)
-    torch.testing.assert_close(mean_batch_invariant(values, dim=[1]).cpu(), expected)
+    direct = mean_dim(values, dim=1).cpu()
+    wrapped = mean_batch_invariant(values, dim=[1]).cpu()
+    assert direct.dtype == wrapped.dtype == torch.float32
+    torch.testing.assert_close(direct, wrapped, rtol=0, atol=0)
+    torch.testing.assert_close(wrapped, expected, rtol=0, atol=0)
     torch.testing.assert_close(mean_batch_invariant(values.half(), dim=[1], dtype=torch.float32).cpu(), expected)
 
 

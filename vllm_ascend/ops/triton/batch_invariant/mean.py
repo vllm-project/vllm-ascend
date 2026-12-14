@@ -71,7 +71,7 @@ def mean_dim(
     input_: torch.Tensor,
     dim: int,
     keepdim: bool = False,
-    dtype: torch.dtype | None = torch.float16,
+    dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """
     Triton implementation of torch.mean with single dimension reduction.
@@ -80,7 +80,7 @@ def mean_dim(
         input: Input tensor
         dim: Single dimension along which to compute mean
         keepdim: Whether to keep the reduced dimension
-        dtype: Output dtype. If None, uses input dtype (or float32 for integer inputs)
+        dtype: Output dtype. The default (None) preserves floating-point dtypes and promotes signed integers to float32.
 
     Returns:
         Tensor with mean values along specified dimension
