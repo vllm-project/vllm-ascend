@@ -7,7 +7,7 @@ entries:
   - category: performance
     text: Small A3 decode batches spend less time sorting BF16 sharded indexer candidates when the local token IDs fit in 14 bits.
   - category: performance
-    text: A3 DCP16 decode can merge sorted sharded indexer candidates faster for eight-row batches with Top-K 2048 and a 768-token interleave.
+    text: A3 decode can merge sorted Top-K 2048 candidates faster across context-parallel ranks by counting complete tiles.
   - category: bugfix
     text: Kimi C8 sparse attention on A3 now preserves Top-K order when physical KV pages move, preventing page placement from changing the reduction order.
   - category: bugfix

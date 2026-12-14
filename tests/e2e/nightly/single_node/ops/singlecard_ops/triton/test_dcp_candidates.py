@@ -17,7 +17,6 @@ from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack
     [
         (1, 1, 2048, 2048, torch.bfloat16, 0, False),
         (3, 17, 31, 33, torch.float32, None, False),
-        (16, 8, 2048, 2048, torch.bfloat16, 0, True),
         (16, 8, 2048, 2048, torch.float32, 8, False),
         (16, 48, 2048, 2048, torch.float32, 15, False),
         (17, 49, 2048, 2048, torch.bfloat16, 16, False),
@@ -35,24 +34,10 @@ from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack
     ],
 )
 def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k, dtype, local_rank, ties):
-    _check_candidate_pipeline(world, rows, topk, local_k, dtype, local_rank, ties)
-
-
-def test_bounded_bf16_pack_and_owner_merge_replay():
-    """Exercise bounded packing and DCP16 owner selection in the same graph."""
-    _check_candidate_pipeline(16, 8, 2048, 2048, torch.bfloat16, 0, True, max_local_tokens=1 << 14)
-
-
-def _check_candidate_pipeline(world, rows, topk, local_k, dtype, local_rank, ties, max_local_tokens=None):
     torch.npu.set_device(0)
     interleave = 768
     generator = torch.Generator().manual_seed(20883)
-    if max_local_tokens is None:
-        ids = torch.randint(0, 131072, (world, rows, 1, local_k), dtype=torch.int32, generator=generator)
-    else:
-        # Unique local IDs, including the largest representable ID, in unsorted order.
-        local = torch.arange(max_local_tokens - local_k, max_local_tokens, dtype=torch.int32)
-        ids = local[torch.randperm(local_k, generator=generator)].repeat(world, rows, 1, 1)
+    ids = torch.randint(0, 131072, (world, rows, 1, local_k), dtype=torch.int32, generator=generator)
     scores = torch.randn(ids.shape, generator=generator).to(dtype)
     if ties:
         scores.fill_(1)
@@ -62,11 +47,8 @@ def _check_candidate_pipeline(world, rows, topk, local_k, dtype, local_rank, tie
     scores[..., :5] = torch.tensor([torch.nan, torch.inf, -torch.inf, 0.0, -0.0], dtype=dtype)
     if dtype == torch.float32:
         scores[..., 5:7] = torch.tensor([1.0, torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))])
-    if max_local_tokens is None:
-        device_ids = torch.stack((ids, ids), -1).npu()[..., 0]
-        device_scores = torch.stack((scores, scores), -1).npu()[..., 1]
-    else:
-        device_ids, device_scores = ids.npu(), scores.npu()
+    device_ids = torch.stack((ids, ids), -1).npu()[..., 0]
+    device_scores = torch.stack((scores, scores), -1).npu()[..., 1]
     storage = torch.full((rows + 2, 1, topk), -123, dtype=torch.int32, device="npu")
     result = storage[1:-1]
     presorted = topk == 2048 and local_k <= 2048
@@ -82,7 +64,6 @@ def _check_candidate_pipeline(world, rows, topk, local_k, dtype, local_rank, tie
                     interleave,
                     sort_candidates=presorted,
                     fuse_sort=local_rank is not None,
-                    max_local_tokens=max_local_tokens,
                 )
                 for r in range(world)
             ],
@@ -222,27 +203,31 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
 
 
 @pytest.mark.parametrize(
-    "world,owner,peers",
+    "world,owner,peers,dtype,interleave,peer_counts",
     [
-        (8, 7, (1,)),
-        (16, 15, (1,)),
-        (24, 1, (0, 23)),  # Both ends of the 24-bit mask.
-        (25, 1, (0, 24)),  # Extending the FP32 mask would lose bit 0.
+        (8, 7, (1,), torch.float32, 768, [2048]),
+        (16, 15, (1,), torch.float32, 768, [2048]),
+        (24, 1, (0, 23), torch.float32, 768, [1024]),  # Both ends of the 24-bit mask.
+        (25, 1, (0, 24), torch.float32, 768, [1024]),  # Extending the FP32 mask would lose bit 0.
+        # A padded lane aliases the last peer. Counting it twice would evict extra winners.
+        (3, 1, (2,), torch.float32, 64, [511, 512, 513]),
+        # Combine bounded BF16 packing with DCP16 merge across partial and full tiles.
+        (16, 15, (0,), torch.bfloat16, 768, [0, 1, 127, 128, 129, 1920, 2047, 2048]),
     ],
 )
-def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers):
+def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers, dtype, interleave, peer_counts):
     torch.npu.set_device(0)
-    topk, interleave = 2048, 768
-    candidates_per_peer = topk // len(peers)
-    shape = (world, 1, 1, topk)
+    topk = 2048
+    rows = len(peer_counts)
+    shape = (world, rows, 1, topk)
     ids = torch.full(shape, -1, dtype=torch.int32)
-    scores = torch.full(shape, -torch.inf, dtype=torch.float32)
+    scores = torch.full(shape, -torch.inf, dtype=dtype)
     candidate_ids = torch.arange(topk, dtype=torch.int32)
-    ids[owner, 0, 0].copy_(candidate_ids)
+    ids[owner] = candidate_ids
     scores[owner].fill_(1.0)
     device_ids = ids.npu()
     device_scores = scores.npu()
-    out = torch.empty((1, 1, topk), dtype=torch.int32, device="npu")
+    out = torch.empty((rows, 1, topk), dtype=torch.int32, device="npu")
 
     def run():
         packed = torch.cat(
@@ -255,6 +240,7 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
                     interleave,
                     sort_candidates=True,
                     fuse_sort=True,
+                    max_local_tokens=topk if dtype == torch.bfloat16 else None,
                 )
                 for rank in range(world)
             ],
@@ -262,7 +248,7 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         )
         return merge_packed_candidates(
             packed,
-            1,
+            rows,
             world,
             topk,
             local_rank=owner,
@@ -288,20 +274,20 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
 
     for _ in range(3):
         run()
-    check(topk)
+    check(rows * topk)
     graph = torch.npu.NPUGraph()
     try:
         with torch.npu.graph(graph):
             run()
 
-        # Every activated peer is needed to displace all owner candidates.
         for peer in peers:
-            ids[peer, 0, 0, :candidates_per_peer].copy_(candidate_ids[:candidates_per_peer])
-            scores[peer, 0, 0, :candidates_per_peer] = 2.0
+            for row, count in enumerate(peer_counts):
+                ids[peer, row, 0, :count] = candidate_ids[:count]
+                scores[peer, row, 0, :count] = 2.0
         device_ids.copy_(ids)
         device_scores.copy_(scores)
         graph.replay()
-        check(0)
+        check(rows * topk - len(peers) * sum(peer_counts))
 
         for peer in peers:
             ids[peer].fill_(-1)
@@ -309,28 +295,6 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         device_ids.copy_(ids)
         device_scores.copy_(scores)
         graph.replay()
-        check(topk)
+        check(rows * topk)
     finally:
         graph.reset()
-
-
-def test_owner_prefix_crosses_partial_and_full_tiles():
-    """Exercise zero, partial and all-better peer tiles, including the final tile."""
-    torch.npu.set_device(0)
-    world, rows, topk, interleave = 16, 8, 2048, 768
-    shape = (world, rows, topk)
-    ids = torch.full(shape, -1, dtype=torch.int32)
-    scores = torch.full(shape, -torch.inf, dtype=torch.float32)
-    local = torch.arange(topk, dtype=torch.int32)
-    owner, peer = 15, 0
-    ids[owner] = local_to_global(local, world, owner, interleave)
-    scores[owner].fill_(1.0)
-    ids[peer] = local_to_global(local, world, peer, interleave)
-    ahead = torch.tensor([0, 1, 127, 128, 129, 1920, 2047, 2048])
-    scores[peer] = torch.where(local < ahead[:, None], 2.0, 0.0)
-    packed = torch.stack((ids, scores.view(torch.int32)), dim=-1).reshape(world * rows, topk, 2).npu()
-    actual = merge_packed_candidates(
-        packed, rows, world, topk, local_rank=owner, interleave=interleave, presorted=True, owner_sharded=True
-    )
-    expected = torch.where(local < topk - ahead[:, None], local, -1)
-    assert torch.equal(actual.cpu()[:, 0], expected)

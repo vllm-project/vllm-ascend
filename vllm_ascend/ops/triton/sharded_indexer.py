@@ -241,6 +241,7 @@ def _merge_owner_prefix(
     LOG_BLOCK: tl.constexpr,
     TILE: tl.constexpr,
     BLOCK_RANKS: tl.constexpr,
+    USE_ENDPOINTS: tl.constexpr,
 ):
     """Select an owner's exact sorted prefix without sorting other owners."""
     K: tl.constexpr = 1 << LOG_BLOCK
@@ -265,7 +266,7 @@ def _merge_owner_prefix(
         peer_id = tl.load(packed + (peer_rank * ROWS + row) * K * 2, head_mask, -1).to(tl.float32)
         peer_score = tl.load(packed + (peer_rank * ROWS + row) * K * 2 + 1, head_mask, 0).to(tl.float32, bitcast=True)
         peer_valid = (peer_id >= 0) & (tl.abs(peer_score) < float("inf"))
-        if WORLD <= 24 and not (WORLD == 16 and TILE == 128 and INTERLEAVE == 768):
+        if WORLD <= 24 and not USE_ENDPOINTS:
             # A sorted peer with an invalid head has no valid candidates.
             # Bits 0 through 23 sum to at most 2**24 - 1, so FP32 is exact.
             # Bit 24 plus bit 0 would round, so larger groups scan all peers.
@@ -282,10 +283,10 @@ def _merge_owner_prefix(
         pivot = tl.where(skewed, 0, tl.minimum(tl.full((), K // WORLD, tl.int32), upper - 1))
         # Three interpolation probes are followed by enough bisections for
         # every possible boundary. Estimates affect work only, never selection.
-        if WORLD == 16 and TILE == 128 and INTERLEAVE == 768:
+        if USE_ENDPOINTS:
             # Each tile of a sorted peer has exactly one ordered upper endpoint.
             end_col = (tl.arange(0, K // TILE) + 1) * TILE - 1
-            peer_base = (ranks * ROWS + row) * (2 * K)
+            peer_base = (peer_rank * ROWS + row) * (2 * K)
             endpoints = packed + peer_base[:, None] + end_col[None, :] * 2
             end_ids = tl.load(endpoints).to(tl.float32)
             end_scores = tl.load(endpoints + 1).to(tl.float32, bitcast=True)
@@ -295,7 +296,7 @@ def _merge_owner_prefix(
             pivot_id = tl.load(own + pivot * 2).to(tl.float32)
             pivot_score = tl.load(own + pivot * 2 + 1).to(tl.float32, bitcast=True)
             pivot_valid = (pivot_id >= 0) & (tl.abs(pivot_score) < float("inf"))
-            if WORLD == 16 and TILE == 128 and INTERLEAVE == 768:
+            if USE_ENDPOINTS:
                 # A full tile is better iff its last candidate precedes the pivot.
                 ahead = end_valid & ((end_scores > pivot_score) | ((end_scores == pivot_score) & (end_ids < pivot_id)))
                 n_full = tl.sum(ahead.to(tl.float32), 1).to(tl.int32)
@@ -304,14 +305,15 @@ def _merge_owner_prefix(
                 # address even for the lanes masked out in the final reduction.
                 ptrs = packed + (peer_base + 2 * tl.minimum(offset, K - TILE))[:, None] + lanes[None, :]
                 pair = tl.load(ptrs)
-                raw_ids, bits = tl.split(tl.reshape(pair, (WORLD, TILE, 2)))
+                raw_ids, bits = tl.split(tl.reshape(pair, (BLOCK_RANKS, TILE, 2)))
                 ids = raw_ids.to(tl.float32)
                 scores = bits.to(tl.float32, bitcast=True)
                 valid = (ids >= 0) & (tl.abs(scores) < float("inf"))
                 better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
                 residual = tl.sum(better.to(tl.float32), 1)
                 per_peer = offset.to(tl.float32) + tl.where(offset < K, residual, 0.0)
-                count = pivot.to(tl.float32) + tl.sum(tl.where(ranks == OWNER, 0.0, per_peer), 0)
+                # Padded lanes read the last real peer but must not count it again.
+                count = pivot.to(tl.float32) + tl.sum(tl.where(head_mask, per_peer, 0.0), 0)
             else:
                 count = pivot.to(tl.float32)
                 for rank in range(WORLD):
@@ -749,16 +751,19 @@ def merge_packed_candidates(
             and 0 <= local_rank < world_size
             and local_k == topk
         ):
-            tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
-            # Restrict endpoint counting to the measured A3 decode layout.
-            # Other owner merges retain their current tile size and traversal.
-            if (
-                world_size == 16
-                and rows == 8
-                and interleave == 768
+            block_ranks = triton.next_power_of_2(world_size)
+            # A single peer has no cross-peer parallelism. Otherwise keep
+            # both the residual tiles and the endpoint grid within K entries.
+            num_peers = world_size - 1
+            use_endpoints = (
+                num_peers > 1
+                and block_ranks * block_ranks <= block
                 and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            ):
-                tile = 128
+            )
+            if use_endpoints:
+                tile = block // block_ranks
+            else:
+                tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
             _merge_owner_prefix[(programs,)](
                 packed,
                 output,
@@ -768,7 +773,8 @@ def merge_packed_candidates(
                 interleave,
                 block.bit_length() - 1,
                 tile,
-                triton.next_power_of_2(world_size),
+                block_ranks,
+                use_endpoints,
                 multibuffer=False,
             )
             return output
