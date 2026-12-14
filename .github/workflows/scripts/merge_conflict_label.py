@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """Maintain the merge-conflicts label without checking out PR code."""
 
+import http.client
 import json
 import os
 import time
@@ -61,10 +62,28 @@ def github(method, path, body=None):
         return json.load(response)
 
 
+def github_read(*args):
+    """Retry reads only. A failed response to a write may hide a successful mutation or comment."""
+    for attempt, delay in enumerate((1, 2, 4), start=1):
+        try:
+            return github(*args)
+        except urllib.error.HTTPError as error:
+            if error.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            if error.code == 429:
+                delay = int(error.headers.get("Retry-After", 60))
+            reason = f"HTTP {error.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            reason = str(error)
+        print(f"GitHub read failed ({reason}). Retry {attempt}/3 in {delay}s")
+        time.sleep(delay)
+    return github(*args)
+
+
 def graphql(repo, query, **variables):
     owner, name = repo.split("/")
     variables.update(owner=owner, repo=name, label=LABEL)
-    result = github("POST", "graphql", {"query": query, "variables": variables})
+    result = github_read("POST", "graphql", {"query": query, "variables": variables})
     if result.get("errors"):
         raise RuntimeError(result["errors"])
     return result["data"]
@@ -88,7 +107,7 @@ def post_reminder(repo, number):
 
 def reconcile(repo, number, changes):
     """Handle a single PR event directly, without a repository scan."""
-    pr = github("GET", f"repos/{repo}/pulls/{number}")
+    pr = github_read("GET", f"repos/{repo}/pulls/{number}")
     if pr["state"] != "open":
         print(f"PR #{number} is closed. Skipping.")
         return

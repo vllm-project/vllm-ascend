@@ -161,3 +161,32 @@ def test_concurrent_remove_does_not_hide_other_api_failures(api):
     api.side_effect = [pr, urllib.error.HTTPError("", 403, "Forbidden", {}, None)]
     with pytest.raises(urllib.error.HTTPError, match="Forbidden"):
         bot.reconcile("o/r", 1, changes)
+
+
+def test_read_retries_back_off_and_do_not_replay_mutations(api, monkeypatch):
+    delays = []
+    monkeypatch.setattr(bot.time, "sleep", delays.append)
+    api.side_effect = [
+        urllib.error.URLError(ConnectionResetError()),
+        TimeoutError(),
+        urllib.error.HTTPError("", 503, "Unavailable", {}, None),
+        page([snapshot(1, "CONFLICTING")]),
+        ConnectionResetError(),
+    ]
+    with pytest.raises(ConnectionResetError):
+        bot.main()
+    assert delays == [1, 2, 4]
+    assert api.call_args_list[:4] == [api.call_args_list[0]] * 4
+    assert "addLabelsToLabelable" in api.call_args.args[2]["query"]
+
+
+def test_pr_read_respects_rate_limit_and_stops_on_forbidden(api, monkeypatch):
+    delays = []
+    monkeypatch.setattr(bot.time, "sleep", delays.append)
+    api.side_effect = [
+        urllib.error.HTTPError("", 429, "Too Many Requests", {"Retry-After": "15"}, None),
+        urllib.error.HTTPError("", 403, "Forbidden", {}, None),
+    ]
+    with pytest.raises(urllib.error.HTTPError, match="Forbidden"):
+        bot.reconcile("o/r", 1, Counter())
+    assert delays == [15]

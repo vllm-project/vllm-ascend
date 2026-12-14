@@ -26,11 +26,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Reconcile merge conflict labels
+        # Labeling is best effort. The hourly scan can pick up missed changes.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Omit ref so the Contents API always serves the default branch, even for fork PRs.
-          curl -fsSL \
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github.raw+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/merge_conflict_label.py" \
