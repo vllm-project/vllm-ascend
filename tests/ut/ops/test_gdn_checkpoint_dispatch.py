@@ -245,3 +245,43 @@ def test_prebuilt_chunk_selection_matches_fallback():
     got = gdn_checkpoint.select_fla_checkpoint_states(*args, selection=sel)
     torch.testing.assert_close(got, gdn_checkpoint.select_fla_checkpoint_states(*args))
     assert got.flatten().tolist() == [2.0, -1.0, 6.0]
+
+
+@pytest.mark.parametrize("chunk_size", [32, 64])
+@pytest.mark.parametrize(
+    "direct,at_end,transpose", [(True, False, False), (False, False, False), (True, True, False), (True, False, True)]
+)
+def test_fla_export_recurrent_rows(monkeypatch, chunk_size, direct, at_end, transpose):
+    lens = [2 * chunk_size, 3 * chunk_size]
+    offsets = [chunk_size, 3 * chunk_size if at_end else 2 * chunk_size]
+    cu = torch.tensor([0, lens[0], sum(lens)])
+    h = torch.arange(20, dtype=torch.bfloat16).view(1, 5, 1, 2, 2)
+    if transpose:
+        h = h.transpose(-1, -2)
+    final = torch.full((2, 1, 2, 2), -1.0, dtype=h.dtype)
+    sel = gdn_checkpoint.prepare_fla_checkpoint_selection(lens, offsets, chunk_size, torch.device("cpu"))
+    metadata = SimpleNamespace(
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor(offsets)),
+        prefill_query_start_loc=cu,
+        non_spec_prefill_metadata=SimpleNamespace(fla_checkpoint_selection=sel),
+    )
+    layer = SimpleNamespace(
+        kv_cache=(torch.empty(2, 3, 4), torch.empty_like(final)),
+        _ascend_checkpoint_rows=direct,
+        _checkpoint_exporter=SimpleNamespace(export=Mock()),
+    )
+    monkeypatch.setattr(
+        gdn_checkpoint,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda capability: chunk_size == 32),
+    )
+    gdn_checkpoint.export_fla_checkpoint_states(layer, metadata, torch.empty(sum(lens), 4), h, final)
+    args = layer._checkpoint_exporter.export.call_args.kwargs
+    states = args["recurrent_checkpoint"]
+    if direct and not at_end and not transpose:
+        assert states.data_ptr() == h.data_ptr()
+        states = states.index_select(0, args["recurrent_rows"])
+    else:
+        assert "recurrent_rows" not in args
+    torch.testing.assert_close(states[0], h[0, 1])
+    torch.testing.assert_close(states[1], final[1] if at_end else h[0, 4])

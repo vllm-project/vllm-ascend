@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Export selected GDN chunk-start recurrent states to prefix-cache pages."""
 
+import inspect
 from dataclasses import dataclass
 
 import torch
@@ -42,6 +43,9 @@ def initialize_gdn_checkpoints(layer) -> None:
 
     layer._ascend_internal_checkpoint_enabled = True
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
+    layer._ascend_checkpoint_rows = (
+        "recurrent_rows" in inspect.signature(MambaPrefillCheckpointExporter.export).parameters
+    )
     layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
     layer._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=layer.conv_kernel_size - 1)
@@ -139,7 +143,7 @@ def select_fla_checkpoint_states(
     return torch.where((offsets == lengths).view(-1, 1, 1, 1), final_state, selected)
 
 
-def _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens) -> None:
+def _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens, *, rows=None) -> None:
     # Ascend's conv state is [page, history, channel]; the shared exporter
     # accepts [page, channel, history]. Preserve its padded page strides.
     layer._checkpoint_exporter.export(
@@ -147,6 +151,7 @@ def _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens) -> Non
         raw_qkv=raw_qkv,
         conv_state=layer.kv_cache[0].transpose(-1, -2),
         recurrent_checkpoint=states,
+        **({"recurrent_rows": rows} if rows is not None else {}),
         recurrent_state=layer.kv_cache[1],
         cu_seqlens=cu_seqlens,
     )
@@ -157,6 +162,20 @@ def export_fla_checkpoint_states(layer, metadata, raw_qkv, chunk_states, final_s
     cu_seqlens = metadata.prefill_query_start_loc
     chunk_size = 32 if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32) else 64
     selection = getattr(getattr(metadata, "non_spec_prefill_metadata", None), "fla_checkpoint_selection", None)
+    # The exporter can address FLA chunk rows directly. Sequence-end
+    # checkpoints need final_state, so keep the mixed-source fallback.
+    if (
+        selection is not None
+        and selection.is_final is None
+        and selection.chunk_count == chunk_states.shape[1]
+        and selection.indices.numel() == final_state.shape[0]
+        and getattr(layer, "_ascend_checkpoint_rows", False)
+        and chunk_states[0].is_contiguous()
+        and chunk_states.shape[2:] == final_state.shape[1:]
+        and chunk_states.dtype == layer.kv_cache[1].dtype
+    ):
+        _write_gdn_checkpoint(layer, checkpoint, raw_qkv, chunk_states[0], cu_seqlens, rows=selection.indices)
+        return
     states = select_fla_checkpoint_states(
         chunk_states, final_state, cu_seqlens, checkpoint.checkpoint_offsets, chunk_size, selection=selection
     )
