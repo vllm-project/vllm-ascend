@@ -200,15 +200,8 @@ def test_batch_metaserver_dispatches_prompt_list_once():
     async def run_test():
         parent_request_id = "parent"
         request_ids = ("cmpl-parent-0", "cmpl-parent-1", "cmpl-parent-2")
-        request_record = ({"prompt": ["a", "b", "c"]}, 3, "/completions", parent_request_id)
-        state = SimpleNamespace(
-            req_data_dict={request_id: request_record for request_id in request_ids},
-            metaserver_lock=asyncio.Lock(),
-            metaserver_params={parent_request_id: {}},
-            metaserver_expected_ids={parent_request_id: request_ids},
-            metaserver_dispatch_tasks={},
-            metaserver_ready_events={parent_request_id: asyncio.Event()},
-        )
+        state = proxy_example.ProxyState([], [])
+        state.register_request_batch(parent_request_id, request_ids, {"prompt": ["a", "b", "c"]}, 3, "/completions")
         requests = []
         for request_id in request_ids:
             request = MagicMock()
@@ -233,6 +226,8 @@ def test_batch_metaserver_dispatches_prompt_list_once():
         assert dispatch.await_args is not None
         dispatched_params = dispatch.await_args.args[-1]
         assert set(dispatched_params) == set(request_ids)
+        await state.cleanup_request_batch(parent_request_id)
+        assert not state.req_data_dict and not state.metaserver_dispatch_tasks
 
     asyncio.run(run_test())
 

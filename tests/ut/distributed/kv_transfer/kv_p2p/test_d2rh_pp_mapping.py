@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the D2RH PP transfer plan with a mocked transport."""
 
+import threading
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -59,7 +60,7 @@ class PlannerTests(unittest.TestCase):
 
     def prepare_transfer(self, missing=False, host_hit=False):
         w = self.worker
-        w.remote_local_block_map = {"r": {(0, 1, 0): 3}}
+        w._stop_requested = threading.Event()
         w.log_full_block_map = False
         w.remote_metadata_lock = nullcontext()
         w.kv_group2layeridx = {0: (self.spec, [0, 1])}
@@ -101,6 +102,7 @@ class PlannerTests(unittest.TestCase):
         return {
             "request_id": "r",
             "remote_request_id": "r",
+            "block_map": {(0, 1, 0): 3},
             "remote_engine_id": "e",
             "remote_host": "host",
             "remote_port": 10,

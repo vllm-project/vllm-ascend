@@ -19,10 +19,11 @@ def make_transfer(*, ratio=1, hbm_blocks=1, pp_size=1, sliding=False, existing_h
         manager.free_block_map(mapping)
     block_map, hits, misses = manager.alloc_sharded_block_map(([10, 11],), pulls, hashes)
     worker = object.__new__(d2rh.D2RHThread)
+    worker._stop_requested = threading.Event()
     worker.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda *args: {"pp_size": pp_size})
     )
-    worker.remote_local_block_map = {"local-a": block_map, "remote-a": block_map}
+    worker.remote_local_block_map = {}
     worker.cpu_kvcache_manager = manager
     worker.log_full_block_map = False
     worker.remote_metadata_lock = threading.Lock()
@@ -62,6 +63,7 @@ def make_transfer(*, ratio=1, hbm_blocks=1, pp_size=1, sliding=False, existing_h
     request = dict(
         request_id="local-a",
         remote_request_id="remote-a",
+        block_map=block_map,
         remote_engine_id="p",
         remote_host="p-host",
         remote_port=10,
@@ -121,11 +123,20 @@ def test_sliding_window_tail_is_copied_despite_hbm_prefix():
     assert len(manager.cache_by_key) == 2
 
 
+def test_incompatible_block_scales_rejected_before_reads():
+    worker, request, manager, _, _, _, _, calls = make_transfer()
+    worker.remote_block_size_scale["p"][10] = [[2]]
+    with pytest.raises(RuntimeError, match="matching block scales"):
+        worker._handle_request(request)
+    assert not calls and not manager.pin_count and not manager.cache_by_key
+
+
 def test_later_pp_failure_cannot_publish_partial_host_state():
     worker, request, manager, _, _, _, _, calls = make_transfer(pp_size=2, fail_port="p-host:1011")
     with pytest.raises(RuntimeError, match="hop1 transfer failed"):
         worker._handle_request(request)
     assert len(calls) == 2
+    assert set(worker.kv_caches_base_addr["p"]) == {10}
     assert not manager.cache_by_key
     assert not manager.pending_by_key
     assert not manager.pin_count

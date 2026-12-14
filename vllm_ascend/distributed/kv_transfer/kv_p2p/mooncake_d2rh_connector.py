@@ -9,9 +9,10 @@ import random
 import struct
 import threading
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -19,23 +20,28 @@ import numpy as np
 import torch
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from zmq.constants import NOBLOCK, REQ
+from zmq.error import Again
+from zmq.sugar.context import Context
+from zmq.sugar.socket import Socket
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
+    PULL_THREAD_SHUTDOWN_TIMEOUT_SECONDS,
     GroupPull,
     GroupTransferInfo,
     KVCacheSendingThread,
     KVCacheTaskTracker,
     MooncakeAgentMetadata,
-    MooncakeConnectorMetadata,
+    PullId,
     RemotePortInfo,
     SizedDict,
     build_layer_name_to_metadata_idx,
@@ -61,19 +67,22 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     group_concurrent_contiguous as base_group_concurrent_contiguous,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te, invalidate_cached_metadata
 from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer, refresh_block_size
 
 # isort: off
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 # isort: on
 
 GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
 READY_SCHEDULER = b"ready_scheduler"
+PULL_FAILED = b"pull_failed"
+RELEASE_PULL = b"release_pull"
 STAGING_FULL = b"staging_full"
 START_PULL = b"START_PULL"
 
@@ -182,34 +191,131 @@ D2RH_ZMQ_PORT_BASE = 38100
 SCHEDULER_READY_ZMQ_PORT_BASE = 38200
 
 
+@dataclass
+class _PendingPull:
+    remote_request_id: str
+    local_hit_tokens: int = 0
+    ready_ranks: set[int] = field(default_factory=set)
+    failed: bool = False
+    started_at: float = field(default_factory=time.monotonic)
+    admitted: bool = False
+    # Include a START whose reply was lost. The worker may own its pages.
+    started_ports: set[int] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class _PendingRelease:
+    port: int
+    request_id: str
+    remote_request_id: str
+    socket: Socket | None = None
+    deadline: float = 0
+    failures: int = 0
+
+    def poll_ack(self, ctx: Context, host: str, now: float, timeout: float) -> bool:
+        if self.socket is None:
+            path = make_zmq_path("tcp", host, self.port)
+            self.socket = make_zmq_socket(ctx, path, REQ, bind=False, linger=0)
+            payload = msgspec.msgpack.encode((RELEASE_PULL, self.request_id, self.remote_request_id))
+            self.socket.send(payload, flags=NOBLOCK)
+            self.deadline = now + timeout
+        try:
+            reply = self.socket.recv(flags=NOBLOCK)
+        except Again:
+            if now < self.deadline:
+                return False
+            raise TimeoutError("no RELEASE_PULL acknowledgement") from None
+        if reply != b"ACK":
+            raise RuntimeError(f"unexpected RELEASE_PULL response {reply!r}")
+        return True
+
+    def close(self) -> None:
+        if self.socket is not None:
+            self.socket.close(linger=0)
+            self.socket = None
+
+
 class HostListeningThread(threading.Thread):
+    # Limit both cleanup bookkeeping and the number of concurrent REQ sockets.
+    _MAX_RELEASES = 4096
+    _MAX_RELEASE_SOCKETS = 64
+
     def __init__(
         self,
-        all_requests: set[str],
         decode_tp_size: int,
         scheduler_ready_port: int,
     ):
         super().__init__(daemon=True, name="HostListeningThread")
+        self._stop_requested = threading.Event()
         self.port_send_num: dict[str, int] = {}
-        self.all_requests = all_requests
         self.decode_tp_size = max(decode_tp_size, 1)
         self.scheduler_ready_port = scheduler_ready_port
-        self.ready_count: dict[str, int] = defaultdict(int)
+        self.pulls: dict[str, _PendingPull] = {}
 
         self.task_tracker = KVCacheTaskTracker()
-        self.ready_request: set[str] = set()
         self.ready_lock = threading.Lock()
         self.host_ip = get_ip()
-        self.encoder = msgspec.msgpack.Encoder()
-        self.decoder: msgspec.msgpack.Decoder[MooncakeAgentMetadata] = msgspec.msgpack.Decoder(MooncakeAgentMetadata)
-        self.remote_sockets_lock = threading.Lock()
-        self.remote_sockets: dict[  # type: ignore
-            str, deque[zmq.Socket]
-        ] = defaultdict(  # type: ignore
-            deque
-        )
-        self.remote_poller = zmq.Poller()  # type: ignore
+        self.releases: deque[_PendingRelease] = deque()
+        self._active_releases: set[_PendingRelease] = set()
+        self._release_aliases: Counter[str] = Counter()
         self.timeout = 1.0  # seconds
+
+    def queue_release(self, item: _PendingRelease) -> None:
+        # Called under ready_lock. Workers publish both IDs in the same map.
+        self._release_aliases.update((item.request_id, item.remote_request_id))
+        self.releases.append(item)
+
+    def can_start_pull(self, request_id: str, remote_request_id: str) -> bool:
+        # Reserve cancellation space for every possible START. A delayed
+        # release must not unpin a new H2D reader using either old alias.
+        reserved = (len(self.pulls) + 1) * self.decode_tp_size
+        return (
+            len(self.releases) + len(self._active_releases) + reserved <= self._MAX_RELEASES
+            and request_id not in self._release_aliases
+            and remote_request_id not in self._release_aliases
+        )
+
+    def _advance_releases(self, ctx: Context) -> None:
+        # Only the listener owns these sockets. Never wait on one rank while
+        # other ranks are notifying READY or acknowledging a cancellation.
+        now = time.monotonic()
+        with self.ready_lock:
+            for _ in range(min(len(self.releases), self._MAX_RELEASE_SOCKETS)):
+                if self._stop_requested.is_set() or len(self._active_releases) >= self._MAX_RELEASE_SOCKETS:
+                    break
+                item = self.releases.popleft()
+                if item.deadline > now:
+                    self.releases.append(item)
+                else:
+                    self._active_releases.add(item)
+
+        for item in self._active_releases.copy():
+            try:
+                if not item.poll_ack(ctx, self.host_ip, now, self.timeout):
+                    continue
+            except Exception as error:
+                item.failures += 1
+                item.deadline = now + 0.1 * 2 ** min(item.failures - 1, 6)
+                if item.failures in (1, 3):
+                    logger.warning(
+                        "Retrying D2RH release for %s on port %d after %d failures: %s",
+                        item.request_id,
+                        item.port,
+                        item.failures,
+                        error,
+                    )
+            else:
+                item.failures = 0
+            item.close()
+            with self.ready_lock:
+                self._active_releases.remove(item)
+                if item.failures:
+                    self.releases.append(item)
+                else:
+                    for alias in (item.request_id, item.remote_request_id):
+                        self._release_aliases[alias] -= 1
+                        if self._release_aliases[alias] == 0:
+                            del self._release_aliases[alias]
 
     def get_and_clear_finished_requests(self) -> set[str]:
         """
@@ -228,14 +334,59 @@ class HostListeningThread(threading.Thread):
             path = make_zmq_path("tcp", self.host_ip, handshake_port)
             logger.info("Starting scheduler ready listener on path: %s", path)
             with zmq_ctx(zmq.ROUTER, path) as sock:  # type: ignore
-                self.run_busy_loop(sock)
+                try:
+                    self.run_busy_loop(sock)
+                    # Consume any last replies without delaying teardown for offline workers.
+                    if self._active_releases:
+                        self._advance_releases(sock.context)
+                finally:
+                    for item in self._active_releases:
+                        item.close()
         except Exception as e:
             logger.exception("Mooncake KVCacheSendingThread exception: %s", e)
 
+    def shutdown(self) -> None:
+        self._stop_requested.set()
+        if self.ident is not None:
+            self.join(PULL_THREAD_SHUTDOWN_TIMEOUT_SECONDS)
+        if self.is_alive():
+            raise RuntimeError("Timed out stopping D2RH scheduler listener")
+        self.pulls.clear()
+        if self.releases or self._active_releases:
+            # EngineCore stops workers before the scheduler. No reader remains,
+            # and a missing ACK must not prevent the EC connector from closing.
+            logger.warning(
+                "D2RH scheduler stopped with %d unconfirmed staging releases",
+                len(self.releases) + len(self._active_releases),
+            )
+            self.releases.clear()
+            self._active_releases.clear()
+            self._release_aliases.clear()
+
+    def _record_pull_result(self, status: bytes, request_id: str, remote_request_id: str, rank: int) -> bytes:
+        with self.ready_lock:
+            pull = self.pulls.get(request_id)
+            # A late rank still owns its staging blocks. Reject its READY so
+            # that it can release them without reviving a cancelled request.
+            if pull is None or pull.remote_request_id != remote_request_id or pull.failed:
+                return RELEASE_PULL
+            # READY may have reached us even if its ACK was lost. The same
+            # rank's failure report cannot revoke a page already handed to H2D.
+            if pull.admitted or rank in pull.ready_ranks:
+                return b"ACK"
+            if status == READY_SCHEDULER and 0 <= rank < self.decode_tp_size:
+                pull.ready_ranks.add(rank)
+            else:
+                pull.failed = True
+            return b"ACK"
+
     def run_busy_loop(self, sock: zmq.Socket):  # type: ignore
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
-        while True:
+        while not self._stop_requested.is_set():
+            self._advance_releases(sock.context)
             try:
+                if not sock.poll(100, zmq.POLLIN):  # type: ignore[attr-defined]
+                    continue
                 frames = sock.recv_multipart()
                 if len(frames) < 2:
                     logger.error("Invalid message format: %s", frames)
@@ -248,42 +399,17 @@ class HostListeningThread(threading.Thread):
                     continue
 
                 msg = decoder.decode(payload[0])
-                if msg[0] == READY_SCHEDULER:
-                    logger.debug("Got READY_SCHEDULER for request %s", msg[1])
-                    request_id = msg[1]
-                    with self.ready_lock:
-                        self.ready_count[request_id] += 1
-                        if self.ready_count[request_id] >= self.decode_tp_size:
-                            self.ready_request.add(request_id)
-                            del self.ready_count[request_id]
-                    # Acknowledge the request completion.
-                    while True:
-                        try:
-                            # Send ACK to the sender.
-                            sock.send_multipart((identity, b"", b"ACK"), flags=zmq.NOBLOCK)  # type: ignore
-                            break
-                        except zmq.Again:  # type: ignore
-                            # If the socket is not ready, retry sending.
-                            logger.debug("Socket not ready, retrying to send ACK for request %s", msg[1])
-                            time.sleep(0.01)
-                elif msg[0] == STAGING_FULL:
-                    request_id = msg[1]
-                    logger.info(
-                        "CPU staging full for request %s, remove from all_requests to allow retry",
-                        request_id,
-                    )
-                    with self.ready_lock:
-                        self.all_requests.discard(request_id)
-                        self.ready_count.pop(request_id, None)
-                    while True:
-                        try:
-                            sock.send_multipart((identity, b"", b"ACK"), flags=zmq.NOBLOCK)  # type: ignore
-                            break
-                        except zmq.Again:  # type: ignore
-                            logger.debug("Socket not ready, retrying to send ACK for STAGING_FULL %s", msg[1])
-                            time.sleep(0.01)
+                if len(msg) == 4 and msg[0] in (READY_SCHEDULER, PULL_FAILED):
+                    reply = self._record_pull_result(*msg)
                 else:
                     logger.error("Connection listener got unexpected message %s", msg)
+                    reply = RELEASE_PULL
+                while not self._stop_requested.is_set():
+                    try:
+                        sock.send_multipart((identity, b"", reply), flags=zmq.NOBLOCK)  # type: ignore
+                        break
+                    except zmq.Again:  # type: ignore
+                        time.sleep(0.01)
             except Exception as e:
                 logger.error("Connection listener got exception %s: %s", type(e), e)
 
@@ -343,7 +469,7 @@ def get_d2rh_zmq_port(
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = parallel_config.data_parallel_index
     device_index = get_parallel_device_index(tp_rank, tp_size, pp_rank, pcp_rank)
     dp_offset = get_dp_port_offset(dp_rank, tp_size, pp_size, pcp_size)
     base_port = int(kv_transfer_config.get_from_extra_config("d2rh_zmq_port", D2RH_ZMQ_PORT_BASE))
@@ -357,7 +483,7 @@ def get_scheduler_ready_zmq_port(vllm_config: VllmConfig) -> int:
     tp_size = parallel_config.tensor_parallel_size
     pp_size = parallel_config.pipeline_parallel_size
     pcp_size = parallel_config.prefill_context_parallel_size
-    dp_rank = parallel_config.data_parallel_rank
+    dp_rank = parallel_config.data_parallel_index
     dp_offset = get_dp_port_offset(dp_rank, tp_size, pp_size, pcp_size)
     base_port = int(
         kv_transfer_config.get_from_extra_config("d2rh_scheduler_ready_port", SCHEDULER_READY_ZMQ_PORT_BASE)
@@ -714,6 +840,23 @@ class D2RHCPUCacheManager:
         with self.lock:
             return len(self.cache_by_key), len(self.pending_by_key), len(self.free_queue)
 
+    def release_staging(
+        self,
+        mappings: dict[str, StagingBlockMap],
+        request_id: str,
+        remote_request_id: str,
+        expected: StagingBlockMap | None = None,
+    ) -> None:
+        with self.lock:
+            block_map = mappings.get(request_id)
+            if block_map is None or mappings.get(remote_request_id) is not block_map:
+                return
+            if expected is not None and block_map is not expected:
+                return
+            mappings.pop(request_id)
+            mappings.pop(remote_request_id, None)
+        self.free_block_map(block_map)
+
     def free_block_map(self, block_map: dict[tuple[int, ...], int]) -> None:
         with self.lock:
             self._release_blocks_locked(set(block_map.values()))
@@ -765,6 +908,9 @@ class D2RHThread(threading.Thread):
         self.remote_kv_group2layeridx: dict[str, dict[int, dict[int, tuple[dict[str, Any], list[int]]]]] = SizedDict()
 
         self.request_queue: queue.Queue[Any] = queue.Queue()
+        self._stop_requested = threading.Event()
+        self._admission_lock = threading.Lock()
+        self._drained = False
         self.transfer_workers = max(
             1,
             int(vllm_config.kv_transfer_config.get_from_extra_config("d2rh_transfer_workers", 1)),
@@ -797,8 +943,24 @@ class D2RHThread(threading.Thread):
         self.tp_rank = tp_rank
 
     def add_request(self, **kwargs: Any) -> None:
-        kwargs["d2rh_enqueued_at"] = time.perf_counter()
-        self.request_queue.put(kwargs)
+        with self._admission_lock:
+            if self._stop_requested.is_set():
+                raise RuntimeError("D2RH staging is stopping")
+            kwargs["d2rh_enqueued_at"] = time.perf_counter()
+            self.request_queue.put(kwargs)
+
+    def shutdown(self, timeout: float) -> None:
+        with self._admission_lock:
+            if not self._stop_requested.is_set():
+                self._stop_requested.set()
+                self.request_queue.put(None)
+        if self.ident is None:
+            if self.executor is not None:
+                self.executor.shutdown(wait=True)
+            return
+        self.join(timeout)
+        if self.is_alive() or not self._drained:
+            raise RuntimeError("D2RH staging did not drain")
 
     def run(self) -> None:
         try:
@@ -811,11 +973,12 @@ class D2RHThread(threading.Thread):
                 except Exception as e:
                     logger.exception("D2RH ZMQ listener crashed: %s", e)
 
-            threading.Thread(
+            listener = threading.Thread(
                 target=zmq_listener_worker,
                 name=f"D2RH-ZMQListener-TP{self.tp_rank}",
                 daemon=True,
-            ).start()
+            )
+            listener.start()
         except Exception as e:
             logger.exception("Failed to initialize D2RH listener: %s", e)
             return
@@ -823,23 +986,51 @@ class D2RHThread(threading.Thread):
         while True:
             request_data = self.request_queue.get()
             try:
-                if request_data is not None:
-                    if self.executor is None:
-                        self._handle_request_logged(request_data)
-                    else:
-                        self.executor.submit(self._handle_request_logged, request_data)
+                if request_data is None:
+                    break
+                if self.executor is None:
+                    self._handle_request_logged(request_data)
+                else:
+                    self.executor.submit(self._handle_request_logged, request_data)
             except Exception as e:
                 logger.exception("D2RH request processing failed: %s", e)
             finally:
                 self.request_queue.task_done()
 
+        # The caller bounds the join. A timeout leaves the engine and both
+        # host and device registrations alive until all native reads return.
+        listener.join()
+        if self.executor is not None:
+            self.executor.shutdown(wait=True)
+        for sockets in self.remote_sockets.values():
+            for sock in sockets:
+                sock.close(linger=0)
+        self.remote_sockets.clear()
+        self._drained = True
+
     def _handle_request_logged(self, req_meta: dict[str, Any]) -> None:
+        if self._stop_requested.is_set():
+            self.cpu_kvcache_manager.free_block_map(req_meta["block_map"])
+            return
         started_at = time.perf_counter()
         queue_ms = (started_at - req_meta.get("d2rh_enqueued_at", started_at)) * 1000
         try:
+            # P's reservation predates enqueue. Never start a native read
+            # once even the time in D's queue has exhausted its lifetime.
+            if queue_ms >= envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT * 1000:
+                self.cpu_kvcache_manager.free_block_map(req_meta["block_map"])
+                raise TimeoutError("D2RH pull expired in the staging queue")
             self._handle_request(req_meta)
         except Exception as e:
-            logger.exception("D2RH request processing failed: %s", e)
+            logger.exception("D2RH request %s failed: %s", req_meta["request_id"], e)
+            if self._stop_requested.is_set():
+                return
+            try:
+                local, remote = req_meta["request_id"], req_meta["remote_request_id"]
+                if self.send_pull_done(local, remote, PULL_FAILED) == RELEASE_PULL:
+                    self._release_staging(local, remote, req_meta["block_map"])
+            except Exception:
+                logger.exception("Failed to report D2RH failure for request %s", req_meta["request_id"])
         finally:
             total_ms = (time.perf_counter() - started_at) * 1000
             logger.info(
@@ -853,8 +1044,10 @@ class D2RHThread(threading.Thread):
 
     def run_busy_loop(self, sock: zmq.Socket) -> None:  # type: ignore[name-defined]
         decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
-        while True:
+        while not self._stop_requested.is_set():
             try:
+                if not sock.poll(100, zmq.POLLIN):  # type: ignore[attr-defined]
+                    continue
                 frames = sock.recv_multipart()
                 if len(frames) < 2:
                     logger.error("Invalid D2RH message format: %s", frames)
@@ -869,7 +1062,7 @@ class D2RHThread(threading.Thread):
                 pull_ack = b"ACK"
                 if msg[0] == START_PULL:
                     request_id = msg[1]
-                    params: dict[str, Any] | None = None
+                    block_map = None
                     try:
                         params = msg[2]
                         assert params is not None
@@ -902,11 +1095,10 @@ class D2RHThread(threading.Thread):
                             remote_request_id = params.get("remote_request_id")
                             if not isinstance(remote_request_id, str):
                                 remote_request_id = request_id
-                            self.remote_local_block_map[request_id] = block_map
-                            self.remote_local_block_map[remote_request_id] = block_map
                             self.add_request(
                                 request_id=request_id,
                                 remote_request_id=remote_request_id,
+                                block_map=block_map,
                                 remote_host=params["remote_host"],
                                 remote_engine_id=params["remote_engine_id"],
                                 remote_port=params["remote_port"],
@@ -922,22 +1114,17 @@ class D2RHThread(threading.Thread):
                     except Exception as e:
                         # Release any partially created mapping to prevent CPU
                         # staging leaks on handshake/queueing failures.
-                        remote_request_id = request_id
-                        if params is not None:
-                            candidate_request_id = params.get("remote_request_id")
-                            if isinstance(candidate_request_id, str):
-                                remote_request_id = candidate_request_id
-                        block_map = self.remote_local_block_map.pop(remote_request_id, {})
-                        self.remote_local_block_map.pop(request_id, None)
                         if block_map:
                             self.cpu_kvcache_manager.free_block_map(block_map)
                         logger.exception("Failed to handle D2RH START_PULL for request %s: %s", request_id, e)
-                        pull_ack = STAGING_FULL
+                        pull_ack = PULL_FAILED
+                elif msg[0] == RELEASE_PULL:
+                    self._release_staging(msg[1], msg[2])
                 else:
                     logger.error("D2RH listener got unexpected message %s", msg)
-                    pull_ack = STAGING_FULL
+                    pull_ack = PULL_FAILED
 
-                while True:
+                while not self._stop_requested.is_set():
                     try:
                         sock.send_multipart((identity, b"", pull_ack), flags=zmq.NOBLOCK)  # type: ignore
                         break
@@ -946,12 +1133,17 @@ class D2RHThread(threading.Thread):
             except Exception as e:
                 logger.error("D2RH listener exception %s: %s", type(e), e)
 
+    def _release_staging(
+        self, request_id: str, remote_request_id: str, expected: StagingBlockMap | None = None
+    ) -> None:
+        self.cpu_kvcache_manager.release_staging(self.remote_local_block_map, request_id, remote_request_id, expected)
+
     def _handle_request(self, req_meta: dict[str, Any]) -> None:
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
+        block_map = req_meta["block_map"]
         try:
             self._transfer_kv_cache_all_groups(req_meta)
-            block_map = self.remote_local_block_map[remote_request_id]
             self.cpu_kvcache_manager.commit_block_map(
                 block_map,
                 req_meta.get("cacheable_misses", {}),
@@ -969,14 +1161,17 @@ class D2RHThread(threading.Thread):
                 pending,
                 free,
             )
-            self.send_pull_done(request_id)
+            # Publish both aliases together only after every read and P confirmation.
+            with self.cpu_kvcache_manager.lock:
+                if request_id in self.remote_local_block_map or remote_request_id in self.remote_local_block_map:
+                    raise RuntimeError(f"D2RH staging already in use for {request_id}, {remote_request_id}")
+                self.remote_local_block_map[remote_request_id] = block_map
+                self.remote_local_block_map[request_id] = block_map
         except Exception:
-            # Ensure staged CPU blocks are reclaimed if hop1 transfer fails.
-            block_map = self.remote_local_block_map.pop(remote_request_id, {})
-            self.remote_local_block_map.pop(request_id, None)
-            if block_map:
-                self.cpu_kvcache_manager.free_block_map(block_map)
+            self.cpu_kvcache_manager.free_block_map(block_map)
             raise
+        if self.send_pull_done(request_id, remote_request_id) == RELEASE_PULL:
+            self._release_staging(request_id, remote_request_id, block_map)
 
     def _get_hop1_layer_pairs(
         self,
@@ -1019,7 +1214,7 @@ class D2RHThread(threading.Thread):
         remote_handshake_ports: list[int] = req_meta["remote_handshake_ports"]
         group_pulls_by_port: list[list[GroupPull]] = req_meta["group_pulls_by_port"]
         remote_port_send_num = req_meta.get("remote_port_send_num")
-        block_map = self.remote_local_block_map[remote_request_id]
+        block_map = req_meta["block_map"]
         cache_hits: set[StagingBlockKey] = req_meta.get("cache_hits", set())
         cacheable_misses = req_meta.get("cacheable_misses", {})
         if self.log_full_block_map:
@@ -1058,6 +1253,11 @@ class D2RHThread(threading.Thread):
                 spec, indices = self.kv_group2layeridx[group_id]
                 pairs = self._get_hop1_layer_pairs(spec, indices, remote_names)
                 for local_idx, remote_idx in pairs:
+                    if (
+                        self.cpu_block_size_scale[local_idx][0]
+                        != self.remote_block_size_scale[engine_id][handshake_port][remote_idx][0]
+                    ):
+                        raise RuntimeError(f"D2RH requires matching block scales for group {group_id}")
                     resolve_group_cache_slot_pairs(
                         spec,
                         indices,
@@ -1076,7 +1276,9 @@ class D2RHThread(threading.Thread):
                     f"tp_offset={offset}, missing={sorted(missing)}"
                 )
 
-        for remote_handshake_port, group_pulls in zip(remote_handshake_ports, group_pulls_by_port):
+        for port_idx, (remote_handshake_port, group_pulls) in enumerate(
+            zip(remote_handshake_ports, group_pulls_by_port)
+        ):
             port_host, port_engine_id = resolve_remote_host_for_handshake_port(
                 remote_port,
                 remote_handshake_port,
@@ -1091,13 +1293,12 @@ class D2RHThread(threading.Thread):
                 ):
                     self._get_remote_metadata(port_host, remote_handshake_port)
 
-            remote_base_addrs = self.kv_caches_base_addr[port_engine_id][remote_handshake_port]
-            remote_cache_slots = build_layer_name_to_cache_slots(
-                self.remote_kv_group2layeridx[port_engine_id][remote_handshake_port]
-            )
-            remote_block_size_scale = self.remote_block_size_scale[port_engine_id][remote_handshake_port]
-            remote_block_stride_per_addr = self.remote_block_stride_per_addr[port_engine_id][remote_handshake_port]
-            session_id = f"{port_host}:{self.remote_te_port[port_engine_id][remote_handshake_port]}"
+                remote_base_addrs = self.kv_caches_base_addr[port_engine_id][remote_handshake_port]
+                remote_groups = self.remote_kv_group2layeridx[port_engine_id][remote_handshake_port]
+                remote_block_size_scale = self.remote_block_size_scale[port_engine_id][remote_handshake_port]
+                remote_block_stride_per_addr = self.remote_block_stride_per_addr[port_engine_id][remote_handshake_port]
+                session_id = f"{port_host}:{self.remote_te_port[port_engine_id][remote_handshake_port]}"
+            remote_cache_slots = build_layer_name_to_cache_slots(remote_groups)
             src_list: list[int] = []
             dst_list: list[int] = []
             length_list: list[int] = []
@@ -1220,8 +1421,21 @@ class D2RHThread(threading.Thread):
                             length_list.append(inner_block_len * len(local_block_id))
 
             if src_list:
+                if self._stop_requested.is_set():
+                    raise RuntimeError("D2RH staging is stopping")
                 _bt_start = time.perf_counter()
-                ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+                try:
+                    ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
+                    if ret < 0:
+                        raise RuntimeError(f"D2RH hop1 transfer failed, ret: {ret}")
+                except Exception:
+                    invalidate_cached_metadata(
+                        self.kv_caches_base_addr[port_engine_id],
+                        remote_handshake_port,
+                        remote_base_addrs,
+                        self.remote_metadata_lock,
+                    )
+                    raise
                 _bt_end = time.perf_counter()
                 logger.info(
                     "[batch_transfer_sync_read] elapsed: %.6f s, src_list length: %d, total bytes: %d",
@@ -1229,30 +1443,35 @@ class D2RHThread(threading.Thread):
                     len(src_list),
                     sum(length_list),
                 )
-                if ret < 0:
-                    raise RuntimeError(f"D2RH hop1 transfer failed, ret: {ret}")
             self._send_done_recv_signal(
                 remote_request_id,
                 port_host,
                 remote_handshake_port,
                 remote_port_send_num,
+                port_idx,
             )
 
-    def _get_remote_metadata(self, remote_host: str, remote_handshake_port: int) -> None:
-        sock: zmq.Socket | None = None  # type: ignore[name-defined]
+    def _exchange(self, host: str, port: int, message: tuple) -> bytes:
+        path = f"{host}:{port}"
+        sock = self._get_remote_socket(host, port)
         try:
-            sock = self._get_remote_socket(remote_host, remote_handshake_port)
-            ensure_zmq_send(sock, self.encoder.encode((GET_META_MSG, "")), f"{remote_host}:{remote_handshake_port}")
-            metadata_bytes = self._recv_from_socket(sock, f"{remote_host}:{remote_handshake_port}")
-            agent_meta = self.decoder.decode(metadata_bytes)
-            self.kv_caches_base_addr[agent_meta.engine_id][remote_handshake_port] = agent_meta.kv_caches_base_addr
-            self.remote_te_port[agent_meta.engine_id][remote_handshake_port] = agent_meta.te_rpc_port
-            self.remote_block_size_scale[agent_meta.engine_id][remote_handshake_port] = agent_meta.block_size_scale
-            self.remote_block_stride_per_addr[agent_meta.engine_id][remote_handshake_port] = agent_meta.block_strides
-            self.remote_kv_group2layeridx[agent_meta.engine_id][remote_handshake_port] = agent_meta.kv_group2layeridx
-        finally:
-            if sock is not None:
-                self._return_remote_socket(sock, remote_host, remote_handshake_port)
+            ensure_zmq_send(sock, self.encoder.encode(message), path)
+            response = self._recv_from_socket(sock, path)
+        except Exception:
+            # A REQ socket cannot send again until its matching reply arrives.
+            sock.close(linger=0)
+            raise
+        self._return_remote_socket(sock, host, port)
+        return response
+
+    def _get_remote_metadata(self, remote_host: str, remote_handshake_port: int) -> None:
+        metadata_bytes = self._exchange(remote_host, remote_handshake_port, (GET_META_MSG, ""))
+        agent_meta = self.decoder.decode(metadata_bytes)
+        self.kv_caches_base_addr[agent_meta.engine_id][remote_handshake_port] = agent_meta.kv_caches_base_addr
+        self.remote_te_port[agent_meta.engine_id][remote_handshake_port] = agent_meta.te_rpc_port
+        self.remote_block_size_scale[agent_meta.engine_id][remote_handshake_port] = agent_meta.block_size_scale
+        self.remote_block_stride_per_addr[agent_meta.engine_id][remote_handshake_port] = agent_meta.block_strides
+        self.remote_kv_group2layeridx[agent_meta.engine_id][remote_handshake_port] = agent_meta.kv_group2layeridx
 
     def _send_done_recv_signal(
         self,
@@ -1260,35 +1479,21 @@ class D2RHThread(threading.Thread):
         remote_host: str,
         remote_handshake_port: int,
         remote_port_send_num: dict[int, Any] | None = None,
+        port_idx: int = 0,
     ) -> None:
-        sock: zmq.Socket | None = None  # type: ignore[name-defined]
-        try:
-            sock = self._get_remote_socket(remote_host, remote_handshake_port)
-            remote_path = f"{remote_host}:{remote_handshake_port}"
-            ensure_zmq_send(
-                sock,
-                self.encoder.encode((DONE_RECVING_MSG, request_id, remote_port_send_num or {})),
-                remote_path,
-            )
-            resp = self._recv_from_socket(sock, remote_path)
-            if resp != b"ACK":
-                raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
-        finally:
-            if sock is not None:
-                self._return_remote_socket(sock, remote_host, remote_handshake_port)
+        message: tuple = (DONE_RECVING_MSG, request_id, remote_port_send_num or {})
+        if remote_port_send_num and remote_port_send_num[remote_handshake_port]["num"] > 1:
+            message = (*message, (self.d2rh_handshake_port, 0, port_idx))
+        resp = self._exchange(remote_host, remote_handshake_port, message)
+        if resp != b"ACK":
+            raise RuntimeError(f"Failed to receive ACK, resp: {resp!r}")
 
-    def send_pull_done(self, request_id: str) -> None:
-        sock: zmq.Socket | None = None  # type: ignore[name-defined]
-        try:
-            sock = self._get_remote_socket(self.host_ip, self.scheduler_ready_port)
-            scheduler_path = f"{self.host_ip}:{self.scheduler_ready_port}"
-            ensure_zmq_send(sock, self.encoder.encode((READY_SCHEDULER, request_id)), scheduler_path)
-            resp = self._recv_from_socket(sock, scheduler_path)
-            if resp != b"ACK":
-                raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
-        finally:
-            if sock is not None:
-                self._return_remote_socket(sock, self.host_ip, self.scheduler_ready_port)
+    def send_pull_done(self, request_id: str, remote_request_id: str, status: bytes = READY_SCHEDULER) -> bytes:
+        message = (status, request_id, remote_request_id, self.tp_rank)
+        resp = self._exchange(self.host_ip, self.scheduler_ready_port, message)
+        if resp not in (b"ACK", RELEASE_PULL):
+            raise RuntimeError(f"Unexpected D2RH scheduler response: {resp!r}")
+        return resp
 
     def _get_remote_socket(self, remote_host: str, remote_handshake_port: int) -> zmq.Socket:  # type: ignore[name-defined]
         remote_path = make_zmq_path("tcp", remote_host, remote_handshake_port)
@@ -1356,8 +1561,10 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
     def _transfer_kv_cache_all_groups(self, req_meta: dict[str, Any]) -> None:
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
-        block_map = self.remote_local_block_map.get(remote_request_id) or self.remote_local_block_map.get(request_id)
-        if block_map is None:
+        if not req_meta.get("awaiting_kvs", True):
+            return
+        block_map = self.remote_local_block_map.get(request_id)
+        if block_map is None or self.remote_local_block_map.get(remote_request_id) is not block_map:
             raise RuntimeError(f"CPU staging block map missing for request {remote_request_id}.")
         if self.log_full_block_map:
             logger.info("[H2D Thread] block_map: %s", block_map)
@@ -1372,18 +1579,21 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         cpu_remote_block_ids_groups: list[list[int]] = []
         for group_id, group_block_ids in enumerate(remote_block_ids):
             group_remote_tp_offset = offset_by_group.get(group_id, 0)
+            # V1 expands attention pages to kernel blocks. The hop-1 map
+            # still keys logical pages, so preserve each intra-page offset.
+            spec, layers = self.kv_group2layeridx[group_id]
+            scale = 1
+            if layers and spec["kv_cache_spec_type"] not in ("MambaSpec", "CircularBufferSpec"):
+                scale = self.cpu_block_size_scale[layers[0]][0]
             mapped_group_block_ids: list[int] = []
             for block_id in group_block_ids:
-                key_with_offset = (group_id, block_id, group_remote_tp_offset)
-                key_legacy = (group_id, block_id)
-                if key_with_offset in block_map:
-                    mapped_group_block_ids.append(block_map[key_with_offset])
-                elif key_legacy in block_map:
-                    mapped_group_block_ids.append(block_map[key_legacy])
-                else:
+                page, offset = divmod(block_id, scale)
+                host_page = block_map.get((group_id, page, group_remote_tp_offset), block_map.get((group_id, page)))
+                if host_page is None:
                     raise RuntimeError(
-                        f"CPU staging block map missing key {(group_id, block_id)} for request {remote_request_id}."
+                        f"CPU staging block map missing key {(group_id, page)} for request {remote_request_id}."
                     )
+                mapped_group_block_ids.append(host_page * scale + offset)
             cpu_remote_block_ids_groups.append(mapped_group_block_ids)
         cpu_remote_block_ids: BlockIds = tuple(cpu_remote_block_ids_groups)
         cpu_req_meta = dict(req_meta)
@@ -1712,13 +1922,15 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         remote_host: str,
         remote_handshake_port: int,
         remote_port_send_num: dict[int, RemotePortInfo],
-    ) -> None:
+        pull_id: PullId | None = None,
+    ) -> bool:
         # D2RHThread already acknowledged the P-to-Host transfer. H2D reads
         # only the staged copy, so it must not complete the P request again.
         # Preserve base cleanup for CP peers that did not participate in a
         # pull and therefore received no first-hop completion notification.
         if remote_port_send_num and remote_port_send_num[remote_handshake_port]["num"] == 0:
-            super()._send_done_recv_signal(request_id, remote_host, remote_handshake_port, remote_port_send_num)
+            return super()._send_done_recv_signal(request_id, remote_host, remote_handshake_port, remote_port_send_num)
+        return True
 
     def _mark_request_task_done(self, request_id: str, all_task_done: bool) -> bool:
         # all_task_done marks the last SUBMITTED shard, not the last completed
@@ -1727,13 +1939,11 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         # every H2D read has returned, including on a failed-transfer path.
         completed = super()._mark_request_task_done(request_id, all_task_done)
         if completed:
-            remote_request_id = self._h2d_remote_request_ids.pop(request_id, request_id)
-            block_map = self.remote_local_block_map.pop(remote_request_id, None)
-            local_block_map = self.remote_local_block_map.pop(request_id, None)
-            if block_map is None:
-                block_map = local_block_map
-            if block_map:
-                self.cpu_kvcache_manager.free_block_map(block_map)
+            remote_request_id = self._h2d_remote_request_ids.pop(request_id, None)
+            # An empty receive for a rejected D request may share another
+            # request's P ID. Only the owner of both aliases can unpin it.
+            if remote_request_id is not None:
+                self.cpu_kvcache_manager.release_staging(self.remote_local_block_map, request_id, remote_request_id)
         return completed
 
 
@@ -1770,22 +1980,26 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             )
         # Use the same hash granularity as Request, not the transfer page size.
         # Older runtimes without the resolver retain the token-chain fallback.
-        self._decode_hash_block_size: int | None = None
+        self._request_hash_block_size = getattr(kv_cache_config, "hash_block_size", None)
         resolve_block_sizes = getattr(kv_cache_utils, "resolve_kv_cache_block_sizes", None)
-        if (
-            self.kv_role == "kv_consumer"
-            and self.host_cache_hash_source == "decode"
-            and resolve_block_sizes is not None
-        ):
-            _, self._decode_hash_block_size = resolve_block_sizes(kv_cache_config, vllm_config)
+        if not self._request_hash_block_size and resolve_block_sizes is not None and kv_cache_config.kv_cache_groups:
+            _, self._request_hash_block_size = resolve_block_sizes(kv_cache_config, vllm_config)
         if self.kv_role == "kv_consumer":
-            self.all_requests: set[str] = set()
             self.listeningthread = HostListeningThread(
-                self.all_requests,
                 self._decode_tp_size,
                 get_scheduler_ready_zmq_port(vllm_config),
             )
             self.listeningthread.start()
+
+    def shutdown(self) -> None:
+        if self.kv_role == "kv_consumer":
+            try:
+                self.listeningthread.shutdown()
+            finally:
+                for sockets in self.remote_sockets.values():
+                    for sock in sockets:
+                        self._discard_remote_socket(sock)
+                self.remote_sockets.clear()
 
     def _get_scheduler_block_size(self) -> int:
         for group in self.kv_cache_config.kv_cache_groups:
@@ -1813,22 +2027,37 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             )
         return super()._get_group_transfer_info(group)
 
-    def _d2rh_prefix_fingerprint(self, request: "Request", end_token: int) -> bytes:
+    @staticmethod
+    def _can_hash_token_tail(request: "Request", start: int) -> bool:
+        # A chained prefix already covers salt and LoRA. Media and embeddings
+        # can add new identities anywhere in the remaining token range.
+        if getattr(request, "mm_features", None) or getattr(request, "prompt_embeds", None) is not None:
+            return False
+        return start > 0 or not (getattr(request, "cache_salt", None) or getattr(request, "lora_request", None))
+
+    def _d2rh_prefix_fingerprint(self, request: "Request", end_token: int) -> bytes | None:
         """Stable-within-engine fingerprint for KV content through end_token.
 
         Request.block_hashes is a chained hash, so the final complete hash
         already represents every complete token block before it.  Hash the
         remaining partial-block tokens explicitly to cover the prompt tail.
         """
-        hash_block_size = int(getattr(self.vllm_config.cache_config, "hash_block_size", None) or self.block_size)
+        hash_block_size = (
+            getattr(self, "_request_hash_block_size", None)
+            or getattr(self.vllm_config.cache_config, "hash_block_size", None)
+            or self.block_size
+        )
         complete_hashes = min(end_token // hash_block_size, len(request.block_hashes))
+        start = complete_hashes * hash_block_size
+        if not end_token or (start < end_token and not self._can_hash_token_tail(request, start)):
+            return None
         digest = hashlib.sha256()
         digest.update(b"d2rh-host-cache-v1")
         digest.update(struct.pack(">Q", end_token))
         if complete_hashes:
             digest.update(bytes(request.block_hashes[complete_hashes - 1]))
         token_ids = request.prompt_token_ids or []
-        for token_id in token_ids[complete_hashes * hash_block_size : end_token]:
+        for token_id in token_ids[start:end_token]:
             digest.update(struct.pack(">q", int(token_id)))
         return digest.digest()
 
@@ -1846,7 +2075,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             if group_info.is_state_group:
                 state_hash = self._d2rh_prefix_fingerprint(request, prompt_len)
                 pairs = [
-                    (block_id, hashlib.sha256(state_hash + struct.pack(">I", idx)).digest())
+                    (block_id, hashlib.sha256(state_hash + struct.pack(">I", idx)).digest() if state_hash else None)
                     for idx, block_id in enumerate(blocks)
                 ]
             else:
@@ -1878,7 +2107,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             else:
                 # KV transfer parameters cross the OpenAI HTTP boundary, so
                 # keep them JSON serializable. D workers decode hex to bytes.
-                result.append([pair[1].hex() for pair in pairs])
+                result.append([digest.hex() if digest else None for _, digest in pairs])
         return tuple(result)
 
     def _d2rh_get_decode_endpoint_hashes(
@@ -1892,10 +2121,12 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         identity such as salt. Include partial hash-block tokens explicitly.
         The separate namespace prevents mixing these keys with legacy chains.
         """
-        hash_block_size = getattr(self, "_decode_hash_block_size", None)
+        hash_block_size = getattr(self, "_request_hash_block_size", None)
         block_hashes = getattr(request, "block_hashes", ())
         tokens = request.prompt_token_ids or []
-        if not hash_block_size or not block_hashes or len(block_hashes) < len(tokens) // hash_block_size:
+        # P may leave the final token for D. Never key a partial page as full.
+        prompt_len = self._state_prefill_token_count(len(tokens))
+        if not hash_block_size or not block_hashes or len(block_hashes) < prompt_len // hash_block_size:
             return None
         cp_size = max(1, self.pcp_size * self.dcp_size)
         result: list[list[str | None]] = []
@@ -1904,23 +2135,27 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             if not count:
                 result.append([])
                 continue
-            tokens_per_block = max(1, len(tokens)) if info.is_state_group else info.tokens_per_block * cp_size
-            total_blocks = math.ceil(len(tokens) / tokens_per_block)
+            tokens_per_block = max(1, prompt_len) if info.is_state_group else info.tokens_per_block * cp_size
+            total_blocks = math.ceil(prompt_len / tokens_per_block)
             if not info.is_state_group and count > total_blocks:
                 result.append([None] * count)
                 continue
             first = total_blocks - count if info.blocks_per_window and not info.is_state_group else 0
             group_hashes: list[str | None] = []
             for index in range(count):
-                end = len(tokens) if info.is_state_group else min((first + index + 1) * tokens_per_block, len(tokens))
+                end = prompt_len if info.is_state_group else min((first + index + 1) * tokens_per_block, prompt_len)
                 complete = end // hash_block_size
                 # Without one complete Request hash, retain the established
                 # fallback rather than inventing an incomplete cache identity.
                 if not complete:
                     return None
+                start = complete * hash_block_size
+                if start < end and not self._can_hash_token_tail(request, start):
+                    group_hashes.append(None)
+                    continue
                 digest = hashlib.sha256(b"d2rh-decode-host-cache-v2" + struct.pack(">IQ", group_id, end))
                 digest.update(bytes(block_hashes[complete - 1]))
-                for token_id in tokens[complete * hash_block_size : end]:
+                for token_id in tokens[start:end]:
                     digest.update(struct.pack(">q", int(token_id)))
                 if info.is_state_group:
                     digest.update(struct.pack(">I", index))
@@ -1942,8 +2177,10 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         endpoint_hashes = self._d2rh_get_decode_endpoint_hashes(request, remote_block_ids)
         if endpoint_hashes is not None:
             return endpoint_hashes
+        if not self._can_hash_token_tail(request, 0):
+            return tuple([None] * len(group) for group in remote_block_ids)
         token_ids = request.prompt_token_ids or []
-        prompt_len = len(token_ids)
+        prompt_len = self._state_prefill_token_count(len(token_ids))
         token_bytes = np.asarray(token_ids, dtype=np.int64).tobytes()
         cp_size = max(1, self.pcp_size * self.dcp_size)
         result: list[list[str | None]] = []
@@ -1994,6 +2231,8 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         request: "Request",
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
+        if self.kv_role == "kv_consumer":
+            self._cancel_pending_pull(request)
         delay_free, params = super().request_finished(request, block_ids)
         if self.host_cache_hash_source == "prefill" and params is not None:
             remote_block_ids: BlockIds = params["remote_block_ids"]
@@ -2116,13 +2355,13 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         pull_params["decode_tp_rank"] = decode_tp_rank
         return pull_params
 
-    def _send_start_pull(self, request_id: str, params: dict[str, Any], d2rh_port: int) -> bytes:
+    def _send_pull_command(self, message: tuple, d2rh_port: int) -> bytes:
         sock: zmq.Socket | None = None  # type: ignore[name-defined]
         reusable = False
         try:
             sock = self._get_remote_socket(self.local_host, d2rh_port)
             d2rh_path = f"{self.local_host}:{d2rh_port}"
-            ensure_zmq_send(sock, self.encoder.encode((START_PULL, request_id, params)), d2rh_path)
+            ensure_zmq_send(sock, self.encoder.encode(message), d2rh_path)
             response = ensure_zmq_recv(sock, self.remote_poller, d2rh_path, timeout=self.timeout)
             reusable = True
             return response
@@ -2160,13 +2399,40 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             self.remote_poller.unregister(sock)
         sock.close(linger=0)
 
+    def _cancel_pending_pull(self, request: "Request") -> None:
+        with self.listeningthread.ready_lock:
+            pulls = self.listeningthread.pulls
+            pull = pulls.get(request.request_id)
+            if pull is None:
+                return
+            if pull.admitted:
+                # Once dispatched, only the final H2D reader may unpin the pages.
+                if self._reqs_need_recv.pop(request.request_id, None) is None:
+                    return
+                self._reqs_in_batch.discard(request.request_id)
+            for port in pull.started_ports:
+                self.listeningthread.queue_release(_PendingRelease(port, request.request_id, pull.remote_request_id))
+            del pulls[request.request_id]
+        # No H2D load may follow this request, even if allocation is deferred
+        # and the scheduler asks for a cache hit again.
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["do_remote_prefill"] = False
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
             # START_PULL serializes a copy of params. Publish the D-local
             # prefix hit before that message is built and sent.
             params["num_computed_tokens"] = num_computed_tokens
-            if request.request_id not in self.all_requests:
+            listener = self.listeningthread
+            remote_id = params.get("remote_request_id") or request.request_id
+            with listener.ready_lock:
+                pull = listener.pulls.get(request.request_id)
+                if pull is None and not listener.can_start_pull(request.request_id, remote_id):
+                    logger.warning("D2RH staging cleanup pending, prefilling request %s locally", request.request_id)
+                    params["do_remote_prefill"] = False
+                    return 0, False
+            if pull is None:
                 block_hashes = request.block_hashes
                 first_hash = bytes(block_hashes[0]).hex()[:16] if block_hashes else "none"
                 probe_idx = min(len(block_hashes) - 1, int(len(block_hashes) * 0.90))
@@ -2179,39 +2445,53 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                     first_hash,
                     probe_hash,
                 )
-                got_staging_full = False
                 decode_block_hashes = None
                 if self.host_cache_hash_source == "decode":
                     decode_block_hashes = self._d2rh_get_decode_block_hashes(
                         request,
                         tuple(params.get("remote_block_ids") or ()),
                     )
+                # A worker can finish before START_PULL returns its ACK.
+                pull = _PendingPull(remote_id, num_computed_tokens)
+                with listener.ready_lock:
+                    listener.pulls[request.request_id] = pull
                 for decode_tp_rank in range(self._decode_tp_size):
+                    with listener.ready_lock:
+                        if pull.failed:
+                            break
                     d2rh_port = get_d2rh_zmq_port(self.vllm_config, decode_tp_rank)
                     pull_params = self._build_start_pull_params(request.request_id, params, decode_tp_rank)
                     if decode_block_hashes is not None:
                         pull_params["d2rh_block_hashes"] = decode_block_hashes
-                    resp = self._send_start_pull(request.request_id, pull_params, d2rh_port)
-                    if resp == STAGING_FULL:
-                        got_staging_full = True
-                        break
+                    pull.started_ports.add(d2rh_port)
+                    try:
+                        resp = self._send_pull_command((START_PULL, request.request_id, pull_params), d2rh_port)
+                    except Exception:
+                        logger.exception("D2RH START_PULL failed for request %s", request.request_id)
+                        resp = None
+                    if resp in (STAGING_FULL, PULL_FAILED):
+                        pull.started_ports.discard(d2rh_port)
+                    # STAGING_FULL may be permanent for an oversized request.
+                    # Never resubmit ranks that may already have freed P's KV.
                     if resp != b"ACK":
-                        raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
-                if got_staging_full:
-                    with self.listeningthread.ready_lock:
-                        self.all_requests.discard(request.request_id)
-                        self.listeningthread.ready_count.pop(request.request_id, None)
-                    return None, False  # type: ignore[return-value]
-                self.all_requests.add(request.request_id)
+                        with listener.ready_lock:
+                            pull.failed = True
+                        break
 
-            with self.listeningthread.ready_lock:
-                if request.request_id not in self.listeningthread.ready_request:
-                    return None, False  # type: ignore[return-value]
-                token_ids = request.prompt_token_ids or []
-                actual = self._state_prefill_token_count(len(token_ids))
-                params["num_computed_tokens"] = num_computed_tokens
-                count = max(actual - num_computed_tokens, 0)
-                return count, count > 0
+            with listener.ready_lock:
+                # Hop 1 skipped D's original prefix. It was not pinned during
+                # staging, so a shorter local hit would read unwritten slots.
+                if not pull.failed and num_computed_tokens >= pull.local_hit_tokens:
+                    if len(pull.ready_ranks) == self._decode_tp_size:
+                        actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
+                        count = max(actual - num_computed_tokens, 0)
+                        return count, count > 0
+                    # Bound the wait even if the failure notification was lost.
+                    if time.monotonic() - pull.started_at < envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT:
+                        return None, False  # type: ignore[return-value]
+            logger.warning("D2RH staging unavailable for request %s, prefilling locally", request.request_id)
+            self._cancel_pending_pull(request)
+            return 0, False
 
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
             self._truncate_request_for_prefill(request)
@@ -2220,9 +2500,11 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         if self.kv_role == "kv_consumer":
             with self.listeningthread.ready_lock:
-                self.all_requests.discard(request.request_id)
-                self.listeningthread.ready_request.discard(request.request_id)
-                self.listeningthread.ready_count.pop(request.request_id, None)
+                pulls = self.listeningthread.pulls
+                if num_external_tokens and request.request_id in pulls:
+                    pulls[request.request_id].admitted = True
+                else:
+                    pulls.pop(request.request_id, None)
         super().update_state_after_alloc(request, blocks, num_external_tokens)
 
 
@@ -2232,6 +2514,22 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
         self._is_hma_required: bool = bool(getattr(self, "_is_hma_required", False))
         self.remote_local_block_map: dict[str, dict[tuple[int, ...], int]] = {}
         self.d2rh_thread: D2RHThread | None = None
+
+    def shutdown(self) -> None:
+        if self.d2rh_thread is not None:
+            # A first-hop synchronous read can outlast the ordinary control
+            # thread timeout. Honor the engine's longer drain budget.
+            timeout = max(PULL_THREAD_SHUTDOWN_TIMEOUT_SECONDS, self.vllm_config.shutdown_timeout)
+            self.d2rh_thread.shutdown(timeout)
+            self.d2rh_thread.engine = None
+            self.d2rh_thread = None
+        super().shutdown()
+
+    def release_registered_buffers(self) -> None:
+        super().release_registered_buffers()
+        # Keep the arena alive through failed unregistration and its retry.
+        self.remote_local_block_map.clear()
+        self.cpu_caches_hold: list[torch.Tensor] = []
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
@@ -2284,6 +2582,9 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
 
         register_regions = self._get_register_regions(kv_caches)
         validate_register_region_count(register_regions)
+        # The shared registration includes the pinned host arena on D.
+        self._main_buffers_registered = True
+        self._shutdown_complete = False
         global_te.register_buffer(register_regions.ptrs, register_regions.lengths)
 
         logger.debug(
@@ -2548,6 +2849,7 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
             self._prefill_pp_layer_partition,
             self.kv_group2layeridx,
             self.block_size_scale,
+            use_request_level_recv_errors=self._use_request_level_recv_errors,
             cpu_kv_caches_base_addr=self.cpu_kv_caches_base_addr,
             cpu_block_len_per_addr=self.cpu_block_len_per_addr,
             cpu_block_stride_per_addr=self.cpu_block_stride_per_addr,
@@ -2561,35 +2863,25 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
 class MooncakeD2RHConnectorV1(BaseMooncakeConnector):
     """V1 connector interface with D Host staging scheduler/worker extensions."""
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        role: KVConnectorRole,
-        kv_cache_config: KVCacheConfig | None = None,
-    ):
-        assert vllm_config.kv_transfer_config is not None
-        self._kv_transfer_config = vllm_config.kv_transfer_config
-        self.engine_id = self._kv_transfer_config.engine_id
-        self._connector_metadata = MooncakeConnectorMetadata()
-        self.connector_scheduler: MooncakeConnectorScheduler | None
-        self.connector_worker: MooncakeConnectorWorker | None
+    @staticmethod
+    def _get_connector_classes() -> tuple[type[MooncakeConnectorScheduler], type[MooncakeConnectorWorker]]:
+        return MooncakeConnectorScheduler, MooncakeConnectorWorker
 
-        if role == KVConnectorRole.SCHEDULER:
-            assert kv_cache_config is not None
-            self.connector_scheduler = MooncakeConnectorScheduler(
-                vllm_config,
-                str(self.engine_id),
-                kv_cache_config,
-            )
-            self.connector_worker = None
-        elif role == KVConnectorRole.WORKER:
-            assert kv_cache_config is not None
-            self.connector_scheduler = None
-            self.connector_worker = MooncakeConnectorWorker(
-                vllm_config,
-                str(self.engine_id),
-                kv_cache_config,
-            )
+    def update_connector_output(self, connector_output: "KVConnectorOutput") -> None:
+        scheduler = self.connector_scheduler
+        if not connector_output.finished_recving or not isinstance(scheduler, MooncakeConnectorScheduler):
+            return
+        if scheduler.kv_role == "kv_consumer":
+            listener = scheduler.listeningthread
+            with listener.ready_lock:
+                for request_id in connector_output.finished_recving:
+                    if (pull := listener.pulls.get(request_id)) and pull.admitted:
+                        del listener.pulls[request_id]
+
+    def shutdown(self) -> None:
+        if isinstance(self.connector_scheduler, MooncakeConnectorScheduler):
+            self.connector_scheduler.shutdown()
+        super().shutdown()
 
 
 # Preserve the configured connector name for external plugin loading.
