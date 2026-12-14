@@ -11,6 +11,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
 _WORD_BYTES = torch.int32.itemsize
+_MAX_FIELD_BYTES = 1024
 
 _PAGE_ROWS = 64
 _CACHE_ROW_BYTES = 1000
@@ -139,6 +140,35 @@ def gather_paged_field(cache, table, positions, page_size, start, end):
             num_warps=4,
         )
     return output.view(torch.uint8)
+
+
+def supports_paged_field_gather(
+    cache: torch.Tensor,
+    table: torch.Tensor,
+    positions: torch.Tensor,
+    start: int,
+    end: int,
+    step: int = 1,
+) -> bool:
+    return (
+        HAS_TRITON
+        and cache.device.type == "npu"
+        and cache.dtype == torch.uint8
+        and cache.ndim == 2
+        and cache.is_contiguous()
+        and cache.storage_offset() % _WORD_BYTES == 0
+        and cache.shape[-1] % _WORD_BYTES == 0
+        and step == 1
+        and 0 < end - start <= _MAX_FIELD_BYTES
+        and start % _WORD_BYTES == end % _WORD_BYTES == 0
+        and positions.device == table.device == cache.device
+        and positions.dtype in (torch.int32, torch.int64)
+        and table.dtype in (torch.int32, torch.int64)
+        and positions.is_contiguous()
+        and table.ndim in (1, 2)
+        and table.stride(-1) == 1
+        and (table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= table.shape[0]))
+    )
 
 
 def supports_paged_cache_copy(cache, table, block_size):
