@@ -3123,3 +3123,16 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize("order,rows", [(1, [0, 1, 2, 3]), (-1, [2, 3, 0, 1]), (0, [1, 3, 0, 2])])
+def test_packed_projection_order(order, rows):
+    from vllm_ascend.attention.gdn import _partition_packed_gdn_tokens
+
+    values = torch.arange(12).view(1, 4, 3)
+    indices = torch.tensor(rows)
+    spec, other = _partition_packed_gdn_tokens(values, 1, indices, 2, order)
+    torch.testing.assert_close(spec, values[:, rows[:2]])
+    torch.testing.assert_close(other, values[:, rows[2:]])
+    if order:
+        assert spec.untyped_storage().data_ptr() == values.untyped_storage().data_ptr()

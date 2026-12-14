@@ -1369,7 +1369,22 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             and spec_token_indx.numel() + non_spec_token_indx.numel() == m.num_actual_tokens
             and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
         ):
-            attn_metadata.gdn_packed_token_indices = torch.cat((spec_token_indx, non_spec_token_indx))
+            # A stable partition is a pair of views if live rows change kind once.
+            flags = spec_sequence_masks_cpu.tolist() if spec_sequence_masks_cpu is not None else []
+            lengths = query_start_loc_cpu.diff().tolist()
+            runs = []
+            for flag, count in zip(flags, lengths, strict=False):
+                if count and (not runs or flag != runs[-1]):
+                    runs.append(flag)
+            order = 0
+            if len(runs) == 2 and len(flags) == len(lengths) and sum(lengths) == m.num_actual_tokens:
+                if sum(n for f, n in zip(flags, lengths, strict=True) if f) == spec_token_indx.numel():
+                    order = 1 if runs[0] else -1
+            attn_metadata.gdn_token_order = order
+            attn_metadata.gdn_packed_token_indices = (
+                spec_token_indx if order else torch.cat((spec_token_indx, non_spec_token_indx))
+            )
+
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs
