@@ -1128,6 +1128,9 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
     """Use Ascend's native FP8 SFA cache for the format selected by upstream Mistral Large 4."""
+    # TODO: Upstream Mistral Large 4 should select "fp8" instead of
+    # "fp8_ds_mla" when running on NPU. Remove this workaround once
+    # upstream supports NPU-specific KV cache dtype selection.
     cache_config = vllm_config.cache_config
     if cache_config.cache_dtype != "fp8_ds_mla":
         return
