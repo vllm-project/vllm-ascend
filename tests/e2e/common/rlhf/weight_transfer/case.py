@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -227,31 +228,33 @@ QWEN38_CASE = WeightUpdateModelCase(
 )
 
 
-def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def _qwen35_mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+    import torch
+
     from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFP8_SCHEME, MXFPWeightSource
 
-    return MXFPWeightSource(case, device, scheme=MXFP8_SCHEME)
+    source = MXFPWeightSource(case, device, scheme=MXFP8_SCHEME)
+    # Cold load and live transfer share the recipe, so both could silently skip the same projection.
+    metadata = {param.name: param for param in source.metadata}
+    assert source.quant_description["group_size"] == 32
+    for name in (
+        "model.language_model.layers.3.self_attn.q_proj.weight",
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+    ):
+        weight = metadata[name]
+        assert weight.dtype == torch.float8_e4m3fn, f"{name}: expected FP8 E4M3, got {weight.dtype}"
+        scale = metadata[name + "_scale"]
+        assert scale.dtype == torch.uint8, f"{scale.name}: expected uint8, got {scale.dtype}"
+        rows, inputs = weight.shape
+        expected = (rows, math.ceil(inputs / 32))
+        assert tuple(scale.shape) == expected, f"{scale.name}: expected {expected}, got {scale.shape}"
+    return source
 
 
-QWEN35_W8A8_MXFP_CASE = WeightUpdateModelCase(
+QWEN35_W8A8_MXFP_CASE = replace(
+    QWEN35_CASE,
     id="qwen35-quant-mxfp8",
-    model="Qwen/Qwen3.5-35B-A3B",
-    full_transfer_matrix=True,
-    weight_source_factory=_mxfp8_weight_source,
-    hf_overrides={
-        "architectures": ["Qwen3_5MoeForCausalLM"],
-        "text_config": {
-            "num_hidden_layers": 4,
-            "layer_types": [
-                "linear_attention",
-                "linear_attention",
-                "linear_attention",
-                "full_attention",
-            ],
-        },
-    },
-    meta_config_attribute="text_config",
-    checkpoint_model_prefix="model.language_model.",
+    weight_source_factory=_qwen35_mxfp8_weight_source,
     extra_server_args=("--quantization", "ascend"),
 )
 

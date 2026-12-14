@@ -16,7 +16,7 @@ Synthetic model sources share the seeding scheme and tensor sampler:
 
 ``MXFPWeightSource``
     Exports selected random projections as ModelSlim W8A8-MXFP8 weights and
-    E8M0 scales for both the HCCL sender and the startup checkpoint.
+    E8M0 scales for the HCCL and IPC senders and the startup checkpoint.
 
 ``Step5WeightSource``
     Generates the Step5 VL tensors from the reduced model configuration.
@@ -500,9 +500,6 @@ def _mxfp8_dynamic_quant(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
 class MXQuantScheme:
     """Keep the ModelSlim recipe, transfer metadata and sender quantizer in sync."""
 
-    name: str
-    """Short identifier for diagnostics."""
-
     quant_type: str
     """ModelSlim ``model_quant_type`` the synthetic recipe declares."""
 
@@ -517,7 +514,6 @@ class MXQuantScheme:
 
 
 MXFP8_SCHEME = MXQuantScheme(
-    name="w8a8-mxfp8",
     quant_type="W8A8_MXFP8",
     weight_dtype=torch.float8_e4m3fn,
     weight_pack_factor=1,
@@ -525,22 +521,9 @@ MXFP8_SCHEME = MXQuantScheme(
 )
 
 
-def write_msmodelslim_quant_config(
-    case: WeightUpdateModelCase,
-    directory: str | Path,
-    *,
-    source: FixedRandomWeightSource | None = None,
-    scheme: MXQuantScheme = MXFP8_SCHEME,
-) -> Path:
-    """Write a synthetic ModelSlim recipe beside a temporary random checkpoint.
-
-    The source applies hf_overrides before constructing a meta model and
-    expanding experts. Reading metadata never materializes random weights.
-    This is a test recipe, not a calibrated ModelSlim export.
-    """
-    if source is None:
-        source = FixedRandomWeightSource(case, torch.device("cpu"))
-    description = {
+def build_msmodelslim_quant_description(source: FixedRandomWeightSource, scheme: MXQuantScheme) -> dict[str, str | int]:
+    """Build a synthetic ModelSlim recipe from the reduced model's expanded checkpoint metadata."""
+    description: dict[str, str | int] = {
         "quant_method": "ascend",
         "model_quant_type": scheme.quant_type,
         "group_size": MX_GROUP_SIZE,
@@ -560,18 +543,15 @@ def write_msmodelslim_quant_config(
         quantized = len(param.shape) == 2 and module not in float_modules and "norm" not in module
         description[param.name] = scheme.quant_type if quantized else "FLOAT"
     if not any(name.endswith(".weight") and value == scheme.quant_type for name, value in description.items()):
-        raise ValueError(f"{case.id}: no projection weights selected for {scheme.quant_type}")
-    path = Path(directory) / QUANT_DESCRIPTION_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(description, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path
+        raise ValueError(f"{source.case_id}: no projection weights selected for {scheme.quant_type}")
+    return description
 
 
 class MXFPWeightSource(WeightSource):
     """Simulate a trainer exporting BF16 master weights as MX weights/scales.
 
     The case selects the export scheme. The same iterator writes the
-    fresh-load checkpoint and supplies the HCCL trainer.
+    fresh-load checkpoint and supplies the HCCL and IPC trainers.
     """
 
     def __init__(
@@ -585,9 +565,7 @@ class MXFPWeightSource(WeightSource):
         self._source = FixedRandomWeightSource(case, device, seed=seed)
         self._case = case
         self._scheme = scheme
-        with tempfile.TemporaryDirectory(prefix=f"mx-recipe-{scheme.name}-") as directory:
-            path = write_msmodelslim_quant_config(case, directory, source=self._source, scheme=scheme)
-            self.quant_description = json.loads(path.read_text())
+        self.quant_description = build_msmodelslim_quant_description(self._source, scheme)
 
     @property
     def case_id(self) -> str:
@@ -631,9 +609,9 @@ class MXFPWeightSource(WeightSource):
     def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
         yield from self
 
-    def write_checkpoint(self, directory: str | Path) -> None:
+    def write_model_config(self, directory: str | Path) -> None:
+        """Write the two files needed to initialize a dummy ModelSlim model."""
         from huggingface_hub import hf_hub_download
-        from safetensors.torch import save_file
 
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
@@ -641,6 +619,12 @@ class MXFPWeightSource(WeightSource):
         config = local_config if local_config.is_file() else hf_hub_download(self._case.model, "config.json")
         shutil.copyfile(config, target / "config.json")
         (target / QUANT_DESCRIPTION_FILENAME).write_text(json.dumps(self.quant_description), encoding="utf-8")
+
+    def write_checkpoint(self, directory: str | Path) -> None:
+        from safetensors.torch import save_file
+
+        target = Path(directory)
+        self.write_model_config(target)
         state = {name: tensor.detach().cpu().contiguous() for name, tensor in self}
         save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
 
@@ -1290,6 +1274,18 @@ def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> Wei
     if case.weight_source_factory is not None:
         return case.weight_source_factory(case, device)
     return FixedRandomWeightSource(case, device)
+
+
+@contextlib.contextmanager
+def dummy_startup_config(source: WeightSource) -> Iterator[str | None]:
+    """Expose any extra loader configuration without generating checkpoint tensors."""
+    write_config = getattr(source, "write_model_config", None)
+    if write_config is None:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix=f"dummy-{source.case_id}-") as directory:
+        write_config(directory)
+        yield directory
 
 
 @contextlib.contextmanager
