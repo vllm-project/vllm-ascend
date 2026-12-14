@@ -1,0 +1,5 @@
+pr: 25991
+entries:
+  - category: performance
+    text: >-
+      Improved MXFP8 attention throughput for eight-token speculative verification with 16 query heads per KV head on Ascend 950.
