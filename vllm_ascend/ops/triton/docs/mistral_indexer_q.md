@@ -37,7 +37,7 @@
 - No input is modified. Contiguous input weights are returned by alias;
   noncontiguous supported weights are copied to a fresh contiguous tensor.
 - Caller: `AscendMistralIndexerBackend._project_query_and_weights` in
-  `models/mistral_large4.py`.
+  `models/mistral_large4/model.py`.
   Eligible inputs select the fused preparation automatically. No separate
   fusion switch is required.
 - This Indexer applies SSMax **before** RoPE. Target MLA query preparation has

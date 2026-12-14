@@ -115,22 +115,6 @@ from vllm_ascend.ops.rotary_embedding import (
 if TYPE_CHECKING:
     from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, KRoPEFusion
 
-__all__ = [
-    "AscendMistralIndexerBackend",
-    "AscendMistralIndexer",
-    "AscendMistralLarge4DSparkForCausalLM",
-    "AscendMistralLarge4ForCausalLM",
-    "AscendMistralMLAAttention",
-    "MistralLarge4MixtureOfExperts",
-    "adopt_ascend_modules",
-    "adopt_shared_kv_skip",
-    "has_shared_kv_skip",
-    "install_log_positions_hook",
-    "prepare_indexer_for_ascend",
-    "validate_moe_parallelism",
-]
-
-
 _SHARED_KV_SKIP_MARKER = "_ascend_shared_kv_skip"
 
 

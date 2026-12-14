@@ -20,12 +20,6 @@ from tests.e2e.pull_request.one_card.test_mistral_large4 import (
     _generate,
     _write_model,
 )
-from vllm_ascend.models import _upstream_has_module
-
-pytestmark = pytest.mark.skipif(
-    not _upstream_has_module("vllm.models.mistral.mistral_large4"),
-    reason="vLLM without Mistral Large 4 (vllm-project/vllm#64534)",
-)
 
 TP_SIZE = 2
 NUM_EXPERTS = CONFIG["n_routed_experts"]
