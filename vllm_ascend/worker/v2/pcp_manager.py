@@ -1,4 +1,4 @@
-# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
+# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/pcp_manager.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
@@ -17,17 +17,14 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pcp_group, get_pp_group
-
-# vLLM main (#56888) replaced buffer_utils.async_copy_to_gpu with
-# torch_utils.async_tensor_h2d (gaining out=/device=None support).
-from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -35,13 +32,13 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_max_replicated_pcp_prefill
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
 
@@ -138,28 +135,10 @@ class AscendPCPManager(PCPManager):
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
-
-    # vLLM 0.33.0 lacks the runner hook introduced by upstream #61994.
-    # Other supported versions inherit PCPManager.sync_drafts directly.
-    # Remove this block and the propose() calls when dropping 0.33.0.
-    # DFlash/DSpark return full-width row slices of contiguous draft buffers.
-    if vllm_version_is("0.33.0"):
-
-        def sync_drafts(
-            self,
-            draft_tokens: torch.Tensor,
-            idx_mapping: torch.Tensor,
-            draft_logits: "torch.Tensor | DraftLogitsCache | None",
-        ) -> None:
-            """Broadcast completed proposals in place, as the upstream hook does."""
-            pcp_group = get_pcp_group()
-            pcp_group.broadcast(draft_tokens, src=0)
-            if draft_logits is not None:
-                # Older paired versions store a Tensor instead of DraftLogitsCache.
-                logits_buffer = draft_logits if isinstance(draft_logits, torch.Tensor) else draft_logits.values
-                logits = logits_buffer[idx_mapping]
-                pcp_group.broadcast(logits, src=0)
-                logits_buffer[idx_mapping] = logits
+    # Short prefills that PCP dispatches through the decode path. The runner
+    # publishes this before graph dispatch; partition_batch later receives the
+    # same mask on AscendInputBatch and keeps the original request phase intact.
+    _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
 
     def __init__(
         self,
@@ -173,8 +152,6 @@ class AscendPCPManager(PCPManager):
         dcp_world_size: int = 1,
         dcp_rank: int = 0,
         cp_interleave: int = 1,
-        # vLLM #60946 (main) added this argument and
-        # `maybe_build_pcp_manager` always passes it.
         moe_gathers_tokens: bool = False,
     ) -> None:
         super().__init__(
@@ -191,15 +168,6 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
-        # PCP supplies its own output buffers to compute_slot_mappings, so their
-        # dtype must match Ascend block-table slots for cache-write operators.
-        if block_tables is not None:
-            slot_dtype = block_tables.slot_mappings.dtype
-            if self._global_batch_slot_mappings is not None:
-                self._global_batch_slot_mappings = torch.empty_like(self._global_batch_slot_mappings, dtype=slot_dtype)
-            if self._gathered_kv_slot_mappings is not None:
-                self._gathered_kv_slot_mappings = torch.empty_like(self._gathered_kv_slot_mappings, dtype=slot_dtype)
-            self._pad_slot_id = self._pad_slot_id.to(slot_dtype)
 
         # vLLM #53515 made the PCP-local buffers persistent and uses them for
         # graph capture. Preserve that ownership while providing the extra CPU
@@ -226,6 +194,26 @@ class AscendPCPManager(PCPManager):
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
 
+    def set_block_tables(self, block_tables: BlockTables | None) -> None:
+        super().set_block_tables(block_tables)
+        if block_tables is None:
+            return
+        slot_dtype = block_tables.slot_mappings.dtype
+        # PCP supplies its own output buffers to compute_slot_mappings, so their
+        # dtype must match Ascend block-table slots for cache-write operators.
+        if self._global_batch_slot_mappings is not None and self._global_batch_slot_mappings.dtype != slot_dtype:
+            shape = self._global_batch_slot_mappings.shape
+            device = self._global_batch_slot_mappings.device
+            self._global_batch_slot_mappings = None
+            self._global_batch_slot_mappings = torch.empty(shape, dtype=slot_dtype, device=device)
+        if self._gathered_kv_slot_mappings is not None and self._gathered_kv_slot_mappings.dtype != slot_dtype:
+            shape = self._gathered_kv_slot_mappings.shape
+            device = self._gathered_kv_slot_mappings.device
+            self._gathered_kv_slot_mappings = None
+            self._gathered_kv_slot_mappings = torch.empty(shape, dtype=slot_dtype, device=device)
+        if self._pad_slot_id.dtype != slot_dtype:
+            self._pad_slot_id = self._pad_slot_id.to(slot_dtype)
+
     def set_runner_state(
         self,
         vllm_config: VllmConfig,
@@ -233,7 +221,7 @@ class AscendPCPManager(PCPManager):
         global_input_buffers: AscendInputBuffers,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
-        self.bind_config(vllm_config)
+        self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
 
@@ -247,33 +235,97 @@ class AscendPCPManager(PCPManager):
         self._draft_layer_names = frozenset(speculator.draft_attn_layer_names)
         self._is_draft_prefill_sharded = speculator.vllm_config.parallel_config.prefill_context_parallel_size > 1
 
-    def bind_config(self, vllm_config: VllmConfig) -> None:
-        self.vllm_config = vllm_config
-        self.shard_decode_requests: bool = self.shard_decode_requests and self.is_decode_sharded
+    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
+    # classification, dispatch sizing, and PCP partitioning overrides
+    # once all supported vLLM versions provide equivalent behavior.
+    def prepare_pcp_batch_req_state(self, batch_state):
+        """Classify cached one-token prompt tails as PCP decode work.
 
-    @property
-    def max_num_local_reqs(self) -> int:
-        """Request-row capacity already reserved by PCP partitioning."""
-        assert self._input_buffers is not None
-        return self._input_buffers.max_num_reqs
+        Request lifecycle state remains in ``is_prefilling_np``. The separate
+        mask controls graph dispatch and PCP partitioning for every attention
+        backend, without making a fresh one-token prompt use decode.
+        This classification only applies to PCP-only decode request sharding.
+        """
+        if batch_state is None or not self.shard_decode_requests or not batch_state.has_prefill:
+            return batch_state
 
-    @property
-    def is_decode_sharded(self) -> bool:
-        """Use the shared policy after the runner injects vllm_config."""
-        return self.vllm_config.parallel_config.pcp_shard_decode_requests
+        num_new_tokens = batch_state.num_scheduled_tokens
+        num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
+        if num_draft_tokens is not None:
+            num_new_tokens = num_new_tokens - num_draft_tokens
+        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
+        prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
+        if not prefill_runs_as_decode.any():
+            return batch_state
+        decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
+        return batch_state._replace(
+            prefill_runs_as_decode_np=prefill_runs_as_decode,
+            decode_graph_eligible=decode_graph_eligible,
+        )
 
-    @property
-    def global_batch(self) -> AscendInputBatch:
-        """Return the scheduled batch retained before PCP partitioning."""
-        global_batch = self._global_batch
-        if not isinstance(global_batch, AscendInputBatch):
-            raise RuntimeError("PCP global batch is unavailable before partition_batch().")
-        return global_batch
+    def set_dispatch_batch_req_state(self, batch_state) -> None:
+        """Keep dispatch classification in the runner's final request order.
 
-    @property
-    def is_last_pp_rank(self) -> bool:
-        """Whether this PCP manager belongs to the last PP stage."""
-        return get_pp_group().is_last_rank
+        FlashMLA can reorder requests after PCP classification. Dispatch must
+        use the reordered mask, just like the subsequent batch partition.
+        """
+        self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
+
+    # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
+    # vLLM's PCPManager. Remove both overrides once all supported versions include it.
+    def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
+        if self.dcp_world_size <= 1:
+            return super().replicated_requests(num_scheduled_tokens, is_prefilling)
+
+        pcp_size = self.pcp_world_size
+        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
+        # Below 3P tokens, only a length of 2P gives every rank a full head
+        # chunk and at least one tail token.
+        lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
+        return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
+
+    def _iter_rank_chunks(
+        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> Iterator[tuple[int, int, int]]:
+        if self.dcp_world_size <= 1:
+            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            return
+
+        pcp_size = self.pcp_world_size
+        num_chunks = 2 * pcp_size
+        tail_index = pcp_size - 1 - rank
+        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
+        for req_idx, num_tokens in enumerate(num_scheduled_tokens):
+            query_len = int(num_tokens)
+            if query_len == 0:
+                continue
+            if replicated[req_idx]:
+                yield req_idx, 0, query_len
+                continue
+
+            head_len = (query_len + num_chunks - 1) // num_chunks
+            yield req_idx, rank * head_len, head_len
+            if (num_chunks - 1) * head_len < query_len:
+                # All fixed-width chunks exist. Keep the original DualChunkSwap layout.
+                tail_offset = (pcp_size + tail_index) * head_len
+                tail_len = min(head_len, query_len - tail_offset)
+            else:
+                # Balance only the tails. Each rank keeps a full head so sparse
+                # attention charges the same two head-width chunks on every rank.
+                heads_end = pcp_size * head_len
+                tail_width, extra = divmod(query_len - heads_end, pcp_size)
+                tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
+                tail_len = tail_width + int(tail_index < extra)
+            yield req_idx, tail_offset, tail_len
+
+    def get_num_tokens_for_dispatch(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+    ) -> int:
+        """Size dispatch from the same phase classification as partitioning."""
+        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @staticmethod
     def validate_config(
@@ -308,7 +360,7 @@ class AscendPCPManager(PCPManager):
         Dispatch sizes the graph for the largest rank-local batch, while the
         global batch keeps every request for cache updates and sampling.
         """
-        if not self.is_decode_sharded or batch_desc.cg_mode != CUDAGraphMode.FULL:
+        if not self.shard_decode_requests or batch_desc.cg_mode != CUDAGraphMode.FULL:
             return None
         # FULL graphs are dispatched only for uniform decode batches.
         assert batch_desc.num_reqs is not None and batch_desc.uniform_token_count is not None
@@ -330,7 +382,7 @@ class AscendPCPManager(PCPManager):
         token, so their request metadata is kept at the request extent instead.
         """
         return (
-            not bool(global_batch.is_prefilling_np.any())
+            not has_requests_to_run_as_prefill(global_batch)
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
         )
@@ -341,8 +393,42 @@ class AscendPCPManager(PCPManager):
         batch_desc: BatchExecutionDescriptor,
     ) -> AscendInputBatch:
         """Partition the batch and update Ascend-specific local metadata."""
-        local_batch = super().partition_batch(input_batch, batch_desc)
+        prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
+        effective_is_prefilling = apply_prefill_as_decode_mask(input_batch.is_prefilling_np, prefill_runs_as_decode)
+        partition_input = input_batch
+        if not np.array_equal(effective_is_prefilling, input_batch.is_prefilling_np):
+            # Upstream PCP accepts only one phase mask. Give it the compute-path
+            # view while retaining the original InputBatch as the global view
+            # used by prompt preparation, sampling, and request lifecycle code.
+            # mypy skips the vLLM dataclass fields inherited by AscendInputBatch.
+            partition_input = replace(  # type: ignore[call-arg]
+                input_batch,
+                is_prefilling_np=effective_is_prefilling,
+                has_prefill=bool(effective_is_prefilling.any()),
+            )
+        local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
+        self._global_batch = input_batch
+
+        if prefill_runs_as_decode is not None:
+            global_flags = {
+                int(req_state): bool(flag)
+                for req_state, flag in zip(
+                    input_batch.idx_mapping_np[: input_batch.num_reqs],
+                    prefill_runs_as_decode,
+                )
+            }
+            local_flags = np.zeros(local_batch.num_reqs_after_padding, dtype=np.bool_)
+            local_flags[: local_batch.num_reqs] = np.fromiter(
+                (global_flags[int(req_state)] for req_state in local_batch.idx_mapping_np[: local_batch.num_reqs]),
+                dtype=np.bool_,
+                count=local_batch.num_reqs,
+            )
+            local_batch = replace(  # type: ignore[call-arg]
+                local_batch,
+                prefill_runs_as_decode_np=local_flags,
+                decode_graph_eligible=input_batch.decode_graph_eligible,
+            )
         # A sharded decode graph is sized per rank, so upstream can pad the
         # local requests. Replicated decode graphs are padded below instead.
         padded_num_reqs = batch_desc.num_reqs if batch_desc.cg_mode == CUDAGraphMode.FULL else None
@@ -361,9 +447,8 @@ class AscendPCPManager(PCPManager):
         padded_num_reqs: int | None,
     ) -> AscendInputBatch:
         """Refresh Ascend-only local metadata after upstream PCP partitioning."""
-        local_batch.is_dummy = getattr(global_batch, "is_dummy", False)
         self._pad_hidden_restore_idx(global_batch)
-        if not self.is_decode_sharded:
+        if not self.shard_decode_requests:
             local_batch = self._pad_replicated_decode_graph(global_batch, local_batch)
         elif padded_num_reqs is not None:
             self._pad_uniform_query_start_loc(global_batch, local_batch)
@@ -384,7 +469,7 @@ class AscendPCPManager(PCPManager):
             local_batch.seq_lens_np = actual_seq_lens_np
         # Preserve the global attention state for decode-only batches, including
         # empty ranks, before upstream clears local draft metadata.
-        if not bool(global_batch.is_prefilling_np.any()):
+        if not has_requests_to_run_as_prefill(global_batch):
             return local_batch
 
         local_batch.attn_state = build_attn_state(
@@ -423,7 +508,7 @@ class AscendPCPManager(PCPManager):
         if np.any(global_batch.num_scheduled_tokens != query_len):
             return
         local_batch.query_start_loc_np[:] = np.arange(num_reqs + 1, dtype=np.int32) * query_len
-        async_copy_to_gpu(local_batch.query_start_loc_np, out=local_batch.query_start_loc)
+        async_tensor_h2d(local_batch.query_start_loc_np, out=local_batch.query_start_loc)
 
     def _pad_replicated_decode_graph(
         self,
@@ -432,7 +517,7 @@ class AscendPCPManager(PCPManager):
     ) -> AscendInputBatch:
         """Pad a replicated decode batch to the fixed FULL-graph layout."""
         graph_num_tokens = global_batch.num_tokens_after_padding
-        is_decode_only = not bool(global_batch.is_prefilling_np.any())
+        is_decode_only = not has_requests_to_run_as_prefill(global_batch)
         # FULL_DECODE_ONLY graphs capture one token for every padded request.
         # Other graph modes may pad tokens without padding request metadata.
         is_full_decode_graph = self._full_decode_requests_are_token_sized(global_batch)
@@ -476,16 +561,11 @@ class AscendPCPManager(PCPManager):
         # FULL-graph query layout is also the authoritative rank-local
         # layout, including any FIA dummy request.
         graph_query_start_loc_np = global_batch.query_start_loc_np[: graph_num_reqs + 1]
-        async_copy_to_gpu(
+        async_tensor_h2d(
             graph_query_start_loc_np,
             out=input_buffers.query_start_loc[: graph_num_reqs + 1],
         )
 
-        if local_batch.dcp_local_seq_lens is not None:
-            input_buffers.dcp_local_seq_lens[actual_reqs:graph_num_reqs].zero_()
-        dcp_local_seq_lens = (
-            input_buffers.dcp_local_seq_lens[:graph_num_reqs] if local_batch.dcp_local_seq_lens is not None else None
-        )
         seq_lens_cpu_upper_bound = torch.zeros(
             graph_num_reqs,
             dtype=local_batch.seq_lens_cpu_upper_bound.dtype,
@@ -499,7 +579,6 @@ class AscendPCPManager(PCPManager):
             query_start_loc_np=graph_query_start_loc_np,
             seq_lens=input_buffers.seq_lens[:graph_num_reqs],
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            dcp_local_seq_lens=dcp_local_seq_lens,
             input_ids=input_buffers.input_ids[:graph_num_tokens],
             positions=input_buffers.positions[:graph_num_tokens],
             is_padding=input_buffers.is_padding[:graph_num_tokens],
@@ -525,9 +604,6 @@ class AscendPCPManager(PCPManager):
         speculative decode sharding restores to the unpadded global batch
         instead, returning the compact ``num_tokens`` rows.
         """
-        if not self.is_last_pp_rank:
-            return hidden_states
-
         # PP and draft states can be strided views; HCCL requires dense inputs.
         restored_hidden_states = super().restore_hidden_states(hidden_states.contiguous())
         if self._global_batch is None:
@@ -550,7 +626,7 @@ class AscendPCPManager(PCPManager):
         """
         return (
             self.vllm_config.speculative_config is not None
-            and self.is_decode_sharded
+            and self.shard_decode_requests
             and self._global_batch is not None
             and not self._global_batch.is_dummy
         )
@@ -707,7 +783,7 @@ class AscendPCPManager(PCPManager):
             assert slot_mappings is not None
             num_tokens = input_batch.num_tokens_after_padding
             query_len, remainder = divmod(num_tokens, input_batch.num_reqs_after_padding)
-            if self.is_decode_sharded and remainder == 0:
+            if self.shard_decode_requests and remainder == 0:
                 return self._build_sharded_dummy_attention_context(input_batch, query_len)
             restore_start = self.pcp_rank * num_tokens
             return AscendPCPAttentionContext(
@@ -734,7 +810,7 @@ class AscendPCPManager(PCPManager):
         assert hidden_restore_idx is not None
         global_block_table_num_blocks = None
         local_to_global_req_indices = None
-        if self.dcp_world_size > 1 and bool(global_batch.is_prefilling_np.any()):
+        if self.dcp_world_size > 1 and has_requests_to_run_as_prefill(global_batch):
             global_block_table_num_blocks = torch.from_numpy(
                 self._block_tables.num_blocks.np[:, global_batch.idx_mapping_np[: global_batch.num_reqs]]
             ).to(device=self.device, non_blocking=True)

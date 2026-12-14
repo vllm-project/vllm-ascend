@@ -2,7 +2,7 @@
 
     <span id="installation-prebuilt-image"></span>
 
-    The host needs only a working Ascend driver and firmware, plus Docker. The image includes the CANN user-space environment, PyTorch/TorchNPU, vLLM, and vLLM Ascend.
+    The host needs a working Ascend driver and firmware, plus Docker and [Ascend Docker Runtime](#installation-ascend-docker-runtime). The image includes the CANN user-space environment, PyTorch/TorchNPU, vLLM, and vLLM Ascend.
 
     Choose an official image for the fastest setup, or build an image manually when you need to customize it.
 
@@ -10,7 +10,7 @@
 
         <span id="installation-prebuilt-image-selection"></span>
 
-        Select your hardware and operating system, then pull the official image, start the container, and verify the environment.
+        Select your hardware and operating system, then pull the official image, start the Container, and verify the environment.
 
         ??? note "Official vLLM Ascend images"
 
@@ -51,7 +51,7 @@
 
         Run the command for your hardware and operating system to build the image, then start a container from the built image and verify the environment.
 
-        === "A2"
+        === "Atlas A2 Products"
 
             === "Ubuntu"
 
@@ -71,7 +71,7 @@
                 docker build -t vllm-ascend-dev:latest -f Dockerfile.openEuler .
                 ```
 
-        === "A3"
+        === "Atlas A3 Products"
 
             === "Ubuntu"
 

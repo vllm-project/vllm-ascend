@@ -23,6 +23,7 @@ from vllm_ascend.patch.platform.patch_mamba_block_aligned_split import (
     _mamba_block_aligned_split,
     _original_mamba_block_aligned_split,
 )
+from vllm_ascend.utils import vllm_version_is
 
 
 def _scheduler(
@@ -129,8 +130,8 @@ def test_kv_both_cold_prefill_retains_mamba_boundary_split():
         num_new_tokens=4800,
     )
 
-    # 4800 rounds down to 4608; EAGLE keeps one 384-token verifier block.
-    assert result == 4224
+    # Release drops one verifier block. Native lookup uses the hash boundary.
+    assert result == (4224 if vllm_version_is("0.34.0") else 4608)
 
 
 def test_producer_splits_window_after_external_cache_hit():
@@ -192,7 +193,7 @@ def test_sparse_index_kpool_stops_at_last_cacheable_boundary():
         num_new_tokens=100,
     )
 
-    assert result == 36
+    assert result == (36 if vllm_version_is("0.34.0") else 100)
 
 
 def test_sparse_index_kpool_does_not_round_small_chunk_to_zero():
@@ -263,6 +264,7 @@ def _fake_original_recording(observed: dict):
 
 
 def test_producer_clears_drop_knobs_around_upstream_call(monkeypatch):
+    monkeypatch.setattr(mod, "vllm_version_is", lambda _: True)
     observed: dict[str, bool | None] = {}
     monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
     scheduler = _scheduler(is_kv_consumer=False, is_kv_producer=True)
@@ -276,6 +278,7 @@ def test_producer_clears_drop_knobs_around_upstream_call(monkeypatch):
 
 
 def test_standalone_clears_drop_knobs_around_upstream_call(monkeypatch):
+    monkeypatch.setattr(mod, "vllm_version_is", lambda _: True)
     observed: dict[str, bool | None] = {}
     monkeypatch.setattr(mod, "_original_mamba_block_aligned_split", _fake_original_recording(observed))
     scheduler = _scheduler(is_kv_consumer=None)
@@ -332,3 +335,24 @@ def test_producer_handles_missing_drop_attributes(monkeypatch):
     assert result == 42
     assert not hasattr(scheduler, "use_eagle")
     assert not hasattr(scheduler, "use_eagle_block_drop")
+
+
+@pytest.mark.parametrize(
+    ("start", "prompt", "width", "expected"),
+    [
+        (11776, 14757, 2981, 2944),  # Save the fifth page before the suffix.
+        (11776, 14720, 2944, 2944),  # The previous replay checkpoint is already available.
+        (14720, 14757, 37, 37),  # Finish prefill after materializing its checkpoint.
+        (14756, 14757, 6, 6),  # Preserve the speculative verifier window.
+    ],
+)
+@pytest.mark.parametrize("backend", ["mooncake", "memcache"])
+def test_sparse_ascend_store_materializes_bulk_replay_checkpoint(start, prompt, width, expected, backend):
+    scheduler = _scheduler(is_kv_consumer=True, is_kv_producer=True, uses_sparse_index_kpool=True)
+    transfer = scheduler.vllm_config.kv_transfer_config
+    transfer.kv_connector = "AscendStoreConnector"
+    transfer.kv_role = "kv_both"
+    transfer.get_from_extra_config = {"backend": backend}.get
+    scheduler.block_size = 2944
+    request = _request(num_computed_tokens=start, num_prompt_tokens=prompt, num_tokens=prompt)
+    assert _mamba_block_aligned_split(scheduler, request, num_new_tokens=width) == expected

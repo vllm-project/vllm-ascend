@@ -1,5 +1,7 @@
 # UCM Store Deployment Guide
 
+This document introduces UCM (Unified Cache Manager), the external KV-cache storage layer for vLLM/vLLM-Ascend prefix caching, covering the three-tier cache architecture, key capabilities, and PD disaggregation and PD-Mixed deployment steps; it is intended for engineers who deploy UCM on Ascend NPU clusters.
+
 ## Why Use UCM
 
 Unified Cache Manager (UCM) provides an external KV-cache storage layer designed for prefix-caching scenarios in vLLM/vLLM-Ascend. Unlike KV Pooling, which expands prefix-cache capacity only by aggregating device memory and therefore remains limited by HBM/DRAM size and lacks persistence, UCM decouples compute from storage and adopts a tiered design. Each node uses local DRAM as a fast cache, while a shared backend—such as NFS, 3FS, or enterprise-grade storage—serves as the persistent KV store.
@@ -43,8 +45,8 @@ UCM currently provides the following capabilities:
 
 | Capability | Description |
 |------------|-------------|
-| **Prefix Cache** | Persistent KV cache storage with support for NFS Store, 3FS Store, and Pipeline Store |
-| **Sparse Attention** | Training-free sparse attention methods including GSA (Graph-based Sparse Attention) and CacheBlend for long-context acceleration |
+| **Prefix Cache** | Persistent KV cache storage with support for NFS Store, 3FS Store, and PipelineStore |
+| **Sparse Attention** | Training-free sparse attention methods including GSA (Geometry Sparse Attention) and CacheBlend for long-context acceleration |
 | **PD Disaggregation** | Prefill-Decode disaggregation with multiple modes: P2P, Centralized PD, NPGD, and xPYD |
 | **ReRoPE** | Support for Rotary Position Embedding extensions |
 
@@ -52,7 +54,7 @@ UCM currently provides the following capabilities:
 
 - CUDA (NVIDIA H100, H20, L40, L20)
 - CANN (Atlas A2 inference products, Atlas A3 inference products)
-- MUSA (Mthreads S5000)
+- MUSA (Moore Threads S5000)
 - MACA (MetaX C500)
 
 **Supported Frameworks:**
@@ -68,7 +70,7 @@ UCM currently provides the following capabilities:
 ### Prerequisites
 
 - OS: Linux
-- Hardware with Ascend NPUs. It is typically the Atlas 800 A2 series.
+- Hardware with Ascend NPUs. It is typically the Atlas 800 A2 or Atlas 800T A2 series.
 - vLLM: main branch
 - vLLM-Ascend: main branch
 
@@ -128,7 +130,7 @@ vllm serve /models/QwQ-32B \
     --data-parallel-size 1 \
     --tensor-parallel-size 4 \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 40960 \
     --max-num-batched-tokens 8000 \
     --max-num-seqs 20 \
     --trust-remote-code \
@@ -155,7 +157,7 @@ vllm serve /models/QwQ-32B \
     --data-parallel-size 1 \
     --tensor-parallel-size 4 \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 40960 \
     --max-num-batched-tokens 8000 \
     --max-num-seqs 20 \
     --trust-remote-code \
@@ -264,7 +266,7 @@ vllm serve /models/QwQ-32B \
     --data-parallel-size 1 \
     --tensor-parallel-size 4 \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 40960 \
     --max-num-batched-tokens 8000 \
     --max-num-seqs 20 \
     --trust-remote-code \
@@ -311,7 +313,7 @@ vllm serve /models/QwQ-32B \
     --data-parallel-size 1 \
     --tensor-parallel-size 4 \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 40960 \
     --max-num-batched-tokens 8000 \
     --trust-remote-code \
     --max-num-seqs 4 \
@@ -402,7 +404,7 @@ vllm serve /models/QwQ-32B \
     --data-parallel-size 2 \
     --tensor-parallel-size 4 \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 40960 \
     --max-num-batched-tokens 8000 \
     --max-num-seqs 20 \
     --trust-remote-code \
@@ -560,7 +562,7 @@ vllm serve /models/GLM-5.1-w4a8 \
     --tensor-parallel-size $tp_size \
     --enable-expert-parallel \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 202752 \
     --max-num-batched-tokens 8000 \
     --trust-remote-code \
     --max-num-seqs 4 \
@@ -680,7 +682,7 @@ vllm serve /models/GLM-5.1-w4a8 \
     --tensor-parallel-size $tp_size \
     --enable-expert-parallel \
     --seed 1024 \
-    --max-model-len 17000 \
+    --max-model-len 202752 \
     --max-num-batched-tokens 8000 \
     --trust-remote-code \
     --max-num-seqs 4 \

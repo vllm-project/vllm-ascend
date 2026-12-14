@@ -1,4 +1,3 @@
-import importlib
 from contextlib import nullcontext
 from functools import partial
 from inspect import signature
@@ -62,7 +61,7 @@ def test_adaptive_verification_backend_capabilities(
             max_num_new_slots_for_drafting=0,
         )
     )
-    config = SimpleNamespace(speculative_config=speculative_config, use_v2_model_runner=True)
+    config = SimpleNamespace(speculative_config=speculative_config)
     spec = Mock()
     assert builder_cls.get_cudagraph_support(config, spec) is AttentionCGSupport.UNIFORM_BATCH
     assert builder_cls.get_varlen_cudagraph_max_query_len(config, spec) == expected_bound
@@ -99,18 +98,6 @@ def test_adaptive_tail_dummy_run_balances_moe_routing(adaptive_verification, con
     assert observed == [expected]
     runner.eplb.step.assert_called_once_with(is_dummy=True, is_profile=False)
     assert get_mrv2_in_profile_run() is False
-
-
-def test_adaptive_verification_patch_uses_uncompiled_budget_assignment(monkeypatch):
-    import vllm.v1.worker.gpu.spec_decode.adaptive_verification as adaptive
-
-    allocator = Mock()
-    monkeypatch.setattr(adaptive, "_assign_draft_token_budget", allocator, raising=False)
-    monkeypatch.setattr(adaptive, "_assign_draft_token_budget_compiled", object(), raising=False)
-    module = importlib.import_module("vllm_ascend.patch.worker.patch_adaptive_verification")
-    importlib.reload(module)
-
-    assert adaptive._assign_draft_token_budget_compiled is allocator
 
 
 @pytest.mark.parametrize(
@@ -157,7 +144,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     prepare_inputs = Mock()
     monkeypatch.setattr(dflash_module, "prepare_dflash_inputs_triton", prepare_inputs)
     prepare_entry = (
-        prepare_inputs if vllm_version_is("0.33.0") else dflash_module._prepare_dflash_inputs_with_block_stride
+        prepare_inputs if vllm_version_is("0.34.0") else dflash_module._prepare_dflash_inputs_with_block_stride
     )
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_entry)
 
@@ -168,13 +155,12 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     # agreement, before dispatch can enter graph/device/collective execution.
     dispatch = Mock(side_effect=InputsPrepared)
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", dispatch)
-    sync_kwargs = {} if vllm_version_is("0.33.0") else {"max_query_len": None}
     target_sync = DPSyncState(
         num_tokens_across_dp=torch.full((3,), target_capacity),
         uniform_token_count=None,
         eager=False,
         num_reqs=dp_reqs,
-        **sync_kwargs,
+        max_query_len=None,
     )
     with pytest.raises(InputsPrepared):
         spec.propose(
@@ -202,10 +188,15 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
 
 @pytest.fixture
 def cpu_manager_resources(monkeypatch):
-    # Only replace CUDA resources; manager construction and budget selection run unchanged.
-    monkeypatch.setattr(torch.cuda, "Stream", Mock())
-    monkeypatch.setattr(torch.cuda, "Event", Mock())
-    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    # Replace only device resources so the real manager and budget logic still run.
+    if vllm_version_is("0.34.0"):
+        monkeypatch.setattr(torch.cuda, "Stream", Mock())
+        monkeypatch.setattr(torch.cuda, "Event", Mock())
+        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    else:
+        monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
+        monkeypatch.setattr(torch, "Event", Mock())
+        monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
     monkeypatch.setattr(adaptive, "stream", lambda *args: nullcontext())
     monkeypatch.setattr(adaptive, "CpuGpuBuffer", partial(adaptive.CpuGpuBuffer, pin_memory=False))
 
@@ -214,6 +205,7 @@ def _attn_group(backend, builder):
     return SimpleNamespace(
         backend=backend,
         get_metadata_builder=lambda _: builder,
+        metadata_builders=[builder],
         kv_cache_spec=Mock(),
         layer_names=[backend.__name__],
     )
@@ -230,7 +222,7 @@ def _adaptive_manager_kwargs(groups, enabled=True, steps=3):
         prefill_len=SimpleNamespace(np=np.zeros(2, dtype=np.int32)),
     )
     config = SimpleNamespace(
-        use_v2_model_runner=True,
+        max_concurrent_batches=2,
         speculative_config=SimpleNamespace(
             method="mtp", num_speculative_tokens=3, parallel_drafting=False, max_num_new_slots_for_drafting=0
         ),
@@ -329,10 +321,20 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
     # Stop after the real manager call, before device cache allocation or graph setup.
     monkeypatch.setattr(upstream, "BlockTables", Mock(side_effect=BeforeCacheAllocation))
     cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=cache_spec, layer_names=["target", "draft"])]
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_spec=cache_spec,
+                layer_names=["target", "draft"],
+                block_size=128,
+                block_table_width=lambda *args: 128,
+                uses_slot_mapping=True,
+                dcp_sharded=False,
+                sliding_window_reach=0,
+            )
+        ]
     )
     with pytest.raises(BeforeCacheAllocation):
-        patch_model_runner.initialize_kv_cache(runner, cache_config)
+        GPUModelRunner.initialize_kv_cache(runner, cache_config)
     manager_call.assert_called_once()
     assert manager_call.call_args.kwargs["enable_adaptive_verification"] is enabled
     assert manager_call.call_args.kwargs["copy_admitted_drafts_to_host"] is False

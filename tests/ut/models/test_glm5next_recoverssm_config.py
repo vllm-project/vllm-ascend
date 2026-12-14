@@ -48,7 +48,7 @@ def test_default_does_not_change_native_cache_contract():
 def test_configuration_validation_derives_recoverssm_before_worker_initialization(connector, prefix_caching):
     config = make_config()
     config.cache_config.enable_prefix_caching = prefix_caching
-    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
+    config.cache_config.mamba_cache_mode = "align" if prefix_caching or connector == "AscendStoreConnector" else "none"
     if connector is not None:
         config.kv_transfer_config = SimpleNamespace(kv_connector=connector)
     assert use_glm_recoverssm(config)
@@ -68,8 +68,6 @@ def test_initialization_requires_speculative_decoding():
 @pytest.mark.parametrize(
     "section,field,value,message",
     [
-        ("cache_config", "mamba_cache_mode", "align", "Mamba cache mode none"),
-        ("cache_config", "enable_prefix_caching", True, "Mamba cache mode align"),
         ("parallel_config", "pipeline_parallel_size", 2, "PP=1"),
         ("parallel_config", "prefill_context_parallel_size", 2, "requires a KV producer"),
         ("parallel_config", "decode_context_parallel_size", 2, "DCP=1"),
@@ -164,7 +162,6 @@ def test_qwen_selector_enables_shared_lifecycle_only_after_validation(connector,
     config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=4)
     if connector is not None:
         config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role="kv_consumer")
-    config.use_v2_model_runner = True
     config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     config.cache_config.mamba_cache_dtype = "auto"
     config.parallel_config.tensor_parallel_size = 4

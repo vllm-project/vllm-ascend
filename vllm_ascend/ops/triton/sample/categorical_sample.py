@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 import torch
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.sample.gumbel import spec_step_seed
 
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
@@ -159,6 +160,7 @@ def _categorical_sample_kernel(
     logits_stride,
     expanded_idx_mapping_ptr,
     seeds_ptr,
+    draft_step_ptr,
     pos_ptr,
     temp_ptr,
     num_tokens,
@@ -170,6 +172,7 @@ def _categorical_sample_kernel(
     PADDED_NUM_BLOCKS: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
+    PER_TOKEN_COL: tl.constexpr,
 ):
     worker_id = tl.program_id(0).to(tl.int64)
     num_workers = tl.num_programs(0).to(tl.int64)
@@ -215,6 +218,9 @@ def _categorical_sample_kernel(
         if IS_DRAFTING:
             DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
             position += DRAFT_NOISE_SALT
+            if draft_step_ptr is not None:
+                step = tl.load(draft_step_ptr + token_idx) if PER_TOKEN_COL else tl.load(draft_step_ptr)
+                seed = spec_step_seed(seed, step)
         uniform = tl.max(
             tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
             axis=0,
@@ -227,12 +233,17 @@ def _categorical_sample_kernel(
             block_ids,
             PADDED_NUM_BLOCKS,
         )
-        selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+        min_cand_block = tl.min(candidate_blocks, axis=0)
+        fallback_block = tl.max(
+            tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
+            axis=0,
+        )
+        selected_block = tl.where(min_cand_block < PADDED_NUM_BLOCKS, min_cand_block, fallback_block)
         prefix_before_block = tl.sum(
             tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
             axis=0,
         )
-        block_threshold = threshold - prefix_before_block
+        block_threshold = tl.maximum(threshold - prefix_before_block, 0.0)
 
         # Use prepared 1K fine-block masses to avoid rescanning the selected 8K block.
         fine_block_ids = tl.arange(0, NUM_FINE_BLOCKS)
@@ -254,12 +265,17 @@ def _categorical_sample_kernel(
             fine_block_ids,
             NUM_FINE_BLOCKS,
         )
-        selected_fine_block = tl.minimum(tl.min(candidate_fine_blocks, axis=0), NUM_FINE_BLOCKS - 1)
+        min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
+        fallback_fine = tl.max(
+            tl.where(fine_mass_values > 0.0, fine_block_ids, 0),
+            axis=0,
+        )
+        selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
         prefix_before_fine = tl.sum(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
             axis=0,
         )
-        token_threshold = block_threshold - prefix_before_fine
+        token_threshold = tl.maximum(block_threshold - prefix_before_fine, 0.0)
 
         fine_offsets = tl.arange(0, FINE_BLOCK_SIZE)
         fine_base = selected_block * COARSE_BLOCK_SIZE + selected_fine_block * FINE_BLOCK_SIZE
@@ -294,8 +310,8 @@ def _categorical_sample_kernel(
             selected_offset,
             fallback_offset,
         )
-        categorical_token = fine_base + selected_offset
-        categorical_token = tl.where(has_total_mass, categorical_token, 0)
+        categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
+        categorical_token = tl.where(has_total_mass, categorical_token, greedy_token)
         sampled_token = tl.where(is_random, categorical_token, greedy_token)
         tl.store(sampled_ptr + token_idx, sampled_token)
 
@@ -393,6 +409,7 @@ def _categorical_sample(
         logits.stride(0),
         expanded_idx_mapping,
         seed,
+        logits_cache_col if logits_cache is not None else None,
         pos,
         temperature,
         num_tokens,
@@ -404,6 +421,7 @@ def _categorical_sample(
         PADDED_NUM_BLOCKS=padded_num_blocks,
         APPLY_TEMPERATURE=apply_temperature,
         IS_DRAFTING=is_drafting,
+        PER_TOKEN_COL=per_token_col,
     )
     return sampled
 
@@ -426,9 +444,9 @@ def _categorical_sample_main(
     logits_cache_row_mapping: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # 0.33.0 has `logits_cache_source` (only watermarking supplies a separate
-    # source); main adds the per-row mapping for batch-sharded caches. The NPU
-    # kernels support neither.
+    # Upstream may shard the logits cache across TP ranks and expose the
+    # per-row mapping. The NPU kernels index the cache by request state and
+    # support neither sharding nor a row mapping.
     if logits_cache_row_mapping is not None:
         raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
     if logits_cache_source is not None:
