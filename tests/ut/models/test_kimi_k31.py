@@ -52,7 +52,8 @@ def test_nested_dsa_config_roundtrip_and_layer_numbering():
     assert text.is_dsa_layer(3)
     assert text.is_dsa_layer(4)
     restored = KimiK31Config(**config.to_dict())
-    assert restored.supports_dspark_device_length_flash_attn is True
+    assert not hasattr(restored, "supports_dspark_device_length_flash_attn")
+    assert not hasattr(restored, "get_kv_transfer_kernel_block_size")
     assert restored.text_config.dsa_config == text.dsa_config
     assert restored.text_config.is_dsa_layer(4)
 
@@ -118,7 +119,7 @@ def test_sfa_k31_identity_in_registered_inner_model_context(tmp_path, monkeypatc
             limit_mm_per_prompt={"image": 0, "video": 0},
         )
     )
-    assert outer.model_config.hf_config.supports_dspark_device_length_flash_attn is True
+    assert isinstance(outer.model_config.hf_config, KimiK31Config)
     ascend_config = SimpleNamespace(
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,

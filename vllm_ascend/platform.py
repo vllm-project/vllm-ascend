@@ -1947,9 +1947,7 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
 def _get_kv_transfer_kernel_block_size(vllm_config: VllmConfig, block_size: int) -> int | None:
     """Use kernel blocks only when both the model and the transfer path support them."""
     transfer_config = vllm_config.kv_transfer_config
-    hf_config = getattr(vllm_config.model_config, "hf_config", None)
-    get_kernel_size = getattr(hf_config, "get_kv_transfer_kernel_block_size", None)
-    if transfer_config is None or not callable(get_kernel_size):
+    if transfer_config is None:
         return None
 
     # Memcache pooling preserves Mooncake V2's kernel-block transfers.
@@ -1958,7 +1956,10 @@ def _get_kv_transfer_kernel_block_size(vllm_config: VllmConfig, block_size: int)
         and transfer_config.has_connector("MooncakeConnectorV2")
         and uses_ascend_store_memcache(transfer_config)
     ):
-        return get_kernel_size(vllm_config.cache_config.cache_dtype, block_size)
+        from vllm_ascend.models.kimi_k3.capabilities import get_kv_transfer_kernel_block_size
+
+        hf_config = getattr(vllm_config.model_config, "hf_config", None)
+        return get_kv_transfer_kernel_block_size(hf_config, vllm_config.cache_config.cache_dtype, block_size)
     return None
 
 
@@ -2158,10 +2159,12 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":
+        from vllm_ascend.models.kimi_k3.capabilities import supports_dspark_device_length_flash_attn
+
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
         target_config = getattr(target, "hf_config", None)
         target_architectures = getattr(target_config, "architectures", None) or ()
-        supports_device_lengths = getattr(target_config, "supports_dspark_device_length_flash_attn", False) is True
+        supports_device_lengths = supports_dspark_device_length_flash_attn(target_config)
         return (
             model_tag == "dspark_head"
             and (supports_device_lengths or not supported_target_architectures.isdisjoint(target_architectures))
@@ -2296,12 +2299,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         return False
     from vllm.compilation import backends
 
+    from vllm_ascend.models.kimi_k3.capabilities import supports_dspark_device_length_flash_attn
+
     model_tag = getattr(backends, "model_tag", None)
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
-    if (
-        model_tag == "dspark_head"
-        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
-    ):
+    if model_tag == "dspark_head" and supports_dspark_device_length_flash_attn(target_hf_config):
         from vllm_ascend.device.device_config import get_ascend_device_type
         from vllm_ascend.device.hardware import AscendDeviceType
 
