@@ -56,7 +56,7 @@ Compact rows support at most 8192 candidates. The direct read requires contiguou
 | `_read_c8_rows` | `ROW_BYTES`, `PAGE_SIZE`, `LATENT`, `ROPE`, `SCALE_TILE`, `ROWS`, `TABLE_ROW_STRIDE`, `TABLE_COLUMN_STRIDE`, `POSITIONS_PER_REQUEST` | `triton.jit(do_not_specialize=['count'])` |
 | `_read_c8_qk` | `ROW_BYTES`, `PAGE_SIZE`, `LATENT`, `ROPE`, `SCALE_TILE`, `HEADS`, `TOPK`, `HEAD_TILE`, `CANDIDATE_TILE` | `triton.jit` |
 
-Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
+Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. Cold-compile and cache-restoration counts must be qualified separately from the numerical tests; static constexpr declarations are not observed variant counts.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
 
@@ -80,4 +80,4 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+Operator/CPU checks do not establish an end-to-end accuracy score or a model-performance improvement. Full-model qualification is tracked in [#26083](https://github.com/vllm-project/vllm-ascend/issues/26083), with exact execution revisions and pending gates. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).

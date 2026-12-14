@@ -162,6 +162,10 @@ def test_engram_patch_retains_layer_check(engram_config):
 @pytest.mark.parametrize("architecture", ["HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"])
 @pytest.mark.parametrize("shared", [False, True])
 def test_hy4_engram_resolution_preserves_requested_storage(engram_config, architecture, shared):
+    pytest.importorskip(
+        "vllm.models.hy_v4_flash.common.model",
+        reason="HY4 Engram resolution requires the paired vLLM main revision",
+    )
     from vllm.config import EngramConfig, VllmConfig
 
     from vllm_ascend.platform import _validate_engram_config
