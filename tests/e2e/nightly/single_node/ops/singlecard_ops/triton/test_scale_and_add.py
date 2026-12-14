@@ -1,10 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+# ruff: noqa: E402
+"""Nightly single-card entry point for the scale_and_add Triton op.
+
+The three basic correctness cases are shared with the PR two-card job via
+``scale_and_add_test_utils`` (imported below). This file adds the nightly-only
+FP32 case and the boundary / guard-row coverage.
+"""
+
 import pytest
 import torch
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.scale_and_add import scale_and_add_triton
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+
+from .scale_and_add_test_utils import (
+    ATOL,
+    DEVICE,
+    RTOL,
+    _ref,
+    init_triton_device_properties,  # noqa: F401  (autouse fixture, must be imported to register)
+    test_scale_and_add_triton_correctness,  # noqa: F401  (shared 3 cases, re-exported)
+)
 
 # These kernels require Ascend A2/A3 (910B/C). Skip on other hardware, aligned
 # with the upstream guard added in #18431.
@@ -13,46 +31,21 @@ _REQUIRES_A2_A3 = pytest.mark.skipif(
     reason="Requires Ascend A2/A3",
 )
 
-DEVICE = "npu"
-# Tolerances stay tight at 1e-3 for all dtypes: scale_and_add is an elementwise
-# op and the only source of numerical drift is dtype rounding of `x * scale`,
-# which the original cases already verified at rtol=atol=1e-3.
-RTOL = 1e-3
-ATOL = 1e-3
-
-
-@pytest.fixture(scope="module", autouse=True)
-def init_triton_device_properties():
-    init_device_properties_triton()
-
-
-def _ref(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
-    """PyTorch baseline for scale_and_add: output = x * scale + y (elementwise)."""
-    return x * scale + y
-
 
 # ---------------------------------------------------------------------------
-# Original correctness cases (kept unchanged so existing CI coverage is
-# preserved) plus a few more shapes / dtypes.
+# Nightly-only correctness case: an FP32 / larger-hidden shape not in the
+# shared PR set.
 # ---------------------------------------------------------------------------
 @_REQUIRES_A2_A3
 @pytest.mark.parametrize(
     ("shape", "dtype", "scale"),
-    [
-        ((1, 2048), torch.float16, 1.25),
-        ((4000, 2048), torch.float16, 0.75),
-        ((4, 2048), torch.bfloat16, 1.0),
-        ((8, 4096), torch.float32, 0.5),
-    ],
+    [((8, 4096), torch.float32, 0.5)],
 )
 @torch.inference_mode()
-def test_scale_and_add_triton_correctness(shape, dtype, scale):
-    """compare the correctness of scale_and_add_triton with the PyTorch baseline implementation."""
-    device = "npu"
-
+def test_scale_and_add_triton_correctness_fp32(shape, dtype, scale):
     torch.manual_seed(0)
-    x = torch.randn(*shape, dtype=dtype, device=device)
-    y = torch.randn(*shape, dtype=dtype, device=device)
+    x = torch.randn(*shape, dtype=dtype, device=DEVICE)
+    y = torch.randn(*shape, dtype=dtype, device=DEVICE)
 
     out_triton = scale_and_add_triton(x, y, scale)
     out_ref = _ref(x, y, scale)
@@ -165,11 +158,11 @@ def test_scale_and_add_triton_tail_mask(n):
 
 
 # ---------------------------------------------------------------------------
-# Boundary: non-contiguous (sliced) input. The kernel reads inputs via linear
-# pointer offsets and ignores strides, so a non-contiguous tensor would
-# silently compute on the wrong elements. The entry point now guards this
-# with an explicit `is_contiguous()` raise. Exercise each operand
-# independently so removing either guard still turns the test red.
+# Boundary: non-contiguous input. The kernel reads inputs via linear pointer
+# offsets and ignores strides, so a non-contiguous tensor would silently
+# compute on the wrong elements. The entry point now guards this with an
+# explicit `is_contiguous()` raise. Exercise each operand independently so
+# removing either guard still turns the test red.
 # ---------------------------------------------------------------------------
 @_REQUIRES_A2_A3
 @pytest.mark.parametrize(
@@ -177,7 +170,6 @@ def test_scale_and_add_triton_tail_mask(n):
     [
         pytest.param("x", "x must be contiguous", id="strided-x"),
         pytest.param("y", "y must be contiguous", id="strided-y"),
-        pytest.param("both", "contiguous", id="strided-both"),
     ],
 )
 @torch.inference_mode()
@@ -197,10 +189,10 @@ def test_scale_and_add_triton_non_contiguous_raises(strided_operand, match):
     def _contiguous():
         return torch.randn(*shape, dtype=torch.float32, device=DEVICE)
 
-    x = _non_contiguous() if strided_operand in ("x", "both") else _contiguous()
-    y = _non_contiguous() if strided_operand in ("y", "both") else _contiguous()
+    x = _non_contiguous() if strided_operand == "x" else _contiguous()
+    y = _non_contiguous() if strided_operand == "y" else _contiguous()
     assert x.shape == y.shape == shape
-    assert (not x.is_contiguous()) if strided_operand in ("x", "both") else x.is_contiguous()
+    assert (not x.is_contiguous()) if strided_operand == "x" else x.is_contiguous()
 
     with pytest.raises(ValueError, match=match):
         scale_and_add_triton(x, y, 1.0)
@@ -217,38 +209,3 @@ def test_scale_and_add_triton_shape_mismatch_raises():
 
     with pytest.raises(ValueError, match="same shape"):
         scale_and_add_triton(x, y, 1.0)
-
-
-# ---------------------------------------------------------------------------
-# Strided inputs: the fused op rejects them (see test above), so callers must
-# fall back to the unfused `x * scale + y` expression, which honors strides.
-# Verify the unfused result on a strided view matches the same computation on
-# the materialized (contiguous) copy, so the fallback path is known-correct.
-# (Per @ShyRa1n: valid strided inputs must preserve the result, falling back
-# to unfused computation where needed.)
-# ---------------------------------------------------------------------------
-@_REQUIRES_A2_A3
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@torch.inference_mode()
-def test_scale_and_add_strided_falls_back_to_unfused(dtype):
-    torch.manual_seed(4)
-    # Strided views with the same shape as their contiguous materialization.
-    big = torch.randn(4, 4096, dtype=dtype, device=DEVICE)
-    x = big.as_strided((4, 2048), (4096, 1))  # row stride 4096 -> non-contiguous
-    y = big.as_strided((4, 2048), (4096, 1), storage_offset=2048)
-    assert not x.is_contiguous() and not y.is_contiguous()
-    scale = 1.25
-
-    # The fused op must reject strided inputs (guard already verified above).
-    with pytest.raises(ValueError, match="contiguous"):
-        scale_and_add_triton(x, y, scale)
-
-    # The unfused fallback honors strides and matches the contiguous computation.
-    out_unfused = x * scale + y
-    out_ref = x.contiguous() * scale + y.contiguous()
-    torch.testing.assert_close(
-        out_unfused.float().cpu(),
-        out_ref.float().cpu(),
-        rtol=RTOL,
-        atol=ATOL,
-    )

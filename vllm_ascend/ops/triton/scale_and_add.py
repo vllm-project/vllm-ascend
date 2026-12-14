@@ -29,6 +29,8 @@ def scale_and_add_kernel(
 def scale_and_add_triton(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
     if x.shape != y.shape:
         raise ValueError(f"Input tensors must have the same shape, got {x.shape} and {y.shape}.")
+    if x.dtype != y.dtype:
+        raise ValueError(f"Input tensors must have the same dtype, got {x.dtype} and {y.dtype}.")
     # The kernel reads inputs via linear pointer offsets and does not consult
     # tensor strides, so non-contiguous inputs would silently compute on the
     # wrong elements. Reject them explicitly (raise, not assert) so the guard
