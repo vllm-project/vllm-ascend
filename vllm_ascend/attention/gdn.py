@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from inspect import signature
 
 import torch
@@ -85,6 +85,11 @@ def _get_fla_gdn_prefill_op():
         from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd  # type: ignore[import-not-found]
     except ImportError:
         return None
+    if (
+        get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        and "output_beta_eff" in signature(chunk_gated_delta_rule_fwd).parameters
+    ):
+        return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
     return chunk_gated_delta_rule_fwd
 
 
