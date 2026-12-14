@@ -743,7 +743,7 @@ def test_glm_kpool_pcp_builds_mamba_metadata_from_global_requests(recover, for_c
         global_slot_mappings="global_slots",
     )
     pcp_manager = SimpleNamespace(
-        is_decode_sharded=True,
+        shard_decode_requests=True,
         is_target_attn_groups=MagicMock(return_value=True),
         build_attention_context=MagicMock(return_value=pcp_context),
     )

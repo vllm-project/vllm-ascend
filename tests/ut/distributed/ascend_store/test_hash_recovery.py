@@ -141,7 +141,7 @@ class ByteStore:
     def exists(self, keys):
         return [int(key in self.values) for key in keys]
 
-    def put(self, keys, addresses, sizes):
+    def put(self, keys, addresses, sizes, session_ids=None):
         for key, ptrs, lengths in zip(keys, addresses, sizes, strict=True):
             self.values[key] = b"".join(ctypes.string_at(p, n) for p, n in zip(ptrs, lengths, strict=True))
         return [True] * len(keys)
@@ -627,10 +627,12 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
     )
     assert send._store_boundary_puts(req) is True
     if expected_keys:
-        actual_keys, addrs, sizes = send.m_store.put.call_args.args
+        actual_keys, addrs, sizes, session_ids = send.m_store.put.call_args.args
         assert actual_keys == expected_keys
         assert addrs == ([[200]] if requires_exists else [[100], [200]])
         assert sizes == [[16]] * len(expected_keys)
+        # No session id on this meta: affinity falls back to the request id.
+        assert session_ids == ["boundary"] * len(expected_keys)
     else:
         send.m_store.put.assert_not_called()
     if not requires_exists:
@@ -647,11 +649,30 @@ def test_mixed_boundary_put_routes_host_and_device_and_checks_results(device_res
     send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
     req = metadata.ReqMeta(
         "boundary",
+        session_id="conversation-A",
         block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
         boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
     )
     assert send._store_boundary_puts(req) is (device_result == [True])
     assert send.m_store.put.call_args_list == [
-        call(["g0-0101010101010101"], [[100]], [[16]], memory_location=MemoryLocation.HOST),
-        call(["g1-0202020202020202"], [[200]], [[16]], memory_location=MemoryLocation.DEVICE),
+        call(["g0-0101010101010101"], [[100]], [[16]], ["conversation-A"], memory_location=MemoryLocation.HOST),
+        call(["g1-0202020202020202"], [[200]], [[16]], ["conversation-A"], memory_location=MemoryLocation.DEVICE),
     ]
+
+
+def test_boundary_put_keeps_session_affinity():
+    send = object.__new__(KVCacheStoreSendingThread)
+    send.host_memory_group_ids = frozenset()
+    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
+    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
+    send._get_block_size = Mock(return_value=16)
+    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    req = metadata.ReqMeta(
+        "turn-2",
+        session_id="conversation-A",
+        block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
+        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
+    )
+    assert send._store_boundary_puts(req) is True
+    _, _, _, session_ids = send.m_store.put.call_args.args
+    assert session_ids == ["conversation-A", "conversation-A"]
