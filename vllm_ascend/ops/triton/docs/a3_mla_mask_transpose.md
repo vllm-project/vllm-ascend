@@ -2,10 +2,10 @@
 
 ## Description
 
-- **Function** ¡ª Pack sliding-window MLA output for the value projection while clearing masked tokens.
-- **Formula** ¡ª `result[h,t,d] = 0 if mask[t] else output[t,h,d]`.
-- **Algorithm flow** ¡ª Each program reads one token and head, selects zero or the original 16-bit payload for its 512 elements, and writes a contiguous row in head-major order.
-- **Supported modes** ¡ª Atlas A3 eager execution and ACL graph replay in the A3 MLA adapter.
+- **Function** â€” Pack sliding-window MLA output for the value projection while clearing masked tokens.
+- **Formula** â€” `result[h,t,d] = 0 if mask[t] else output[t,h,d]`.
+- **Algorithm flow** â€” Each program reads one token and head, selects zero or the original 16-bit payload for its 512 elements, and writes a contiguous row in head-major order.
+- **Supported modes** â€” Atlas A3 eager execution and ACL graph replay in the A3 MLA adapter.
 
 ## Parameters
 
@@ -28,8 +28,8 @@ tensor and preserves its inputs. It uses no workspace or host reads.
 
 ## Origin and Differences
 
-- **Origin** ¡ª Implemented for `A3MLAAdapter.attention` in vLLM Ascend.
-- **Differences** ¡ª The reference masks in place and returns a transposed view. This operator writes the transposed output directly, avoiding a strided input to V-up.
+- **Origin** â€” Implemented for `A3MLAAdapter.attention` in vLLM Ascend.
+- **Differences** â€” The reference masks in place and returns a transposed view. This operator writes the transposed output directly, avoiding a strided input to V-up.
 
 ## Test Cases
 
