@@ -238,11 +238,9 @@ class AscendSFAIndexerMetadata:
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
     local_visible_lengths: torch.Tensor | None = None
-    # Shared verbatim by the A5 metadata producer and QLI consumer.
-    qli_dcp_args: dict[str, Any] | None = None
     # Includes the leading zero; shared by every layer in this metadata group.
     query_start_loc: torch.Tensor | None = None
-    # V2's deferred producer fills this before the first indexer consumes it.
+    # The native DCP producer fills this before the first indexer consumes it.
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
@@ -953,10 +951,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     def _get_local_qli_inputs(
         self, indexer_metadata: AscendSFAIndexerMetadata
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Consume V2's deferred result, or share one inline result per forward.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Consume deferred DCP metadata, or share one inline result per forward.
 
-        V2 joins its producer only at the first QLI consumer in each group.
+        Native DCP joins its producer at the first QLI consumer in each group.
         Without a deferred producer, the first consuming layer rebuilds on
         every visit, including warmup and capture using the same context, so
         generation stays in the graph and refreshes from lengths on replay.
@@ -964,6 +962,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         query_start_loc = indexer_metadata.query_start_loc
         seq_lens = indexer_metadata.actual_seq_lengths_key
         assert query_start_loc is not None and seq_lens is not None
+        if not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+            # The owner-local V2 path produces its plan from per-query lengths.
+            return query_start_loc, seq_lens, None
         if indexer_metadata.qli_metadata_group_id is not None:
             assert indexer_metadata.qli_metadata is not None
             wait_for_device_metadata(DeviceMetadataStage.INDEXER, indexer_metadata.qli_metadata_group_id)
@@ -981,7 +982,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             id(indexer_metadata),
             id(query_start_loc),
             id(seq_lens),
-            id(indexer_metadata.qli_dcp_args),
             id(indexer_metadata.seq_lens),
             self.n_head,
             self.head_dim,
@@ -992,22 +992,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if cached is None or cached[0] == owner:
             cu_seqlens_q = query_start_loc.to(torch.int32)
             seqused_k = seq_lens.to(torch.int32)
-            dcp_kwargs = indexer_metadata.qli_dcp_args or {}
-            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
-                group = get_dcp_group()
-                dcp_kwargs = dict(
-                    global_seq_lens=indexer_metadata.seq_lens,
-                    cp_world=group.world_size,
-                    cp_rank=group.rank_in_group,
-                    cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
-                )
+            group = get_dcp_group()
             metadata = DeviceOperator.build_indexer_local_metadata(
                 cu_seqlens_q,
                 seqused_k,
                 num_heads_q=self.n_head,
                 head_dim=self.head_dim,
                 topk=self.topk_tokens,
-                **dcp_kwargs,
+                global_seq_lens=indexer_metadata.seq_lens,
+                cp_world=group.world_size,
+                cp_rank=group.rank_in_group,
+                cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
             )
             cached = (owner, cu_seqlens_q, seqused_k, metadata)
             cache[key] = cached
@@ -1290,24 +1285,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 pack_visible_lengths = None
             elif pack_visible_lengths is not None:
                 pack_visible_lengths = pack_visible_lengths[: q_li_shape_ori[0]]
-            if indexer_metadata.qli_dcp_args is not None:
-                indices, scores = DeviceOperator.indexer_select_dcp_candidates(
-                    q_li.view(*q_li_shape_ori),
-                    weights,
-                    self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                    self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
-                    indexer_metadata.block_table,
-                    cu_seqlens_q,
-                    seqused_k,
-                    q_li_scale,
-                    qli_metadata=qli_metadata,
-                    topk=self.topk_tokens,
-                    initialize_outputs=pack_visible_lengths is None,
-                    **indexer_metadata.qli_dcp_args,
-                )
-            elif get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
-                # With no usable row metadata, QLI prefills rows it may leave
-                # untouched; pack still rejects negative IDs/nonfinite scores.
+            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+                assert qli_metadata is not None
                 indices, scores = DeviceOperator.indexer_select_dcp_candidates(
                     q_li.view(*q_li_shape_ori),
                     weights,
@@ -1321,7 +1300,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                     cp_world=get_dcp_group().world_size,
                     cp_rank=get_dcp_group().rank_in_group,
                     cp_interleave=self._parallel_config.cp_kv_cache_interleave_size,
-                    initialize_outputs=pack_visible_lengths is None,
+                    visible_lengths=pack_visible_lengths,
                     qli_metadata=qli_metadata,
                     topk=self.topk_tokens,
                 )
@@ -1458,7 +1437,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         )
 
         self.use_sharded_dcp = enable_sfa_dcp_sharded_indexer(vllm_config)
-        self.use_native_dcp_qli = self.use_sharded_dcp and DeviceOperator.native_dcp_indexer
         qli_config = (
             None
             if self.use_sharded_dcp
@@ -1726,6 +1704,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         return tasks
 
     def _defer_local_qli_metadata(self, metadata: AscendSFAIndexerMetadata) -> None:
+        if not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+            return
         config = self.vllm_config.model_config.hf_text_config
         # Kimi's indexer heads are replicated across DCP ranks. These are the
         # same config fields used to construct every indexer in this group.
@@ -1737,15 +1717,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         def build_qli_metadata() -> None:
             metadata.query_start_loc = query_start_loc.to(torch.int32)
             metadata.actual_seq_lengths_key = actual_seq_lengths_key.to(torch.int32)
-            dcp_kwargs = metadata.qli_dcp_args or {}
-            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
-                group = get_dcp_group()
-                dcp_kwargs = dict(
-                    global_seq_lens=metadata.seq_lens,
-                    cp_world=group.world_size,
-                    cp_rank=group.rank_in_group,
-                    cp_interleave=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
-                )
+            group = get_dcp_group()
             # Keep the operator output itself: no extra copy into a persistent
             # output buffer. FULL capture retains this allocation and replays
             # the producer before its consumers; eager keeps it in metadata.
@@ -1755,7 +1727,10 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 num_heads_q=num_heads_q,
                 head_dim=head_dim,
                 topk=topk,
-                **dcp_kwargs,
+                global_seq_lens=metadata.seq_lens,
+                cp_world=group.world_size,
+                cp_rank=group.rank_in_group,
+                cp_interleave=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
             )
 
         # The builder is long-lived, so event keys do not grow with each new
@@ -1928,7 +1903,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         actual_seq_lengths_key = seq_lens
         query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
         local_visible = None
-        qli_dcp_args = None
         kv_gather_block_ids = None
         if self.use_sharded_dcp and pcp_context is not None and bool(pcp_context.global_batch.is_prefilling_np.any()):
             group_idx = kwargs.get("pcp_cache_group_idx")
@@ -1951,7 +1925,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 global_dcp_num_blocks=None if counts is None else counts[group_idx],
             )
         elif self.use_sharded_dcp:
-            from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths, build_local_lengths
+            from vllm_ascend.ops.triton.sharded_indexer import build_local_lengths
 
             group = get_dcp_group()
             interleave = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
@@ -1959,43 +1933,28 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             if buffers is None:
                 buffers = (
                     torch.empty(self._max_num_reqs, dtype=torch.int32, device=self.device),
-                    torch.empty(
-                        (0 if self.use_native_dcp_qli else self._slot_capacity, 1),
-                        dtype=torch.int32,
-                        device=self.device,
-                    ),
+                    torch.empty((self._slot_capacity, 1), dtype=torch.int32, device=self.device),
                 )
                 self._sharded_seq_buffers[buffer_key] = buffers
             key_buffer, visible_buffer = buffers
             if num_reqs > key_buffer.numel():
                 raise ValueError(f"Sharded indexer request count {num_reqs} exceeds capacity {key_buffer.numel()}")
             actual_seq_lengths_key = key_buffer[:num_reqs]
-            if self.use_native_dcp_qli:
-                build_local_key_lengths(
-                    seq_lens, actual_seq_lengths_key, group.world_size, group.rank_in_group, interleave
-                )
-                qli_dcp_args = dict(
-                    global_seq_lens=seq_lens.to(torch.int32),
-                    cp_world=group.world_size,
-                    cp_rank=group.rank_in_group,
-                    cp_interleave=interleave,
-                )
-            else:
-                visible_rows = num_input_tokens
-                if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
-                    # Captured packs can retain a longer view across graph replays.
-                    max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
-                    visible_rows = max(visible_rows, max_capture)
-                local_visible = visible_buffer[:visible_rows]
-                build_local_lengths(
-                    seq_lens,
-                    cum_query_lens,
-                    actual_seq_lengths_key,
-                    local_visible,
-                    group.world_size,
-                    group.rank_in_group,
-                    interleave,
-                )
+            visible_rows = num_input_tokens
+            if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE):
+                # Captured packs can retain a longer view across graph replays.
+                max_capture = self.vllm_config.compilation_config.max_cudagraph_capture_size or 0
+                visible_rows = max(visible_rows, max_capture)
+            local_visible = visible_buffer[:visible_rows]
+            build_local_lengths(
+                seq_lens,
+                cum_query_lens,
+                actual_seq_lengths_key,
+                local_visible,
+                group.world_size,
+                group.rank_in_group,
+                interleave,
+            )
         if copy_rope:
             cos, sin = self._copy_rope_to_metadata_buffers(
                 cos,
@@ -2037,7 +1996,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             num_decode_tokens=num_decode_tokens,
             uses_pcp_sharded_layout=is_pcp_sharded,
             local_visible_lengths=local_visible,
-            qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
         )

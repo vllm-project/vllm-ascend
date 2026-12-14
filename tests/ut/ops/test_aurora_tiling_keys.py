@@ -19,7 +19,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TILING_HEADERS = (
     REPO_ROOT / "csrc/attention/sparse_flash_mla_vllm/op_kernel/sparse_flash_mla_vllm_template_tiling_key.h",
-    REPO_ROOT / "csrc/attention/quant_lightning_indexer_v2/op_kernel/quant_lightning_indexer_v2_template_tiling_key.h",
     REPO_ROOT / "csrc/attention/compressor/op_kernel/arch32/compressor_template_tiling_key.h",
     REPO_ROOT / "csrc/attention/compressor/op_kernel/arch35/compressor_template_tiling_key.h",
 )
@@ -252,36 +251,12 @@ class AuroraTilingKeysTest(unittest.TestCase):
         self.assertEqual(set(host), a2a3 | a5)
         self.assertEqual(len(host), 16)
 
-    def test_sparse_mla_scope_and_a2a3_qli_quantization(self):
+    def test_sparse_mla_scope(self):
         for arch in (None, 220, 310):
             with self.subTest(arch=arch):
                 for key in self.matrices["sparse_flash_mla_vllm", arch]:
                     self.assertEqual(key[1:3], (1, 2))  # TND / PA_BBND
                     self.assertIn(key[3], (0, 2))  # SWA / CSA
-                if arch != 310:
-                    # A2/A3: INT8 Q/K, INT32 output, paged attention, TND / PA_BBND.
-                    self.assertEqual(
-                        self.matrices["quant_lightning_indexer_v2", arch],
-                        [
-                            (2, 2, 3, 1, 0, 2),
-                            (2, 2, 3, 1, 1, 2),
-                            (2, 2, 3, 0, 0, 0),
-                            (2, 2, 3, 0, 1, 1),
-                        ],
-                    )
-
-    def test_qli_a5_retains_full_dtype_and_layout_matrix(self):
-        # A5's general QLI supports FP8/MXFP8, HiFloat8, MXFP4 and INT8.
-        # FP8 and MXFP8 share a dtype key and dispatch by runtime quant_mode.
-        expected = {
-            (dtype, dtype, 3, paged, q_layout, k_layout)
-            for dtype, (paged, q_layout, k_layout) in itertools.product(
-                (36, 34, 40, 2), ((1, 0, 2), (1, 1, 2), (0, 0, 0), (0, 1, 1))
-            )
-        }
-        selected = self.matrices["quant_lightning_indexer_v2", 310]
-        self.assertEqual(set(selected), expected)
-        self.assertEqual(len(selected), 16)
 
     def test_key_argument_order_widths_and_values_stay_unchanged(self):
         # Keep the declaration, including unused values: changing its encoding
@@ -299,18 +274,6 @@ class AuroraTilingKeysTest(unittest.TestCase):
         for arch in (None, 220, 310):
             with self.subTest(arch=arch):
                 self.assertEqual(self.declarations["sparse_flash_mla_vllm", arch], expected)
-                qk_types = [36, 34, 40, 2] if arch == 310 else [2]
-                self.assertEqual(
-                    self.declarations["quant_lightning_indexer_v2", arch],
-                    [
-                        ["DT_Q", "dtype", qk_types],
-                        ["DT_K", "dtype", qk_types],
-                        ["DT_OUT", "dtype", [3]],
-                        ["PAGE_ATTENTION", 1, [1, 0]],
-                        ["Q_LAYOUT_T", 4, [0, 1]],
-                        ["K_LAYOUT_T", 4, [0, 1, 2]],
-                    ],
-                )
 
 
 if __name__ == "__main__":
