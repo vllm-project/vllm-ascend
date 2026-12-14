@@ -422,13 +422,10 @@ class AscendSFABackend(AttentionBackend):
     # blocks within its layer slice.
     uses_contiguous_cache_components: ClassVar[bool] = True
 
-    @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # Single-head MLA/SFA caches (num_kv_heads == 1) are byte-identical in
-        # LBNHC and LBHNC; declare both so explicit VLLM_KV_CACHE_LAYOUT=HND
-        # configs and HND-preferring KV connectors resolve cleanly.
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None so SFA does not
+    # strip block-outermost layouts required by HiSparse (BLHNC), heterogeneous
+    # DCP targets with replicated drafts (BLNHC/BLHNC), or GLM-5.3 KpoolTail
+    # (BLHNC); unified allocation still gates unsupported layouts separately.
     @staticmethod
     def get_runtime_shapes_and_dtypes(
         spec: AscendMLAAttentionSpec,

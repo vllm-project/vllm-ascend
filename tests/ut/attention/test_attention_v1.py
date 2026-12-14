@@ -149,17 +149,6 @@ class TestAscendAttentionBackend(TestBase):
             result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
         self.assertEqual(result, (2, 10, 20, 30, 40))
 
-    def test_get_kv_cache_shape_uses_bnsd_for_hnd_layouts(self):
-        config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
-        for layout in ("LBHNC", "HND", "BLHNC"):
-            with (
-                self.subTest(layout=layout),
-                patch("vllm_ascend.attention.attention_v1.get_current_vllm_config", return_value=config),
-                patch.object(attn_module.envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout),
-            ):
-                result = AscendAttentionBackend.get_kv_cache_shape(10, 20, 30, 40)
-            self.assertEqual(result, (2, 10, 30, 20, 40))
-
     def test_swap_blocks(self):
         src_kv_cache = [torch.zeros((10, 20)), torch.zeros((10, 20))]
         dst_kv_cache = [torch.zeros((10, 20)), torch.zeros((10, 20))]

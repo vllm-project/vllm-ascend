@@ -320,13 +320,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
     uses_contiguous_cache_components: ClassVar[bool] = True
 
-    @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # Single-head indexer caches (num_kv_heads == 1) are byte-identical in
-        # LBNHC and LBHNC; declare both so explicit VLLM_KV_CACHE_LAYOUT=HND
-        # configs and HND-preferring KV connectors resolve cleanly.
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None because
+    # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)
+    # and SFA indexers coexist with heterogeneous DCP and KpoolTail (BLHNC).
     @staticmethod
     def get_runtime_shapes_and_dtypes(
         spec: AscendSFAIndexerCacheSpec,

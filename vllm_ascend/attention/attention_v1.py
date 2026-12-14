@@ -86,10 +86,10 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig) -> bool:
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
 
-    @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
+    # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
+    # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
+    # HiSparse block-outermost layouts.
     @classmethod
     def get_runtime_shapes_and_dtypes(
         cls,

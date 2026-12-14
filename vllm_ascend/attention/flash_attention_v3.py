@@ -68,10 +68,8 @@ class AscendFlashAttentionBackend(AttentionBackend):
     # FA3 reads FP16/BF16 KV caches on both target and draft models. C8 is unsupported.
     supported_kv_cache_dtypes = ["auto", "float16", "bfloat16"]
 
-    @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
+    # Keep AttentionBackend.supported_kv_cache_layouts() as None so FA3 drafts
+    # remain compatible with heterogeneous DCP/DSpark and BLHNC layouts.
     @classmethod
     def get_runtime_shapes_and_dtypes(
         cls,

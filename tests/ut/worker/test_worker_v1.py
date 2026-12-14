@@ -1725,6 +1725,65 @@ class TestNPUWorker(TestBase):
             )
             worker.model_runner._init_kv_zero_meta.assert_called_once_with()
 
+    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_initialized")
+    @patch("vllm_ascend.worker.worker.allows_dcp_kv_interleave_auto_resolution", return_value=False)
+    def test_initialize_from_config_syncs_kv_cache_layout_to_draft_copies(
+        self, mock_allow_dcp_auto, mock_ensure_kv_transfer
+    ):
+        """Detached draft CacheConfig copies receive the worker's resolved layout."""
+        import vllm.envs as envs_vllm
+
+        from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
+        from vllm_ascend.worker.worker import NPUWorker
+
+        worker = object.__new__(NPUWorker)
+        worker.cache_config = SimpleNamespace(
+            kv_cache_layout=None,
+            cache_dtype="auto",
+            hash_block_size=128,
+            cache_hit_alignment_tokens=128,
+        )
+        draft_speculator_cache_config = SimpleNamespace(kv_cache_layout=None, cache_dtype="auto")
+        draft_layer_cache_config = SimpleNamespace(kv_cache_layout=None, cache_dtype="fp8")
+
+        draft_impl = object.__new__(AscendAttentionBackendImpl)
+        draft_impl.vllm_config = SimpleNamespace(cache_config=draft_layer_cache_config)
+        target_impl = object.__new__(AscendAttentionBackendImpl)
+        target_impl.vllm_config = SimpleNamespace(cache_config=worker.cache_config)
+
+        speculator = SimpleNamespace(
+            draft_vllm_config=SimpleNamespace(cache_config=draft_speculator_cache_config),
+        )
+        worker.model_runner = MagicMock(speculator=speculator)
+        worker.vllm_config = SimpleNamespace(
+            cache_config=worker.cache_config,
+            speculative_config=None,
+            kv_transfer_config=None,
+            model_config=SimpleNamespace(enable_sleep_mode=False),
+            compilation_config=SimpleNamespace(
+                static_forward_context={
+                    "model.layers.0.self_attn.attn": SimpleNamespace(impl=target_impl),
+                    "draft.layers.0.self_attn.attn": SimpleNamespace(impl=draft_impl),
+                }
+            ),
+        )
+        kv_cache_config = SimpleNamespace(
+            kv_cache_layout="LBHNC",
+            needs_kv_cache_zeroing=False,
+            hash_block_size=128,
+            cache_hit_alignment_tokens=128,
+        )
+
+        with patch.object(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None):
+            worker.initialize_from_config(kv_cache_config)
+
+            self.assertEqual(worker.cache_config.kv_cache_layout, "LBHNC")
+            self.assertEqual(draft_speculator_cache_config.kv_cache_layout, "LBHNC")
+            self.assertEqual(draft_layer_cache_config.kv_cache_layout, "LBHNC")
+            self.assertEqual(draft_layer_cache_config.cache_dtype, "fp8")
+            self.assertTrue(target_impl.use_bnsd_kv_cache)
+            self.assertTrue(draft_impl.use_bnsd_kv_cache)
+
 
 class TestNPUWorkerWeightUpdate(TestBase):
     def _make_worker(self, engine=None):

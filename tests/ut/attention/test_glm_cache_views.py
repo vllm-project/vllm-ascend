@@ -760,12 +760,26 @@ def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, 
 
 def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     import vllm.envs as vllm_envs
+    import vllm.v1.attention.backends.utils as attn_backend_utils
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
         resolve_kv_cache_layout,
     )
 
-    for backend in (AscendSFABackend, AscendSFAIndexerBackend, AscendDSABackend):
+    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+
+    for backend in (
+        AscendSFABackend,
+        AscendSFAIndexerBackend,
+        AscendHiSparseIndexerBackend,
+        AscendAttentionBackend,
+        AscendFlashAttentionBackend,
+    ):
+        assert backend.supported_kv_cache_layouts() is None
+
+    for backend in (AscendDSABackend, DeepseekV41CacheBackend):
         assert backend.supported_kv_cache_layouts() == (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
     main_spec = AscendMLAAttentionSpec(
@@ -800,6 +814,43 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
     default_runtime = _make_glm_runtime()
     assert resolve_kv_cache_layout(default_runtime, worker_layouts, layout_inputs) is KVCacheLayout.LBNHC
     assert default_runtime.cache_config.kv_cache_layout == "LBNHC"
+
+    # HiSparse connector preference (BLHNC) must remain in candidates rather than
+    # being stripped and downgraded to LBNHC.
+    hisparse_worker_layouts = [
+        [layout.name for layout in get_supported_kv_cache_layouts([AscendSFABackend, AscendHiSparseIndexerBackend])]
+    ]
+    with patch.object(attn_backend_utils, "get_kv_connector_cache_layout", return_value="BLHNC"):
+        hisparse_runtime = _make_glm_runtime(layout=KVCacheLayout.BLHNC)
+        assert resolve_kv_cache_layout(hisparse_runtime, hisparse_worker_layouts, layout_inputs) is KVCacheLayout.BLHNC
+        assert hisparse_runtime.cache_config.kv_cache_layout == "BLHNC"
+
+    # Heterogeneous DCP (sharded target + replicated draft with different page
+    # sizes) narrows candidates to block-outermost layouts and must not fail.
+    dcp_specs = {
+        "model.layers.0.self_attn.attn": replace(main_spec, dcp_sharded=True),
+        "draft.layers.0.self_attn.attn": FullAttentionSpec(
+            block_size=4,
+            num_kv_heads=2,
+            head_size=16,
+            dtype=torch.bfloat16,
+            dcp_sharded=False,
+        ),
+    }
+    dcp_layout_inputs = tuple(
+        (dcp_specs if vllm_version_is("0.34.0") else make_layer_cache_configs(dcp_specs)).values()
+    )
+    dcp_worker_layouts = [
+        [
+            layout.name
+            for layout in get_supported_kv_cache_layouts(
+                [AscendSFABackend, AscendSFAIndexerBackend, AscendAttentionBackend, AscendFlashAttentionBackend]
+            )
+        ]
+    ]
+    dcp_runtime = _make_glm_runtime(layout=KVCacheLayout.BLNHC)
+    assert resolve_kv_cache_layout(dcp_runtime, dcp_worker_layouts, dcp_layout_inputs) is KVCacheLayout.BLNHC
+    assert dcp_runtime.cache_config.kv_cache_layout == "BLNHC"
 
     # Explicit VLLM_KV_CACHE_LAYOUT=HND (used by GLM5.2/GLM5.3 configs) resolves
     # to LBHNC and materializes the same contiguous [B, N, 1, D] views.
