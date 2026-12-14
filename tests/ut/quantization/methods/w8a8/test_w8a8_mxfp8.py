@@ -3,8 +3,11 @@ from unittest.mock import Mock, patch
 
 import torch
 import torch.nn as nn
+from torch.multiprocessing.reductions import StorageWeakRef
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.model_loader.reload.direct import begin_direct_reload, record_checkpoint_layout
+from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
@@ -520,6 +523,7 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
         torch.testing.assert_close(layer.weight_scale, expected_scale)
 
+    @patch.dict("os.environ", {"VLLM_RELOAD_MODE": "direct"})
     def test_wo_a_direct_reload_reuses_captured_storage(self):
         for hidden in (64, 96, 128):
             with self.subTest(hidden=hidden):
@@ -530,15 +534,16 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 scale = torch.arange(8 * (hidden // 32), dtype=torch.uint8).reshape(8, -1)
                 layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
                 layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+                record_checkpoint_layout(layer)
                 self.scheme.process_weights_after_loading(layer)
                 pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
 
                 # Direct reload writes checkpoint-layout bytes into the inference storage.
                 new_weight = (-weight.float()).to(weight.dtype)
                 new_scale = scale + 1
-                for param, incoming in ((layer.weight, new_weight), (layer.weight_scale, new_scale)):
-                    param.data = param.data.flatten()[: incoming.numel()].view_as(incoming)
-                    param.data.copy_(incoming)
+                begin_direct_reload(layer)
+                layer.weight.data.copy_(new_weight)
+                layer.weight_scale.data.copy_(new_scale)
                 del layer._already_called_process_weights_after_loading
                 self.scheme.process_weights_after_loading(layer)
                 self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
@@ -548,6 +553,7 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 torch.testing.assert_close(layer.weight.float(), expected_weight.float())
                 torch.testing.assert_close(layer.weight_scale, expected_scale)
 
+    @patch.dict("os.environ", {"VLLM_RELOAD_MODE": "direct"})
     def test_wo_b_direct_reload_reuses_captured_storage(self):
         layer = nn.Module()
         layer.prefix = "model.layers.0.self_attn.wo_b"
@@ -557,14 +563,15 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         scale = torch.arange(output_size * groups, dtype=torch.uint8).reshape(output_size, groups)
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
         layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+        record_checkpoint_layout(layer)
         self.scheme.process_weights_after_loading(layer)
         pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
 
         new_weight = (-weight.float()).to(weight.dtype)
         new_scale = scale + 1
-        for param, incoming in ((layer.weight, new_weight), (layer.weight_scale, new_scale)):
-            param.data = param.data.view_as(incoming)
-            param.data.copy_(incoming)
+        begin_direct_reload(layer)
+        layer.weight.data.copy_(new_weight)
+        layer.weight_scale.data.copy_(new_scale)
         self.scheme.process_weights_after_loading(layer)
 
         self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
@@ -572,6 +579,24 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         self.assertTrue(layer.weight_scale.is_contiguous())
         torch.testing.assert_close(layer.weight.float(), new_weight.T.float())
         torch.testing.assert_close(layer.weight_scale, new_scale.reshape(output_size, groups // 2, 2).transpose(0, 1))
+
+    def test_wo_b_prefetch_offload_releases_cold_start_storage(self):
+        layer = nn.Module()
+        layer.prefix = "model.layers.0.self_attn.wo_b"
+        layer.weight = nn.Parameter(torch.ones(8, 64).to(torch.float8_e4m3fn), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.zeros(8, 2, dtype=torch.uint8), requires_grad=False)
+
+        # Only wo_b.weight is selected for prefetch offload. Emulate its device
+        # transfer with a CPU clone and let the real loading context copy it back.
+        with (
+            patch.object(layer, "named_parameters", return_value=[("weight", layer.weight)]),
+            patch.object(torch.Tensor, "to", lambda tensor, device: tensor.clone()),
+            patch("vllm.model_executor.model_loader.utils.is_pin_memory_available", return_value=False),
+            device_loading_context(layer, torch.device("cuda")),
+        ):
+            self.scheme.process_weights_after_loading(layer)
+            temporary_storage = StorageWeakRef(layer.weight.untyped_storage())
+        self.assertTrue(temporary_storage.expired())
 
     def test_wo_a_manual_reload_round_trip(self):
         self.scheme.o_lora_rank = 4
@@ -587,6 +612,7 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 self.scheme.process_weights_after_loading(layer)
                 pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
 
+                self.assertFalse(hasattr(layer, "_mxfp8_restore_buffers"))
                 self.scheme.restore_weights_for_rl_loading(layer)
                 self.assertFalse(layer._already_called_process_weights_after_loading)
                 torch.testing.assert_close(layer.weight.float(), weight.float())
@@ -598,6 +624,7 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 layer.weight_scale.data.copy_(new_scale)
                 self.scheme.process_weights_after_loading(layer)
                 padded_scale = torch.nn.functional.pad(new_scale, (0, groups % 2))
+                self.assertFalse(hasattr(layer, "_mxfp8_restore_buffers"))
                 expected_weight = new_weight.float().reshape(2, 4, hidden).transpose(1, 2)
                 torch.testing.assert_close(layer.weight.float(), expected_weight)
                 torch.testing.assert_close(layer.weight_scale, padded_scale.reshape(2, 4, -1, 2).transpose(1, 2))
@@ -633,17 +660,19 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
     def test_wo_b_reload_rejects_cross_device_scale_before_copy(self):
         layer = nn.Module()
         layer.prefix = "model.layers.0.self_attn.wo_b"
-        weight = torch.ones(8, 64).to(torch.float8_e4m3fn)
+        weight = torch.arange(8 * 64).reshape(8, 64).remainder(32).to(torch.float8_e4m3fn)
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
         layer.weight_scale = nn.Parameter(torch.zeros(8, 2, dtype=torch.uint8), requires_grad=False)
         self.scheme.process_weights_after_loading(layer)
         captured_weight = layer.weight.detach()
 
-        # A mismatched scale must reject both copies, including the CPU weight copy.
-        layer.weight = nn.Parameter((-weight.float()).to(weight.dtype), requires_grad=False)
+        # Reject the mismatched scale before touching the original weight storage.
+        layer.weight.data = layer.weight.data.view_as(weight)
         layer.weight_scale = nn.Parameter(torch.empty(8, 2, dtype=torch.uint8, device="meta"), requires_grad=False)
+        original_shape = layer.weight.shape
         with self.assertRaisesRegex(RuntimeError, "must be on the same device"):
             self.scheme.process_weights_after_loading(layer)
+        self.assertEqual(layer.weight.shape, original_shape)
         torch.testing.assert_close(captured_weight.float(), weight.T.float(), rtol=0, atol=0)
 
     def test_output_sharded_full_weight_prefill_gather(self):
