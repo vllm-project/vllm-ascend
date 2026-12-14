@@ -43,6 +43,7 @@ def recovery():
         [
             "recover_acl_graphs",
             "_recover_v2_graphs",
+            "_recapture_model",
             "validate_graph_recovery",
             "_iter_speculator_graph_managers",
         ],
@@ -84,7 +85,7 @@ def recovery():
         model_state=NS(supports_mm_inputs=False),
         decode_query_len=1,
         cudagraph_manager=graph,
-        recapture_model=Mock(side_effect=capture),
+        capture_model=Mock(side_effect=capture),
     )
 
     def replay(n, **kwargs):
@@ -397,7 +398,7 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         release_graphs=Mock(side_effect=lambda: events.append("release_draft_graphs")),
     )
     runner.speculator = NS(query_cudagraph_manager=draft_gm)
-    target_capture = runner.recapture_model.side_effect
+    target_capture = runner.capture_model.side_effect
 
     def capture():
         target_capture()
@@ -406,7 +407,7 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         if failure == "changed_plan":
             draft_gm._capture_descs = {}
 
-    runner.recapture_model.side_effect = capture
+    runner.capture_model.side_effect = capture
 
     class FakePlatform:
         # v0.34.0's vLLM has no reset_global_graph_pool; _discard_cached_graph_pool
@@ -490,24 +491,15 @@ def test_peer_non_kv_rejection_keeps_worker_eligible_for_scale_down(retry_worker
 
 
 @pytest.mark.parametrize("capture_fails", [False, True])
-def test_retry_skips_adaptive_profiling_and_restores_startup_behavior(capture_fails):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
-    runner_class = next(
-        n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUModelRunner"
-    )
-    runner_class.body = [
-        n
-        for n in runner_class.body
-        if isinstance(n, ast.FunctionDef) and n.name in {"recapture_model", "profile_adaptive_verification"}
+@pytest.mark.parametrize("instance_override", [False, True])
+def test_retry_skips_adaptive_profiling_and_restores_startup_behavior(capture_fails, instance_override):
+    recapture = load_definitions("vllm_ascend/worker/sentinel/graph_recovery.py", ["_recapture_model"])[
+        "_recapture_model"
     ]
-    runner_class.bases = [ast.Name(id="Base", ctx=ast.Load())]
     profile = Mock()
-    namespace = {"Base": type("Base", (), {"profile_adaptive_verification": profile})}
-    exec(
-        compile(ast.fix_missing_locations(ast.Module(body=[runner_class], type_ignores=[])), str(path), "exec"),
-        namespace,
-    )
-    runner = namespace["NPUModelRunner"]()
+    runner = type("Runner", (), {"profile_adaptive_verification": profile})()
+    if instance_override:
+        runner.profile_adaptive_verification = profile
     runner.adaptive_verification = object()
     costs = runner.adaptive_verification
 
@@ -521,9 +513,10 @@ def test_retry_skips_adaptive_profiling_and_restores_startup_behavior(capture_fa
     runner.capture_model = capture
     if capture_fails:
         with pytest.raises(RuntimeError, match="capture failed"):
-            runner.recapture_model()
+            recapture(runner)
     else:
-        assert runner.recapture_model() == 42
+        assert recapture(runner) == 42
     profile.assert_not_called()
+    assert ("profile_adaptive_verification" in vars(runner)) == instance_override
     runner.profile_adaptive_verification()
     profile.assert_called_once()

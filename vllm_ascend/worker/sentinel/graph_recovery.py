@@ -37,6 +37,19 @@ def recover_acl_graphs(worker, request_id: str) -> None:
     _recover_v2_graphs(worker, request_id)
 
 
+def _recapture_model(runner) -> int:
+    # Reuse existing cost tables without profiling writes to live KV.
+    profile_override = vars(runner).get("profile_adaptive_verification")
+    runner.profile_adaptive_verification = lambda: None
+    try:
+        return runner.capture_model()
+    finally:
+        if profile_override is None:
+            del runner.profile_adaptive_verification
+        else:
+            runner.profile_adaptive_verification = profile_override
+
+
 def _recover_v2_graphs(worker, request_id: str) -> None:
     """Rebuild the original V2 capture plan, retaining replay checks for uniform decode plans."""
     runner = worker.model_runner
@@ -81,7 +94,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
             if hasattr(spec_gm, "intermediate_tensors"):
                 spec_gm.intermediate_tensors = None
         try:
-            runner.recapture_model()
+            _recapture_model(runner)
             torch.npu.synchronize()
             rebuilt = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
             if rebuilt != descriptors or (descriptors and not graph_manager._graphs_captured):
