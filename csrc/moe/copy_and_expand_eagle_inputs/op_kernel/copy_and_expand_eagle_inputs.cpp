@@ -1,4 +1,6 @@
+#include "kernel_tiling/kernel_tiling.h"
 #include "kernel_operator.h"
+#include "copy_and_expand_eagle_inputs_tiling_data.h"
 
 using namespace AscendC;
 
@@ -367,6 +369,7 @@ extern "C" __global__ __aicore__ void copy_and_expand_eagle_inputs(
     GM_ADDR outNewTokenIndices, GM_ADDR outHiddenStateMapping,
     GM_ADDR workspace, GM_ADDR tiling)
 {
+    REGISTER_TILING_DEFAULT(CopyAndExpandEagleInputsTilingData);
     GET_TILING_DATA(tilingData, tiling);
 
     if (GetBlockIdx() >= tilingData.usedCoreNum) {

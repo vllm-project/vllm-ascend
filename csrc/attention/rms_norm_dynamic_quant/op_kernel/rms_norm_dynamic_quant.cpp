@@ -12,6 +12,7 @@
  * \file add_rms_norm_dynamic_quant.cpp
  * \brief
  */
+#include "rms_norm_dynamic_quant_tiling_data.h"
 #include "rms_norm_dynamic_quant_normal_kernel.h"
 #include "rms_norm_dynamic_quant_single_row_kernel.h"
 #include "rms_norm_dynamic_quant_cut_d_kernel.h"
@@ -21,6 +22,7 @@ extern "C" __global__ __aicore__ void rms_norm_dynamic_quant(
     GM_ADDR outScale1, GM_ADDR outScale2, GM_ADDR workspace, GM_ADDR tiling)
 {
     TPipe pipe;
+    REGISTER_TILING_DEFAULT(RmsNormDynamicQuantTilingData);
     GET_TILING_DATA(tilingData, tiling);
     GM_ADDR usrWorkspace = AscendC::GetUserWorkspace(workspace);
 

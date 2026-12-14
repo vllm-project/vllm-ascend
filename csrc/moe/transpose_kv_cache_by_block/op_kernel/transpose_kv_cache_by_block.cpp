@@ -1,9 +1,11 @@
+#include "transpose_kv_cache_by_block_tiling_data.h"
 #include "kernel_operator.h"
 #include "full_load.h"
 #include "general.h"
 
 
 extern "C" __global__ __aicore__ void transpose_kv_cache_by_block(GM_ADDR KCache, GM_ADDR VCache, GM_ADDR blockIDs, GM_ADDR workspace, GM_ADDR tiling) {
+    REGISTER_TILING_DEFAULT(TransposeKvCacheByBlockTilingData);
     GET_TILING_DATA(tiling_data, tiling);
     TPipe tPipe;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);

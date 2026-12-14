@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "swiglu_group_quant_tiling_data.h"
 #include "swiglu_group_quant_perf.h"
 #include "swiglu_mx_quant_perf.h"
 #include "swiglu_fp8_quant_per_token.h"
@@ -33,6 +34,7 @@ extern "C" __global__ __aicore__ void swiglu_group_quant(GM_ADDR x, GM_ADDR topk
     if (userWs == nullptr) {
         return;
     }
+    REGISTER_TILING_DEFAULT(SwigluGroupQuantTilingData);
     GET_TILING_DATA(tilingData, tiling);
     TPipe pipe;
     int64_t oriOverflowMode = AscendC::GetCtrlSpr<FLOAT_OVERFLOW_MODE_CTRL, FLOAT_OVERFLOW_MODE_CTRL>();

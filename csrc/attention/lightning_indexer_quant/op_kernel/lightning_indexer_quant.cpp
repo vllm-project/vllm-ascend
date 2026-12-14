@@ -15,6 +15,7 @@
 
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
+#include "lightning_indexer_quant_tiling_data.h"
 #include "lightning_indexer_quant_kernel.h"
 #include "lightning_indexer_quant_template_tiling_key.h"
 
@@ -41,6 +42,7 @@ __global__ __aicore__ void lightning_indexer_quant(__gm__ uint8_t *query, __gm__
 
 #else
     TPipe tPipe;
+    REGISTER_TILING_DEFAULT(LIQTilingData);
     __gm__ uint8_t *user = GetUserWorkspace(workspace);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
 

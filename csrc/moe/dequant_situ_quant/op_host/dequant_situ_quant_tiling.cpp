@@ -137,7 +137,7 @@ bool DequantSituQuantTiling::SetAttrs(const gert::RuntimeAttrs* attrs)
     tilingData.set_activateLeft(activateLeft);
     tilingData.set_beta(beta);
     tilingData.set_linearBeta(linearBeta);
-    tilingData.set_quantMode(quantMode);
+    tilingData.set_quantType(quantMode);
     return true;
 }
 
@@ -658,7 +658,7 @@ void DequantSituQuantTiling::ShowTilingData()
     info << ", baseRowLen: " << tilingData.get_baseRowLen();
     info << ", baseColLen: " << tilingData.get_baseColLen();
     info << ", usedCoreNum: " << tilingData.get_usedCoreNum();
-    info << ", quantMode: " << tilingData.get_quantMode();
+    info << ", quantMode: " << tilingData.get_quantType();
     info << ", quantIsOne: " << tilingData.get_quantIsOne();
     info << ", beta: " << tilingData.get_beta();
     info << ", linearBeta: " << tilingData.get_linearBeta();

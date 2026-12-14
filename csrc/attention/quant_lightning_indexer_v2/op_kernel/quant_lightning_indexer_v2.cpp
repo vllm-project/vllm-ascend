@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "quant_lightning_indexer_v2_tiling_data.h"
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #if (__CCE_AICORE__ == 310)

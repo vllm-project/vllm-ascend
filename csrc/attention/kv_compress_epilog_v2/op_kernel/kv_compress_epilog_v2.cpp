@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
+#include "kv_compress_epilog_v2_tiling_data.h"
 #include "kv_compress_epilog_v2_kernel.h"
 #include "kv_compress_epilog_v2_layout_2d.h"
 #include "kv_compress_epilog_v2_layout_4d.h"

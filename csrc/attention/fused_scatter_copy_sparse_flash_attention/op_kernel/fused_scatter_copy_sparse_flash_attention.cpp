@@ -1,5 +1,6 @@
 /** Copyright (c) 2026 Huawei Technologies Co., Ltd. */
 #include "kernel_operator.h"
+#include "fused_scatter_copy_sparse_flash_attention_tiling_data.h"
 #define C_TEMPLATE 0
 #define V_TEMPLATE 1
 
@@ -145,6 +146,7 @@ extern "C" __global__ __aicore__ void fused_scatter_copy_sparse_flash_attention(
     __gm__ uint8_t *tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    REGISTER_TILING_DEFAULT(FusedScatterCopySparseFlashAttentionTilingData);
     GET_TILING_DATA_WITH_STRUCT(
         FusedScatterCopySparseFlashAttentionTilingData,
         fusedTilingIn, tiling);

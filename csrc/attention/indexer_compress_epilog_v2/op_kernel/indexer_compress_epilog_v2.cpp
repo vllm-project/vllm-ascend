@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "indexer_compress_epilog_v2_tiling_data.h"
 #include "indexer_compress_epilog_v2_multi_row.h"
 #include "indexer_compress_epilog_v2_single_row.h"
 
@@ -37,6 +38,7 @@ extern "C" __global__ __aicore__ void indexer_compress_epilog_v2(
     if (userWs == nullptr) {
         return;
     }
+    REGISTER_TILING_DEFAULT(IndexerCompressEpilogV2TilingData);
     GET_TILING_DATA(tilingData, tiling);
     TPipe pipe;
     int64_t oriOverflowMode = AscendC::GetCtrlSpr<FLOAT_OVERFLOW_MODE_CTRL, FLOAT_OVERFLOW_MODE_CTRL>();

@@ -18,6 +18,9 @@
  * \brief
  */
 
+#include "kernel_tiling/kernel_tiling.h"
+#include "kernel_operator.h"
+#include "add_rms_norm_bias_tiling_data.h"
 #include "arch35/add_rms_norm_bias_regbase.h"
 #include "arch35/add_rms_norm_bias_regbase_split_d.h"
 
@@ -29,6 +32,7 @@ extern "C" __global__ __aicore__ void add_rms_norm_bias(
     GM_ADDR x, GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(AddRMSNormBiasRegbaseRFullLoadTilingData);
     TPipe aptPipe;
     if (TILING_KEY_IS(1000)) {
         GET_TILING_DATA_WITH_STRUCT(AddRMSNormBiasRegbaseRFullLoadTilingData, aptTilingDataIn, tiling);

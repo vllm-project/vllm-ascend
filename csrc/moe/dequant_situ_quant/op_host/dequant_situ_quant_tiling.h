@@ -45,7 +45,7 @@ TILING_DATA_FIELD_DEF(uint32_t, quantScaleIsEmpty);
 TILING_DATA_FIELD_DEF(uint32_t, quantOffsetIsEmpty);
 TILING_DATA_FIELD_DEF(uint32_t, quantIsOne);
 TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);
-TILING_DATA_FIELD_DEF(int64_t, quantMode);
+TILING_DATA_FIELD_DEF(int64_t, quantType);
 TILING_DATA_FIELD_DEF(float, beta);
 TILING_DATA_FIELD_DEF(float, linearBeta);
 TILING_DATA_FIELD_DEF(uint32_t, expertNum);

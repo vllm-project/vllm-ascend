@@ -12,6 +12,7 @@
  * \file scatter_nd_update.cpp
  * \brief scatter_nd_update arch22 kernel entry
  */
+#include "scatter_nd_update_sk_tiling_data.h"
 #include "./arch22/scatter_nd_update_large_index.h"
 #include "./arch22/scatter_nd_update_hp.h"
 
@@ -56,6 +57,7 @@ extern "C" __global__ __aicore__ void scatter_nd_update_sk(GM_ADDR var, GM_ADDR 
     if (user == nullptr) {
         return;
     }
+    REGISTER_TILING_DEFAULT(ScatterNdUpdateSkArch22TilingData);
     GET_TILING_DATA(tilingData, tiling);
     AscendC::TPipe tpipe;
 #if (defined(DTYPE_VAR))

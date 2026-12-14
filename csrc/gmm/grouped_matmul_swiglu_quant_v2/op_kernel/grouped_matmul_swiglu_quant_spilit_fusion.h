@@ -42,7 +42,7 @@ public:
     matmulType::MT mm;
 
     __aicore__ inline GroupedMatmulDequantSwigluQuantFusion(
-        TPipe* pipe, const GMMSwigluQuantV2TilingFusionData* __restrict tiling,
+        TPipe* pipe, const GMMSwigluQuantV2TilingFusionDataVllm* __restrict tiling,
         const TCubeTiling* __restrict matmulTilingData)
         : pipe_(pipe), tilingData_(tiling), matmulTilingData_(matmulTilingData) {
         }
@@ -556,7 +556,7 @@ public:
 
 private:
     TPipe *pipe_ = nullptr;
-    const GMMSwigluQuantV2TilingFusionData* __restrict tilingData_;
+    const GMMSwigluQuantV2TilingFusionDataVllm* __restrict tilingData_;
     const TCubeTiling* __restrict matmulTilingData_;
     static constexpr float FLOAT_INF = 3e+99;
     GlobalTensor<int8_t> xGm_;

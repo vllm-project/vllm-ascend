@@ -14,6 +14,7 @@
  */
 
 #include "kernel_operator.h"
+#include "hc_post_tiling_data.h"
 #if defined(__DAV_C310__)
   #include "hc_post_float32.h"
   #include "hc_post_bfloat16.h"
@@ -33,6 +34,7 @@ extern "C" __global__ __aicore__ void hc_post(GM_ADDR x, GM_ADDR residual, GM_AD
     GM_ADDR comb, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
 {
     TPipe pipe;
+    REGISTER_TILING_DEFAULT(HcPostTilingData);
     #if defined(__DAV_C310__)
         GET_TILING_DATA_WITH_STRUCT(HcPostTilingData, tilingData, tiling);
         const HcPostTilingData *__restrict hcPostTilingData = &tilingData;

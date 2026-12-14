@@ -13,6 +13,7 @@
  * \brief
  */
 
+#include "sparse_flash_attention_vllm_tiling_data.h"
 #include "kernel_operator.h"
 #include "sparse_flash_attention_vllm_template_tiling_key.h"
 #if (__CCE_AICORE__ == 310)
@@ -32,7 +33,8 @@ using namespace AscendC;
         using VecBlockType = typename std::conditional<g_coreType == AscendC::AIC,                \
             BaseApi::SFAVectorServiceDummy<__VA_ARGS__>, BaseApi::SFAVectorService<__VA_ARGS__>>::type;   \
         templateClass<CubeBlockType, VecBlockType> op;                                            \
-        GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tiling_data_in, tiling);                       \
+        REGISTER_TILING_DEFAULT(tilingdataClass); \
+        GET_TILING_DATA(tiling_data_in, tiling);                       \
         op.Init(query, key, value, sparseIndices, actualSeqLengthsQuery, actualSeqLengthsKV,      \
 	    blocktable, queryRope, keyRope, attentionOut, softmaxMax, softmaxSum, user, nullptr, tiling, &tPipe);         \
         op.Process();                                                                             \
@@ -45,7 +47,8 @@ using namespace AscendC;
         using VecBlockType = typename std::conditional<g_coreType == AscendC::AIC,                \
             BaseApi::SFAVectorServiceDummy<__VA_ARGS__>, BaseApi::SFAVectorService<__VA_ARGS__>>::type;   \
         templateClass<CubeBlockType, VecBlockType> op;                                            \
-        GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tiling_data_in, tiling);                       \
+        REGISTER_TILING_DEFAULT(tilingdataClass); \
+        GET_TILING_DATA(tiling_data_in, tiling);                       \
         const tilingdataClass *__restrict tilingData = &tiling_data_in;                                     \
         op.Init(query, key, value, sparseIndices, actualSeqLengthsQuery, actualSeqLengthsKV,      \
 	    blocktable, queryRope, keyRope, attentionOut, softmaxMax, softmaxSum, user, tilingData, tiling, &tPipe);         \
@@ -56,7 +59,8 @@ using namespace AscendC;
 #define SFA_OP_IMPL(templateClass, tilingdataClass, ...)                                          \
     do {                                                                                          \
         templateClass<SFAType<__VA_ARGS__>> op;                                                   \
-        GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tiling_data_in, tiling);                     \
+        REGISTER_TILING_DEFAULT(tilingdataClass); \
+        GET_TILING_DATA(tiling_data_in, tiling);                     \
         const tilingdataClass *__restrict tiling_data = &tiling_data_in;                          \
         op.Init(query, key, value, sparseIndices, actualSeqLengthsQuery, actualSeqLengthsKV,      \
 	    blocktable, queryRope, keyRope, attentionOut, softmaxMax, softmaxSum, user, tiling_data, tiling, &tPipe);         \

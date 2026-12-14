@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Huawei Technologies Co., Ltd.
  * Licensed under CANN Open Software License Agreement Version 2.0.
  */
+#include "rms_norm_cast_tiling_data.h"
 #include "rms_norm_cast.h"
 
 using namespace AscendC;
@@ -18,6 +19,7 @@ extern "C" __global__ __aicore__ void rms_norm_cast(
     GM_ADDR workspace, GM_ADDR tiling)
 {
     TPipe pipe;
+    REGISTER_TILING_DEFAULT(RmsNormCastTilingData);
     GET_TILING_DATA(tiling_data, tiling);
     if (TILING_KEY_IS(1)) {
         RUN_RMS_NORM_CAST(half);

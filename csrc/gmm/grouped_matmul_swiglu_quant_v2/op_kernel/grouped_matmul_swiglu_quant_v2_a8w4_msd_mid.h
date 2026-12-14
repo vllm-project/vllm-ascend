@@ -79,7 +79,7 @@ public:
     {
     }
     __aicore__ inline void Init(const GMAddrParams gmAddrParams,
-                                const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN);
+                                const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN);
     __aicore__ inline void Process(WorkSpaceSplitConfig &workspaceSplitConfig, int64_t workspaceSplitLoopIdx);
 
 private:
@@ -110,13 +110,13 @@ private:
     uint32_t quantGroupSize = 0;
     uint32_t vecCount = 0;
     uint32_t xRowSumCount = 0;
-    const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParams;
+    const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParams;
 };
 
 template <typename mmType>
 __aicore__ inline void
 GMMA8W4MidProcess<mmType>::Init(const GMAddrParams gmAddrParams,
-                                const GMMSwigluQuantV2BaseParams *__restrict gmmSwigluQuantV2BaseParamsIN)
+                                const GMMSwigluQuantV2BaseParamsVllm *__restrict gmmSwigluQuantV2BaseParamsIN)
 {
     if ASCEND_IS_AIC {
         gmmSwigluQuantV2BaseParams = gmmSwigluQuantV2BaseParamsIN;

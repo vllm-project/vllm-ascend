@@ -6,6 +6,7 @@
  */
 
 #include "kernel_operator.h"
+#include "kda_layout_swap12_tiling_data.h"
 
 using namespace AscendC;
 
@@ -172,6 +173,7 @@ extern "C" __global__ __aicore__ void kda_layout_swap12(GM_ADDR x, GM_ADDR depen
 {
     (void)dependency;
     (void)workspace;
+    REGISTER_TILING_DEFAULT(KdaLayoutSwap12TilingData);
     GET_TILING_DATA(tilingData, tiling);
     TPipe pipe;
     if (TILING_KEY_IS(0)) {

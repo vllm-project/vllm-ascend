@@ -12,6 +12,8 @@
  * \brief
  */
 
+#include "chunk_gated_delta_rule_fwd_h_vllm_tiling_data.h"
+
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
 #include "arch20/compat_310p.h"
 #include "arch20/gemm/kernel/gdn_fwd_h_kernel.hpp"

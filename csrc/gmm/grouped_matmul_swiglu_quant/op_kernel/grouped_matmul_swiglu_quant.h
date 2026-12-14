@@ -38,8 +38,8 @@ public:
 
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR weight, GM_ADDR perChannelScale, GM_ADDR perTokenScale,
                                 GM_ADDR groupList, GM_ADDR quantOutput, GM_ADDR quantScaleOutput, GM_ADDR workspace,
-                                const GMMSwigluBaseParams *__restrict gmmBaseParamsIN,
-                                const TCubeTiling *__restrict mmTilingDataIN, const GMMSwiglu *__restrict gmmSwigluIN,
+                                const GMMSwigluBaseParamsVllm *__restrict gmmBaseParamsIN,
+                                const TCubeTiling *__restrict mmTilingDataIN, const GMMSwigluVllm *__restrict gmmSwigluIN,
                                 TPipe *tPipeIN);
     __aicore__ inline void Process();
 
@@ -72,8 +72,8 @@ private:
 
 private:
     typename mmType::MT &mm;
-    const GMMSwigluBaseParams *__restrict gmmBaseParams;
-    const GMMSwiglu *__restrict gmmSwiglu;
+    const GMMSwigluBaseParamsVllm *__restrict gmmBaseParams;
+    const GMMSwigluVllm *__restrict gmmSwiglu;
     const TCubeTiling *__restrict mmTilingData;
     TPipe *pipe;
     GlobalTensor<int8_t> xGM;
@@ -102,8 +102,8 @@ private:
 template <typename mmType, bool sync, typename CHANNELDTYPE>
 __aicore__ inline void GMMSwigluCompute<mmType, sync, CHANNELDTYPE>::Init(
     GM_ADDR x, GM_ADDR weight, GM_ADDR perChannelScale, GM_ADDR perTokenScale, GM_ADDR groupList, GM_ADDR quantOutput,
-    GM_ADDR quantScaleOutput, GM_ADDR workspace, const GMMSwigluBaseParams *__restrict gmmSwigluBaseParamsIn,
-    const TCubeTiling *__restrict mmTilingDataIN, const GMMSwiglu *__restrict gmmSwigluIN, TPipe *tPipeIN)
+    GM_ADDR quantScaleOutput, GM_ADDR workspace, const GMMSwigluBaseParamsVllm *__restrict gmmSwigluBaseParamsIn,
+    const TCubeTiling *__restrict mmTilingDataIN, const GMMSwigluVllm *__restrict gmmSwigluIN, TPipe *tPipeIN)
 {
     aicCoreNum = GetBlockNum();
     aivCoreNum = aicCoreNum * 2;
