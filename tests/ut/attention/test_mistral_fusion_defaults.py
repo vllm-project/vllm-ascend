@@ -55,7 +55,7 @@ def test_key_fusion_dispatch(overrides, eligible):
     cache_dtype = overrides.get("cache_dtype", torch.float8_e4m3fn)
     fuse_rope = Mock()
     select_fusion = load_method(
-        "vllm_ascend/models/mistral_large4.py",
+        "vllm_ascend/models/mistral_large4/model.py",
         "AscendMistralMLAAttention",
         "_select_k_rope_fusion",
         {
@@ -99,7 +99,7 @@ def test_key_fusion_dispatch(overrides, eligible):
 @pytest.mark.parametrize("use_rope,shares_kv", [(True, False), (False, False), (True, True)])
 def test_mistral_native_inputs(use_rope, shares_kv):
     prepare = load_method(
-        "vllm_ascend/models/mistral_large4.py",
+        "vllm_ascend/models/mistral_large4/model.py",
         "AscendMistralMLAAttention",
         "_prepare_sfa_inputs",
         {"torch": torch},
@@ -145,7 +145,7 @@ def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_
             self.qk_rope_head_dim = dimension
             self.use_pcp = pcp
 
-    relative = "vllm_ascend/models/mistral_large4.py"
+    relative = "vllm_ascend/models/mistral_large4/model.py"
     tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
     cls = next(
         node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendMistralIndexerBackend"
@@ -171,7 +171,7 @@ def test_indexer_default_preserves_existing_eligibility(dcp, pcp, sparse, cache_
 
 def test_indexer_falls_back_when_device_declines_fusion():
     fused = Mock(return_value=None)
-    relative = "vllm_ascend/models/mistral_large4.py"
+    relative = "vllm_ascend/models/mistral_large4/model.py"
     project = load_method(
         relative,
         "AscendMistralIndexerBackend",

@@ -21,7 +21,6 @@ on the active platform.
 """
 
 import abc
-import importlib.util
 from collections.abc import Callable
 from datetime import timedelta
 from types import SimpleNamespace
@@ -30,6 +29,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.platforms import current_platform
 
 from vllm_ascend.models import _upstream_has_module
 
@@ -38,17 +38,16 @@ if not _upstream_has_module(_UPSTREAM_MODEL):
     pytest.skip("upstream vLLM does not ship Mistral Large 4", allow_module_level=True)
 
 try:
-    importlib.import_module(_UPSTREAM_MODEL)
+    from vllm_ascend.models.mistral_large4 import model as ml4
 except NotImplementedError as exc:
     # The package is present in stock vLLM but its entry point rejects CPU.
-    if str(exc) != "Mistral Large 4 is only supported on NVIDIA and AMD GPUs.":
+    if current_platform.device_type == "npu" or str(exc) != "Mistral Large 4 is only supported on NVIDIA and AMD GPUs.":
         raise
     pytest.skip(str(exc), allow_module_level=True)
 
 from vllm.config import CompilationConfig, set_current_vllm_config  # noqa: E402
 from vllm.forward_context import ForwardContext, override_forward_context  # noqa: E402
 
-from vllm_ascend.models import mistral_large4 as ml4  # noqa: E402
 from vllm_ascend.ops import mla as ops_mla  # noqa: E402
 from vllm_ascend.ops.layernorm import AscendRMSNorm  # noqa: E402
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention  # noqa: E402
