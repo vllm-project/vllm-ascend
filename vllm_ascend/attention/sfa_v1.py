@@ -71,7 +71,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -2079,21 +2078,36 @@ class AscendSFAImpl(MLAAttentionImpl):
         self,
         attn_output: torch.Tensor,
         output: torch.Tensor,
+        *,
+        capacity: int | None = None,
+        allow_plain_out: bool = False,
     ) -> torch.Tensor:
-        if self._parallel_o_proj is not None:
+        if capacity is None and self._parallel_o_proj is not None:
             return self._parallel_o_proj.forward(attn_output, output)
-        return self._project_o_proj_full(attn_output, output)
+        return self._project_o_proj_full(attn_output, output, capacity=capacity, allow_plain_out=allow_plain_out)
 
-    def _project_o_proj_full(self, attn_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
-        output[...] = self.o_proj(attn_output)[0]
-        return output
-
-    def _project_finegrained_o(self, attn_output: torch.Tensor, output: torch.Tensor, capacity: int) -> None:
+    def _project_o_proj_full(
+        self,
+        attn_output: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        capacity: int | None = None,
+        allow_plain_out: bool = False,
+    ) -> torch.Tensor:
         # Preserve the pre-trim graph capacity: idle and live owners may have
         # different actual rows, and the graph bucket can exceed DP live rows.
-        if attn_output.shape[0] < capacity:
+        if capacity is not None and attn_output.shape[0] < capacity:
             attn_output = nn.functional.pad(attn_output, (0, 0, 0, capacity - attn_output.shape[0]))
-        output.copy_(self.o_proj(attn_output)[0][: output.shape[0]])
+        o_proj = self.o_proj
+        if isinstance(o_proj, AscendRowParallelLinear) and o_proj.try_forward_into(
+            attn_output, output, allow_plain_out=allow_plain_out
+        ):
+            return output
+        projected = o_proj(attn_output)[0]
+        if capacity is not None:
+            return output.copy_(projected[: output.shape[0]])
+        output[...] = projected
+        return output
 
     def _forward_dummy(
         self, hidden_states: torch.Tensor, output: torch.Tensor, project_gate, o_capacity: int | None
@@ -2252,7 +2266,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Build the transform tensors outside graph capture.
             self.turboquant._initialize(hidden_states.device)
         o_capacity = None
-        if isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp):
+        o_proj_op = getattr(self.o_proj, "custom_op", None)
+        if getattr(o_proj_op, "requires_input_exchange", False):
             o_capacity = hidden_states.shape[0]
             dp_tokens = _EXTRA_CTX.max_tokens_across_dp
             if dp_tokens is not None:
@@ -2481,15 +2496,12 @@ class AscendSFAImpl(MLAAttentionImpl):
                 gate = self.g_proj(gate_hidden_states.contiguous())[0]
             flash_attention_gate(attn_output, gate)
         dst = output[:num_input_tokens]
-        if o_capacity is not None:
-            self._project_finegrained_o(attn_output, dst, o_capacity)
-        elif not (
-            self._decode_o_proj_out
-            and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
-            and isinstance(self.o_proj, AscendRowParallelLinear)
-            and self.o_proj.try_forward_into(attn_output, dst)
-        ):
-            self._finalize_o_proj(attn_output, dst)
+        self._finalize_o_proj(
+            attn_output,
+            dst,
+            capacity=o_capacity,
+            allow_plain_out=self._decode_o_proj_out and attn_metadata.attn_state == AscendAttentionState.DecodeOnly,
+        )
 
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 

@@ -219,6 +219,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "indexer_compress_epilog_v2"
         "attn_res_fwd"
         "attn_res_fwd_with_expert_add"
+        "kimi_mm_reducescatter"
         "chunk_fwd_o_vllm"
         "k2q_csr"
         "qsa_union_inputs"

@@ -29,6 +29,9 @@
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include <torch_npu/csrc/npu/Module.h>
 #include "ops.h"
+#if !defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) && !defined(ASCEND_PLATFORM_310P)
+#include "attention/kimi_mm_reducescatter/kimi_mm_reducescatter_torch_adpt.h"
+#endif
 #include "utils.h"
 #include "aclnn_torch_adapter/op_api_common.h"
 #include "moe/add_rms_norm_bias/add_rms_norm_bias_torch_adpt.h"
@@ -2906,6 +2909,18 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def("kimi_mm_reducescatter(Tensor weight, str hcom, Tensor? input=None, Tensor(a!)? out=None, "
+            "*, int workspace_id=0, int group_size=0) -> Tensor(a!)?");
+#if !defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) && !defined(ASCEND_PLATFORM_310P)
+    ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, &vllm_ascend::kimi_mmrs::kimi_mm_reducescatter);
+    // A rank with an ineligible CPU weight still joins the group eligibility handshake.
+    ops.impl("kimi_mm_reducescatter", torch::kCPU, &vllm_ascend::kimi_mmrs::kimi_mm_reducescatter);
+#else
+    const auto unavailable = [](const at::Tensor&, const std::string&, const std::optional<at::Tensor>&,
+                                std::optional<at::Tensor>, int64_t, int64_t) -> std::optional<at::Tensor> { return std::nullopt; };
+    ops.impl("kimi_mm_reducescatter", torch::kPrivateUse1, unavailable);
+    ops.impl("kimi_mm_reducescatter", torch::kCPU, unavailable);
+#endif
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "

@@ -21,6 +21,7 @@ from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm
 from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, model_parallel_is_initialized
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -35,6 +36,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -93,6 +95,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
@@ -106,7 +109,7 @@ from vllm_ascend.ops.kimi_kda import (
     AscendKimiK3DeltaAttention as AscendKimiK3DeltaAttentionBase,
 )
 from vllm_ascend.ops.kimi_pixel_norm import build_kimi_pixel_norm
-from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.triton.pad_rows import pad_rows
 from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -195,6 +198,101 @@ class AscendKimiK3DeltaAttention(AscendKimiK3DeltaAttentionBase):
         if self.in_proj_qkvgfab.quant_method is None:
             raise RuntimeError("KDA fused QKV quantization method is not initialized")
         return AscendKimiK3RoutedLinear.apply_projection(self.in_proj_qkvgfab, qkv_input)
+
+
+# Target-model layers run in order on the worker's forward/replay stream.
+# Other launch sequences need a separate workspace id or a per-weight workspace.
+_KIMI_OPROJ_WORKSPACE_ID = 1
+
+
+def _kimi_o_proj(
+    layer,
+    hcom: str,
+    input_: torch.Tensor,
+    out: torch.Tensor | None,
+    *,
+    localtp: bool,
+    localtp_decode_graph: bool = False,
+) -> torch.Tensor | None:
+    op = getattr(torch.ops._C_ascend, "kimi_mm_reducescatter", None)
+    if op is None:
+        return None
+
+    run_fused = False
+    if is_forward_context_available():
+        context = get_forward_context()
+        if localtp:
+            # OTP spans DP ranks. Its full-decode graph mode is synchronized.
+            runtime_mode = context.cudagraph_runtime_mode
+            # Legacy V2 runs the target FULL capture with runtime mode NONE.
+            legacy_full_capture = (
+                runtime_mode == CUDAGraphMode.NONE and _EXTRA_CTX.capturing and not _EXTRA_CTX.is_draft_model
+            )
+            run_fused = localtp_decode_graph and (runtime_mode == CUDAGraphMode.FULL or legacy_full_capture)
+        else:
+            metadata = context.attn_metadata
+            entries = metadata.values() if isinstance(metadata, dict) else (metadata,)
+            has_prefills = has_decodes = False
+            for entry in entries:
+                if hasattr(entry, "num_prefills") and hasattr(entry, "num_decodes"):
+                    has_prefills = has_prefills or bool(entry.num_prefills)
+                    has_decodes = has_decodes or bool(entry.num_decodes)
+                    if has_prefills and has_decodes:
+                        break
+            run_fused = has_prefills != has_decodes
+
+    if run_fused:
+        return op(layer.weight, hcom, input_, out, workspace_id=_KIMI_OPROJ_WORKSPACE_ID)
+    # Let eager warmup prepare the native context. C++ guards cold graph capture.
+    op(layer.weight, hcom, workspace_id=_KIMI_OPROJ_WORKSPACE_ID)
+    return None
+
+
+class _KimiOProj(OProjRowParallelOp):
+    supports_output_buffer = True
+
+    def __init__(
+        self,
+        layer,
+        group: GroupCoordinator,
+        hcom: str,
+        *,
+        exchange_input: bool,
+        localtp_decode_graph: bool = False,
+    ):
+        super().__init__(layer)
+        self._comm_group = group
+        self.hcom = hcom
+        self.requires_input_exchange = exchange_input
+        self.localtp_decode_graph = localtp_decode_graph
+        self.update_attrs()
+
+    @property
+    def comm_group(self) -> GroupCoordinator:
+        return self._comm_group
+
+    def apply_impl(self, input_: torch.Tensor, output: torch.Tensor | None = None) -> tuple[torch.Tensor, None]:
+        localtp = self.requires_input_exchange
+        input_parallel = self._exchange_input(input_) if localtp else self.get_input_parallel(input_)
+        result = _kimi_o_proj(
+            self.layer,
+            self.hcom,
+            input_parallel,
+            output,
+            localtp=localtp,
+            localtp_decode_graph=self.localtp_decode_graph,
+        )
+        if result is not None:
+            return result, None
+        if localtp:
+            return self._project_and_reduce(input_parallel, None, output), None
+
+        assert self.quant_method is not None
+        partial = self.quant_method.apply(self.layer, input_parallel, None)
+        result = sp_reduce_scatter(partial)
+        if output is not None:
+            result = output.copy_(result[: output.shape[0]])
+        return result, None
 
 
 def _use_attn_res_prefill_cache() -> bool:
@@ -973,31 +1071,46 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         if self.use_sequence_parallel:
             self.self_attn.o_proj.reduce_results = False
 
-        self.fuse_o_proj_mm_reduce_scatter = self._enable_o_proj_mm_reduce_scatter(vllm_config)
+        self.o_proj_owns_sp_rs = self._configure_o_proj(vllm_config.compilation_config.cudagraph_mode)
 
-    def _enable_o_proj_mm_reduce_scatter(self, vllm_config: VllmConfig) -> bool:
-        if not self.use_sequence_parallel or not self.use_attn_residuals:
-            return False
-        # Fusion uses each PP stage's existing TP group and returns the same
-        # SP token shard as the separate projection and ReduceScatter.
-        if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_AI_CPU_INFERENCE):
-            return False
-        if get_ascend_config().weight_nz_mode == 2:
-            return False
-        if vllm_config.lora_config is not None:
+    def _configure_o_proj(self, cudagraph_mode: CUDAGraphMode) -> bool:
+        # The return value describes SP token sharding owned by O projection.
+        if not is_950():
             return False
         o_proj = self.self_attn.o_proj
-        # PCP KDA owns combined TP/PCP head shards and its own reductions.
-        if isinstance(o_proj, HeadParallelRowLinear):
+        # The fused paths bypass quant_method.apply().
+        if not isinstance(o_proj.quant_method, UnquantizedLinearMethod) or getattr(o_proj, "bias", None) is not None:
             return False
-        if KimiOProjMMReduceScatterOp.unsupported_reason(o_proj) is not None:
+
+        original_op = getattr(o_proj, "custom_op", None)
+        if original_op is not None and getattr(original_op, "requires_input_exchange", False):
+            localtp = True
+            group = original_op.comm_group
+        else:
+            if not self.use_sequence_parallel or isinstance(o_proj, HeadParallelRowLinear) or original_op is not None:
+                return False
+            localtp = False
+            group = get_tp_group()
+
+        localtp_decode_graph = cudagraph_mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE)
+        if group.world_size not in (2, 4, 8) or (localtp and not localtp_decode_graph):
             return False
-        o_proj.custom_op = KimiOProjMMReduceScatterOp(o_proj)
-        if isinstance(self.self_attn, AscendKimiMLAAttention):
+
+        backend = group.device_group._get_backend(torch.device("npu"))
+        hcom = backend.get_hccl_comm_name(group.rank_in_group)
+        o_proj_owns_sp_rs = not localtp
+        o_proj.custom_op = _KimiOProj(
+            o_proj,
+            group,
+            hcom,
+            exchange_input=localtp,
+            localtp_decode_graph=localtp_decode_graph,
+        )
+        if o_proj_owns_sp_rs and isinstance(self.self_attn, AscendKimiMLAAttention):
             # The MLA custom op writes into a caller-owned output buffer. Its
             # token dimension must match the fused projection's TP shard.
             self.self_attn.mla_attn.output_token_shard_size = o_proj.tp_size
-        return True
+        return o_proj_owns_sp_rs
 
     def forward(
         self,
@@ -1101,7 +1214,7 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         )
         # The fused O-projection also returns a token shard on its fallback
         # path. Reducing it again would shrink the prefix relative to the bank.
-        if self.use_sequence_parallel and not self.fuse_o_proj_mm_reduce_scatter:
+        if self.use_sequence_parallel and not self.o_proj_owns_sp_rs:
             if isinstance(self.self_attn, AscendKimiK3DeltaAttention):
                 tp_size = get_tensor_model_parallel_world_size()
                 num_pad_rows = (-hidden_states.shape[0]) % tp_size
