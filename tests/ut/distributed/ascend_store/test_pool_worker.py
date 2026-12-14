@@ -5810,7 +5810,7 @@ def test_review_save_start_preserves_saved_and_pool_prefix(
     worker = review_layerwise_worker
     worker.m_store = SimpleNamespace(
         batch_is_exist=lambda keys: [0] * len(keys),
-        batch_alloc=lambda keys, sizes, ttl: list(range(101, 101 + len(keys))),
+        batch_alloc=lambda keys, sizes, lease_ttl_ms=0, session_ids=None: list(range(101, 101 + len(keys))),
         batch_put_start=lambda keys, sizes: [0] * len(keys),
     )
     request = TestKVPoolWorkerReachableMasks._make_request(
