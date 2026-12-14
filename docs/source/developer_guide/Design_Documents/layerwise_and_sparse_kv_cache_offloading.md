@@ -35,11 +35,11 @@ full main-KV history stays in host memory, while the full indexer cache and
 sparse main-KV selections remain on the NPU. Device memory in the RFC figures
 corresponds to NPU HBM in this implementation.
 
-![Layerwise Prefill KV cache offload concept](../../assets/layerwise_kv_offload_concept.png)
+![Layerwise Prefill KV cache offload concept: complete layers rotate through a few reusable NPU buffers while transfer overlaps compute](../../assets/layerwise_kv_offload_concept.png)
 
 *Layerwise Prefill Offload. Source: [RFC #48203](https://github.com/vllm-project/vllm/issues/48203).*
 
-![Sparse Decode KV cache offload concept](../../assets/sparse_kv_offload_concept.png)
+![Sparse Decode KV cache offload concept: full main KV history in host memory, indexer cache and hot top-k rows on NPU](../../assets/sparse_kv_offload_concept.png)
 
 *Sparse Decode Offload. Source: [RFC #48203](https://github.com/vllm-project/vllm/issues/48203).*
 
@@ -309,7 +309,7 @@ sender thread remains alive, Prefill may continue waiting.
   keep-device-cache and overlap paths. Config validation checks the installed
   build's device metadata before offload allocation; it does not require NPU
   initialization or a runtime SoC query.
-- The combined Remote D2H example uses MemCache. Other
+- The combined Remote D2H example uses Memcache. Other
   layerwise Prefill deployments can use a supported backend for the model.
   In graph mode, layerwise AscendStore requires `PIECEWISE`.
 - Sparse Decode Offload supports an SFA/MLA
