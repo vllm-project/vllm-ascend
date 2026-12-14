@@ -288,13 +288,23 @@ def test_worker_reuses_core_local_events(monkeypatch):
     assert state.host_write_event is events[1]
 
 
-def test_push_defers_only_requests_with_pending_restores(monkeypatch):
+@pytest.mark.parametrize("source_first", [True, False])
+def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiKVConnectorWorkerMetadata
+
+    from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
     from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
 
     connector = HiSparseConnector.__new__(HiSparseConnector)
     coordinator = NS(pending_spills={})
     connector.connector_scheduler = NS(coordinator=coordinator)
     connector._restoring = set()
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    pull = Mock()
+    acks = []
+    pull.update_connector_output.side_effect = lambda out: acks.extend(out.finished_recving or ())
+    multi._connectors = [connector, pull] if source_first else [pull, connector]
+    multi._async_restore_source = connector
     monkeypatch.setattr(CoreHiSparseConnector, "update_connector_output", lambda self, output: None)
     coordinator.pending_spills.update(
         {
@@ -304,20 +314,73 @@ def test_push_defers_only_requests_with_pending_restores(monkeypatch):
             4: NS(page=("spill", 0), restore=False),
         }
     )
-    output = NS(finished_recving={"a", "b", "spill", "empty", "failed"}, failed_recving={"failed"})
-    connector.update_connector_output(output)
+    output = NS(
+        kv_connector_worker_meta=None,
+        finished_recving={"a", "b", "spill", "empty", "failed"},
+        failed_recving={"failed"},
+    )
+    multi.update_connector_output(output)
     assert output.finished_recving == {"spill", "failed", "empty"}
+    assert set(acks) == {"a", "b", "spill", "empty", "failed"}
+    output.finished_recving = None
+    pages = coordinator.pending_spills
+    coordinator.pending_spills = Mock()
+    multi.update_connector_output(output)
+    coordinator.pending_spills.values.assert_not_called()
+    coordinator.pending_spills = pages
+    progress = NS(completed_transfer_counts={1: 1})
+    output.kv_connector_worker_meta = MultiKVConnectorWorkerMetadata(
+        metadata=(progress, None) if source_first else (None, progress)
+    )
     del coordinator.pending_spills[1], coordinator.pending_spills[3]
     output.finished_recving = None
-    connector.update_connector_output(output)
+    multi.update_connector_output(output)
     assert output.finished_recving == {"b"}
     del coordinator.pending_spills[2]
     output.finished_recving = None
-    connector.update_connector_output(output)
+    multi.update_connector_output(output)
     assert output.finished_recving == {"a"}
     output.finished_recving = None
-    connector.update_connector_output(output)
+    multi.update_connector_output(output)
     assert not output.finished_recving
+    assert len(acks) == 5
+
+
+def test_async_restore_does_not_block_spill(monkeypatch):
+    from collections import deque
+    from threading import Event
+    from unittest.mock import MagicMock
+
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker._initialized = False
+    worker.async_restore = True
+    worker._pending_transfer_events = deque()
+    worker._enqueued_transfer_ids = []
+    npu = MagicMock()
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    release = Event()
+
+    def restore(self, transfers):
+        assert release.wait(10)
+        self._pending_transfer_events.append((NS(query=lambda: True), (100,)))
+
+    monkeypatch.setattr(AscendHiSparseConnectorWorker, "_copy_pages", restore)
+    worker._restore_pages([NS(transfer_id=100)])
+    try:
+        worker._pending_transfer_events.append((NS(query=lambda: True), (200,)))
+        worker._enqueued_transfer_ids.append(200)
+        assert worker.take_transfer_updates() == ([100, 200], [200])
+        release.set()
+        worker._restore_executor.submit(lambda: None).result(timeout=10)
+        assert worker.take_transfer_updates() == ([], [100])
+        assert worker.take_transfer_updates() == ([], [])
+    finally:
+        release.set()
+        worker.shutdown()
+    npu.Stream.return_value.synchronize.assert_called_once()
+    assert worker._restore_executor is None
 
 
 def test_restore_event_waits_for_submission_and_device():

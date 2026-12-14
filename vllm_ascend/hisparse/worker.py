@@ -17,7 +17,7 @@ from vllm_ascend.utils import vllm_version_is
 
 
 class _RestoreEvent:
-    """Core polls this alongside ordinary DMA events without waiting for submission."""
+    """Poll the background submission and its device event without blocking."""
 
     def __init__(self, submission: Future):
         self.submission = submission
@@ -73,6 +73,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     def _restore_pages(self, transfers):
         if transfers and self.async_restore:
             if self._restore_executor is None:
+                self._restore_events = deque()
                 self._restore_stream = torch.npu.Stream()
                 # Only the descriptor/event queues are mutable during Core's
                 # restore. Keep them private to the submitter, sharing KV storage.
@@ -86,10 +87,19 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             ready.record()
             future = self._restore_executor.submit(self._restore_worker._submit_restore, transfers, ready)
             ids = tuple(t.transfer_id for t in transfers)
-            self._pending_transfer_events.append((_RestoreEvent(future), ids))
+            self._restore_events.append((_RestoreEvent(future), ids))
             self._enqueued_transfer_ids.extend(ids)
             return
         self._copy_pages(transfers)
+
+    def take_transfer_updates(self) -> tuple[list[int], list[int]]:
+        enqueued, completed = super().take_transfer_updates()
+        # Each stream is ordered independently. A pending H2D must not pin a completed spill.
+        if self._restore_executor is not None:
+            while self._restore_events and self._restore_events[0][0].query():
+                _, ids = self._restore_events.popleft()
+                completed.extend(ids)
+        return enqueued, completed
 
     def _submit_restore(self, transfers, ready):
         torch.npu.set_device(self._restore_stream.device)
