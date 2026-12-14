@@ -26,6 +26,13 @@ CLASS_NAME_ALIASES = {
     ),
 }
 
+DIRECT_CONNECTORS = {
+    "MooncakePDHeterogeneousConnector": (
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous_connector",
+        "MooncakePDHeterogeneousConnector",
+    ),
+}
+
 
 def test_mooncake_entries_resolve_to_ordinary_and_compatible_implementations(monkeypatch):
     from vllm_ascend.distributed.kv_transfer import register_connector
@@ -76,6 +83,8 @@ def test_connectors_with_mismatched_names_register_class_name_alias(
 
     for alias, expected in CLASS_NAME_ALIASES.items():
         assert registrations.get(alias) == expected
+    for name, expected in DIRECT_CONNECTORS.items():
+        assert registrations.get(name) == expected
 
 
 @pytest.mark.parametrize(
