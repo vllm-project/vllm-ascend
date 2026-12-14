@@ -64,6 +64,7 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker.kv_transfer_config = NS(is_kv_consumer=True)
     worker.tp_rank, worker.tp_size, worker.pcp_rank = rank, 2, 0
+    worker.dcp_size = 1
     worker.vllm_config = NS(
         parallel_config=NS(cp_kv_cache_interleave_size=16),
         compilation_config=NS(static_forward_context={"indexer": NS()}),
@@ -224,6 +225,7 @@ def test_pull_reorders_split_mla_page_before_bucket_completes(api_mode, tokens, 
     thread.block_lens = [[page_bytes]]
     thread.block_strides = [[page_bytes]]
     remote.block_lens = [[nope_page_bytes, rope_page_bytes]]
+    remote.layer_dcp_sizes = [1]
     remote.block_strides = [[nope_page_bytes, rope_page_bytes]]
     peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     peer.kv_caches_base_addr = [[ctypes.addressof(remote_nope), ctypes.addressof(remote_rope)]]

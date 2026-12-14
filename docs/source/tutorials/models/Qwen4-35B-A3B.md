@@ -39,13 +39,13 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. If the ch
 
 Use the dedicated Qwen4 0-day container image for your target hardware rather than an older commercial release tag. The deployments in this guide were validated with the following software stack:
 
-| Hardware | Image Tag | Ascend HDK | CANN version | torch_npu version | vLLM | vLLM-Ascend version |
+| Hardware | Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM-Ascend version |
 | --- | --- | --- | --- | --- | --- | --- |
 | A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 | A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 | 950DT products | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a5` | 25.6.RC3.1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for additional container options.
 
 !!! note
 
@@ -316,7 +316,7 @@ The response should list the configured model name. After startup, use [Section 
 
 ### 5.2 Basic PD Separation Deployment
 
-Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md#install-mooncake). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
+Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Run Prefill and Decode commands in separate terminals, then start the proxy after both APIs are ready.
 
 === "A2 series"
 
@@ -909,9 +909,9 @@ Refer to the [Public Performance Tuning Documentation](../../developer_guide/per
 
 **Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command for cold requests that share a long prefix and have different suffixes. Check HBM usage, since retaining more checkpoints can increase cache use.
 
-#### 9.2.1 Tool-Assisted Tuning with msmodeling
+#### 9.2.1 Tool-Assisted Tuning with msModeling
 
-MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters using measured results and its knowledge base.
+MindStudio-Modeling (msModeling) tunes serving and benchmark parameters using measured results and its knowledge base.
 
 For instructions, see [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md).
 
@@ -923,6 +923,6 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

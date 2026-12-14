@@ -132,9 +132,14 @@ def test_preempt_without_offload_hook_sends_request_back_to_p(connector):
     assert scheduler._recomputed_reqs == [RecomputeReqInfo("req-1", 2)]
 
 
-def test_preempt_offload_failure_sends_request_back_to_p():
+@pytest.mark.parametrize("failure", ["insufficient_capacity", "raises"])
+def test_preempt_offload_failure_sends_request_back_to_p(failure):
     connector = MagicMock()
-    connector.update_state_before_preempt.return_value = False
+    if failure == "insufficient_capacity":
+        # The hook returns False when capacity is insufficient.
+        connector.update_state_before_preempt.return_value = False
+    else:
+        connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
     scheduler = _make_preempt_scheduler(connector=connector)
     request = SimpleNamespace(
         request_id="req-1",
@@ -248,29 +253,6 @@ def test_preempt_without_computed_kv_still_uses_recompute_fallback():
         ([3, 4],),
         0,
     )
-    upstream_preempt.assert_not_called()
-    scheduler.finish_requests.assert_called_once()
-
-
-def test_preempt_offload_exception_uses_recompute_fallback():
-    connector = MagicMock()
-    connector.update_state_before_preempt.side_effect = RuntimeError("offload failed")
-    scheduler = _make_preempt_scheduler(connector=connector)
-    request = SimpleNamespace(
-        request_id="req-1",
-        client_index=0,
-        num_computed_tokens=17,
-    )
-    scheduler.finish_requests = MagicMock(return_value=[request])
-
-    with (
-        patch.object(Scheduler, "_preempt_request") as upstream_preempt,
-        patch("vllm_ascend.core.recompute_scheduler.logger.warning") as warning,
-    ):
-        locally_preempted = scheduler._preempt_or_recompute(request, 1.5)
-
-    assert not locally_preempted
-    warning.assert_called_once()
     upstream_preempt.assert_not_called()
     scheduler.finish_requests.assert_called_once()
 

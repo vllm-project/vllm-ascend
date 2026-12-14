@@ -41,7 +41,7 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image based on your machine type and start the docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
+Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 === "950DT Products"
 
@@ -283,7 +283,7 @@ curl http://localhost:8000/v1/chat/completions \
     }'
 ```
 
-Expected Result:
+Expected result:
 
 The service returns HTTP 200 OK.
 
@@ -411,6 +411,6 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

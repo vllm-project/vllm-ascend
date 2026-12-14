@@ -448,7 +448,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 or (
                     pcp_manager is not None
                     and model_uses_kpool_indexer(self.vllm_config.model_config)
-                    and pcp_manager.is_decode_sharded
+                    and pcp_manager.shard_decode_requests
                 )
             ):
                 # Recurrent state uses global request order; SFA keeps local queries.

@@ -636,7 +636,7 @@ class NPUModelRunner(GPUModelRunner):
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
-                self.pcp_manager.max_num_local_reqs if self.pcp_manager is not None else self.max_num_reqs
+                self.pcp_manager.input_buffers.max_num_reqs if self.pcp_manager is not None else self.max_num_reqs
             ) + 1
             metadata_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
             initialize_kernel_block_table_buffers(

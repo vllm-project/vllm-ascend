@@ -642,6 +642,7 @@ def _register_mooncake_worker(config, caches, monkeypatch, kvpp_size=1):
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp_size))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.dcp_size = 1
     worker.kv_cache_config = config
     worker.engine_id, worker.te_rpc_port = "test", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 4, "127.0.0.1", 5000
@@ -764,9 +765,10 @@ def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch)
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
     with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
         _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+    for layout in ("LBHNC", "HND", "BLHNC"):
+        monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout)
+        with pytest.raises(ValueError, match="HND layout"):
+            AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():

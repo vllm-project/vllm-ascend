@@ -179,9 +179,10 @@ def test_thread_factory_injects_reader_and_leaves_startup_to_public_worker(monke
 def _prepare_sfa_receive(thread, pp_ranks=(0,)):
     """Use real bucket tasks; replace address layout and device I/O boundaries."""
     pp = SimpleNamespace(
+        layer_dcp_sizes=[1],
         metadata_by_pcp_rank={
             0: SimpleNamespace(metadata_by_tp_rank={0: SimpleNamespace(local_ip="peer", te_rpc_port=9)})
-        }
+        },
     )
     remote = SimpleNamespace(metadata_by_pp_rank={rank: pp for rank in pp_ranks}, pcp_size=1, tp_size=1, dcp_size=1)
     thread._get_remote_metadata = MagicMock(return_value=remote)
