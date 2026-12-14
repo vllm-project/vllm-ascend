@@ -1,6 +1,6 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md
 meta:
-  date_updated: 2026-12-13
+  date_updated: 2026-12-14
   hardware:
     ascend_910c: supported
     ascend_950dt: supported
@@ -86,6 +86,7 @@ features:
           - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
       ascend_950dt:
         args:
+          - '--use-replayssm'
           - '--speculative-config'
           - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
 
@@ -136,7 +137,6 @@ presets:
       - '--model-loader-extra-config'
       - '{"enable_multithread_load":true,"num_threads":128}'
       - '--enable-expert-parallel'
-      - '--use-replayssm'
       - '--max-num-seqs'
       - '64'
       - '--max-model-len'
@@ -605,7 +605,6 @@ presets:
       - '--model-loader-extra-config'
       - '{"enable_multithread_load":true,"num_threads":128}'
       - '--enable-expert-parallel'
-      - '--use-replayssm'
       - '--max-num-seqs'
       - '64'
       - '--max-model-len'

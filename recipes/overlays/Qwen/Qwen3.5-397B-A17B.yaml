@@ -1,6 +1,6 @@
 # Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.5-397B-A17B.md
 meta:
-  date_updated: 2026-12-13
+  date_updated: 2026-12-14
   default_variant:
     ascend_910b: ascend_w8a8_mtp
     ascend_910c: ascend_w8a8_mtp
@@ -545,8 +545,11 @@ presets:
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html#55-prefill-decode-disaggregation-950dt-products
     select: *pd_select
     args: ['--gpu-memory-utilization', '0.95']
+    # One instance per role keeps the Ascend proxy and Mooncake transfer
+    # together so that the MXFP8 KV scales travel with the cache.
     roles:
       prefill:
+        instances: [{ engine_id: '0' }]
         nodes: 1
         parallelism: tep
         args:
@@ -572,12 +575,12 @@ presets:
           --kv-transfer-config:
             kv_buffer_device: npu
             kv_port: '55220'
-            engine_id: '0'
             kv_connector_extra_config:
               ascend_local_comm_res_path: /etc/hixlep
               prefill: { pp_size: null }
               decode: { pp_size: null }
       decode:
+        instances: [{ engine_id: '2' }]
         nodes: 1
         parallelism: dep
         tp: 2
@@ -604,7 +607,6 @@ presets:
           --kv-transfer-config:
             kv_buffer_device: npu
             kv_port: '56010'
-            engine_id: '2'
             kv_connector_extra_config:
               ascend_local_comm_res_path: /etc/hixlep
               prefill: { pp_size: null }
@@ -615,6 +617,18 @@ presets:
       on both hosts. Confirm the runtime preserves MXFP8 KV scales during
       Mooncake V2 transfers. Check generated answers for repetition and
       accuracy with the procedure in section 5.5.4 before benchmarking.
+
+notes:
+  - title: Use Mooncake for the 950DT W4A8C8 KV cache
+    when:
+      hardware: [ascend_950dt]
+      strategies: [pd_cluster]
+      variants: [ascend_w4a8c8_mxfp]
+    body: >-
+      Select the 950DT W4A8C8 PD (two hosts) preset to use Ascend Router
+      and MooncakeConnectorV2. Avoid Baseline here. The v0.34.0rc1 Ascend
+      backend rejects NIXL for this cache because it requires both the
+      KV data and the MXFP8 scale tensors.
 
 guide_sections:
   ascend: |
