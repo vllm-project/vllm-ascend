@@ -2233,14 +2233,14 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             if self._engram_prepare_stream is not None:
                 main.wait_stream(self._engram_prepare_stream)
             pool = getattr(self, "engram_offload_pool", None)
-            if isinstance(pool, EngramSsdPool) and not reset_events:
-                pool.check_replay()
             if reset_events:
                 # A failed forward may skip a captured wait/reset. Clear old
                 # records after joining, before the next producer reuses them.
                 for mask_ready, events in self._engram_graph_events.values():
                     for event in (mask_ready, *events.values()):
                         event.reset(main)
+            if pool is not None and isinstance(pool, EngramSsdPool):
+                pool.finish_step()
 
     def _get_engram_input_buffers(self):
         """Persistent capacity-sized lookup/mask buffers shared by all runs."""
@@ -2413,7 +2413,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     tensor.record_stream(stream)
             graph_inputs["engram_mask"].record_stream(stream)
             with torch.npu.stream(stream):
-                prepare()
+                pool = getattr(self, "engram_offload_pool", None)
+                if pool is not None and isinstance(pool, EngramSsdPool) and cg_mode == CUDAGraphMode.NONE:
+                    pool.prepare_step(prepare)
+                else:
+                    prepare()
         except Exception:
             self.retire_engram_lookups(reset_events=True)
             raise

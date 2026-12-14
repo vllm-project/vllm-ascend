@@ -4,6 +4,7 @@
 
 import atexit
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -114,6 +115,8 @@ class EngramSsdPool:
         self.dtypes = [dtypes[layer] for layer in layers]
         self.scales: dict[int, torch.Tensor] = {}
         self.captured = False
+        self._defer_check = False
+        self._pending_check = None
         self.session = SsdSession(connection)
         try:
             # Decode all E8M0 patterns once on CPU, including zero and NaN.
@@ -172,16 +175,44 @@ class EngramSsdPool:
             valid = (chunk >= vocab_start) & (chunk < vocab_end)
             # DEAD_ID and padding must never reach the native SSD address calculation.
             safe = torch.where(valid, chunk, vocab_start)
-            codes = self.tables[slot].gather(safe).view(self.dtypes[slot])
+            table = self.tables[slot]
+            if self._defer_check:
+                # SsdTable.gather synchronizes the whole device in eager mode.
+                # The native launch records the first error in session storage.
+                # Reuse its buffers in stream order, after the previous decode.
+                count = safe.numel()
+                table.ids[:count].copy_(safe)
+                table.count.fill_(count)
+                table.launch()
+                raw = table.output[:count]
+            else:
+                raw = table.gather(safe)
+            codes = raw.view(self.dtypes[slot])
             exponents = self.scales[slot][safe - vocab_start].int()
             scales = self.scale_lut[exponents]
             rows = codes.float().unflatten(-1, (-1, 32)) * scales.unsqueeze(-1)
             output[offset : offset + chunk.numel()].copy_(rows.flatten(1).masked_fill_(~valid[:, None], 0))
 
-    def check_replay(self) -> None:
-        # Eager gathers check internally. Replays bypass Python and must be
-        # checked after the main stream joins the lookup producer.
-        if self.captured and not torch.npu.is_current_stream_capturing():
+    def prepare_step(self, prepare: Callable[[], object]) -> None:
+        """Queue one status readback on the V2 producer after both tables."""
+        if self._pending_check is not None or self._defer_check:
+            raise RuntimeError("Previous SSD Engram step has not retired")
+        if torch.npu.is_current_stream_capturing():
+            prepare()
+            return
+        self._defer_check = True
+        try:
+            prepare()
+        finally:
+            self._defer_check = False
+        self._pending_check = self.session.check_async()
+
+    def finish_step(self) -> None:
+        # FULL replay skips Python, so queue its check after joining streams.
+        if self._pending_check is not None:
+            check, self._pending_check = self._pending_check, None
+            check.check()
+        elif self.captured and not torch.npu.is_current_stream_capturing():
             self.session.check_async().check()
 
     def close(self) -> None:

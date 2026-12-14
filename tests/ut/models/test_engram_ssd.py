@@ -128,14 +128,34 @@ def test_rank_local_scales_and_global_ssd_rows(config, tmp_path, monkeypatch, dt
         expected = ref[[4, 7, 7, 0, 0, 0, 6, 5]]
         expected[3:6].zero_()
         torch.testing.assert_close(out, expected.view_as(out), atol=0, rtol=0)
+        table.ids = torch.empty(3, dtype=torch.long)
+        table.count = torch.empty(1, dtype=torch.int32)
+        table.output = torch.empty(3, 64, dtype=torch.uint8)
+
+        def launch():
+            n = int(table.count.item())
+            table.output[:n].copy_(codes.view(torch.uint8)[table.ids[:n]])
+
+        table.launch.side_effect = launch
+        out.zero_()
+        pool.prepare_step(lambda: pool.lookup(1, ids, out, 2, 2, 4, 8))
+        torch.testing.assert_close(out, expected.view_as(out), atol=0, rtol=0)
+        assert table.launch.call_count == 3
+        session.check_async.assert_called_once()
+        session.check_async.return_value.check.assert_not_called()
+        with pytest.raises(RuntimeError, match="not retired"):
+            pool.prepare_step(lambda: None)
+        pool.finish_step()
+        session.check_async.return_value.check.assert_called_once()
+        session.check_async.reset_mock()
         npu.is_current_stream_capturing.return_value = True
         pool.lookup(1, ids, out, 2, 2, 4, 8)
-        pool.check_replay()
+        pool.finish_step()
         session.check_async.assert_not_called()
         npu.is_current_stream_capturing.return_value = False
         session.check_async.return_value.check.side_effect = RuntimeError("native SSD failure")
         with pytest.raises(RuntimeError, match="native SSD failure"):
-            pool.check_replay()
+            pool.finish_step()
     finally:
         pool.close()
         pool.close()
