@@ -80,6 +80,129 @@
 
 namespace vllm_ascend {
 
+#ifdef ASCEND_PLATFORM_310P
+void launch_qwen4_hc_combine_310(
+    uint32_t blocks, void* stream, void* residual, void* block, void* injection, void* output);
+void launch_qwen4_qsa_pool_310(void* stream, void* history, void* key, void* output);
+void launch_qwen4_qsa_rope_310(
+    uint32_t blocks, void* stream, void* input, void* cos, void* sin, void* output, uint32_t width, uint32_t heads);
+
+at::Tensor qwen4_qsa_rope_310(const at::Tensor& input, const at::Tensor& cos, const at::Tensor& sin)
+{
+    TORCH_CHECK(input.dim() == 3 && input.size(0) > 0 && input.size(0) <= 128 &&
+                input.size(1) > 0 && input.size(1) <= 8 &&
+                (input.size(2) == 128 || input.size(2) == 256) &&
+                cos.sizes() == at::IntArrayRef({input.size(0), 32}) && cos.sizes() == sin.sizes(),
+                "Qwen4 QSA rotary received unsupported shapes");
+    for (const auto* tensor : {&input, &cos, &sin}) {
+        TORCH_CHECK(tensor->device() == input.device() && tensor->scalar_type() == at::kHalf &&
+                    tensor->is_contiguous(), "Qwen4 QSA rotary requires contiguous FP16 inputs on one NPU");
+    }
+    const c10_npu::OptionalNPUGuard guard(input.device());
+    auto output = at::empty_like(input);
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto blocks = static_cast<uint32_t>(input.size(0) * input.size(1));
+    const auto heads = static_cast<uint32_t>(input.size(1));
+    const auto width = static_cast<uint32_t>(input.size(2));
+    at_npu::native::OpCommand command;
+    command.Name("Qwen4QsaRope310");
+    command.SetCustomHandler([blocks, stream, x = input.data_ptr(), c = cos.data_ptr(),
+                              s = sin.data_ptr(), y = output.data_ptr(), width, heads]() -> int {
+        launch_qwen4_qsa_rope_310(blocks, stream, x, c, s, y, width, heads);
+        return 0;
+    });
+    command.Run();
+    return output;
+}
+void launch_qwen4_qsa_commit_310(
+    void* stream, void* position, void* slot, void* group_slot, void* compressed,
+    void* key, void* value, void* groups, void* key_cache, void* value_cache,
+    uint32_t cache_rows, uint32_t group_rows);
+
+void qwen4_qsa_commit_310(
+    const at::Tensor& position, const at::Tensor& slot, const at::Tensor& group_slot,
+    const at::Tensor& compressed, const at::Tensor& key, const at::Tensor& value,
+    at::Tensor& groups, at::Tensor& key_cache, at::Tensor& value_cache)
+{
+    for (const auto* input : {&position, &slot, &group_slot}) {
+        TORCH_CHECK(input->numel() == 1 && input->scalar_type() == at::kLong &&
+                    input->is_contiguous() && input->device() == key.device(),
+                    "Qwen4 QSA cache commit expects contiguous int64 scalar indices on the query device");
+    }
+    for (const auto* input : {&compressed, &key, &value, static_cast<const at::Tensor*>(&groups),
+                              static_cast<const at::Tensor*>(&key_cache), static_cast<const at::Tensor*>(&value_cache)}) {
+        TORCH_CHECK(input->scalar_type() == at::kHalf && input->is_contiguous() &&
+                    input->device() == key.device(), "Qwen4 QSA cache commit requires contiguous FP16 on one NPU");
+    }
+    TORCH_CHECK(compressed.numel() == 128 && key.numel() == 256 && value.numel() == 256 &&
+                groups.dim() == 2 && groups.size(1) == 128 && key_cache.dim() == 2 &&
+                key_cache.size(1) == 256 && key_cache.sizes() == value_cache.sizes() &&
+                groups.size(0) <= UINT32_MAX && key_cache.size(0) <= UINT32_MAX,
+                "Qwen4 QSA cache commit received unsupported cache shapes");
+    const c10_npu::OptionalNPUGuard guard(key.device());
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto cache_rows = static_cast<uint32_t>(key_cache.size(0));
+    const auto group_rows = static_cast<uint32_t>(groups.size(0));
+    at_npu::native::OpCommand command;
+    command.Name("Qwen4QsaCommit310");
+    command.SetCustomHandler([stream, p = position.data_ptr(), s = slot.data_ptr(), gs = group_slot.data_ptr(),
+                              c = compressed.data_ptr(), k = key.data_ptr(), v = value.data_ptr(),
+                              g = groups.data_ptr(), kc = key_cache.data_ptr(), vc = value_cache.data_ptr(),
+                              cache_rows, group_rows]() -> int {
+        launch_qwen4_qsa_commit_310(stream, p, s, gs, c, k, v, g, kc, vc, cache_rows, group_rows);
+        return 0;
+    });
+    command.Run();
+}
+
+at::Tensor qwen4_qsa_pool_310(const at::Tensor& history, const at::Tensor& key)
+{
+    TORCH_CHECK(history.sizes() == at::IntArrayRef({1, 3, 1, 128}) &&
+                key.sizes() == at::IntArrayRef({1, 1, 128}) &&
+                history.scalar_type() == at::kHalf && key.scalar_type() == at::kHalf &&
+                history.is_contiguous() && key.is_contiguous() && history.device() == key.device(),
+                "Qwen4 QSA pooling requires three history rows and one contiguous FP16 key on the same NPU");
+    const c10_npu::OptionalNPUGuard guard(key.device());
+    auto output = at::empty_like(key);
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand command;
+    command.Name("Qwen4QsaPool310");
+    command.SetCustomHandler([stream, h = history.data_ptr(), k = key.data_ptr(), y = output.data_ptr()]() -> int {
+        launch_qwen4_qsa_pool_310(stream, h, k, y);
+        return 0;
+    });
+    command.Run();
+    return output;
+}
+
+at::Tensor qwen4_hc_combine_310(
+    const at::Tensor& residual, const at::Tensor& block, const at::Tensor& injection)
+{
+    TORCH_CHECK(residual.dim() == 2 && residual.size(0) > 0 && residual.size(0) <= 128 &&
+                residual.size(1) == 8192 && block.dim() == 2 &&
+                block.size(0) == residual.size(0) && block.size(1) == 2048 &&
+                injection.dim() == 2 && injection.size(0) == residual.size(0) &&
+                injection.size(1) == 4, "Qwen4 HC combine received unsupported shapes");
+    for (const auto* input : {&residual, &block, &injection}) {
+        TORCH_CHECK(input->device() == residual.device() && input->scalar_type() == at::kHalf &&
+                    input->is_contiguous(), "Qwen4 HC combine requires contiguous FP16 inputs on the same NPU");
+    }
+    const c10_npu::OptionalNPUGuard guard(residual.device());
+    auto output = at::empty_like(residual);
+    const auto stream = c10_npu::getCurrentNPUStream().stream();
+    const auto blocks = static_cast<uint32_t>(residual.size(0) * 4);
+    at_npu::native::OpCommand command;
+    command.Name("Qwen4HcCombine310");
+    command.SetCustomHandler([blocks, stream, r = residual.data_ptr(), b = block.data_ptr(),
+                              g = injection.data_ptr(), y = output.data_ptr()]() -> int {
+        launch_qwen4_hc_combine_310(blocks, stream, r, b, g, y);
+        return 0;
+    });
+    command.Run();
+    return output;
+}
+#endif
+
 constexpr int64_t GBSA_METADATA_SIZE = 1024;
 at::Tensor npu_generic_block_sparse_attention_metadata(
     const at::Tensor &sparse_block_idx, const at::Tensor &sparse_block_count,
@@ -2913,6 +3036,32 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("chunk_gated_delta_rule_compute_wy", torch::kPrivateUse1, &vllm_ascend::chunk_gated_delta_rule_compute_wy);
 
 #ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
+    ops.def("qwen4_qsa_rope_310(Tensor input, Tensor cos, Tensor sin) -> Tensor");
+    ops.impl("qwen4_qsa_rope_310", torch::kPrivateUse1, &vllm_ascend::qwen4_qsa_rope_310);
+    ops.impl("qwen4_qsa_rope_310", torch::kMeta,
+             [](const at::Tensor& input, const at::Tensor&, const at::Tensor&) {
+                 return at::empty_like(input);
+             });
+
+    ops.def("qwen4_qsa_commit_310(Tensor position, Tensor slot, Tensor group_slot, Tensor compressed, "
+            "Tensor key, Tensor value, Tensor(a!) groups, Tensor(b!) key_cache, Tensor(c!) value_cache) -> ()");
+    ops.impl("qwen4_qsa_commit_310", torch::kPrivateUse1, &vllm_ascend::qwen4_qsa_commit_310);
+    ops.impl("qwen4_qsa_commit_310", torch::kMeta,
+             [](const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&) {});
+
+    ops.def("qwen4_qsa_pool_310(Tensor history, Tensor key) -> Tensor");
+    ops.impl("qwen4_qsa_pool_310", torch::kPrivateUse1, &vllm_ascend::qwen4_qsa_pool_310);
+    ops.impl("qwen4_qsa_pool_310", torch::kMeta,
+             [](const at::Tensor&, const at::Tensor& key) { return at::empty_like(key); });
+
+    ops.def("qwen4_hc_combine_310(Tensor residual, Tensor block, Tensor injection) -> Tensor");
+    ops.impl("qwen4_hc_combine_310", torch::kPrivateUse1, &vllm_ascend::qwen4_hc_combine_310);
+    ops.impl("qwen4_hc_combine_310", torch::kMeta,
+             [](const at::Tensor& residual, const at::Tensor&, const at::Tensor&) {
+                 return at::empty_like(residual);
+             });
+
     // LoRA custom ops: the AscendC LoRA kernels are built on 310P as well.
     // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
     ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");

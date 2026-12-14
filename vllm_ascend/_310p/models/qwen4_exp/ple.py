@@ -195,7 +195,10 @@ def ple_graph_decode(inputs, residual, outer_residual, state, weights, dilation,
     history = torch.where(initialized.view(-1, 1, 1), history, 0.0)
     sequence = torch.cat((history, tokens), dim=1)
     if query_len == 1:
-        taps = sequence[:, ::dilation, :].transpose(1, 2)
+        if weights.shape[1] == 4 and requests == 1:
+            taps = torch.stack((history[:, 0], history[:, dilation], history[:, 2 * dilation], tokens[:, 0]), dim=-1)
+        else:
+            taps = sequence[:, ::dilation, :].transpose(1, 2)
         conv = (taps.float() * weights.float()).sum(dim=-1).to(inputs.dtype)
     else:
         windows = sequence.unfold(1, history_len + 1, 1)[..., ::dilation]

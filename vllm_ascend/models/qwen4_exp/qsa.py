@@ -197,6 +197,22 @@ def apply_qsa_rope(
 
 def _apply_qsa_rotary(rotary_emb, tensor, cos, sin):
     rotary_dim = int(rotary_emb.rotary_dim)
+    if (
+        is_310p()
+        and rotary_dim == 64
+        and getattr(rotary_emb, "is_neox_style", False)
+        and tensor.ndim == 3
+        and 0 < tensor.shape[0] <= 128
+        and 0 < tensor.shape[1] <= 8
+        and tensor.shape[2] in (128, 256)
+        and tensor.device.type == "npu"
+        and tensor.dtype == cos.dtype == sin.dtype == torch.float16
+        and cos.shape == sin.shape == (tensor.shape[0], 32)
+        and torch.npu.is_current_stream_capturing()
+    ):
+        op = getattr(torch.ops._C_ascend, "qwen4_qsa_rope_310", None)
+        if op is not None:
+            return op(tensor.contiguous(), cos.contiguous(), sin.contiguous())
     cos = cos.unsqueeze(1)
     sin = sin.unsqueeze(1)
     rotary = tensor[..., :rotary_dim]

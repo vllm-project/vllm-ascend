@@ -181,6 +181,8 @@ def native_decode(
     cache,
     output,
     scale,
+    *,
+    committed=False,
 ):
     from .native_decode_schedule import NativeDecodeSchedule, batch_pages, split_page_table
     from .qsa_long import _page_major_index_cache, _write_graph_slots
@@ -238,8 +240,9 @@ def native_decode(
             gather_kv, table = batch_pages(kv_rows, batch, _GBSA_PAGE)
         native_schedules[schema] = schedule, schedule.prepare(pos + 1), index_table, table, gather_rows, gather_kv
     schedule, prepared, index_table, table, gather_rows, gather_kv = native_schedules[schema]
-    _write_graph_slots(cache[0], main_slot, key)
-    _write_graph_slots(cache[1], main_slot, value)
+    if not committed:
+        _write_graph_slots(cache[0], main_slot, key)
+        _write_graph_slots(cache[1], main_slot, value)
     cache_k, cache_v = (t.flatten(0, 1) for t in cache)
     index_keys = physical_groups
     if gather_rows is not None:
