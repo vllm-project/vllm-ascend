@@ -966,12 +966,18 @@ class NPUModelRunner(GPUModelRunner):
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
-            previous_dummy_tokens = (
-                buffers.dummy_num_tokens if dummy_run and isinstance(buffers, AscendInputBuffers) else None
-            )
+            dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
+            previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
             try:
-                if buffers is not None and previous_dummy_tokens is not None:
-                    buffers.dummy_num_tokens = scheduler_output.total_num_scheduled_tokens
+                if dummy_buffers is not None:
+                    # Nested dummy forwards outside this path must not inherit a logical shape.
+                    if self.pcp_manager is None and self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+                        dummy_buffers.dummy_batch_shape = (
+                            len(scheduler_output.num_scheduled_tokens),
+                            scheduler_output.total_num_scheduled_tokens,
+                        )
+                    else:
+                        dummy_buffers.dummy_batch_shape = None
                 output = super().execute_model(
                     scheduler_output,
                     intermediate_tensors=intermediate_tensors,
@@ -984,8 +990,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
-                if buffers is not None and previous_dummy_tokens is not None:
-                    buffers.dummy_num_tokens = previous_dummy_tokens
+                if dummy_buffers is not None:
+                    dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -1532,27 +1538,6 @@ class NPUModelRunner(GPUModelRunner):
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
     @contextmanager
-    def _preserve_dummy_query_tokens(self, num_tokens: int, uniform_decode: bool):
-        # TODO: Remove this workaround once upstream dummy-batch preparation
-        # preserves logical query lengths separately from graph padding.
-        dummy_query_tokens: int | None = None
-        if (
-            # FULL modes can also pad requests; only change token-only PIECEWISE padding.
-            self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
-            # PCP prepares and partitions its own dummy input layout.
-            and self.pcp_manager is None
-        ):
-            # Match the logical token count in the upstream dummy scheduler.
-            dummy_query_tokens = max(num_tokens, self.decode_query_len) if uniform_decode else num_tokens
-
-        previous_dummy_tokens = self.input_buffers.dummy_num_tokens
-        self.input_buffers.dummy_num_tokens = dummy_query_tokens
-        try:
-            yield
-        finally:
-            self.input_buffers.dummy_num_tokens = previous_dummy_tokens
-
-    @contextmanager
     def _runtime_idle_dp_context(self, enabled: bool):
         model_state = getattr(self, "model_state", None)
         if model_state is None:
@@ -1597,8 +1582,6 @@ class NPUModelRunner(GPUModelRunner):
             )
         load_balance_ctx = override_mrv2_in_profile_run(True) if profile_adaptive_tail else nullcontext()
         with (
-            # Preserve scheduled query tokens before PIECEWISE graph padding.
-            self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
             self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,
