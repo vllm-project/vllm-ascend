@@ -1,0 +1,9 @@
+pr: 25945
+entries:
+  - category: breaking
+    text: >-
+      Deployments using `MooncakeHybridConnector` or `MooncakeLayerwiseConnector`
+      now fail at startup because these connector names have been removed.
+      Set `kv_connector` to `MooncakeConnectorV2` on both Prefill and Decode.
+      For hybrid pull, keep `kv_connector_extra_config.use_layerwise=false`
+      (the default). For layerwise push, set it to `true` on both sides.
