@@ -1612,7 +1612,11 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         transfer = vllm_config.kv_transfer_config
         if transfer is not None and transfer.get_from_extra_config("local_decode_benchmark", False):
             parallel = vllm_config.parallel_config
-            if not transfer.is_kv_consumer or parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+            if (
+                not transfer.is_kv_consumer
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+            ):
                 raise ValueError("Local Decode benchmark requires a KV consumer with TP1 and PP1")
             from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
                 DecodeBenchConnectorWorker,
@@ -1724,9 +1728,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             if isinstance(kv_cache, torch.Tensor):
                 tensors: tuple[torch.Tensor, ...] = (kv_cache,)
             elif (
-                isinstance(kv_cache, (list, tuple))
-                and kv_cache
-                and all(isinstance(t, torch.Tensor) for t in kv_cache)
+                isinstance(kv_cache, (list, tuple)) and kv_cache and all(isinstance(t, torch.Tensor) for t in kv_cache)
             ):
                 tensors = tuple(kv_cache)
             else:
@@ -1742,9 +1744,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
                         f"got shape {tuple(tensor.shape)} for num_blocks={num_blocks}"
                     )
                 fill_dtype = (
-                    filler._fp8_dtypes.get(layer_name, tensor.dtype)
-                    if tensor.dtype == torch.uint8
-                    else tensor.dtype
+                    filler._fp8_dtypes.get(layer_name, tensor.dtype) if tensor.dtype == torch.uint8 else tensor.dtype
                 )
                 filler._fill_block_tensor(tensor, block_ids, fill_mean, fill_std, fill_dtype)
 
