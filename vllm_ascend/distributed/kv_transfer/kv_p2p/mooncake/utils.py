@@ -33,11 +33,36 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.request import Request
 
 
 KV_CACHE_BUFFER_ALIGNMENT = 2 * 1024 * 1024
 # Count remote DP engine identities, not their individual ranks or layers.
 REMOTE_ENGINE_CACHE_MAX_SIZE = 16000
+
+
+def get_image_grids(request: "Request") -> list[dict[str, Any]] | None:
+    """Read CPU grids restored by the engine's multimodal receiver cache.
+
+    Shared-memory handles and missing metadata fall back to original images.
+    Never copy device tensors to CPU in the scheduler's completion path.
+    """
+    grids = []
+    for feature in request.mm_features:
+        if feature.modality != "image" or feature.data is None:
+            return None
+        field = feature.data.get("image_grid_thw")
+        tensor = field.data if field is not None else None
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu" or tensor.numel() != 3:
+            return None
+        grid = tensor.reshape(-1).tolist()
+        if any(type(value) is not int or value <= 0 for value in grid):
+            return None
+        image_hash = feature.mm_hash or feature.identifier
+        if not isinstance(image_hash, str) or not image_hash:
+            return None
+        grids.append({"hash": image_hash, "grid": grid})
+    return grids or None
 
 
 def align_swa_blocks(
@@ -518,6 +543,7 @@ __all__ = [
     "collect_configured_register_regions",
     "ensure_zmq_recv",
     "ensure_zmq_send",
+    "get_image_grids",
     "group_concurrent_contiguous",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",

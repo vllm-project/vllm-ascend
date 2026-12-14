@@ -11,7 +11,7 @@ from vllm.multimodal.cache.lru import LruKeyReplicatedReceiverCache
 from vllm.multimodal.inputs import MultiModalFieldElem, MultiModalKwargsItem, MultiModalSharedField
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeBaseConnector
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.image_grid import get_image_grids
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import get_image_grids
 
 
 def make_request(*features, **params):
