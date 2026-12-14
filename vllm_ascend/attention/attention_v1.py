@@ -648,8 +648,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 and not is_qfa_int8_kv_quant(self.vllm_config)
             ):
                 raise ValueError(
-                    "The current GQA‑related models adopt static quantization. "
-                    "KV quantization is configured via `--kv‑cache‑dtype` upon service startup, "
+                    "The current GQA-related models adopt static quantization. "
+                    "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
                     "and the corresponding quantized weights are required. Expected one of: "
                     "QK_INT8_DYNAMIC_V_INT8 (per-layer quant_type, QFA INT8) or C8 "
                     "(kv_cache_type), or run with --kv-cache-dtype mxfp8."
