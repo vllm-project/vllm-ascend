@@ -92,8 +92,8 @@ def test_verify_rejects_invalid_page_or_span(pages, offsets, error):
 def test_chunked_verify_cache_requirements():
     stride = (8 * 128 * 128, 128 * 128, 128, 1)
     supports = verify.supports_chunked_verify
-    assert supports(4, "bfloat16", 4, stride, 0)
-    assert not supports(3, "bfloat16", 4, stride, 0)
+    assert all(supports(w, "bfloat16", 4, stride, 0) for w in (2, 3, 4))
+    assert not any(supports(w, "bfloat16", 4, stride, 0) for w in (1, 5))
     assert not supports(4, "float32", 4, stride, 0)
     assert not supports(4, "bfloat16", 5, stride, 0)
     assert not supports(4, "bfloat16", 4, stride, 1)

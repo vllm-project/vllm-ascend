@@ -14,7 +14,7 @@ import torch
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 HEAD_DIM = 128
-# Both Verify paths write [delta, normalized key, decay] and both Commit paths read it.
+# Verify writes [delta, normalized key, decay] and both Commit paths read it.
 REPLAY_KEY_OFFSET = HEAD_DIM
 REPLAY_DECAY_OFFSET = REPLAY_KEY_OFFSET + HEAD_DIM
 REPLAY_DIM = REPLAY_DECAY_OFFSET + 1
@@ -29,8 +29,8 @@ PLAN_ROWS = PLAN_BOUNDARY_STEP + 1
 TABLE_ROWS = 4
 DMA_SLOTS = 2  # Alternate reads and writebacks without reusing a slot in flight.
 
-DEFAULT_RECURRENT_TILE_V = 8  # Eight 32-lane warps per block for both warmup and runtime.
-# Validated operator domain, independent of the four-step Cube specialization.
+
+# The public operator accepts more windows and head ratios than Chunked Verify.
 MAX_GQA_RATIO = 16
 MAX_WINDOW = 32
 # Fallback launch caps when the caller supplies no device-specific core counts.
@@ -86,6 +86,7 @@ class GDNWarmupLayout:
 @dataclass(frozen=True)
 class GDNRecoverSSMKernelSet:
     contract: GDNRecoverSSMContract
+    can_use_chunked_verify: Callable[..., bool]
     verify: Callable[..., torch.Tensor]
     prepare_commit: Callable[..., Any]
     commit: Callable[..., None]
@@ -116,30 +117,28 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
         plan_grid_blocks,
         prepare_commit,
     )
-    from .verify import ChunkedVerifyKey, RecurrentVerifyKey, _default_verify_kernels, supports_chunked_verify, verify
+    from .verify import (
+        ChunkedVerifyKey,
+        _default_chunked_kernel,
+        can_use_chunked_verify,
+        supports_chunked_verify,
+        verify,
+    )
 
     # Warmup and direct execution must use the same JIT instances on this device.
     # Only immutable, model-specific launch parameters are bound to the callables below.
-    chunked_kernel, recurrent_kernel = _default_verify_kernels(device_index)
+    chunked_kernel = _default_chunked_kernel(device_index)
     plan_kernel, state_kernel, compact_kernel, generic_kernel = _default_commit_kernels(device_index)
 
-    verify_kwargs: dict[str, Any] = {
-        "chunked_kernel": chunked_kernel,
-        "recurrent_kernel": recurrent_kernel,
-    }
     commit_kwargs: dict[str, Any] = {
         "plan_jit": plan_kernel,
         "state_jit": state_kernel,
         "compact_jit": compact_kernel,
         "generic_jit": generic_kernel,
     }
-    if contract.max_cube_blocks != DEFAULT_CUBE_BLOCKS:
-        verify_kwargs["cube_block_cap"] = contract.max_cube_blocks
     if contract.max_vector_blocks != DEFAULT_VECTOR_BLOCKS:
-        verify_kwargs["block_cap"] = contract.max_vector_blocks
         commit_kwargs["block_cap"] = contract.max_vector_blocks
-
-    bound_verify: Callable[..., torch.Tensor] = partial(verify, **verify_kwargs)
+    bound_verify = partial(verify, chunked_kernel=chunked_kernel, cube_block_cap=contract.max_cube_blocks)
     worker_commit = partial(commit, **commit_kwargs)
 
     def register_warmup(
@@ -230,53 +229,6 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
                     for qs, ks, vs in qkv_layouts
                 ]
             )
-        # Even compatible caches can receive offset Q/K views during replay.
-        # Warm the recurrent fallback before graph capture as well.
-        recurrent_dtypes = (
-            al_dt,
-            "bfloat16",
-            "bfloat16",
-            bias_dt,
-            "bfloat16",
-            "bfloat16",
-            "bfloat16",
-            state_dt,
-            "float32",
-            off_dt,
-            idx_dt,
-            "bfloat16",
-        )
-        recurrent_kernel.register_warmup(
-            [
-                RecurrentVerifyKey(
-                    recurrent_dtypes,
-                    (
-                        (1,),
-                        (hv, 1),
-                        (hv, 1),
-                        (1,),
-                        qs,
-                        ks,
-                        vs,
-                        tuple(checkpoint_stride),
-                        tuple(replay_stride),
-                        (1,),
-                        index_stride,
-                        (hv * HEAD_DIM, HEAD_DIM, 1),
-                    ),
-                    hk,
-                    hv,
-                    window,
-                    DEFAULT_RECURRENT_TILE_V,
-                    block_cap,
-                    bool(use_qk_l2norm_in_kernel),
-                    scale_val,
-                    float(softplus_beta),
-                    float(softplus_threshold),
-                )
-                for qs, ks, vs in qkv_layouts
-            ]
-        )
 
         # Plan warmup across unique block sizes and mapping modes.
         # Table width and row stride are runtime T.int32 scalars so sliced
@@ -338,6 +290,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
 
     return GDNRecoverSSMKernelSet(
         contract=contract,
+        can_use_chunked_verify=can_use_chunked_verify,
         verify=bound_verify,
         prepare_commit=prepare_commit,
         commit=worker_commit,

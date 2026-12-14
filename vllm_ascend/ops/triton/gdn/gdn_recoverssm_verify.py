@@ -27,6 +27,9 @@ def _gdn_recoverssm_verify_kernel(
     state_indices_ptr,
     out_ptr,
     null_block_id,
+    pages,
+    tokens,
+    window,
     scale,
     softplus_beta,
     softplus_threshold,
@@ -72,9 +75,12 @@ def _gdn_recoverssm_verify_kernel(
 
     bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
     eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
-    if bos == eos:
+    # Validate the span before reading QKV or writing any replay record.
+    if (bos < 0) | (eos <= bos) | (eos > tokens):
         return
     query_len = eos - bos
+    if query_len > window:
+        return
     state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
 
     offs_k = tl.arange(0, BK)
@@ -98,7 +104,7 @@ def _gdn_recoverssm_verify_kernel(
     else:
         mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
 
-    if state_idx <= null_block_id:
+    if (state_idx <= null_block_id) | (state_idx >= pages):
         for token_offset in range(query_len):
             tl.store(out_ptr + (bos + token_offset) * stride_out_token + pid_h * stride_out_head + offs_v, 0.0, mask_v)
         return
@@ -285,6 +291,9 @@ def gdn_recoverssm_verify(
             state_indices_ptr=state_indices,
             out_ptr=out,
             null_block_id=0,
+            pages=checkpoint_state.shape[0],
+            tokens=tokens,
+            window=spec_query_len,
             scale=scale,
             softplus_beta=softplus_beta,
             softplus_threshold=softplus_threshold,

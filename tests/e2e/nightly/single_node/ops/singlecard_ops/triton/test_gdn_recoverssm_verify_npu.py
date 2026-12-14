@@ -115,7 +115,7 @@ def test_verify_small_norms_against_ascendc(npu, record_property, amplitude):
     check_accuracy(actual, expected, record_property, "ascendc_verify")
 
 
-@pytest.mark.parametrize("offsets,pages", [([0], []), ([0, 3], [0]), ([0, 3], [-1])])
+@pytest.mark.parametrize("offsets,pages", [([0], []), ([0, 3], [0]), ([0, 3], [-1]), ([0, 3], [3])])
 def test_verify_empty_and_null_rows(npu, offsets, pages):
     layer, backing = packed_layer(npu, 3, 2, 4, 16, 16, 3, torch.float32, True)
     before = backing.clone()

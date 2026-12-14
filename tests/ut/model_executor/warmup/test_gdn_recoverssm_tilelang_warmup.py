@@ -26,8 +26,7 @@ from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
 from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import CompactJitKernel
 from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import (
     ChunkedVerifyJitKernel,
-    RecurrentVerifyJitKernel,
-    _default_verify_kernels,
+    _default_chunked_kernel,
 )
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -74,7 +73,6 @@ def npu_warmup_env(monkeypatch):
     monkeypatch.setattr(pkg, "HAS_TILELANG", True)
     for cls in (
         ChunkedVerifyJitKernel,
-        RecurrentVerifyJitKernel,
         PlanJitKernel,
         CompactJitKernel,
         StateCommitJitKernel,
@@ -87,17 +85,19 @@ def npu_warmup_env(monkeypatch):
             yield npu, compiler
         finally:
             # Do not leak mocked JIT instances into a later lowering test.
-            _default_verify_kernels.cache_clear()
+            _default_chunked_kernel.cache_clear()
             _default_commit_kernels.cache_clear()
 
 
-def test_verify_fallback_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
+def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     npu, compiler = npu_warmup_env
-    kernels = resolve_tilelang_ops(GDNRecoverSSMContract(2, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48))
+    kernels = resolve_tilelang_ops(
+        GDNRecoverSSMContract(2, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48),
+    )
     assert isinstance(kernels.verify, partial) and isinstance(kernels.commit, partial)
-    assert kernels.verify.keywords["chunked_kernel"] is _default_verify_kernels(0)[0]
+    assert kernels.verify.keywords["chunked_kernel"] is _default_chunked_kernel(0)
     assert kernels.commit.keywords["plan_jit"] is _default_commit_kernels(0)[0]
-    assert _default_verify_kernels(0)[0] is not _default_verify_kernels(1)[0]
+    assert _default_chunked_kernel(0) is not _default_chunked_kernel(1)
     assert _default_commit_kernels(0)[0] is not _default_commit_kernels(1)[0]
     worker = make_mock_worker()
     with patch.dict(sys.modules, {"tilelang": None}), worker.model_runner.jit_warmup_registry.activate():
@@ -111,8 +111,8 @@ def test_verify_fallback_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env)
     ):
         kw.kernel_warmup(worker)
 
-    # 2 chunked + 2 recurrent verify layouts, 2 plans, compact and state commit.
-    assert compiler.call_count == 8
+    # Two chunked layouts, two plans, compact and state.
+    assert compiler.call_count == 6
     compiler.reset_mock()
 
     # Preserve the real input layout and dispatch. Only the returned device and JIT are simulated.
@@ -128,19 +128,20 @@ def test_verify_fallback_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env)
     q, k, v = packed.split((2, 2, 8), dim=2)
     unaligned_k = torch.empty(packed.numel() + 1, dtype=k.dtype)[1:].view_as(packed)[:, :, 2:4]
     gate = torch.empty(4, 8, dtype=torch.bfloat16)
-    for key, name in ((k, "chunked_kernel"), (unaligned_k, "recurrent_kernel")):
-        args = (torch.zeros(8), gate, gate, torch.zeros(8, dtype=torch.bfloat16), q, key, v)
-        kwargs = dict(
-            checkpoint_state=torch.empty(4, 8, 128, 128, dtype=torch.bfloat16),
-            replay_cache=torch.empty(4, 8, 4, 257),
-            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
-            state_indices=torch.tensor([1], dtype=torch.int32),
-            spec_query_len=4,
-        )
-        jit = kernels.verify.keywords[name].kernel()
-        with patch.object(verify, "prepare", simulate_device):
-            kernels.verify(*args, **kwargs)
-        jit.assert_called_once()
+    chunked = kernels.verify.keywords["chunked_kernel"].kernel()
+    args = (torch.zeros(8), gate, gate, torch.zeros(8, dtype=torch.bfloat16), q, k, v)
+    kwargs = dict(
+        checkpoint_state=torch.empty(4, 8, 128, 128, dtype=torch.bfloat16),
+        replay_cache=torch.empty(4, 8, 4, 257),
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        state_indices=torch.tensor([1], dtype=torch.int32),
+        spec_query_len=4,
+    )
+    with patch.object(verify, "prepare", simulate_device):
+        kernels.verify(*args, **kwargs)
+        with pytest.raises(ValueError, match="Unsupported Chunked"):
+            kernels.verify(*args[:5], unaligned_k, v, **kwargs)
+    chunked.assert_called_once()
 
     # Changing live batch size should reuse the same plan kernel.
     plan = torch.zeros((6, 16), dtype=torch.int32)
@@ -171,7 +172,6 @@ def test_registered_kernels_lower_with_dynamic_scalars(monkeypatch):
     monkeypatch.setattr(pkg, "HAS_TILELANG", True)
     expected = {
         ChunkedVerifyJitKernel: ["rows", "pages"],
-        RecurrentVerifyJitKernel: ["rows", "pages", "tokens"],
         PlanJitKernel: ["batch", "width", "table_stride0", "requests", "pages"],
         CompactJitKernel: ["batch", "pages"],
         StateCommitJitKernel: ["batch", "pages"],

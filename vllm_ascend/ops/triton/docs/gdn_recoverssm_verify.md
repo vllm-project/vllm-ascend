@@ -92,8 +92,9 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 - Query offsets start at zero, end at `T`, and are nondecreasing. Every request
   span is at most `Q`, the aggregate capacity is `T <= B * Q`, and positive
   page IDs must be in range.
-- A nonempty query on a null page produces zero output and leaves replay
-  unchanged. Empty verification returns its output buffer without launching.
+- The kernel skips invalid spans before reading tokens. For a valid span,
+  a null or out-of-range page produces zero output and leaves replay unchanged.
+  Empty verification returns its output buffer without launching.
 - Finish verification before commit consumes records for the same checkpoint
   and window. Autograd is N/A.
 
@@ -140,10 +141,10 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 | [test_verify_preserves_head_padding](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L45) | 1 | Padded head strides, strided source indices, and exact checkpoint and replay padding checks. |
 | [test_verify_ragged_tiles_and_small_norms](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L72) | 6 | Ragged K/V tiles, small and zero Q/K norms, custom gates, strided INT64 offsets and supplied output. |
 | [test_verify_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L112) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
-| [test_verify_empty_and_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
+| [test_verify_empty_and_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 4 | Empty batch and page IDs 0, -1 or the page count, with zero or empty outputs and unchanged cache backing. |
 | [test_verify_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L134) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
 
-The 23 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
+The cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
 
 ### Test command
