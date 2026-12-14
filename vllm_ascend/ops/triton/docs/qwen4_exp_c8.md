@@ -67,7 +67,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 | `_compress_qsa_groups_kernel` (`qsa.py`, `FUSE_C8_STORE=True`) | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `FUSE_C8_STORE`, rotary/cache geometry | `<= 9` combined variants (`num_rows` and `num_requests` each independently specialize on `{1, %16, generic}`, i.e. up to `3 x 3` per pool geometry, plus BF16 variant if draft MTP layer is skipped) |
 | `_restore_int8_pages` (`union_cache.py`) | `HEADS`, `HND`, `DIM`, `COL_BLOCK`, `EVEN_DIM`, `PAGE_SIZE`, `ROWS`, `USE_RESTORE_INDICES` | `<= 2` (`USE_RESTORE_INDICES` in `{False, True}` on prefill producer; `0` on decode) |
 | `_scatter_current` (`union_cache.py`) | `HEADS`, `HND`, `PAGE_SIZE`, `DIM`, `COL_BLOCK`, `EVEN_DIM` | `1` on prefill producer (`0` on decode) |
-| `_prepare_qli_metadata_inputs_kernel` | `TABLE_BLOCK`, `COMPRESS_RATIO` | `0` on A3 (`mask_mode=3`); `1` on A2 (`TABLE_BLOCK = next_pow2(max_pages)`) |
+| `_prepare_qli_metadata_inputs_kernel` | `TABLE_BLOCK`, `COMPRESS_RATIO` | `0` on A2/A3 when the request-batched path is selected (`mask_mode=3`); `1` only when the per-token TND fallback runs (e.g. PCP context or empty/out-of-range row sets), `TABLE_BLOCK = next_pow2(max_pages)` |
 
 ## Constraints
 

@@ -80,11 +80,17 @@ class QSAIndexerMetadataProtocol(Protocol):
 
 
 def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
-    """Return max_seqlen_q for A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
+    """Return max_seqlen_q for A2/A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
+    profile = get_current_hardware_profile()
+    # A2/A3 both expose the INT8 sparse-attention stack; A2 reaches the batched
+    # QLI kernel through the custom_transformer ops package.
     if (
         not (0 < rows <= metadata.num_actual_tokens)
         or getattr(metadata, "pcp_context", None) is not None
-        or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        or not (
+            profile.supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            or profile.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
+        )
     ):
         return 0
     if getattr(metadata, "num_prefills", None) == 0:
@@ -103,7 +109,8 @@ def _select_paged_tokens_int8_per_row(
     compress_ratio: int,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when `NATIVE_INT8_SPARSE` is absent."""
+    """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when the
+    request-batched decode path is unavailable."""
     import cann_ops_transformer  # noqa: F401
 
     rows = query.shape[0]
