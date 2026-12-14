@@ -2,10 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """DeepGEMM MegaMHC for the DeepSeek V4.1 shifted-mix contract."""
 
+from functools import cache
+from types import ModuleType
+
 import torch
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+
+@cache
+def _load_deepgemm_pod() -> ModuleType:
+    import deep_gemm_pod  # type: ignore[import-not-found]
+
+    return deep_gemm_pod
 
 
 @torch.library.custom_op("vllm_ascend::dsv41_deepgemm_mhc", mutates_args=())
@@ -60,9 +70,7 @@ def mega_mhc_into(
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
     if out_fp4 is not None:
-        import deep_gemm_pod  # type: ignore[import-not-found]
-
-        runtime = deep_gemm_pod
+        runtime = _load_deepgemm_pod()
         quant = dict(
             y_fp8=out_fp8,
             y_fp8_routed_sf=out_scale,
