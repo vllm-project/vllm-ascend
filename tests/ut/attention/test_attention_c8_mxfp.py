@@ -382,17 +382,6 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         for plan in plans[1:]:
             self.assertIs(plan, plans[0])
 
-    def test_capture_shares_the_plan_too(self):
-        # Regression guard for the code this replaced: the old design
-        # bypassed the cache whenever a capture was in flight, which put one
-        # AICPU op per layer into the captured graph and replayed all of
-        # them every step. The shared derivation now runs inside the
-        # captured region by construction -- there is no bypass path left.
-        plans, invocations = self._plans([{}] * self.LAYERS_PER_STEP)
-        self.assertEqual(len(invocations), 1)
-        for plan in plans[1:]:
-            self.assertIs(plan, plans[0])
-
     def test_a_different_non_tensor_input_gets_its_own_plan(self):
         for override in ({"layout_q_descale": "TND"}, {"mask_mode": 3}, {"max_seqlen_q": 2}):
             with self.subTest(**override):

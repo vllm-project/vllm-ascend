@@ -49,10 +49,8 @@ def _patch_current_config(monkeypatch, config):
     monkeypatch.setattr(ascend_linear, "get_current_vllm_config_or_none", lambda: config)
 
 
-@pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_next", "llama"])
-def test_shared_expert_gate_inherits_block_quant_config(monkeypatch, model_type):
+def test_shared_expert_gate_inherits_block_quant_config(monkeypatch):
     """No model family is whitelisted: the checkpoint description decides."""
-    del model_type
     block_quant_config = _ModelSlimStub([_GATE_PREFIX])
     _patch_current_config(monkeypatch, _vllm_config(block_quant_config))
 
@@ -110,13 +108,6 @@ def test_without_current_vllm_config(monkeypatch):
 
 
 def test_without_quant_config(monkeypatch):
-    _patch_current_config(monkeypatch, _vllm_config(None))
-
-    assert ascend_linear._resolve_moe_shared_expert_gate_quant_config(_LAYER, _GATE_PREFIX, None) is None
-
-
-def test_mtp_draft_excluded_from_quantization_stays_unquantized(monkeypatch):
-    """A draft head the checkpoint excludes from quantization keeps an unquantized gate."""
     _patch_current_config(monkeypatch, _vllm_config(None))
 
     assert ascend_linear._resolve_moe_shared_expert_gate_quant_config(_LAYER, _GATE_PREFIX, None) is None

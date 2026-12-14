@@ -1186,8 +1186,6 @@ def test_prefill_to_decode_tp_rank_mapping(p_tp, d_tp, p_rank, expected_d_rank):
         (1, 4, 1004),
         (2, 4, 1008),
         (3, 4, 1012),
-        # Multi-host DP4: same global-rank formula applies per host (host disambiguates).
-        (3, 4, 1012),
         # Unequal-TP decode side (D tp_size=4), wider DP.
         (5, 4, 1020),
     ],

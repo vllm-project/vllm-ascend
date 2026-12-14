@@ -295,43 +295,6 @@ class TestNestedOwners:
         )
         assert failures == []
 
-    def test_changes_requested_blocks_despite_approval(self, rules):
-        failures, _unclaimed, _self_owned, _ignored = gate.check_approvals(
-            1,
-            "author",
-            rules,
-            ["vllm_ascend/device/a.py"],
-            {"alice": "CHANGES_REQUESTED", "bob": "APPROVED"},
-        )
-        assert any("changes requested by @alice" in f for f in failures)
-
-    def test_blocking_owner_re_review_clears_gate(self, rules):
-        failures, _unclaimed, _self_owned, _ignored = gate.check_approvals(
-            1,
-            "author",
-            rules,
-            ["vllm_ascend/device/a.py"],
-            {"alice": "APPROVED", "bob": "APPROVED"},
-        )
-        assert failures == []
-
-    def test_dismissed_review_does_not_block(self, rules):
-        failures, _unclaimed, _self_owned, _ignored = gate.check_approvals(
-            1,
-            "author",
-            rules,
-            ["vllm_ascend/device/a.py"],
-            {"alice": "DISMISSED", "bob": "APPROVED"},
-        )
-        assert failures == []
-
-    def test_author_requested_changes_not_counted(self):
-        rules = gate.parse_codeowners("/a @solo\n")
-        failures, _unclaimed, self_owned, _ignored = gate.check_approvals(
-            1, "solo", rules, ["a/x.py"], {"solo": "CHANGES_REQUESTED"}
-        )
-        assert failures == [] and self_owned == ["a/x.py"]
-
 
 class TestGhApi:
     """gh_api uses urllib with GH_TOKEN; no gh CLI dependency."""
@@ -412,12 +375,6 @@ class TestSkipInApprovals:
         rules = gate.parse_codeowners("# SKIP(owner): /tests/ut/\n# /tests/ut/\n/tests @wenjun91\n")
         owners, skipped = gate.resolve_owners(rules, "tests/ut/foo.py")
         assert not skipped and owners == ["@wenjun91"]
-
-    def test_todo_owner_approval_counts(self, rules):
-        failures, _unclaimed, _self_owned, _ignored = gate.check_approvals(
-            1, "author", rules, ["vllm_ascend/example_feature/x.py"], {"dave": "APPROVED"}
-        )
-        assert failures == []
 
 
 class TestChangesRequested:
