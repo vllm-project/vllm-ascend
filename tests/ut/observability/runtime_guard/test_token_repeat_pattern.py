@@ -714,6 +714,16 @@ class ResourceValidationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, key):
                         rules.load_pattern_rules(str(path))
 
+            # Keep the overflowing numbers as JSON literals instead of serializing them as Infinity.
+            for op, literal in (("ge", "1e999"), ("le", "-1e999"), ("ge", "9" * 400)):
+                with self.subTest(op=op, literal=literal):
+                    cfg = json.loads(contents)
+                    cfg["feature_rules"][0]["all"] = [{"f": 0, op: "LIMIT"}]
+                    path = Path(tmp) / f"{op}.json"
+                    path.write_text(json.dumps(cfg).replace('"LIMIT"', literal), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, rf"\.{op} must be a finite float"):
+                        rules.load_pattern_rules(str(path))
+
     def test_warmup_covers_sparse_token_ids_and_model_padding(self):
         import sys
 

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import math
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -61,9 +62,16 @@ def _as_int(value: Any, field: str, *, min_value: int | None = None) -> int:
 
 
 def _as_float(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
-        raise ValueError(f"pattern.json {field} must be a finite float")
-    return float(value)
+    error = f"pattern.json {field} must be a finite float"
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(error)
+    try:
+        threshold = float(value)
+    except OverflowError as exc:
+        raise ValueError(error) from exc
+    if not math.isfinite(threshold):
+        raise ValueError(error)
+    return threshold
 
 
 def _as_reason_rule(row: dict[str, Any], field: str) -> tuple[str, str]:
