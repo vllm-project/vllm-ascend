@@ -1273,3 +1273,60 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
 class TestMooncakeHybridConnectorLoadedGroups(unittest.TestCase):
     def test_loaded_group_ids_hook_is_version_gated(self):
         self.assertIn("get_loaded_kv_cache_group_ids", MooncakeConnector.__dict__)
+
+
+class TestMooncakeLocalDecodeBenchmark(unittest.TestCase):
+    def _make_vllm_config(self, *, local_bench=True, kv_role="kv_consumer", tp_size=1):
+        extra = {"local_decode_benchmark": local_bench}
+        transfer = MagicMock()
+        transfer.kv_role = kv_role
+        transfer.get_from_extra_config.side_effect = lambda key, default=None: extra.get(key, default)
+        vllm_config = MagicMock()
+        vllm_config.kv_transfer_config = transfer
+        vllm_config.parallel_config.tensor_parallel_size = tp_size
+        return vllm_config
+
+    def test_local_decode_benchmark_fills_blocks_and_finishes(self):
+        vllm_config = self._make_vllm_config(local_bench=True, kv_role="kv_consumer", tp_size=1)
+        kv_cache_config = MagicMock()
+        kv_cache_config.transfer_group_ids = [0, 1]
+
+        fake_filler = MagicMock()
+        fake_mod = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector")
+        fake_mod.DecodeBenchConnectorWorker = MagicMock(return_value=fake_filler)  # type: ignore[attr-defined]
+        fake_stream = MagicMock()
+
+        with (
+            patch.dict(sys.modules, {fake_mod.__name__: fake_mod}),
+            patch.object(torch, "npu", MagicMock(current_stream=MagicMock(return_value=fake_stream)), create=True),
+        ):
+            worker = MooncakeConnectorWorker(vllm_config, "d-0", kv_cache_config)
+            self.assertIsNone(worker.xfer_handshake_metadata)
+
+            kv_caches = {"layer0": torch.zeros(1)}
+            worker.register_kv_caches(kv_caches)
+            fake_filler.register_kv_caches.assert_called_once_with(kv_caches)
+
+            req_a = MagicMock(local_block_ids=([0, 3, 1], [0, 5]))
+            req_b = MagicMock(local_block_ids=([3, 2], [5, 7]))
+            meta = MagicMock(requests={"req-a": req_a, "req-b": req_b})
+            worker.start_load_kv(meta)
+
+            self.assertEqual(
+                fake_filler._fill_blocks.call_args_list,
+                [unittest.mock.call(0, [1, 2, 3], 0), unittest.mock.call(1, [5, 7], 0)],
+            )
+            fake_stream.synchronize.assert_called_once()
+
+            done_sending, done_recving = worker.get_finished()
+            self.assertEqual(done_sending, set())
+            self.assertEqual(done_recving, {"req-a", "req-b"})
+            self.assertEqual(worker.get_finished(), (set(), set()))
+
+    def test_local_decode_benchmark_rejects_invalid_role_or_tp(self):
+        kv_cache_config = MagicMock(transfer_group_ids=[0])
+        for kv_role, tp_size in (("kv_producer", 1), ("kv_consumer", 2)):
+            with self.subTest(kv_role=kv_role, tp_size=tp_size):
+                cfg = self._make_vllm_config(local_bench=True, kv_role=kv_role, tp_size=tp_size)
+                with self.assertRaisesRegex(ValueError, "Local Decode benchmark requires a KV consumer with TP1"):
+                    MooncakeConnectorWorker(cfg, "d-0", kv_cache_config)

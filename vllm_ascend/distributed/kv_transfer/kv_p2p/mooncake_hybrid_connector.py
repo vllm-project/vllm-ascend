@@ -1747,6 +1747,20 @@ class MooncakeConnectorWorker:
     """Implementation of Worker side methods"""
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
+        self._local_bench_filler = None
+        transfer = vllm_config.kv_transfer_config
+        if transfer.get_from_extra_config("local_decode_benchmark", False):
+            if transfer.kv_role != "kv_consumer" or vllm_config.parallel_config.tensor_parallel_size != 1:
+                raise ValueError("Local Decode benchmark requires a KV consumer with TP1")
+            from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
+                DecodeBenchConnectorWorker,
+            )
+
+            self._local_bench_filler = DecodeBenchConnectorWorker(vllm_config, kv_cache_config)
+            self._local_bench_finished: set[str] = set()
+            self._local_bench_groups = tuple(kv_cache_config.transfer_group_ids)
+            self.xfer_handshake_metadata = None
+            return
         self._get_prefill_decode_size(vllm_config)
         os.environ["ASCEND_TRANSFER_TIMEOUT"] = str(get_transfer_timeout_value())
         if self._prefill_tp_size < self._decode_tp_size:
@@ -1877,6 +1891,10 @@ class MooncakeConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
+        if self._local_bench_filler is not None:
+            self._local_bench_filler.register_kv_caches(kv_caches)
+            logger.info("MooncakeHybrid local Decode benchmark: registered transfer groups %s", self._local_bench_groups)
+            return
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
         self.use_sparse = hasattr(self.vllm_config.model_config.hf_text_config, "index_topk")
 
@@ -2031,6 +2049,9 @@ class MooncakeConnectorWorker:
             time.sleep(3)
 
     def get_finished(self) -> tuple[set[str], set[str]]:
+        if self._local_bench_filler is not None:
+            done_recving, self._local_bench_finished = self._local_bench_finished, set()
+            return set(), done_recving
         done_sending = (
             self.kv_send_thread.get_and_clear_finished_requests(  # type: ignore[union-attr]
             )
@@ -2053,6 +2074,9 @@ class MooncakeConnectorWorker:
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
         """Start loading KV blocks from remote engine."""
+        if self._local_bench_filler is not None:
+            self._fill_local_benchmark_kv(metadata)
+            return
         for req_id, meta in metadata.requests.items():
             logger.debug(
                 "start_load_kv for request %s from remote engine %s. "
@@ -2144,6 +2168,29 @@ class MooncakeConnectorWorker:
                     self.kv_send_thread.add_delayed_request(req_id, delay_start_time)
                 else:
                     self.kv_send_thread.add_not_transfer_request(req_id)
+
+    def _fill_local_benchmark_kv(self, metadata: MooncakeConnectorMetadata):
+        if not metadata.requests:
+            return
+
+        filler = self._local_bench_filler
+        assert filler is not None
+        for group_id in self._local_bench_groups:
+            block_ids = sorted(
+                {
+                    block_id
+                    for request in metadata.requests.values()
+                    for block_id in (request.local_block_ids[group_id] if request.local_block_ids else ())
+                    if block_id > 0
+                }
+            )
+            if block_ids:
+                filler._fill_blocks(group_id, block_ids, 0)
+
+        # The async receive must become visible only after the NPU writes complete.
+        torch.npu.current_stream().synchronize()
+        self._local_bench_finished.update(metadata.requests)
+        logger.debug("MooncakeHybrid local Decode benchmark: completed %d receives", len(metadata.requests))
 
     @staticmethod
     def _get_selected_pcp_rank(req_id: str, pcp_size: int) -> int:
