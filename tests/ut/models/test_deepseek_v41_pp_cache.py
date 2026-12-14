@@ -131,7 +131,6 @@ def runtime(monkeypatch):
     library = torch.library.Library("vllm", "IMPL", "CPU")
     library.impl("pp_dependency_export", pp_transport._export_dependencies)
     library.impl("pp_dependency_import", pp_transport._import_dependencies)
-    library.impl("dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward)
     yield context
     library._destroy()
     torch._dynamo.reset()

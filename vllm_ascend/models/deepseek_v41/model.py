@@ -134,7 +134,7 @@ from .cache_config import (
     uses_a5_packed_cache,
 )
 from .compressor import DeepseekV41Compressor
-from .decoder_replay_layers import make_decoder_replay
+from .decoder_replay_layers import dsv41_decoder_replay_forward, make_decoder_replay
 from .engram import (
     create_engram_hash_state,
     engram_cpu_offload,
@@ -2518,7 +2518,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     self.decoder_replay_start <= layer_idx < self.end_layer
                     for layer_idx in self.aux_hidden_state_layers
                 )
-                replay_outputs = torch.ops.vllm.dsv41_decoder_replay_forward(
+                replay_outputs = dsv41_decoder_replay_forward(
                     hidden_states,
                     pre_mix,
                     positions,
