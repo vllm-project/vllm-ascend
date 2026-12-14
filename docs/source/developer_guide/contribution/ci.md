@@ -23,7 +23,7 @@ The repository does not run the full test suite on every pull request. The NPU r
 
 ## Triggers and labels
 
-The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it. An intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
+The workflow runs when a pull request is opened or reopened, when a label is added, and when you comment `/run`. A push does not start it, because an intermediate commit would otherwise occupy the NPU runners. The `ci-gate` check stays pending on a commit that was never tested, so the pull request cannot merge untested.
 
 Which tests run is decided by the labels and by the changed paths.
 

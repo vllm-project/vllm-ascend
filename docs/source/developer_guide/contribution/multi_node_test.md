@@ -6,11 +6,11 @@ Multi-node CI tests distributed scenarios of very large models on a cluster of m
 
 The following picture shows the basic deployment view of the multi-node CI mechanism. It shows how the GitHub action interacts with [LWS](https://lws.sigs.k8s.io/docs/overview/) (a kind of Kubernetes CRD resource).
 
-![alt text](../../assets/deployment.png)
+![Deployment view: GitHub Actions creates an LWS multi-node cluster](../../assets/deployment.png)
 
 From the workflow perspective, we can see how the final test script is executed. The key point is that the shared files `tests/e2e/common/multi_node/lws.yaml.jinja2` and `tests/e2e/common/multi_node/run.sh` define the cluster template and pod entry script. Each node executes different logic according to the [LWS_WORKER_INDEX](https://lws.sigs.k8s.io/docs/reference/labels-annotations-and-environment-variables/) environment variable, so that multiple nodes can form a distributed cluster to perform tasks. `run.sh` launches the common pytest entrypoint, which reads `dp_load_balancing` from the config and delegates to `internal_dp/test_multi_node.py` or `external_dp/test_external_dp.py`.
 
-![alt text](../../assets/workflow.png)
+![Workflow view: each LWS worker node runs run.sh to launch the pytest case](../../assets/workflow.png)
 
 ## Triggering multi-node cases
 
@@ -120,7 +120,7 @@ benchmarks:
     Append an entry under `a3.multi_node.test_config` (or
     `a3.double_node.test_config` for two-node cases) in
     `.github/workflows/configs/nightly_config.yaml`. Every multi-node entry
-    must set `config_base_path`; `size` is the number of nodes. For example
+    must set `config_base_path` when it uses `config_file_path`; `size` is the number of nodes. For example
     (real entries from the current matrix):
 
     ```yaml
@@ -147,7 +147,7 @@ benchmarks:
    in the weekly suite as well, add the same entry to
    `.github/workflows/configs/weekly_config.yaml`.
 
-## Run Multi-Node tests locally
+## Run multi-node tests locally
 
 ### 1. Use Kubernetes
 
@@ -155,7 +155,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
 - Step 1. Install LWS CRD resources
 
-    See <https://lws.sigs.k8s.io/docs/installation/>, which can be used as a reference.
+    See the [LWS installation guide](https://lws.sigs.k8s.io/docs/installation/), which can be used as a reference.
 
 - Step 2. Deploy the following yaml file `lws.yaml` as needed
 
@@ -313,7 +313,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
     Should get an output similar to this:
 
-    ```bash
+    ```output
     NAME       READY   STATUS    RESTARTS   AGE
     vllm-0     1/1     Running   0          2s
     vllm-0-1   1/1     Running   0          2s
