@@ -35,10 +35,24 @@ from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack
     ],
 )
 def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k, dtype, local_rank, ties):
+    _check_candidate_pipeline(world, rows, topk, local_k, dtype, local_rank, ties)
+
+
+def test_bounded_bf16_pack_and_owner_merge_replay():
+    """Exercise bounded packing and DCP16 owner selection in the same graph."""
+    _check_candidate_pipeline(16, 8, 2048, 2048, torch.bfloat16, 0, True, max_local_tokens=1 << 14)
+
+
+def _check_candidate_pipeline(world, rows, topk, local_k, dtype, local_rank, ties, max_local_tokens=None):
     torch.npu.set_device(0)
     interleave = 768
     generator = torch.Generator().manual_seed(20883)
-    ids = torch.randint(0, 131072, (world, rows, 1, local_k), dtype=torch.int32, generator=generator)
+    if max_local_tokens is None:
+        ids = torch.randint(0, 131072, (world, rows, 1, local_k), dtype=torch.int32, generator=generator)
+    else:
+        # Unique local IDs, including the largest representable ID, in unsorted order.
+        local = torch.arange(max_local_tokens - local_k, max_local_tokens, dtype=torch.int32)
+        ids = local[torch.randperm(local_k, generator=generator)].repeat(world, rows, 1, 1)
     scores = torch.randn(ids.shape, generator=generator).to(dtype)
     if ties:
         scores.fill_(1)
@@ -48,8 +62,11 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
     scores[..., :5] = torch.tensor([torch.nan, torch.inf, -torch.inf, 0.0, -0.0], dtype=dtype)
     if dtype == torch.float32:
         scores[..., 5:7] = torch.tensor([1.0, torch.nextafter(torch.tensor(1.0), torch.tensor(2.0))])
-    device_ids = torch.stack((ids, ids), -1).npu()[..., 0]
-    device_scores = torch.stack((scores, scores), -1).npu()[..., 1]
+    if max_local_tokens is None:
+        device_ids = torch.stack((ids, ids), -1).npu()[..., 0]
+        device_scores = torch.stack((scores, scores), -1).npu()[..., 1]
+    else:
+        device_ids, device_scores = ids.npu(), scores.npu()
     storage = torch.full((rows + 2, 1, topk), -123, dtype=torch.int32, device="npu")
     result = storage[1:-1]
     presorted = topk == 2048 and local_k <= 2048
@@ -65,6 +82,7 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
                     interleave,
                     sort_candidates=presorted,
                     fuse_sort=local_rank is not None,
+                    max_local_tokens=max_local_tokens,
                 )
                 for r in range(world)
             ],
