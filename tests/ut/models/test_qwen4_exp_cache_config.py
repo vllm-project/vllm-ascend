@@ -1330,6 +1330,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     layer.head_dim = main_group.kv_cache_spec.head_size
     layer.kv_cache_torch_dtype = main_group.kv_cache_spec.dtype
     workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
     dummy = torch.ones(1, 1, 1)
