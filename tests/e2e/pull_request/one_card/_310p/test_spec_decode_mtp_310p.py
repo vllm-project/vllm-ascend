@@ -17,7 +17,10 @@
 
 """310P MTP e2e under default Model Runner V2 (1-card CI safe)."""
 
+import math
 import os
+
+from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
@@ -52,3 +55,10 @@ def test_qwen3_5_mtp_tp1_eager():
         **_quant_kw(),
     ) as vllm_model:
         vllm_model.generate_greedy(["Hello, my name is"], max_tokens=8)
+
+        params = SamplingParams(temperature=0, max_tokens=8, logprob_token_ids=[42, 17])
+        tokens, _, rows = vllm_model.generate_w_logprobs(["The capital of France is"], params)[0]
+        assert rows and len(rows) == len(tokens)
+        for token, row in zip(tokens, rows):
+            assert set(row) == {token, 42, 17}
+            assert all(math.isfinite(row[i].logprob) for i in (42, 17))

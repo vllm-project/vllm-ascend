@@ -101,10 +101,11 @@ class RejectionSampler310V2(RejectionSampler):
         Triton-free stand-in for upstream ``RejectionSampler._get_logprobs_tensors``.
         Emitted token ``j`` of request ``r`` uses logits row ``cu[r] + j``.
         """
-        max_num_logprobs = self.sampler._batch_max_num_logprobs(idx_mapping_np)
+        num_reqs = int(num_sampled.shape[0])
+        idx_np = idx_mapping_np[:num_reqs]
+        max_num_logprobs = self.sampler._batch_max_num_logprobs(idx_np)
         if max_num_logprobs is None:
             return None
-        num_reqs = int(num_sampled.shape[0])
         num_sampled_np = num_sampled.detach().to("cpu").numpy()
         sampled_cpu = sampled.detach().to("cpu")
         row_indices: list[int] = []
@@ -126,7 +127,7 @@ class RejectionSampler310V2(RejectionSampler):
         tokens = torch.tensor(token_ids, device=logits.device, dtype=torch.int32)
         raw = torch.log_softmax(logits.index_select(0, rows), dim=-1, dtype=torch.float32)
         result = self.sampler._gather_logprobs(
-            raw, max_num_logprobs, tokens, idx_mapping_np[:num_reqs], cu_num_generated_tokens=cu_num_generated_tokens
+            raw, max_num_logprobs, tokens, idx_np, cu_num_generated_tokens=cu_num_generated_tokens
         )
         return result._replace(cu_num_generated_tokens=cu_num_generated_tokens)
 
