@@ -1,21 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regression contracts for per-group DCP layout and PD source ownership."""
 
-import ast
-import copy
-import logging
 import math
-from collections import Counter, OrderedDict, defaultdict
-from dataclasses import dataclass
-from pathlib import Path
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from vllm_ascend.utils import get_mamba_cache_mode
-
-SOURCE = Path(__file__).resolve().parents[5] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.block_selection import (
+    GroupTransferInfo,
+    transfer_groups_need_independent_block_ids,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.scheduler import MooncakeConnectorScheduler
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull.worker import MooncakeConnectorWorker
 
 
 @pytest.fixture(
@@ -30,51 +28,8 @@ SOURCE = Path(__file__).resolve().parents[5] / "vllm_ascend/distributed/kv_trans
     ]
 )
 def worker(request):
-    tree = ast.parse(SOURCE.read_text())
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MooncakeConnectorWorker")
-    names = {
-        "_get_kernel_block_ids",
-        "_group_compress_ratio",
-        "_get_dcp_shard_pulls",
-        "_get_kv_transfer_spec_key",
-        "_get_spec_num_key_value_heads",
-        "_add_group_source_ports",
-        "_get_kv_cache_group_id",
-        "_get_kernel_block_scale",
-        "_get_decode_only_dcp_metadata",
-        "_expand_block_ids",
-        "_get_kv_split_metadata",
-        "_get_local_remote_cp_params",
-        "_get_group_kernel_params",
-        "_local_kernel_ids_for_shard",
-        "_get_group_pulls_metadata",
-        "_get_hybrid_remote_rank_group_pulls",
-        "_get_remote_host_info_by_port",
-    }
-    cls.body = [node for node in cls.body if getattr(node, "name", None) in names]
-    nodes = [
-        node
-        for node in tree.body
-        if getattr(node, "name", None)
-        in {"GroupPull", "transfer_groups_need_independent_block_ids", "is_dcp_replicated_attention_group"}
-    ]
-    scope: dict[str, Any] = {
-        "dataclass": dataclass,
-        "defaultdict": defaultdict,
-        "copy": copy,
-        "math": math,
-        "logger": logging.getLogger(__name__),
-        "OrderedDict": OrderedDict,
-    }
-    exec(
-        compile(
-            "from __future__ import annotations\n" + ast.unparse(ast.Module(body=[*nodes, cls], type_ignores=[])),
-            str(SOURCE),
-            "exec",
-        ),
-        scope,
-    )
-    w = scope["MooncakeConnectorWorker"]()
+    # Exercise the real planner without initializing NPU resources or transport threads.
+    w: Any = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
     w.block_size = 768
     w.block_size_scale = [[6], [6]]
     w.tp_size = w._prefill_tp_size = 2
@@ -94,8 +49,6 @@ def worker(request):
     w._get_selected_pcp_rank = lambda *_: 0
     w._get_remote_ranks_for_req = lambda *_args, **_kwargs: [[0], [1]]
     w._get_attention_group_remote_rank = lambda *_: [w.tp_rank]
-    w.GroupPull = scope["GroupPull"]
-    w.independent = scope["transfer_groups_need_independent_block_ids"]
     return w
 
 
@@ -159,6 +112,33 @@ def test_matching_head_source_owns_complete_sequence_once(worker, rank):
     assert sum(g.group_id == 0 for shard in pulls for groups in shard for g in groups) == 2
 
 
+@pytest.mark.parametrize("worker", ["MLAAttentionSpec"], indirect=True)
+def test_dcp_tail_reordering_preserves_cached_ports(worker):
+    worker.tp_rank = worker.dcp_rank = 0
+    worker.dcp_size = 2
+    worker.num_key_value_heads = 1
+    worker.use_mla = True
+    worker.use_sparse = worker._is_hma_required = False
+    worker.block_size_scale = [[1]]
+    worker.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MLAAttentionSpec"}, [0])}
+    worker.local_remote_block_port_mapping = {"p": [[3000, 3002]]}
+
+    # With two cached prefix blocks, D rank 0 pulls blocks 2 and 4 from P ranks 2 and 0.
+    # Only the first prompt ends on P rank 0, so only that request moves port 3000 last.
+    for blocks, expected in [(5, [(3002, 4, 20), (3000, 5, 21)]), (6, [(3000, 5, 21), (3002, 4, 20)])]:
+        meta = metadata(prompt=blocks * 768 + 1, computed=2 * 768, remote_dcp=4)
+        meta.remote_engine_id = "p"
+        meta.remote_ptp_size = 4
+        meta.num_prompt_blocks = blocks
+        meta.local_block_ids = ([4, 5],)
+        meta.remote_block_ids = ([20, 21],)
+        ports, local, remote = worker._get_kv_split_metadata(f"req-{blocks}", meta)
+        assert ports == [[port] for port, _, _ in expected]
+        assert local == [([dst],) for _, dst, _ in expected]
+        assert remote == [([src],) for _, _, src in expected]
+        assert worker.local_remote_block_port_mapping["p"] == [[3000, 3002]]
+
+
 def test_ports_are_included_before_completion_counting(worker):
     meta = metadata()
     mappings = {4000: [[3000, 3000]], 4001: [[3000, 3000]]}
@@ -172,7 +152,7 @@ def test_ports_are_included_before_completion_counting(worker):
 
 def test_replication_uses_independent_transfer_table_even_for_equal_scales(worker):
     worker.kv_group2layeridx[1][0]["kv_cache_group_id"] = 0
-    assert worker.independent(worker.kv_group2layeridx, [[6], [6]])
+    assert transfer_groups_need_independent_block_ids(worker.kv_group2layeridx, [[6], [6]])
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -184,7 +164,7 @@ def test_decode_only_dcp_routes_group_global_pages(worker, rank):
     meta = metadata(remote_dcp=1)
     meta.num_prompt_blocks = 4
     meta.remote_block_ids = ([1, 2, 3, 4], meta.remote_block_ids[1])
-    ports, local, remote = worker._get_decode_only_dcp_metadata("r", meta, 2)
+    ports, local, remote = worker._get_kv_split_metadata("r", meta)
     assert ports == [[3000 + rank]]
     assert local[0][0] == [b * 6 + i for b in [4, 5] for i in range(6)]
     assert remote[0][0] == [meta.remote_block_ids[0][j] * 6 + i for j in range(rank, 4, 2) for i in range(6)]
@@ -312,33 +292,15 @@ def test_unsharded_only_model_with_dcp_topology(worker):
 
 @pytest.mark.parametrize("dcp_size", [1, 2, 8])
 def test_scheduler_prompt_truncation_uses_each_groups_dcp_size(dcp_size):
-    tree = ast.parse(SOURCE.read_text())
-    info = next(n for n in tree.body if getattr(n, "name", None) == "GroupTransferInfo")
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MooncakeConnectorScheduler")
-    cls.body = [n for n in cls.body if getattr(n, "name", None) == "_get_transfer_block_ids"]
-    scope: dict[str, Any] = {
-        "dataclass": dataclass,
-        "cdiv": lambda a, b: (a + b - 1) // b,
-        "get_mamba_cache_mode": get_mamba_cache_mode,
-    }
-    exec(
-        compile(
-            "from __future__ import annotations\n" + ast.unparse(ast.Module(body=[info, cls], type_ignores=[])),
-            str(SOURCE),
-            "exec",
-        ),
-        scope,
-    )
-    scheduler = scope["MooncakeConnectorScheduler"]()
+    scheduler: Any = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
     scheduler.dcp_size = dcp_size
     scheduler.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(mamba_cache_mode="align", enable_prefix_caching=True)
     )
-    info_cls = scope["GroupTransferInfo"]
     scheduler.group_transfer_info = [
-        info_cls(128, 0, False, True),
-        info_cls(128, 0, False, False),
-        info_cls(128, 0, True, False),
+        GroupTransferInfo(128, 0, False, True),
+        GroupTransferInfo(128, 0, False, False),
+        GroupTransferInfo(128, 0, True, False),
     ]
     blocks = tuple(list(range(1, 12)) for _ in range(3))
     sharded, replicated, state = scheduler._get_transfer_block_ids(blocks, 513)
