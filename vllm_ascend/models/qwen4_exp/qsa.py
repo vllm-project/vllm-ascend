@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -627,7 +628,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         norm: torch.nn.Module,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        logger.info_once("QSA indexer is using fused RMSNorm + MRoPE.")
+        if not torch.compiler.is_compiling():
+            logger.info_once("QSA indexer is using fused RMSNorm + MRoPE.")
         cache = self.rotary_emb._match_cos_sin_cache_dtype(tensor)  # noqa: SLF001
         direct_rotary = (
             tensor.shape[0] >= 2
@@ -678,7 +680,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
 
     def forward(  # type: ignore[misc, override]
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         positions: torch.Tensor,
         out: torch.Tensor | None = None,
         *,
@@ -706,23 +708,31 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if out is not None:
                 out.fill_(-1)
                 return out, None
+            ref = hidden_states if hidden_states is not None else projected_index_query
+            if ref is None:
+                raise RuntimeError("QSA indexer requires hidden_states or projected_index_query")
             return torch.full(
-                (hidden_states.shape[0], self.output_width),
+                (ref.shape[0], self.output_width),
                 -1,
                 dtype=torch.int32,
-                device=hidden_states.device,
+                device=ref.device,
             ), None
 
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
         pcp_active = getattr(raw_metadata, "pcp_context", None) is not None
         if not pcp_active:
-            hidden_states = hidden_states[:num_tokens]
+            if hidden_states is not None:
+                hidden_states = hidden_states[:num_tokens]
             positions = positions[..., :num_tokens]
             if prepared_input is not None:
                 prepared_input = qsa_dynamic_quant_prefix(prepared_input, num_tokens)
         if projected_index_query is None or projected_index_key is None:
-            projection_input = hidden_states if prepared_input is None else prepared_input
+            projection_input: torch.Tensor | PreparedLinearInput | None = (
+                hidden_states if prepared_input is None else prepared_input
+            )
+            if projection_input is None:
+                raise RuntimeError("QSA indexer requires hidden_states when preprojected Q/K are absent")
             query, token_k = self.project_qk(projection_input, positions)
         else:
             query, token_k = projected_index_query, projected_index_key
@@ -1796,6 +1806,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the unified Ascend C8 implementation."""
 
     hisparse_cache: "HiSparseCacheHandle | None" = None
+    fuse_indexer_projection: bool = False
+    _has_lora: bool = False
     qkv_proj: nn.Module
 
     def __init__(
@@ -1810,6 +1822,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         **kwargs: Any,
     ) -> None:
         self.fuse_indexer_projection = False
+        self._has_lora = getattr(vllm_config, "lora_config", None) is not None
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
         kv_format = resolve_qsa_kv_cache_format(
             quant_config,
@@ -1944,18 +1957,22 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             or getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16
         ):
             return super().forward(positions, hidden_states)
-        projection_eligible = self.fuse_indexer_projection or can_reuse_qsa_dynamic_quant(
-            self.qkv_proj, self.indexer.index_qk_proj
-        )
-        if not self.fuse_indexer_projection and (
-            self.hisparse_cache is not None
-            or not self.attn_output_gate
-            or not use_qsa_hotpath()
-            or hidden_states.device.type != "npu"
-            or not can_share_qsa_quant_input(hidden_states)
-            or not projection_eligible
-        ):
-            return super().forward(positions, hidden_states)
+        if not self.fuse_indexer_projection:
+            if self.hisparse_cache is not None or not self.attn_output_gate or hidden_states.device.type != "npu":
+                return super().forward(positions, hidden_states)
+            if (
+                not use_qsa_hotpath()
+                or not can_share_qsa_quant_input(hidden_states)
+                or not can_reuse_qsa_dynamic_quant(self.qkv_proj, self.indexer.index_qk_proj)
+            ):
+                if (
+                    hidden_states.dtype != torch.bfloat16
+                    or self._has_lora
+                    or hasattr(self.qkv_proj, "base_layer")
+                    or hasattr(getattr(self.indexer, "index_qk_proj", None), "base_layer")
+                ):
+                    return super().forward(positions, hidden_states)
+                return self._forward_hoisted(positions, hidden_states)
 
         rows = hidden_states.shape[0]
         output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
@@ -1982,6 +1999,42 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             gated = flat_output * torch.sigmoid(gate.view(rows, -1))
         result, _ = self.o_proj(gated)
         return result
+
+    def _forward_hoisted(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        qkv, _ = self.qkv_proj(hidden_states)
+        num_tokens = hidden_states.shape[0]
+        encoded_layer_name = _encode_layer_name(self.layer_name)
+
+        q, k, v, gate = self._project_qkv_gate(qkv, positions)
+        query = q.view(num_tokens, self.num_heads, self.head_dim)
+        key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+        index_query, index_key = self.indexer.project_qk(hidden_states, positions)
+        attn_output = torch.empty_like(query)
+        qsa_op = (
+            torch.ops.vllm.qwen4_exp_ascend_qsa_with_output
+            if current_platform.opaque_attention_op()
+            else qwen4_exp_ascend_qsa_with_output
+        )
+        qsa_op(
+            index_query,
+            index_key,
+            positions,
+            query,
+            key,
+            value,
+            attn_output,
+            encoded_layer_name,
+        )
+        flat_output = attn_output.view(num_tokens, -1)
+        if gate is not None:
+            flat_output = flat_output * torch.sigmoid(gate)
+        output, _ = self.o_proj(flat_output)
+        return output
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
@@ -2218,7 +2271,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
     def _run_qsa(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         positions: torch.Tensor,
         query: torch.Tensor | None,
         key: torch.Tensor | None,
@@ -2465,4 +2518,53 @@ direct_register_custom_op(
 )
 
 
-__all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]
+@eager_break_during_capture
+def qwen4_exp_ascend_qsa_with_output(
+    index_query: torch.Tensor,
+    index_key: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    """Run Ascend QSA cache update, selection and attention after hoisted projections."""
+    layer_name = _resolve_layer_name(layer_name)
+    layer = get_forward_context().no_compile_layers[layer_name]
+    if not isinstance(layer, AscendQwen4ExpQSAAttention):
+        raise TypeError(f"{layer_name} is not an Ascend Qwen4Exp QSA owner")
+    layer._run_qsa(
+        None,
+        positions,
+        query,
+        key,
+        value,
+        output,
+        projected_index_query=index_query,
+        projected_index_key=index_key,
+    )
+
+
+def _qwen4_exp_ascend_qsa_with_output_fake(
+    index_query: torch.Tensor,
+    index_key: torch.Tensor,
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: LayerNameType,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_qsa_with_output",
+    op_func=qwen4_exp_ascend_qsa_with_output,
+    mutates_args=["output"],
+    fake_impl=_qwen4_exp_ascend_qsa_with_output_fake,
+)
+
+
+__all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention", "qwen4_exp_ascend_qsa_with_output"]

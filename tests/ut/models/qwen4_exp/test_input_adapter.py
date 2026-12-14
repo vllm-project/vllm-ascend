@@ -73,10 +73,12 @@ class AscendQwen4ExpQSAAttention:
         self.num_heads = 4
         self.num_kv_heads = 2
         self.head_dim = 256
+        self.attn_output_gate = False
         self.kv_cache_dtype = "auto"
         self.kv_cache = torch.empty(2, 1, 128, self.num_kv_heads, self.head_dim, device="meta").unbind()
         self.rotary_emb = SimpleNamespace(cos_sin_cache=torch.arange(64 * 8).reshape(64, 8).float())
         self.q_norm = SimpleNamespace(weight=torch.empty(1))
+        self.k_norm = SimpleNamespace(weight=torch.empty(1))
         self.indexer = SimpleNamespace(
             index_n_heads=4,
             index_head_dim=128,
@@ -95,7 +97,7 @@ class _RotaryDelegate(torch.nn.Module):
         self.rotary_dim = 4
         self.is_neox_style = True
         self.mrope_interleaved = True
-        self.mrope_section = [1, 1, 0]
+        self.mrope_section: list[int] | None = [1, 1, 0]
         self.calls = 0
 
     def forward(self, positions, query, key=None, offsets=None):
@@ -619,3 +621,152 @@ def test_shared_lightning_schedule_cache_hit_skips_derived_tensor_ops(monkeypatc
     with NoDerivedLengths():
         adapter._prepare_lightning(layer, metadata, full_graph=False, prepared_this_step=prepared)
     assert calls["li"] == 1
+
+
+class _FakeNpuDevice:
+    type = "npu"
+
+
+_FAKE_NPU_DEVICE = _FakeNpuDevice()
+
+
+class _FakeNpuTensor(torch.Tensor):
+    """CPU-backed Tensor subclass reporting device.type == 'npu' for guard tests."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+    @property
+    def device(self):  # type: ignore[override]
+        return _FAKE_NPU_DEVICE
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        res = super().__torch_function__(func, types, args, kwargs or {})
+        if isinstance(res, torch.Tensor) and not isinstance(res, cls):
+            return cls(res)
+        return res
+
+
+@pytest.mark.parametrize(
+    "case,expect_skip",
+    [
+        ("fused_mrope_3d", True),
+        ("fused_mrope_1d", True),
+        ("fused_mrope_unwrapped", True),
+        ("fallback_cpu", False),
+        ("fallback_no_triton", False),
+        ("fallback_non_contiguous", False),
+        ("fallback_fp16", False),
+        ("fallback_stripped_mrope", False),
+        ("fallback_head_dim", False),
+        ("fallback_non_interleaved", False),
+    ],
+)
+def test_prepare_positions_skips_unused_gather_for_fused_mrope_layers(monkeypatch, case, expect_skip):
+    triton_utils = ModuleType("vllm.triton_utils")
+    triton_utils.HAS_TRITON = case != "fallback_no_triton"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.triton_utils", triton_utils)
+    monkeypatch.setattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope", lambda *a, **kw: None, raising=False)
+
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer = AscendQwen4ExpQSAAttention()
+    layer.attn_output_gate = True
+    layer.head_dim = 128 if case == "fallback_head_dim" else 256
+    weight_dtype = torch.float16 if case == "fallback_fp16" else torch.bfloat16
+    use_npu = case != "fallback_cpu"
+    wrap = _FakeNpuTensor if use_npu else (lambda t: t)
+    q_weight = (
+        torch.empty(layer.head_dim * 2, dtype=weight_dtype)[::2]
+        if case == "fallback_non_contiguous"
+        else torch.empty(layer.head_dim, dtype=weight_dtype)
+    )
+    layer.q_norm = SimpleNamespace(weight=wrap(q_weight))
+    layer.k_norm = SimpleNamespace(weight=wrap(torch.empty(layer.head_dim, dtype=weight_dtype)))
+    cache = wrap(torch.arange(64 * 64, dtype=torch.bfloat16).reshape(64, 64))
+    if case == "fused_mrope_unwrapped":
+        layer.rotary_emb = SimpleNamespace(
+            cos_sin_cache=cache,
+            head_size=layer.head_dim,
+            rotary_dim=64,
+            is_neox_style=True,
+            mrope_interleaved=True,
+            mrope_section=[11, 11, 10],
+        )
+    else:
+        rotary = _RotaryDelegate()
+        rotary.cos_sin_cache = cache
+        rotary.head_size = layer.head_dim
+        rotary.rotary_dim = 64
+        rotary.is_neox_style = True
+        rotary.mrope_interleaved = case != "fallback_non_interleaved"
+        rotary.mrope_section = None if case == "fallback_stripped_mrope" else [11, 11, 10]
+        layer.rotary_emb = rotary
+
+    adapter = adapter_cls([layer])
+    if case == "fused_mrope_unwrapped":
+        layer._qsa_prepared_cos_sin = torch.zeros((3, 4, 64), dtype=torch.bfloat16)
+    else:
+        layer.rotary_emb.set_prepared_cos_sin(torch.zeros((3, 4, 64), dtype=torch.bfloat16))
+    positions = wrap(
+        torch.arange(6)
+        if case == "fused_mrope_1d"
+        else torch.stack((torch.arange(6), torch.arange(6) + 1, torch.arange(6) + 2))
+    )
+
+    adapter.prepare_positions(positions, 4)
+
+    if expect_skip:
+        assert adapter._rope_buffers == {}
+        if case == "fused_mrope_unwrapped":
+            assert layer._qsa_prepared_cos_sin is None
+        else:
+            assert layer.rotary_emb._prepared_cos_sin is None
+    else:
+        assert len(adapter._rope_buffers) == 1
+        assert layer.rotary_emb._prepared_cos_sin is not None
+        assert layer.rotary_emb._prepared_cos_sin.shape[-2] == 4
+
+
+def test_rotary_wrapper_skips_prepared_under_torch_compile(monkeypatch):
+    wrapper_cls, _ = _load_adapter(monkeypatch, load_wrapper=True)
+    triton_utils = ModuleType("vllm.triton_utils")
+    triton_utils.HAS_TRITON = True  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm.triton_utils", triton_utils)
+
+    class _DynamicDelegate(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cos_sin_cache = torch.linspace(0.1, 1.0, 64).reshape(16, 4)
+            self.head_size = 4
+            self.rotary_dim = 4
+            self.is_neox_style = True
+            self.mrope_interleaved = False
+            self.mrope_section = None
+
+        def forward(self, positions, query, key=None, offsets=None):
+            del offsets
+            scale = self.cos_sin_cache[positions][:, :1]
+            return query + scale, (key + scale if key is not None else None)
+
+    delegate = _DynamicDelegate()
+    wrapper = wrapper_cls(delegate)
+    wrapper.set_prepared_cos_sin(torch.zeros((16, 4)))
+
+    assert wrapper._can_use_prepared(torch.arange(16), torch.zeros((16, 4)), torch.zeros((16, 4)), None)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda pos, q, k: wrapper(pos, q, k), backend="eager", fullgraph=True)
+    for num_tokens in (16, 4, 9):
+        pos = torch.arange(num_tokens)
+        q = torch.ones((num_tokens, 4))
+        k = torch.full((num_tokens, 4), 2.0)
+        torch._dynamo.mark_dynamic(pos, 0)
+        torch._dynamo.mark_dynamic(q, 0)
+        torch._dynamo.mark_dynamic(k, 0)
+        out_q, out_k = compiled(pos, q, k)
+        ref_q, ref_k = delegate(pos, q, k)
+        torch.testing.assert_close(out_q, ref_q)
+        torch.testing.assert_close(out_k, ref_k)
+    torch._dynamo.reset()

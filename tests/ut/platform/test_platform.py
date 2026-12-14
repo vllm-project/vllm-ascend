@@ -585,6 +585,7 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
         "vllm::qwen_gdn_packed_attention_core_norm_with_output",
     ):
         assert compilation_config.splitting_ops.count(op) == expected_count
+    assert compilation_config.splitting_ops.count("vllm::qwen4_exp_ascend_qsa_with_output") == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

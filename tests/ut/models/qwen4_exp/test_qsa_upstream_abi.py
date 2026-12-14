@@ -1104,3 +1104,213 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     torch.testing.assert_close(stored_positions, positions if pcp_active else positions[:, :live])
     assert selected_query.data_ptr() == query.data_ptr()
     assert stored_key.data_ptr() == key.data_ptr()
+
+
+class _FakeNpuDevice:
+    type = "npu"
+
+
+_FAKE_NPU_DEVICE = _FakeNpuDevice()
+
+
+class _FakeNpuTensor(torch.Tensor):
+    """CPU-backed Tensor subclass reporting device.type == 'npu' for routing tests."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+    @property
+    def device(self):  # type: ignore[override]
+        return _FAKE_NPU_DEVICE
+
+
+@pytest.mark.parametrize("opaque_op", [False, True])
+@pytest.mark.parametrize("pcp", [False, True])
+def test_ascend_qsa_hoists_projections_before_splitting_op(monkeypatch, opaque_op, pcp) -> None:
+    """Verify QKV norm/RoPE and indexer QK projection run before the splitting op."""
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 2, 1, 4
+    layer.attn_output_gate = True
+    layer.kv_cache_dtype = "auto"
+    layer.kv_cache = (torch.empty(1, 4, 1, 4), torch.empty(1, 4, 1, 4))
+    layer.topk_indices_buffer = torch.empty((4, 3), dtype=torch.int32)
+    order: list[str] = []
+
+    q_proj = torch.arange(32, dtype=torch.bfloat16).reshape(4, 8)
+    k_proj = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    idx_q = torch.arange(24, dtype=torch.bfloat16).reshape(4, 2, 3)
+    idx_k = torch.arange(12, dtype=torch.bfloat16).reshape(4, 1, 3)
+    project_qk_calls = 0
+
+    def project_qk(hidden, positions):
+        nonlocal project_qk_calls
+        project_qk_calls += 1
+        order.append("indexer_project_qk")
+        return idx_q, idx_k
+
+    def record(tag, result=None, *, arg_index=None, pair=False):
+        def _fn(*args, **kwargs):
+            order.append(tag)
+            val = args[arg_index] if arg_index is not None else result
+            return (val, None) if pair else val
+
+        return _fn
+
+    def fake_impl_forward(self_layer, query, kv_cache, metadata, output, **kwargs):
+        order.append("attn_forward")
+        output.fill_(2.0)
+        return output
+
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.skip_topk = False
+    indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    indexer.compressed_key_cache = SimpleNamespace(prefix="compressed")
+    indexer.token_topk = 3
+    indexer.compress_ratio = 1
+    update_mock = Mock(side_effect=record("indexer_update"))
+    select_mock = Mock(side_effect=record("indexer_select", arg_index=2))
+    monkeypatch.setattr(indexer, "project_qk", project_qk)
+    monkeypatch.setattr(indexer, "_update_and_compress", update_mock)
+    monkeypatch.setattr(indexer, "_select", select_mock)
+
+    layer.qkv_proj = record("qkv_proj", arg_index=0, pair=True)  # type: ignore[assignment]
+    monkeypatch.setattr(
+        layer,
+        "_project_qkv_gate",
+        record("project_qkv_gate", (q_proj, k_proj, k_proj + 10, torch.zeros(4, 8, dtype=torch.bfloat16))),
+    )
+    layer.indexer = indexer
+    layer.o_proj = Mock(side_effect=record("o_proj", arg_index=0, pair=True))
+    layer.impl = SimpleNamespace(
+        do_kv_cache_update=Mock(side_effect=record("kv_update")),
+        forward=Mock(side_effect=fake_impl_forward),
+    )
+
+    main_meta = SimpleNamespace(num_actual_tokens=2, slot_mapping=torch.arange(4 if pcp else 2))
+    side_meta = SimpleNamespace(
+        num_actual_tokens=2,
+        token_to_req=torch.zeros(2, dtype=torch.int32),
+        logical_positions=torch.arange(2, dtype=torch.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+    )
+    if pcp:
+        side_meta.pcp_context = SimpleNamespace(
+            local_num_tokens=4, global_batch=SimpleNamespace(num_tokens=4), hidden_restore_idx=torch.arange(4)
+        )
+        monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+        monkeypatch.setattr(qsa, "all_gather_async", lambda rows, *a, **kw: (rows, None))
+
+    ctx = SimpleNamespace(
+        no_compile_layers={layer.layer_name: layer},
+        attn_metadata={layer.layer_name: main_meta, "raw": side_meta, "compressed": side_meta},
+    )
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    monkeypatch.setattr(qsa.current_platform, "opaque_attention_op", lambda: opaque_op)
+    if opaque_op:
+        monkeypatch.setattr(
+            torch.ops.vllm, "qwen4_exp_ascend_qsa_with_output", qsa.qwen4_exp_ascend_qsa_with_output, raising=False
+        )
+
+    seen_hidden_arg: list[object] = []
+    orig_run_qsa = layer._run_qsa
+
+    def spy_run_qsa(hidden_states, *args, **kwargs):
+        seen_hidden_arg.append(hidden_states)
+        return orig_run_qsa(hidden_states, *args, **kwargs)
+
+    monkeypatch.setattr(layer, "_run_qsa", spy_run_qsa)
+
+    out = layer.forward(torch.arange(4), _FakeNpuTensor(torch.zeros(4, 8, dtype=torch.bfloat16)))
+
+    assert project_qk_calls == 1
+    assert seen_hidden_arg == [None]
+    assert order == [
+        "qkv_proj",
+        "project_qkv_gate",
+        "indexer_project_qk",
+        "indexer_update",
+        "indexer_select",
+        "kv_update",
+        "attn_forward",
+        "o_proj",
+    ]
+    assert hasattr(qsa.qwen4_exp_ascend_qsa_with_output, "__wrapped__")
+    assert update_mock.call_args.args[0].shape[0] == (4 if pcp else 2)
+    assert select_mock.call_args.args[0].shape[0] == 2
+    torch.testing.assert_close(out, torch.ones(4, 8, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["hisparse", "mxfp8_kv", "fp8_indexer", "lora_flag", "lora_wrapped", "non_bf16", "non_npu", "no_gate"],
+)
+def test_ascend_qsa_forward_non_hotpath_falls_back_to_super(monkeypatch, case) -> None:
+    """Non-hotpath configurations must delegate to super().forward() rather than _forward_hoisted()."""
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.attn_output_gate = case != "no_gate"
+    layer.hisparse_cache = object() if case == "hisparse" else None  # type: ignore[assignment]
+    layer._has_lora = case == "lora_flag"
+    layer.qsa_kv_format = qsa.QSAKVCacheFormat.MXFP8_C8 if case == "mxfp8_kv" else qsa.QSAKVCacheFormat.BF16
+    layer.qkv_proj = SimpleNamespace(base_layer=object()) if case == "lora_wrapped" else SimpleNamespace()  # type: ignore[assignment]
+    layer.indexer = SimpleNamespace(
+        qsa_indexer_format=qsa.QSAIndexerFormat.FP8_E4M3 if case == "fp8_indexer" else qsa.QSAIndexerFormat.BF16,
+        index_qk_proj=SimpleNamespace(),
+    )
+
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: False)
+    expected = torch.full((2, 8), 7.0)
+    super_forward = Mock(return_value=expected)
+    hoisted_forward = Mock(side_effect=AssertionError("_forward_hoisted must not run on non-hotpath"))
+    monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "forward", super_forward)
+    monkeypatch.setattr(layer, "_forward_hoisted", hoisted_forward)
+
+    dtype = torch.float16 if case == "non_bf16" else torch.bfloat16
+    hidden = torch.zeros(2, 8, dtype=dtype) if case == "non_npu" else _FakeNpuTensor(torch.zeros(2, 8, dtype=dtype))
+    positions = torch.arange(2)
+
+    assert layer.forward(positions, hidden) is expected
+    super_forward.assert_called_once_with(positions, hidden)
+    hoisted_forward.assert_not_called()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 2, 4])
+def test_hoisted_indexer_fused_norm_rope_traces_without_graph_break(monkeypatch, num_tokens) -> None:
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    cache = torch.zeros((16, 64), dtype=torch.bfloat16)
+
+    class _Rotary(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rotary_dim = 64
+            self.is_neox_style = True
+            self.mrope_interleaved = True
+            self.mrope_section = [11, 11, 10]
+            self.register_buffer("cos_sin_cache", cache, persistent=False)
+
+        def _match_cos_sin_cache_dtype(self, query: torch.Tensor) -> torch.Tensor:
+            return self.cos_sin_cache
+
+    indexer.rotary_emb = _Rotary()
+    norm = torch.nn.Module()
+    norm.register_buffer("weight", torch.ones(128, dtype=torch.bfloat16), persistent=False)
+    norm.variance_epsilon = 1e-6
+
+    def _fake_rope(tensor, weight, cos_sin, eps, mrope_section, rope_dim, positions=None):
+        del weight, cos_sin, eps, mrope_section, rope_dim, positions
+        return tensor + 1
+
+    monkeypatch.setattr(torch.ops.vllm, "triton_qsa_rmsnorm_mrope", _fake_rope, raising=False)
+    torch._dynamo.reset()
+    compiled = torch.compile(lambda x, pos: indexer._fused_norm_rope(x, norm, pos), backend="eager", fullgraph=True)
+    x = torch.zeros((num_tokens, 4, 128), dtype=torch.bfloat16)
+    out = compiled(x, torch.arange(num_tokens))
+    torch.testing.assert_close(out, x + 1)
+    torch._dynamo.reset()

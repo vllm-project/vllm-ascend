@@ -49,6 +49,62 @@ def _layer_indexer_format(layer: Any) -> QSAIndexerFormat:
     return QSAIndexerFormat.BF16
 
 
+def _layer_uses_fused_mrope(layer: Any, positions: torch.Tensor) -> bool:
+    """Return True when the layer's main fused norm+MRoPE reads cos_sin_cache directly."""
+    from vllm.triton_utils import HAS_TRITON
+
+    if not HAS_TRITON or not hasattr(torch.ops.vllm, "triton_split_qkv_rmsnorm_mrope"):
+        return False
+    rotary = getattr(layer, "rotary_emb", None)
+    q_norm = getattr(layer, "q_norm", None)
+    q_weight = getattr(q_norm, "weight", None)
+    if (
+        not isinstance(q_weight, torch.Tensor)
+        or q_weight.device.type != "npu"
+        or q_weight.dtype != torch.bfloat16
+        or not q_weight.is_contiguous()
+        or q_weight.shape != (256,)
+    ):
+        return False
+    k_norm = getattr(layer, "k_norm", None)
+    if k_norm is not None:
+        k_weight = getattr(k_norm, "weight", None)
+        if (
+            not isinstance(k_weight, torch.Tensor)
+            or k_weight.dtype != torch.bfloat16
+            or not k_weight.is_contiguous()
+            or k_weight.shape != (256,)
+            or k_weight.device != q_weight.device
+        ):
+            return False
+    cache = getattr(rotary, "cos_sin_cache", None)
+    if (
+        not isinstance(cache, torch.Tensor)
+        or cache.ndim != 2
+        or cache.shape[0] <= 0
+        or cache.shape[1] != 64
+        or cache.stride(1) != 1
+        or cache.device != q_weight.device
+    ):
+        return False
+    section = getattr(rotary, "mrope_section", None)
+    return bool(
+        getattr(layer, "attn_output_gate", False)
+        and getattr(layer, "num_heads", 0) > 0
+        and getattr(layer, "num_kv_heads", 0) > 0
+        and getattr(layer, "head_dim", None) == 256
+        and getattr(rotary, "rotary_dim", None) == 64
+        and getattr(rotary, "is_neox_style", False)
+        and getattr(rotary, "mrope_interleaved", False)
+        and section is not None
+        and tuple(section) == (11, 11, 10)
+        and positions.dtype in (torch.int32, torch.int64)
+        and positions.device == q_weight.device
+        and positions.ndim in (1, 2)
+        and (positions.ndim == 1 or positions.shape[0] == 3)
+    )
+
+
 class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
     """Consume prepared RoPE rows without replacing upstream QKV projection."""
 
@@ -64,7 +120,7 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
             delegate = super().__getattr__("delegate")
             return getattr(delegate, name)
 
-    def set_prepared_cos_sin(self, cos_sin: torch.Tensor) -> None:
+    def set_prepared_cos_sin(self, cos_sin: torch.Tensor | None) -> None:
         self._prepared_cos_sin = cos_sin
 
     def _can_use_prepared(
@@ -74,6 +130,8 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
         key: torch.Tensor | None,
         offsets: torch.Tensor | None,
     ) -> bool:
+        if torch.compiler.is_compiling():
+            return False
         from vllm.triton_utils import HAS_TRITON
 
         prepared = self._prepared_cos_sin
@@ -199,6 +257,12 @@ class Qwen4ExpPreparedInputAdapter:
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
         for layer in self._layers:
             if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
+                continue
+            if _layer_uses_fused_mrope(layer, positions):
+                if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
+                    layer.rotary_emb.set_prepared_cos_sin(None)
+                else:
+                    layer._qsa_prepared_cos_sin = None
                 continue
             cache = layer.rotary_emb.cos_sin_cache
             cache_key = (
