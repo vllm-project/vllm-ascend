@@ -286,3 +286,71 @@ def test_worker_reuses_core_local_events(monkeypatch):
     state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
+
+
+def test_fragmented_restore_keeps_destination_groups_across_chunks():
+    import numpy as np
+
+    from vllm_ascend.hisparse.page_restore import _PAGE_BYTES, _plan
+
+    ids = np.arange(2051, dtype=np.int64)[::-1].copy()
+    host = ids + 2 * (ids // 51)
+    targets = np.column_stack((ids ^ 1, ids + 3))
+    chunks = _plan(host, targets)
+    assert [len(c.destinations) for c in chunks] == [1024, 1024, 3]
+    assert len(chunks[0].offsets) > 16
+    paired = dict(zip(host, targets.tolist(), strict=True))
+    for chunk in chunks:
+        recovered = []
+        for offset, target, size in zip(chunk.offsets, chunk.targets, chunk.sizes, strict=True):
+            assert target == len(recovered) * _PAGE_BYTES
+            recovered.extend(range(offset // _PAGE_BYTES, (offset + size) // _PAGE_BYTES))
+        assert [paired[h] for h in recovered] == chunk.destinations.tolist()
+    host[0] = host[-1]
+    assert _plan(host, targets) is None
+
+
+def test_restore_excludes_metadata_only_follower():
+    from vllm_ascend.hisparse.page_restore import PageRestore
+
+    assert PageRestore.bind(NS(is_host_writer=False)) is None
+
+
+def test_restore_rejects_aliases_and_invalid_blocks_before_submission(monkeypatch):
+    from vllm_ascend.hisparse.page_restore import PageRestore
+
+    owner = PageRestore.__new__(PageRestore)
+    owner.failed = False
+    owner.stream = object()
+    owner.layers = [(NS(shape=(64 * 128, 656)), NS(shape=(64, 128, 656)), 0)]
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: owner.stream)
+    worker = NS(backend=NS(is_current_stream_capturing=lambda: False))
+    transfers = [NS(host_block_id=i, device_block_ids=(i,)) for i in range(64)]
+    assert not owner.try_restore(worker, transfers[:-1])
+    transfers[-1].device_block_ids = (0,)
+    assert not owner.try_restore(worker, transfers)
+    transfers[-1].device_block_ids = (64,)
+    with pytest.raises(ValueError, match="destination"):
+        owner.try_restore(worker, transfers)
+    transfers[-1].host_block_id = -1
+    with pytest.raises(ValueError, match="source"):
+        owner.try_restore(worker, transfers)
+
+
+def test_legacy_core_skips_restore_workspace(monkeypatch):
+    from vllm.v1.worker import workspace
+
+    from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
+
+    manager = Mock()
+    monkeypatch.setattr(workspace, "current_workspace_manager", lambda: manager)
+    runtime = NS(
+        row_width=656,
+        kv_dtype=torch.int8,
+        resident_source_index=0,
+        index_group=NS(_ascend_profiled_resolver=object()),
+        _ascend_profiled_cache_ops=object(),
+    )
+    prepare_hisparse_workspaces({"layer": NS(hisparse_cache=NS(runtime=runtime))}, stage_restores=True)
+    manager.get_persistent_resource.assert_not_called()
+    assert not hasattr(runtime, "_ascend_restore_buffers")

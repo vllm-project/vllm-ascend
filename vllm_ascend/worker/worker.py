@@ -811,8 +811,17 @@ class NPUWorker(GPUWorker):
 
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
+            from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
-            prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
+            prepare_hisparse_workspaces(
+                self.vllm_config.compilation_config.static_forward_context,
+                stage_restores=(
+                    is_950()
+                    and not vllm_version_is("0.34.0")
+                    and uses_memfabric_pd(self.vllm_config.kv_transfer_config)
+                    and get_tp_group().rank_in_group == 0
+                ),
+            )
 
         randomize_inputs = envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS and self.parallel_config.data_parallel_size > 1
 
