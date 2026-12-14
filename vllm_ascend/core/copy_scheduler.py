@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+from typing import NamedTuple
+
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+
+class _TailCheckpoint(NamedTuple):
+    start: int
+    end: int
+    position: int
+    column: int
 
 
 class _CopyOwnership:
@@ -68,6 +77,7 @@ class AscendCopyScheduler(AsyncScheduler):
             self._hold_continuations = active >= width and finishing == active
             self._give_decode_turn = self._hold_continuations or (active >= 24 and getattr(self, "_last_mixed", False))
         self._deferred_admission = False
+        self._tail_checkpoints = {}
         probe = _CopyOwnership(manager)
         self.kv_cache_manager = probe
         try:
@@ -82,6 +92,15 @@ class AscendCopyScheduler(AsyncScheduler):
                     else:
                         m.allocate_new_blocks = m._ascend_restore_allocate
                     del m._ascend_restore_allocate
+                    if m._ascend_restore_count is None:
+                        del m.get_num_blocks_to_allocate
+                    else:
+                        m.get_num_blocks_to_allocate = m._ascend_restore_count
+                    del m._ascend_restore_count
+        if self._tail_checkpoints:
+            out._ascend_tail_checkpoints = {
+                k: tuple(v) for k, v in self._tail_checkpoints.items() if k in out.num_scheduled_tokens
+            }
         if probe.owners and out.kv_cache_block_copies:
             out._ascend_cow_owners = probe.owners
         if self.mamba_has_prefill_checkpoint_blocks and self.mamba_partial_cache_hit:
@@ -143,7 +162,6 @@ class AscendCopyScheduler(AsyncScheduler):
             and self.connector is None
             and end == request.num_prompt_tokens == request.num_tokens
             and original < end - start
-            and not (start < request.shared_prefix_boundary < end)
         ):
             return original
         from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -153,11 +171,44 @@ class AscendCopyScheduler(AsyncScheduler):
         if not managers:
             return original
         b = self.cache_config.block_size
+        junction = request.shared_prefix_boundary
+        if start < junction < end and (self.mamba_shared_prefix_checkpoint or junction - start >= b):
+            return original
         h = self.hash_block_size
         alignment = self.mamba_prefill_checkpoint_alignment
         target = get_mamba_prefill_checkpoint_position(
             end, h, self.use_eagle_block_drop, self.num_hash_lookahead_tokens
         )
+        # A fresh prefix hit leaves null columns before its
+        # restore block. Reserve one of these columns for the checkpoint.
+        if (
+            alignment
+            and h
+            and h < b
+            and start > b
+            and not start % h
+            and start < end <= (start // b + 1) * b
+            and start + h <= target < end
+            and end - target <= h
+            and not (target - start) % alignment
+            and not self.num_spec_tokens
+            and num_new_tokens == end - start
+            and not request.num_preemptions
+            and all(
+                m.block_size == b
+                and m.cache_hit_alignment_tokens == h
+                and m.has_prefill_checkpoint_blocks
+                and m.mamba_cache_mode == "align"
+                for m in managers
+            )
+        ):
+            plan = _TailCheckpoint(start, end, target, (start - 1) // b - 1)
+            for m in managers:
+                if not hasattr(m, "_ascend_cross_plan"):
+                    _bind_cross_plan(m)
+                m._ascend_cross_plan[request.request_id] = plan
+            self._tail_checkpoints[request.request_id] = plan
+            return num_new_tokens
         if not (
             alignment
             and start % b
@@ -191,11 +242,25 @@ def _bind_cross_plan(manager):
     original = manager.allocate_new_blocks
     manager._ascend_restore_allocate = vars(manager).get("allocate_new_blocks")
     plans = manager._ascend_cross_plan = {}
+    count = manager.get_num_blocks_to_allocate
+    manager._ascend_restore_count = vars(manager).get("get_num_blocks_to_allocate")
+
+    def count_with_checkpoint(request_id, *args, **kwargs):
+        blocks = count(request_id, *args, **kwargs)
+        return blocks + int(isinstance(plans.get(request_id), _TailCheckpoint))
+
+    manager.get_num_blocks_to_allocate = count_with_checkpoint
 
     def allocate(request_id, num_tokens, num_tokens_main_model):
         plan = plans.pop(request_id, None)
         result = original(request_id, num_tokens, num_tokens_main_model)
-        if plan and num_tokens_main_model == plan[1]:
+        if isinstance(plan, _TailCheckpoint):
+            pages = manager.req_to_blocks[request_id]
+            if num_tokens_main_model != plan.end or not pages[plan.column].is_null:
+                raise RuntimeError("invalid GDN prefill checkpoint reservation")
+            pages[plan.column] = manager.block_pool.get_new_blocks(1)[0]
+            manager._checkpoints[request_id] = (plan.position, plan.column)
+        elif plan and num_tokens_main_model == plan[1]:
             start, end, target = plan
             col = start // manager.block_size
             page = manager.req_to_blocks[request_id][col]

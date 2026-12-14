@@ -1330,8 +1330,15 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
         builder_cls=AscendGDNHostMetadataBuilder,
     )
     builder._ascend_gdn_checkpoints = True
+    from dataclasses import dataclass
+
+    @dataclass
+    class Checkpoint:
+        checkpoint_offsets: torch.Tensor
+        state_indices: torch.Tensor
+
     checkpoint = (
-        SimpleNamespace(checkpoint_offsets=torch.tensor([64]), state_indices=torch.tensor([NULL_BLOCK_ID]))
+        Checkpoint(checkpoint_offsets=torch.tensor([64]), state_indices=torch.tensor([NULL_BLOCK_ID]))
         if creates_checkpoint
         else None
     )
@@ -1350,13 +1357,20 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
         "block_indices_cumsum",
     ):
         assert getattr(chunk, field) is not None
-    assert metadata.checkpoint is checkpoint
     if checkpoint is not None:
-        assert checkpoint.checkpoint_offsets.tolist() == [0]
+        assert metadata.checkpoint.checkpoint_offsets.tolist() == [0]
+        assert checkpoint.checkpoint_offsets.tolist() == [64]
+    else:
+        assert metadata.checkpoint is None
     builder.checkpoint_builder.build.assert_called_once_with(common, [0])
 
 
 def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
+    from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
     _patch_missing_runtime_cdiv(monkeypatch)
     config = _make_vllm_config(mamba_cache_mode="align")
     config.cache_config.hash_block_size = 16
@@ -1378,12 +1392,18 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     offsets = []
     for name, page in (("g0", NULL_BLOCK_ID), ("g1", 42)):
         builder = AscendGDNHostMetadataBuilder(spec, [name], config, torch.device("cpu"))
-        assert not builder.supports_update_block_table
+        assert builder.supports_update_block_table == hasattr(MambaPrefillCheckpointMetadata, "regather_state_indices")
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
         if not vllm_version_is("0.35.0"):
             common.mamba_prefill_checkpoints = {0: (128, page)}
-        checkpoint = builder.build(0, common).checkpoint
+        meta = builder.build(0, common)
+        checkpoint = meta.checkpoint
+        if builder.supports_update_block_table and vllm_version_is("0.34.0"):
+            other = 42 if page == NULL_BLOCK_ID else NULL_BLOCK_ID
+            rebound = builder.update_block_table(meta, torch.tensor([[other, 77]], dtype=torch.int32))
+            assert rebound.checkpoint.state_indices.tolist() == [other]
+            assert rebound.checkpoint.checkpoint_offsets.tolist() == [128 if other else 0]
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())
     assert offsets == [0, 128]

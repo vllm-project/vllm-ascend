@@ -824,6 +824,7 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
+        self.model_state._ascend_tail_checkpoints = getattr(scheduler_output, "_ascend_tail_checkpoints", None)
         # Reduced LMHead padding needs synchronized token buckets for V2,
         # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
         # DCP>1 retains full capacity and the original coordination policy.

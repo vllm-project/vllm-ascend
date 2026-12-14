@@ -359,3 +359,75 @@ def test_copy_scheduler_short_tail_waits_at_most_one_verification(monkeypatch, p
     scheduler.schedule()
     scheduler.schedule()
     assert counts == expected
+
+
+@pytest.mark.parametrize(
+    "start,end,target,col,unit",
+    [(6144, 7000, 6912, 4, 128), (7168, 8000, 7936, 5, 128), (6272, 7000, 6976, 5, 64), (7168, 8000, 7936, 5, 64)],
+)
+@pytest.mark.parametrize("abort", [True, False])
+def test_copy_scheduler_reserves_distinct_tail_pages(monkeypatch, start, end, target, col, unit, abort):
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+    from vllm_ascend.core.copy_scheduler import AscendCopyScheduler, AsyncScheduler
+
+    def manager():
+        m = object.__new__(MambaManager)
+        m.block_size = 1024
+        m.cache_hit_alignment_tokens = unit
+        m.has_prefill_checkpoint_blocks = True
+        m.mamba_cache_mode = "align"
+        m._checkpoints = {}
+        m.req_to_blocks = {"r": [NS(is_null=True) for _ in range(col + 1)] + [NS(is_null=False)]}
+        m.block_pool = NS(get_new_blocks=Mock(side_effect=lambda n: [object()]))
+        m.allocate_new_blocks = Mock(return_value=[])
+        m.get_num_blocks_to_allocate = Mock(return_value=1)
+        return m
+
+    groups = [manager(), manager()]
+    originals = [(m.allocate_new_blocks, m.get_num_blocks_to_allocate, m.req_to_blocks["r"][-1]) for m in groups]
+    scheduler = object.__new__(AscendCopyScheduler)
+    scheduler.kv_cache_manager = NS(coordinator=NS(single_type_managers=groups))
+    scheduler.connector = None
+    scheduler.num_spec_tokens = 0
+    scheduler.mamba_has_prefill_checkpoint_blocks = scheduler.mamba_partial_cache_hit = True
+    scheduler.cache_config = NS(block_size=1024)
+    scheduler.hash_block_size = unit
+    scheduler.mamba_prefill_checkpoint_alignment = 64
+    scheduler.use_eagle_block_drop = False
+    scheduler.num_hash_lookahead_tokens = 0
+    req = NS(
+        request_id="r",
+        num_computed_tokens=0,
+        num_tokens=end,
+        num_prompt_tokens=end,
+        shared_prefix_boundary=0,
+        num_preemptions=0,
+    )
+
+    def step(self):
+        assert self._mamba_block_aligned_split(req, end - start, start) == end - start
+        for m in groups:
+            assert m.get_num_blocks_to_allocate("r") == 2
+            assert m.get_num_blocks_to_allocate("other") == 1
+            if not abort:
+                m.allocate_new_blocks("r", end, end)
+        return NS(num_scheduled_tokens={} if abort else {"r": end - start})
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", step)
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda *args: target - start)
+    out = scheduler.schedule()
+    for m, (alloc, count, restore) in zip(groups, originals):
+        assert m.allocate_new_blocks is alloc and m.get_num_blocks_to_allocate is count
+        assert m.req_to_blocks["r"][-1] is restore
+        if abort:
+            m.block_pool.get_new_blocks.assert_not_called()
+            assert not out._ascend_tail_checkpoints and not m._checkpoints
+        else:
+            assert out._ascend_tail_checkpoints["r"] == (start, end, target, col)
+            assert m._checkpoints["r"] == (target, col)
+            m.block_pool.get_new_blocks.assert_called_once_with(1)
+    if not abort:
+        assert groups[0].req_to_blocks["r"][col] is not groups[1].req_to_blocks["r"][col]

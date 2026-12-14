@@ -1346,7 +1346,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
                 checkpoint = (
-                    _build_cross_checkpoint(self.checkpoint_builder, m, prefill_rows)
+                    _build_cross_checkpoint(
+                        self.checkpoint_builder, m, prefill_rows, getattr(self, "_ascend_tail_rows", None)
+                    )
                     if getattr(self, "_cross_checkpoint_enabled", False)
                     else self.checkpoint_builder.build(m, prefill_rows)
                 )
@@ -2091,7 +2093,7 @@ class AscendGDNFusedAttentionBackend(AscendGDNAttentionBackend):
         return AscendGDNAttentionMetadataBuilder
 
 
-def _build_cross_checkpoint(builder, m, rows):
+def _build_cross_checkpoint(builder, m, rows, tail_rows=None):
     from vllm.model_executor.layers.mamba.checkpoint import (
         MambaPrefillCheckpointMetadata,
         _gather_checkpoint_state_indices,
@@ -2113,6 +2115,12 @@ def _build_cross_checkpoint(builder, m, rows):
     offsets, cols = compute_mamba_prefill_checkpoints(ends, lens, h, b, a, builder.drop_eagle_block, h, look)
     for i, (end, n) in enumerate(zip(ends, lens)):
         start = end - n
+        if tail_rows and rows[i] in tail_rows:
+            expected_start, expected_end, pos, col = tail_rows[rows[i]]
+            if (start, end) != (expected_start, expected_end) or not start < pos < end:
+                raise RuntimeError("GDN checkpoint row no longer matches the scheduled prompt")
+            offsets[i], cols[i] = pos - start, col
+            continue
         if start % b and not start % h and (end - 1) // b == start // b + 1:
             pos = get_mamba_prefill_checkpoint_position(end, h, builder.drop_eagle_block, look)
             if end - pos < h and start + h <= pos < end and not (pos - start) % a:
