@@ -1586,9 +1586,42 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
         return
-    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
-        if getattr(vllm_config.model_config, "is_hybrid", False):
-            raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
+    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") != "recompute" or not getattr(
+        vllm_config.model_config, "is_hybrid", False
+    ):
+        return
+    if kv_transfer_config.kv_connector == "MultiConnector":
+        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        if not connectors:
+            raise AssertionError("MultiConnector requires at least one connector.")
+    else:
+        connectors = [
+            {
+                "kv_connector": kv_transfer_config.kv_connector,
+                "kv_role": kv_transfer_config.kv_role,
+                "kv_connector_extra_config": kv_transfer_config.kv_connector_extra_config,
+            }
+        ]
+    for connector in connectors:
+        extra_config = connector.get("kv_connector_extra_config", {})
+        name = connector.get("kv_connector")
+        if name in ("MooncakeConnector", "MooncakeConnectorV1", "MooncakeConnectorV2"):
+            # P/D uses request-level receive failures, including hybrid layouts.
+            continue
+        if name == "AscendStoreConnector" and not extra_config.get(
+            "enable_lookup", connector.get("kv_role") in ("kv_producer", "kv_both")
+        ):
+            continue
+        if (
+            name != "AscendStoreConnector"
+            or extra_config.get("use_layerwise", False)
+            or extra_config.get("load_async", False)
+            or "store_tp_size" in extra_config
+        ):
+            raise AssertionError(
+                "Hybrid KV load recompute requires AscendStoreConnector with use_layerwise=false, "
+                "load_async=false, and no store_tp_size."
+            )
 
 
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:

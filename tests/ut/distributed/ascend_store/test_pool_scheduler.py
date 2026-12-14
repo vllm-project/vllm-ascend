@@ -470,11 +470,23 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     def _make_lookup_request(self, *, prompt_tokens=64, num_tokens=64, num_hashes=4):
         request = MagicMock()
+        request.skip_reading_external_kv = False
         request.prompt_token_ids = list(range(prompt_tokens))
         request.num_tokens = num_tokens
         request.request_id = "r1"
         request.block_hashes = [b"h"] * num_hashes
         return request
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_core_failure_flag_skips_lookup_and_discards_stale_plan(self, client):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = self._make_lookup_request()
+        request.skip_reading_external_kv = True
+        scheduler.load_specs[request.request_id] = LoadSpec(0, 32, can_load=True)
+        self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+        self.assertNotIn(request.request_id, scheduler.load_specs)
+        client.return_value.lookup.assert_not_called()
 
     def test_enable_lookup_role_defaults_and_overrides(self):
         cases: tuple[tuple[str, dict[str, bool], bool], ...] = (
@@ -491,7 +503,9 @@ class TestKVPoolScheduler(unittest.TestCase):
                     config, use_layerwise=False, kv_cache_config=make_resolved_cache_config(config)
                 )
                 self.assertEqual(scheduler.enable_lookup, expected)
-                request = MagicMock(request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)))
+                request = MagicMock(
+                    request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), skip_reading_external_kv=False
+                )
                 with patch.object(
                     scheduler, "_lookup_external_hit_tokens", return_value=StoreLookupResult(0)
                 ) as lookup:
@@ -502,7 +516,9 @@ class TestKVPoolScheduler(unittest.TestCase):
                     lookup.assert_not_called()
 
     def test_layerwise_consumer_enable_lookup_controls_pool_probe(self):
-        request = MagicMock(request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)))
+        request = MagicMock(
+            request_id="lookup", num_tokens=64, prompt_token_ids=list(range(64)), skip_reading_external_kv=False
+        )
         for enabled in (False, True):
             with self.subTest(enable_lookup=enabled):
                 config = self._make_config("kv_consumer", {"backend": "memcache", "enable_lookup": enabled})
@@ -570,7 +586,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                     kv_cache_config=make_resolved_cache_config(self._make_config(role, block_size=block_size)),
                     use_layerwise=False,
                 )
-                request = MagicMock(prompt_token_ids=list(range(token_count)))
+                request = MagicMock(prompt_token_ids=list(range(token_count)), skip_reading_external_kv=False)
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
@@ -713,6 +729,7 @@ class TestKVPoolScheduler(unittest.TestCase):
             num_tokens=64,
             request_id="r1",
             block_hashes=[b"h"] * 4,
+            skip_reading_external_kv=False,
         )
         cases = [
             (48, 16, False, 32),
@@ -752,6 +769,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                         num_tokens=token_count,
                         request_id="retained-prefix",
                         block_hashes=[b"h"] * (token_count // 4096),
+                        skip_reading_external_kv=False,
                     )
 
                     self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (lookup_hit, False))
@@ -787,6 +805,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                     num_tokens=token_count,
                     request_id="mtp-prefix",
                     block_hashes=[b"h"] * (token_count // 4096),
+                    skip_reading_external_kv=False,
                 )
 
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (expected, False))
@@ -1837,6 +1856,7 @@ class TestLookupKeyClient(unittest.TestCase):
             num_tokens=64,
             request_id="r1",
             block_hashes=[b"h"] * 4,
+            skip_reading_external_kv=False,
         )
 
         first_client = MagicMock()
@@ -2019,6 +2039,7 @@ def test_failed_hisparse_import_skips_repeated_get(hisparse, finished, should_re
         prompt_token_ids=list(range(512)),
         block_hashes=[b"key"] * 32,
         is_finished=MagicMock(return_value=False),
+        skip_reading_external_kv=False,
     )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (256, True)
     blocks = MagicMock()
@@ -2104,6 +2125,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
     worker.use_layerwise = False
     worker.tp_rank = 0
     worker._failed_requests = set()
+    worker._failed_save_req_ids = set()
     worker._invalid_block_ids_lock = Lock()
     aggregator = KVOutputAggregator(expected_finished_count=2)
     for rank in range(2):
@@ -2464,6 +2486,7 @@ class TestKVPoolSchedulerUpdateStateAfterAllocBranches(unittest.TestCase):
             prompt_token_ids=list(range(64)),
             num_tokens=64,
             block_hashes=[b"h"] * 4,
+            skip_reading_external_kv=False,
         )
         self.assertEqual(scheduler.get_num_new_matched_tokens(request, 32), (0, False))
         load_spec = scheduler.load_specs["r1"]
@@ -2911,8 +2934,8 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
                 self._stub_pool(scheduler, 4, {0: [1, 2, 3], 1: [1, 3]})
 
                 self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(4), 64, local), 64)
-                for call in scheduler.store_scheduler.batch_is_readable.call_args_list:
-                    for key in call.args[0]:
+                for recorded_call in scheduler.store_scheduler.batch_is_readable.call_args_list:
+                    for key in recorded_call.args[0]:
                         block_idx = int(key.split("@")[2][:2], 16)
                         self.assertGreaterEqual(block_idx, local // 16)
                 if local == 64:
@@ -2959,8 +2982,8 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
                 self._stub_pool(scheduler, 2, {0: pooled})
 
                 self.assertEqual(scheduler._get_layerwise_hit_tokens(self._request(2), 32, local), expected)
-                for call in scheduler.store_scheduler.batch_is_readable.call_args_list:
-                    self.assertTrue(all(int(key.split("@")[2][:2], 16) >= local // 16 for key in call.args[0]))
+                for recorded_call in scheduler.store_scheduler.batch_is_readable.call_args_list:
+                    self.assertTrue(all(int(key.split("@")[2][:2], 16) >= local // 16 for key in recorded_call.args[0]))
                 if local == 32:
                     scheduler.store_scheduler.batch_is_readable.assert_not_called()
 
@@ -2995,7 +3018,11 @@ def test_layerwise_retry_discards_stale_load_spec(second_hit):
     )
     scheduler._get_layerwise_hit_tokens = MagicMock(side_effect=[12288, second_hit])
     request = SimpleNamespace(
-        request_id="retry", prompt_token_ids=list(range(19000)), num_tokens=19000, block_hashes=[b"h"] * 25
+        request_id="retry",
+        prompt_token_ids=list(range(19000)),
+        num_tokens=19000,
+        block_hashes=[b"h"] * 25,
+        skip_reading_external_kv=False,
     )
     assert scheduler.get_num_new_matched_tokens(request, 768) == (11520, False)
     previous = scheduler.load_specs[request.request_id]
@@ -3041,7 +3068,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
     assert scheduler.cache_transfer_granularity == 640
     tail_boundaries = (TailKeyBoundary(0, 1920),)
     scheduler._lookup_external_hit_tokens = MagicMock(return_value=StoreLookupResult(pool_end, tail_boundaries))
-    request = SimpleNamespace(request_id="tail", num_tokens=1920)
+    request = SimpleNamespace(request_id="tail", num_tokens=1920, skip_reading_external_kv=False)
     scheduler.load_specs["tail"] = LoadSpec(640, 1920, True)
     assert scheduler.load_async is (load_async is True)
     assert scheduler.get_num_new_matched_tokens(request, local_start) == (expected, expected > 0 and load_async is True)
@@ -3065,7 +3092,9 @@ def test_lookup_early_return_discards_stale_load_spec(early_return):
         make_config(), kv_cache_config=make_resolved_cache_config(make_config()), use_layerwise=False
     )
     scheduler.load_specs["retry"] = LoadSpec(768, 12288, True, tail_key_boundaries=(TailKeyBoundary(0, 12288),))
-    request = SimpleNamespace(request_id="retry", prompt_token_ids=list(range(32)), num_tokens=32)
+    request = SimpleNamespace(
+        request_id="retry", prompt_token_ids=list(range(32)), num_tokens=32, skip_reading_external_kv=False
+    )
     local_tokens = 0
     if early_return == "consumer":
         scheduler.kv_role = "kv_consumer"
@@ -3114,7 +3143,13 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
     client.closed = False
     boundaries = (TailKeyBoundary(0, 36),) if partial else ()
     client.lookup.return_value = StoreLookupResult(32, boundaries)
-    request = SimpleNamespace(request_id="lookup", prompt_token_ids=list(range(48)), num_tokens=48, block_hashes=[])
+    request = SimpleNamespace(
+        request_id="lookup",
+        prompt_token_ids=list(range(48)),
+        num_tokens=48,
+        block_hashes=[],
+        skip_reading_external_kv=False,
+    )
 
     result = scheduler._lookup_external_hit_tokens(request, 16)
     assert result == StoreLookupResult(32, boundaries)
@@ -3139,7 +3174,7 @@ def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
     scheduler.cache_transfer_granularity = 16
     scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=32)
     scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
-    request = SimpleNamespace(prompt_token_ids=list(range(48)))
+    request = SimpleNamespace(prompt_token_ids=list(range(48)), skip_reading_external_kv=False)
 
     assert scheduler._lookup_external_hit_tokens(request, 16) == StoreLookupResult(32)
     selected = scheduler._get_block_key_layerwise_hit_tokens if block_key else scheduler._get_layerwise_hit_tokens
@@ -3155,7 +3190,11 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     )
     scheduler._get_layerwise_hit_tokens = MagicMock(return_value=pool_hit_tokens)
     request = SimpleNamespace(
-        request_id="partial-tail", prompt_token_ids=list(range(2048)), num_tokens=2048, block_hashes=[b"h"] * 8
+        request_id="partial-tail",
+        prompt_token_ids=list(range(2048)),
+        num_tokens=2048,
+        block_hashes=[b"h"] * 8,
+        skip_reading_external_kv=False,
     )
     actual_local_tokens = 896
     partial_tail = actual_local_tokens % 256

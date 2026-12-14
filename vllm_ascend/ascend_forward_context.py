@@ -58,6 +58,21 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     )
     if not (is_decode_bench or is_kv_consumer):
         return False
+    if getattr(kv_transfer_config, "kv_load_failure_policy", "fail") == "recompute":
+        connectors = (
+            kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+            if kv_transfer_config.kv_connector == "MultiConnector"
+            else [vars(kv_transfer_config)]
+        )
+        for connector in connectors:
+            role = connector.get("kv_role")
+            name = connector.get("kv_connector")
+            if name == "AscendStoreConnector":
+                extra = connector.get("kv_connector_extra_config", {})
+                if extra.get("enable_lookup", role in ("kv_producer", "kv_both")):
+                    return False
+            elif name != "DecodeBenchConnector" and role in ("kv_consumer", "kv_both"):
+                return False
 
     scheduler_config = getattr(get_ascend_config(), "scheduler_config", None)
     # RecomputeScheduler is enabled only on D. It first tries to preserve the

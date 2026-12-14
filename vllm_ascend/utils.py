@@ -1669,7 +1669,11 @@ def should_skip_allreduce_across_dp_group(
     if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
-    from vllm_ascend.ascend_forward_context import select_draft_moe_comm_routes, select_moe_comm_method
+    from vllm_ascend.ascend_forward_context import (
+        _is_decode_only_node,
+        select_draft_moe_comm_routes,
+        select_moe_comm_method,
+    )
     from vllm_ascend.ops.fused_moe.moe_comm_method import MoECommType
 
     mc2_methods = {MoECommType.MC2, MoECommType.FUSED_MC2}
@@ -1690,7 +1694,7 @@ def should_skip_allreduce_across_dp_group(
     prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
-    return decode_can_skip and (chunked_prefill_can_skip or ascend_config.scheduler_config.recompute_scheduler_enable)
+    return decode_can_skip and (chunked_prefill_can_skip or _is_decode_only_node(vllm_config))
 
 
 def has_layer_idx(model_instance: torch.nn.Module) -> bool:

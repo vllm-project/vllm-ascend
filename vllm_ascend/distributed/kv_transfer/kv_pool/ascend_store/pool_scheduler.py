@@ -1123,7 +1123,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
         # Core may reschedule the request with zero computed tokens after an
         # import failure. A key can still be visible to lookup while GET fails.
-        if request.request_id in self._failed_external_load_req_ids:
+        if request.request_id in self._failed_external_load_req_ids or request.skip_reading_external_kv:
             return None
         num_prompt_tokens = len(request.prompt_token_ids)
         if self.enable_partial_hash_hits:

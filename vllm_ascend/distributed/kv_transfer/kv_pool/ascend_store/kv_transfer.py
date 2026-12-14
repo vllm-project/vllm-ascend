@@ -655,6 +655,11 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ()):
                 self._retry_token_ids.pop(req_meta.req_id, None)
 
+    def complete_save_event(self, req_meta: ReqMeta) -> None:
+        with self.completed_events_lock:
+            if req_meta.event_id is not None:
+                self.completed_events[req_meta.event_id] = 1
+
     def get_completed_events(self):
         with self.completed_events_lock:
             if not self.completed_events:
@@ -669,11 +674,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 remaining = self.finish_store_job(failed_request)
                 if remaining == 0:
                     self.set_finished_request(failed_request.req_id)
-                if remaining is not None and failed_request.event_id is not None:
-                    with self.completed_events_lock:
-                        self.completed_events[failed_request.event_id] = (
-                            self.completed_events.get(failed_request.event_id, 0) + 1
-                        )
+                if remaining is not None:
+                    self.complete_save_event(failed_request)
             elif isinstance(failed_request, KVCacheStoreBatch):
                 # Complete the batch fence even after a fatal dispatch error.
                 # Request fences observe _fatal_error before allowing block reuse.
@@ -721,9 +723,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 remaining = self.finish_store_job(req_meta) if tracked_request else None
                 if tracked_request and remaining == 0:
                     self.set_finished_request(req_id)
-                if req_meta.event_id is not None:
-                    with self.completed_events_lock:
-                        self.completed_events[req_meta.event_id] = 1
+                self.complete_save_event(req_meta)
                 self.request_queue.task_done()
             return
 
@@ -747,9 +747,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             remaining = self.finish_store_job(req_meta) if tracked_request else None
             if tracked_request and remaining == 0:
                 self.set_finished_request(req_id)
-            if req_meta.event_id is not None:
-                with self.completed_events_lock:
-                    self.completed_events[req_meta.event_id] = 1
+            self.complete_save_event(req_meta)
             self.request_queue.task_done()
 
     def _store_boundary_puts(self, req_meta: ReqMeta) -> bool:
