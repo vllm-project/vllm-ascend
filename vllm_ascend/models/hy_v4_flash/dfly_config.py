@@ -10,6 +10,7 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     """Use the upstream draft policy with an embedded ModelSlim draft."""
 
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
+    kv_cache_config_builder_class = "vllm_ascend.worker.v2.spec_decode.dfly.cache_config.DFlyKVCacheConfigBuilder"
 
     @classmethod
     def adapt_draft_model_config(cls, spec):

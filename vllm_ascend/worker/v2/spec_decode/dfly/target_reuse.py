@@ -10,6 +10,7 @@ from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.models.hy_v4_flash.dfly import target_attention_layers
 
 from .attention_metadata import DFlyAttentionMetadataBuilder
+from .cache_config import prepare_scratch_storage
 
 
 class AscendDFlyTargetReuse:
@@ -29,6 +30,7 @@ class AscendDFlyTargetReuse:
             source.topk_snapshot = snapshot
         for layer, source in zip(draft.layers, self.kv_layers, strict=True):
             layer.self_attn.bind_target(source)
+        prepare_scratch_storage(config, self.kv_layers, device)
         self.builder = DFlyAttentionMetadataBuilder(draft, self.kv_layers, capacity, device)
         self.metadata = {}
         self.target_metadata = None

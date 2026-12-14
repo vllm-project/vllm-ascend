@@ -63,6 +63,7 @@ def cpu_query_inputs(monkeypatch):
                         row[topk + window : topk + window + query + 1] = anchors[request] + torch.arange(query + 1)
 
     monkeypatch.setattr(attention_metadata, "build_dfly_reuse_indices", indices)
+    monkeypatch.setattr(target_reuse, "prepare_scratch_storage", lambda *_args: None)
 
 
 def make_speculator(capacity=3):
