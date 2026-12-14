@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -66,3 +67,75 @@ def test_paged_mqa_rows_match_reference(ratio, with_lengths, split, use_slots):
         assert actual[: len(expected)] == expected
     if lengths is not None:
         assert lengths.tolist() == [min(topk, length) for length in expected_visible]
+
+
+@pytest.mark.parametrize("page_rows", [64, 128])
+def test_gather_c2_prefill_padded_pages(page_rows):
+    from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
+
+    pitch = 512
+    raw = torch.randint(0, 256, (5, page_rows * 68 + 32), dtype=torch.uint8)
+    cache = raw.npu()[:, : page_rows * 68].view(5, page_rows, 1, 68)
+    pages = [[3, 1], [3, 4], [2, -1]]
+    used = [page_rows + 2, page_rows + 1, 6]
+    metadata = SimpleNamespace(
+        block_table=torch.tensor(pages, dtype=torch.int32, device="npu"),
+        query_start_loc=torch.tensor([0, 3, 5, 7], dtype=torch.int32, device="npu"),
+        cache_seq_lens=torch.tensor(used, dtype=torch.int32, device="npu"),
+        num_reqs=3,
+    )
+    positions = torch.tensor([0, 1, 2 * page_rows + 3, 9, 2 * page_rows + 5, 2, 11], device="npu")
+    lengths = torch.empty(7, dtype=torch.int32, device="npu")
+    (keys, scales), starts, stops, visible = gather_c2_prefill(cache, positions, metadata, pitch, 4, lengths)
+    expected = [0, 1, used[0], 5, used[1], 1, 6]
+    assert starts.tolist() == [0, 0, 0, pitch, pitch, 2 * pitch, 2 * pitch]
+    assert (stops - starts).tolist() == visible.tolist() == expected
+    assert lengths.tolist() == [min(x, 4) for x in expected]
+    assert scales.stride() == (1, 3 * pitch)
+    for req, count in enumerate(used):
+        rows = slice(req * pitch, req * pitch + count)
+        blocks = raw[pages[req][: (count + page_rows - 1) // page_rows]]
+        torch.testing.assert_close(
+            keys[rows].cpu(), blocks[:, : page_rows * 64].reshape(-1, 64)[:count].view(torch.int8)
+        )
+        torch.testing.assert_close(
+            scales[rows].cpu(), blocks[:, page_rows * 64 : page_rows * 68].reshape(-1, 4)[:count].view(torch.int16)
+        )
+
+
+def test_contiguous_c2_matches_paged_across_request_and_chunk_boundaries(monkeypatch):
+    pytest.importorskip("deep_select")
+    pytest.importorskip("deep_gemm")
+    from vllm_ascend.models.deepseek_v41 import indexer
+
+    rng = torch.Generator().manual_seed(451)
+    tokens = 8193
+    raw = torch.randint(0, 256, (100, 64 * 68 + 32), generator=rng, dtype=torch.uint8)
+    raw[:, 4096:4352].random_(124, 130, generator=rng)
+    cache = raw.npu()[:, :4352].view(100, 64, 1, 68)
+    pages = torch.randperm(100, generator=rng, dtype=torch.int32).reshape(2, 50)
+    metadata = SimpleNamespace(
+        block_table=pages.npu(),
+        query_start_loc=torch.tensor([0, 4095, tokens], dtype=torch.int32, device="npu"),
+        cache_seq_lens=torch.tensor([3200, 2049], dtype=torch.int32, device="npu"),
+        num_reqs=2,
+        max_cache_seq_len=3200,
+    )
+    positions = torch.cat([torch.arange(2305, 6400), torch.arange(4098)]).npu()
+    query = torch.randint(0, 256, (tokens, 32, 64), generator=rng, dtype=torch.uint8).npu()
+    scale = torch.randint(125, 130, (tokens, 32, 4), generator=rng, dtype=torch.uint8).npu()
+    weights = torch.randn(tokens, 32, generator=rng).npu()
+    lengths = torch.empty(tokens, dtype=torch.int32, device="npu")
+    output = torch.empty((tokens, 512), dtype=torch.int32, device="npu")
+
+    def select():
+        result = indexer.select_c2_mqa(cache, query, scale, weights, positions, None, metadata, 4096, output, lengths)
+        assert result is output
+        return output.cpu().sort(1).values
+
+    with patch.object(indexer, "_paged_logits", side_effect=AssertionError("unexpected paged fallback")):
+        actual = select()
+    expected_lengths = ((positions.cpu() + 1) // 2).clamp(max=512).int()
+    torch.testing.assert_close(lengths.cpu(), expected_lengths)
+    monkeypatch.setattr(indexer, "_C2_GATHER_BYTES", 0)
+    torch.testing.assert_close(actual, select())

@@ -39,6 +39,25 @@ Query positions, slots and cache lengths can change across ACL Graph
 replays. Token and request counts, page-table geometry, compression ratio,
 page size, TopK, and the presence of `slots` and `lengths` are launch specializations.
 
+## Contiguous C2 Prefill
+
+The eager C2 path calls `gather_c2_prefill(cache, positions, metadata, pitch, topk, lengths)`
+once per index source before scoring chunks. Each 64- or 128-row page has a
+64-byte packed FP4 key per row followed by a 4-byte E8M0 scale per row in
+a separate plane. The UINT8 cache supports padding between pages. The cache
+offset and page stride must be divisible by four. Each request has a
+`pitch` rounded up to 512 rows from the maximum compressed sequence length.
+The request table covers all used pages. Only the used cache prefix is valid.
+
+The result is `((keys, scales), starts, stops, visible)`. Keys are contiguous
+INT8 storage of shape `[R * pitch, 64]`. Scales are INT16 pairs with column
+stride `R * pitch`. The three INT32 vectors have length `T`. For request
+`r`, the global range is `[r * pitch, r * pitch + visible)` with the C2
+causal bound above. DeepGEMM writes scores relative to the start, so
+DeepSelect returns request-local indices. Optional lengths are written
+in place. The kernels specialize on page geometry, table stride, TopK and
+length output presence. Request counts, tokens and pitch are runtime inputs.
+
 ## Origin and Differences
 
 The Ascend indexer launches `_paged_mqa_rows_kernel` to build row metadata
@@ -50,7 +69,7 @@ The Ascend 950 single-card test compares visible lengths, owners, defined
 page prefixes and optional TopK lengths with a host reference for both ratios.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py::test_paged_mqa_rows_match_reference
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py
 ```
 
 ## Example

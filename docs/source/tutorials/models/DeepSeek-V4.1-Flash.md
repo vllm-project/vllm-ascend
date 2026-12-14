@@ -3450,9 +3450,15 @@ With multiple pipeline stages or context parallelism enabled, the indexer uses Q
 
 For disaggregated serving, set the same backend option on the Prefill worker
 to enable MQA and DeepSelect for eager, causal, pure Prefill batches. The
-Prefill and Decode workers share the paged dense and sparse DeepGEMM APIs.
-Without a graph plan, the indexer splits large query batches to bound the
-logits workspace. Each query keeps its request's page table and its own
+C2 indexer gathers compressed keys and scales into contiguous request
+segments for long Prefill batches. This path needs at least 4,096 query
+rows, at least 512 rows per request on average, and at most 128 MiB for
+the padded keys and scales. Smaller batches or larger gathers use paged
+MQA. C1 and Decode keep their paged kernels.
+Eager Prefill scores up to 4,096 query rows per launch with a 1 GiB BF16
+logits budget. Sparse C1 consumers size their chunks by candidate width and
+can reuse a single schedule even when the dense producer splits the batch.
+Each query keeps its request's page table and its own
 causal bound. Batches containing both Prefill and Decode requests use QLI/QSLI.
 
 vLLM Ascend includes the C1 candidate-block kernels from

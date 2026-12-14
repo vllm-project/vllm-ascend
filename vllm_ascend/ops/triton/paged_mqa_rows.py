@@ -91,3 +91,109 @@ def build_mqa_rows(positions, slots, metadata, topk, lengths, ratio, page_rows, 
         page_rows,
     )
     return visible, owners, table
+
+
+@triton.jit(do_not_specialize=["pages_per_req", "num_pages"])
+def _gather_c2_kernel(
+    cache,
+    table,
+    used,
+    keys,
+    scales,
+    pages_per_req,
+    num_pages,
+    PAGE_ROWS: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+):
+    # Each physical page stores all FP4 keys, followed by all E8M0 pairs.
+    cols = tl.arange(0, PAGE_ROWS * 16)
+    rows = tl.arange(0, PAGE_ROWS)
+    for page in range(tl.program_id(0), num_pages, tl.num_programs(0)):
+        req = page // pages_per_req
+        col = page % pages_per_req
+        length = tl.load(used + req)
+        if col * PAGE_ROWS < length:
+            block = tl.load(table + req * TABLE_STRIDE + col).to(tl.int64)
+            src = cache + block * PAGE_STRIDE
+            key = tl.load(src + cols)
+            tl.store(keys + page * PAGE_ROWS * 16 + cols, key)
+            sf = tl.load(src + PAGE_ROWS * 16 + rows)
+            tl.store(scales + page * PAGE_ROWS + rows, sf)
+
+
+@triton.jit(do_not_specialize=["tokens", "requests", "pitch"])
+def _c2_bounds_kernel(
+    ends,
+    used,
+    positions,
+    starts,
+    stops,
+    visible,
+    lengths,
+    tokens,
+    requests,
+    pitch,
+    TOPK: tl.constexpr,
+    HAS_LENGTHS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for base in range(tl.program_id(0) * BLOCK, tokens, tl.num_programs(0) * BLOCK):
+        row = base + tl.arange(0, BLOCK)
+        mask = row < tokens
+        pos = tl.load(positions + row, mask, 0).to(tl.int32)
+        start = tl.full((BLOCK,), 0, tl.int32)
+        size = tl.full((BLOCK,), 0, tl.int32)
+        for req in range(requests):
+            left = tl.load(ends + req)
+            right = tl.load(ends + req + 1)
+            length = tl.load(used + req)
+            live = (row >= left) & (row < right)
+            start = tl.where(live, req * pitch, start)
+            size = tl.where(live, tl.minimum((pos + 1) // 2, length), size)
+        size = tl.maximum(0, size)
+        tl.store(starts + row, start, mask)
+        tl.store(stops + row, start + size, mask)
+        tl.store(visible + row, size, mask)
+        if HAS_LENGTHS:
+            tl.store(lengths + row, tl.minimum(size, TOPK), mask)
+
+
+def gather_c2_prefill(cache, positions, metadata, pitch, topk, lengths):
+    """Gather padded request segments and global half-open ranges for non-paged C2 MQA."""
+    rows = cache.shape[1]
+    requests = metadata.num_reqs
+    total = requests * pitch
+    keys = cache.new_empty((total, 16), dtype=torch.int32)
+    scales = cache.new_empty((total, 1), dtype=torch.int32)
+    table = metadata.block_table
+    _gather_c2_kernel[(32,)](
+        cache.view(torch.int32),
+        table,
+        metadata.cache_seq_lens,
+        keys,
+        scales,
+        pitch // rows,
+        total // rows,
+        rows,
+        cache.stride(0) // 4,
+        table.stride(0),
+    )
+    tokens = positions.numel()
+    starts, stops, visible = positions.new_empty((3, tokens), dtype=torch.int32).unbind()
+    _c2_bounds_kernel[(32,)](
+        metadata.query_start_loc,
+        metadata.cache_seq_lens,
+        positions,
+        starts,
+        stops,
+        visible,
+        lengths if lengths is not None else visible,
+        tokens,
+        requests,
+        pitch,
+        topk,
+        lengths is not None,
+        256,
+    )
+    return (keys.view(torch.int8), scales.view(torch.int16).t().contiguous().t()), starts, stops, visible

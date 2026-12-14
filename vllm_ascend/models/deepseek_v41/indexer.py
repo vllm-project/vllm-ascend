@@ -601,23 +601,78 @@ def _paged_logits(
     return (scores, visible, owners, table) if return_rows else (scores, visible)
 
 
-_MQA_LOGITS_BUDGET_BYTES = 64 * 1024 * 1024
+_MQA_DECODE_LOGITS_BYTES = 64 * 1024 * 1024
+_MQA_PREFILL_LOGITS_BYTES = 1024 * 1024 * 1024
+_MQA_PREFILL_MAX_ROWS = 4096
 _MQA_LOGITS_ALIGNMENT_BYTES = 1024
 
 
-def _mqa_chunk_size(tokens, max_context, plan):
+def _mqa_chunk_size(tokens, max_context, plan, *, prefill):
     if plan is not None:
         return tokens
     row_bytes = max_context * torch.bfloat16.itemsize
     alignment = _MQA_LOGITS_ALIGNMENT_BYTES
     row_bytes = (row_bytes + alignment - 1) // alignment * alignment
-    return max(1, min(tokens, _MQA_LOGITS_BUDGET_BYTES // row_bytes))
+    if not prefill:
+        return max(1, min(tokens, _MQA_DECODE_LOGITS_BYTES // row_bytes))
+
+    # The paged scheduler also needs per-query UB scratch, even for narrow logits.
+    # Align split starts to 32 bytes for int32 metadata. Keep the final tail intact.
+    limit = min(_MQA_PREFILL_MAX_ROWS, _MQA_PREFILL_LOGITS_BYTES // row_bytes)
+    if tokens <= limit:
+        return tokens
+    return max(1, limit // 8 * 8)
 
 
 def _slice_query_scale(scale, chunk, heads):
     if scale.dtype == torch.int16:
         return scale[chunk.start * heads : chunk.stop * heads]
     return scale[chunk]
+
+
+_C2_GATHER_BYTES = 128 * 1024 * 1024
+
+
+def _c2_prefill_pitch(tokens, metadata, max_context):
+    # Amortize the copy over long queries. Bound the padded buffer without reading device lengths.
+    if tokens < 4096 or tokens < metadata.num_reqs * 512:
+        return 0
+    width = metadata.max_cache_seq_len
+    pitch = (width + 511) // 512 * 512
+    if (
+        width <= 0
+        or width > max_context
+        or pitch * metadata.num_reqs * (INDEX_KEY_BYTES + INDEX_SCALE_BYTES) > _C2_GATHER_BYTES
+    ):
+        return 0
+    return pitch
+
+
+def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths):
+    from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    deep_gemm = load_deepgemm()
+    kv, starts, stops, visible = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
+    tokens, heads, _ = query.shape
+    chunk_size = _mqa_chunk_size(tokens, pitch, None, prefill=True)
+    for first in range(0, tokens, chunk_size):
+        chunk = slice(first, min(first + chunk_size, tokens))
+        sf = _slice_query_scale(scale, chunk, heads)
+        if sf.dtype != torch.int16:
+            sf = sf.view(torch.int16).view(-1, 2)
+        scores = deep_gemm.fp8_fp4_mqa_logits(
+            (query[chunk].view(torch.int8), sf),
+            kv,
+            weights[chunk].to(torch.bfloat16).contiguous(),
+            starts[chunk],
+            stops[chunk],
+            max_seqlen_k=pitch,
+        )
+        # DeepGEMM stores each row relative to its start. DeepSelect returns request-local indices.
+        _topk(scores, visible[chunk], output[chunk])
+        del scores
+    return output
 
 
 def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
@@ -633,7 +688,15 @@ def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_
     ):
         return None
     tokens, heads, _ = query.shape
-    chunk_size = _mqa_chunk_size(tokens, max_context, plan)
+    if slots is None and plan is None:
+        pitch = _c2_prefill_pitch(tokens, metadata, max_context)
+        if (
+            pitch >= topk
+            and views.storage_offset() % 4 == 0
+            and metadata.max_cache_seq_len <= metadata.block_table.shape[1] * views.shape[1]
+        ):
+            return _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths)
+    chunk_size = _mqa_chunk_size(tokens, max_context, plan, prefill=slots is None)
     for first in range(0, tokens, chunk_size):
         chunk = slice(first, min(first + chunk_size, tokens))
         scores, visible = _paged_logits(
@@ -753,7 +816,10 @@ def select_c1_mqa(
         if producer_key != key:
             raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
 
-    chunk_size = tokens if sparse_plan is not None else _mqa_chunk_size(tokens, max_context, plan)
+    # Sparse consumers score only candidate blocks. They can fit in one launch
+    # even when the dense producer had to split and could not retain its plan.
+    width = candidates.shape[1] * block_size if slots is None and not produce else max_context
+    chunk_size = _mqa_chunk_size(tokens, width, sparse_plan if sparse_plan is not None else plan, prefill=slots is None)
     keep_plan = chunk_size == tokens
     topk = output.shape[1]
     for first in range(0, tokens, chunk_size):

@@ -13,6 +13,28 @@ from vllm_ascend.models.deepseek_v41 import indexer
 
 
 class TestV41MQAChunks(TestCase):
+    def test_c2_prefill_gather_limits(self):
+        meta = SimpleNamespace(num_reqs=8, max_cache_seq_len=65535)
+        self.assertEqual(indexer._c2_prefill_pitch(32768, meta, 69632), 65536)
+        self.assertEqual(indexer._c2_prefill_pitch(4095, meta, 69632), 0)
+        self.assertEqual(indexer._c2_prefill_pitch(32768, meta, 1024), 0)
+        meta.num_reqs = 32
+        self.assertEqual(indexer._c2_prefill_pitch(32768, meta, 69632), 0)
+        self.assertEqual(indexer._c2_prefill_pitch(4096, meta, 69632), 0)
+
+    def test_chunk_limits(self):
+        size = indexer._mqa_chunk_size
+        self.assertEqual(size(32768, 69632, None, prefill=True), 4096)
+        self.assertEqual(size(4096, 69632, None, prefill=True), 4096)
+        self.assertEqual(size(1260, 139264, None, prefill=True), 1260)
+        self.assertEqual(size(4096, 139264, None, prefill=True), 3848)
+        self.assertEqual(size(4096, 139264, None, prefill=False), 240)
+        self.assertEqual(size(4096, 139264, Mock(), prefill=False), 4096)
+        with patch.object(indexer, "_MQA_PREFILL_LOGITS_BYTES", 16 * 1024):
+            self.assertEqual(size(17, 512, None, prefill=True), 16)
+            self.assertEqual(size(17, 513, None, prefill=True), 8)
+            self.assertEqual(size(17, 32768, None, prefill=True), 1)
+
     def test_c2_chunk_slices_use_global_rows_and_packed_query_scales(self):
         query = torch.zeros(5, 32, 64, dtype=torch.uint8)
         scale = torch.arange(160, dtype=torch.int16).repeat(2, 1).t()
@@ -43,7 +65,7 @@ class TestV41MQAChunks(TestCase):
             patch.object(indexer, "supports_paged_inputs", return_value=True),
             patch.object(indexer, "_paged_logits", side_effect=paged),
             patch.object(indexer, "_topk", side_effect=topk),
-            patch.object(indexer, "_MQA_LOGITS_BUDGET_BYTES", 2048),
+            patch.object(indexer, "_mqa_chunk_size", return_value=2),
         ):
             actual = indexer.select_c2_mqa(
                 view, query, scale, torch.ones(5, 32), positions, None, metadata, 512, output, lengths
@@ -54,16 +76,22 @@ class TestV41MQAChunks(TestCase):
         self.assertEqual(output[:, 0].tolist(), [-1, 0, 0, 0, 0])
 
     def test_c1_chunks_reuse_candidates_without_retaining_page_tables(self):
-        positions = torch.arange(5)
-        query = torch.zeros(5, 32, 64, dtype=torch.uint8)
-        scale = torch.zeros(5, 32, 4, dtype=torch.uint8)
+        self._check_c1_chunks(split_consumers=True)
+
+    def test_c1_sparse_consumers_can_reuse_one_plan_after_dense_split(self):
+        self._check_c1_chunks(split_consumers=False)
+
+    def _check_c1_chunks(self, *, split_consumers):
+        positions = torch.arange(17)
+        query = torch.zeros(17, 32, 64, dtype=torch.uint8)
+        scale = torch.zeros(17, 32, 4, dtype=torch.uint8)
         view = torch.empty(1, 64, 1, 68, dtype=torch.uint8)
         metadata = SimpleNamespace(
-            storage_block_size=64, block_table=torch.zeros(1, 1), cache_seq_lens=torch.tensor([5])
+            storage_block_size=64, block_table=torch.zeros(1, 1), cache_seq_lens=torch.tensor([17])
         )
         shared = SimpleNamespace(
-            candidates=torch.empty(5, 1, 8, dtype=torch.int32),
-            topk_indices=torch.empty(5, 8, dtype=torch.int32),
+            candidates=torch.empty(17, 1, 256 if split_consumers else 8, dtype=torch.int32),
+            topk_indices=torch.empty(17, 8, dtype=torch.int32),
             topk_lengths=None,
         )
 
@@ -94,13 +122,17 @@ class TestV41MQAChunks(TestCase):
             patch.object(indexer, "_topk"),
             patch.object(indexer, "build_mqa_rows", side_effect=build_rows) as build,
             patch.object(indexer, "_sparse_select", side_effect=sparse) as sparse_select,
-            patch(
-                "vllm_ascend.ops.tilelang.candidate_compact_lengths.candidate_compact_lengths",
-                side_effect=lambda blocks, visible, block_size: visible,
+            patch.dict(
+                "sys.modules",
+                {
+                    "vllm_ascend.ops.tilelang.candidate_compact_lengths": SimpleNamespace(
+                        candidate_compact_lengths=lambda blocks, visible, block_size: visible
+                    ),
+                },
             ),
-            patch.object(indexer, "_MQA_LOGITS_BUDGET_BYTES", 2048),
+            patch.object(indexer, "_MQA_PREFILL_LOGITS_BYTES", 32768),
         ):
-            for produce in (True, False):
+            for produce in (True, False, False):
                 indexer.select_c1_mqa(
                     (view, view),
                     "source",
@@ -109,18 +141,18 @@ class TestV41MQAChunks(TestCase):
                     8,
                     query,
                     scale,
-                    torch.ones(5, 32),
+                    torch.ones(17, 32),
                     positions,
                     None,
                     metadata,
-                    512,
+                    2048,
                     shared,
                 )
-                self.assertIsNone(shared.flashmla_c1_plan[1])
+                self.assertEqual(shared.flashmla_c1_plan[1] is None, produce or split_consumers)
         self.assertEqual(dense.call_count, 3)
-        self.assertEqual(build.call_count, 3)
-        self.assertEqual(sparse_select.call_count, 3)
-        self.assertEqual(shared.topk_indices[:, 0].tolist(), [1, 2, 3, 4, 5])
+        self.assertEqual(build.call_count, 6 if split_consumers else 1)
+        self.assertEqual(sparse_select.call_count, 6 if split_consumers else 2)
+        self.assertEqual(shared.topk_indices[:, 0].tolist(), list(range(1, 18)))
 
 
 class TestV41MQADecode(TestCase):
