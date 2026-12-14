@@ -29,9 +29,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
+        profile = get_current_hardware_profile()
+        use_torch_ops = not profile.supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        )
+        self._supports_narrow_expand = not use_torch_ops and profile.supports(HardwareCapability.LORA_NARROW_EXPAND)
+        if use_torch_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -60,9 +63,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and self.lora_config.max_loras == 1
             and not self.lora_config.fully_sharded_loras
         )
-        # The Triton / packed-matmul fast paths stay A2/A3-only. The mask is
-        # device-agnostic and also backs the matmul fallback for shapes the
-        # direct LoRA kernels reject on other SoCs (e.g. 310P with TP).
+        # The mask also supports single-slot matmul for narrow slices on 310P.
         self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
         self._single_lora_mask = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
@@ -406,6 +407,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             kwargs.get("add_inputs", True),
         )
 
+    def _can_use_narrow_expand(self, x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> bool:
+        # Expand permits width < rank, but the preceding shrink still needs H > rank.
+        rank = b.size(-1)
+        return (
+            self._supports_narrow_expand
+            and rank in (8, 16, 32, 64)
+            and x.size(-1) > rank
+            and x.dtype == a.dtype == b.dtype
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and x.stride(-1) == 1
+            and a.is_contiguous()
+            and b.is_contiguous()
+        )
+
     def _lora_linear_kernel(
         self,
         y: torch.Tensor,
@@ -624,8 +639,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
 
-        # A sequence-classification head can have fewer labels than the rank.
-        if width < r:
+        if width < r and not (y.is_contiguous() and self._can_use_narrow_expand(x, lora_a_stacked, lora_b_stacked)):
             self._add_lora_logits_matmul(y[:, :width], x, lora_a_stacked, lora_b_stacked, scale, indices)
             return
 
