@@ -33,7 +33,6 @@ from vllm.third_party.flash_linear_attention.ops.layernorm_guard import layernor
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 
-from vllm_ascend.ops.triton.mamba.lightning_attn import AscendLightningAttentionKernel
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING or not vllm_version_is("0.34.0"):
@@ -61,6 +60,8 @@ class AscendBailingMoELinearAttention(BailingMoELinearAttention):
     """
 
     def _prefill_and_mix_infer(self, q, k, v, kv_cache, state_indices_tensor, attn_metadata):
+        from vllm_ascend.ops.triton.mamba.lightning_attn import AscendLightningAttentionKernel
+
         return linear_attention_prefill_and_mix(
             q=q,
             k=k,

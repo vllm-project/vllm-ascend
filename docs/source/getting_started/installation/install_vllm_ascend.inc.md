@@ -217,3 +217,8 @@ After completing any of the three installation methods, install the kernel packa
     ```bash
     pip uninstall -y triton triton-ascend
     ```
+
+    Installing Triton does not make 310P support it. The hardware-aware
+    capability gate keeps migrated worker and operator paths on their native
+    implementations. Follow the documented 310P build and model support;
+    additional call sites are being migrated separately.

@@ -73,3 +73,75 @@ Before writing a patch, following the principle above, we should patch the least
 
 1. In V1 Engine, vLLM starts three kinds of processes: Main process, EngineCore process and Worker process. Now vLLM Ascend can only patch the code in Main process and Worker process by default. If you want to patch the code running in EngineCore process, you should patch EngineCore process entirely during setup. Find the entire code in `vllm.v1.engine.core`. Please override `EngineCoreProc` and `DPEngineCoreProc` entirely.
 2. If you are running edited vLLM code, the version of vLLM may be changed automatically. For example, if you run the edited vLLM based on v0.9.n, the version of vLLM may be changed to v0.9.nxxx. In this case, the patch for v0.9.n in vLLM Ascend would not work as expected, because vLLM Ascend can't distinguish the version of the vLLM you're using. In this case, you can set the environment variable `VLLM_VERSION` to specify the version of the vLLM you're using, and then the patch for that version (e.g., v0.9.n) should work.
+
+## Gate Triton patches before importing them
+
+Use `vllm_ascend.utils.supports_triton()` when selecting a Triton implementation.
+It combines Python package availability with the hardware profile's
+`TRITON_KERNELS` capability. Package discovery alone must not enable Triton on
+310P, even if `triton` or `triton-ascend` is installed.
+
+Keep Triton imports inside the capability branch. Apply the same rule before
+worker patch registration, custom-op registration, and kernel warmup. The worker
+bundle imports the AscendC patch and the remaining Triton host-helper shim only
+on eligible hardware. The platform hook applies the same eligibility check
+before importing the official Triton dispatcher override table; 310P retains
+its separate native sampling registration.
+
+Declare `requires_triton=True` beside the lazy target in
+`vllm_ascend.models.MODEL_REGISTRATIONS` for a model whose implementation
+requires Triton. Registration and the shared device gate read these import-free
+requirements from the same metadata; do not maintain a separate architecture list.
+The gate matches these requirements to the active registry target, so a native
+`model_class_overrides` replacement is allowed while aliases to known Triton
+targets remain gated. Model registration installs the same per-candidate check
+for registry inspection and worker class loading. Unsupported Triton-only
+candidates are skipped before their model modules can be imported. The upstream registry still selects the first candidate
+that succeeds, with its usual architecture normalization and backend fallback.
+If no candidate succeeds and the list contains Triton-only architectures, report
+an actionable error. The later platform config hook checks only
+`ModelConfig.architecture` against its active registry entry. MiniMax M3 draft
+registration requires Triton too: its parent package imports the sparse kernels
+before draft code executes.
+
+This first migration covers worker initialization, worker patch registration,
+JIT warmup, PCP cache packing, and MLA/SFA output gating. Other call sites and a
+global Triton namespace guard belong to later migration steps; these examples
+do not establish that every 310P inference path is free of Triton imports.
+
+PCP cache packing selects its kernel through `device.pcp_kv_cache`, preserving
+strided cache rows and packed bytes while zeroing padding slots. MLA/SFA output
+gating selects through `device.flash_attention_output`, with native in-place
+sigmoid/multiply and no Triton warmup on unsupported hardware. TileLang warmup
+remains independent of Triton capability.
+
+Run the corresponding unit tests in the prepared CPU environment:
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
+  tests/ut/test_utils.py \
+  tests/ut/device/test_hardware_profile.py \
+  tests/ut/device/test_triton_cold_start.py \
+  tests/ut/device/test_pcp_kv_cache_gate.py \
+  tests/ut/device/test_flash_attention_output_gate.py \
+  tests/ut/patch/worker/test_triton_gate.py \
+  tests/ut/model_executor/warmup/test_kernel_warmup_gate.py \
+  tests/ut/model_executor/warmup/test_kernel_warmup.py \
+  tests/ut/model_executor/warmup/test_ascend_tilelang_jit_warmup.py
+```
+
+For hardware validation, record the plugin and vLLM revisions, CANN, Torch,
+TorchNPU, Triton versions, model revision, device, and complete engine settings.
+For the completed migration, inspect both parent and worker processes on
+310P: `supports_triton()` must be false and no
+`vllm_ascend.ops.triton.*` implementation should be loaded.
+Compare generated token IDs and log probabilities in eager and supported graph
+modes. A text-only run of a vision model does not validate its vision path.
+
+On supported hardware, verify that the selected operator actually invokes its
+Triton implementation and compare its output with a native reference. Benchmark
+the baseline and candidate with the same dependencies, model, inputs, engine
+settings, and device. Warm up before collecting repeated operator timings,
+throughput, and request latency. Keep compilation and model-loading time separate
+from steady-state measurements; retain raw samples and report measurement noise
+before judging a performance regression.
