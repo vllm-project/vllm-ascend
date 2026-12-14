@@ -26,7 +26,7 @@ def benchmark(tmp_path, monkeypatch):
     trace = Path(target.raw_trace_dir)
     trace.mkdir(parents=True)
     (trace / "raw.bin").write_bytes(b"trace")
-    (tmp_path / "chat.py").write_text("models = [dict(\n    model='model',\n    path='path',\n)]\n")
+    (tmp_path / "chat.py").write_text("models = [dict(\n    model = 'model',\n    path='path',\n)]\n")
     (tmp_path / "perf.py").write_text(
         "datasets = [dict(\n    path='data',\n    inferencer=dict(type=GenInferencer),\n)]\n"
     )

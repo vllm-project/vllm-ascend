@@ -52,8 +52,10 @@ AISBENCH_ERROR_TAIL_CHARS = 4000
 def _set_config_paths(content: str, **values: str) -> str:
     # Emit Python string literals in one pass so neither regex escapes nor
     # other field substitutions can reinterpret the inserted paths.
-    keys = "|".join(values)
-    return re.sub(rf"\b({keys})=.*", lambda m: f"{m[1]}={values[m[1]]!r},", content)
+    if not values:
+        return content
+    keys = "|".join(map(re.escape, values))
+    return re.sub(rf"\b({keys})[ \t]*=.*", lambda m: f"{m[1]}={values[m[1]]!r},", content)
 
 
 class AisbenchCleanupError(RuntimeError):
