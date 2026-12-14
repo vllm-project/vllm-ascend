@@ -22,12 +22,12 @@ class RecordingKernel:
         return launch
 
 
-def make_layer(*, pages=11, rows=4, heads=2, dim=4, capacity=4):
+def make_layer(*, pages=11, rows=4, heads=2, dim=4, capacity=4, verify_dtype=torch.bfloat16):
     conv = torch.zeros(pages, 3 * heads * dim, capacity + 2, dtype=torch.bfloat16)
     state = torch.zeros(pages, heads, dim, dim)
     correction = torch.zeros(rows, heads, capacity, dim)
     key_gate = torch.zeros(rows, heads, capacity, 2 * dim, dtype=torch.bfloat16)
-    decay_cache, normalized_key_cache = recoverssm.allocate_kda_verify_caches(key_gate)
+    decay_cache, normalized_key_cache = recoverssm.allocate_kda_verify_caches(key_gate, dtype=verify_dtype)
     records = SimpleNamespace(
         correction=correction, key_gate=key_gate, decay_cache=decay_cache, normalized_key_cache=normalized_key_cache
     )
@@ -49,10 +49,12 @@ def device_helpers(monkeypatch):
         "triton",
         SimpleNamespace(next_power_of_2=lambda x: 1 << (x - 1).bit_length(), cdiv=lambda x, y: (x + y - 1) // y),
     )
+    monkeypatch.setattr(recoverssm, "tl", SimpleNamespace(bfloat16=object(), float32=object()))
     monkeypatch.setattr(recoverssm, "is_conv_state_dim_first", lambda: True)
     monkeypatch.setattr(recoverssm, "init_device_properties_triton", lambda: None)
     monkeypatch.setattr(recoverssm, "is_950", lambda: False)
     monkeypatch.setattr(recoverssm, "get_ub_size_bytes", lambda: 192 * 1024)
+    monkeypatch.setattr(recoverssm, "get_vectorcore_num", lambda: 8)
 
 
 def test_context_binds_request_records_and_detects_rebinding():
@@ -101,10 +103,17 @@ def test_context_rejects_mixed_layout_and_insufficient_scratch():
         recoverssm.KDARecoverSSMCommitContext.create([make_layer(), layer], spec_query_len=4, max_num_reqs=4)
     with pytest.raises(ValueError, match="record capacity"):
         recoverssm.KDARecoverSSMCommitContext.create([make_layer(rows=2)], spec_query_len=4, max_num_reqs=4)
+    with pytest.raises(ValueError, match="record buffers need contiguous"):
+        recoverssm.KDARecoverSSMCommitContext.create(
+            [make_layer(), make_layer(verify_dtype=torch.float32)], spec_query_len=4, max_num_reqs=4
+        )
 
 
-def test_verify_accepts_raw_beta_and_request_records(monkeypatch):
-    layer = make_layer()
+@pytest.mark.parametrize("is_a5", [False, True])
+@pytest.mark.parametrize("verify_dtype", [torch.bfloat16, torch.float32])
+def test_verify_accepts_raw_beta_and_request_records(monkeypatch, verify_dtype, is_a5):
+    monkeypatch.setattr(recoverssm, "is_950", lambda: is_a5)
+    layer = make_layer(verify_dtype=verify_dtype)
     records = layer.recoverssm_records
     q = torch.randn(1, 5, 2, 4, dtype=torch.bfloat16)
     beta = torch.randn(1, 5, 2, dtype=q.dtype)
@@ -133,20 +142,44 @@ def test_verify_accepts_raw_beta_and_request_records(monkeypatch):
     assert out.shape == q.shape
     assert len(kernel.calls) == 1
     assert kernel.calls[0][1][4] is beta
+    assert kernel.calls[0][2]["decay_cache_ptr"].dtype == verify_dtype
+    assert kernel.calls[0][2]["normalized_key_cache_ptr"].dtype == verify_dtype
 
 
-def test_commit_launches_for_request_records(monkeypatch):
-    context = recoverssm.KDARecoverSSMCommitContext.create([make_layer()], spec_query_len=4, max_num_reqs=4)
+@pytest.mark.parametrize("is_a5", [False, True])
+@pytest.mark.parametrize("align", [False, True])
+@pytest.mark.parametrize("verify_dtype", [torch.bfloat16, torch.float32])
+def test_commit_launches_for_request_records(monkeypatch, verify_dtype, is_a5, align):
+    monkeypatch.setattr(recoverssm, "is_950", lambda: is_a5)
+    layers = [make_layer(verify_dtype=verify_dtype)]
+    context = recoverssm.KDARecoverSSMCommitContext.create(layers, spec_query_len=4, max_num_reqs=4)
     plan, compact = Mock(), Mock()
     commit = RecordingKernel()
     monkeypatch.setattr(recoverssm, "prepare_commit_plan", plan)
     monkeypatch.setattr(recoverssm, "compact_conv_state", compact)
     monkeypatch.setattr(recoverssm, "_commit_kda_state_kernel", commit)
+    align_metadata = {}
+    if align:
+        align_metadata = {
+            "block_table": torch.tensor([[7, 8], [3, 4]], dtype=torch.int32),
+            "num_computed_tokens": torch.tensor([3, 3], dtype=torch.int32),
+            "mamba_block_size": 4,
+        }
     context.commit(
         torch.tensor([2, 1], dtype=torch.int32),
         torch.tensor([7, 3], dtype=torch.int32),
         torch.tensor([0, 3, 5], dtype=torch.int32),
+        **align_metadata,
     )
     plan.assert_called_once()
     compact.assert_called_once()
-    assert len(commit.calls) == 1
+    expected_dtype = recoverssm.tl.float32 if verify_dtype == torch.float32 else recoverssm.tl.bfloat16
+    expected_launches = [False, True] if align else [False]
+    assert [kwargs["ALIGN_MODE"] for _, _, kwargs in commit.calls] == expected_launches
+    for grid, _, kwargs in commit.calls:
+        assert kwargs["VERIFY_RECORD_DTYPE"] is expected_dtype
+        if is_a5:
+            assert grid == (8,)
+            assert kwargs["batch"] == 2
+        else:
+            assert "batch" not in kwargs

@@ -1589,10 +1589,6 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
             patch(
                 "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_pcp_group",
             ),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.get_decode_context_model_parallel_rank",
-                return_value=0,
-            ),
         ]
 
         for p in self.patches:
@@ -1620,6 +1616,48 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()  # type: ignore
+
+    def test_dcp_routes_uneven_blocks_to_the_matching_decode_rank(self):
+        module = MooncakeLayerwiseConnectorWorker.__module__
+        parallel = self.vllm_config.parallel_config
+        parallel.tensor_parallel_size = parallel.decode_context_parallel_size = 2
+        # Three blocks alternate between ranks. Only rank 0 owns the tail.
+        for rank, local_ids, remote_ids in ((0, [5, 8], [10, 20]), (1, [5], [10])):
+            with (
+                self.subTest(rank=rank),
+                patch(f"{module}.get_tensor_model_parallel_rank", return_value=rank),
+                patch(f"{module}.get_dcp_group", return_value=SimpleNamespace(world_size=2, rank_in_group=rank)),
+            ):
+                worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id)
+                meta = ReqMeta(
+                    local_block_ids=[[5, 8]],
+                    token_ids=None,
+                    remote_block_ids=[[10, 20]],
+                    remote_block_size=[[16]],
+                    remote_engine_id="decode",
+                    remote_host="localhost",
+                    remote_port=7000,
+                    remote_te_rpc_port=None,
+                    remote_layer_metadata=None,
+                    metaserver=None,
+                    remote_tp_size=2,
+                    remote_pcp_size=1,
+                    remote_dcp_size=2,
+                    prompt_len=48,
+                    local_computed_tokens=48,
+                    chunk_finish=True,
+                )
+                transfers = worker._get_kv_split_metadata(meta, 0, "req", 0)
+                self.assertEqual(
+                    transfers,
+                    {
+                        ("localhost", 7000 + rank): {
+                            "local_block_ids": local_ids,
+                            "remote_block_ids": remote_ids,
+                            "trans_count": 1,
+                        }
+                    },
+                )
 
     def test_register_kv_caches_producer(self):
         self.vllm_config.kv_transfer_config.is_kv_producer = True
