@@ -24,6 +24,7 @@ from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
     _install_device_id_narrowing,
@@ -46,12 +47,14 @@ from vllm_ascend.utils import (
 )
 
 
-def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, legacy_interleave=1, dcp_size=8):
+def _dcp_kv_transfer_config(
+    connector, *, block_size=None, interleave=None, legacy_interleave=1, dcp_size=8, role="kv_consumer"
+):
     extra_config = {}
     if connector == "MultiConnector":
         extra_config["connectors"] = [
-            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
-            {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+            {"kv_connector": "AscendStoreConnector", "kv_role": role},
         ]
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False),
@@ -65,7 +68,7 @@ def _dcp_kv_transfer_config(connector, *, block_size=None, interleave=None, lega
             _allow_auto_resolve_cp_interleave_size=interleave is None,
         ),
         kv_transfer_config=KVTransferConfig(
-            kv_connector=connector, kv_role="kv_consumer", kv_connector_extra_config=extra_config
+            kv_connector=connector, kv_role=role, kv_connector_extra_config=extra_config
         ),
     )
 
@@ -169,7 +172,7 @@ def test_dcp_kv_transfer_validates_explicit_and_legacy_interleave(
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
 def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interleave):
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
+        model_config=SimpleNamespace(hf_config=KimiK31Config()),
         cache_config=CacheConfig(block_size=block_size, cache_dtype="fp8"),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8,
@@ -179,9 +182,56 @@ def test_kimi_hybrid_pd_preserves_explicit_kernel_interleave(block_size, interle
         ),
         kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer"),
     )
-    with patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True):
-        _validate_initial_dcp_kv_interleave(config)
+    _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == interleave
+
+
+@pytest.mark.parametrize(
+    "connector,backend,interleave,error",
+    [
+        ("MooncakeConnectorV2", "memcache", 128, None),
+        ("MooncakeConnectorV2", "memcache", 64, "kernel block size"),
+        ("MooncakeConnectorV2", "memcache", 640, "divide the KV cache block size"),
+        ("MooncakeConnectorV2", "memcache", 0, "positive multiple"),
+        ("MooncakeConnectorV2", "mooncake", 128, "match the KV cache block size"),
+        ("PreemptOffloadConnector", "memcache", 128, "match the KV cache block size"),
+    ],
+)
+def test_kimi_pooled_prefill_kernel_interleave(connector, backend, interleave, error):
+    config = _dcp_kv_transfer_config("MultiConnector", block_size=1536, interleave=interleave, role="kv_producer")
+    config.model_config.hf_config = KimiK31Config()
+    config.cache_config.cache_dtype = "fp8"
+    transport, store = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    transport["kv_connector"] = connector
+    store["kv_connector_extra_config"] = {"backend": backend}
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _validate_initial_dcp_kv_interleave(config)
+    else:
+        _validate_initial_dcp_kv_interleave(config)
+        assert config.parallel_config.cp_kv_cache_interleave_size == interleave
+
+
+@pytest.mark.parametrize(
+    "hf_config,cache_dtype",
+    [pytest.param(SimpleNamespace(), "fp8", id="no-capability"), pytest.param(KimiK31Config(), "int8", id="non-fp8")],
+)
+def test_dcp_kernel_interleave_requires_model_layout(hf_config, cache_dtype):
+    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=768, interleave=128)
+    config.model_config.architecture = "KimiK31ForConditionalGeneration"
+    config.model_config.hf_config = hf_config
+    config.cache_config.cache_dtype = cache_dtype
+    with pytest.raises(ValueError, match="match the KV cache block size"):
+        _validate_initial_dcp_kv_interleave(config)
+
+
+def test_dcp_kernel_interleave_uses_declared_geometry():
+    config = _dcp_kv_transfer_config("MooncakePullConnector", block_size=768, interleave=128)
+    config.model_config.hf_config = SimpleNamespace(get_kv_transfer_kernel_block_size=Mock(return_value=256))
+    with pytest.raises(ValueError, match="kernel_block_size=256"):
+        _validate_initial_dcp_kv_interleave(config)
+    config.parallel_config.cp_kv_cache_interleave_size = 256
+    _validate_initial_dcp_kv_interleave(config)
 
 
 @pytest.mark.parametrize(
@@ -223,7 +273,7 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
 )
 def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture="KimiK31ForConditionalGeneration"),
+        model_config=SimpleNamespace(hf_config=KimiK31Config()),
         cache_config=SimpleNamespace(block_size=768, cache_dtype="fp8"),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
@@ -233,10 +283,7 @@ def test_kimi_hybrid_pd_rejects_sub_kernel_interleave(connector, interleave):
         ),
         kv_transfer_config=KVTransferConfig(kv_connector=connector, kv_role="kv_consumer"),
     )
-    with (
-        patch("vllm_ascend.platform.model_uses_sfa_sparse", return_value=True),
-        pytest.raises(ValueError, match="interleave.*kernel block size"),
-    ):
+    with pytest.raises(ValueError, match="interleave.*kernel block size"):
         _validate_initial_dcp_kv_interleave(config)
 
 
