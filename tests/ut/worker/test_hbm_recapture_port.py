@@ -184,7 +184,7 @@ def retry_worker():
 
     def prepare(_):
         events.append("prepare")
-        return True, ([object()], [])
+        return True, ([object()], []), True
 
     sentinel._agree_retry_and_release_transfers = Mock(side_effect=prepare)
     sentinel._release_kv_transfer_resources = Mock()
@@ -192,13 +192,14 @@ def retry_worker():
     return sentinel, ns, events
 
 
+@pytest.mark.parametrize("device", ["A3", "A5"])
 @pytest.mark.parametrize("mode", ["hbm", "peer_hbm", "normal", "scale_down"])
-def test_recovery_stage_order(retry_worker, mode):
+def test_recovery_stage_order(retry_worker, mode, device):
     sentinel, ns, events = retry_worker
 
     def prepare(_):
         events.append("prepare")
-        return mode == "hbm", ([object()], [])
+        return mode == "hbm", ([object()], []), device != "A3" or mode != "normal"
 
     sentinel._agree_retry_and_release_transfers.side_effect = prepare
     result = sentinel.retry(NS(instruction="scale_down" if mode == "scale_down" else "retry", request_id="round"))
@@ -208,7 +209,9 @@ def test_recovery_stage_order(retry_worker, mode):
         else WorkerRecoveryResult(reset_prefix_cache=mode == "hbm", kv_transfer_recovered=True)
     )
     assert events == (
-        ["reset", "groups"] if mode == "scale_down" else ["prepare", "reset", "groups", "transfers", "graphs"]
+        ["reset", "groups"]
+        if mode == "scale_down"
+        else ["prepare", "reset", "groups", "transfers"] + ([] if device == "A3" and mode == "normal" else ["graphs"])
     )
     if mode == "scale_down":
         sentinel._agree_retry_and_release_transfers.assert_not_called()
@@ -249,23 +252,24 @@ def test_failed_recovery_blocks_retry_and_scale_down(retry_worker, stage):
         "stop_failed",
         "unsupported_normal",
         "unsupported_kv",
-        "peer_unsupported",
+        "peer_kv",
     ],
 )
-def test_retry_classification_controls_teardown(retry_worker, decision):
+@pytest.mark.parametrize("device", ["A3", "A5"])
+def test_retry_classification_controls_teardown(retry_worker, decision, device):
     sentinel, ns, events = retry_worker
     non_kv = decision in ("non_kv", "peer_non_kv")
     local_kv = decision in ("kv", "peer_non_kv", "unsupported_kv")
-    classification = b"non_kv" if non_kv else b"kv" if local_kv else b"normal"
+    classification = b"non_kv" if non_kv else b"kv" if local_kv or decision == "peer_kv" else b"normal"
     ns.update(
         torch=NS(distributed=Mock(), npu=Mock()),
         torch_npu=NS(npu=Mock()),
         NPUPlatform=Mock(),
         timedelta=timedelta,
         json=json,
-        _agree_retry=Mock(
-            side_effect=[classification, b"unsupported" if decision == "peer_unsupported" else b"normal"]
-        ),
+        _agree_fault_classification=Mock(return_value=classification),
+        get_ascend_device_type=lambda: device,
+        AscendDeviceType=NS(A3="A3"),
         HbmUceNonKvFault=type("NonKv", (RuntimeError,), {}),
         classify_uce_after_stop=Mock(return_value=local_kv),
         validate_graph_recovery=Mock(
@@ -295,11 +299,12 @@ def test_retry_classification_controls_teardown(retry_worker, decision):
         ),
     )
     prepare = type(sentinel)._agree_retry_and_release_transfers
-    if decision in ("normal", "kv"):
-        assert prepare(sentinel, request) == (local_kv, None)
-        assert sentinel._prepare_retry_transfers.call_args.args[-1] is local_kv
-        ns["validate_graph_recovery"].assert_called_once_with(sentinel.worker, [1])
-        assert ns["_agree_retry"].call_count == 2
+    recover_graphs = device != "A3" or classification == b"kv"
+    succeeds = decision in ("normal", "kv", "peer_kv") or (decision == "unsupported_normal" and not recover_graphs)
+    if succeeds:
+        assert prepare(sentinel, request) == (local_kv, None, recover_graphs)
+        assert sentinel._prepare_retry_transfers.call_args.args[-1] is (classification == b"kv")
+        assert ns["_agree_fault_classification"].call_count == 1
     elif decision == "peer_non_kv":
         result = prepare(sentinel, request)
         assert result.error and result.reset_prefix_cache and not result.kv_transfer_recovered
@@ -307,10 +312,12 @@ def test_retry_classification_controls_teardown(retry_worker, decision):
     else:
         with pytest.raises(SystemExit if decision == "non_kv" else RuntimeError):
             prepare(sentinel, request)
-    if decision not in ("normal", "kv"):
+    if not succeeds:
         sentinel._prepare_retry_transfers.assert_not_called()
-    if non_kv or decision == "stop_failed":
+    if non_kv or decision == "stop_failed" or not recover_graphs:
         ns["validate_graph_recovery"].assert_not_called()
+    else:
+        ns["validate_graph_recovery"].assert_called_once_with(sentinel.worker, [1])
     assert sentinel.reset_device.call_count == int(non_kv)
     assert ns["classify_uce_after_stop"].call_count == int(decision != "stop_failed")
 
@@ -349,7 +356,7 @@ def test_rejected_prepare_does_not_lock_out_next_command(retry_worker, instructi
     with pytest.raises(RuntimeError, match="abort required"):
         sentinel.retry(NS(instruction="retry", request_id="first"))
     assert not sentinel._requires_restart
-    sentinel._agree_retry_and_release_transfers.side_effect = lambda _: (True, ([], []))
+    sentinel._agree_retry_and_release_transfers.side_effect = lambda _: (True, ([], []), True)
     sentinel.retry(NS(instruction=instruction, request_id="second"))
     assert not sentinel._requires_restart
 

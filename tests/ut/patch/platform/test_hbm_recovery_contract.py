@@ -42,8 +42,10 @@ def load_method(path, class_name, method):
 
 @pytest.fixture
 def agree():
-    agree = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_agree_retry")
-    agree.__globals__.update(json=json, torch=torch)
+    agree = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_agree_fault_classification")
+    wait = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_wait_recovery_decision")
+    wait.__globals__.update(torch=torch)
+    agree.__globals__.update(json=json, torch=torch, _wait_recovery_decision=wait)
     return agree
 
 
@@ -68,13 +70,20 @@ def test_workers_agree_before_restart(agree, local, peer, expected):
     assert first == second and expected in first
 
 
-@pytest.mark.parametrize("message", ["HBM retry classification timed out", "KV transfer teardown timed out"])
-def test_late_report_cannot_reverse_a_timeout(agree, message):
+@pytest.mark.parametrize("kind", ["classification", "ready"])
+def test_late_report_cannot_reverse_a_timeout(agree, kind):
+    ready = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_agree_recovery_ready")
+    ready.__globals__.update(_wait_recovery_decision=agree.__globals__["_wait_recovery_decision"])
     server = torch.distributed.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
     for rank in ("0", "1"):
         store = torch.distributed.TCPStore("127.0.0.1", server.port, is_master=False)
-        decision = agree(store, rank, ["0", "1"], "[true,true]", timedelta(milliseconds=30), message)
-        assert decision == message.encode()
+        timeout = timedelta(milliseconds=30)
+        if kind == "classification":
+            decision = agree(store, rank, ["0", "1"], "[true,true]", timeout)
+            assert decision == b"HBM retry classification timed out"
+        else:
+            decision = ready(store, rank, ["0", "1"], timeout)
+            assert decision == b"Timed out waiting for KV transfer teardown"
 
 
 @pytest.mark.parametrize("kind", ["no_uce", "kv", "gap", "mixed", "malformed", "non_pta", "empty"])
@@ -116,7 +125,9 @@ def test_retry_rebuilds_all_transports_but_only_resets_affected_dp(agree, releas
     prepare = load_method(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_prepare_retry_transfers"
     )
-    prepare.__globals__.update(json=json, torch=torch, _agree_retry=agree)
+    ready = load_method("vllm_ascend/worker/sentinel/npu_worker_sentinel.py", None, "_agree_recovery_ready")
+    ready.__globals__.update(_wait_recovery_decision=agree.__globals__["_wait_recovery_decision"])
+    prepare.__globals__.update(torch=torch, _agree_recovery_ready=ready)
     store = torch.distributed.HashStore()
     members = ["0/0", "0/1", "1/0", "1/1"]
     # Every participant rebuilds transfers; prefix reset remains DP-local.
@@ -162,77 +173,3 @@ def test_non_kv_dp_exits_only_after_all_workers_repair():
     with ThreadPoolExecutor(4) as executor:
         futures = [executor.submit(run, worker, key) for worker, key in zip(workers, members)]
         assert [future.result() for future in futures] == ["exit", "exit", "quarantined", "quarantined"]
-
-
-@pytest.mark.parametrize("fault", ["normal", "kv", "non_kv", "encoder"])
-def test_graph_support_vote_follows_classification(agree, fault):
-    prepare = load_method(
-        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_agree_retry_and_release_transfers"
-    )
-    validate = load_method("vllm_ascend/worker/sentinel/graph_recovery.py", None, "validate_graph_recovery")
-    store = torch.distributed.HashStore()
-    non_kv = type("NonKv", (RuntimeError,), {})
-
-    def classify(_, device):
-        if fault == "non_kv" and device.index == 1:
-            raise non_kv()
-        return fault in ("kv", "non_kv")
-
-    check = Mock(side_effect=validate)
-    prepare.__globals__.update(
-        json=json,
-        timedelta=timedelta,
-        _agree_retry=agree,
-        torch=NS(distributed=NS(TCPStore=lambda *args, **kwargs: store, PrefixStore=torch.distributed.PrefixStore)),
-        torch_npu=NS(npu=NS(stop_device=lambda _: 0)),
-        NPUPlatform=Mock(),
-        HbmUceNonKvFault=non_kv,
-        classify_uce_after_stop=classify,
-        validate_graph_recovery=check,
-    )
-    workers = [
-        NS(
-            worker=NS(
-                rank=rank,
-                model_runner=NS(
-                    kv_caches=[],
-                    model_state=NS(
-                        supports_mm_inputs=fault == "encoder" and rank == 0,
-                        encoder_runner=NS(has_cudagraph=lambda: True),
-                    ),
-                ),
-                parallel_config=NS(world_size=2, fault_tolerance_config=NS(engine_recovery_timeout_sec=2)),
-            ),
-            device=NS(index=rank),
-            _prepare_retry_transfers=Mock(),
-            _repair_non_kv_fault=Mock(return_value="repaired"),
-        )
-        for rank in range(2)
-    ]
-    requests = [
-        NS(
-            request_id="round",
-            params=dict(
-                recovery_round="round",
-                dp_group_rank=0,
-                dp_group_size=1,
-                dp_master_ip="127.0.0.1",
-                recovery_store_port=1234,
-                abort=True,
-                dead_dp_ranks=[1] if rank == 0 and fault != "encoder" else [],
-            ),
-        )
-        for rank in range(2)
-    ]
-    with ThreadPoolExecutor(2) as executor:
-        futures = [executor.submit(prepare, worker, request) for worker, request in zip(workers, requests)]
-        for future in futures:
-            if fault == "non_kv":
-                assert future.result() == "repaired"
-            else:
-                with pytest.raises(RuntimeError, match="encoder graphs" if fault == "encoder" else "scale-down"):
-                    future.result()
-    assert check.call_count == (0 if fault == "non_kv" else 2)
-    for worker in workers:
-        worker._prepare_retry_transfers.assert_not_called()
-        assert worker._repair_non_kv_fault.call_count == int(fault == "non_kv")

@@ -36,7 +36,8 @@ from vllm_ascend.ascend_forward_context import (
     select_moe_comm_method,
     use_cann_megamoe,
 )
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult, mooncake_recovery
@@ -62,19 +63,14 @@ if TYPE_CHECKING:
 _sentinel: "WorkerSentinel | None" = None
 
 
-def _agree_retry(
+def _agree_fault_classification(
     store: torch.distributed.Store,
     rank_key: str,
     members: list[str],
     report: str,
     timeout: timedelta,
-    timeout_message: str = "HBM retry classification timed out",
 ) -> bytes:
-    """Agree before restart so no rank rebuilds collectives while a peer rejects retry.
-
-    All DP/TP participants also need the same graph-recapture decision.
-    compare_set prevents late reports from reversing a timeout or rejection.
-    """
+    """Classify faults across workers before device restart."""
     store.set(rank_key, report)
     if store.check(members):
         reports = store.multi_get(members)
@@ -89,6 +85,19 @@ def _agree_retry(
             else:
                 result = "HBM prefix recovery requires retry with abort=True on every worker"
         return store.compare_set("decision", "", result)
+    return _wait_recovery_decision(store, timeout, "HBM retry classification timed out")
+
+
+def _agree_recovery_ready(store, rank_key, members, timeout) -> bytes:
+    """Wait for every worker to finish transfer teardown before reset."""
+    store.set(rank_key, "ready")
+    if store.check(members):
+        return store.compare_set("decision", "", "ready")
+    return _wait_recovery_decision(store, timeout, "Timed out waiting for KV transfer teardown")
+
+
+def _wait_recovery_decision(store, timeout, timeout_message) -> bytes:
+    # A late participant cannot overwrite an earlier failure or timeout.
     try:
         store.wait(["decision"], timeout)
     except torch.distributed.DistStoreError:
@@ -183,7 +192,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             preparation = self._agree_retry_and_release_transfers(ft_request)
             if isinstance(preparation, WorkerRecoveryResult):
                 return preparation
-            local_kv_uce, transfer_state = preparation
+            local_kv_uce, transfer_state, recover_graphs = preparation
         self._requires_restart = True
         self.reset_device()
         super().retry(ft_request)
@@ -192,7 +201,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             torch.npu.synchronize()
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
-            self._restore_after_retry(ft_request.request_id, transfer_state)
+            self._restore_after_retry(ft_request.request_id, transfer_state, recover_graphs)
         self._requires_restart = False
         self.fault_info = None
         self.worker_faulted = False
@@ -238,7 +247,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
 
-        decision = _agree_retry(store, rank_key, members, report, timeout)
+        decision = _agree_fault_classification(store, rank_key, members, report, timeout)
         if rank_key == "0/0":
             logger.info(
                 "[FT] HBM retry decision: request_id=%s classification=%s retry_allowed=%s",
@@ -250,24 +259,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             return self._repair_non_kv_fault(store, dp_rank, local_size, rank_key, members, timeout)
         if decision not in (b"normal", b"kv"):
             raise RuntimeError(f"HBM retry classification failed: {decision.decode()}")
-        support_store = torch.distributed.PrefixStore("graph_support/", store)
-        try:
+        recover_graphs = decision == b"kv" or get_ascend_device_type() != AscendDeviceType.A3
+        if recover_graphs:
             validate_graph_recovery(self.worker, params.get("dead_dp_ranks", ()))
-        except Exception as exc:
-            support_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
-            raise
-        support = _agree_retry(
-            support_store,
-            rank_key,
-            members,
-            "[false,false]",
-            timeout,
-            timeout_message="Timed out waiting for graph recovery support checks",
-        )
-        if support != b"normal":
-            raise RuntimeError(f"Retry graph recovery rejected: {support.decode()}")
         transfer_state = self._prepare_retry_transfers(store, rank_key, members, timeout, decision == b"kv")
-        return local_kv_uce, transfer_state
+        return local_kv_uce, transfer_state, recover_graphs
 
     def _repair_non_kv_fault(self, store, dp_rank, local_size, rank_key, members, timeout):
         """Repair devices before exiting every worker of a non-KV-faulted DP."""
@@ -298,16 +294,8 @@ class WorkerSentinel(GPUWorkerSentinel):
         except Exception as exc:
             ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
-        # Classification is complete, but a peer can still fail transport teardown.
-        decision = _agree_retry(
-            ready_store,
-            rank_key,
-            members,
-            "[false,false]",
-            timeout,
-            timeout_message="Timed out waiting for all workers to finish KV transfer teardown",
-        )
-        if decision != b"normal":
+        decision = _agree_recovery_ready(ready_store, rank_key, members, timeout)
+        if decision != b"ready":
             raise RuntimeError(f"KV transfer teardown failed: {decision.decode()}")
         return transfer_state
 
@@ -317,11 +305,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         regions = mooncake_recovery.release_kv_transfer_resources(connectors, timeout)
         return connectors, regions
 
-    def _restore_after_retry(self, request_id: str, transfer_state) -> None:
+    def _restore_after_retry(self, request_id: str, transfer_state, recover_graphs: bool) -> None:
         """Restore transfers before MC2/ACL graph recovery can issue dummy forwards."""
         mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, *transfer_state)
-        # Rebuild MC2 and recapture ACL graphs for all retries until MC2 registers a recovery callback.
-        recover_acl_graphs(self.worker, request_id)
+        if recover_graphs:
+            recover_acl_graphs(self.worker, request_id)
 
     def _clean_worker_state(self):
         """Reset device metadata and delegate remaining worker cleanup to the existing FT implementation."""
