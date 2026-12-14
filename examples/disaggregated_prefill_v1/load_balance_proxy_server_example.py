@@ -872,9 +872,25 @@ def decode_payload(req_data: dict, image_grids: list | None) -> dict:
     """Copy only rewritten messages. Keep raw media for P and recompute."""
     if not isinstance(image_grids, list) or not image_grids:
         return req_data
-    parts = [p for m in req_data.get("messages", []) if isinstance(m.get("content"), list) for p in m["content"]]
-    if any(p.get("type") not in {"text", "image_url"} for p in parts):
+    original_messages = req_data.get("messages")
+    if not isinstance(original_messages, list):
         return req_data
+    parts = []
+    for message in original_messages:
+        if not isinstance(message, dict):
+            return req_data
+        content = message.get("content")
+        if content is None or isinstance(content, str):
+            continue
+        if not isinstance(content, list):
+            return req_data
+        for part in content:
+            if not isinstance(part, dict):
+                return req_data
+            part_type = part.get("type")
+            if not isinstance(part_type, str) or part_type not in {"text", "image_url"}:
+                return req_data
+            parts.append(part)
     if sum(p["type"] == "image_url" for p in parts) != len(image_grids):
         return req_data
     if not all(
@@ -888,7 +904,7 @@ def decode_payload(req_data: dict, image_grids: list | None) -> dict:
         return req_data
     grids = iter(image_grids)
     messages = []
-    for msg in req_data["messages"]:
+    for msg in original_messages:
         if not isinstance(msg.get("content"), list):
             messages.append(msg)
             continue
