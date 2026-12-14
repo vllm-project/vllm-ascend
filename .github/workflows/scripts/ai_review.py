@@ -35,8 +35,8 @@ STATE_DATA_MARKER = "\n<!-- ai-review-state\n"
 SEVERITIES = ("MUST-FIX", "SHOULD-FIX", "NIT")
 MAX_ROUNDS = 15
 MAX_SUMMARY_CHARS = 65_000  # Leave space for the running, failed or discarded banner.
-REPLY_FOLD_CHARS = 300
-REPLY_FOLD_LINES = 4
+REPLY_FOLD_CHARS = 500
+REPLY_FOLD_LINES = 5
 SUBAGENT_POLL_INTERVAL = 5
 SUBAGENT_REPORT_INTERVAL = 30
 DIFF_OPTIONS = ("--no-color", "--no-textconv", "--find-renames")
@@ -406,9 +406,9 @@ def summary_body(pr, state):
             [
                 "",
                 "<details>",
-                f"<summary>Round History ({len(history)})</summary>",
+                "<summary>Review History</summary>",
                 "",
-                "| Round | New | Resolved | Waived | Reopened | Open |",
+                "| Event | New | Resolved | Waived | Reopened | Open |",
                 "| --- | --- | --- | --- | --- | ---: |",
             ]
         )
@@ -528,7 +528,7 @@ def waive_findings(repo, pr, comment_url, state, summary_id, targets, actor):
         review_mutation("resolveReviewThread", "thread { id }", threadId=f["thread_id"])
         f.update(status="waived", evidence=reason, waived_by=actor)
 
-    round_changes(state, before, f"After R{state['round_total']} (manual)", comment_url)
+    round_changes(state, before, f"Waived by {actor}", comment_url)
     save_summary(repo, pr, state, summary_id)
 
     # A push or label removal can happen while posting the replies.
@@ -2453,13 +2453,14 @@ def replacement_view(path, line, replacement, head_worktree, anchors):
     return preview, start >= anchors[path][line]
 
 
-def finding_body(f, rule_url, inline, *, replacement=None, preview="", suggestion_mode=False):
+def finding_body(f, rule_url, inline, *, summary_url, replacement=None, preview="", suggestion_mode=False):
     """Render an applicable suggestion only when the thread spans the exact edit."""
     location = f"{f['path']}:{f['line']}" if inline else f["path"]
     rule = f"[`{f['rule']}`]({rule_url})" if rule_url else f"`{f['rule']}`"
     body = (
         f"{FINDING_MARKER}\n{badge(f['severity'])} **{f['id']} · {f['title']}**\n\n{f['body']}\n\n"
-        f"**Suggested fix**\n\n{f['suggestion']}\n\nRule: {rule} · `{location}` at `{f['head'][:12]}`"
+        f"**Suggested fix**\n\n{f['suggestion']}\n\n"
+        f"Rule: {rule} · `{location}` at `{f['head'][:12]}` · [View summary]({summary_url})"
     )
     if preview:
         language, code = ("suggestion", replacement["code"]) if inline and suggestion_mode else ("diff", preview)
@@ -2471,7 +2472,7 @@ def finding_body(f, rule_url, inline, *, replacement=None, preview="", suggestio
     return body + state_block(f)
 
 
-def post_batch_review(pull_id, head, findings, rule_links, head_worktree, anchors, out):
+def post_batch_review(pull_id, head, findings, rule_links, head_worktree, anchors, out, *, summary_url):
     """Build the round on one pending review. Only submit after every thread is attached."""
     draft = review_mutation("addPullRequestReview", "pullRequestReview { id }", pullRequestId=pull_id, commitOID=head)
     review_id = draft["pullRequestReview"]["id"]
@@ -2491,6 +2492,7 @@ def post_batch_review(pull_id, head, findings, rule_links, head_worktree, anchor
                     f,
                     rule_url,
                     anchor["subjectType"] == "LINE",
+                    summary_url=summary_url,
                     replacement=replacement,
                     preview=preview,
                     suggestion_mode=suggestion_mode,
@@ -2505,7 +2507,9 @@ def post_batch_review(pull_id, head, findings, rule_links, head_worktree, anchor
                 ):
                     raise
                 anchor = {"subjectType": "FILE"}
-                body = finding_body(f, rule_url, False, replacement=replacement, preview=preview)
+                body = finding_body(
+                    f, rule_url, False, summary_url=summary_url, replacement=replacement, preview=preview
+                )
                 thread = review_mutation("addPullRequestReviewThread", fields, **values, **anchor, body=body)["thread"]
             root = thread["comments"]["nodes"][0]
             f.update(
@@ -2611,6 +2615,7 @@ def publish_round(repo, pull, state, summary_id, comment_url, result, manifest, 
                 manifest["repository"].get("head_worktree", ""),
                 anchors,
                 out,
+                summary_url=f"{project_url()}/pull/{pr}#issuecomment-{summary_id}",
             )
         except Exception:
             if created_placeholder:

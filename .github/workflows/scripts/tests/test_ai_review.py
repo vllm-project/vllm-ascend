@@ -483,7 +483,10 @@ def test_summary_board_render_and_state_roundtrip(env_gh):
     for finding in findings:
         finding.update(body="Original text -->", suggestion="Fix it", head=HEAD_SHA)
         root = fake.add_pull_comment(
-            ai.finding_body(finding, None, finding["line"] is not None), login="ai-bot", user_id=BOT_ID, user_type="Bot"
+            ai.finding_body(finding, None, finding["line"] is not None, summary_url="https://summary"),
+            login="ai-bot",
+            user_id=BOT_ID,
+            user_type="Bot",
         )
         finding.update(comment_id=root["id"], thread_id=f"T{root['id']}", url=root["html_url"])
 
@@ -525,6 +528,8 @@ def test_summary_board_render_and_state_roundtrip(env_gh):
     assert "## 🤖 AI review · Changes needed" in body
     assert "| ID | Severity | Title | Location |" in body
     assert r"Bad <tag> \| check" in body
+    assert "<summary>Review History</summary>" in body
+    assert "| Event | New | Resolved | Waived | Reopened | Open |" in body
     assert "[R1](https://c1)" in body
     assert "Should not appear on board" not in body.partition(ai.STATE_DATA_MARKER)[0]
     assert "Original text" not in body
@@ -555,7 +560,9 @@ def test_large_summary_retains_blockers_and_full_state(env_gh):
             "head": HEAD_SHA,
             "status": "open" if i == 159 else "resolved",
         }
-        root = fake.add_pull_comment(ai.finding_body(f, None, False), login="ai-bot", user_id=BOT_ID)
+        root = fake.add_pull_comment(
+            ai.finding_body(f, None, False, summary_url="https://summary"), login="ai-bot", user_id=BOT_ID
+        )
         f.update(comment_id=root["id"], thread_id=f"T{root['id']}", url=root["html_url"])
         findings.append(f)
 
@@ -719,7 +726,9 @@ def test_authorize_waive_same_head_and_cross_commit(env_gh):
     waive_all = fake.command_event(f"/ai-review-waive all {reason.strip()}", actor="maintainer")
     assert ai.authorize("repos/org/repo", waive_all, ws) is None
     assert fake.resolved_threads == ["T1", "T2"]
-    _, waived, threads = ai.load_state("repos/org/repo", 42, BOT_ID)
+    sid, waived, threads = ai.load_state("repos/org/repo", 42, BOT_ID)
+    assert f"[Waived by maintainer]({waive_all['comment']['html_url']})" in fake.issue_comments[sid]["body"]
+    assert all("[View summary]" not in c["body"] for c in threads if c["in_reply_to_id"])
     assert [f["evidence"] for f in waived["findings"]] == ["intentional design", reason.strip()]
     assert all(len(c["body"].encode("utf-16-le")) // 2 < 65536 for c in threads)
     assert ai.AI_REVIEW_PASSED_LABEL in fake.label_names
@@ -1396,6 +1405,7 @@ def test_finding_body_and_replacement_view(tmp_path, env_gh):
         f,
         "https://rule",
         True,
+        summary_url="https://summary",
         replacement={"start_line": 2, "code": "new_code"},
         preview=preview,
         suggestion_mode=True,
@@ -1405,11 +1415,10 @@ def test_finding_body_and_replacement_view(tmp_path, env_gh):
     assert "```suggestion\nnew_code\n```" in body
 
     # Cross-hunk start_line falls back to diff fence and adapts backtick length.
-    preview2, suggest2 = ai.replacement_view("a.py", 2, {"start_line": 1, "code": "```\ncode\n```"}, wt, anchors)
+    replacement = {"start_line": 1, "code": "```\ncode\n```"}
+    preview2, suggest2 = ai.replacement_view("a.py", 2, replacement, wt, anchors)
     assert suggest2 is False
-    body2 = ai.finding_body(
-        f, None, True, replacement={"start_line": 1, "code": "```\ncode\n```"}, preview=preview2, suggestion_mode=False
-    )
+    body2 = ai.finding_body(f, None, True, summary_url="https://summary", replacement=replacement, preview=preview2)
     assert "````diff\n" in body2
 
 
@@ -1435,22 +1444,24 @@ def test_post_batch_review_fallback_and_rollback(tmp_path, env_gh):
         "suggestion": "Fix.",
         "head": HEAD_SHA,
     }
-    ai.post_batch_review("PR_42", HEAD_SHA, [(f, {"start_line": 2, "code": "y = 3"})], {}, wt, anchors, out)
+    replacement = {"start_line": 2, "code": "y = 3"}
+    ai.post_batch_review("PR_42", HEAD_SHA, [(f, replacement)], {}, wt, anchors, out, summary_url="https://summary")
     assert f["anchor_kind"] == "file"
     assert len(fake.submitted_reviews) == 1
     assert "```diff\n" in fake.pull_comments[f["comment_id"]]["body"]
+    assert "[View summary](https://summary)" in fake.pull_comments[f["comment_id"]]["body"]
 
     # Unrecoverable FILE failure deletes pending draft review.
     fake.fail_file_paths.add("a.py")
     with pytest.raises(subprocess.CalledProcessError):
-        ai.post_batch_review("PR_42", HEAD_SHA, [(dict(f), None)], {}, wt, anchors, out)
+        ai.post_batch_review("PR_42", HEAD_SHA, [(dict(f), None)], {}, wt, anchors, out, summary_url="https://summary")
     assert len(fake.deleted_reviews) == 1
 
     # A lost response must not create a second thread with a FILE anchor.
     fake.fail_inline_paths["a.py"] = "HTTP 502"
     fake.fail_file_paths.clear()
     with pytest.raises(subprocess.CalledProcessError):
-        ai.post_batch_review("PR_42", HEAD_SHA, [(dict(f), None)], {}, wt, anchors, out)
+        ai.post_batch_review("PR_42", HEAD_SHA, [(dict(f), None)], {}, wt, anchors, out, summary_url="https://summary")
     assert len(fake.deleted_reviews) == 2
     assert len(fake.submitted_reviews) == 1
 
@@ -1528,6 +1539,7 @@ def test_publish_round_updates_replies_and_resolution(tmp_path, env_gh):
     assert f2_reply.startswith(f"**R2** · `{HEAD_SHA[:12]}` · Severity updated · SHOULD-FIX → NIT\n\n<details>\n")
     assert "<summary>Details</summary>" in f2_reply
     assert "Downgraded after checking callers." in f2_reply
+    assert "[View summary]" not in f1_reply and "[View summary]" not in f2_reply
 
     # Even when a direct reply replaces the visible evidence, follow-up reviews still get the exact evidence.
     _, loaded, threads = ai.load_state("repos/org/repo", 42, BOT_ID)
@@ -1571,7 +1583,17 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
         "run_reporter",
         lambda m, p, n, i, o: {
             "summary": "- Checked `a.py`, no blocking issues.",
-            "findings": [],
+            "findings": [
+                {
+                    "path": "a.py",
+                    "line": 1,
+                    "severity": "NIT",
+                    "rule": "general",
+                    "title": "Unclear name",
+                    "body": "The name is ambiguous.",
+                    "suggestion": "Rename x.",
+                }
+            ],
             "updates": [],
             "responses": [],
         },
@@ -1619,8 +1641,11 @@ def test_review_end_to_end_restart_and_quota_limit(tmp_path, monkeypatch, env_gh
         ws,
         tmp_path / "run-restart",
     )
-    _, restarted, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
+    new_sid, restarted, _ = ai.load_state("repos/org/repo", 42, BOT_ID)
     assert restarted["round_total"] == 1 and restarted["budget_used"] == 1
+    root = fake.pull_comments[restarted["findings"][0]["comment_id"]]["body"]
+    rule_line = next(line for line in root.splitlines() if line.startswith("Rule:"))
+    assert rule_line.endswith(f" · [View summary]({fake.issue_comments[new_sid]['html_url']})")
 
 
 @pytest.mark.parametrize("drift", ["head", "base", "unlabeled", "closed"])
