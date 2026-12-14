@@ -1,0 +1,8 @@
+pr: 26025
+entries:
+  - category: config
+    text: >-
+      DeepSeek V4.1 on A5 can use shared host memory for MXFP8 Engram codes
+      with `engram_cpu_offload_backend` set to `deep_ep` in `--additional-config`.
+      This requires a DeepEP-Ascend build with CPU storage support.
+      The default remains `native`.
