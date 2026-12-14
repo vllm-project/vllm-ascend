@@ -1,0 +1,4 @@
+pr: 25957
+entries:
+  - category: performance
+    text: A3 sliding-window MLA reduces value projection overhead for BF16 decode steps with eight tokens and six local heads.
