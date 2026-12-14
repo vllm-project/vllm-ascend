@@ -650,6 +650,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         assert seq_len == meta.decode_seq_lens[request]
         updated_requests.append(request)
 
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)

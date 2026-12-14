@@ -211,7 +211,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
             and not full_graph
             and layer.indexer is not None
             and q_c is not None
-            and hidden.device.type == "npu"
             and num_tokens >= 2048
             and any((length - 1) // layer.indexer.ratio > layer.indexer.budget for length in meta.seq_lens)
         ):
@@ -281,7 +280,6 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                     and (layer.indexer.num_heads, layer.indexer.ratio, layer.indexer.budget) == (16, 4, 511)
                 )
             )
-            and cache.device.type == "npu"
             and layer.decode_index_pages is None
         ):
             shape = (cache.shape[0] // block_size, block_size // layer.indexer.ratio, 1)
@@ -452,7 +450,6 @@ def _window_suffix_start(layer, query, cache, block_table, start, stop, seq_len,
         and is_prefill
         and layer.indexer is None
         and layer.window == 512
-        and query.device.type == "npu"
         and query.dtype == torch.bfloat16
         and query.is_contiguous()
         and cache.dtype == torch.uint8
@@ -606,12 +603,7 @@ def _attend_eager(
             continue
         num_queries = stop - start
         verify = num_queries > 1 and bool(meta.precise_decode_reqs and meta.precise_decode_reqs[i])
-        batch_verify = (
-            layer.batch_verify_attention
-            and verify
-            and num_queries <= BATCH_VERIFY_MAX_QUERIES
-            and query.device.type == "npu"
-        )
+        batch_verify = layer.batch_verify_attention and verify and num_queries <= BATCH_VERIFY_MAX_QUERIES
         is_prefill = not verify and bool(meta.prefill_reqs and meta.prefill_reqs[i])
         block_table = meta.block_table[i]
         may_score_groups = index_query is not None and _needs_index_scores(layer, seq_len)
@@ -624,7 +616,6 @@ def _attend_eager(
                 if (
                     is_prefill
                     and layer.use_cann_prefill
-                    and cache.device.type == "npu"
                     and cache.dtype == torch.uint8
                     and cache.is_contiguous()
                     and block_table.dtype in (torch.int32, torch.int64)
@@ -645,7 +636,6 @@ def _attend_eager(
             reuse_window
             and loop_stop - start > QUERY_CHUNK
             and snapshot is None
-            and query.device.type == "npu"
             and query.dtype == torch.bfloat16
             and query.is_contiguous()
             and cache.dtype == torch.uint8
@@ -654,7 +644,6 @@ def _attend_eager(
         fuse_sparse_prefill = (
             is_prefill
             and may_score_groups
-            and query.device.type == "npu"
             and layer.fuse_c8_qk
             and query.dtype == torch.bfloat16
             and query.is_contiguous()
@@ -759,9 +748,7 @@ def _attend_eager(
             )
             processed_until = loop_stop
         chunk = 1 if verify else QUERY_CHUNK
-        early_fusion = (
-            layer.use_eager_prefill_fusions and is_prefill and snapshot is None and query.device.type == "npu"
-        )
+        early_fusion = layer.use_eager_prefill_fusions and is_prefill and snapshot is None
         sparse_prefill = None
         if use_cann_sparse:
             prefill_cls = getattr(layer, "prefill_attention_cls", _SparsePrefillAttention)
@@ -1074,7 +1061,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
     geometry = {}
-    if layer.use_pd_decode and query.device.type == "npu":
+    if layer.use_pd_decode:
         # Cache only read-only tensors within this forward and stream.
         context = get_forward_context()
         stream = torch.npu.current_stream(query.device).npu_stream
@@ -1120,7 +1107,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and window == 512
         and layer.local_heads == 64
         and query.dtype == torch.bfloat16
-        and query.device.type == "npu"
     ):
         if getattr(layer, "decode_data_fusions", False):
             from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import window_c8_selection
@@ -1147,7 +1133,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         shared_positions is not None
         and layer.use_pd_decode
         and layer.use_fp8_cache
-        and query.device.type == "npu"
         and layer.local_heads == 64
         and query.shape[-1] == 576
     ):
@@ -1221,7 +1206,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 )
                 == PAGED_POOL_DECODE_SHAPE
             )
-            and cache.device.type == "npu"
             and meta.block_table.stride(-1) == 1
             and index_query.is_contiguous()
             and index_weight.is_contiguous()
@@ -1435,7 +1419,6 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and layer.use_fp8_cache
             and layer.indexer is not None
             and query.dtype == torch.bfloat16
-            and query.device.type == "npu"
             and layer.local_heads == 32
             and num_queries == BATCH_VERIFY_MAX_QUERIES
             and selected.shape[-1] == 2048
