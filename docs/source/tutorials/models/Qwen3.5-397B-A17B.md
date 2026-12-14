@@ -1426,10 +1426,6 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
 
 ### 5.9 Pooled Prefill-Decode Disaggregation (A3)
 
-!!! warning "Validation only"
-
-    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.5-397B-A17B on A2/A3. Use the following example only to validate the A3 configuration.
-
 This example adds a shared MemCache DRAM pool to the single-host A3 deployment in [Section 5.4](#54-prefill-decode-disaggregation-a3). Both service groups run on one 16-NPU host. Use the same W4A8 checkpoint revision and tokenizer for both groups.
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
