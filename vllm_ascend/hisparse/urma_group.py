@@ -10,6 +10,7 @@ from typing import Any
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.hisparse.cache_ops import _cache_layout
@@ -32,13 +33,45 @@ def is_urma_prefetch_available() -> bool:
     return True
 
 
+def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
+    """Profile only groups that can use rank-local URMA during FULL decode."""
+    from .host_pool import uses_memfabric_pd
+
+    mode = vllm_config.compilation_config.cudagraph_mode
+    if (
+        vllm_config.model_config.enforce_eager
+        or mode is None
+        or not mode.has_full_cudagraphs()
+        or uses_memfabric_pd(vllm_config.kv_transfer_config)
+        or not is_urma_prefetch_available()
+    ):
+        return
+
+    from .urma_prefetch import profile_descriptor_bank
+
+    for leader in leaders:
+        runtime = leader.runtime
+        group = runtime.index_group
+        if (
+            len(group.followers) != 3
+            or len(leader.index_group_caches) != 4
+            or any(member.draft_layer for member in leader.index_group_caches)
+            or any(
+                layer.kv_dtype != torch.float8_e4m3fn or layer.row_width != 656 for layer in (runtime, *group.followers)
+            )
+            or group.shared_topk.swap_host_physical_rows.numel() >= 2**31
+        ):
+            continue
+        profile_descriptor_bank(group, manager)
+
+
 def bind_urma_group(runtime, ops) -> None:
     """Bind one URMA prefetch context to the leader and followers sharing its local arena."""
     if not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_URMA_PREFETCH):
         return
     group = runtime.index_group
     pool = ops.host_mapping._urma_pool
-    if pool is None:
+    if pool is None or getattr(group, "_ascend_urma_bank", None) is None:
         return
     try:
         row_bytes, _, _, _ = _cache_layout(runtime.host_cache, runtime.hot.cache)
@@ -53,7 +86,14 @@ def bind_urma_group(runtime, ops) -> None:
     if runtime is group.leader:
         from .urma_prefetch import prepare_prefetch
 
-        ops.urma_prefetch_workspace = prepare_prefetch(runtime)
+        try:
+            workspace = prepare_prefetch(runtime)
+        except (RuntimeError, MemoryError, OSError, ValueError) as exc:
+            logger.warning_once("HiSparse URMA workspace unavailable (%s), using AIV gather.", str(exc))
+            return
+        if workspace is None:
+            return
+        ops.urma_prefetch_workspace = workspace
         ops.urma_group = UrmaGroup()
     else:
         leader_ops = group.leader.cache_ops
@@ -171,7 +211,10 @@ class UrmaGroup:
         capture = self._capture.get()
         if capture is None:
             return False
-        if capture.next_follower >= len(capture.followers) or ops is not capture.followers[capture.next_follower].cache_ops:
+        if (
+            capture.next_follower >= len(capture.followers)
+            or ops is not capture.followers[capture.next_follower].cache_ops
+        ):
             return False
         if capture.next_follower == 0:
             capture.ticket = prefetch_followers(

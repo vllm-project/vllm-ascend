@@ -849,7 +849,9 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
 
-            prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
+            prepare_hisparse_workspaces(
+                self.vllm_config.compilation_config.static_forward_context, vllm_config=self.vllm_config
+            )
 
         randomize_inputs = self.randomize_dummy_inputs
 

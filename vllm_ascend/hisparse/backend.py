@@ -16,6 +16,7 @@ from vllm.v1.hisparse.backend import HiSparseBackend
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -57,7 +58,7 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config: VllmConfig | None = None) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -66,12 +67,17 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    leaders = []
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
             continue
         runtime = cache.runtime
         group = runtime.index_group
+        if runtime is group.leader:
+            # Re-profiling may disable FULL graphs or switch the workspace manager.
+            group._ascend_urma_bank = None
+            leaders.append(cache)
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:
             # Identity, not shape, separates groups. The manager key does not
@@ -83,6 +89,12 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
             group._ascend_profiled_resolver = workspace
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
+
+    # Reserve optional banks only after all mandatory per-group storage is in place.
+    if leaders and vllm_config is not None:
+        from vllm_ascend.hisparse.urma_group import prepare_urma_descriptor_banks
+
+        prepare_urma_descriptor_banks(leaders, vllm_config, current_workspace_manager())
 
 
 class AscendHiSparseBackend(HiSparseBackend):

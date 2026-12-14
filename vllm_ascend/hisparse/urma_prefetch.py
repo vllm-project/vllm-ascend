@@ -5,13 +5,15 @@
 import ctypes as C
 import mmap
 import weakref
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.hisparse import urma_sync
-from vllm_ascend.hisparse.urma_copy import UrmaPrefetchResources, capture_device
+from vllm_ascend.hisparse.urma_copy import UrmaPrefetchResources, allocate_descriptor_bank, capture_device
 
 _urma_resources = weakref.WeakSet()
 
@@ -48,41 +50,81 @@ def _device_builder():
 MAX_URMA_ROWS = 1024
 
 
+@dataclass(frozen=True)
+class _ProfiledBank:
+    producer_ptr: int
+    capacity: int
+    tensor: torch.Tensor
+
+
+def profile_descriptor_bank(group, manager) -> None:
+    """Cache allocation failures too, so another group with the same key cannot retry."""
+    plan = group.shared_topk.swap_host_physical_rows
+    rows, topk = plan.shape
+    capacity = min(rows, MAX_URMA_ROWS) * topk
+    stream = group.copy_stream
+    try:
+        producer_ptr = urma_sync._pointer(stream)
+    except (RuntimeError, OSError) as exc:
+        logger.warning_once("HiSparse URMA producer unavailable (%s), using AIV gather.", str(exc))
+        group._ascend_urma_bank = None
+        return
+
+    def allocate() -> _ProfiledBank | None:
+        try:
+            with stream:
+                bank = allocate_descriptor_bank(plan.device, capacity)
+        except (RuntimeError, MemoryError, OSError) as exc:
+            logger.warning_once("HiSparse URMA descriptor allocation failed (%s), using AIV gather.", str(exc))
+            return None
+        return _ProfiledBank(producer_ptr, capacity, bank)
+
+    # Group identity would allocate the same 120 MiB bank once per group.
+    # capture_device_waits serializes reuse on this producer via bank_release.
+    key = ("ascend_hisparse_urma_bank", plan.device, producer_ptr, capacity)
+    group._ascend_urma_bank = manager.get_persistent_resource(key, allocate)
+
+
 class UrmaPrefetchWorkspace:
     """Keep device descriptor packets alive for one HiSparse index group."""
 
-    def __init__(self, pool, rows, topk, copy_stream):
+    def __init__(self, pool, topk, bank: _ProfiledBank):
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("Allocate the URMA workspace before graph capture")
         if pool.device != torch.device("npu", torch.npu.current_device()):
             raise ValueError("URMA requires the local pool's active NPU context")
-        if rows > MAX_URMA_ROWS:
-            raise ValueError(f"The HiSparse SIMT descriptor backend supports at most {MAX_URMA_ROWS} decode rows")
         self.pool = pool
         self.topk = topk
-        self.capacity = rows * topk
+        self.capacity = bank.capacity
+        self.descriptor_bank = bank.tensor
+        self.descriptor_producer_ptr = bank.producer_ptr
+        _device_builder()
         if pool.urma_resources is None:
             pool.urma_resources = UrmaPrefetchResources(pool.device)
             _urma_resources.add(pool.urma_resources)
         self.urma_resources = pool.urma_resources
-        _device_builder()
-        with copy_stream:
-            producer = torch.npu.current_stream()
-            self.descriptor_bank = self.urma_resources.device_bank(producer, self.capacity)
-            self.descriptor_producer_ptr = urma_sync._pointer(producer)
 
 
-def prepare_prefetch(runtime):
-    mapping = runtime.registered_host_pool._hisparse_registration
+def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace | None:
+    """Only consume profiled storage. Never grow the KV budget at bind or rebind."""
     group = runtime.index_group
+    bank = getattr(group, "_ascend_urma_bank", None)
+    if bank is None:
+        return None
     rows, topk = group.shared_topk.swap_host_physical_rows.shape
-    return UrmaPrefetchWorkspace(mapping._urma_pool, min(rows, MAX_URMA_ROWS), topk, group.copy_stream)
+    pool = runtime.registered_host_pool._hisparse_registration._urma_pool
+    if (
+        pool is None
+        or pool.device != bank.tensor.device
+        or bank.producer_ptr != urma_sync._pointer(group.copy_stream)
+        or bank.capacity != min(rows, MAX_URMA_ROWS) * topk
+    ):
+        return None
+    return UrmaPrefetchWorkspace(pool, topk, bank)
 
 
 def shutdown():
-    """Drain graph work before closing device descriptor banks."""
-    for device in {res.device for res in _urma_resources}:
-        torch.npu.synchronize(device)
+    """Drain graph work before KV transfer releases the Host pools."""
     for res in list(_urma_resources):
         res.close()
     _urma_resources.clear()
