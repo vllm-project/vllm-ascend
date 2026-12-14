@@ -1,0 +1,8 @@
+pr: 25996
+entries:
+  - category: bugfix
+    text: >-
+      Native LoRA calls on Ascend A5 no longer fail because BGMV or SGMV operators
+      are missing. On A2, A3 and A5, native LoRA projections now handle narrow
+      or unaligned output slices and split inputs that previously caused errors
+      or incorrect updates.
