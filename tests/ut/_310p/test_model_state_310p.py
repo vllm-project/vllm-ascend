@@ -426,3 +426,41 @@ def test_long_qsa_refreshes_only_current_capture_size():
     state._refresh_capture_seq_lens(torch.arange(8, dtype=torch.int32))
     assert other.tolist() == list(range(8))
     assert shared.tolist() == list(range(4)) + [-1] * 29
+
+
+def test_deferred_ple_waits_before_publishing_reordered_history():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(cpu=torch.full((4, 8), -1, dtype=torch.int32)),
+        last_sampled_tokens_cpu=torch.zeros(4, 1, dtype=torch.int64),
+    )
+    host = torch.zeros((2, 1), dtype=torch.int32)
+    event = Mock()
+    event.synchronize.side_effect = lambda: host.copy_(torch.tensor([[101], [202]]))
+    state._pending_host_sample = (event, host, np.array([3, 1]), np.array([4, 6]), ("a", "b"))
+    state.prefetch_decode_ple(None, states)
+    event.synchronize.assert_not_called()
+    state._flush_host_sample(states)
+    event.synchronize.assert_called_once()
+    assert state._pending_host_sample is None
+    assert states.last_sampled_tokens_cpu[:, 0].tolist() == [0, 202, 0, 101]
+    assert states.all_token_ids.cpu[3, 4] == 101
+    assert states.all_token_ids.cpu[1, 6] == 202
+    assert (states.all_token_ids.cpu != -1).sum() == 2
+
+
+def test_decode_ple_hash_batch_matches_reference():
+    from vllm_ascend._310p.models.qwen4_exp.ple import ple_ngram_ids
+
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.ngram_context = torch.empty(1)
+    layer = Mock(eos_token_id=9, heads_per_ngram=2)
+    layer.ngram_embedding._cpu_checkpoint.lookup_cpu.side_effect = lambda ids, *_: ids
+    state._graph_ple_layers = [layer]
+    constants = (torch.tensor([2**61 + 1, 17, 13]), torch.tensor([7, 11, 17, 23]), torch.tensor([0, 7, 18, 35]))
+    state._ple_hash_constants_cpu = {layer: constants}
+    for n in (1, 4, 32, 33):
+        tokens = torch.arange(42, 42 + n)
+        history = torch.arange(2 * n).reshape(n, 2) % 10
+        expected = ple_ngram_ids(tokens, torch.arange(n + 1), history, *constants, 9, 2, return_cpu=True)
+        assert torch.equal(state._lookup_decode_ple(tokens, history)[0], expected)

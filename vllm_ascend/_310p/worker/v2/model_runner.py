@@ -792,6 +792,18 @@ class NPUModelRunner310V2(NPUModelRunner):
         return batch
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        state = getattr(self, "model_state", None)
+        pending = getattr(state, "_pending_host_sample", None)
+        if isinstance(pending, tuple):
+            scheduled = scheduler_output.num_scheduled_tokens
+            if (
+                scheduler_output.finished_req_ids
+                or scheduler_output.scheduled_new_reqs
+                or scheduler_output.preempted_req_ids
+                or set(scheduled) != set(pending[-1])
+                or any(v != 1 for v in scheduled.values())
+            ):
+                state._flush_host_sample(self.req_states)
         super().finish_requests(scheduler_output)
         if scheduler_output.finished_req_ids:
             # ACLGraph may still
@@ -1503,6 +1515,36 @@ class NPUModelRunner310V2(NPUModelRunner):
             # PLE and MTP consume accepted host tokens even on steps that
             # do not carry drafts or use history-dependent sampling.
             if (
+                getattr(getattr(self, "model_state", None), "_requires_exact_qsa_graph", False) is True
+                and self.speculator is None
+                and self.pp_handler is None
+                and self.pcp_manager is None
+                and getattr(self.model_state, "_native_decode_cache", None) is not None
+                and getattr(self.model_state, "_graph_ple_layers", ())
+                and self.rejection_sampler is None
+                and grammar_output is None
+                and self.vllm_config.scheduler_config.async_scheduling
+                and not self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)
+                and input_batch.num_reqs == input_batch.num_tokens == input_batch.num_tokens_after_padding
+                and 0 < input_batch.num_reqs <= 32
+                and not input_batch.is_prefilling_np.any()
+                and can_sample_np.all()
+                and sampler_output.sampled_token_ids.shape == (input_batch.num_reqs, 1)
+            ):
+                state = self.model_state
+                assert getattr(state, "_pending_host_sample", None) is None
+                ids = sampler_output.sampled_token_ids.detach()
+                host = torch.empty_like(ids, device="cpu", pin_memory=True)
+                host.copy_(ids, non_blocking=True)
+                ready = torch.npu.Event()
+                ready.record()
+                slots = input_batch.idx_mapping_np[: input_batch.num_reqs].copy()
+                ends = self.req_states.total_len.np[slots].copy()
+                # Publish lengths immediately. The next decode gathers IDs on device.
+                state._pending_host_sample = (ready, host, slots, ends, tuple(input_batch.req_ids))
+                for slot in slots:
+                    self.req_states.total_len.stage_write_elem(int(slot), int(self.req_states.total_len.np[slot]) + 1)
+            elif (
                 self.speculator is not None
                 or getattr(self.model_state, "uses_ngram_embedding", False) is True
                 or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)

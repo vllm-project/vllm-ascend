@@ -391,8 +391,19 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             self._native_decode_cache = (replay_key, seq, metadata)
         return metadata
 
+    def _flush_host_sample(self, states):
+        pending = self._pending_host_sample
+        ready, host, slots, ends, _ = pending
+        ready.synchronize()
+        values = host.numpy()[:, 0]
+        states.all_token_ids.cpu.numpy()[slots, ends] = values
+        states.last_sampled_tokens_cpu.numpy()[slots, 0] = values
+        self._pending_host_sample = None
+
     def prefetch_decode_ple(self, batch, states):
         """Overlap CPU-only lookup with metadata on an exact, non-speculative decode."""
+        if getattr(self, "_pending_host_sample", None) is not None:
+            return
         layers = getattr(self, "_graph_ple_layers", ())
         if (
             not layers
@@ -425,17 +436,37 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         from .ple import ple_ngram_ids
 
         rows = []
-        starts = torch.arange(len(tokens) + 1, device="cpu")
+        # Preserve the original tensor hash and staging for multi-tile replay.
+        single_tile = len(tokens) <= 32
+        if single_tile:
+            token_list = tokens.tolist()
+            history_list = history.tolist()
+            if not hasattr(self, "_native_constants"):
+                self._native_constants = {}
+        else:
+            starts = torch.arange(len(tokens) + 1, device="cpu")
         for layer in self._graph_ple_layers:
-            ids = ple_ngram_ids(
-                tokens,
-                starts,
-                history,
-                *self._ple_hash_constants_cpu[layer],
-                layer.eos_token_id,
-                layer.heads_per_ngram,
-                return_cpu=True,
-            )
+            if single_tile:
+                if layer not in self._native_constants:
+                    self._native_constants[layer] = tuple(x.tolist() for x in self._ple_hash_constants_cpu[layer])
+                ids = torch.cat(
+                    [
+                        _native_single_ids(
+                            t, h, self._native_constants[layer], layer.eos_token_id, layer.heads_per_ngram
+                        )
+                        for t, h in zip(token_list, history_list)
+                    ]
+                )
+            else:
+                ids = ple_ngram_ids(
+                    tokens,
+                    starts,
+                    history,
+                    *self._ple_hash_constants_cpu[layer],
+                    layer.eos_token_id,
+                    layer.heads_per_ngram,
+                    return_cpu=True,
+                )
             embedding = layer.ngram_embedding
             shard = embedding.shard_indices
             rows.append(
@@ -443,6 +474,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     ids, shard.org_vocab_start_index, shard.org_vocab_end_index, embedding._cpu_lookup_dtype
                 )
             )
+        if (
+            single_tile
+            and len(tokens) > 1
+            and rows
+            and all(row.shape == rows[0].shape and row.dtype == rows[0].dtype for row in rows)
+            and self.ngram_context.device.type == "npu"
+        ):
+            packed = torch.empty((len(rows), *rows[0].shape), dtype=rows[0].dtype, pin_memory=True, device="cpu")
+            torch.stack(rows, out=packed)
+            return packed.unbind(0)
         return rows
 
     def _prepare_ngram_context(self, input_batch, req_states):
@@ -452,6 +493,17 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         context = self.ngram_context
         num_reqs = input_batch.num_reqs
         self._ple_history_cpu = None
+        pending = getattr(self, "_pending_decode_ple", None)
+        if (
+            pending is not None
+            and pending[0] is input_batch
+            and num_reqs <= 32
+            and getattr(self, "_native_decode_cache", None) is not None
+            and not getattr(self, "_remote_ple_layers", ())
+            and all(layer.ngram_embedding.use_310p_graph_rows for layer in self._graph_ple_layers)
+        ):
+            # Native replay reads the staged embeddings directly.
+            return context
         context[num_reqs:].fill_(self.ngram_eos_token_id)
         if not num_reqs:
             return context
@@ -486,6 +538,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         return context
 
     def prepare_inputs(self, input_batch, req_states):
+        if getattr(self, "_pending_host_sample", None) is not None:
+            self._flush_host_sample(req_states)
+            self.prefetch_decode_ple(input_batch, req_states)
         inputs = super().prepare_inputs(input_batch, req_states)
         pending = getattr(self, "_pending_decode_ple", None)
         if pending is not None:
@@ -496,7 +551,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             ):
                 for layer, values in zip(self._graph_ple_layers, rows, strict=True):
                     target = layer.ngram_embedding.graph_rows_310p[: values.shape[0]]
-                    target.copy_(values.pin_memory(), non_blocking=True)
+                    target.copy_(values if values.is_pinned() else values.pin_memory(), non_blocking=True)
                 return inputs
         hash_inputs = (
             input_batch.input_ids[: input_batch.num_tokens_after_padding],
