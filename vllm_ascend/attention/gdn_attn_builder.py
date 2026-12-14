@@ -1361,6 +1361,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
         if (
+            self._ascend_gdn_checkpoints
+            and num_prefills > 0
+            and num_spec_decodes > 0
+            and spec_token_indx is not None
+            and non_spec_token_indx is not None
+            and spec_token_indx.numel() + non_spec_token_indx.numel() == m.num_actual_tokens
+            and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        ):
+            attn_metadata.gdn_packed_token_indices = torch.cat((spec_token_indx, non_spec_token_indx))
+        if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs
             and num_prefills == 0
