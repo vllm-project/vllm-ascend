@@ -126,3 +126,35 @@ but no heterogeneous converter is registered for them yet. Same-layout peers
 can use direct DMA when their physical metadata validates. Different layouts
 are rejected until a model-specific source/target converter is implemented and
 registered.
+
+## Accuracy Validation
+
+Conversion accuracy is checked in two layers before the service-level
+evaluation.
+
+Converter numerics are covered by
+`tests/ut/kv_offload/test_heterogeneous_indexer_precision.py`. The test extracts
+the indexer dequantization expression from the converter source and compares it
+against an FP64 reference over every INT8 value across the FP16 scale range. The
+scale must be multiplied in FP32 and rounded once, at the final BF16 write-back;
+rounding the scale to BF16 before the multiplication already shifts the product.
+
+The end-to-end check runs an A2 Prefill (W8A8) to A5 Decode (FP8, MTP enabled)
+deployment of `DeepSeek-V4-Flash-w8a8-mtp` and evaluates it with `ais_bench` in
+generation mode through the OpenAI-compatible chat endpoint:
+
+```bash
+ais_bench --models vllm_api_general_chat --datasets gpqa_gen_0_shot_str
+ais_bench --models vllm_api_general_chat --datasets aime2026_gen_0_shot_str
+```
+
+| Dataset | Version | Metric | Mode | Score |
+| --- | --- | --- | --- | --- |
+| GPQA_diamond | 07ea2e | accuracy | gen | 88.38 |
+| aime2026 | a9b1e7 | accuracy | gen | 96.67 |
+
+The two sides do not hold identical weights: Prefill runs W8A8 while the A5
+Decode path uses FP8 weights. An A5 single-node deployment is therefore a
+business-level reference, not a bitwise golden. Compare at dataset-accuracy
+level, and audit the evaluator's answer extraction before attributing a gap to
+the transfer path.
