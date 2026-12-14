@@ -54,6 +54,7 @@ __all__ = [
     "WeightSwitchRepeatSpec",
     "WeightSwitchMixin",
     "WeightSwitchState",
+    "require_hif8_weight_format",
     "require_mx_weight_format",
 ]
 
@@ -93,6 +94,27 @@ def require_mx_weight_format(weight_format: WeightFormat) -> None:
         f"MXFP checkpoints requiring {weight_format.name} weights run on Ascend 950 only, and this "
         "device has no MX matmul. Re-quantize the checkpoint with ModelSlim (e.g. W8A8_DYNAMIC) "
         "or deploy on an Ascend 950 device."
+    )
+
+
+def require_hif8_weight_format() -> None:
+    """Reject a HiFloat8 scheme on hardware that cannot execute the HIF8 matmul.
+
+    HiFloat8 is an Ascend-specific 8-bit float format. Only A5 (950PR/950DT)
+    carries it in ``native_weight_formats``, and only there does
+    ``npu_dynamic_quant`` accept ``dst_type=torch_npu.hifloat8`` together with
+    the ``quant_mode``/``dst_type_max`` arguments the scheme relies on. On
+    A2/A3 the same call returns aclnn error 561000 before it even validates its
+    parameters, which it does after the whole checkpoint has been read. Failing
+    at scheme construction keeps that visible up front, exactly as
+    :func:`require_mx_weight_format` does for the MX formats.
+    """
+    if get_current_hardware_profile().supports_weight_format(WeightFormat.HIF8):
+        return
+    raise NotImplementedError(
+        "W8A8_HIF8 checkpoints use the Ascend HiFloat8 matmul, which runs on Ascend 950PR/950DT "
+        "only. Re-quantize the checkpoint with ModelSlim (e.g. W8A8_DYNAMIC) or deploy on an "
+        "Ascend 950 device."
     )
 
 

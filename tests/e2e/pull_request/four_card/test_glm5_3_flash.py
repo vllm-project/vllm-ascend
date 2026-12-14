@@ -164,7 +164,7 @@ class FlashWorker:
 
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
-    def check_flash_paths(self):
+    def check_flash_paths(self, moe_scheme="AscendW8A8DynamicFusedMoEMethod"):
         modules = list(self.model_runner.model.modules())
         names = [type(module).__name__ for module in modules]
         assert names.count("Glm5NextDecoderLayer") == NUM_LAYERS
@@ -173,7 +173,7 @@ class FlashWorker:
         assert sum(hasattr(module, "hc_attn_fn") for module in modules) == NUM_LAYERS
         methods = [getattr(module, "quant_method", None) for module in modules]
         schemes = {type(getattr(method, "quant_method", method)).__name__ for method in methods}
-        assert "AscendW8A8DynamicFusedMoEMethod" in schemes
+        assert moe_scheme in schemes
         draft_layers = [
             module
             for module in self.model_runner.speculator.model.modules()

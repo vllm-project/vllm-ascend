@@ -185,6 +185,7 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+        "in_proj_qkvbfg_a": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
     },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -770,6 +771,28 @@ class AscendModelSlimConfig(QuantizationConfig):
             quant_types.append(self.quant_description.get(key) if key is not None else None)
         # Missing descriptions retain the ordinary packed-layer validation.
         return None not in quant_types and quant_types[0] == quant_types[1] and quant_types[0] != quant_types[2]
+
+    def has_glm5_kda_hif8_recipe(self, prefix: str) -> bool:
+        """Validate only KDA linears that explicitly opt into HiF8."""
+        mapping = UPDATED_PACKED_MODULES_MAPPING["glm5_next"]
+        parent, _, leaf = prefix.rpartition(".")
+        shards = mapping.get(leaf, [leaf])
+        recipes = {}
+        for shard in shards:
+            name = self.quant_prefix_mapper("glm5_next", f"{parent}.{shard}")
+            key = _find_quant_description_key(self.quant_description, name)
+            recipes[name] = self.quant_description[key] if key is not None else None
+
+        # Legacy descriptions can omit BF16 shards or use unrelated recipes.
+        if "W8A8_HIF8" not in recipes.values():
+            return False
+        # A packed HiF8 linear needs every shard, including the replicated gates.
+        for name, recipe in recipes.items():
+            if recipe is None:
+                raise KeyError(name + ".weight")
+        if any(recipe != "W8A8_HIF8" for recipe in recipes.values()):
+            raise ValueError(f"Inconsistent HiF8 quantization for {prefix}: {recipes}")
+        return True
 
     def _has_quant_weight(self, prefix: str) -> bool:
         if _find_quant_description_key(self.quant_description, prefix) is not None:

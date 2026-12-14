@@ -269,7 +269,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         vllm_config: VllmConfig,
         prefix: str = "",
     ) -> None:
-        # KDA projections remain BF16 because fp8 checkpoints omit their scales.
+        # Keep the base attention state in BF16. Native FP8 checkpoints omit KDA scales.
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
         saved_quant_config = vllm_config.quant_config
         try:
@@ -277,6 +277,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             super().__init__(config, vllm_config, prefix)
         finally:
             vllm_config.quant_config = saved_quant_config
+
+        def projection_config(name: str):
+            has_recipe = getattr(saved_quant_config, "has_glm5_kda_hif8_recipe", None)
+            if callable(has_recipe) and has_recipe(f"{prefix}.{name}"):
+                return saved_quant_config
+            return self.quant_config
 
         if config.linear_head_dim != 128 or vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("GLM AscendC KDA requires BF16 activations and head_dim=128.")
@@ -333,7 +339,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             use_pcp_head_sharding=self.use_pcp_head_sharding,
             tp_group=iproj_group,
             bias=False,
-            quant_config=self.quant_config,
+            quant_config=projection_config("in_proj_qkvbfg_a"),
             prefix=f"{prefix}.in_proj_qkvbfg_a",
         )
 
@@ -341,7 +347,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.head_dim,
             projection_size,
             bias=False,
-            quant_config=self.quant_config,
+            quant_config=projection_config("f_b_proj"),
             prefix=f"{prefix}.f_b_proj",
         )
         self.dt_bias = nn.Parameter(torch.empty(divide(projection_size, self.tp_size), dtype=torch.float32))
@@ -386,7 +392,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.head_dim,
             projection_size,
             bias=False,
-            quant_config=self.quant_config,
+            quant_config=projection_config("g_b_proj"),
             prefix=f"{prefix}.g_b_proj",
         )
         # FLA imports can initialize an NPU context through capability queries.

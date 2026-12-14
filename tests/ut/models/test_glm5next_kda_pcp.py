@@ -105,6 +105,27 @@ def test_worker_serialization_resolves_lazy_projection_class():
     assert ForkingPickler.loads(ForkingPickler.dumps(cls)) is cls
 
 
+@pytest.mark.parametrize("size,local_width", [(1, 24896), (2, 12576), (4, 6416), (8, 3336)])
+def test_hif8_kda_per_channel_scale_loading(parallel_groups, size, local_width):
+    sizes = [8192, 8192, 8192, 64, 128, 128]
+    for rank in range(size):
+        group = SimpleNamespace(world_size=size, rank_in_group=rank)
+        layer = model_kda._make_kda_input_projection(
+            3, sizes, use_pcp_head_sharding=False, tp_group=group, bias=False, params_dtype=torch.float32
+        )
+        # Same plain parameter and output_dim as AscendLinearMethod.create_weights.
+        assert layer.weight.shape[0] == local_width
+        scale = torch.nn.Parameter(torch.empty(layer.weight.shape[0], 1), requires_grad=False)
+        scale.output_dim = 0
+        expected = []
+        for sid, width in enumerate(sizes):
+            values = torch.arange(width, dtype=torch.float32).reshape(-1, 1) + 100 * sid
+            layer.weight_loader(scale, values, sid)
+            expected.append(values if sid in (4, 5) else values.chunk(size)[rank])
+            assert layer.tp_rank == rank
+        torch.testing.assert_close(scale, torch.cat(expected))
+
+
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
 @pytest.mark.parametrize("group_kind", ["tp", "pcp", "explicit"])
