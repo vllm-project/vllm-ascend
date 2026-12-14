@@ -38,10 +38,6 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     is_pooled_pcp_producer,
     validate_producer_dcp_config,
 )
-from vllm_ascend.attention.context_parallel.producer_dcp import (
-    get_producer_dcp_validator as get_model_dcp_validator,
-    validate_producer_dcp_config as validate_qsa_dcp_config,
-)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     DeviceAdaptorFamily,
@@ -2027,7 +2023,7 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
 
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-    validator = get_producer_dcp_validator(vllm_config.model_config) or get_model_dcp_validator(vllm_config.model_config)
+    validator = get_producer_dcp_validator(vllm_config.model_config)
     if validator is not None:
         validator.validate_kv_interleave(vllm_config.model_config, cp_kv_cache_interleave_size)
     interleave_hint = (
@@ -2113,7 +2109,7 @@ def adjust_dcp_kv_cache_interleave_size(
     else:
         block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
         block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
-    validator = get_producer_dcp_validator(vllm_config.model_config) or get_model_dcp_validator(vllm_config.model_config)
+    validator = get_producer_dcp_validator(vllm_config.model_config)
     if validator is not None:
         validator.validate_kv_interleave(vllm_config.model_config, block_size)
     if block_size != 1:
@@ -2630,8 +2626,6 @@ def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     model_config = vllm_config.model_config
     if (validator := get_producer_dcp_validator(model_config)) is not None:
         validate_producer_dcp_config(vllm_config, validator)
-    elif (validator := get_model_dcp_validator(model_config)) is not None:
-        validate_qsa_dcp_config(vllm_config, validator)
     elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models with this attention backend."
