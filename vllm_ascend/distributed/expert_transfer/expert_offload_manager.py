@@ -247,6 +247,20 @@ class LayerOffloadBinding:
             raise ValueError("DSpark token roles do not cover this step's routed rows")
         return roles[:rows] == RESTRICTED
 
+    def staged_restricted_rows(self, rows: int) -> np.ndarray | None:
+        """Restricted rows as the roles staged for this step report them, for the graph callback.
+
+        The callback runs on a report thread while the main thread may already be preparing the
+        next batch, so the pool's own role array and its active flag describe whichever step that
+        thread has reached, not this one. The staged copy is written on the execution stream
+        ahead of the replay that reads it, which is what makes it this step's.
+        """
+        if self.dspark_expert_pool is None or self.resident_substitution is None:
+            return None
+        from vllm_ascend.ops.triton.deepseek_expert_pool import RESTRICTED
+
+        return self.resident_substitution.staged_roles(rows) == RESTRICTED
+
     def initialize_storage(self, layer) -> None:
         self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
         self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
@@ -299,12 +313,20 @@ class LayerOffloadBinding:
                 manager.get_comm(self, layer.moe_config, self.num_slots),
             )
         if not manager.has_prefill:
-            scores = None if substitution is None else substitution.stage_eager_scores(router_logits, topk_ids.shape[0])
+            num_tokens = manager.num_observed_tokens
+            # Staged ahead of the blocking route copy below, which is the fence that makes it
+            # readable, and only for a step that will read it: a warmup or dummy forward reports
+            # no observed tokens, and scoring its synthetic routes would cost a device pass and a
+            # pinned buffer to answer a question this step does not ask.
+            scores = (
+                substitution.stage_eager_scores(router_logits, num_tokens)
+                if substitution is not None and num_tokens
+                else None
+            )
             # Only resident selection needs routes on the CPU; prefill loads all experts.
             ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
             selected_expert_ids = set(ids_cpu.reshape(-1).tolist())
             observed = None
-            num_tokens = manager.num_observed_tokens
             if num_tokens:
                 scores_cpu = None
                 if self.lrc.router_weight:
@@ -317,14 +339,20 @@ class LayerOffloadBinding:
                     None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
                 )
             if len(selected_expert_ids) <= self.num_slots:
-                # Rewrite only a step a request produced. Warmup forwards route synthetic
-                # tokens with observation suppressed, so num_tokens is 0 for them, and the
-                # residency they leave behind should be the router's own.
+                # Classify only the rows a request produced. A padded step carries rows no
+                # request asked for, and their scores would otherwise veto a real row's
+                # substitution. A row slice of the routes stays contiguous, so the rewrite still
+                # lands in the host buffer the remap below reads. Residency is still taken over
+                # every row: a padding row keeps its own routes, and the remap has to resolve
+                # those to resident slots as well.
                 if (
-                    num_tokens
+                    scores is not None
                     and substitution is not None
                     and substitution.substitute(
-                        scores, ids_cpu.numpy(), mapping._host_array, self.restricted_rows(ids_cpu.shape[0])
+                        scores,
+                        ids_cpu[:num_tokens].numpy(),
+                        mapping._host_array,
+                        self.restricted_rows(num_tokens),
                     )
                 ):
                     substituted_expert_ids = set(ids_cpu.reshape(-1).tolist())
@@ -442,7 +470,7 @@ class LayerOffloadBinding:
                 # the staged routes stays contiguous, which is what lets the rewrite land in the
                 # pinned buffer the replay reads.
                 real_routes = routes[:num_tokens]
-                plan = substitution.plan_staged(real_routes, resident_map, self.restricted_rows(num_tokens))
+                plan = substitution.plan_staged(real_routes, resident_map, self.staged_restricted_rows(num_tokens))
                 if plan is not None and plan.apply(real_routes):
                     # Padding follows the first row, as the device staged it, so every slot
                     # published below is one a rewritten route actually landed in.
@@ -475,7 +503,13 @@ class LayerOffloadBinding:
         self.topk_ids_cpu[:num_topk_ids].copy_(topk_ids.reshape(-1).to(self.topk_ids_cpu.dtype), non_blocking=True)
         substitution = self.resident_substitution
         if substitution is not None:
-            substitution.stage_scores(router_logits, num_topk_ids // self.top_k)
+            rows = num_topk_ids // self.top_k
+            substitution.stage_scores(router_logits, rows)
+            pool = self.dspark_expert_pool
+            if pool is not None:
+                # Staged whether or not this step has a restricted row, so the replay reporting
+                # it reads roles of its own rather than the last step to hold one.
+                substitution.stage_roles(pool.roles, rows)
         assert self.observation_tokens_cpu is not None
         assert self.manager is not None
         assert self.manager.observation_tokens is not None
