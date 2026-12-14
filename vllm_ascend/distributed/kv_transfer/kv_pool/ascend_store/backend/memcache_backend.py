@@ -520,7 +520,10 @@ class MemcacheBackend(Backend):
             batch = keys[start : start + 512]
             result = self.store.batch_is_exist(batch)
             if result is None or len(result) != len(batch):
-                raise ValueError("Incomplete MMC existence response")
+                raise BatchResultShapeError(
+                    f"MMC existence probe at offset {start} returned {0 if result is None else len(result)} "
+                    f"results for {len(batch)} keys"
+                )
             values.extend(result)
         return values
 

@@ -95,13 +95,14 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
     workers that own other blocks of that group. A block is ready when
     ``count * factor >= num_workers``. The required count is the number of
     ranks that write its keys. Reports that arrive on later steps stay in
-    the counter.
+    the counter. Paired CP uses the exact per-group writer count instead.
     """
 
     def __init__(
         self,
         num_workers: int,
         group_tp_replication_factors: Sequence[int] = (1,),
+        group_required_reports: tuple[int, ...] | None = None,
     ) -> None:
         if num_workers <= 0:
             raise ValueError("num_workers must be greater than zero.")
@@ -110,6 +111,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
         self._event_counter: Counter[KVCacheEvent] = Counter()
         self._num_workers = num_workers
         self._group_tp_replication_factors = tuple(group_tp_replication_factors)
+        self._group_required_reports = group_required_reports
 
     def add_events(self, events: list[KVCacheEvent]) -> None:
         if not isinstance(events, list):
@@ -124,6 +126,10 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
         return self._group_tp_replication_factors[event.group_idx]
 
     def _is_ready(self, event: KVCacheEvent, count: int) -> bool:
+        required = self._group_required_reports
+        if required is not None and isinstance(event, BlockStored) and event.group_idx is not None:
+            if 0 <= event.group_idx < len(required):
+                return count >= required[event.group_idx]
         return count * self._replication_factor(event) >= self._num_workers
 
     def aggregate(self) -> "AscendStoreKVEvents":
@@ -586,7 +592,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         factors = getattr(worker, "group_tp_replication_factors", (1,))
         if not isinstance(factors, tuple) or not factors:
             factors = (1,)
-        events = AscendStoreKVEvents(num_workers=1, group_tp_replication_factors=factors)
+        required = getattr(worker, "group_required_reports", None)
+        events = AscendStoreKVEvents(
+            num_workers=1,
+            group_tp_replication_factors=factors,
+            group_required_reports=required if isinstance(required, tuple) else None,
+        )
         events.add_events(list(worker.get_kv_events()))
         return events
 

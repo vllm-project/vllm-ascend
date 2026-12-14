@@ -1688,8 +1688,22 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertEqual(backend.exists(keys), expected)
         self.assertEqual([len(c.args[0]) for c in backend.store.batch_is_exist.call_args_list], [512, 512, 1])
         backend.store.batch_is_exist.side_effect = [[1] * 512, [1] * 511]
-        with self.assertRaisesRegex(ValueError, "Incomplete MMC"):
+        with self.assertRaisesRegex(backend_base.BatchResultShapeError, "511 results for 512 keys"):
             backend.exists(keys)
+
+    def test_scheduler_treats_short_memcache_replies_as_misses(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
+            LayerwiseKVPoolScheduler,
+        )
+
+        backend = self._make_backend()
+        scheduler = object.__new__(LayerwiseKVPoolScheduler)
+        scheduler.use_scheduler_lookup = True
+        scheduler.store_scheduler = backend
+        for blocks, replies in [(8, [[1] * 511]), (9, [[1] * 512, [1] * 63])]:
+            keys = [[str(i * 64 + j) for j in range(64)] for i in range(blocks)]
+            backend.store.batch_is_exist.side_effect = replies
+            self.assertEqual(scheduler._query_layerwise_block_hits(keys), [False] * blocks)
 
     def test_key_info_delegates_ssd_rewarm_to_sdk(self):
         resident = SimpleNamespace(size=lambda: 64, gva_list=lambda: [4096])

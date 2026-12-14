@@ -1189,6 +1189,14 @@ class BaseKVPoolWorker(ABC):
         return min(self.tp_size, self._get_group_num_kv_heads(kv_cache_group_id))
 
     @property
+    def group_required_reports(self) -> tuple[int, ...] | None:
+        # Partial PP ownership need not divide the total number of stages.
+        if not self._paired_cp:
+            return None
+        assert self._group_pp_ranks is not None
+        return tuple(len(stages) * self.dcp_size for stages in self._group_pp_ranks)
+
+    @property
     def group_tp_replication_factors(self) -> tuple[int, ...]:
         """Per-group count of aggregated workers that do not report one block.
 
