@@ -53,6 +53,12 @@ def _store_gdn_states(
         tl.store(conv + target * stride_conv + history * stride_history + channel, raw, mask=valid)
 
 
+def _dense_state_rows(tensor):
+    # Pages can have padding between rows. Avoid creating a temporary NPU
+    # view of row zero just to query its layout on every GDN layer.
+    return tensor.is_contiguous() or tensor[0].is_contiguous()
+
+
 def try_store_gdn_states(x, conv, snapshot, state, final, cu, checkpoint, select, active, history):
     # Restore inputs have already been gathered. The final and checkpoint
     # columns must be disjoint, as required by the scheduler's reservation.
@@ -74,9 +80,9 @@ def try_store_gdn_states(x, conv, snapshot, state, final, cu, checkpoint, select
         and conv.stride(2) == 1
         and conv.shape[1] >= history
         and conv.shape[2] == x.shape[1]
-        and state[0].is_contiguous()
-        and final[0].is_contiguous()
-        and snapshot[0].is_contiguous()
+        and _dense_state_rows(state)
+        and _dense_state_rows(final)
+        and _dense_state_rows(snapshot)
         and active.ndim == 1
         and cu.is_contiguous()
         and select.is_contiguous()
@@ -84,7 +90,7 @@ def try_store_gdn_states(x, conv, snapshot, state, final, cu, checkpoint, select
         and checkpoint.state_indices.is_contiguous()
     ):
         return False
-    size = final[0].numel()
+    size = final.numel() // n
     width = x.shape[1]
     tile = 4096
     _store_gdn_states[(triton.cdiv(max(size, width * history), tile), n)](
