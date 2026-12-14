@@ -435,18 +435,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             # Byte offsets within each GVA object:
             #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
+            #   Standalone DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
             #       hold different context shards of the same logical block
             #       and share ONE region; shard d's payload starts at d * shard_stride
             #       within [d * shard_stride, (d+1) * shard_stride), where the stride
             #       is the group byte total aligned up to the GVA hugepage
             #       size (unaligned strides yield misaligned GVA addresses).
-            #       With put_step == 1 every rank owns a distinct region key
-            #       and no shard separation is needed.
+            #   PCP + DCP: each shard's key addresses its own region at offset zero.
             layer_byte_offset = 0
             gbl = self.group_block_len.get(group_id) or []
             if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if self.dcp_size > 1 and self.put_step > 1:
+                if self.dcp_size > 1 and self.put_step > 1 and self.pcp_size == 1:
                     # Derive shard origins from the same aligned allocation size.
                     shard_stride = group_page_size // self.dcp_size
                     shard_idx = self.dcp_rank
@@ -716,11 +715,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
+        if self.dcp_size > 1 and self.pcp_size > 1:
+            # DCP spanning PCP leaves TP replicas of each shard. When it
+            # spans PCP x TP every rank owns a different shard.
+            if self.dcp_size == self.pcp_size:
+                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+            return True
         if self.use_block_key_layerwise:
-            if self.dcp_size > 1 and self.pcp_size > 1:
-                if self.dcp_size == self.pcp_size:
-                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
-                return True
             return self.tp_rank % self.put_step < self.dcp_size
 
         if self.dcp_size <= 1:

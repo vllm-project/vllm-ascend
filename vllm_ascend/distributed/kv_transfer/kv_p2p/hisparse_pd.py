@@ -224,8 +224,7 @@ def _append_push_pages(
     if not page_count:
         return
 
-    first_page_start_row = req.start_token % kernel_block_size
-    last_page_stop_row = (req.end_token - 1) % kernel_block_size + 1
+    first_page_start_row, last_page_stop_row = req.get_push_page_bounds(kernel_block_size)
     if page_count == 1:
         append_page(0, first_page_start_row, last_page_stop_row)
         return
@@ -647,8 +646,8 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
     def _get_remote_metadata(self, params: dict[str, Any]) -> MooncakeTransferMetadataGroups:
         remote = super()._get_remote_metadata(params)
         if any(pp.hisparse_host_layers for pp in remote.metadata_by_pp_rank.values()):
-            if self.dcp_size != 1 or remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
-                raise ValueError("Layerwise HiSparse Push requires DCP=1 and a single D PP/PCP stage")
+            if remote.dcp_size != 1 or remote.pp_size != 1 or remote.pcp_size != 1:
+                raise ValueError("Layerwise HiSparse Push requires DCP=1, PP=1 and PCP=1 on Decode")
             # The base Push worker selects an owning P replica for each D cache
             # and resolves its destination by global layer name. A P pipeline
             # stage contributes only the transfer layers registered on that stage.

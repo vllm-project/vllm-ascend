@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""CPU regressions for PCP=DCP Memcache objects, without initializing an NPU.
+"""CPU regressions for combined PCP and DCP Memcache objects, without initializing an NPU.
 
 Compile the production key, scheduler and address builders with only their
 external cache-spec types replaced. Copies below use real CPU buffers and the
@@ -177,7 +177,12 @@ class TestMemcachePCPDCP(unittest.TestCase):
         )
 
     def test_all_eight_shards_survive_real_byte_round_trip(self):
-        keys = self.bind(mamba=False)
+        for tp, pcp in ((1, 8), (2, 8), (2, 4)):
+            with self.subTest(tp=tp, pcp=pcp):
+                self.check_shard_round_trip(tp, pcp)
+
+    def check_shard_round_trip(self, tp, pcp):
+        keys = self.bind(tp=tp, pcp=pcp, mamba=False)
         guard = 16
         shard_bytes = 40
         pool: dict[str, np.ndarray] = {}
@@ -196,8 +201,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     use_layerwise_transfer=True,
                     num_kv_cache_groups=1,
                     pp_size=4,
-                    tp_size=1,
-                    put_step=1,
+                    tp_size=tp,
+                    put_step=tp,
+                    pcp_size=pcp,
                     dcp_size=8,
                     dcp_rank=rank,
                     total_layers=1,
@@ -209,7 +215,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 worker._global_group_alloc_size = partial(self.production["_global_group_alloc_size"], worker)
                 builder = self.production["_build_group_layer_builders"](worker)[0]
                 self.assertEqual(builder.page_size_bytes, shard_bytes)
-                key = keys.make_full_key(0, "hash", 0, stage, rank, rank)
+                self.assertEqual(builder.layer_byte_offset, 0)
+                pcp_rank = rank // (8 // pcp)
+                key = keys.make_full_key(0, "hash", 0, stage, pcp_rank, rank)
                 if key not in pool:
                     pool[key] = np.full(shard_bytes + 2 * guard, 255, dtype=np.uint8)
                 address = pool[key].ctypes.data + guard
@@ -225,6 +233,9 @@ class TestMemcachePCPDCP(unittest.TestCase):
             np.testing.assert_array_equal(pool[key][:guard], 255)
             np.testing.assert_array_equal(pool[key][-guard:], 255)
         self.assertEqual(len(pool), 32)
+        self.assertCountEqual(pool, keys.make_hit_check_keys(0, "hash", 1))
+        partial_keys = {keys.make_partial_key("model", "req", 0, 1, 20, 0, dcp_rank=r) for r in range(8)}
+        self.assertEqual(len(partial_keys), 8)
 
     def test_scheduler_requires_every_shard_without_cartesian_state_keys(self):
         builder = self.bind()
