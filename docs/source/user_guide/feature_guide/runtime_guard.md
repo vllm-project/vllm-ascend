@@ -219,3 +219,11 @@ Field reference, warmup, and alert `detail.reason` / `detail.rule` live under
 [runtime_config.md — token_repeat](../configuration/runtime_config.md#token_repeat).
 The native extension builds with vllm-ascend (`native_pattern`); no separate
 pip package.
+
+**CPU memory.** Each monitored request tracks up to 4,096 normalized positions per
+n-gram size. The two indexes use 32 KiB for bucket heads and grow by up to 64 KiB
+for history. With 131,072 normalized token IDs, the main native buffers total about
+238 KiB per request at full history, or 238 MiB for 1,024 concurrent requests per
+detector process. Allow extra memory for container overhead, shared vocabulary
+tables and buffered output. Request cleanup or disabling detection releases the
+request state.

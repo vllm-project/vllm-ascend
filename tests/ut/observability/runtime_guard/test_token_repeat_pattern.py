@@ -1009,6 +1009,25 @@ class NativePatternTests(_PatternFixture):
                     result = detector.finish(state)
                     self.assertEqual((result.is_ill, result.fired_at, result.reason), (True, 100, "run_char"))
 
+    def test_ngram_history_includes_only_the_last_4096_positions(self):
+        from random import Random
+
+        # Check only the last 4-gram for novelty at each 64-token boundary.
+        cfg = json.loads(Path(rules.load_pattern_rules()["path"]).read_text(encoding="utf-8"))
+        cfg["feature_windows"]["novel_n4"] = 1
+        cfg["feature_rules"] = [dict(title="repeat", rule_id="repeat", persist=1, all=[{"f": 2, "le": 0}])]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rules.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            self.det._backend = self.native(self.tables, rules_path=str(path))
+
+        # The intervening [0, 1, 6, 107] shares a bucket with key but has a different tag.
+        key = [0, 1, 2, 3]
+        gap = Random(42).choices(range(4, 256), k=4088) + [0, 1, 6, 107]
+        rows = [[4] * 60 + key + gap + key, [4] * 59 + key + [4] + gap + key]
+        (hit,) = self.sampled(["edge", "expired"], rows)
+        self.assertEqual((hit.req_id, hit.detail["fired_at"], hit.detail["reason"]), ("edge", 4160, "repeat"))
+
     def test_think_end_limits_ngram_history_at_block_boundary(self):
         from random import Random
 

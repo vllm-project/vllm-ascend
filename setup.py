@@ -441,13 +441,10 @@ except LookupError:
 ext_modules = []
 if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
-    _PATTERN_DIR = os.path.join("csrc", "observability", "runtime_guard", "token_repeat")
     ext_modules.append(
         Extension(
             "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
-            sources=[os.path.join(_PATTERN_DIR, "pattern_native.cpp")],
-            depends=[os.path.join(_PATTERN_DIR, "position_queue.h")],
-            include_dirs=[_PATTERN_DIR],  # pybind11 include added in cmake_build_ext
+            sources=["csrc/observability/runtime_guard/token_repeat/pattern_native.cpp"],
             language="c++",
             # -fvisibility=hidden (pybind11 recommendation): smaller symbol
             # table; pybind module attrs are exported explicitly.

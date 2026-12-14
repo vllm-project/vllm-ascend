@@ -15,11 +15,9 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include "position_queue.h"
 
 namespace py = pybind11;
 constexpr int BLOCK = 64, H = 4096, MAX_EXACT_SPAN = 6000, RAW_KEEP = MAX_EXACT_SPAN + BLOCK;
@@ -32,7 +30,6 @@ constexpr int NGRAM_WINDOW = 1024, REPEAT_WINDOW = 2048, MARKER_WINDOW = 1024, D
 // block" and is re-evaluated on the next 64-token block.
 constexpr int64_t EXACT_SCAN_BUDGET = int64_t(1) << 20;
 constexpr size_t cumulative_capacity(int window) { return static_cast<size_t>(window + BLOCK + 1); }
-constexpr uint64_t MASK = ~((uint64_t(1) << 24) - 1);
 static uint64_t mix(uint64_t x) {
   x += 0x9E3779B97F4A7C15ULL;
   x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -65,8 +62,16 @@ struct Ngrams {
   int cursor = 0;
   uint64_t rolling = 0, outgoing_weight = 1;
   static constexpr uint64_t HASH_BASE = 0x100000001B3ULL;
-  std::unordered_map<uint64_t, PositionQueue> positions;
-  std::deque<std::pair<int64_t, uint64_t>> history;
+  // Keep the same high 40 bits as the reference. Each position links to the
+  // previous position in its bucket, so no per-key queues or rehashes are needed.
+  static constexpr int KEY_SHIFT = 24;
+  static_assert((std::numeric_limits<uint64_t>::max() >> KEY_SHIFT) / H <= std::numeric_limits<uint32_t>::max());
+  struct Entry {
+    uint32_t tag;
+    int32_t previous;
+  };
+  std::array<int32_t, H> heads;
+  std::deque<Entry> history;
   // A3, A5, P, N. The 4-gram uses A3/A5/N and the 8-gram uses P.
   std::array<Ring, 4> counts;
   explicit Ngrams(int size)
@@ -76,37 +81,42 @@ struct Ngrams {
                Ring(size == 8 ? cumulative_capacity(NGRAM_WINDOW) : 0),
                Ring(size == 4 ? cumulative_capacity(NGRAM_WINDOW) : 0)} {
     for (int i = 1; i < ng; ++i) outgoing_weight *= HASH_BASE;
-    positions.reserve(H + BLOCK);
+    heads.fill(-1);
     for (auto& r : counts)
       if (!r.a.empty()) r.push(0);
   }
   void push(int32_t id, int64_t answer) {
     if (m >= (int64_t(1) << 24)) throw std::length_error("pattern position limit 2^24");
     const uint64_t incoming = mix(uint64_t(id));
-    // Keep all 64 bits between updates. MASK applies to the lookup key
-    // only; masking rolling itself would change future n-gram hashes.
+    // Keep all 64 bits between updates. Only the lookup key is truncated.
     rolling = (rolling - context[cursor] * outgoing_weight) * HASH_BASE + incoming;
     context[cursor] = incoming;
     if (++cursor == ng) cursor = 0;
     int64_t count = 0, d1 = 0, d2 = 0;
+    // Allocate slots on demand, including the first ng - 1 positions for alignment.
+    if (history.size() < H) history.emplace_back();
     if (m >= ng - 1) {
-      while (!history.empty() && history.front().first < m - H) {
-        auto [pos, key] = history.front();
-        history.pop_front();
-        auto found = positions.find(key);
-        if (found == positions.end() || found->second.front() != pos) throw std::logic_error("ngram eviction mismatch");
-        found->second.pop_front();
-        if (found->second.empty()) positions.erase(found);
-      }
-      const uint64_t key = rolling & MASK;
-      auto& q = positions[key];
+      const uint64_t key = rolling >> KEY_SHIFT;
+      const auto tag = static_cast<uint32_t>(key / H);
+      // For a given tag this is a rotation of key % H. Bucket and tag together
+      // identify the full key even when different keys share a bucket.
+      auto& head = heads[(key + mix(tag) % H) % H];
       int64_t floor = std::max<int64_t>(m - H, 0);
-      count = static_cast<int64_t>(q.size());
-      if (answer > floor && m >= answer) count = q.end() - std::lower_bound(q.begin(), q.end(), answer);
-      if (count >= 1) d1 = m - q.back();
-      if (count >= 2) d2 = m - q[q.size() - 2];
-      q.push_back(m);
-      history.emplace_back(m, key);
+      if (m >= answer) floor = std::max(floor, answer);
+      for (int32_t pos = head; pos >= floor;) {
+        const auto& entry = history[pos % H];
+        if (entry.tag == tag) {
+          ++count;
+          if (count == 1) d1 = m - pos;
+          if (count == 2) d2 = m - pos;
+          // A3/A5/N need at most five matches. P uses the two most recent.
+          if (count == (ng == 4 ? 5 : 2)) break;
+        }
+        pos = entry.previous;
+      }
+      // Query before overwriting: m - H is still eligible at this position.
+      history[m % H] = Entry{tag, head};
+      head = static_cast<int32_t>(m);
     }
     if (ng == 4) {
       counts[0].add(count >= 3);
