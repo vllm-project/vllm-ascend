@@ -65,9 +65,9 @@ compatible_strategies:
 guide: |
   ## Overview
 
-context_length is the model card value (256k). Lab smoke uses
---max-model-len 4096 for A3 TP2 headroom; raise it for real
-long-context workloads if memory allows.
+  context_length is the model card value (256k). Lab smoke uses
+  --max-model-len 4096 for A3 TP2 headroom; raise it for real
+  long-context workloads if memory allows.
 
   Qwen3-VL-32B-Instruct for image-text chat on Ascend NPUs. Verified image smoke
   returns content mentioning `TONGYI Qwen` on Atlas A3 BF16 (TP2). See also
