@@ -50,6 +50,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 
 # isort: off
+from vllm_ascend.model_loader.preload import check_preload_supported
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
@@ -880,6 +881,7 @@ class NPUPlatform(Platform):
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
+        _validate_preload_config(vllm_config)
 
         # 3.Auto detect quantization method and verify cache dtype
         maybe_auto_detect_quantization(vllm_config)
@@ -2542,6 +2544,12 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
+
+
+def _validate_preload_config(vllm_config: VllmConfig) -> None:
+    load_config = getattr(vllm_config, "load_config", None)
+    if getattr(load_config, "load_format", None) == "ipc_cache":
+        check_preload_supported()
 
 
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:

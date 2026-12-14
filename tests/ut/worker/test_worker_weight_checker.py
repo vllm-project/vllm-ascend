@@ -20,6 +20,7 @@ from vllm.config import LoadConfig, ParallelConfig
 from vllm.v1.worker import gpu_worker
 
 from vllm_ascend._310p.worker_310p import NPUWorker310
+from vllm_ascend.model_loader.preload.config import mark_daemon_owned_weights
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -70,7 +71,11 @@ def test_compute_weight_checksums_prefixes_keys(mock_parallel_groups):
     assert all(all(c in "0123456789abcdef" for c in digest) for digest in checksums.values())
 
 
-@pytest.mark.parametrize("load_format, extra_config", [("auto", {}), ("ipc_cache", {"mode": "copy"})])
+# ipc_cache zero_copy without a daemon falls back to a private disk model.
+@pytest.mark.parametrize(
+    "load_format, extra_config",
+    [("auto", {}), ("ipc_cache", {"fallback": True})],
+)
 def test_reset_weights_zeroes_params_not_buffers(load_format, extra_config, mock_parallel_groups):
     model = _TinyModel()
     worker = _make_worker(dp_rank=0)
@@ -83,9 +88,10 @@ def test_reset_weights_zeroes_params_not_buffers(load_format, extra_config, mock
     assert model.scale.item() == 2.0
 
 
-@pytest.mark.parametrize("extra_config", [{}, {"mode": "zero_copy"}])
+@pytest.mark.parametrize("extra_config", [{}, {"fallback": False}])
 def test_reset_weights_rejects_daemon_owned_weights(extra_config, mock_parallel_groups):
     model = _TinyModel()
+    mark_daemon_owned_weights(model)
     worker = _make_worker(dp_rank=0)
     worker.load_config = LoadConfig(load_format="ipc_cache", model_loader_extra_config=extra_config)
     worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: model))

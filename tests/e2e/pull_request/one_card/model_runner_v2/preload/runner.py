@@ -50,7 +50,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("disk", "zero_copy", "copy"), default="disk")
+    parser.add_argument("--mode", choices=("disk", "zero_copy"), default="disk")
     parser.add_argument("--socket-dir")
     parser.add_argument("--dtype", choices=("bfloat16", "float16"), default="bfloat16")
     parser.add_argument("--graph", action="store_true")
@@ -67,15 +67,8 @@ def main():
     started = time.perf_counter()
     kwargs: dict[str, Any] = {}
     if args.mode != "disk":
-        kwargs.update(
-            load_format="ipc_cache",
-            model_loader_extra_config={
-                "mode": args.mode,
-                "socket_dir": args.socket_dir,
-                "fallback": args.fallback,
-                "state_timeout_s": 30,
-            },
-        )
+        extra_config = {"socket_dir": args.socket_dir, "fallback": args.fallback, "state_timeout_s": 30}
+        kwargs.update(load_format="ipc_cache", model_loader_extra_config=extra_config)
     llm = LLM(
         model=args.model,
         dtype=args.dtype,

@@ -203,8 +203,8 @@ def rebind_rope_caches(model: torch.nn.Module) -> None:
                 # Restore the daemon's interleaved view without allocating.
                 flat = cos.as_strided((cos.shape[0] * 2, width), (width, 1))
             else:
-                # Upstream copy mode clones the two views independently.
-                # Own the derived fast-path cache as a model buffer as well.
+                # Defensive path for a producer that published the two views
+                # in separate storages; own the rebuilt cache as a buffer.
                 flat = torch.stack((cos, sin), dim=1).flatten(0, 1)
                 module.register_buffer("_rope_preload_interleaved_cache", flat, persistent=False)
             _cos_sin_flat = flat

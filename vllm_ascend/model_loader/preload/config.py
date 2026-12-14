@@ -3,13 +3,12 @@
 
 import torch
 from vllm.config import VllmConfig
-from vllm.config.load import LoadConfig
 
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 
 
-def validate_preload_config(vllm_config: VllmConfig, *, mode: str = "zero_copy") -> None:
+def validate_preload_config(vllm_config: VllmConfig) -> None:
     """Reject unsupported layouts before allocating or importing weights."""
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
@@ -18,8 +17,6 @@ def validate_preload_config(vllm_config: VllmConfig, *, mode: str = "zero_copy")
     reasons = []
     if not hardware_profile.supports(HardwareCapability.PRELOAD_WEIGHT_CACHE):
         reasons.append("preload is currently supported only on Atlas A2 and Atlas A3 hardware")
-    if not vllm_config.use_v2_model_runner:
-        reasons.append("Model Runner V2 is required")
     if ascend.weight_nz_mode != 0:
         reasons.append("set --additional-config '{\"weight_nz_mode\": 0}' on both preload and serve")
     if hardware_profile.weight_layout_policy is WeightLayoutPolicy.FORCE_NZ:
@@ -63,7 +60,7 @@ def validate_preload_config(vllm_config: VllmConfig, *, mode: str = "zero_copy")
         or parallel.decode_context_parallel_size != 1
     ):
         reasons.append("PP, DP, EP, EPLB and context parallelism are unsupported")
-    if mode == "zero_copy" and model.enable_sleep_mode:
+    if model.enable_sleep_mode:
         reasons.append("zero_copy weights cannot use sleep mode")
     offload = vllm_config.offload_config
     if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
@@ -74,7 +71,15 @@ def validate_preload_config(vllm_config: VllmConfig, *, mode: str = "zero_copy")
         raise ValueError("Unsupported Ascend preload configuration: " + "; ".join(reasons))
 
 
-def require_private_weights(load_config: LoadConfig, operation: str) -> None:
-    extra = load_config.model_loader_extra_config or {}
-    if load_config.load_format == "ipc_cache" and extra.get("mode", "zero_copy") == "zero_copy":
+# Set only after a zero_copy load mapped daemon storage. A disk fallback keeps
+# load_format="ipc_cache" but leaves the worker owning its parameters.
+SHARED_WEIGHTS_ATTR = "_ascend_preload_shares_daemon_weights"
+
+
+def mark_daemon_owned_weights(model: torch.nn.Module) -> None:
+    model.__dict__[SHARED_WEIGHTS_ATTR] = True
+
+
+def require_private_weights(model: torch.nn.Module | None, operation: str) -> None:
+    if model is not None and model.__dict__.get(SHARED_WEIGHTS_ATTR, False):
         raise ValueError(f"{operation} is unsupported with daemon-owned zero_copy weights")

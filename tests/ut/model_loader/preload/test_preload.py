@@ -1,30 +1,240 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-import sys
-import weakref
-from collections import OrderedDict
-from collections.abc import Callable
-from types import ModuleType, SimpleNamespace
+import contextlib
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config.load import LoadConfig
-from vllm.model_executor.model_loader.weight_cache.protocol import TensorEntry, WeightCacheState
-from vllm.model_executor.utils import weights_already_processed
 
-from vllm_ascend.ascend_config import FinegrainedTPConfig
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.model_loader.preload import config, transport
-from vllm_ascend.model_loader.preload.loader import AscendIpcModelLoader
-from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+from vllm_ascend.model_loader.preload import PRELOAD_REQUIREMENT, preload_supported
+
+if not preload_supported():
+    pytest.skip(f"Ascend preload requires {PRELOAD_REQUIREMENT}", allow_module_level=True)
+
+from vllm.config.load import LoadConfig  # noqa: E402
+from vllm.preload.protocol import WeightCacheState, WeightCacheUnavailableError  # noqa: E402
+from vllm.preload.transport import SeedConfig  # noqa: E402
+
+from vllm_ascend.model_loader.preload import config, npu_ipc  # noqa: E402
+from vllm_ascend.model_loader.preload import daemon as ascend_daemon  # noqa: E402
+from vllm_ascend.model_loader.preload import loader as ascend_loader  # noqa: E402
 
 
-def _config():
+def _loader(fallback=True):
+    extra = {"socket_path": "/tmp/ascend-preload.sock", "fallback": fallback}
+    load_config = LoadConfig(load_format="ipc_cache", model_loader_extra_config=extra)
+    return ascend_loader.AscendIpcWeightCacheLoader(load_config)
+
+
+@pytest.mark.parametrize("name", ["torch_ipc", "npu_ipc"])
+def test_default_and_npu_backends_select_npu_ipc(name):
+    assert npu_ipc.resolve_npu_backend(name) == npu_ipc.NPU_IPC_BACKEND
+
+
+def test_vmm_backend_is_rejected():
+    with pytest.raises(ValueError, match="vmm_ipc"):
+        npu_ipc.resolve_npu_backend("vmm_ipc")
+
+
+def test_patch_registers_backend_daemon_and_platform_check(monkeypatch):
+    from vllm.entrypoints.cli import preload as cli
+    from vllm.platforms import current_platform
+    from vllm.preload import daemon, protocol
+    from vllm.preload.ipc_backends import IPC_BACKENDS
+
+    from vllm_ascend.patch.platform.patch_preload import apply_preload_patch, check_ipc_platform_support
+
+    apply_preload_patch()
+    original = daemon._run_daemon_original
+    apply_preload_patch()
+    assert daemon._run_daemon_original is original
+    assert IPC_BACKENDS[npu_ipc.NPU_IPC_BACKEND] is npu_ipc.NPUIPCBackend
+    assert daemon.WeightCacheDaemon is ascend_daemon.AscendWeightCacheDaemon
+    assert daemon._run_daemon is ascend_daemon.run_ascend_daemon
+    assert protocol.check_ipc_platform_support is check_ipc_platform_support
+    assert cli.check_ipc_platform_support is check_ipc_platform_support
+    monkeypatch.setattr(current_platform, "device_type", "npu", raising=False)
+    check_ipc_platform_support()
+
+
+def test_registration_selects_ascend_loader(monkeypatch):
+    from vllm.model_executor import model_loader
+    from vllm.model_executor.model_loader.ipc_weight_cache_loader import IpcWeightCacheLoader
+
+    from vllm_ascend.model_loader.preload import register_preload_loader
+
+    monkeypatch.setitem(model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "ipc_cache", IpcWeightCacheLoader)
+    register_preload_loader()
+    register_preload_loader()
+    loader = model_loader.get_model_loader(LoadConfig(load_format="ipc_cache"))
+    assert isinstance(loader, ascend_loader.AscendIpcWeightCacheLoader)
+
+
+def test_cpu_storage_ships_by_value():
+    storage = torch.arange(4, dtype=torch.uint8).untyped_storage()
+    entry = npu_ipc.NPUIPCBackend().export_storage(npu_ipc.StorageRecord(owner=storage, storage=storage))
+    assert entry.ipc_args is None
+    record = entry.rebuild(device_index=3)
+    assert bytes(record.storage) == bytes(storage)
+
+
+def test_npu_storage_exports_handle_and_retargets_device(monkeypatch):
+    import torch_npu.multiprocessing.reductions as npu_reductions
+
+    buffer = Mock(device=SimpleNamespace(type="npu"))
+    monkeypatch.setattr(npu_ipc, "storage_bytes", lambda _: buffer)
+    reducer = Mock(return_value=(object(), tuple(range(12))))
+    monkeypatch.setattr(torch.multiprocessing.reductions, "reduce_tensor", reducer)
+    entry = npu_ipc.NPUStorageEntry.from_storage(Mock())
+    reducer.assert_called_once_with(buffer)
+
+    rebuilt = Mock(device=SimpleNamespace(type="npu"))
+    rebuild = Mock(return_value=rebuilt)
+    monkeypatch.setattr(npu_reductions, "rebuild_npu_tensor", rebuild)
+    record = entry.rebuild(device_index=5)
+    args = rebuild.call_args.args
+    assert args[npu_ipc.IPC_DEVICE_INDEX] == 5
+    assert args[:6] == tuple(range(6))
+    assert record.owner is rebuilt
+
+
+def test_nz_tensors_are_rejected_before_export(monkeypatch):
+    nz_weight = Mock(device=SimpleNamespace(type="npu"))
+    model = Mock(named_parameters=Mock(return_value=[("weight", nz_weight)]), named_buffers=Mock(return_value=[]))
+    monkeypatch.setattr(npu_ipc.torch_npu, "get_npu_format", lambda tensor: 29 if tensor is nz_weight else 2)
+    with pytest.raises(ValueError, match="ND tensors"):
+        npu_ipc.check_nd_tensors(model)
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"weight_cache_backend": "vmm_ipc"}, "vmm_ipc"),
+        ({"seed_config": SeedConfig(source="/tmp/peer.sock", seed_weights=True)}, "seeding"),
+        ({"warmup_cache_stores": ["mooncake"]}, "warmup-cache-stores"),
+    ],
+)
+def test_daemon_rejects_unsupported_upstream_features(monkeypatch, kwargs, match):
+    base_init = Mock()
+    monkeypatch.setattr(ascend_daemon.AscendWeightCacheDaemon.__bases__[0], "__init__", base_init)
+    with pytest.raises(ValueError, match=match):
+        ascend_daemon.AscendWeightCacheDaemon(Mock(), 0, 0, "tcp://127.0.0.1:1", **kwargs)
+    base_init.assert_not_called()
+
+
+def test_daemon_maps_default_backend_to_npu_ipc(monkeypatch):
+    base_init = Mock(return_value=None)
+    monkeypatch.setattr(ascend_daemon.AscendWeightCacheDaemon.__bases__[0], "__init__", base_init)
+    ascend_daemon.AscendWeightCacheDaemon(Mock(), 0, 0, "tcp://127.0.0.1:1", seed_config=SeedConfig())
+    assert base_init.call_args.kwargs["weight_cache_backend"] == npu_ipc.NPU_IPC_BACKEND
+
+
+def test_daemon_capture_checks_layout_and_clears_rope_first(monkeypatch):
+    from vllm_ascend.ops import rotary_embedding as rope
+
+    order = []
+    instance = ascend_daemon.AscendWeightCacheDaemon.__new__(ascend_daemon.AscendWeightCacheDaemon)
+    instance.model = torch.nn.Module()
+    monkeypatch.setattr(ascend_daemon, "check_nd_tensors", lambda _: order.append("check ND"))
+    monkeypatch.setattr(rope, "clear_rope_caches", lambda: order.append("clear rope"))
+    monkeypatch.setattr(
+        ascend_daemon.AscendWeightCacheDaemon.__bases__[0], "capture_state", lambda _: order.append("upstream capture")
+    )
+    monkeypatch.setattr(torch.npu, "empty_cache", lambda: order.append("empty cache"), raising=False)
+    instance.capture_state()
+    assert order == ["check ND", "clear rope", "upstream capture", "empty cache"]
+
+
+def test_daemon_warmup_skips_flashinfer_caches():
+    instance = ascend_daemon.AscendWeightCacheDaemon.__new__(ascend_daemon.AscendWeightCacheDaemon)
+    instance.warmup_caches = [Mock()]
+    instance.warmup()
+    instance.warmup_caches[0].warmup.assert_not_called()
+
+
+def test_spawn_target_installs_patches_before_plugins(monkeypatch):
+    import vllm.plugins
+    from vllm.preload import daemon
+
+    import vllm_ascend
+    from vllm_ascend.patch.platform import patch_preload
+
+    order = []
+    monkeypatch.setattr(vllm_ascend, "_ensure_global_patch", lambda: order.append("global patches"))
+    monkeypatch.setattr(patch_preload, "apply_preload_patch", lambda: order.append("device adapters"))
+    monkeypatch.setattr(vllm.plugins, "load_general_plugins", lambda: order.append("plugins"))
+    monkeypatch.setattr(daemon, "_run_daemon_original", lambda *a, **k: order.append(("daemon", a, k)), raising=False)
+    ascend_daemon.run_ascend_daemon(1, weight_cache_backend="torch_ipc")
+    assert order == [
+        "global patches",
+        "device adapters",
+        "plugins",
+        ("daemon", (1,), {"weight_cache_backend": "torch_ipc"}),
+    ]
+
+
+@pytest.fixture
+def loader_setup(monkeypatch):
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader as upstream
+
+    monkeypatch.setattr(ascend_loader, "validate_preload_config", Mock())
+    monkeypatch.setattr(upstream, "check_weight_cache_loader_support", Mock())
+    monkeypatch.setattr(ascend_loader, "model_construction_state", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    return upstream
+
+
+def test_zero_copy_load_marks_daemon_owned_weights(monkeypatch, loader_setup):
+    from vllm_ascend.ops import rotary_embedding as rope
+
+    upstream = loader_setup
+    model = torch.nn.Module()
+    loader = _loader(fallback=False)
+    state = WeightCacheState(manifest={"tensors": {}}, storages=[], aliases={}, attrs={})
+    monkeypatch.setattr(loader, "_fetch_state", Mock(return_value=state))
+    monkeypatch.setattr(loader, "_watch_daemon", Mock())
+    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_build_model", lambda *_: model)
+    rebind = Mock()
+    monkeypatch.setattr(rope, "rebind_rope_caches", rebind)
+    assert loader.load_model(SimpleNamespace(), SimpleNamespace()) is model
+    rebind.assert_called_once_with(model)
+    with pytest.raises(ValueError, match="daemon-owned"):
+        config.require_private_weights(model, "reset_weights")
+
+
+def test_disk_fallback_keeps_private_weights(monkeypatch, loader_setup):
+    upstream = loader_setup
+    model = torch.nn.Module()
+    loader = _loader(fallback=True)
+    monkeypatch.setattr(loader, "_fetch_state", Mock(side_effect=WeightCacheUnavailableError("daemon down")))
+    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", lambda *_: model)
+    assert loader.load_model(SimpleNamespace(), SimpleNamespace()) is model
+    config.require_private_weights(model, "reset_weights")
+
+
+def test_failed_build_does_not_mark_weights(monkeypatch, loader_setup):
+    from vllm_ascend.ops import rotary_embedding as rope
+
+    upstream = loader_setup
+    loader = _loader(fallback=False)
+    state = WeightCacheState(manifest={"tensors": {}}, storages=[], aliases={}, attrs={})
+    monkeypatch.setattr(loader, "_fetch_state", Mock(return_value=state))
+    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_build_model", lambda *_: torch.nn.Module())
+    monkeypatch.setattr(rope, "rebind_rope_caches", Mock(side_effect=RuntimeError("rebind failed")))
+    with pytest.raises(RuntimeError, match="rebind failed"):
+        loader.load_model(SimpleNamespace(), SimpleNamespace())
+    assert not loader._imported_daemon_weights
+
+
+def test_standalone_reload_stays_unsupported():
+    with pytest.raises(NotImplementedError):
+        _loader().load_weights(torch.nn.Module(), Mock())
+
+
+def _vllm_config():
     return SimpleNamespace(
-        use_v2_model_runner=True,
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             quantization=None,
@@ -47,7 +257,6 @@ def _config():
         speculative_config=None,
         lora_config=None,
         cache_config=SimpleNamespace(),
-        kernel_config=SimpleNamespace(),
         offload_config=SimpleNamespace(
             uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
         ),
@@ -56,32 +265,32 @@ def _config():
 
 @pytest.fixture
 def valid_config(monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
     monkeypatch.setattr(config, "init_ascend_config", lambda _: SimpleNamespace(weight_nz_mode=0, enable_fused_mc2=0))
     monkeypatch.setattr(config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2))
-    return _config()
+    return _vllm_config()
 
 
-@pytest.mark.parametrize("mode", ["zero_copy", "copy"])
-@pytest.mark.parametrize("device_type", list(AscendDeviceType))
-def test_preload_hardware_support_scope(valid_config, monkeypatch, device_type, mode):
-    monkeypatch.setattr(config, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-    if device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
-        config.validate_preload_config(valid_config, mode=mode)
-    else:
-        with pytest.raises(ValueError, match="supported only on Atlas A2 and Atlas A3"):
-            config.validate_preload_config(valid_config, mode=mode)
+def test_preload_hardware_support_scope(valid_config, monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    for device_type in AscendDeviceType:
+        monkeypatch.setattr(config, "get_current_hardware_profile", lambda d=device_type: get_hardware_profile(d))
+        if device_type in (AscendDeviceType.A2, AscendDeviceType.A3):
+            config.validate_preload_config(valid_config)
+        else:
+            with pytest.raises(ValueError, match="supported only on Atlas A2 and Atlas A3"):
+                config.validate_preload_config(valid_config)
 
 
-def test_supported_dense_config_retains_tp_placement(valid_config):
+def test_preload_supports_tp_dense_and_pure_tp_moe(valid_config):
     valid_config.parallel_config.tensor_parallel_size = 2
     config.validate_preload_config(valid_config)
-
-
-@pytest.mark.parametrize("mode", ["zero_copy", "copy"])
-def test_preload_supports_pure_tp_moe(valid_config, mode):
     valid_config.model_config.is_moe = True
-    valid_config.parallel_config.tensor_parallel_size = 2
-    config.validate_preload_config(valid_config, mode=mode)
+    config.validate_preload_config(valid_config)
 
 
 def test_preload_rejects_moe_with_fused_mc2(valid_config, monkeypatch):
@@ -94,7 +303,6 @@ def test_preload_rejects_moe_with_fused_mc2(valid_config, monkeypatch):
 @pytest.mark.parametrize(
     "owner,field,value,message",
     [
-        ("root", "use_v2_model_runner", False, "V2"),
         ("model_config", "dtype", torch.float32, "BF16"),
         ("model_config", "quantization", "ascend", "quantized"),
         ("model_config", "use_mla", True, "non-MLA text"),
@@ -125,17 +333,15 @@ def test_nz_config_requires_explicit_nd(valid_config, monkeypatch):
         config.validate_preload_config(valid_config)
 
 
-def test_nonstandard_weight_sharding_is_rejected(valid_config, monkeypatch):
-    ascend = SimpleNamespace(weight_nz_mode=0, finegrained_tp_config=SimpleNamespace(mlp_tensor_parallel_size=2))
-    monkeypatch.setattr(config, "init_ascend_config", lambda _: ascend)
-    with pytest.raises(ValueError, match="fine-grained"):
-        config.validate_preload_config(valid_config)
+def test_finegrained_tp_is_rejected_but_default_is_supported(valid_config, monkeypatch):
+    from vllm_ascend.ascend_config import FinegrainedTPConfig
 
-
-def test_default_finegrained_tp_config_is_supported(valid_config, monkeypatch):
     ascend = SimpleNamespace(weight_nz_mode=0, finegrained_tp_config=FinegrainedTPConfig())
     monkeypatch.setattr(config, "init_ascend_config", lambda _: ascend)
     config.validate_preload_config(valid_config)
+    ascend.finegrained_tp_config = SimpleNamespace(mlp_tensor_parallel_size=2)
+    with pytest.raises(ValueError, match="fine-grained"):
+        config.validate_preload_config(valid_config)
 
 
 def test_cpu_offload_rejected(valid_config):
@@ -144,190 +350,87 @@ def test_cpu_offload_rejected(valid_config):
         config.validate_preload_config(valid_config)
 
 
-def test_cpu_entry_keeps_upstream_behavior():
-    tensor = torch.arange(8)
-    entry = transport.NPUTensorEntry.from_tensor(tensor, "buffer")
-    assert type(entry) is TensorEntry
-    torch.testing.assert_close(entry.rebuild(0), tensor)
-
-
-def test_npu_entry_retargets_device_without_changing_original_args(monkeypatch):
-    module = ModuleType("torch_npu.multiprocessing.reductions")
-    tensor = SimpleNamespace(device=SimpleNamespace(type="npu"))
-    rebuild_npu_tensor = Mock(return_value=tensor)
-    module.__dict__["rebuild_npu_tensor"] = rebuild_npu_tensor
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    monkeypatch.setattr(transport.torch_npu, "get_npu_format", lambda _: transport.ND_FORMAT, raising=False)
-    args = tuple(range(15))
-    entry = transport.NPUTensorEntry("param", ipc_args=args)
-    assert entry.rebuild(3) is tensor
-    received = rebuild_npu_tensor.call_args.args
-    assert received[transport.IPC_DEVICE_INDEX] == 3
-    assert entry.ipc_args == args
-    assert received[:6] == args[:6] and received[7:] == args[7:]
-
-
-def test_nz_export_is_rejected_before_reduction(monkeypatch):
-    reducer = Mock()
-    monkeypatch.setattr(torch.multiprocessing.reductions, "reduce_tensor", reducer)
-    monkeypatch.setattr(transport.torch_npu, "get_npu_format", lambda _: 29, raising=False)
-    tensor = Mock(device=SimpleNamespace(type="npu"))
-    tensor.detach.return_value = tensor
-    with pytest.raises(ValueError, match="NZ IPC"):
-        transport.NPUTensorEntry.from_tensor(tensor, "param")
-    reducer.assert_not_called()
-
-
-def test_external_bytes_deduplicates_storage_and_excludes_cpu():
-    storage = SimpleNamespace(data_ptr=lambda: 123, nbytes=lambda: 4096)
-    tensor = SimpleNamespace(device=SimpleNamespace(type="npu"), untyped_storage=lambda: storage)
-    cpu = torch.ones(100)
-    model = SimpleNamespace(parameters=lambda: iter([tensor, tensor]), buffers=lambda: iter([tensor, cpu]))
-    assert transport.exported_npu_weight_bytes(model) == 4096
-    assert transport.exported_npu_weight_bytes(None) == 0
-
-
-def _loader(mode="zero_copy"):
-    return AscendIpcModelLoader(LoadConfig(load_format="ipc_cache", model_loader_extra_config={"mode": mode}))
-
-
-@pytest.mark.parametrize("mode", ["zero_copy", "copy"])
-def test_binding_preserves_tied_parameter_identity(mode):
-    model = torch.nn.Module()
-    model.weight = torch.nn.Parameter(torch.empty(4, device="meta"))
-    model.tied = model.weight
-    model.register_buffer("cache", torch.empty(2, device="meta"), persistent=False)
-    source = torch.arange(4, dtype=torch.float32)
-    state = WeightCacheState(
-        entries={
-            "weight": TensorEntry.from_tensor(source, "param"),
-            "cache": TensorEntry.from_tensor(source[:2], "buffer"),
-        },
-        aliases={"tied": "weight"},
-        attrs={},
-    )
-    _loader(mode)._apply_entries(model, state, 0)
-    assert model.weight is model.tied
-    torch.testing.assert_close(model.weight, source)
-    assert (model.weight.data_ptr() == source.data_ptr()) == (mode == "zero_copy")
-
-
-def test_missing_weight_is_not_materialized_empty():
-    model = torch.nn.Linear(4, 4, device="meta")
-    with pytest.raises(ValueError, match="missing"):
-        _loader()._apply_entries(model, WeightCacheState({}, {}, {}), 0)
-    assert model.weight.is_meta
-
-
-def test_wrong_shape_is_rejected():
-    model = torch.nn.Module()
-    model.weight = torch.nn.Parameter(torch.empty(4, device="meta"))
-    state = WeightCacheState({"weight": TensorEntry.from_tensor(torch.ones(8), "param")}, {}, {})
-    with pytest.raises(ValueError, match="shape or dtype"):
-        _loader()._apply_entries(model, state, 0)
-
-
-@pytest.mark.parametrize("mode", ["zero_copy", "copy"])
-@pytest.mark.parametrize(
-    "invalid_weight,error",
-    [
-        (None, None),
-        ("missing", "Missing pre-processed MoE weight w2_weight"),
-        ("shape", "w2_weight has an incompatible shape or dtype"),
-        ("dtype", "w2_weight has an incompatible shape or dtype"),
-    ],
-)
-def test_moe_method_validates_preprocessed_weights_after_binding(mode, invalid_weight, error):
-    model = torch.nn.Module()
-    model.experts = torch.nn.Module()
-    model.experts.local_num_experts = 2
-    model.experts.hidden_size = 3
-    model.experts.intermediate_size_per_partition = 2
-    model.experts.params_dtype = torch.bfloat16
-    model.experts.moe_config = SimpleNamespace(is_act_and_mul=True)
-    method = object.__new__(AscendUnquantizedFusedMoEMethod)
-    torch.nn.Module.__init__(method)
-    model.experts.quant_method = method
-    source_weights = {
-        "w13_weight": torch.arange(24).reshape(2, 3, 4).to(torch.bfloat16),
-        "w2_weight": torch.arange(12).reshape(2, 2, 3).to(torch.bfloat16),
-    }
-    entries = {}
-    for name, weight in source_weights.items():
-        meta = torch.empty_like(weight.transpose(1, 2), device="meta")
-        model.experts.register_parameter(name, torch.nn.Parameter(meta, requires_grad=False))
-        entries[f"experts.{name}"] = TensorEntry.from_tensor(weight, "param")
-
-    if invalid_weight == "missing":
-        del entries["experts.w2_weight"]
-    elif invalid_weight == "shape":
-        entries["experts.w2_weight"] = TensorEntry.from_tensor(source_weights["w2_weight"].transpose(1, 2), "param")
-    elif invalid_weight == "dtype":
-        entries["experts.w2_weight"] = TensorEntry.from_tensor(source_weights["w2_weight"].float(), "param")
-
-    _loader(mode)._apply_entries(model, WeightCacheState(entries, {}, {}), 0)
-    if error is not None:
-        with weights_already_processed(), pytest.raises(ValueError, match=error):
-            method.process_weights_after_loading(model.experts)
-        return
-
-    storage_ptrs = {name: getattr(model.experts, name).data_ptr() for name in source_weights}
-    with weights_already_processed():
-        method.process_weights_after_loading(model.experts)
-
-    for name, weight in source_weights.items():
-        actual = getattr(model.experts, name)
-        torch.testing.assert_close(actual, weight)
-        assert actual.data_ptr() == storage_ptrs[name]
-        assert (actual.data_ptr() == weight.data_ptr()) == (mode == "zero_copy")
-
-
-def test_zero_copy_reload_does_not_write_shared_weights():
+@pytest.mark.parametrize("operation", ["sleep", "reload_weights", "update_weights", "reset_weights"])
+def test_mutating_operations_reject_only_daemon_owned_weights(operation):
+    private = torch.nn.Module()
+    config.require_private_weights(private, operation)
+    config.require_private_weights(None, operation)
+    shared = torch.nn.Module()
+    config.mark_daemon_owned_weights(shared)
     with pytest.raises(ValueError, match="daemon-owned"):
-        _loader().load_weights(torch.nn.Module(), Mock())
+        config.require_private_weights(shared, operation)
 
 
-def test_patch_is_idempotent_and_updates_cli_binding(require_preload_daemon_api):
-    from vllm.entrypoints.cli import preload
-    from vllm.model_executor.model_loader.weight_cache import daemon
+def test_preprocessed_linear_does_not_transform_shared_weight(monkeypatch):
+    from vllm.model_executor.utils import weights_already_processed
 
-    from vllm_ascend.patch.platform.patch_preload import apply_preload_patch, check_ipc_platform_support
+    from vllm_ascend.ops import linear
 
-    apply_preload_patch()
-    original = daemon._run_daemon_original
-    apply_preload_patch()
-    assert daemon._run_daemon_original is original
-    assert preload.check_ipc_platform_support is check_ipc_platform_support
-
-
-def test_registration_selects_ascend_loader(require_preload_daemon_api, monkeypatch):
-    from vllm.model_executor import model_loader
-    from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
-
-    from vllm_ascend.model_loader.preload import register_preload_loader
-
-    # Restore the real loader registry after exercising the public registration
-    # path, including when another test already registered the Ascend loader.
-    monkeypatch.setitem(model_loader._LOAD_FORMAT_TO_MODEL_LOADER, "ipc_cache", IpcModelLoader)
-    register_preload_loader()
-    register_preload_loader()
-    assert isinstance(model_loader.get_model_loader(LoadConfig(load_format="ipc_cache")), AscendIpcModelLoader)
+    layer = torch.nn.Linear(4, 4)
+    weight = layer.weight
+    transform = Mock(side_effect=AssertionError("shared weights must not be transformed"))
+    monkeypatch.setattr(linear, "maybe_trans_nz", transform)
+    with weights_already_processed():
+        linear.AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
+    assert layer.weight is weight
+    transform.assert_not_called()
 
 
-def test_nd_export_uses_torch_npu_patched_reducer(monkeypatch):
-    tensor = Mock(device=SimpleNamespace(type="npu"))
-    tensor.detach.return_value = tensor
-    reducer = Mock(return_value=(object(), tuple(range(15))))
-    monkeypatch.setattr(torch.multiprocessing.reductions, "reduce_tensor", reducer)
-    monkeypatch.setattr(transport.torch_npu, "get_npu_format", lambda _: transport.ND_FORMAT, raising=False)
-    entry = transport.NPUTensorEntry.from_tensor(tensor, "param")
-    assert entry.ipc_args == tuple(range(15))
-    reducer.assert_called_once_with(tensor)
+@pytest.mark.parametrize("separate_storages", [False, True])
+def test_rope_globals_bind_imported_buffers_and_preserve_fast_path(monkeypatch, separate_storages):
+    from vllm_ascend.ops import rotary_embedding as rope
+
+    model = object.__new__(rope.AscendRotaryEmbedding)
+    torch.nn.Module.__init__(model)
+    interleaved = torch.arange(48, dtype=torch.float32).reshape(6, 2, 4)
+    cos, sin = interleaved[:, 0], interleaved[:, 1]
+    model.register_buffer("cos_sin_cache", torch.ones(6, 8))
+    model.register_buffer("_rope_derived_cos_cache", cos.clone() if separate_storages else cos)
+    model.register_buffer("_rope_derived_sin_cache", sin.clone() if separate_storages else sin)
+    for name in ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat"):
+        monkeypatch.setattr(rope, name, None)
+    rope.rebind_rope_caches(model)
+    assert rope._cos_sin_cache is model.cos_sin_cache
+    torch.testing.assert_close(rope._cos_sin_flat, interleaved.flatten(0, 1))
+    if separate_storages:
+        assert rope._cos_sin_flat is model._rope_preload_interleaved_cache
+        assert "_rope_preload_interleaved_cache" not in model.state_dict()
+    else:
+        assert rope._cos_sin_flat.data_ptr() == interleaved.data_ptr()
+        assert not hasattr(model, "_rope_preload_interleaved_cache")
+
+
+@pytest.mark.parametrize("rotary_class", ["AscendYaRNRotaryEmbedding", "AscendGemma4RotaryEmbedding"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rope_without_derived_buffers_rebinds_meta_cache(monkeypatch, rotary_class, dtype):
+    from vllm_ascend.ops import rotary_embedding as rope
+
+    model = object.__new__(getattr(rope, rotary_class))
+    torch.nn.Module.__init__(model)
+    model.register_buffer("cos_sin_cache", torch.empty(16, 8, dtype=dtype, device="meta"), persistent=False)
+    for name in ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat", "_cos_slice", "_sin_slice"):
+        monkeypatch.setattr(rope, name, None)
+    rope._record_cos_sin_cache(model.cos_sin_cache)
+    cache = torch.arange(128, dtype=torch.float32).reshape(16, 8).to(dtype)
+    # IPC binding replaces the meta buffer with the daemon's storage.
+    model._buffers["cos_sin_cache"] = cache
+    assert rope._cos_sin_cache.is_meta
+    rope.rebind_rope_caches(model)
+    assert rope._cos_sin_cache is cache
+    assert rope._cos_cache is rope._sin_cache is rope._cos_sin_flat is None
+
+    monkeypatch.setattr(rope, "_cos", torch.ones(1, 2, 1, 8, dtype=dtype))
+    monkeypatch.setattr(rope, "_sin", torch.zeros(1, 2, 1, 8, dtype=dtype))
+    positions = torch.tensor([1, 3])
+    rope.update_cos_sin(positions)
+    torch.testing.assert_close(rope._cos_slice, cache[positions, :4].repeat(1, 2).reshape(1, 2, 1, 8))
+    torch.testing.assert_close(rope._sin_slice, cache[positions, 4:].repeat(1, 2).reshape(1, 2, 1, 8))
 
 
 @pytest.mark.parametrize("failure_stage", ["construction", "rope_rebind"])
 def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, failure_stage):
     from vllm.model_executor.layers import rotary_embedding as upstream_rope
+    from vllm.model_executor.model_loader.ipc_weight_cache_loader import IpcWeightCacheLoader
 
     from vllm_ascend.ops import rotary_embedding as rope
 
@@ -356,10 +459,13 @@ def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, fail
         rope._cos_sin_cache = object()
         raise RuntimeError("IPC build failure")
 
-    monkeypatch.setattr(AscendIpcModelLoader.__bases__[0], "_build_model", build_model)
+    monkeypatch.setattr(IpcWeightCacheLoader, "_build_model", build_model)
     monkeypatch.setattr(rope, "rebind_rope_caches", rebind)
+    state = WeightCacheState(manifest={"tensors": {}}, storages=[], aliases={}, attrs={})
+    loader = _loader()
     with pytest.raises(RuntimeError, match="IPC build failure"):
-        _loader()._build_model(cfg, None, "", WeightCacheState({}, {}, {}))
+        loader._build_model(cfg, None, "", state)
+    assert not loader._imported_daemon_weights
     assert context == original_context
     assert upstream_rope._ROPE_DICT is instances
     assert instances == original_rope
@@ -367,9 +473,13 @@ def test_failed_ipc_build_restores_rope_and_attention_registry(monkeypatch, fail
 
 
 def test_failed_constructor_removes_only_its_new_model_hooks(monkeypatch):
+    import sys
+    from collections import OrderedDict
+    from types import ModuleType
+
     from torch.utils.hooks import RemovableHandle
 
-    from vllm_ascend.model_loader.preload.loader import _model_construction_state
+    from vllm_ascend.model_loader.preload.utils import model_construction_state
 
     class HookedModel(torch.nn.Module):
         def __init__(self, hooks):
@@ -380,13 +490,13 @@ def test_failed_constructor_removes_only_its_new_model_hooks(monkeypatch):
         def callback(self):
             pass
 
-    hooks: OrderedDict[int, Callable[..., object]] = OrderedDict()
+    hooks: OrderedDict = OrderedDict()
     existing = HookedModel(hooks)
     dynamo = ModuleType("torch._dynamo.convert_frame")
     dynamo.__dict__["_bytecode_hooks"] = hooks
     monkeypatch.setitem(sys.modules, dynamo.__name__, dynamo)
     cfg = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
-    with pytest.raises(RuntimeError, match="discard"), _model_construction_state(cfg):
+    with pytest.raises(RuntimeError, match="discard"), model_construction_state(cfg):
         discarded = HookedModel(hooks)
         unrelated = RemovableHandle(hooks)
         hooks[unrelated.id] = lambda: None
@@ -398,284 +508,70 @@ def test_failed_constructor_removes_only_its_new_model_hooks(monkeypatch):
 
 @pytest.mark.parametrize("failure", ["unavailable", "mismatch"])
 @pytest.mark.parametrize("fallback", [False, True])
-def test_cache_failure_obeys_upstream_fallback_policy(valid_config, monkeypatch, failure, fallback):
-    from vllm.model_executor.model_loader.weight_cache import ipc_loader
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        CacheConfigMismatchError,
-        WeightCacheUnavailableError,
-    )
+def test_cache_failure_obeys_upstream_fallback_policy(monkeypatch, loader_setup, failure, fallback):
+    from vllm.preload.protocol import CacheConfigMismatchError
 
-    loader = _loader()
-    loader.fallback = fallback
-    # This CPU test exercises failure routing, not platform registration. Old
-    # vLLM intentionally retains its CUDA-only gate when our adapter is disabled.
-    monkeypatch.setattr(ipc_loader, "check_ipc_platform_support", lambda: None)
-    # Newer vLLM records zero-copy fallback by socket path. Keep device UUID
-    # discovery out of this CPU-only failure-routing test.
-    monkeypatch.setattr(loader, "_resolve_socket_path", lambda: "/tmp/ascend-preload-test.sock")
-    exception = (
-        WeightCacheUnavailableError("unavailable") if failure == "unavailable" else CacheConfigMismatchError("mismatch")
-    )
-    monkeypatch.setattr(loader, "_fetch_entries", Mock(side_effect=exception))
-    disk_model = object()
+    upstream = loader_setup
+    loader = _loader(fallback=fallback)
+    error = WeightCacheUnavailableError(failure) if failure == "unavailable" else CacheConfigMismatchError(failure)
+    monkeypatch.setattr(loader, "_fetch_state", Mock(side_effect=error))
+    disk_model = torch.nn.Module()
     disk_load = Mock(return_value=disk_model)
-    monkeypatch.setattr(loader, "_fallback_load", disk_load)
+    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", disk_load)
     if fallback:
-        assert loader.load_model(valid_config, valid_config.model_config) is disk_model
+        assert loader.load_model(SimpleNamespace(), SimpleNamespace()) is disk_model
         disk_load.assert_called_once()
+        config.require_private_weights(disk_model, "reset_weights")
     else:
-        with pytest.raises(type(exception)):
-            loader.load_model(valid_config, valid_config.model_config)
+        with pytest.raises(type(error)):
+            loader.load_model(SimpleNamespace(), SimpleNamespace())
         disk_load.assert_not_called()
 
 
-def test_copy_has_no_external_weight_budget(valid_config, monkeypatch, require_daemon_memory_query):
-    loader = _loader("copy")
-    query = Mock(return_value=4096)
-    monkeypatch.setattr(loader, "_daemon_memory", query)
-    assert loader.get_external_weight_memory(valid_config) == 0
-    assert loader.resident_cache_memory == 4096
-    query.assert_called_once()
-
-
-def test_zero_copy_counts_external_weights_once(valid_config, monkeypatch, require_daemon_memory_query):
-    loader = _loader()
-    query = Mock(return_value=4096)
-    monkeypatch.setattr(loader, "_daemon_memory", query)
-    assert loader.mode == "zero_copy"
-    assert loader.get_external_weight_memory(valid_config) == 4096
-    query.assert_called_once()
-
-
-def test_external_memory_budget_avoids_false_startup_oom(require_external_weight_budget):
-    from vllm.v1.worker.utils import request_memory
-
-    snapshot = SimpleNamespace(total_memory=1000, free_memory=650, device_="npu:0")
-    cache = SimpleNamespace(
-        gpu_memory_utilization=0.9,
-        resolved_gpu_memory_utilization=0.9,
-        enable_extensible_kv_cache=False,
-    )
-    assert request_memory(snapshot, cache, external_weight_memory=300) == 600
-    with pytest.raises(ValueError, match="Free memory"):
-        request_memory(snapshot, cache)
-    with pytest.raises(ValueError, match="exceed"):
-        request_memory(snapshot, cache, external_weight_memory=900)
-
-
-def test_preprocessed_linear_does_not_transform_shared_weight(monkeypatch):
-    from vllm.model_executor.utils import weights_already_processed
-
-    from vllm_ascend.ops import linear
-
-    layer = torch.nn.Linear(4, 4)
-    weight = layer.weight
-    transform = Mock(side_effect=AssertionError("shared weights must not be transformed"))
-    monkeypatch.setattr(linear, "maybe_trans_nz", transform)
-    with weights_already_processed():
-        linear.AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-    assert layer.weight is weight
-    transform.assert_not_called()
-
-
-@pytest.mark.parametrize("operation", ["sleep", "reload_weights", "update_weights"])
-def test_mutating_operations_reject_shared_weights(operation):
-    with pytest.raises(ValueError, match="daemon-owned"):
-        config.require_private_weights(_loader().load_config, operation)
-    config.require_private_weights(_loader("copy").load_config, operation)
-
-
-@pytest.mark.parametrize("copy", [False, True])
-def test_rope_globals_bind_imported_buffers_and_preserve_fast_path(monkeypatch, copy):
-    from vllm_ascend.ops import rotary_embedding as rope
-
-    model = object.__new__(rope.AscendRotaryEmbedding)
-    torch.nn.Module.__init__(model)
-    interleaved = torch.arange(48, dtype=torch.float32).reshape(6, 2, 4)
-    cos, sin = interleaved[:, 0], interleaved[:, 1]
-    model.register_buffer("cos_sin_cache", torch.ones(6, 8))
-    model.register_buffer("_rope_derived_cos_cache", cos.clone() if copy else cos)
-    model.register_buffer("_rope_derived_sin_cache", sin.clone() if copy else sin)
-    for name in ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat"):
-        monkeypatch.setattr(rope, name, None)
-    rope.rebind_rope_caches(model)
-    assert rope._cos_sin_cache is model.cos_sin_cache
-    torch.testing.assert_close(rope._cos_sin_flat, interleaved.flatten(0, 1))
-    if copy:
-        assert rope._cos_sin_flat is model._rope_preload_interleaved_cache
-        assert "_rope_preload_interleaved_cache" not in model.state_dict()
-    else:
-        assert rope._cos_sin_flat.data_ptr() == interleaved.data_ptr()
-
-
-@pytest.mark.parametrize("rotary_class", ["AscendYaRNRotaryEmbedding", "AscendGemma4RotaryEmbedding"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("mode", ["zero_copy", "copy"])
-def test_rope_without_derived_buffers_rebinds_meta_cache(monkeypatch, rotary_class, dtype, mode):
-    from vllm_ascend.ops import rotary_embedding as rope
-
-    # Isolate the real class's buffer replacement contract from op dispatch.
-    model = object.__new__(getattr(rope, rotary_class))
-    torch.nn.Module.__init__(model)
-    model.register_buffer("cos_sin_cache", torch.empty(16, 8, dtype=dtype, device="meta"), persistent=False)
-    for name in ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat", "_cos_slice", "_sin_slice"):
-        monkeypatch.setattr(rope, name, None)
-    rope._record_cos_sin_cache(model.cos_sin_cache)
-    cache = torch.arange(128, dtype=torch.float32).reshape(16, 8).to(dtype)
-    state = WeightCacheState({"cos_sin_cache": TensorEntry.from_tensor(cache, "buffer")}, {}, {})
-    _loader(mode)._apply_entries(model, state, 0)
-    assert rope._cos_sin_cache.is_meta
-    rope.rebind_rope_caches(model)
-    assert rope._cos_sin_cache is model.cos_sin_cache
-    assert not rope._cos_sin_cache.is_meta
-    assert rope._cos_cache is rope._sin_cache is rope._cos_sin_flat is None
-    assert (model.cos_sin_cache.data_ptr() == cache.data_ptr()) == (mode == "zero_copy")
-
-    monkeypatch.setattr(rope, "_cos", torch.ones(1, 2, 1, 8, dtype=dtype))
-    monkeypatch.setattr(rope, "_sin", torch.zeros(1, 2, 1, 8, dtype=dtype))
-    positions = torch.tensor([1, 3])
-    rope.update_cos_sin(positions)
-    expected_cos = cache[positions, :4].repeat(1, 2).reshape(1, 2, 1, 8)
-    expected_sin = cache[positions, 4:].repeat(1, 2).reshape(1, 2, 1, 8)
-    torch.testing.assert_close(rope._cos_slice, expected_cos)
-    torch.testing.assert_close(rope._sin_slice, expected_sin)
-
-
-def test_fp32_weight_reload_preserves_graph_storage(monkeypatch):
-    from vllm_ascend.ops import linear
-
-    layer = torch.nn.Linear(4, 4)
-    layer.precast_fp32_weight = True
-    layer.skip_weight_nz_conversion = True
-    layer.prefix = "test"
-    # Loaded inference weights are not trainable. vLLM 0.32 copies into the
-    # existing parameter when preserving graph-captured storage.
-    layer.weight_fp32 = torch.nn.Parameter(torch.zeros_like(layer.weight), requires_grad=False)
-    previous = layer.weight_fp32
-    monkeypatch.setattr(linear, "_should_keep_nd_for_compatibility_weight", lambda _: False)
-    monkeypatch.setattr(linear, "_should_reshape_wo_a_to_3d", lambda *_: False)
-    linear.AscendUnquantizedLinearMethod().process_weights_after_loading(layer)
-    assert layer.weight_fp32 is previous
-    torch.testing.assert_close(layer.weight_fp32, layer.weight)
-
-
-@pytest.fixture
-def daemon_loading_setup(monkeypatch):
-    from vllm_ascend import ascend_forward_context, ops, utils
-    from vllm_ascend.model_loader.preload import daemon
-
-    # Isolate device/operator bootstrap; exercise the actual config scopes.
-    monkeypatch.setattr(daemon, "validate_preload_config", Mock())
-    monkeypatch.setattr(daemon.current_platform, "logical_device_id_to_visible_device_id", lambda rank: rank)
-    monkeypatch.setattr(torch.npu, "set_device", Mock())
-    monkeypatch.setattr(torch.npu, "config", SimpleNamespace(allow_internal_format=False))
-    monkeypatch.setattr(ascend_forward_context, "sync_v2_extra_kwargs", Mock(), raising=False)
-    monkeypatch.setattr(ops, "register_dummy_fusion_op", Mock(), raising=False)
-    for name in ("adapt_patch", "register_ascend_customop", "register_ascend_fla_customop"):
-        monkeypatch.setattr(utils, name, Mock(), raising=False)
-    monkeypatch.setattr(daemon, "set_random_seed", Mock())
-    return daemon
-
-
 @pytest.mark.parametrize("nnodes", [1, 2])
-def test_daemon_load_retains_its_rendezvous(monkeypatch, daemon_loading_setup, nnodes):
-    from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none, set_current_vllm_config
+def test_daemon_init_config_retains_its_rendezvous(nnodes):
+    from vllm_ascend.model_loader.preload.utils import daemon_init_config
 
-    from vllm_ascend import utils
-
-    daemon = daemon_loading_setup
-    instance = daemon.AscendWeightCacheDaemon.__new__(daemon.AscendWeightCacheDaemon)
-    instance.vllm_config = _config()
-    instance.model_config = instance.vllm_config.model_config
-    instance.model_config.seed = 0
-    parallel = instance.vllm_config.parallel_config
-    parallel.nnodes = nnodes
-    parallel.master_addr = "engine-host"
-    parallel.master_port = 29501
-    instance.distributed_init_method = "tcp://127.0.0.1:29601"
-    instance.local_rank = 0
-    previous_config = get_current_vllm_config_or_none()
-
-    def load_upstream(self):
-        current = get_current_vllm_config()
-        assert current.parallel_config.data_parallel_size == 1
-        assert utils.get_hccl_config_for_pg_options("world") == utils.get_default_buffer_config()
-        if nnodes > 1:
-            assert current is not self.vllm_config
-            assert current.parallel_config.master_addr == "127.0.0.1"
-            assert current.parallel_config.master_port == 29601
-        else:
-            assert current is self.vllm_config
-        # Upstream switches to the original config for model construction.
-        with set_current_vllm_config(self.vllm_config):
-            assert get_current_vllm_config() is self.vllm_config
-        assert get_current_vllm_config() is current
-
-    load_mock = Mock(side_effect=lambda: load_upstream(instance))
-    # The platform patch rebinds upstream.WeightCacheDaemon to the subclass.
-    monkeypatch.setattr(daemon.AscendWeightCacheDaemon.__bases__[0], "load_model", load_mock)
-    instance.load_model()
-    load_mock.assert_called_once()
-    assert get_current_vllm_config_or_none() is previous_config
-    assert parallel.master_addr == "engine-host"
-    assert parallel.master_port == 29501
-
-
-def test_daemon_load_restores_config_after_failure(monkeypatch, daemon_loading_setup):
-    from vllm.config import get_current_vllm_config_or_none
-
-    daemon = daemon_loading_setup
-    instance = daemon.AscendWeightCacheDaemon.__new__(daemon.AscendWeightCacheDaemon)
-    instance.vllm_config = _config()
-    instance.vllm_config.parallel_config.nnodes = 1
-    instance.model_config = instance.vllm_config.model_config
-    instance.model_config.seed = 0
-    instance.local_rank = 0
-    previous_config = get_current_vllm_config_or_none()
-    monkeypatch.setattr(
-        daemon.AscendWeightCacheDaemon.__bases__[0], "load_model", Mock(side_effect=RuntimeError("load failed"))
-    )
-    with pytest.raises(RuntimeError, match="load failed"):
-        instance.load_model()
-    assert get_current_vllm_config_or_none() is previous_config
+    cfg = _vllm_config()
+    cfg.parallel_config.nnodes = nnodes
+    cfg.parallel_config.master_addr = "engine-host"
+    cfg.parallel_config.master_port = 29501
+    init = daemon_init_config(cfg, "tcp://127.0.0.1:29601")
+    if nnodes == 1:
+        assert init is cfg
+    else:
+        assert init is not cfg
+        assert (init.parallel_config.master_addr, init.parallel_config.master_port) == ("127.0.0.1", 29601)
+    assert (cfg.parallel_config.master_addr, cfg.parallel_config.master_port) == ("engine-host", 29501)
 
 
 @pytest.mark.parametrize("rendezvous", ["tcp://127.0.0.1", "file:///tmp/preload-rendezvous"])
 def test_multinode_daemon_rejects_invalid_rendezvous(rendezvous):
-    from vllm_ascend.model_loader.preload import daemon
+    from vllm_ascend.model_loader.preload.utils import daemon_init_config
 
-    instance = daemon.AscendWeightCacheDaemon.__new__(daemon.AscendWeightCacheDaemon)
-    instance.vllm_config = _config()
-    instance.vllm_config.parallel_config.nnodes = 2
-    instance.distributed_init_method = rendezvous
+    cfg = _vllm_config()
+    cfg.parallel_config.nnodes = 2
     with pytest.raises(ValueError, match="TCP rendezvous"):
-        instance._get_daemon_init_config()
+        daemon_init_config(cfg, rendezvous)
 
 
-def test_daemon_memory_logging_uses_native_npu_allocator(monkeypatch):
-    import runpy
-    from pathlib import Path
+def test_daemon_load_restores_config_after_failure(monkeypatch):
+    from vllm.config import get_current_vllm_config_or_none
 
-    native_memory_allocated = Mock()
-    native_memory_stats = Mock()
-    native_memory_reserved = Mock()
-    native_reset_peak_memory_stats = Mock()
-    native_mem_get_info = Mock()
-    npu = SimpleNamespace(
-        empty_cache=Mock(),
-        memory_stats=native_memory_stats,
-        memory_allocated=native_memory_allocated,
-        memory_reserved=native_memory_reserved,
-        reset_peak_memory_stats=native_reset_peak_memory_stats,
-        mem_get_info=native_mem_get_info,
+    monkeypatch.setattr(ascend_daemon, "prepare_daemon_process", Mock())
+    instance = ascend_daemon.AscendWeightCacheDaemon.__new__(ascend_daemon.AscendWeightCacheDaemon)
+    instance.vllm_config = _vllm_config()
+    instance.vllm_config.parallel_config.nnodes = 1
+    instance.model_config = SimpleNamespace(seed=0)
+    instance.device_index = 0
+    instance.distributed_init_method = "tcp://127.0.0.1:29601"
+    previous_config = get_current_vllm_config_or_none()
+    monkeypatch.setattr(
+        ascend_daemon.AscendWeightCacheDaemon.__bases__[0], "load_model", Mock(side_effect=RuntimeError("load failed"))
     )
-    accelerator = SimpleNamespace()
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(npu=npu, accelerator=accelerator))
-
-    patch_file = Path(__file__).parents[4] / "vllm_ascend/patch/platform/patch_torch_accelerator.py"
-    runpy.run_path(str(patch_file))
-
-    assert accelerator.memory_allocated is native_memory_allocated
+    with pytest.raises(RuntimeError, match="load failed"):
+        instance.load_model()
+    assert get_current_vllm_config_or_none() is previous_config
 
 
 def test_device_uuid_is_a_protocol_string(monkeypatch):
@@ -687,158 +583,6 @@ def test_device_uuid_is_a_protocol_string(monkeypatch):
 
     monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: SimpleNamespace(uuid=NativeUUID()))
     assert NPUPlatform.get_device_uuid(0).encode() == b"00cc0800-d000-0000-0000-fc1803570b75"
-
-
-@pytest.mark.parametrize("missing", ["exported_weight_bytes", "release_distributed"])
-def test_registration_keeps_old_vllm_loaders_untouched(monkeypatch, missing):
-    from vllm.model_executor import model_loader
-    from vllm.model_executor.model_loader.weight_cache import daemon, ipc_loader, protocol
-
-    from vllm_ascend.model_loader.preload import register_preload_loader
-    from vllm_ascend.patch.platform.patch_preload import apply_preload_patch
-
-    register = Mock()
-    monkeypatch.setattr(model_loader, "register_model_loader", register)
-    if missing == "exported_weight_bytes":
-        monkeypatch.delattr(daemon, missing, raising=False)
-    else:
-        # release_distributed may be inherited by the already-patched class;
-        # substitute the class rather than deleting an inherited attribute.
-        monkeypatch.setattr(daemon, "WeightCacheDaemon", SimpleNamespace())
-    bindings = (daemon._run_daemon, daemon.TensorEntry, protocol.check_ipc_platform_support)
-    loaders = dict(model_loader._LOAD_FORMAT_TO_MODEL_LOADER)
-    platform_check = ipc_loader.check_ipc_platform_support
-    register_preload_loader()
-    apply_preload_patch()
-    register.assert_not_called()
-    assert loaders == model_loader._LOAD_FORMAT_TO_MODEL_LOADER
-    assert bindings == (daemon._run_daemon, daemon.TensorEntry, protocol.check_ipc_platform_support)
-    assert ipc_loader.check_ipc_platform_support is platform_check
-
-
-@pytest.mark.parametrize("plugin_failure", [False, True])
-def test_spawn_entry_bootstraps_plugins_before_upstream_daemon(monkeypatch, plugin_failure):
-    from vllm import plugins
-
-    import vllm_ascend
-    from vllm_ascend.model_loader.preload import daemon
-    from vllm_ascend.patch.platform import patch_preload
-
-    order = []
-    monkeypatch.setattr(vllm_ascend, "_ensure_global_patch", lambda: order.append("global patches"))
-    monkeypatch.setattr(patch_preload, "apply_preload_patch", lambda: order.append("device adapters"))
-
-    def load_plugins():
-        order.append("general plugins")
-        if plugin_failure:
-            raise RuntimeError("plugin initialization failed")
-
-    monkeypatch.setattr(plugins, "load_general_plugins", load_plugins)
-    run = Mock(side_effect=lambda *_, **__: order.append("upstream"))
-    # This is an execution-boundary stub, not a fabricated upstream capability.
-    monkeypatch.setattr(daemon.upstream, "_run_daemon_original", run, raising=False)
-    if plugin_failure:
-        with pytest.raises(RuntimeError, match="plugin initialization failed"):
-            daemon.run_ascend_daemon(0, 0, "config", "rendezvous", "socket", "queue")
-        assert order == ["global patches", "device adapters", "general plugins"]
-        run.assert_not_called()
-    else:
-        daemon.run_ascend_daemon(0, 0, "config", "rendezvous", "socket", "queue")
-        assert order == ["global patches", "device adapters", "general plugins", "upstream"]
-        run.assert_called_once_with(0, 0, "config", "rendezvous", "socket", "queue")
-
-
-@pytest.mark.parametrize("fallback", [False, True])
-@pytest.mark.parametrize("rebind_fails", [False, True])
-def test_copy_release_waits_for_rope_rebind(valid_config, monkeypatch, fallback, rebind_fails):
-    from vllm.model_executor.model_loader.weight_cache import ipc_loader
-
-    from vllm_ascend.ops import rotary_embedding as rope
-
-    loader = _loader("copy")
-    loader.fallback = fallback
-    valid_config.device_config = SimpleNamespace(device="cpu:0")
-    valid_config.compilation_config = SimpleNamespace(static_forward_context={})
-    model = torch.nn.Module()
-    disk_model = torch.nn.Module()
-    order = []
-    monkeypatch.setattr(ipc_loader, "check_ipc_platform_support", lambda: None)
-    monkeypatch.setattr(loader, "_fetch_entries", Mock(return_value=WeightCacheState({}, {}, {})))
-    monkeypatch.setattr(ipc_loader, "initialize_model", Mock(return_value=model))
-    monkeypatch.setattr(ipc_loader, "check_ipc_quant_support", lambda _: None)
-    monkeypatch.setattr(ipc_loader, "process_weights_after_loading", lambda *_: None)
-    monkeypatch.setattr(ipc_loader, "_materialize_remaining_meta_tensors", lambda *_: None)
-    release = Mock(side_effect=lambda: order.append("release"))
-    monkeypatch.setattr(ipc_loader.IpcModelLoader, "_send_release", release)
-    monkeypatch.setattr(torch.npu, "synchronize", lambda: None)
-    monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(100, 1000), (300, 1000)]))
-    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-
-    def rebind(built_model):
-        assert built_model is model
-        release.assert_not_called()
-        order.append("rebind")
-        if rebind_fails:
-            raise RuntimeError("injected RoPE rebind failure")
-
-    def fallback_load(*_):
-        order.append("disk fallback")
-        return disk_model
-
-    monkeypatch.setattr(rope, "rebind_rope_caches", rebind)
-    monkeypatch.setattr(loader, "_fallback_load", fallback_load)
-    # Exercise Core's actual build and failure routing, including its release
-    # before disk fallback. Replacing _build_model would hide the regression.
-    if rebind_fails and not fallback:
-        with pytest.raises(RuntimeError, match="injected RoPE rebind failure"):
-            loader.load_model(valid_config, valid_config.model_config)
-        assert order == ["rebind"]
-        release.assert_not_called()
-    else:
-        result = loader.load_model(valid_config, valid_config.model_config)
-        assert result is (disk_model if rebind_fails else model)
-        assert order == (["rebind", "release", "disk fallback"] if rebind_fails else ["rebind", "release"])
-        release.assert_called_once_with()
-        assert result._ascend_preload_released_cache_bytes == 200
-    assert not loader._defer_copy_release
-
-
-def test_copy_finishes_imported_storage_reads_before_release(monkeypatch):
-    from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
-
-    order = []
-    monkeypatch.setattr(torch.npu, "synchronize", lambda: order.append("complete copies"))
-    monkeypatch.setattr(torch.npu, "mem_get_info", Mock(side_effect=[(100, 1000), (300, 1000)]))
-    monkeypatch.setattr(IpcModelLoader, "_send_release", lambda _: order.append("release daemon weights"))
-    loader = _loader("copy")
-    loader._send_release()
-    assert order == ["complete copies", "release daemon weights"]
-    assert loader._released_cache_memory == 200
-
-
-@pytest.mark.parametrize("resident,released", [(4096, 0), (4096, 2048), (4096, 8192), (0, 4096)])
-def test_copy_release_is_not_counted_as_negative_engine_memory(monkeypatch, resident, released):
-    from contextlib import nullcontext
-
-    from vllm_ascend.worker import worker
-
-    instance = worker.NPUWorker.__new__(worker.NPUWorker)
-    instance.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(enable_sleep_mode=False), weight_transfer_config=None
-    )
-    model = torch.nn.Module()
-    model._ascend_preload_released_cache_bytes = released
-    instance.model_runner = Mock(get_model=Mock(return_value=model))
-    instance._preload_copy_cache_memory = resident
-    instance.init_snapshot = SimpleNamespace(free_memory=1000, cuda_memory=9000, non_torch_memory=8000)
-    monkeypatch.setattr(worker, "set_current_vllm_config", lambda _: nullcontext())
-    instance.load_model()
-    correction = min(resident, released)
-    assert instance.init_snapshot.free_memory == 1000 + correction
-    assert instance.init_snapshot.cuda_memory == 9000 - correction
-    assert instance.init_snapshot.non_torch_memory == 8000 - correction
-    instance.load_model()
-    assert instance.init_snapshot.free_memory == 1000 + correction
 
 
 @pytest.mark.parametrize(
@@ -854,34 +598,27 @@ def test_copy_release_is_not_counted_as_negative_engine_memory(monkeypatch, resi
     ],
 )
 def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
-    valid_config, monkeypatch, failure, producer_status, initial_free, observed_release, correction
+    monkeypatch, loader_setup, failure, producer_status, initial_free, observed_release, correction
 ):
     from contextlib import contextmanager, nullcontext
 
-    from vllm.model_executor.model_loader.weight_cache import ipc_loader, utils
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        CacheConfigMismatchError,
-        WeightCacheUnavailableError,
-    )
+    from vllm.preload import utils
+    from vllm.preload.protocol import CacheConfigMismatchError
 
     from vllm_ascend.worker import worker
 
+    upstream = loader_setup
     external_bytes = 300
     socket_path = "/tmp/ascend-preload-test.sock"
     charges = utils.ExternalWeightCharges()
     with charges.track():
-        utils.record_external_weight_charge(socket_path, False, external_bytes)
+        utils.record_external_weight_charge(socket_path, external_bytes)
 
+    vllm_config = _vllm_config()
     loader = _loader()
-    monkeypatch.setattr(ipc_loader, "check_ipc_platform_support", lambda: None)
     monkeypatch.setattr(loader, "_resolve_socket_path", lambda: socket_path)
     error = WeightCacheUnavailableError if failure == "unavailable" else CacheConfigMismatchError
-    monkeypatch.setattr(loader, "_fetch_entries", Mock(side_effect=error(failure)))
-
-    def load_model():
-        assert loader.load_model(valid_config, valid_config.model_config) is model
-
-    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(loader, "_fetch_state", Mock(side_effect=error(failure)))
     monkeypatch.setattr(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 135})
 
     model = torch.nn.Module()
@@ -891,18 +628,22 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     initial_non_torch = total_memory - initial_free
     after_disk_load = SimpleNamespace(non_torch_memory=initial_non_torch)
 
+    def load_model():
+        assert loader.load_model(vllm_config, vllm_config.model_config) is model
+
     def disk_load(*args):
         # No release at fallback entry. HBM changes while loading from disk.
         after_disk_load.non_torch_memory -= observed_release
         return model
 
-    monkeypatch.setattr(ipc_loader.IpcModelLoader, "_fallback_load", disk_load)
+    monkeypatch.setattr(upstream.IpcWeightCacheLoader, "_fallback_load", disk_load)
     sample = Mock(return_value=after_disk_load)
     monkeypatch.setattr(worker, "MemorySnapshot", sample)
     # A second RPC would time out, which upstream's fallback wrapper reports
-    # as zero external bytes. Reconciliation should not make that RPC.
+    # as zero external bytes. Reconciliation must not make that RPC.
     probe = Mock(return_value=SimpleNamespace(get_external_weight_memory=Mock(return_value=0)))
     monkeypatch.setattr(worker, "get_model_loader", probe)
+    monkeypatch.setattr(worker, "shared_expert_tp_enable", lambda: False)
 
     @contextmanager
     def profile(snapshot, weights_memory):
@@ -917,17 +658,18 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
 
     instance = worker.NPUWorker.__new__(worker.NPUWorker)
     instance.device = torch.device("cpu")
-    valid_config.device_config = SimpleNamespace(device=instance.device)
-    valid_config.weight_transfer_config = None
-    valid_config.attention_config = SimpleNamespace(hisparse_config=None)
-    valid_config.kv_transfer_config = None
-    valid_config.cache_config.kv_cache_memory_bytes = None
-    valid_config.cache_config.gpu_memory_utilization = 0.225
-    valid_config.cache_config.resolved_gpu_memory_utilization = 0.225
-    valid_config.cache_config.enable_extensible_kv_cache = False
-    instance.vllm_config = valid_config
-    instance.parallel_config = valid_config.parallel_config
-    instance.cache_config = valid_config.cache_config
+    instance.worker_sentinel = None
+    vllm_config.device_config = SimpleNamespace(device=instance.device)
+    vllm_config.weight_transfer_config = None
+    vllm_config.attention_config = SimpleNamespace(hisparse_config=None)
+    vllm_config.kv_transfer_config = None
+    vllm_config.cache_config.kv_cache_memory_bytes = None
+    vllm_config.cache_config.gpu_memory_utilization = 0.225
+    vllm_config.cache_config.resolved_gpu_memory_utilization = 0.225
+    vllm_config.cache_config.enable_extensible_kv_cache = False
+    instance.vllm_config = vllm_config
+    instance.parallel_config = vllm_config.parallel_config
+    instance.cache_config = vllm_config.cache_config
     instance.model_runner = SimpleNamespace(
         load_model=load_model,
         get_model=lambda: model,
@@ -951,7 +693,7 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     instance.requested_memory = worker.request_memory(instance.init_snapshot, instance.cache_config, external_bytes)
     instance._scale_kv_cache_memory_for_multi_group = lambda size: size
     instance._apply_kv_offload_decode_memory_constraints = lambda size: size
-    instance._kvpp_cache_allocation_plan = None
+    instance._apply_kvpp_memory_budget = lambda size: size
     monkeypatch.setattr(worker, "set_current_vllm_config", lambda _: nullcontext())
     monkeypatch.setattr(worker, "maybe_apply_startup_plan", lambda _: None)
     monkeypatch.setattr(worker, "memory_profiling", profile)
@@ -970,12 +712,15 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
         instance.load_model()
         kv_bytes = instance.determine_available_memory()
 
+        assert instance._preload_disk_fallback
         assert instance.init_snapshot.free_memory == disk_snapshot.free_memory
         assert instance.init_snapshot.cuda_memory == initial_non_torch - correction
         assert instance.init_snapshot.non_torch_memory == initial_non_torch - correction
         assert instance.requested_memory == disk_budget
         assert instance.non_torch_memory == max(0, runtime_memory - observed_release + correction)
-        assert kv_bytes == disk_budget - private_weights - 15 - instance.non_torch_memory
+        free_after_profile = initial_free + observed_release - private_weights - runtime_memory
+        expected = min(disk_budget - private_weights - 15 - instance.non_torch_memory, free_after_profile)
+        assert kv_bytes == expected
     probe.assert_not_called()
     if producer_status in ("exited", "zombie"):
         sample.assert_called_once_with(device=instance.device)
@@ -983,41 +728,3 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
         sample.assert_not_called()
     assert charges.fallback_bytes == external_bytes
     assert charges.current_bytes == 0
-
-
-def test_daemon_copy_release_collects_cycles_and_hooks_before_acknowledging(monkeypatch):
-    from torch.utils.hooks import RemovableHandle
-
-    from vllm_ascend.model_loader.preload import daemon
-    from vllm_ascend.ops import rotary_embedding as rope
-
-    class CyclicModel(torch.nn.Module):
-        def callback(self):
-            pass
-
-    model = CyclicModel()
-    model.weight = torch.nn.Parameter(torch.ones(4))
-    model.weight.weight_loader = model.callback
-    hooks: OrderedDict[int, Callable[..., object]] = OrderedDict()
-    model._bytecode_hook_handle = RemovableHandle(hooks)
-    hooks[model._bytecode_hook_handle.id] = model.callback
-    reference = weakref.ref(model)
-    instance = daemon.AscendWeightCacheDaemon.__new__(daemon.AscendWeightCacheDaemon)
-    instance.model = model
-    context = {"layer": model}
-    instance.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
-    del model
-    order = []
-    monkeypatch.setattr(rope, "clear_rope_caches", lambda: order.append("clear caches"))
-    monkeypatch.setattr(torch.npu, "ipc_collect", lambda: order.append("collect IPC"))
-
-    def acknowledge(self, connection):
-        assert self.model is None and reference() is None
-        assert not hooks and not context
-        order.append("upstream release")
-
-    monkeypatch.setattr(daemon.AscendWeightCacheDaemon.__bases__[0], "_handle_release", acknowledge)
-    # The patched upstream name points to the Ascend subclass; patch its
-    # actual upstream base so super() retains the production dispatch path.
-    instance._handle_release(None)
-    assert order == ["clear caches", "collect IPC", "upstream release"]
