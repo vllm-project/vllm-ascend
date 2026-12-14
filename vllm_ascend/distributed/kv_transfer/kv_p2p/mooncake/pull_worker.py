@@ -1609,6 +1609,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         self._local_bench_filler = None
         self._local_bench_finished: set[str] = set()
         self._local_bench_groups: tuple[int, ...] = ()
+        self._recving_thread: MooncakePullRecvingThread | None = None
         transfer = vllm_config.kv_transfer_config
         if transfer is not None and transfer.get_from_extra_config("local_decode_benchmark", False):
             parallel = vllm_config.parallel_config
@@ -1628,12 +1629,10 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             self.engine_id = engine_id
             self.xfer_stats = MooncakeKVConnectorStats()
             self.xfer_handshake_metadata = None
-            self._recving_thread = None
             self._local_bench_filler = DecodeBenchConnectorWorker(vllm_config, kv_cache_config)
             self._local_bench_groups = tuple(kv_cache_config.transfer_group_ids)
             return
         super().__init__(vllm_config, engine_id, kv_cache_config)
-        self._recving_thread: MooncakePullRecvingThread | None = None
 
     def _build_recving_thread(
         self, thread_cls: type[_ReceivingThreadT], ready_event: threading.Event, **kwargs: Any
