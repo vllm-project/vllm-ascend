@@ -20,7 +20,8 @@ def small_k():
     return torch.ops._C_ascend._try_small_k
 
 
-def test_small_k_ties_and_tail(small_k):
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_small_k_ties_and_tail(small_k, cooperative):
     logits = torch.full((3, 248320), -100.0)
     ids = [248319, 4095, 4096, 245760, 0, *range(128, 128 * 16, 128)]
     logits[0, ids] = -torch.arange(20, dtype=torch.float32) / 1024
@@ -28,7 +29,7 @@ def test_small_k_ties_and_tail(small_k):
     logits[1, -1] = -19.0  # Late tie at the kth score.
     # Row 2 is a plateau. A zero status requires retrying with the original input.
     x = logits.npu()
-    out, status = small_k(x, 20, 0.95)
+    out, status = small_k(x, 20, 0.95, cooperative)
     assert status[:, 0].cpu().tolist() == [19, 0, 0]
     expected = torch.full_like(logits, -torch.inf)
     expected[0, ids[:19]] = logits[0, ids[:19]]
@@ -38,7 +39,23 @@ def test_small_k_ties_and_tail(small_k):
         small_k(x, 32, 0.95)
 
 
-def test_small_k_sparse_mask_graph_replay(small_k):
+def test_cooperative_shard_boundaries(small_k):
+    logits = torch.full((4, 248320), -torch.inf)
+    ends = [62080 * i for i in range(1, 5)]
+    for i, end in enumerate(ends):
+        logits[0, end - 5 : end] = torch.arange(5) + 5 * i
+    logits[1:, :19] = torch.arange(19)
+    logits[1:, 62079] = -1
+    logits[1, 62078] = -1  # Local eviction tie.
+    logits[2, 62080] = -1  # Equal scores in different shards.
+    out, status = small_k(logits.npu(), 20, 1.0, True)
+    assert status[:, 0].cpu().tolist() == [20, 0, 0, 20]
+    logits[1:3] = -torch.inf
+    torch.testing.assert_close(out.cpu(), logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_small_k_sparse_mask_graph_replay(small_k, cooperative):
     # Seed a finite cutoff. Hit bit 63 in the preceding pair's second tile
     # and bit 39 in the tail, leaving stale peaks outside the tail mask.
     logits = torch.full((2, 248320), -torch.inf)
@@ -52,9 +69,9 @@ def test_small_k_sparse_mask_graph_replay(small_k):
     stream.wait_stream(torch.npu.current_stream())
     graph = torch.npu.NPUGraph()
     with torch.npu.stream(stream):
-        small_k(x, 20, 0.95)
+        small_k(x, 20, 0.95, cooperative)
         with torch.npu.graph(graph, stream=stream):
-            out, status = small_k(x, 20, 0.95)
+            out, status = small_k(x, 20, 0.95, cooperative)
         # Both the accepted row and the all-masked retry change on replay.
         for order in ([1, 0], [0, 1]):
             x.copy_(logits[order])
@@ -64,12 +81,13 @@ def test_small_k_sparse_mask_graph_replay(small_k):
 
 
 @pytest.mark.parametrize(("top_p", "count"), [(0.9499, 1), (0.95, 0), (0.9501, 2)])
-def test_small_k_rounding_guard(small_k, top_p, count):
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_small_k_rounding_guard(small_k, top_p, count, cooperative):
     # At the middle cut FP32 accumulation order can change the support.
     # Request a retry rather than choosing a side on behalf of the sampler.
     logits = torch.full((1, 248320), -100.0)
     logits[0, :2] = torch.tensor([0.0, -2.9444384574890137])
-    out, status = small_k(logits.npu(), 2, top_p)
+    out, status = small_k(logits.npu(), 2, top_p, cooperative)
     assert status[0, 0].item() == count
     logits[:, count:] = -torch.inf
     torch.testing.assert_close(out.cpu(), logits, rtol=0, atol=0)
@@ -77,7 +95,8 @@ def test_small_k_rounding_guard(small_k, top_p, count):
 
 @pytest.mark.parametrize(
     ("rows", "top_k", "top_p"),
-    [(rows, 20, 0.95) for rows in (1, 4, 8, 16, 32, 64, 96)] + [(1, 1, 1.0), (4, 2, 0.5), (8, 20, 0.8), (16, 31, 0.99)],
+    [(rows, 20, 0.95) for rows in (1, 2, 4, 8, 16, 32, 64, 96)]
+    + [(1, 1, 1.0), (4, 2, 0.5), (8, 20, 0.8), (16, 31, 0.99)],
 )
 def test_small_k_matches_cann(small_k, rows, top_k, top_p):
     torch.manual_seed(0)
@@ -90,6 +109,9 @@ def test_small_k_matches_cann(small_k, rows, top_k, top_p):
 
     def candidate():
         return small_k(x, top_k, top_p)
+
+    def cooperative():
+        return small_k(x, top_k, top_p, True)
 
     before = x.clone()
     stock_input = x.clone()
@@ -105,14 +127,21 @@ def test_small_k_matches_cann(small_k, rows, top_k, top_p):
     torch.testing.assert_close(actual[valid], expected.cpu()[valid], rtol=0, atol=0)
     assert torch.isneginf(actual[~valid]).all()
     print(f"small-k B={rows} k={top_k} p={top_p}: {int(valid.sum())}/{rows} rows accepted")
+    ops = [("stock", stock), ("bitwalk", candidate)]
+    if rows <= 32:
+        striped, flags = cooperative()
+        assert torch.equal(x, before)
+        assert torch.equal(flags, status)
+        torch.testing.assert_close(striped.cpu(), actual, rtol=0, atol=0)
+        ops.append(("stripe", cooperative))
     if not valid.all() or (top_k, top_p) != (20, 0.95):
         return
 
     # Diagnostic only: exclude retry/dispatch policy and avoid timing assertions on shared CI.
-    ops = [("stock", stock), ("candidate", candidate)]
-    timings: dict[str, list[float]] = {"stock": [], "candidate": []}
-    for i in range(12):
-        for name, op in ops if i % 2 == 0 else ops[::-1]:
+    timings: dict[str, list[float]] = {name: [] for name, _ in ops}
+    for i in range(15):
+        shift = i % len(ops)
+        for name, op in ops[shift:] + ops[:shift]:
             if name == "stock":
                 stock_input.copy_(x)
             start = torch.npu.Event(enable_timing=True)
@@ -121,7 +150,7 @@ def test_small_k_matches_cann(small_k, rows, top_k, top_p):
             result = op()
             end.record()
             end.synchronize()
-            if i >= 2:
+            if i >= 3:
                 timings[name].append(start.elapsed_time(end) * 1000)
             del result
     for name, samples in timings.items():
