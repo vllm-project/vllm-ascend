@@ -41,12 +41,13 @@ class HiSparseConnector(CoreHiSparseConnector):
         else:
             self._restoring = set()
 
-    def update_connector_output(self, connector_output) -> None:
-        # Let Core plan the import (including prefix hits) and consume worker
-        # completions before deciding which requests may leave WAITING_FOR_REMOTE_KVS.
-        super().update_connector_output(connector_output)
+    def filter_restoring_requests(self, connector_output, metadata) -> None:
         waiting = self._restoring
         if waiting is None or not (waiting or connector_output.finished_recving):
+            return
+        if not connector_output.finished_recving and not (
+            metadata and (metadata.completed_transfer_counts or metadata.enqueued_transfer_counts)
+        ):
             return
         coordinator = self.connector_scheduler.coordinator
         pending = {p.page[0] for p in coordinator.pending_spills.values() if p.restore}
