@@ -455,7 +455,7 @@ def test_decode_ple_hash_batch_matches_reference():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.ngram_context = torch.empty(1)
     layer = Mock(eos_token_id=9, heads_per_ngram=2)
-    layer.ngram_embedding._cpu_checkpoint.lookup_cpu.side_effect = lambda ids, *_: ids
+    layer.ngram_embedding._cpu_checkpoint.lookup_native_batch.side_effect = lambda ids, *_: ids
     state._graph_ple_layers = [layer]
     constants = (torch.tensor([2**61 + 1, 17, 13]), torch.tensor([7, 11, 17, 23]), torch.tensor([0, 7, 18, 35]))
     state._ple_hash_constants_cpu = {layer: constants}

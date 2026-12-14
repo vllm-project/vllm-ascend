@@ -95,24 +95,41 @@ class PLECheckpoint:
         digest.update(self.prefix.encode())
         self.identity = digest.hexdigest()
 
+    def _native_shard_view(self, shard):
+        path, key, left, _ = self.shards[shard]
+        if shard not in self._native_views:
+            handle = self._cpu_shard_files.get(path)
+            if handle is None:
+                handle = safe_open(path, framework="pt", device="cpu")
+                self._cpu_shard_files[path] = handle
+            self._native_views[shard] = handle.get_tensor(key).view(torch.int16).numpy()
+        return left, self._native_views[shard]
+
     def lookup_native_row(self, ids, vocab_start, vocab_end, dtype):
         """Gather one native Decode row from immutable CPU checkpoint mappings."""
-        bits = np.zeros((len(ids), self.width), dtype=np.uint16)
+        bits = np.zeros((len(ids), self.width), dtype=np.int16)
         start, end = max(vocab_start, 0), min(vocab_end, self.rows)
         for i, token in enumerate(ids):
             if not start <= token < end:
                 continue
             shard = bisect_right(self._native_ends, token)
-            path, key, left, _ = self.shards[shard]
-            if shard not in self._native_views:
-                handle = self._cpu_shard_files.get(path)
-                if handle is None:
-                    handle = safe_open(path, framework="pt", device="cpu")
-                    self._cpu_shard_files[path] = handle
-                self._native_views[shard] = handle.get_tensor(key).view(torch.int16).numpy().view(np.uint16)
-            bits[i] = self._native_views[shard][token - left]
+            left, view = self._native_shard_view(shard)
+            bits[i] = view[token - left]
         # Preserve the original BF16 bits until the final checkpoint conversion.
-        return torch.from_numpy(bits.view(np.int16)).view(torch.bfloat16).to(dtype).unsqueeze(0)
+        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).unsqueeze(0)
+
+    def lookup_native_batch(self, ids, vocab_start, vocab_end, dtype):
+        """Gather CPU Decode rows while preserving checkpoint BF16 bits."""
+        flat = ids.numpy().reshape(-1)
+        bits = np.zeros((flat.size, self.width), dtype=np.int16)
+        start, end = max(vocab_start, 0), min(vocab_end, self.rows)
+        owned = np.flatnonzero((flat >= start) & (flat < end))
+        shards = np.searchsorted(self._cpu_shard_ends, flat[owned], side="right")
+        for shard in np.unique(shards):
+            rows = owned[shards == shard]
+            left, view = self._native_shard_view(shard)
+            bits[rows] = view[flat[rows] - left]
+        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, self.width)
 
     def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
         """Read only the rows owned by this ETP rank from the mapped checkpoint."""
@@ -449,6 +466,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         """Release after graph teardown; failed unregister remains retryable."""
         self._closing = True
         if self._cpu_checkpoint is not None:
+            self._cpu_checkpoint._native_views.clear()
             self._cpu_checkpoint._cpu_shard_files.clear()
         client = getattr(self, "_shared_client", None)
         if client is not None:

@@ -60,6 +60,20 @@ def test_native_decode_ple_shard_views(checkpoint, dtype):
     assert len(table._native_views) == 2
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_native_decode_ple_batched_shard_views(checkpoint, dtype):
+    root, data = checkpoint
+    table = ple.PLECheckpoint(root)
+    ids = torch.tensor([[4, 0, 3, 3, 2, -1, 5], [3, 0, 2, 1, 4, 5, -1]])[:, ::2]
+    for start, end in ((0, 5), (1, 4), (0, 0), (3, 8)):
+        owned = (ids >= start) & (ids < end) & (ids >= 0) & (ids < len(data))
+        rows = torch.zeros((*ids.shape, table.width), dtype=dtype)
+        rows[owned] = data[ids[owned]].to(dtype)
+        actual = table.lookup_native_batch(ids, start, end, dtype)
+        torch.testing.assert_close(actual, rows, rtol=0, atol=0)
+    assert len(table._native_views) == 2
+
+
 def test_checkpoint_inference_and_padded_bm_publication(checkpoint, monkeypatch):
     root, data = checkpoint
     from vllm_ascend.models.deepseek_v41.engram.shared_pool import has_ple_checkpoint

@@ -470,7 +470,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             embedding = layer.ngram_embedding
             shard = embedding.shard_indices
             rows.append(
-                embedding._cpu_checkpoint.lookup_cpu(
+                embedding._cpu_checkpoint.lookup_native_batch(
                     ids, shard.org_vocab_start_index, shard.org_vocab_end_index, embedding._cpu_lookup_dtype
                 )
             )
