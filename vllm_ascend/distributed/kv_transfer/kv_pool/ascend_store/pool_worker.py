@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import math
 import threading
@@ -412,6 +413,14 @@ class BaseKVPoolWorker(ABC):
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
 
+    def _paired_cp_namespace(self, config: VllmConfig) -> str:
+        # All ranks must fingerprint the same global partition, including
+        # stages whose local layer bounds did not change.
+        layers = config.model_config.get_total_num_hidden_layers()
+        partitions = tuple(get_pp_indices(layers, pp, self.pp_size) for pp in range(self.pp_size))
+        layout = (partitions, self.pcp_size, self.dcp_size, config.parallel_config.cp_kv_cache_interleave_size)
+        return "-paired-cp-v2-" + hashlib.sha256(repr(layout).encode()).hexdigest()[:24]
+
     def _init_metadata(self, model_config, vllm_config, extra_config) -> None:
         partitions = None
         if self.kv_role == "kv_consumer" and self.can_put:
@@ -445,7 +454,7 @@ class BaseKVPoolWorker(ABC):
         )
         if self._paired_cp:
             # Never accept a partial object published by the old replica writer.
-            pool_key_namespace += "-paired-cp-v1"
+            pool_key_namespace += self._paired_cp_namespace(vllm_config)
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
             # the mamba kv_heads is not same with the full attention, can't share the cache data
