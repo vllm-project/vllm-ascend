@@ -1,0 +1,8 @@
+pr: 25994
+entries:
+  - category: bugfix
+    text: >-
+      Restored the last prefix-cache unit for supported MTP prefill/decode
+      deployments with non-layerwise Memcache or Mooncake pooling. Upgrade
+      prefill and decode together. Existing pool entries using legacy hashes
+      warm up again under the new keys.
