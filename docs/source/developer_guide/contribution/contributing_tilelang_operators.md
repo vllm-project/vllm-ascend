@@ -179,7 +179,7 @@ The worker compiles registered TileLang kernels before ACL Graph capture. Upstre
 
 #### Integrate execution
 
-TileLang's TVM FFI adapter installs the Torch NPU stream callback automatically and reads the current PyTorch NPU stream for each invocation. Validate non-default streams and changing inputs across graph replay.
+TileLang's TVM FFI adapter installs the PyTorch NPU stream callback automatically and reads the current PyTorch NPU stream for each invocation. Validate non-default streams and changing inputs across graph replay.
 
 Allocate persistent workspaces through `current_workspace_manager()` before memory profiling and graph capture, and retain their storage across replay. Test workspace reuse, output addresses and write boundaries, including first execution during capture when supported.
 

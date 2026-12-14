@@ -57,8 +57,8 @@ raises an error.
 The numerical reference follows the supplied INT8 golden: INT32 QK divided by
 1024, FP16 ReLU and `weight * Q_scale`, FP32 head reduction, then K scaling.
 Query quantization and FP16 weight rounding differ from the earlier floating-Q
-small-operator path. Operator agreement with this quantized reference does not
-establish full-model or dataset accuracy.
+small-operator path. Therefore, operator agreement with this quantized reference 
+does not establish full-model or dataset accuracy.
 
 ## Build and regression coverage
 
