@@ -1570,6 +1570,17 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         with self.assertRaisesRegex(ValueError, "end_step must be greater than start_step"):
             DyntraLBConfig(start_step=10, end_step=10)  # type: ignore[call-arg]
 
+        # Lax float parsing turns "NaN"/"inf" into nan/inf, and nan <= 0 is
+        # False: an explicit finiteness check is required or a non-finite
+        # threshold slips through, and every calc_bubble(...) < threshold
+        # check downstream is False for NaN (threshold silently disabled).
+        for value in ("NaN", "Infinity", "-Infinity", float("nan"), float("inf"), float("-inf"), 0):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "bubble_threshold must be finite"):
+                DyntraLBConfig(bubble_threshold=value)  # type: ignore[call-arg]
+        for value in (0.5, 1, "2.5", 5.0):
+            with self.subTest(value=value):
+                self.assertEqual(DyntraLBConfig(bubble_threshold=value).bubble_threshold, float(value))
+
     def test_rejection_sampler_config_range_check_preserved(self):
         with self.assertRaises(ValueError):
             RejectionSamplerConfig(posterior_threshold=1.5)
