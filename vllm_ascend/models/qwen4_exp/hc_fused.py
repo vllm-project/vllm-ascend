@@ -9,6 +9,7 @@ weights, and both Ascend paths produce final injection weights.
 
 import torch
 import torch.nn.functional as F
+import q4_capped_textgr  # registers the shape-polymorphic CANN wrapper
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -258,19 +259,12 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
-            hidden_states.unsqueeze(0),
-            w_down,
-            self.input_mix_weight_up.weight.detach(),
-            w_gate=w_gate,
-            channels=self.hc_count,
-            gamma=self._textgr_gamma,
-            eps=self.config.rms_norm_eps,
-            need_backward=False,
+        mixed, inject = torch.ops.q4_a5.textgr_capped(
+            hidden_states, w_down, self.input_mix_weight_up.weight.detach(), w_gate,
+            self._textgr_gamma, self.hc_count, self.config.rms_norm_eps, 128,
         )
-        mixed = outputs[0]
-        injection = outputs[1].squeeze(0) if self.use_combine else None
-        return hidden_states, mixed.squeeze(0), injection
+        injection = inject if self.use_combine else None
+        return hidden_states, mixed, injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):

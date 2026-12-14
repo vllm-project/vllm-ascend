@@ -150,11 +150,11 @@ class CaMemAllocator(CuMemAllocator):
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=False)
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
-        # Pin-memory backups are owned by PyTorch's host allocator. Dropping
+        # Pageable backups are owned by PyTorch's host allocator. Dropping
         # the tensor releases the block; no ACL/CUDA unregister is needed.
         return None
 
@@ -251,8 +251,9 @@ class CaMemAllocator(CuMemAllocator):
             size_in_bytes = data.handle[1]
             cpu_ptr = data.cpu_backup_tensor.data_ptr()
             ACL_MEMCPY_DEVICE_TO_HOST = 2
-            dest_max = cpu_ptr + size_in_bytes * 2
-            memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
+            rc = memcpy(cpu_ptr, size_in_bytes, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
+            if rc != 0:
+                raise RuntimeError(f"Q4 ACL DEVICE_TO_HOST failed {rc} for {size_in_bytes} bytes")
         elif data.cpu_backup_tensor is not None:
             self._release_cpu_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
@@ -280,8 +281,9 @@ class CaMemAllocator(CuMemAllocator):
                     size_in_bytes = handle[1]
                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
                     ACL_MEMCPY_HOST_TO_DEVICE = 1
-                    dest_max = ptr + size_in_bytes * 2
-                    memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
+                    rc = memcpy(ptr, size_in_bytes, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
+                    if rc != 0:
+                        raise RuntimeError(f"Q4 ACL HOST_TO_DEVICE failed {rc} for {size_in_bytes} bytes")
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):

@@ -91,59 +91,65 @@ def qsa_select_paged_tokens_lightning_v2(
     # Metadata uses original-token lengths. Only request-sized arrays are
     # materialized; there is no token-wise length or page-table gather.
     lengths = attn_metadata.seq_lens[:requests]
-    compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
-    residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
-    cu_seqlens_q = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
-    prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
-    weights = getattr(attn_metadata, "qsa_score_weights", None)
-    if (
-        compressed_lengths is None
-        or residual_lengths is None
-        or cu_seqlens_q is None
-        or weights is None
-        or rows != prepared_rows
-        or weights.shape[1] < query.shape[1]
-    ):
-        weights, cu_seqlens_q, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
-            query, lengths, attn_metadata.query_start_loc, compress_ratio
-        )
+    from q4_decode_classes import dense_capture
+    if dense_capture.get() and compress_ratio == 4 and token_topk == 2048:
+        # Every complete group is visible. The common packer masks padding and
+        # writes the live tail and K/V cache using the original slot mapping.
+        groups = torch.arange(512, device=query.device, dtype=torch.int32).view(1, 1, -1).expand(rows, 1, -1)
     else:
-        compressed_lengths = compressed_lengths[:requests]
-        residual_lengths = residual_lengths[:requests]
-        cu_seqlens_q = cu_seqlens_q[: requests + 1]
-        weights = weights[:rows, : query.shape[1]]
-    common = dict(
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_k=compressed_lengths,
-        cmp_residual_k=residual_lengths,
-        layout_q="TND",
-        layout_k="PA_BBND",
-        mask_mode=3,
-        cmp_ratio=compress_ratio,
-    )
-    block_topk = token_topk // compress_ratio
-    # MRV2 prepares one schedule outside the layer loop. A caller that trims
-    # the query further must regenerate it for the new boundary instead.
-    metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
-    if metadata is None or rows != prepared_rows:
-        metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
-            query.shape[1],
-            1,
-            _HEAD_DIM,
+        compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
+        residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
+        cu_seqlens_q = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
+        prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+        weights = getattr(attn_metadata, "qsa_score_weights", None)
+        if (
+            compressed_lengths is None
+            or residual_lengths is None
+            or cu_seqlens_q is None
+            or weights is None
+            or rows != prepared_rows
+            or weights.shape[1] < query.shape[1]
+        ):
+            weights, cu_seqlens_q, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
+                query, lengths, attn_metadata.query_start_loc, compress_ratio
+            )
+        else:
+            compressed_lengths = compressed_lengths[:requests]
+            residual_lengths = residual_lengths[:requests]
+            cu_seqlens_q = cu_seqlens_q[: requests + 1]
+            weights = weights[:rows, : query.shape[1]]
+        common = dict(
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_k=compressed_lengths,
+            cmp_residual_k=residual_lengths,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=compress_ratio,
+        )
+        block_topk = token_topk // compress_ratio
+        # MRV2 prepares one schedule outside the layer loop. A caller that trims
+        # the query further must regenerate it for the new boundary instead.
+        metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
+        if metadata is None or rows != prepared_rows:
+            metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+                query.shape[1],
+                1,
+                _HEAD_DIM,
+                block_topk,
+                batch_size=requests,
+                **common,
+            )
+        groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+            query,
+            compressed_key_cache,
+            weights,
             block_topk,
-            batch_size=requests,
+            block_table=attn_metadata.block_table[:requests],
+            metadata=metadata,
+            return_value=0,
             **common,
         )
-    groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
-        query,
-        compressed_key_cache,
-        weights,
-        block_topk,
-        block_table=attn_metadata.block_table[:requests],
-        metadata=metadata,
-        return_value=0,
-        **common,
-    )
     pack_args = (
         groups.squeeze(1),
         attn_metadata.logical_positions[:rows],

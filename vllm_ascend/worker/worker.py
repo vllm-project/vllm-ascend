@@ -599,6 +599,10 @@ class NPUWorker(GPUWorker):
         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
 
         torch.npu.set_device(device)
+        import torch_npu as q4n
+        q4n.npu.set_deterministic_level(3)
+        assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
+        print('Q4_LEVEL', __file__, __import__('os').getpid(), torch.npu.current_device(), q4n._C._npu_get_deterministic_level(), flush=True)
 
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds

@@ -33,6 +33,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     TABLE_BLOCK: tl.constexpr,
     REQUEST_LAYOUT: tl.constexpr,
     SORT_COMPLETE_GROUPS: tl.constexpr,
+    DENSE_ONLY: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -55,6 +56,8 @@ def _prepare_qsa_gbsa_rows_kernel(
     # sequence lengths advance. Keep that saved tail; when it is empty, keep
     # only the complete-group boundary rather than synthesizing a new tail.
     visible = tl.where(tl.sum(valid_tail.to(tl.int32), 0) > 0, tail_end, current_visible // 4 * 4)
+    if DENSE_ONLY:
+        visible = tl.where(position >= 2048, 0, visible)
     group = tl.load(
         indices + row * indices_row_stride + columns * indices_column_stride, columns < GROUPS, other=-1
     ).to(tl.int32)
@@ -112,6 +115,7 @@ def prepare_qsa_gbsa_inputs(
     query_start_loc: torch.Tensor | None = None,
     *,
     sort_complete_groups: bool = True,
+    dense_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -170,6 +174,7 @@ def prepare_qsa_gbsa_inputs(
         TABLE_BLOCK=triton.next_power_of_2(columns),
         REQUEST_LAYOUT=query_start_loc is not None,
         SORT_COMPLETE_GROUPS=sort_complete_groups,
+        DENSE_ONLY=dense_only,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table

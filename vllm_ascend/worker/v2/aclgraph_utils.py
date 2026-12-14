@@ -270,7 +270,12 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
-            return self.original_model(*args, **kwargs)
+            from q4_dense_decode import decode_scope
+            token = decode_scope.set({})
+            try:
+                return self.original_model(*args, **kwargs)
+            finally:
+                decode_scope.reset(token)
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.
             # Retire each submission, including unused producers, after its

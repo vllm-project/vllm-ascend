@@ -222,16 +222,22 @@ class Qwen4ExpPreparedInputAdapter:
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
             if main is None or raw is None or compressed is None:
                 continue
-            self._prepare_lightning(
-                layer,
-                compressed,
-                full_graph=full_graph,
-                prepared_this_step=prepared_this_step,
-            )
+            from q4_decode_classes import dense_replay_metadata
+            if not (dense_replay_metadata.get() and layer.indexer.token_topk == 2048
+                    and layer.indexer.compress_ratio == 4):
+                self._prepare_lightning(
+                    layer,
+                    compressed,
+                    full_graph=full_graph,
+                    prepared_this_step=prepared_this_step,
+                )
             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
             # its existing per-span fallback; the hot decode-only path has no
             # host request plan and can safely reuse one prepared schedule.
-            if getattr(main, "qsa_request_plan", None) is None:
+            # The aligned kernel constructs its own schedule for the sorted rows.
+            # Other attention implementations can still request the prepared native schedule.
+            if (getattr(getattr(layer, "impl", None), "uses_prepared_gbsa_metadata", True)
+                    and getattr(main, "qsa_request_plan", None) is None):
                 self._prepare_gbsa(
                     layer,
                     main,
