@@ -80,11 +80,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device.paged_mla_cache_read import (
-    load_mla_cache_context_rows,
-    load_mla_cache_rows_by_slots,
-    mla_context_slots,
-)
+from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_context_rows, load_mla_cache_rows_by_slots
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
@@ -123,26 +119,6 @@ def _quantize_flashmla_query(q_nope, q_rope, kv_descale):
     # dynamic scale per token/head across all latent and positional channels.
     q_rope = (q_rope.float() / kv_descale).to(q_nope.dtype)
     return torch_npu.npu_dynamic_quant(torch.cat((q_nope, q_rope), dim=-1), dst_type=torch.float8_e4m3fn)
-
-
-def load_quant_flashmla_context_rows(latent, rope, block_table, seq_lens, seq_offset, num_tokens):
-    """Return stored FP8 rows in request order, reading only this chunk."""
-    if latent.ndim == 4:
-        rows = load_mla_cache_context_rows(
-            latent.view(torch.int8), rope.view(torch.int8), block_table, seq_lens, seq_offset, num_tokens
-        )
-        return rows.view(latent.dtype)
-
-    block_size, fragment = latent.shape[-2:]
-    if num_tokens == 0:
-        return latent.new_empty((0, (latent.size(2) + rope.size(2)) * fragment))
-    slots = mla_context_slots(block_table, seq_lens, seq_offset, num_tokens, block_size)
-    safe_slots = slots.clamp_min(0)
-    pages, offsets = safe_slots // block_size, safe_slots % block_size
-    latent_rows = latent.view(torch.int8)[pages, 0, :, offsets, :].flatten(1)
-    rope_rows = rope.view(torch.int8)[pages, 0, :, offsets, :].flatten(1)
-    rows = torch.cat((latent_rows, rope_rows), dim=1)
-    return rows.masked_fill_((slots < 0)[:, None], 0).view(latent.dtype)
 
 
 def store_quant_flashmla_rows(latent, rope, cache, slots):
@@ -1790,7 +1766,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         cache_kv_c = kv_c_and_k_pe_cache[0]
         cache_k_pe = kv_c_and_k_pe_cache[1]
         num_heads = cache_k_pe.size(2)
-        latent_kv_dim = cache_kv_c.size(-1)
+        latent_kv_dim = kv_c_and_k_pe_cache[0].size(-1)
 
         actual_seq_lengths_q = prefill_metadata.actual_seq_lengths_q
 
@@ -1836,9 +1812,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             context_start = prefill_metadata.chunked_context.starts[i]
             if use_quant_flashmla:
                 # Gather the stored FP8 bits with the original token/page strides.
-                packed = load_quant_flashmla_context_rows(
-                    cache_kv_c,
-                    cache_k_pe,
+                packed = load_mla_cache_context_rows(
+                    cache_kv_c.view(torch.int8),
+                    cache_k_pe.view(torch.int8),
                     context_table,
                     context_seq_len_npu,
                     context_start,
@@ -1846,8 +1822,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
                 # CP reorganization concatenates the two components before gathering.
                 # BF16 represents the stored FP8 values exactly; latent descale follows below.
-                rows = packed.to(q_pe.dtype).unsqueeze(1)
-                kv_c_normed, k_pe = rows.split((rows.size(-1) - rope_dim, rope_dim), dim=-1)
+                rows = packed.view(cache_kv_c.dtype).to(q_pe.dtype).unsqueeze(1)
+                kv_c_normed, k_pe = rows.split((latent_kv_dim, rope_dim), dim=-1)
             else:
                 kv_c_normed = torch.empty(
                     toks, num_heads, latent_kv_dim, dtype=cache_kv_c.dtype, device=cache_kv_c.device

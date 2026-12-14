@@ -544,25 +544,6 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     torch.testing.assert_close(history[0, 0, 0].float(), torch.full((576,), -8.0))
 
 
-@pytest.mark.parametrize("num_tokens", [0, 3])
-def test_quant_flashmla_prefill_reads_strided_nz_pages(num_tokens):
-    scope = {"torch": torch}
-    scope["mla_context_slots"] = load("vllm_ascend/device/paged_mla_cache_read.py", "mla_context_slots", scope)
-    read = load(MLA, "load_quant_flashmla_context_rows", scope)
-    raw = torch.arange(3 * 20 * 128 * 32, dtype=torch.int64).byte().reshape(3, 1, 20, 128, 32)
-    raw.bitwise_xor_(torch.tensor([13, 42, 71], dtype=torch.uint8).view(3, 1, 1, 1, 1))
-    raw.bitwise_xor_(torch.arange(20, dtype=torch.uint8).view(1, 1, 20, 1, 1))
-    fp8 = raw[:, :, :18].view(torch.float8_e4m3fn)
-    split = load("vllm_ascend/attention/flashmla.py", "split_flashmla_cache", scope)
-    latent, rope = split(fp8, 512, quantized=True)
-    assert latent.stride(0) == rope.stride(0) == raw.stride(0)
-    assert rope.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
-    lengths = torch.tensor([2, 1]) if num_tokens else torch.zeros(2, dtype=torch.int64)
-    result = read(latent, rope, torch.tensor([[1, 0], [2, 1]]), lengths, torch.tensor([127, 5]), num_tokens)
-    expected = torch.stack([raw[page, 0, :18, offset].flatten() for page, offset in [(1, 127), (0, 0), (2, 5)]])
-    torch.testing.assert_close(result.view(torch.uint8), expected[:num_tokens])
-
-
 @pytest.mark.parametrize(
     "heads,dcp,draft,connector,request_nz,expected_nz",
     [
