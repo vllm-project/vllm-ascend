@@ -221,3 +221,12 @@ class TestTransferTimeout(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "HCCL_RDMA_RETRY_CNT"),
         ):
             get_transfer_timeout_value()
+
+    def test_explicit_empty_hccl_var_raises_not_silently_defaults(self):
+        # An explicitly empty value (e.g. a deployment template rendering "") must
+        # surface the variable-specific error, not silently fall back to the default.
+        with (
+            patch.dict(os.environ, {"HCCL_RDMA_TIMEOUT": ""}, clear=True),
+            self.assertRaisesRegex(ValueError, "HCCL_RDMA_TIMEOUT"),
+        ):
+            get_transfer_timeout_value()

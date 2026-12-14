@@ -112,9 +112,14 @@ def _parse_int_env(var: str, default: int) -> int:
     A bare ``int(os.getenv(...))`` raises ``ValueError`` with only the
     offending string, so a typo like ``HCCL_RDMA_TIMEOUT=abc`` is hard to
     attribute to the right variable in a multi-env config.
+
+    An unset variable (``None``) returns ``default``. An explicitly empty
+    value (``HCCL_RDMA_TIMEOUT=``) is treated as a bad value and raises, so a
+    deployment template that renders an empty string still gets the
+    variable-specific diagnostic instead of silently falling back.
     """
     raw = os.getenv(var)
-    if raw is None or raw == "":
+    if raw is None:
         return default
     try:
         return int(raw)
