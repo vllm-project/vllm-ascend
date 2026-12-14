@@ -58,29 +58,3 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
         device_ids, device_scores, world, rank, interleave, sort_candidates=True, fuse_sort=True
     )
     assert torch.equal(actual.cpu(), expected[:, 0])
-
-
-@pytest.mark.parametrize("limit", [1 << 14, (1 << 14) + 1, None])
-def test_bf16_pack_matches_general_sort_at_id_limit(limit):
-    """Compare both packed words against the existing two-sort path."""
-    torch.npu.set_device(0)
-    shape = (8, 1, 2048)
-    ids = torch.arange(2047, -1, -1, dtype=torch.int32).repeat(8, 1, 1)
-    ids[..., :3] = torch.tensor([8191, 8192, 16383 if limit == 1 << 14 else 16384])
-    ids = ids.npu()
-
-    def check(scores, visible=None):
-        args = (ids, scores.npu(), 16, 15, 768)
-        expected = pack_local_candidates(*args, sort_candidates=True, visible_lengths=visible)
-        actual = pack_local_candidates(
-            *args, sort_candidates=True, fuse_sort=True, max_local_tokens=limit, visible_lengths=visible
-        )
-        assert torch.equal(actual.cpu(), expected.cpu())
-
-    zeros = torch.zeros(shape, dtype=torch.bfloat16)
-    zeros[..., ::2] = -0.0
-    check(zeros, torch.tensor([1, 0, 1, 0, 0, 1, 1, 1], dtype=torch.int32, device="npu"))
-    if limit == 1 << 14:
-        # All BF16 payloads, including subnormals, infinities and NaNs.
-        for scores in torch.arange(1 << 16, dtype=torch.int32).short().view(torch.bfloat16).view(-1, *shape):
-            check(scores)

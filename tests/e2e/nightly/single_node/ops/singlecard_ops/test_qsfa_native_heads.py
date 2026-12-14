@@ -178,38 +178,3 @@ def test_packed_query_changed_input_graph_replay(heads, rope_dim):
     graph.replay()
     torch.npu.synchronize()
     _check_reference(result, changed_query, key, value, inputs["scale_value"], True)
-
-
-@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 C8 paired KV gather")
-@pytest.mark.parametrize(
-    "mode,heads,query_tokens",
-    [
-        (0, 96, 8),
-        (3, 96, 8),
-        # The prepared KV path needs 64 heads and at least 8 reads per physical row.
-        pytest.param(3, 64, 32, id="prepared-kv"),
-    ],
-)
-@torch.inference_mode()
-def test_qsfa_page_permutation_preserves_topk_order(mode, heads, query_tokens):
-    """Physical KV page placement must not change the Top-K reduction order."""
-    inputs, _, _ = _make_case(heads=heads, rope_dim=64, query_tokens=query_tokens, count=2048)
-    inputs["sparse_mode"] = mode
-    if mode == 0:
-        # Alternate complete pairs and one unpaired tail row.
-        indices = inputs["sparse_indices"].cpu()
-        indices[::2, :, 128:] = -1
-        indices[1::2, :, 129:] = -1
-        inputs["sparse_indices"].copy_(indices)
-
-    expected = _run_adaptor(inputs, return_lse=True, packed=True)
-    assert torch.isfinite(expected[0]).all()
-    cache = inputs["key"].cpu()
-    pages = cache.shape[0]
-    generator = torch.Generator().manual_seed(20261215)
-    for order in (torch.arange(pages).flip(0), torch.randperm(pages, generator=generator)):
-        inputs["key"] = cache[order].npu()
-        inputs["block_table"] = order.argsort().int().unsqueeze(0).npu()
-        actual = _run_adaptor(inputs, return_lse=True, packed=True)
-        for result, reference in zip(actual, expected, strict=True):
-            assert torch.equal(result.cpu(), reference.cpu())

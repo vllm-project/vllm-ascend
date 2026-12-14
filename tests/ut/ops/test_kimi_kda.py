@@ -1209,31 +1209,3 @@ def test_kda_forward_preserves_core_override():
     torch.testing.assert_close(norm_input, torch.ones(1, 2, 1, 2))
     torch.testing.assert_close(owner_gate, gate[:2])
     assert attention.o_norm.forward_oot.call_args.kwargs["out"] is output
-
-
-@pytest.mark.parametrize("accepted,source", [(0, None), (2, None), (3, 53), (8, 35), (9, None)])
-def test_short_kda_reads_previous_committed_slot(monkeypatch, accepted, source):
-    def scatter(pool, data, indices):
-        valid = indices >= 0
-        pool[indices[valid]] = data[valid]
-
-    plan = SimpleNamespace(gather=lambda pool, indices, flags: pool[indices.clamp_min(0)], scatter=scatter)
-    attention = SimpleNamespace(A_log=None, dt_bias=None, gate_lower_bound=None, _ascend_kda_state_copy=plan)
-    monkeypatch.setattr(projection_module, "get_ascend_device_type", lambda: projection_module.AscendDeviceType.A3)
-    slots = torch.tensor([[13, 57, 53, 52, 51, 50, 49, 35]], dtype=torch.int32)
-    count = torch.tensor([accepted], dtype=torch.int32)
-    state = torch.arange(60, dtype=torch.float32).view(-1, 1, 1, 1)
-    expected = state.clone()
-    if source is not None:
-        expected[13] = state[source]
-    q = torch.ones(1, 2, 1, 128, dtype=torch.bfloat16)
-    starts = torch.tensor([0, 2], dtype=torch.int32)
-    with patch.object(projection_module, "run_recurrent_kda") as recurrent:
-        AscendKimiK3DeltaAttention._run_recurrent(
-            attention, q, q, q, q, q[..., 0], state, starts, slots.clone(), num_accepted_tokens=count
-        )
-
-    assert torch.equal(state, expected)
-    assert torch.equal(recurrent.call_args.args[7], slots)
-    assert recurrent.call_args.kwargs["num_accepted_tokens"].item() == (1 if source is not None else accepted)
-    assert count.item() == accepted

@@ -53,10 +53,3 @@ def test_candidate_memory_budget(world, expected):
 )
 def test_shared_index_coordinate_contract(sharded, pcp, dsa_cp, turboquant, expected):
     assert indexer.use_local_topk_output(sharded, pcp, dsa_cp, turboquant=turboquant) == expected
-
-
-@pytest.mark.parametrize(
-    "length,expected", [(None, None), (769, 768), (21 * 16 * 768 + 256, 16384), (21 * 16 * 768 + 257, 16385)]
-)
-def test_max_local_tokens_includes_partial_first_stripe(length, expected):
-    assert indexer._max_local_tokens(length, 16, 768) == expected

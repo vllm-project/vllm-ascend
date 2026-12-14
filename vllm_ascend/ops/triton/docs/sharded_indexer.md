@@ -57,7 +57,7 @@ The wrapper keeps grid selection and routing outside the kernel. Radix fusion re
 
 ## Test Cases
 
-The single-sort tests cover every BF16 bit pattern, signed zero, masked rows and the 14-bit ID limit. Actual K2048 deployment shapes include T8/DCP16, T48/DCP16 and T128/DCP8. Shared tests also cover generic K, partial tiles, non-power-of-two DCP, ties, near-ULP scores, invalid owners, strided input, exact score bits, the local-ID limit `2**20 - 1`, large mapped global IDs and changing-input graph replay. BF16 and FP32 tests poison empty-history and padding rows and change their visibility on graph replay. The QLI accuracy tests cover A3 BF16 output with initialization enabled and disabled.
+Actual K2048 deployment shapes include T48/DCP16 and T128/DCP8. Shared tests also cover generic K, partial tiles, non-power-of-two DCP, ties, near-ULP scores, invalid owners, strided input, exact score bits, the local-ID limit `2**20 - 1`, large mapped global IDs and changing-input graph replay. BF16 and FP32 tests poison empty-history and padding rows and change their visibility on graph replay. The QLI accuracy tests cover A3 BF16 output with initialization enabled and disabled.
 
 ```bash
 pytest -q tests/ut/attention/test_sharded_indexer.py

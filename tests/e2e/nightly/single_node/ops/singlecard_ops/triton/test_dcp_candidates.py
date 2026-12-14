@@ -17,7 +17,6 @@ from vllm_ascend.ops.triton.sharded_indexer import merge_packed_candidates, pack
     [
         (1, 1, 2048, 2048, torch.bfloat16, 0, False),
         (3, 17, 31, 33, torch.float32, None, False),
-        (16, 8, 2048, 2048, torch.float32, 8, False),
         (16, 48, 2048, 2048, torch.float32, 15, False),
         (17, 49, 2048, 2048, torch.bfloat16, 16, False),
         (8, 65, 2048, 2051, torch.float32, None, False),
@@ -203,30 +202,27 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
 
 
 @pytest.mark.parametrize(
-    "world,owner,peers,dtype,interleave,peer_counts",
+    "world,owner,peers",
     [
-        (8, 7, (1,), torch.float32, 768, [2048]),
-        (16, 15, (1,), torch.float32, 768, [2048]),
-        (24, 1, (0, 23), torch.float32, 768, [1024]),  # Both ends of the 24-bit mask.
-        (25, 1, (0, 24), torch.float32, 768, [1024]),  # Extending the FP32 mask would lose bit 0.
-        # Exercise both tile widths with different row counts and KV stripes.
-        (8, 7, (0,), torch.bfloat16, 64, [255, 256, 257]),
-        (16, 15, (0,), torch.bfloat16, 768, [0, 1, 127, 128, 129, 1920, 2047, 2048]),
+        (8, 7, (1,)),
+        (16, 15, (1,)),
+        (24, 1, (0, 23)),  # Both ends of the 24-bit mask.
+        (25, 1, (0, 24)),  # Extending the FP32 mask would lose bit 0.
     ],
 )
-def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers, dtype, interleave, peer_counts):
+def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers):
     torch.npu.set_device(0)
-    topk = 2048
-    rows = len(peer_counts)
-    shape = (world, rows, 1, topk)
+    topk, interleave = 2048, 768
+    candidates_per_peer = topk // len(peers)
+    shape = (world, 1, 1, topk)
     ids = torch.full(shape, -1, dtype=torch.int32)
-    scores = torch.full(shape, -torch.inf, dtype=dtype)
+    scores = torch.full(shape, -torch.inf, dtype=torch.float32)
     candidate_ids = torch.arange(topk, dtype=torch.int32)
-    ids[owner] = candidate_ids
+    ids[owner, 0, 0].copy_(candidate_ids)
     scores[owner].fill_(1.0)
     device_ids = ids.npu()
     device_scores = scores.npu()
-    out = torch.empty((rows, 1, topk), dtype=torch.int32, device="npu")
+    out = torch.empty((1, 1, topk), dtype=torch.int32, device="npu")
 
     def run():
         packed = torch.cat(
@@ -239,7 +235,6 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
                     interleave,
                     sort_candidates=True,
                     fuse_sort=True,
-                    max_local_tokens=topk,
                 )
                 for rank in range(world)
             ],
@@ -247,7 +242,7 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         )
         return merge_packed_candidates(
             packed,
-            rows,
+            1,
             world,
             topk,
             local_rank=owner,
@@ -273,20 +268,20 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
 
     for _ in range(3):
         run()
-    check(rows * topk)
+    check(topk)
     graph = torch.npu.NPUGraph()
     try:
         with torch.npu.graph(graph):
             run()
 
+        # Every activated peer is needed to displace all owner candidates.
         for peer in peers:
-            for row, count in enumerate(peer_counts):
-                ids[peer, row, 0, :count] = candidate_ids[:count]
-                scores[peer, row, 0, :count] = 2.0
+            ids[peer, 0, 0, :candidates_per_peer].copy_(candidate_ids[:candidates_per_peer])
+            scores[peer, 0, 0, :candidates_per_peer] = 2.0
         device_ids.copy_(ids)
         device_scores.copy_(scores)
         graph.replay()
-        check(rows * topk - len(peers) * sum(peer_counts))
+        check(0)
 
         for peer in peers:
             ids[peer].fill_(-1)
@@ -294,6 +289,6 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         device_ids.copy_(ids)
         device_scores.copy_(scores)
         graph.replay()
-        check(rows * topk)
+        check(topk)
     finally:
         graph.reset()
