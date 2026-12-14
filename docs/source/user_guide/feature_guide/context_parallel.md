@@ -52,7 +52,7 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 | 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
 | 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
 | 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
-| 950PR&950DT Products | [DSA V4.1 producer](#dsa-v41-producer-dcp) | 🟠 Partial compatibility | 🟠 Partial compatibility (layerwise KV pool) | ❌ Not supported (PIECEWISE capture fails) | 🟠 Partial compatibility (P-side DCP) | Unverified | 🟠 Partial compatibility |
+| 950PR&950DT Products | [DSA V4.1 producer](#dsa-v41-producer-dcp) | ✅ Full compatibility | 🟠 Partial compatibility (layerwise KV pool) | 🟠 `PIECEWISE` capture currently fails | 🟠 Partial compatibility (P-side DCP) | 🟠 Partial compatibility (fixed-length DSpark) | ✅ Full compatibility |
 | 950PR&950DT Products | KDA + MLA (Kimi-K3) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | Unverified |
 | 950PR&950DT Products | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility |
 
@@ -186,10 +186,10 @@ DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add rank
 On 950PR and 950DT, an MRV2 prefill producer can shard long KV and index pages across DCP ranks. The sliding-window cache and compressor ring stay replicated. This configuration is experimental.
 
 - Producer DCP does not require the `--enforce-eager` flag. To avoid a known failure during `PIECEWISE` graph capture, use `--enforce-eager` or set `--compilation-config '{"cudagraph_mode":"NONE"}'` on the producer. The layerwise connector can override `FULL_DECODE_ONLY` with `PIECEWISE`.
-- Use the A5 packed-cache attention path with `PP=1` and whole-block interleave (`--cp-kv-cache-interleave-size` equal to `--block-size`).
+- Use the A5 packed-cache attention path with `PP=1` and whole-block interleave (`--cp-kv-cache-interleave-size` equal to `--block-size`). The FlashMLA backend is not supported with producer DCP.
 - Enable DCP only on a pure P-side producer with PCP enabled. Use `MooncakeConnectorV2` for P-to-D transfer and a layerwise AscendStore pool (`use_layerwise=true`). Set `DCP=1` on the consumer and on standalone instances.
 - The tested producer uses `TP1/PCP2/DCP2` with a `DCP1` consumer. Configure the producer with `DCP_SIZE = PCP_SIZE` or `DCP_SIZE = PCP_SIZE * TP_SIZE`. A TP2 producer requires mixed-quant attention support for 32 local query heads (see [#20266](https://github.com/vllm-project/vllm-ascend/pull/20266)).
-- Producer DCP with speculative decoding still needs end-to-end device validation. Testing this combination requires a fixed draft length and adaptive verification disabled.
+- For speculative decoding with producer DCP, use a fixed draft length and disable adaptive verification.
 
 #### KV-cache Transfer { #kv-cache-transfer }
 
