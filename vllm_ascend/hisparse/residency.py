@@ -71,11 +71,7 @@ def _unpin_clean_pages(self, request_id: str, state) -> None:
             continue
         owner = (request_id, idx)
         for block in blocks:
-            owners = self._owners.get(block.block_id)
-            if owners is None:
-                self._owners[block.block_id] = {owner}
-            else:
-                owners.add(owner)
+            self._owners.setdefault(block.block_id, set()).add(owner)
         released.extend(blocks)
         state.pinned_clean.remove(idx)
         state.unpinned_pages.add(idx)
