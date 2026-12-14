@@ -35,6 +35,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
     build_dspark_swa_indices,
     dsv4_dsa_overlap_stream,
+    dsv4_dsa_stream_switch,
     get_dspark_num_query_per_req,
 )
 from vllm_ascend.attention.utils import (
@@ -56,10 +57,10 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.dsv41_swa_rope import can_store_swa_with_rope, store_swa_with_rope
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
-    npu_stream_switch,
     oproj_tp_enable,
     use_deepselect_indexer,
 )
@@ -434,6 +435,33 @@ class AscendDSAV41Impl:
         )
 
     @classmethod
+    def _try_store_swa_with_rope(cls, attn, metadata, kv, cos, sin) -> bool:
+        """Fuse Atlas A3 pure-decode SWA partial RoPE + paged scatter in an AIV-budgeted Triton kernel."""
+        if (
+            getattr(attn, "packed_cache_ops", None) is not None
+            or metadata.global_metadata is not None
+            or metadata.num_prefills != 0
+            or metadata.num_decodes != metadata.num_reqs
+        ):
+            return False
+        cache = attn.dsa_attn.swa_cache_layer.kv_cache
+        if isinstance(cache, (list, tuple)):
+            cache = cache[0]
+        slots = metadata.slot_mapping
+        if not can_store_swa_with_rope(kv, cos, sin, cache, slots, attn.head_dim, attn.nope_head_dim):
+            return False
+        store_swa_with_rope(
+            kv,
+            cos,
+            sin,
+            cache,
+            slots,
+            head_dim=attn.head_dim,
+            nope_head_dim=attn.nope_head_dim,
+        )
+        return True
+
+    @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
         kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
         cls._apply_rotary(attn, kv, cos, sin)
@@ -474,8 +502,9 @@ class AscendDSAV41Impl:
             else (None, None)
         )
         finish_swa_cache_write = None
+        swa_aux_done = None
         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
-            q, qr, finish_swa_cache_write = self._multistream_qkv(
+            q, qr, finish_swa_cache_write, swa_aux_done = self._multistream_qkv(
                 attn, hidden_states, cos, sin, local_metadata.swa, start_swa_cache_write=start_swa_cache_write
             )
         else:
@@ -503,6 +532,10 @@ class AscendDSAV41Impl:
             self._apply_rotary(attn, q, cos, sin)
             # Consume local Query RoPE before compression can reuse source tables.
             prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
+        if swa_aux_done is not None:
+            # Join deferred SWA cache write before compression may reuse RoPE tables
+            # and before attention reads the SWA cache.
+            torch.npu.current_stream().wait_event(swa_aux_done)
         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
 
@@ -543,7 +576,7 @@ class AscendDSAV41Impl:
 
         query = indexer.project_query(qr)
         weights_start = main_stream.record_event()
-        with npu_stream_switch(aux_stream, enabled=True):
+        with dsv4_dsa_stream_switch(aux_stream, enabled=True):
             aux_stream.wait_event(weights_start)
             weights = indexer.project_weights(hidden_states)
             weights_done = aux_stream.record_event()
@@ -567,7 +600,7 @@ class AscendDSAV41Impl:
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
         quantize_start = main_stream.record_event()
-        with npu_stream_switch(aux_stream, enabled=True):
+        with dsv4_dsa_stream_switch(aux_stream, enabled=True):
             aux_stream.wait_event(quantize_start)
             prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             prepared.quantize_done = aux_stream.record_event()
@@ -612,7 +645,7 @@ class AscendDSAV41Impl:
             kv_quant, kv_scale = q_quant, q_scale
         else:
             q_quant_done = main_stream.record_event()
-            with npu_stream_switch(aux_stream):
+            with dsv4_dsa_stream_switch(aux_stream):
                 aux_stream.wait_event(q_quant_done)
                 kv_quant, kv_scale = wkv.quantize(hidden_states)
                 kv_quant_done = aux_stream.record_event()
@@ -622,34 +655,48 @@ class AscendDSAV41Impl:
         part2_start = main_stream.record_event()
         if kv_quant_done is not None:
             main_stream.wait_event(kv_quant_done)
-        with npu_stream_switch(aux_stream):
+        with dsv4_dsa_stream_switch(aux_stream):
             aux_stream.wait_event(part2_start)
             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
             kv_matmul_done = aux_stream.record_event()
         qr = attn.q_norm(q_a)
         q_b_quant, q_b_scale = wq_b.quantize(qr)
 
-        # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
-        # A5 prefill/mixed cache publication follows the stream join below.
+        # Part 3: Q_b matmul (Cube) overlaps KV norm, RoPE, and paged cache write (Vector).
+        # A5 prefill/mixed and PCP prefill cache publication follow the stream join below.
         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
         finish_swa_cache_write = None
+        swa_aux_done = None
         part3_start = main_stream.record_event()
         main_stream.wait_event(kv_matmul_done)
-        with npu_stream_switch(aux_stream):
+        with dsv4_dsa_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
-            if start_swa_cache_write is not None:
-                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
-            elif not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            kv = attn.kv_norm(kv)
+            if (
+                start_swa_cache_write is not None
+                or write_cache_on_main
+                or not self._try_store_swa_with_rope(attn, swa_metadata, kv, cos, sin)
+            ):
+                kv = kv.view(-1, 1, attn.head_dim)
+                self._apply_rotary(attn, kv, cos, sin)
+                if start_swa_cache_write is not None:
+                    finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                elif not write_cache_on_main:
+                    self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            if start_swa_cache_write is None and not write_cache_on_main:
+                if not torch.npu.is_current_stream_capturing():
+                    for tensor in (kv, cos, sin, getattr(swa_metadata, "slot_mapping", None)):
+                        if tensor is not None and getattr(tensor, "is_npu", False):
+                            tensor.record_stream(aux_stream)
+                swa_aux_done = aux_stream.record_event()
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
-        main_stream.wait_stream(aux_stream)
+        if swa_aux_done is None:
+            main_stream.wait_stream(aux_stream)
         if write_cache_on_main and start_swa_cache_write is None:
             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
-        return q, qr, finish_swa_cache_write
+        return q, qr, finish_swa_cache_write, swa_aux_done
 
     def _compress_and_write_caches(
         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None

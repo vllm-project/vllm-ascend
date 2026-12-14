@@ -2,7 +2,9 @@
 
 import math
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 import torch
@@ -225,10 +227,110 @@ def build_compressor_metadata_out(
     )
 
 
+def _stream_identity(stream: object) -> tuple[object, object, int]:
+    return (
+        getattr(stream, "device_type", None),
+        getattr(stream, "device_index", None),
+        getattr(stream, "stream_id", id(stream)),
+    )
+
+
+def _ensure_aux_stream_vector_limit(stream: torch.npu.Stream) -> torch.npu.Stream:
+    """Cap the DeepSeek V4.1 overlap stream to 20% of AIV cores on Atlas A3.
+
+    Bounds concurrent STARS vector-slot occupancy and scattered paged-cache
+    writes on 40-AIV Atlas A3 (8 AIV cores, keeping all 20 Cube cores). Leaves
+    non-A3 devices unthrottled.
+    """
+    current_stream = getattr(torch_npu.npu, "current_stream", None)
+    if callable(current_stream):
+        try:
+            cur = current_stream()
+        except Exception:
+            cur = None
+        if cur is not None and _stream_identity(stream) == _stream_identity(cur):
+            return stream
+    set_limit = getattr(torch_npu.npu, "set_stream_limit", None)
+    if callable(set_limit):
+        try:
+            from vllm_ascend.ops.triton.dsv41_swa_rope import swa_aux_vector_core_budget
+
+            budget = swa_aux_vector_core_budget()
+            if budget > 0:
+                set_limit(stream, -1, budget)
+        except Exception:
+            pass
+    return stream
+
+
+@lru_cache(maxsize=1)
+def _get_aclrt_use_stream_res():
+    """Lazily resolve libascendcl::aclrtUseStreamResInCurrentThread (CANN 9+)."""
+    import ctypes
+
+    try:
+        lib = ctypes.CDLL("libascendcl.so")
+        fn = lib.aclrtUseStreamResInCurrentThread
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        return fn
+    except (OSError, AttributeError):
+        return None
+
+
+def _raw_npu_stream_handle(stream: Any) -> int:
+    raw = getattr(stream, "npu_stream", 0)
+    return raw if type(raw) is int and raw != 0 else 0
+
+
+class _Dsv4DsaStreamSwitchContext:
+    """Scoped stream switch keeping CANN thread-local stream resource limits in sync.
+
+    TODO(#23586): Replace ``dsv4_dsa_stream_switch`` with ``npu_stream_switch``
+    once ``csrc/aclnn_torch_adapter/op_api_common.h`` syncs stream resource
+    limits in ``EXEC_NPU_CMD``. Narrowed exclusively to DSA overlap-stream
+    switches so other ``npu_stream_switch`` callers are unaffected.
+    """
+
+    __slots__ = ("_stream_ctx", "_target_raw", "_prev_raw", "_use_stream_res")
+
+    def __init__(self, target_stream: torch.npu.Stream, target_raw: int, use_stream_res):
+        self._stream_ctx = npu_stream_switch(target_stream, enabled=True)
+        self._target_raw = target_raw
+        self._prev_raw = 0
+        self._use_stream_res = use_stream_res
+
+    def __enter__(self):
+        self._prev_raw = _raw_npu_stream_handle(torch.npu.current_stream())
+        entered = self._stream_ctx.__enter__()
+        if self._target_raw != self._prev_raw:
+            self._use_stream_res(self._target_raw)
+        return entered
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        try:
+            return self._stream_ctx.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._prev_raw and self._prev_raw != self._target_raw:
+                self._use_stream_res(self._prev_raw)
+
+
+def dsv4_dsa_stream_switch(target_stream: torch.npu.Stream, *, enabled: bool = True):
+    """Switch onto the DSA overlap stream and restore host TLS stream limits on exit."""
+    if not enabled:
+        return nullcontext()
+    assert target_stream is not None
+    target_raw = _raw_npu_stream_handle(target_stream)
+    use_stream_res = _get_aclrt_use_stream_res() if target_raw else None
+    if use_stream_res is None:
+        return npu_stream_switch(target_stream, enabled=True)
+    return _Dsv4DsaStreamSwitchContext(target_stream, target_raw, use_stream_res)
+
+
 def dsv4_dsa_overlap_stream() -> torch.npu.Stream:
     global _DSV4_DSA_OVERLAP_STREAM
     if _DSV4_DSA_OVERLAP_STREAM is None:
-        _DSV4_DSA_OVERLAP_STREAM = torch_npu.npu.Stream()
+        _DSV4_DSA_OVERLAP_STREAM = _ensure_aux_stream_vector_limit(torch_npu.npu.Stream())
     return _DSV4_DSA_OVERLAP_STREAM
 
 
