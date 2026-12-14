@@ -123,8 +123,11 @@ except ModuleNotFoundError as exc:
     if exc.name != "vllm_ascend.models.qwen4_exp.qsa_projection_quant":
         raise
 
-    def _qsa_projection_optimization_unavailable(*args, **kwargs) -> bool:
+    def _qsa_projection_optimization_unavailable(*args: Any, **kwargs: Any) -> bool:
         return False
+
+    def _raise_qsa_projection_optimization_unavailable(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("QSA projection optimization is unavailable")
 
     can_fuse_qsa_mxfp8_qkv_indexer_projection = _qsa_projection_optimization_unavailable
     can_fuse_qsa_qkv_indexer_projection = _qsa_projection_optimization_unavailable
@@ -132,11 +135,11 @@ except ModuleNotFoundError as exc:
     can_reuse_qsa_dynamic_quant = _qsa_projection_optimization_unavailable
     can_share_qsa_quant_input = _qsa_projection_optimization_unavailable
 
-    def prepare_qsa_dynamic_quant(*args, **kwargs):
-        raise RuntimeError("QSA projection optimization is unavailable")
-
-    def qsa_dynamic_quant_prefix(prepared_input, num_tokens):
-        raise RuntimeError("QSA projection optimization is unavailable")
+    # Bind the raising fallback instead of redefining the two helpers: mypy
+    # requires conditional function variants to share a single signature, and
+    # the optional module that declares the real ones cannot be imported here.
+    prepare_qsa_dynamic_quant = _raise_qsa_projection_optimization_unavailable
+    qsa_dynamic_quant_prefix = _raise_qsa_projection_optimization_unavailable
 
 
 from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
