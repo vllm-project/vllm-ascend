@@ -15,6 +15,10 @@ while [ "$#" -gt 0 ]; do
       enable_coverage=true
       shift
       ;;
+    --continue-on-error)
+      continue_on_error=true
+      shift
+      ;;
     *)
       break
       ;;
@@ -22,7 +26,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$#" -lt 4 ]; then
-  echo "Usage: $0 [--enable-coverage] <npu_type> <num_npus> <with-device|without-device> [--timing] <test> [test ...]"
+  echo "Usage: $0 [--enable-coverage] [--continue-on-error] <npu_type> <num_npus> <with-device|without-device> [--timing] <test> [test ...]"
   exit 1
 fi
 
@@ -231,6 +235,9 @@ run_pytest_target() {
 run_pytest_batch() {
   local target="$1"
   shift
+  if [ "${continue_on_error}" = true ]; then
+    set -- --continue-on-collection-errors "$@"
+  fi
   local batch_targets=("$@")
   test_index=$((test_index + 1))
   local log_file="${pytest_log_dir}/${test_index}-cpu-ut.log"
