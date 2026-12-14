@@ -18,12 +18,7 @@ from vllm.triton_utils import HAS_TRITON, triton
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.models.hy_v4_flash.attention_utils import (
-    absorb_mla_query,
-    gather_paged_cache_rows,
-    pack_hy4_kv,
-    prepare_mla_decode_projections,
-)
+from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.compact_draft_c8_rows import compact_draft_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import (
@@ -116,10 +111,7 @@ def mxfp8_scale_alg(linear: nn.Module, x: torch.Tensor) -> int | None:
     return None
 
 
-class DFlyAttention(nn.Module):
-    _decode_key_projection: torch.Tensor | None
-    _decode_value_projection: torch.Tensor | None
-
+class DFlyAttention(HY4MLACacheMixin, nn.Module):
     def __init__(self, vllm_config: VllmConfig, config: "HYV4Config", prefix: str) -> None:
         super().__init__()
         if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
@@ -225,23 +217,15 @@ class DFlyAttention(nn.Module):
     def process_weights_after_loading(self) -> None:
         if self.kv_b_proj.weight.device.type != "npu":
             return
-        wk, wv = prepare_mla_decode_projections(
-            self.kv_b_proj, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
-        )
+        wk, wv = self._kv_b_weights()
+        wv = wv.transpose(1, 2)
         if self._decode_key_projection is None or self._decode_value_projection is None:
-            self._decode_key_projection, self._decode_value_projection = wk, wv
+            self._decode_key_projection = wk.contiguous()
+            self._decode_value_projection = wv.contiguous()
         else:
             # ACLGraph replays must keep the original addresses on reload.
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
-
-    def _decode_projections(self) -> tuple[torch.Tensor, torch.Tensor]:
-        wk, wv = self._decode_key_projection, self._decode_value_projection
-        if wk is None or wv is None:
-            return prepare_mla_decode_projections(
-                self.kv_b_proj, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
-            )
-        return wk, wv
 
     def bind_target(self, source: "DFlyTargetAttention") -> None:
         # Weak ownership: registering the target as a submodule would make it
@@ -258,9 +242,8 @@ class DFlyAttention(nn.Module):
         assert source is not None
         cache = source.kv_cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
-        wk, wv = self._decode_projections()
-        query = absorb_mla_query(q_nope, q_pe, wk)
-        query_kv = pack_hy4_kv(kv_c, k_pe, use_fp8_cache=self.use_fp8_cache).reshape(batch, width, -1)
+        query, wv = self._absorb_query(q_nope, q_pe)
+        query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         share_history = (
             is_950()
             and query.device.type == "npu"
@@ -303,7 +286,7 @@ class DFlyAttention(nn.Module):
     ) -> torch.Tensor:
         # Top-K history is identical for all queries. Only the causal tail varies.
         history = selected[:, 0, : -query_kv.shape[1]].clamp_min(0)
-        rows = gather_paged_cache_rows(cache, table, block_size, history, slice(C8_ROW_BYTES))
+        rows = self._gather(cache, table, block_size, history, slice(C8_ROW_BYTES))
         return draft_c8_attention(
             query,
             torch.cat((rows, query_kv), dim=1),
@@ -327,7 +310,7 @@ class DFlyAttention(nn.Module):
         batch, width, row_size = query_kv.shape
         is_query = selected >= start
         history = selected.masked_fill(is_query, 0).clamp_min(0)
-        rows = gather_paged_cache_rows(cache, table, block_size, history.flatten(1), slice(row_size))
+        rows = self._gather(cache, table, block_size, history.flatten(1), slice(row_size))
         offsets = (selected - start).clamp(0, width - 1)
         offsets += torch.arange(0, batch * width, width, device=selected.device)[:, None, None]
         local_rows = query_kv.flatten(0, 1).index_select(0, offsets.flatten()).view_as(rows)
