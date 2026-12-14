@@ -9,19 +9,36 @@
 
 ## Parameters
 
-The public entry point remains `vllm.models.hy_v4.common.dfly_inputs.build_dfly_reuse_indices`.
+The public entry point remains `vllm.models.hy_v4.common.dfly_inputs.build_dfly_reuse_indices`:
+
+```python
+build_dfly_reuse_indices(
+    out, snapshots, layer_snapshot_slots, active, source_rows, anchors,
+    target_topk, local_window, query_width, padded_batch,
+)
+```
+
+All parameters are required. The Ascend [kernel](../hy_v4_flash/build_dfly_reuse_indices.py) is registered by [the override table](../../../triton_kernel_overrides.py); callers retain the upstream wrapper. The production caller is upstream `HY4FlashDFlyTargetReuseState`, used by the [Ascend speculator](../../../worker/v2/spec_decode/dfly/speculator.py).
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `out` | Output | Layer, padded request/query, candidate indices | int64 | ND, contiguous last axis |
-| `snapshots` | Input | Contiguous target Top-K snapshot slab | int64 | ND |
-| `layer_snapshot_slots` | Input | Draft layer to snapshot-slab slot | int32 | ND |
-| `active, source_rows, anchors` | Input | Request activity, source row and query anchor | bool, int64, int64 | ND |
+| `out` | Output | [L,capacity_rows,W] destination; active prefix has padded_batch*query_width rows | int64 | ND, contiguous last axis |
+| `snapshots` | Input | [snapshot_slots,source_rows,target_topk] target Top-K slab | int64 | ND |
+| `layer_snapshot_slots` | Input | [L] mapping of draft layer to snapshot-slab slot | int32 | ND |
+| `active, source_rows, anchors` | Input | [padded_batch] request activity, source row and token anchor | bool, int64, int64 | ND |
 | `target_topk, local_window, query_width, padded_batch` | Attribute | Upstream geometry | int | N/A |
 
 ## Constraints
 
-Inputs are read-only; the active output prefix is overwritten. The caller allocates persistent storage before graph capture. Finalized target block tables are copied separately by the Ascend metadata builder.
+- `out` and `snapshots` require last-axis stride one; their layer/row strides are passed explicitly. All tensor inputs and output are on the selected NPU, with the dtypes in the table.
+- Output capacity must be at least `padded_batch * query_width` rows per draft layer. `W` covers the recalled Top-K, local window and the query block; the qualified test uses W=1024+128+6. Source row IDs and layer slot IDs must address valid snapshot storage for active requests.
+- The kernel preserves snapshot order, masks recalled history at/after `anchor-local_window`, appends the local window and the query's causal draft prefix, and writes -1 for inactive requests. Outputs beyond the active prefix are not written.
+- Logical positions and history IDs must fit signed INT32 even when the output destination is INT64: the kernel converts each selected value to INT32 before its store.
+- Inputs are read-only; `out` is mutated in place. Persistent output/input storage is allocated before graph capture. Finalized target block tables are copied separately; this operator does not mutate or transfer the KV cache.
+
+### JIT specialization and warmup
+
+`TARGET_TOPK`, `LOCAL_WINDOW`, `QUERY_WIDTH`, `OUT_WIDTH` and `BLOCK_SIZE=1024` are constexpr. Pointer dtypes/alignment and ordinary runtime stride specialization also contribute to variants. Padded request count changes the grid, not a constexpr argument. The replacement does not add a new public launch/compile route: the original upstream wrapper supplies identical grid/options during dummy execution, capture and runtime. The sole compiler correction is the i1 cast of the active load. N/A for new compile-count or latency measurements in this documentation change.
 
 ## Origin and Differences
 

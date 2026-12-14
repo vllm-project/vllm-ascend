@@ -5,9 +5,16 @@
 - **Function**: Apply the hidden-correction gate and add its rounded branch to the anchor.
 - **Formula**: output = anchor + cast_branch_dtype(gate * branch); the product is rounded before the FP32 addition and final output cast.
 - **Algorithm flow**: A 1024-element tile computes the multiply, product rounding and residual addition.
-- **Supported modes**: Generic Triton entry points target Atlas A2/A3 and 950PR&950DT Products; model dispatch restrictions are described below. This move adds no hardware qualification.
+- **Location and caller**: [gated_residual.py](../hy_v4_flash/gated_residual.py), called by `DFly` hidden correction in [dfly.py](../../../models/hy_v4_flash/dfly.py). Model-specific.
+- **Supported modes**: A5 is the retained numerical-test target. A2/A3 validation is N/A; eager and graph execution use the same wrapper.
 
 ## Parameters
+
+```python
+gated_residual(anchor, branch, gate)
+```
+
+All three inputs are required.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -17,7 +24,14 @@
 
 ## Constraints
 
-The model supplies matching feature/gate widths and dtypes. Inputs are read-only. Runtime and graph capture use the same wrapper and launch options.
+- `anchor` and `branch` must be matching `[T,H]` tensors; the wrapper rejects unequal shapes. `gate` is `[H]`. Model callers supply matching BF16 dtypes and the same NPU; other floating dtypes are not qualified by the retained BF16 test.
+- Independent row/column strides are passed for anchor/branch and a channel stride is passed for gate. In-range strided views are supported. Output is freshly allocated contiguous storage in `anchor.dtype`; inputs are read-only.
+- The multiplication is rounded to `branch.dtype` before the FP32 residual addition. Replacing it with a fully fused FP32 multiply-add changes the interface numerics.
+- Capture and runtime call the same wrapper; input addresses/strides and matching T/H specialization must stay compatible with the captured graph.
+
+### JIT specialization
+
+The kernel specializes `NUM_ELEMENTS=T*H`, `HIDDEN_SIZE=H`, all five source strides and `BLOCK_SIZE=1024`; pointer dtypes/alignment also matter. Both row-count and stride changes can therefore compile variants even though the grid is derived from element count. `enable_fp_fusion=False` is intentional. No value-specialization suppression, standalone warmup registration or cold-compile measurement is added.
 
 ## Origin and Differences
 

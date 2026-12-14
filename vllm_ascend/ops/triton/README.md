@@ -84,6 +84,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [hy_v4_flash/build_dfly_reuse_indices.py](hy_v4_flash/build_dfly_reuse_indices.py) | HY4 DFly; [operator contract](docs/hy4_build_dfly_reuse_indices.md) |
 | [hy_v4_flash/gated_residual.py](hy_v4_flash/gated_residual.py) | HY4 DFly; [operator contract](docs/hy4_gated_residual.md) |
 | [hy_v4_flash/gather_paged_field.py](hy_v4_flash/gather_paged_field.py) | HY4 DFly; [operator contract](docs/hy4_gather_paged_field.md) |
+| [hy_v4_flash/mla_utils.py](hy_v4_flash/mla_utils.py) | Shared target/draft C8 addressing, dequantization and CANN/BMM helpers; [interface](docs/hy4_mla_utils.md) |
 | [activation/swiglu_quant.py](activation/swiglu_quant.py) | Activation/quantization |
 | [activation/swiglustep.py](activation/swiglustep.py) | Activation/quantization |
 | [ascend_jit_warmup.py](ascend_jit_warmup.py) | Shared JIT warmup infrastructure |
