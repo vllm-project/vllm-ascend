@@ -60,10 +60,10 @@ class PleLookupKernel(AscendTritonJitKernel["PleLookupKernel.CompileKey"]):
     def warmup_inputs(self, key: CompileKey) -> dict[str, dict[str, object]]:
         return {
             "launch_kwargs": {
-                "ptrs": TritonWarmupTensor(torch.int64, (1,), (1,)),
-                "ids": TritonWarmupTensor(key.ids_dtype, (1,), (1,)),
-                "out": TritonWarmupTensor(torch.bfloat16, (1, key.width), (key.width, 1)),
-                "start": 0,
+                "ptrs": TritonWarmupTensor(torch.int64, shape=(1,), strides=(1,)),
+                "ids": TritonWarmupTensor(key.ids_dtype, shape=(1,), strides=(1,)),
+                "out": TritonWarmupTensor(torch.bfloat16, shape=(1, key.width), strides=(key.width, 1)),
+                "start": 1,
                 "end": 2,
                 "GLOBAL_ROWS": key.global_rows,
                 "WIDTH": key.width,

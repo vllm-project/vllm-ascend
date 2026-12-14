@@ -154,11 +154,11 @@ class PleLookupQuantizedKernel(AscendTritonJitKernel["PleLookupQuantizedKernel.C
         scale_cols = key.width // PLE_GROUP_SIZE
         return {
             "launch_kwargs": {
-                "code_chunk_ptrs": TritonWarmupTensor(torch.int64, (1,), (1,)),
-                "scales": TritonWarmupTensor(scale_dtype, (1, scale_cols), (scale_cols, 1)),
-                "embedding_ids": TritonWarmupTensor(key.ids_dtype, (1,), (1,)),
-                "output": TritonWarmupTensor(torch.bfloat16, (1, key.width), (key.width, 1)),
-                "shard_start": 0,
+                "code_chunk_ptrs": TritonWarmupTensor(torch.int64, shape=(1,), strides=(1,)),
+                "scales": TritonWarmupTensor(scale_dtype, shape=(1, scale_cols), strides=(scale_cols, 1)),
+                "embedding_ids": TritonWarmupTensor(key.ids_dtype, shape=(1,), strides=(1,)),
+                "output": TritonWarmupTensor(torch.bfloat16, shape=(1, key.width), strides=(key.width, 1)),
+                "shard_start": 1,
                 "shard_end": 2,
                 "EMBEDDING_WIDTH": key.width,
                 "CHUNK_ROWS": key.chunk_rows,
