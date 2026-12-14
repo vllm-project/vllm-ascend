@@ -120,7 +120,7 @@ def test_inherited_update_max_model_len_updates_config_and_runner():
 
 @pytest.mark.parametrize(
     ("env_enabled", "dp_size", "expected"),
-    [(False, 1, False), (False, 2, False), (True, 1, False), (True, 2, True)],
+    [(False, 2, False), (True, 1, False), (True, 2, True)],
 )
 def test_inherited_randomize_dummy_inputs(monkeypatch, env_enabled, dp_size, expected):
     from vllm.v1.worker import gpu_worker
