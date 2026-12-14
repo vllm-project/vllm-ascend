@@ -38,6 +38,93 @@ class AscendCopyScheduler(AsyncScheduler):
             out = super().schedule(*args, **kwargs)
         finally:
             self.kv_cache_manager = manager
+            for m in manager.coordinator.single_type_managers:
+                if hasattr(m, "_ascend_cross_plan"):
+                    m._ascend_cross_plan.clear()
         if probe.owners and out.kv_cache_block_copies:
             out._ascend_cow_owners = probe.owners
         return out
+
+    def _mamba_block_aligned_split(
+        self, request, num_new_tokens, num_new_local_computed_tokens=0, num_external_computed_tokens=0
+    ):
+        original = super()._mamba_block_aligned_split(
+            request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
+        )
+        start = num_new_local_computed_tokens
+        end = request.num_prompt_tokens
+        if not (
+            start
+            and not request.num_computed_tokens
+            and not num_external_computed_tokens
+            and self.mamba_has_prefill_checkpoint_blocks
+            and self.mamba_partial_cache_hit
+            and self.connector is None
+            and end == request.num_prompt_tokens == request.num_tokens
+            and original < end - start
+            and not (start < request.shared_prefix_boundary < end)
+        ):
+            return original
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+        from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+
+        managers = [m for m in self.kv_cache_manager.coordinator.single_type_managers if isinstance(m, MambaManager)]
+        if not managers:
+            return original
+        b = self.cache_config.block_size
+        h = self.hash_block_size
+        alignment = self.mamba_prefill_checkpoint_alignment
+        target = get_mamba_prefill_checkpoint_position(
+            end, h, self.use_eagle_block_drop, self.num_hash_lookahead_tokens
+        )
+        if not (
+            alignment
+            and start % b
+            and not start % h
+            and (end - 1) // b == start // b + 1
+            and end - target < h
+            and start + h <= target < end
+            and not (target - start) % alignment
+            and all(
+                m.block_size == b and m.cache_hit_alignment_tokens == h and m.has_prefill_checkpoint_blocks
+                for m in managers
+            )
+        ):
+            return original
+        # A partial-budget admission would start the three-step fallback.
+        if num_new_tokens < end - start:
+            if (
+                end - start <= self.max_num_scheduled_tokens // 2
+                and num_new_tokens < self.max_num_scheduled_tokens // 2
+            ):
+                return 0
+            return original
+        for m in managers:
+            if not hasattr(m, "_ascend_cross_plan"):
+                _bind_cross_plan(m)
+            m._ascend_cross_plan[request.request_id] = (start, end, target)
+        return num_new_tokens
+
+
+def _bind_cross_plan(manager):
+    original = manager.allocate_new_blocks
+    plans = manager._ascend_cross_plan = {}
+
+    def allocate(request_id, num_tokens, num_tokens_main_model):
+        plan = plans.pop(request_id, None)
+        result = original(request_id, num_tokens, num_tokens_main_model)
+        if plan and num_tokens_main_model == plan[1]:
+            start, end, target = plan
+            col = start // manager.block_size
+            page = manager.req_to_blocks[request_id][col]
+            if not (
+                page.block_hash is None
+                and not page.is_null
+                and page.ref_cnt == 2
+                and any(dst is page for src, dst in manager._pending_cow_copies)
+            ):
+                raise RuntimeError("expected a fenced private restore page")
+            manager._checkpoints[request_id] = (target, col)
+        return result
+
+    manager.allocate_new_blocks = allocate

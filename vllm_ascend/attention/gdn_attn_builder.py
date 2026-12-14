@@ -1331,7 +1331,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                checkpoint = self.checkpoint_builder.build(m, prefill_rows)
+                checkpoint = _build_cross_checkpoint(self.checkpoint_builder, m, prefill_rows)
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
@@ -2050,3 +2050,46 @@ class AscendGDNFusedAttentionBackend(AscendGDNAttentionBackend):
         if get_pcp_group().world_size == 1 and AscendGatedDeltaNetAttention._supports_host_metadata_prefill():
             return AscendGDNHostMetadataBuilder
         return AscendGDNAttentionMetadataBuilder
+
+
+def _build_cross_checkpoint(builder, m, rows):
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+        _gather_checkpoint_state_indices,
+        compute_mamba_prefill_checkpoints,
+        get_mamba_prefill_checkpoint_position,
+    )
+    from vllm.utils.torch_utils import async_tensor_h2d
+
+    config = builder.vllm_config.cache_config
+    spec = builder.kv_cache_spec
+    b, h = spec.block_size, config.hash_block_size
+    a = spec.prefill_checkpoint_alignment
+    if not a or not h or config.cache_hit_alignment_tokens != h or config.mamba_cache_mode != "align":
+        return builder.build(m, rows)
+    seq = m.seq_lens_cpu_upper_bound.tolist()
+    lengths = m.query_start_loc_cpu.diff().tolist()
+    ends, lens = [seq[i] for i in rows], [lengths[i] for i in rows]
+    look = builder.vllm_config.num_hash_lookahead_tokens
+    offsets, cols = compute_mamba_prefill_checkpoints(ends, lens, h, b, a, builder.drop_eagle_block, h, look)
+    for i, (end, n) in enumerate(zip(ends, lens)):
+        start = end - n
+        if start % b and not start % h and (end - 1) // b == start // b + 1:
+            pos = get_mamba_prefill_checkpoint_position(end, h, builder.drop_eagle_block, look)
+            if end - pos < h and start + h <= pos < end and not (pos - start) % a:
+                offsets[i], cols[i] = pos - start, start // b
+    if not any(offsets):
+        return None
+
+    def send(x, dtype=torch.int64):
+        return async_tensor_h2d(x, dtype=dtype, device=m.query_start_loc.device)
+
+    r, c = send(rows), send(cols)
+    return MambaPrefillCheckpointMetadata(
+        send(offsets, torch.int32),
+        _gather_checkpoint_state_indices(m.block_table_tensor, r, c),
+        offsets=offsets,
+        query_lens=lens,
+        request_rows=r,
+        block_cols=c,
+    )
