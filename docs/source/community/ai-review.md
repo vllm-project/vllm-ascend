@@ -48,14 +48,14 @@ one guard can share a reviewer. Independent questions can go to different
 reviewers even when the round contains only replies. A single group goes
 directly to a reviewer. Multiple groups go to native reviewers, with up to
 five active by default and the remaining groups dispatched as slots open.
-The reporter reconciles the reviewers' evidence and assigns final severities. The review reads source, tests and
+The reporter reconciles the review agents' evidence and assigns final severities. The review reads source, tests and
 workflow files statically. It does not run tests or wait for CI results.
 
 ### Documentation changes
 
 When the current PR diff changes either root README (`README.md` or `README.zh.md`), Markdown in `docs/`, `vllm_ascend/ops/triton/docs/`, or `vllm_ascend/ops/tilelang/docs/`, or Chinese translations in `docs/source/locale/zh_CN/LC_MESSAGES/`, the agent reviews the documentation against internal standards and reports documentation findings alongside code findings in the same round.
 
-If you withdraw a documentation change, reply with the reason in the finding discussion. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the issue persists, the finding stays open.
+If you withdraw a documentation change, reply with the reason in the finding discussion. The agent can mark that finding `resolved` after verifying the affected content was withdrawn. If you moved the content and the problem persists, the finding stays open.
 
 ### Multi-round interaction and termination
 
