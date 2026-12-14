@@ -4,7 +4,7 @@
 
 import math
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch.overrides import TorchFunctionMode
@@ -279,11 +279,80 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or getattr(self.hisparse_cache.runtime.index_group.leader, "_ascend_c8_cache", None) is not None
         ):
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
+        # Fused LIM + Copy-SFA. The Ascend backend attaches the group-level state
+        # to cache_ops.fused while binding the KV caches; it is resolved lazily on
+        # the first forward. ``_fused_plan`` lives for one layer forward only.
+        self._fused_checked = False
+        self._fused_enabled = False
+        self._fused_plan: Any | None = None
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def _fused_ops(self):
+        """This index group's Ascend fused-op state, or ``None`` when disabled."""
+        if not self._fused_checked:
+            self._fused_checked = True
+            from vllm_ascend.hisparse.fused_ops import LIM_TOPK, fused_ops_enabled
+
+            if not fused_ops_enabled():
+                self._fused_enabled = False
+            else:
+                # The delivered LIM / Copy-SFA kernels are C8 only.
+                if not self.enable_sparse_sfa_c8:
+                    raise ValueError("Ascend HiSparse fused LIM/Copy-SFA requires the C8 NoPE512+RoPE64 payload")
+                if self.topk != LIM_TOPK:
+                    raise ValueError(f"Ascend HiSparse fused LIM/Copy-SFA requires top-k {LIM_TOPK}, got {self.topk}")
+                self._fused_enabled = True
+        if not self._fused_enabled:
+            return None
+        # Resolve per call: a KV-cache rebind creates fresh cache_ops; the
+        # configured payload geometry is identical, so re-configuring is a no-op.
+        ops = getattr(self.hisparse_cache.runtime.cache_ops, "fused", None)
+        if ops is None:
+            raise RuntimeError("Ascend HiSparse fused ops are missing from the bound cache operations")
+        ops.configure_payload(
+            num_heads=self.num_heads,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            dtype=self.hisparse_cache.runtime.kv_dtype,
+        )
+        cache = self.hisparse_cache
+        if cache.block_table is not None and cache.source_block_table is not None:
+            # Fixed table geometry once bound; allocate before graph capture.
+            ops.bind_block_tables(
+                cache.block_table.shape[1],
+                cache.source_block_table.shape[1],
+                cache.runtime.hot_block_table.shape[1],
+            )
+        return ops
+
+    def _fused_leader(self):
+        return next(cache for cache in self.hisparse_cache.index_group_caches if cache.runtime.is_group_leader)
+
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
+        # LIM runs inside the indexer in place of the ordinary TopK. The plan was
+        # built for this layer forward in forward(); None means the swap_in path.
+        # Only the group leader may select: the fused LIM advances group-shared
+        # state, so a second non-skip follower would consume it twice.
+        if self._fused_plan is not None and not self.skip_topk and self.hisparse_cache.runtime.is_group_leader:
+            indexer_metadata.topk_selector = self._lim_select
+
+    def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
+        fused, plan = self._fused_ops(), self._fused_plan
+        assert fused is not None and plan is not None
+        self.index_group.set_logical_topk_ready(self.index_group_index)
+        return fused.lim_select(
+            plan,
+            self.hisparse_cache,
+            query,
+            weights,
+            indexer,
+            indexer_metadata,
+            query_scale,
+        )
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -464,7 +533,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
             if self.ascend_hisparse_cache_handle is not None:
                 self.ascend_hisparse_cache_handle.refresh_c8_overlap(attn_metadata)
-        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        # Fused LIM + Copy-SFA plan for this layer forward (None = swap_in path).
+        # Built after prepare_for_batch/PCP so the decode prefix and request
+        # rows are final; it is consumed by _lim_select and the copy_sfa branch.
+        fused = self._fused_ops()
+        self._fused_plan = (
+            fused.plan_for_batch(self.hisparse_cache, self._fused_leader(), attn_metadata)
+            if fused is not None
+            else None
+        )
+        try:
+            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        finally:
+            self._fused_plan = None
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
         if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
@@ -793,6 +874,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
         num_decode = metadata.num_decode_tokens
+        fused_plan = self._fused_plan
+        if fused_plan is not None:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+            # LIM already replaced the decode rows' TopK in _lim_select; this
+            # branch only runs Copy-SFA on the decode prefix. Prefill rows of a
+            # mixed batch keep the ordinary staged/resident prefill attention.
+            return self._execute_fused(
+                fused_plan, ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key
+            )
         cache = self.hisparse_cache
         overlap = self.ascend_hisparse_cache_handle
         if overlap is not None and not overlap.is_active:
@@ -847,40 +937,90 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
             outputs.append(output)
         if metadata.num_prefills:
-            query = ql_nope[num_decode:]
-            query_rope = q_pe[num_decode:] if q_pe is not None else None
-            selected = logical[num_decode:]
-            prefill_args = (query, query_rope, selected, metadata, actual_seq_lengths_query, actual_seq_lengths_key)
-            prefill_output = self._try_c8_resident_prefill(*prefill_args)
-            if prefill_output is None:
-                host = cache.runtime.host_cache
-                host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
-                staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
-                    self.index_group_index, host, metadata
+            outputs.append(
+                self._execute_prefill(
+                    ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key, num_decode
                 )
-                if (
-                    (self.enable_sparse_sfa_c8 or self.qk_rope_head_dim)
-                    and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
-                    and self._can_use_paged_prefill(*prefill_args)
-                ):
-                    if self.enable_sparse_sfa_c8:
-                        staged_kv: tuple[torch.Tensor, ...] = (staged.unsqueeze(2),)
-                    else:
-                        latent, rope = staged.unsqueeze(2).split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
-                        staged_kv = (latent.contiguous(), rope.contiguous())
-                    prefill_output = self._run_paged_prefill(*prefill_args, staged_kv, staged_table)
-                else:
-                    nonnegative = selected.clamp_min(0)
-                    block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                    request_tables = staged_table[req_ids.to(torch.int64)]
-                    physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                    physical = physical + nonnegative % metadata.block_size
-                    physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
-                    prefill_output = self._attention_physical(query, query_rope, staged, physical)
-            outputs.append(prefill_output)
+            )
         if not outputs:
             return torch.zeros_like(ql_nope)
         result = torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
         if result.shape[0] < ql_nope.shape[0]:
             result = torch.cat((result, torch.zeros_like(ql_nope[result.shape[0] :])), dim=0)
         return result
+
+    def _execute_fused(
+        self,
+        fused_plan,
+        ql_nope,
+        q_pe,
+        logical,
+        metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+    ):
+        """Copy-SFA on the decode prefix; prefill rows use the ordinary path."""
+        fused = self._fused_ops()
+        assert fused is not None
+        num_decode = fused_plan.num_decode_tokens
+        outputs = [
+            fused.copy_sfa(
+                fused_plan,
+                self.hisparse_cache,
+                ql_nope[:num_decode],
+                q_pe[:num_decode] if q_pe is not None else None,
+                self.scale,
+            )
+        ]
+        if metadata.num_prefills:
+            outputs.append(
+                self._execute_prefill(
+                    ql_nope, q_pe, logical, metadata, actual_seq_lengths_query, actual_seq_lengths_key, num_decode
+                )
+            )
+        result = torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
+        if result.shape[0] < ql_nope.shape[0]:
+            result = torch.cat((result, torch.zeros_like(ql_nope[result.shape[0] :])), dim=0)
+        return result
+
+    def _execute_prefill(
+        self,
+        ql_nope,
+        q_pe,
+        logical,
+        metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        num_decode,
+    ):
+        """Prefill rows of a mixed batch: resident pages, paged or staged host rows."""
+        cache = self.hisparse_cache
+        query = ql_nope[num_decode:]
+        query_rope = q_pe[num_decode:] if q_pe is not None else None
+        selected = logical[num_decode:]
+        prefill_args = (query, query_rope, selected, metadata, actual_seq_lengths_query, actual_seq_lengths_key)
+        prefill_output = self._try_c8_resident_prefill(*prefill_args)
+        if prefill_output is None:
+            host = cache.runtime.host_cache
+            host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
+            staged, staged_table, req_ids = self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
+            if (
+                (self.enable_sparse_sfa_c8 or self.qk_rope_head_dim)
+                and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
+                and self._can_use_paged_prefill(*prefill_args)
+            ):
+                if self.enable_sparse_sfa_c8:
+                    staged_kv: tuple[torch.Tensor, ...] = (staged.unsqueeze(2),)
+                else:
+                    latent, rope = staged.unsqueeze(2).split((self.kv_lora_rank, self.qk_rope_head_dim), dim=-1)
+                    staged_kv = (latent.contiguous(), rope.contiguous())
+                prefill_output = self._run_paged_prefill(*prefill_args, staged_kv, staged_table)
+            else:
+                nonnegative = selected.clamp_min(0)
+                block_ids = nonnegative.to(torch.int64) // metadata.block_size
+                request_tables = staged_table[req_ids.to(torch.int64)]
+                physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+                physical = physical + nonnegative % metadata.block_size
+                physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                prefill_output = self._attention_physical(query, query_rope, staged, physical)
+        return prefill_output

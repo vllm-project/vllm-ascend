@@ -206,6 +206,7 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
+        leader_ops = None
         if runtime is group.leader:
             workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
         else:
@@ -264,6 +265,13 @@ class AscendHiSparseBackend(HiSparseBackend):
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
+        ops.fused = None
+        from vllm_ascend.hisparse.fused_ops import create_fused_ops, fused_ops_enabled
+
+        if fused_ops_enabled():
+            # Group-level fused LIM / Copy-SFA state: the leader allocates, followers
+            # share the leader's buffers (same ownership as the resolver workspace).
+            ops.fused = create_fused_ops(runtime=runtime, leader_ops=leader_ops)
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
