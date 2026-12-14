@@ -694,6 +694,8 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         indexer=SimpleNamespace(
             raw_key_cache=raw_cache,
             compressed_key_cache=SimpleNamespace(prefix="indexer"),
+            index_n_heads=2,
+            index_head_dim=128,
             compress_ratio=4,
             token_topk=16,
         ),
@@ -701,9 +703,15 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     step_metadata = {"main": main_view, "raw": raw, "indexer": read}
     input_adapter.Qwen4ExpPreparedInputAdapter([layer]).prepare_attention_metadata(step_metadata, full_graph=False)
     assert not hasattr(read, "qsa_lightning_v2_metadata") and not hasattr(main_view, "qsa_gbsa_metadata")
+    monkeypatch.delattr("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton.prepare_qsa_lengths")
+    config.compilation_config.static_forward_context["main"] = layer
+    main.prepare_step_metadata(step_metadata, ["main"], len(indices), set())
+    _, _, index_view = read.qsa_dcp_batches[0].views[0]
+    torch.testing.assert_close(index_view.qsa_cu_seqlens_q, common.query_start_loc)
+    torch.testing.assert_close(index_view.qsa_compressed_lengths, read.seq_lens // 4)
+    torch.testing.assert_close(index_view.qsa_residual_lengths, read.seq_lens % 4)
+    assert index_view.qsa_score_weights.shape == (len(indices), 2)
     if prefill:
-        config.compilation_config.static_forward_context["main"] = layer
-        main.prepare_step_metadata(step_metadata, ["main"], len(slots), set())
         _, _, view = main_view.qsa_dcp_batches[0].views[0]
         (prepared,) = view.qsa_request_plan.prepared_union_batches
         torch.testing.assert_close(prepared.block_table, view.block_table)
@@ -807,6 +815,7 @@ def test_pcp_qsa_full_graph_keeps_capture_and_replay_extents(monkeypatch, cpu_to
         kv_cache_spec,
         ["indexer"],
         SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context={}),
             scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=4),
             speculative_config=None,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),

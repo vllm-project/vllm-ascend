@@ -1263,6 +1263,8 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     )
                     plan = getattr(view, "qsa_request_plan", None)
                     if plan is not None and not layer.indexer.skip_topk:
+                        if plan.covered_rows != tokens.stop - tokens.start:
+                            output[tokens].zero_()
                         logger.info_once("Using union GBSA for DCP prefill on gathered QSA views.")
                         dispatch_qsa_attention(*args, plan)
                     else:
@@ -1552,7 +1554,10 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                     view.qsa_score_weights = buffers["score_weights"][tokens]
             for reqs, view, plan in getattr(main_metadata, "qsa_dcp_prefill_views", ()):
                 view.qsa_request_plan = prepare_qsa_union_batches(
-                    plan, compressed_metadata.seq_lens[reqs], view.block_table, candidate_slots=_compact_qsa_width(layer) - 3
+                    plan,
+                    compressed_metadata.seq_lens[reqs],
+                    view.block_table,
+                    candidate_slots=_compact_qsa_width(layer) - 3,
                 )
             prepared_metadata_ids.add(id(main_metadata))
             return
@@ -2497,7 +2502,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
         pcp_context = getattr(side_metadata, "pcp_context", None)
-        if hisparse:
+        # DCP gathers read the main cache before the deferred indexer can store it.
+        use_dcp = getattr(main_metadata, "qsa_dcp_batches", None) is not None
+        if hisparse or use_dcp:
             main_key_cache = main_value_cache = None
         else:
             main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
@@ -2516,11 +2523,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 ),
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
-        use_dcp = getattr(main_metadata, "qsa_dcp_batches", None) is not None
-        # DCP gathers read the main cache before the deferred indexer can store it.
         can_fuse_main_store = (
-            not hisparse
-            and not use_dcp
+            main_key_cache is not None
             and layer_kv_format(self) is QSAKVCacheFormat.BF16
             and self._can_fuse_main_kv_store(
                 write_key,
