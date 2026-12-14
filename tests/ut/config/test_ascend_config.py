@@ -1582,6 +1582,14 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         self.assertFalse(AscendFusionConfig(fusion_ops_gmmswigluquant="false").fusion_ops_gmmswigluquant)
         self.assertTrue(AscendFusionConfig(fusion_ops_gmmswigluquant="true").fusion_ops_gmmswigluquant)
 
+    def test_qwen_add_rms_norm_moe_mode(self):
+        self.assertEqual(AscendFusionConfig().qwen_add_rms_norm_moe, "off")
+        for mode in ("off", "auto", "required"):
+            self.assertEqual(AscendFusionConfig(qwen_add_rms_norm_moe=mode).qwen_add_rms_norm_moe, mode)
+        for invalid in (True, "on", "false", 1):
+            with self.assertRaises(ValueError):
+                AscendFusionConfig(qwen_add_rms_norm_moe=invalid)
+
     def test_ascend_fusion_config_forbids_unknown_key(self):
         with self.assertRaises(ValueError):
             AscendFusionConfig(unknown_key=1)

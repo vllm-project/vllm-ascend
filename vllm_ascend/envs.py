@@ -49,6 +49,9 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Existing TorchNPU bootstrap option, not a new Ascend control. The optional
+    # FlashInfer ACLNN bridge requires synchronous submission ("0").
+    "TASK_QUEUE_ENABLE": lambda: os.getenv("TASK_QUEUE_ENABLE", "1"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

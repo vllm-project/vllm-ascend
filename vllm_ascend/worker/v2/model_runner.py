@@ -117,6 +117,10 @@ from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_step,
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+from vllm_ascend.ops.fused_moe.qwen_add_rms_norm_moe import (
+    initialize_qwen_moe_adapters,
+    profile_qwen_moe_workspace,
+)
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
@@ -383,6 +387,8 @@ class NPUModelRunner(GPUModelRunner):
             # device and must not outlive this call. Joining here is also before
             # memory profiling.
             join_nz_warm_thread()
+
+        initialize_qwen_moe_adapters(self.model, self.vllm_config)
 
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
@@ -980,6 +986,7 @@ class NPUModelRunner(GPUModelRunner):
             self.max_num_tokens = profile_tokens
             try:
                 super().profile_run(**profile_kwargs)
+                profile_qwen_moe_workspace(self.model, profile_tokens)
             finally:
                 self.max_num_tokens = global_tokens
 

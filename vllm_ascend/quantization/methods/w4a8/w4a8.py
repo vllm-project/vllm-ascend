@@ -31,6 +31,7 @@ from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import enable_fusion_gmmswigluquant
+from vllm_ascend.ops.fused_moe.qwen_add_rms_norm_moe import finalize_expert_carriers, prepare_expert_carriers
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
@@ -329,6 +330,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
+        # Fingerprint logical bytes without a device copy. Bind aliases only
+        # after the original NZ conversion and INT32 views below are final.
+        prepare_expert_carriers(layer, get_current_vllm_config())
         # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
         # Keep this operator requirement local; other weights retain their policy.
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
@@ -372,6 +376,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         else:
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
+        finalize_expert_carriers(layer)
 
     def process_weights_after_loading_compressed_tensors(self, layer):
         layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)

@@ -38,6 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
+| `ascend_fusion_config.qwen_add_rms_norm_moe` | `"off"`, `"auto"`, `"required"` | `"off"` | Optional eager A3 single-device Qwen AddRmsNorm + complete MoE. `auto` keeps the original path for unsupported layers/calls; `required` rejects unsupported target layers. See [Qwen fused MoE](#qwen-fused-moe). |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -582,3 +583,78 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Qwen fused MoE
+
+The optional A3 ARM64 `QwenAddRmsNormMoe` backend replaces post-attention
+AddRmsNorm and the complete routed/shared MoE in the Qwen3.5/3.6 main decoder.
+The same adapter serves prefill and decode. It does not change attention or MTP.
+Existing `fusion_ops_gmmswigluquant` only controls a smaller expert operation;
+this complete norm/MoE backend needs its own opt-in and fallback policy.
+
+```bash
+# Install the matching external 910C ARM64 wheel first.
+TASK_QUEUE_ENABLE=0 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w4a8 \
+  --quantization ascend --enforce-eager \
+  --additional-config '{"ascend_fusion_config":{"qwen_add_rms_norm_moe":"auto"}}'
+```
+
+| Mode | Behavior |
+|------|----------|
+| `off` | Default; original norm/MoE path, without importing FlashInfer. |
+| `auto` | Prepare eligible layers at load time; unsupported layers/calls retain the original path and log a reason. |
+| `required` | Reject unsupported target main-model layers at load time or invalid calls before launch. MTP and diagnostic balanced-routing calls retain their original path. |
+
+Initial support is **eager A3 only**, with TP/EP/DP/PP/PCP/DCP sizes one,
+no sequence parallelism, LoRA, EPLB, expert offload or MegaMoE. The routed
+experts must be per-channel signed W4A8 with standard SiLU, BF16 router/shared
+experts, softmax plus renormalized TopK, and no routing transforms or bias.
+Supported dimensions are H=2048/4096, I=512/1024, E=256/512, TopK=8/10 and
+1 <= T <= 32768. Shared and routed experts must have the same I.
+In particular, DP2 with local routed I=256 falls back, even with EP disabled.
+Graph modes fall back until the external ACLNN bridge is validated for capture.
+
+The Gemma norm gamma is prepared as `1 + weight`. Before the original NZ
+conversion, W4 logical bytes are validated and fingerprinted one expert at a
+time on CPU. After normal GMM packing, the adapter exposes a non-owning ND
+descriptor over each existing NZ allocation and verifies every expert's bytes.
+Both paths share the W4 data pointer; the original NZ descriptor is unchanged.
+Detached owners keep these allocations alive. No persistent second W4 copy is
+created (the former duplication was 384 MiB/layer, or 15 GiB across 40
+H2048/I512/E256 layers). Gamma, any necessary BF16 ND conversions and runtime
+workspace still consume memory; this is not a zero-overhead backend.
+
+Sharing requires TorchNPU's private storage/tensor reconstruction bindings.
+If those bindings, exact storage geometry or byte checks are unsupported,
+`auto` uses the original path without retaining duplicate W4 weights;
+`required` reports the reason. This capability must be tested on the installed
+TorchNPU build. Merely reshaping or changing the original NZ descriptor is not
+safe. Buffers are non-persistent and omitted from checkpoints. Live weight
+mutation/reload is not supported: restart the worker to rebuild the aliases.
+
+The shared-expert multistream setting may remain enabled. Eligible layers
+bypass the old runner entirely, so they do not submit a second shared branch;
+fallback layers preserve their original multistream behavior. Submitted device
+errors are propagated, never caught and retried through the original path.
+Balanced dummy profiling retains the old routing semantics and additionally
+probes the fused workspace conservatively before KV cache allocation.
+
+Validation commands (Linux A3 environment):
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv \
+  tests/ut/ops/fused_moe/test_qwen_add_rms_norm_moe.py \
+  tests/ut/patch/worker/test_patch_qwen3_5_fused_moe.py
+TASK_QUEUE_ENABLE=0 pytest -sv \
+  tests/e2e/nightly/single_node/ops/singlecard_ops/test_qwen_add_rms_norm_moe.py
+TASK_QUEUE_ENABLE=0 pytest -sv tests/e2e/pull_request/one_card/test_qwen_fused_moe.py
+pytest -sv tests/e2e/pull_request/two_card/test_qwen_fused_moe_fallback.py
+```
+
+The single-card smoke checks allocation sharing, unchanged NZ/ND descriptors,
+original GMM results before/after aliasing and after fused execution, plus signed
+sparse weights against an independent CPU reference. The one-card model test requires the actual W4A8 checkpoint and
+checks that all 40 target layers are prepared. Two-card tests compare `auto`
+with `off` under TP2 with/without EP. These tests do not establish graph support
+or performance gains; collect actual layer/logit and latency evidence before
+production enablement.

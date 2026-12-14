@@ -228,6 +228,8 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    # Complete single-device Qwen norm + MoE, independent of the P/D role.
+    qwen_add_rms_norm_moe: Literal["off", "auto", "required"] = "off"
 
 
 @config(config=ConfigDict(frozen=True))
