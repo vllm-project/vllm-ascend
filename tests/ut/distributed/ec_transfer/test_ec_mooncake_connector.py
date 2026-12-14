@@ -38,8 +38,8 @@ def test_register_connector_replaces_only_existing_mooncake_entry(registered):
         (ECConnectorRole.SCHEDULER, "AscendECMooncakeScheduler", "_scheduler", "_worker"),
     ],
 )
-def test_connector_constructs_only_the_requested_ascend_role(role, factory_name, active, inactive):
-    config, expected = MagicMock(), object()
+def test_connector_manages_only_the_requested_ascend_role(role, factory_name, active, inactive):
+    config, expected = MagicMock(), MagicMock()
     with (
         patch.object(connector_module.ECConnectorBase, "__init__", return_value=None) as base_init,
         patch.object(connector_module, factory_name, return_value=expected) as factory,
@@ -49,3 +49,7 @@ def test_connector_constructs_only_the_requested_ascend_role(role, factory_name,
     factory.assert_called_once_with(config)
     assert getattr(connector, active) is expected
     assert getattr(connector, inactive) is None
+
+    connector.shutdown()
+    connector.shutdown()
+    expected.close.assert_called_once_with()

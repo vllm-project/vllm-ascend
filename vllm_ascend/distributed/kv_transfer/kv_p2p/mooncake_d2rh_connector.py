@@ -1712,13 +1712,14 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         remote_host: str,
         remote_handshake_port: int,
         remote_port_send_num: dict[int, RemotePortInfo],
-    ) -> None:
+    ) -> bool:
         # D2RHThread already acknowledged the P-to-Host transfer. H2D reads
         # only the staged copy, so it must not complete the P request again.
         # Preserve base cleanup for CP peers that did not participate in a
         # pull and therefore received no first-hop completion notification.
         if remote_port_send_num and remote_port_send_num[remote_handshake_port]["num"] == 0:
-            super()._send_done_recv_signal(request_id, remote_host, remote_handshake_port, remote_port_send_num)
+            return super()._send_done_recv_signal(request_id, remote_host, remote_handshake_port, remote_port_send_num)
+        return True
 
     def _mark_request_task_done(self, request_id: str, all_task_done: bool) -> bool:
         # all_task_done marks the last SUBMITTED shard, not the last completed
@@ -2227,6 +2228,9 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
 
 
 class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
+    # The first-hop thread retains the shared engine for the process lifetime.
+    _manages_transfer_engine = False
+
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: KVCacheConfig):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._is_hma_required: bool = bool(getattr(self, "_is_hma_required", False))

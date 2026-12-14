@@ -124,6 +124,12 @@ def test_registration_preserves_layout_and_d2rh_owns_host_regions(worker_cls, ro
             assert receiver.call_args.kwargs["cpu_kvcache_manager"] is worker.cpu_kvcache_manager
             assert receiver.call_args.kwargs["remote_local_block_map"] is worker.remote_local_block_map
             hop1.return_value.start.assert_called_once()
+            # The first hop owns the engine and pinned arena beyond H2D.
+            engine = worker.engine
+            worker.shutdown()
+            worker.release_registered_buffers()
+            assert worker.engine is engine
+            assert len(worker.cpu_caches_hold) == 1
         else:
             allocate.assert_not_called()
             hop1.assert_not_called()

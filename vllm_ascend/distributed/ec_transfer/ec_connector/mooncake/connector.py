@@ -46,3 +46,14 @@ class AscendECMooncakeConnector(ECMooncakeConnector):
             self._worker = AscendECMooncakeWorker(vllm_config)
         else:
             raise ValueError(f"Unknown EC connector role: {role}")
+
+    def shutdown(self) -> None:
+        """Keep an incomplete worker shutdown visible to subsequent callers."""
+        if self._worker is None:
+            super().shutdown()
+            return
+        # Upstream sets _closed before close(), masking failed EC unregisters
+        # when the NPU worker retries shutdown ahead of KV buffer release.
+        if not self._closed:
+            self._worker.close()
+            self._closed = True

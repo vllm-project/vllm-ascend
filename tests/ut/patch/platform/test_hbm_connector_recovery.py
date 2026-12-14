@@ -79,7 +79,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
     manager.initialization_args = ("host", None)
     manager.release_engine_and_registrations.return_value = [(100, 20)]
 
-    def create_engine(*args):
+    def create_engine(*args, for_recovery):
         assert backend.store is None  # No store client may retain the old engine.
         manager.transfer_engine = object()
 
@@ -108,7 +108,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine
-    manager.get_transfer_engine.assert_called_once_with("host", None)
+    manager.get_transfer_engine.assert_called_once_with("host", None, for_recovery=True)
     manager.register_buffer.assert_called_once_with([100], [20])
     assert [call[0] for call in calls.mock_calls] == [
         "store.close",
@@ -301,8 +301,8 @@ def test_failed_pull_invalidates_only_its_snapshot_without_retry(ft, refreshed):
         assert recv.remote_metadata["peer"] is cached
 
 
-@pytest.mark.parametrize("path", [PD, V1])
-def test_abort_clears_producer_tracker_and_ignores_late_done(path):
+@pytest.mark.parametrize("path,epd,expected_reply", [(PD, False, b"ACK"), (V1, False, b"ACK"), (V1, True, b"EXPIRED")])
+def test_abort_clears_producer_tracker_and_ignores_late_done(path, epd, expected_reply):
     clear = load_method(SENTINEL, None, "clear_cancelled_transfer_requests")
     complete = load_method(path, "KVCacheTaskTracker", "update_done_task_count")
     tracker = NS(
@@ -314,6 +314,10 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     sender = NS(task_tracker=tracker, recovery_lock=threading.Lock(), port_send_num={"old": 1})
     clear([NS(kv_send_thread=sender)])
     tracker.update_done_task_count = lambda req_id: complete(tracker, req_id)
+    if path == V1:
+        sender._epd = epd
+        sender._stop_requested = threading.Event()
+        sender._confirm_pull = load_method(path, "KVCacheSendingThread", "_confirm_pull").__get__(sender)
     serve = load_method(path, "KVCacheSendingThread", "run_busy_loop")
     serve.__globals__.update(
         msgspec=msgspec, logging=logging, zmq=Mock(), GET_META_MSG=b"get_meta_msg", DONE_RECVING_MSG=b"done_recving_msg"
@@ -340,7 +344,7 @@ def test_abort_clears_producer_tracker_and_ignores_late_done(path):
     with pytest.raises(SystemExit):
         serve(sender, sock)
     assert [msgspec.msgpack.decode(replies[i])["te_rpc_port"] for i in (0, 2)] == [123, 456]
-    assert replies[1] == b"ACK"
+    assert replies[1] == expected_reply
     assert not tracker.finished_requests and not tracker.reqs_to_process
     assert not tracker.delayed_free_requests and not sender.port_send_num
 
