@@ -3305,7 +3305,7 @@ def test_load_failure_closes_unpublished_host_owners(published_model, cleanup_fa
 
 
 def test_supports_v2_triton_warmup():
-    """The two V2 Triton warmup skip conditions live on NPUModelRunner.
+    """The three V2 Triton warmup skip conditions live on NPUModelRunner.
 
     Moving them here keeps the pre-capture call site from reaching into the
     runner's private ``_finegrained_tp_requires_graph`` flag.
@@ -3313,18 +3313,23 @@ def test_supports_v2_triton_warmup():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     runner = object.__new__(NPUModelRunner)
+    lora_on = SimpleNamespace(max_loras=4)
     cases = (
-        (False, False, True),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
+        (None, False, False, True),
+        (None, True, False, False),
+        (None, False, True, False),
+        (None, True, True, False),
+        # LoRA skips the warmup even when neither TP condition applies.
+        (lora_on, False, False, False),
+        (lora_on, True, False, False),
     )
-    for lmhead_tp, finegrained_graph, expected in cases:
+    for lora_config, lmhead_tp, finegrained_graph, expected in cases:
+        runner.lora_config = lora_config
         runner._finegrained_tp_requires_graph = finegrained_graph
         with patch(
             "vllm_ascend.worker.v2.model_runner.lmhead_tp_enable",
             return_value=lmhead_tp,
         ):
             assert runner.supports_v2_triton_warmup() is expected, (
-                f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
+                f"lora={lora_config is not None} lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )
