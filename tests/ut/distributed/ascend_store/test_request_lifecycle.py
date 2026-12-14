@@ -24,7 +24,11 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -75,7 +79,7 @@ class MemoryBackend(Backend):
     def check_address(self, addr, size):
         assert any(start <= addr and addr + size <= start + length for start, length in self.regions)
 
-    def put(self, keys, addrs, sizes, *, memory_location=None):
+    def put(self, keys, addrs, sizes, session_ids=None, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size in zip(row, lengths, strict=True):
                 self.check_address(addr, size)

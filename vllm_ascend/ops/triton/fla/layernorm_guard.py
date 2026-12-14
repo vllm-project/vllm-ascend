@@ -4,9 +4,6 @@
 # For the backward pass, we keep weight_grad and bias_grad in registers and accumulate.
 # This backward pass is faster for dimensions up to 8k, but after that it's much slower due to register spilling.
 # The models we train have hidden dim up to 8k anyway (e.g. Llama 70B), so this is fine.
-# NOTE: Legacy FLA LayerNormFn copy. Currently unused across vllm-ascend
-# (its last monkey-patch entry was dropped in #19153 after upstream split
-# LayerNormFn; active gated RMSNorm uses vllm_ascend/ops/triton/layernorm_gated.py).
 # mypy: ignore-errors
 
 import torch

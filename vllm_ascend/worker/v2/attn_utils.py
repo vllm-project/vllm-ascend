@@ -63,6 +63,10 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
+from vllm_ascend.attention.attention_int8_gqa import (
+    qfa_int8_cache_spec,
+    qfa_int8_paged_cache_views,
+)
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -109,6 +113,7 @@ from vllm_ascend.utils import (
     get_kv_cache_tensor_layers,
     is_c8_mxfp_kv_quant,
     is_hidden_state_cache_spec,
+    is_qfa_int8_kv_quant,
     kv_cache_spec_uses_packed_sfa_main_cache,
     vllm_version_is,
 )
@@ -120,6 +125,7 @@ from vllm_ascend.worker.utils import (
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
+    from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
@@ -201,6 +207,8 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     configs: dict[str, Any] = {}
     attention_layer_names: list[str] = []
     mamba_specs: dict[str, MambaSpec] = {}
+    attention_config = getattr(vllm_config, "attention_config", None)
+    hisparse_enabled = getattr(attention_config, "hisparse_config", None) is not None
     layer_type = AttentionLayerBase
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     for layer_name, attn_module in attn_layers.items():
@@ -270,10 +278,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
         ):
             spec = mxfp_cache_spec(spec)
+        elif full_attention and is_qfa_int8_kv_quant(vllm_config):
+            spec = qfa_int8_cache_spec(spec)
         if not vllm_version_is("0.34.0"):
             spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
         kv_cache_spec[layer_name] = spec
-        is_hisparse_mla = type(spec) is MLAAttentionSpec and vllm_config.attention_config.hisparse_config is not None
+        is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
             isinstance(spec, AttentionSpec)
             and not is_hisparse_mla
@@ -282,15 +292,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             attention_layer_names.append(layer_name)
             continue
 
-    # Recurrent layers with a dedicated planner preserve their native pages until placement.
-    if mamba_specs and not any(
-        getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs
+    # Keep native pages for paired SFA and for recurrent layers with a dedicated planner.
+    if (
+        mamba_specs
+        and not any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values())
+        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs)
     ):
-        if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
-            # K3.1 recurrent padding is settled by NPUPlatform before the
-            # layers construct their specs. Keep indexer/draft pages native.
-            kv_cache_spec.update(mamba_specs)
-            return kv_cache_spec, configs
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
         # attention layer (including the QSA main owners) pads its page up
@@ -323,7 +330,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                     mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
     kv_cache_spec.update(mamba_specs)
 
-    if vllm_config.attention_config.hisparse_config is not None:
+    if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
         return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
@@ -470,6 +477,9 @@ def build_attn_metadata(
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
+    packed_slot_groups: list[PackedSlotGroup] | None = (
+        [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
+    )
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -633,6 +643,7 @@ def build_attn_metadata(
                     flashmla_swa_groups=flashmla_swa_groups
                     if pcp_context is None and not for_cudagraph_capture
                     else None,
+                    packed_slot_groups=packed_slot_groups,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -667,6 +678,10 @@ def build_attn_metadata(
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    if packed_slot_groups:
+        from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+        flush_packed_cache_slot_mappings(packed_slot_groups)
     if flashmla_swa_groups:
         from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
 
@@ -1234,7 +1249,7 @@ def _allocate_kv_cache(
             k_tensor_size = (
                 num_blocks
                 * example_spec.sfa_dcp_replicated_indexer_size
-                * example_spec.block_size
+                * (example_spec.block_size // example_spec.indexer_cp_size)
                 * example_spec.num_kv_heads
                 * example_spec.head_size
                 * get_dtype_size(example_spec.dtype)
@@ -1243,7 +1258,7 @@ def _allocate_kv_cache(
                 scale_tensor_size = (
                     num_blocks
                     * example_spec.sfa_dcp_replicated_indexer_size
-                    * example_spec.block_size
+                    * (example_spec.block_size // example_spec.indexer_cp_size)
                     * example_spec.num_kv_heads
                     * example_spec.scale_dim
                     * get_dtype_size(example_spec.scale_dtype)
@@ -1312,6 +1327,10 @@ def _allocate_kv_cache(
                     continue
                 if is_c8_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
+                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    continue
+                if is_qfa_int8_kv_quant(vllm_config):
+                    # One packet allocation: K + FP32 K_descale + V.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if attn_layers is None:
@@ -1806,6 +1825,22 @@ def _reshape_kv_cache_v2(
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
+            if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+                raw_cache = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw_cache, torch.Tensor):
+                    raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
+                ratio = kv_cache_spec.block_size // kernel_block_size
+                page_pitch = raw_cache.numel() // (kv_cache_config.num_blocks * ratio)
+                kv_caches[layer_name] = qfa_int8_paged_cache_views(
+                    raw_cache,
+                    kv_cache_config.num_blocks * ratio,
+                    kv_cache_spec.num_kv_heads,
+                    kv_cache_spec.head_size,
+                    kernel_block_size,
+                    page_stride_bytes=page_pitch,
+                )
+                continue
+
             if qwen4_cache_layout is not None:
                 views = qwen4_cache_layout.bind_owner_views(
                     layer_name,
@@ -1825,11 +1860,10 @@ def _reshape_kv_cache_v2(
                 total_bytes = sum(part.numel() for part in raw_parts)
                 num_blocks, remainder = divmod(total_bytes, group_spec.page_size_bytes)
                 assert remainder == 0 and num_blocks >= kv_cache_config.num_blocks
-                assert group_spec.block_size % kernel_block_size == 0
+                local_block_size = group_spec.block_size // group_spec.indexer_cp_size
+                assert local_block_size % kernel_block_size == 0
 
-                parts_per_block = group_spec.sfa_dcp_replicated_indexer_size * (
-                    group_spec.block_size // kernel_block_size
-                )
+                parts_per_block = group_spec.sfa_dcp_replicated_indexer_size * (local_block_size // kernel_block_size)
                 shape_args = (num_blocks * parts_per_block, kernel_block_size, group_spec.num_kv_heads)
                 shapes = [group.backend.get_kv_cache_shape(*shape_args, group_spec.head_size)]
                 dtypes = [group_spec.dtype]
@@ -2130,7 +2164,7 @@ def build_attn_metadata_wrapper():
 def build_attn_metadata_factory(
     positions,
     pad,
-    is_prefilling,
+    is_prefilling=None,
     seq_lens_cpu=None,
     *,
     attn_state=None,
@@ -2149,7 +2183,8 @@ def build_attn_metadata_factory(
 
     def build_attn_metadata(*args, **kwargs):
         kwargs["positions"] = positions[:pad]
-        kwargs["is_prefilling"] = is_prefilling
+        if is_prefilling is not None:
+            kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:

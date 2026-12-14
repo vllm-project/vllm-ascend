@@ -1,8 +1,9 @@
 The following Qwen3-0.6B example has been validated using the default model loading configuration.
 
-In the container terminal, create `example.py` with the following code:
+In the Container terminal, create `example.py` with the following code:
 
 <!-- doctest: quickstart-standard-offline -->
+
 ```python
 from vllm import LLM, SamplingParams
 
@@ -34,6 +35,7 @@ if __name__ == "__main__":
 Run the example:
 
 <!-- doctest: quickstart-standard-offline-run -->
+
 ```bash
 VLLM_WORKER_MULTIPROC_METHOD=spawn python3 example.py
 ```

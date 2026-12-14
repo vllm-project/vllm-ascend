@@ -488,13 +488,15 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
                 source_sin = fallback_sin[attn.rotary_emb.layername]
 
         if fused_positions is None:
-            self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+            self._write_flashmla_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
         else:
-            self._write_compressed_caches(
+            self._write_flashmla_compressed_caches(
                 attn, latent, source_cos, source_sin, global_metadata, fused_positions=fused_positions
             )
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None):
+    def _write_flashmla_compressed_caches(
+        self, attn, latent, source_cos, source_sin, metadata, *, fused_positions=None
+    ):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
