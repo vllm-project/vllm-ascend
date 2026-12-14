@@ -9,8 +9,6 @@ consumer; rejection-corrected positions and execution lengths stay on device.
 
 from typing import Any
 
-from vllm_ascend.utils import vllm_version_is
-
 
 def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
     """Return False for consumers that still require exact CPU lengths."""
@@ -20,25 +18,25 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
     try:
         # The inventories and these worker-only dependencies exist only after
         # model/KV initialization. Keep CPU-only module imports lightweight.
-        from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
-
         # main renamed the QSA side-cache module and its builder/backend; the
         # release tree still ships qsa_cache.py.
-        if vllm_version_is("0.33.0"):
-            import vllm.models.qwen4_exp.common.qsa_cache as qsa_cache  # type: ignore[import-not-found]
+        import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer
+        from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAMetadataBuilder
 
-            QSAIndexerMetadataBuilder = qsa_cache.QSAMetadataBuilder
-            QSAIndexerBackend = qsa_cache.QSAStateBackend
-        else:
-            import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer
-
-            QSAIndexerMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
-            QSAIndexerBackend = qsa_indexer.QSAIndexerBackend
+        QSAIndexerMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+        QSAIndexerBackend = qsa_indexer.QSAIndexerBackend
         from vllm.v1.attention.backends.short_conv_attn import (
             PleShortConvAttentionBackend,
             PleShortConvAttentionMetadataBuilder,
         )
 
+        from vllm_ascend.attention.gdn_attn_builder import (
+            AscendGDNAttentionBackend,
+            AscendGDNAttentionMetadataBuilder,
+            AscendGDNFusedAttentionBackend,
+            AscendGDNHostMetadataBackend,
+            AscendGDNHostMetadataBuilder,
+        )
         from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
         from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
         from vllm_ascend.models.qwen4_exp.qsa import (
@@ -46,20 +44,18 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
             AscendQSAImpl,
             AscendQSAMetadataBuilder,
         )
-        from vllm_ascend.ops.gdn_attn_builder import (
-            AscendGDNAttentionBackend,
-            AscendGDNAttentionMetadataBuilder,
-            AscendGDNFusedAttentionBackend,
-            AscendGDNHostMetadataBackend,
-            AscendGDNHostMetadataBuilder,
-        )
         from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 
         state = runner.model_state
         if (
             type(state) is not AscendQwen4ExpModelState
             or type(runner.speculator) is not AscendMTPSpeculator
-            or runner.model_config.architecture not in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+            or runner.model_config.architecture
+            not in (
+                "Qwen4ExpForCausalLM",
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
+            )
         ):
             return False
 
@@ -91,6 +87,7 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 AscendQSAMetadataBuilder,
             ),
             QSAIndexerBackend: qsa_state_builders,
+            ascend_qsa.AscendQSACompressedKeyBackend: qsa_state_builders,
             AscendGDNAttentionBackend: (AscendGDNAttentionMetadataBuilder,),
             AscendGDNHostMetadataBackend: (AscendGDNHostMetadataBuilder,),
             AscendGDNFusedAttentionBackend: (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder),

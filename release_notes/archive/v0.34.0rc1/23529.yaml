@@ -1,0 +1,4 @@
+pr: 23529
+entries:
+  - category: bugfix
+    text: Fixed DeepSeek V4.1 Engram `cpu_offload` failing at startup with ACL error 107000 (ACL_ERROR_RT_PARAM_INVALID) on A2 and A3 with newer HDK versions such as 26.3rc, which reject the PINNED host registration flag. No configuration change is required.

@@ -33,6 +33,47 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     _resolve_vocab_parallel_plan,
 )
 
+
+@pytest.mark.parametrize(
+    ("has_hook", "tp_size", "has_bias", "accepted"),
+    [
+        (True, 1, False, True),
+        (True, 1, False, False),
+        (False, 1, False, False),
+        (True, 2, False, False),
+        (True, 1, True, False),
+    ],
+)
+def test_optional_head_projection(monkeypatch, has_hook, tp_size, has_bias, accepted):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    hidden = torch.empty((4, 8), device="meta")
+    bias = torch.empty(16, device="meta") if has_bias else None
+    head = SimpleNamespace(tp_size=tp_size)
+    logits = torch.empty((4, 16), device="meta")
+    hook = MagicMock(return_value=logits if accepted else None)
+    if has_hook:
+        head.projection_hook = hook
+    fallback = MagicMock()
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", fallback)
+    config = MagicMock()
+    config.model_config.head_dtype = None
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(16)
+        result = processor._apply_head(head, hidden, bias)
+
+    if has_hook and tp_size == 1 and not has_bias:
+        hook.assert_called_once_with(head, hidden, processor.head_dtype)
+    else:
+        hook.assert_not_called()
+    if accepted:
+        assert result is logits
+        fallback.assert_not_called()
+    else:
+        assert result is fallback.return_value
+        fallback.assert_called_once_with(head, hidden, bias)
+
+
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128
 
 
@@ -52,9 +93,6 @@ class TestCustomVocabParallelEmbedding(unittest.TestCase):
         self.mock_pcp_group.world_size = 1
         self.mock_pcp_group.rank_in_group = 0
 
-        parallel_state._MLP_TP = self.mock_group
-        parallel_state._OTP = self.mock_group
-
         mock_vllm_config = MagicMock()
         mock_vllm_config.additional_config = {}
         self.mock_ascend_config = MagicMock()
@@ -62,6 +100,8 @@ class TestCustomVocabParallelEmbedding(unittest.TestCase):
         self.mock_ascend_config.finegrained_tp_config.embedding_tensor_parallel_size = 2
 
         self.patches = [
+            patch.object(parallel_state, "_MLP_TP", self.mock_group),
+            patch.object(parallel_state, "_OTP", self.mock_group),
             patch("vllm_ascend.utils.get_ascend_config", return_value=self.mock_ascend_config),
             patch("vllm_ascend.distributed.parallel_state.get_lmhead_tp_group", return_value=self.mock_group),
             patch(
@@ -870,3 +910,17 @@ class TestAscendLogitsProcessor(unittest.TestCase):
 
         self.assertEqual(events, [("pcp", -1), ("tp", -1)])
         self.assertTrue(torch.equal(logits, torch.tensor([[0.0, 1.0, 10.0, 11.0, 20.0, 21.0, 30.0]])))
+
+
+def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
+    layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED)
+    group = SimpleNamespace(world_size=2, device_group=None, all_gather=lambda hidden, dim: torch.cat((hidden, hidden)))
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    monkeypatch.setattr(f"{module}.get_lmhead_tp_group", lambda: group)
+    monkeypatch.setattr(f"{module}.dist.all_to_all_single", lambda output, source, **kwargs: output.copy_(source))
+    config = MagicMock()
+    config.model_config.head_dtype = None
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(vocab_size=8)
+        logits = processor._get_logits(torch.ones(1, 2), layer)
+    assert logits.shape == (1, 8)
