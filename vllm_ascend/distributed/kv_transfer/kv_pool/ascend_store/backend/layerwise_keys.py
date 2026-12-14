@@ -49,6 +49,21 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def projected_pp_owners(
+    presence: tuple[tuple[bool, ...], ...], pp_size: int, cp_size: int, num_groups: int
+) -> tuple[tuple[int, ...], ...]:
+    """TP1 paired CP has one contiguous set of CP peers per pipeline stage."""
+    if len(presence) != pp_size * cp_size or any(len(row) != num_groups for row in presence):
+        raise ValueError("Unexpected layerwise worker projection dimensions")
+    stages = presence[::cp_size]
+    if any(row != stages[i // cp_size] for i, row in enumerate(presence)):
+        raise ValueError("Inconsistent layerwise group membership across CP peers")
+    owners = tuple(tuple(pp for pp, row in enumerate(stages) if row[g]) for g in range(num_groups))
+    if not all(owners):
+        raise ValueError("Layerwise cache group has no PP owner")
+    return owners
+
+
 @dataclass(frozen=True)
 class LayerwiseKeyBuilder:
     # The backend binds model/layout identity; callers supply only coordinates.
@@ -59,6 +74,7 @@ class LayerwiseKeyBuilder:
     dcp_size: int = 1
     dcp_sharded_group_ids: set[int] | None = None
     namespace: str = ""
+    group_pp_ranks: tuple[tuple[int, ...], ...] | None = None
 
     def make_full_key(
         self,
@@ -88,12 +104,13 @@ class LayerwiseKeyBuilder:
         return key
 
     def make_hit_check_keys(self, group_id: int, block_hash: str, num_ranks: int) -> list[str]:
-        """Require every distinct shard on every PP stage."""
+        """Require every distinct shard on every owning PP stage."""
+        stages = range(self.pp_size) if self.group_pp_ranks is None else self.group_pp_ranks[group_id]
         pcp_size = self.pcp_size if group_id in self.pcp_sharded_group_ids else 1
         dcp_size = self.dcp_size if self._uses_dcp_keys(group_id) else 1
         return [
             self.make_full_key(group_id, block_hash, rank, stage, pcp_rank, dcp_rank)
-            for stage in range(self.pp_size)
+            for stage in stages
             for pcp_rank in range(pcp_size)
             for dcp_rank in range(dcp_size)
             for rank in range(num_ranks)
