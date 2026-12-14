@@ -20,7 +20,8 @@ entries:
       sum. The option is disabled by default.
   - category: performance
     text: >-
-      The disaggregated encoder example proxy can distribute inline images
-      by estimated Qwen patch count with --encoder-dispatch-mode patch-balanced.
-      Requests with unsupported items fall back to round-robin fanout.
-      The default remains single.
+      The EPD example proxy can spread large inline images across encoders
+      by estimated Qwen patch count. Use --encoder-dispatch-mode patch-balanced
+      and point --preprocessor-config to the encoder model directory or its
+      preprocessor_config.json. Requests with unsupported items fall back to
+      round-robin fanout. The default remains single.

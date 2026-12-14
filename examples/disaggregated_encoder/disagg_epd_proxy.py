@@ -16,9 +16,9 @@ For MM input we:
     3. Wait for all of them to succeed.
     4. Forward the *original* request to a decode server.
 
-Use --encoder-dispatch-mode patch-balanced for inline images with Qwen's
-16-pixel patch / 2x merge geometry. It preserves the per-item HTTP requests
-of fanout and selects their destinations by estimated patch count.
+Use --encoder-dispatch-mode patch-balanced --preprocessor-config /path/to/model
+to estimate inline image workloads using the encoders' Qwen smart-resize
+settings. The proxy reads preprocessor_config.json once at startup.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import asyncio
 import base64
 import binascii
 import copy
+import json
 import logging
 import math
 import os
@@ -35,7 +36,9 @@ import random
 import struct
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 import aiohttp
 import uvicorn
@@ -69,12 +72,48 @@ class EncoderDispatchMode(str, Enum):
     PATCH_BALANCED = "patch-balanced"
 
 
-_HEADER_LIMITS = (1024, 4096, 16384, 65536)  # base64 characters
+# Probe progressively larger prefixes for JPEGs with long metadata. Cap the
+# raw Base64 characters read per image, including any MIME line breaks.
+_HEADER_LIMITS = (1024, 4096, 16384, 65536)
+# JPEG Start Of Frame markers carrying image dimensions, including baseline
+# (SOF0) and progressive (SOF2). Skip non-frame markers such as DHT (0xC4).
 _JPEG_SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
-_PATCH_SIZE = 16
-_RESIZE_FACTOR = _PATCH_SIZE * 2
-_MIN_PIXELS = 65536
-_MAX_PIXELS = 16777216
+
+
+@dataclass(frozen=True)
+class PatchGeometry:
+    patch_size: int
+    resize_factor: int
+    min_pixels: int
+    max_pixels: int
+
+    @classmethod
+    def from_path(cls, path: Path) -> PatchGeometry:
+        if path.is_dir():
+            path = path / "preprocessor_config.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+        config = config.get("image_processor", config)
+        if not isinstance(config, dict):
+            raise ValueError("expected an image_processor object")
+        size = config.get("size", {})
+        if not isinstance(size, dict):
+            raise ValueError("expected a Qwen size object")
+
+        def positive(name: str, value: object) -> int:
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+            return value
+
+        patch = positive("patch_size", config.get("patch_size"))
+        merge = positive("merge_size", config.get("merge_size", config.get("spatial_merge_size")))
+        # Qwen's size keys specify pixel area bounds despite their edge names.
+        lower = positive("min_pixels or size.shortest_edge", config.get("min_pixels", size.get("shortest_edge")))
+        upper = positive("max_pixels or size.longest_edge", config.get("max_pixels", size.get("longest_edge")))
+        if lower > upper:
+            raise ValueError("min_pixels must not exceed max_pixels")
+        return cls(patch, patch * merge, lower, upper)
 
 
 def _image_size(data: bytes) -> tuple[int, int] | None:
@@ -97,12 +136,18 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
     while pos + 4 <= len(data) and data[pos] == 0xFF:
         while pos < len(data) and data[pos] == 0xFF:
             pos += 1
-        if pos + 3 > len(data):
+        if pos == len(data):
             break
         marker = data[pos]
         pos += 1
+        # TEM, RST0..RST7 and SOI stand alone and have no length field.
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            continue
+        # Stop at EOI or SOS. Never scan entropy-coded bytes for a frame header.
+        if marker in (0x00, 0xD9, 0xDA) or pos + 2 > len(data):
+            break
         length = int.from_bytes(data[pos : pos + 2], "big")
-        if length < 2 or marker in (0xDA, 0xD9):
+        if length < 2:
             break
         if marker in _JPEG_SOF:
             if length < 8 or pos + 7 > len(data):
@@ -113,7 +158,7 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _estimate_patches(item: dict) -> int | None:
+def _estimate_patches(item: dict, geometry: PatchGeometry) -> int | None:
     if item.get("type") != "image_url":
         return None
     url = item.get("image_url")
@@ -125,14 +170,22 @@ def _estimate_patches(item: dict) -> int | None:
     if not url[:start].endswith(";base64,"):
         return None
     for limit in _HEADER_LIMITS:
+        at_end = start + limit >= len(url)
         try:
-            data = base64.b64decode(url[start : start + limit], validate=True)
+            # Strip only ASCII whitespace within the bounded prefix. Decode
+            # complete quartets mid-stream and repair missing padding only at EOF.
+            prefix = b"".join(url[start : start + limit].encode("ascii").split())
+            if at_end:
+                prefix += b"=" * (-len(prefix) % 4)
+            else:
+                prefix = prefix[: len(prefix) // 4 * 4]
+            data = base64.b64decode(prefix, validate=True)
         except (ValueError, binascii.Error):
             return None
         size = _image_size(data)
         if size:
             break
-        if len(url) <= start + limit or not data.startswith(b"\xff\xd8"):
+        if at_end or (len(data) >= 30 and not data.startswith(b"\xff\xd8")):
             return None
     else:
         return None
@@ -141,27 +194,30 @@ def _estimate_patches(item: dict) -> int | None:
         return None
     # Estimate pre-merge patches after Qwen smart resize. The encoder still
     # validates the image and applies its actual preprocessing configuration.
-    factor = _RESIZE_FACTOR
+    factor = geometry.resize_factor
     w, h = round(width / factor) * factor, round(height / factor) * factor
-    if w * h > _MAX_PIXELS:
-        scale = math.sqrt(width * height / _MAX_PIXELS)
+    if w * h > geometry.max_pixels:
+        scale = math.sqrt(width * height / geometry.max_pixels)
         w, h = (max(factor, math.floor(x / scale / factor) * factor) for x in size)
-    elif w * h < _MIN_PIXELS:
-        scale = math.sqrt(_MIN_PIXELS / (width * height))
+    elif w * h < geometry.min_pixels:
+        scale = math.sqrt(geometry.min_pixels / (width * height))
         w, h = (math.ceil(x * scale / factor) * factor for x in size)
-    return (w // _PATCH_SIZE) * (h // _PATCH_SIZE)
+    return (w // geometry.patch_size) * (h // geometry.patch_size)
 
 
-def _patch_targets(items: list[dict], urls: list[str], start: int) -> list[str]:
+def _patch_targets(items: list[dict], urls: list[str], start: int, geometry: PatchGeometry) -> list[str]:
     """Place large images first and return destinations in the original item order."""
     weights = []
     for item in items:
-        weight = _estimate_patches(item)
+        weight = _estimate_patches(item, geometry)
         if weight is None:
-            return [urls[i % len(urls)] for i in range(len(items))]
+            # Keep the rotating start even when the whole request falls back to round-robin.
+            return [urls[(start + i) % len(urls)] for i in range(len(items))]
         weights.append(weight)
     n = len(urls)
     cap = (len(items) + n - 1) // n
+    # Loads cover this request only. All encoders start tied, so the first
+    # encoder in the rotated order receives the largest image.
     loads = [0] * n
     counts = [0] * n
     order = [(start + i) % n for i in range(n)]
@@ -214,10 +270,12 @@ async def _encode_fanout(
     if not e_urls:
         raise HTTPException(status_code=503, detail="No encoder servers available")
     if patch_balanced:
-        # Per-proxy tie breaker. No await between reading and updating the cursor.
+        # Keep the cursor update local to this proxy, with no await between read and write.
         start = getattr(app.state, "patch_cursor", 0)
-        url_cycle = _patch_targets(mm_items, e_urls, start)
-        app.state.patch_cursor = (start + len(mm_items)) % len(e_urls)
+        url_cycle = _patch_targets(mm_items, e_urls, start, app.state.patch_geometry)
+        # Advance one encoder per request so each takes a turn with the largest image.
+        # With 16 images and 8 encoders, advancing by 16 would always pick the same one.
+        app.state.patch_cursor = (start + 1) % len(e_urls)
     else:
         url_cycle = [e_urls[i % len(e_urls)] for i in range(len(mm_items))]
 
@@ -818,7 +876,7 @@ async def stop_profile(request: Request):
     return await _profile_cmd("stop", body, e_url, p_url, d_url)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
@@ -844,10 +902,23 @@ if __name__ == "__main__":
         choices=[mode.value for mode in EncoderDispatchMode],
         default="single",
         help="single (one request), fanout (round-robin per item), or patch-balanced "
-        "(per item by estimated Qwen image patches, falling back to fanout)",
+        "(estimated Qwen image patches, requires --preprocessor-config)",
+    )
+    parser.add_argument(
+        "--preprocessor-config",
+        type=Path,
+        help="Local encoder model directory or path to its preprocessor_config.json for patch-balanced routing.",
     )
 
     args = parser.parse_args()
+    if args.encoder_dispatch_mode == EncoderDispatchMode.PATCH_BALANCED:
+        if args.preprocessor_config is None:
+            parser.error("--preprocessor-config is required for patch-balanced routing")
+        try:
+            app.state.patch_geometry = PatchGeometry.from_path(args.preprocessor_config)
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid --preprocessor-config {args.preprocessor_config}: {exc}")
+        logger.info("Encoder patch geometry from %s: %s", args.preprocessor_config, app.state.patch_geometry)
     app.state.e_urls = [u.strip() for u in args.encode_servers_urls.split(",") if u.strip()]
     app.state.d_urls = [u.strip() for u in args.decode_servers_urls.split(",") if u.strip()]
     # handle prefill instances
@@ -873,3 +944,7 @@ if __name__ == "__main__":
         loop="uvloop",
         access_log=True,
     )
+
+
+if __name__ == "__main__":
+    main()
