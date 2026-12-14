@@ -25,6 +25,7 @@ def test_draft_config_zeroes_redundant_experts(eplb_worker_config):  # noqa: F81
 
     draft = speculator._create_draft_vllm_config().parallel_config
 
+    assert draft.enable_expert_parallel is False
     assert draft.enable_eplb is False
     assert draft.eplb_config.num_redundant_experts == 0
     assert AUTO_SELECTED_ATTR not in vars(draft.eplb_config)
