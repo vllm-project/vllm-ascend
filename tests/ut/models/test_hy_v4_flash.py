@@ -1236,3 +1236,68 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch):
     assert not torch.equal(outputs[0][1], outputs[1][1])
     assert meta.seq_lens == (107,)
     assert runner._sync_num_computed_tokens.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "operator,invalid",
+    [
+        ("gate", "width"),
+        ("gate", "strided"),
+        ("gate", "shape"),
+        ("scores", "queries"),
+        ("scores", "strided"),
+        ("scores", "output"),
+        ("scores", "weights"),
+        ("qk", "heads"),
+    ],
+)
+def test_public_operator_rejects_unsafe_geometry_before_launch(operator, invalid):
+    from vllm_ascend.ops.triton.hy_v4_flash import gate_dynamic_mx_quant, indexpool_scores
+
+    if operator == "gate":
+        width = 96 if invalid == "width" else 64
+        value = torch.zeros(1, width, dtype=torch.bfloat16)
+        logits = torch.zeros_like(value)
+        if invalid == "strided":
+            logits = torch.zeros(1, width * 2, dtype=torch.bfloat16)[:, ::2]
+        elif invalid == "shape":
+            logits = logits[:, :-1]
+        module, kernel = gate_dynamic_mx_quant, "_gate_dynamic_mx_quant"
+        invoke = lambda: module.gate_dynamic_mx_quant(value, logits)
+    elif operator == "scores":
+        queries = 5 if invalid == "queries" else 6
+        query = torch.zeros(queries, 16, 128, dtype=torch.bfloat16)
+        weights, visible = torch.ones(queries, 16), torch.arange(queries)
+        scores = torch.empty(queries, 520)
+        if invalid == "strided":
+            query = torch.zeros(queries, 16, 256, dtype=torch.bfloat16)[..., ::2]
+        elif invalid == "output":
+            scores = torch.empty(queries, 1040)[:, ::2]
+        elif invalid == "weights":
+            weights = weights[:, :-1]
+        module, kernel = indexpool_scores, "_score_paged_pool"
+        invoke = lambda: module.write_pool_scores(
+            query,
+            weights,
+            torch.zeros(64, 1000, dtype=torch.uint8),
+            torch.tensor([0]),
+            visible,
+            64,
+            520,
+            4,
+            511,
+            scores,
+        )
+    else:
+        module, kernel = gather_compact_c8_ops, "_read_c8_qk"
+        invoke = lambda: module.gather_c8_qk(
+            torch.zeros(1, 17, 576),
+            torch.zeros(64, 1000, dtype=torch.uint8),
+            torch.tensor([0]),
+            64,
+            torch.zeros(1, 33, dtype=torch.int64),
+        )
+    with patch.object(module, kernel) as launch:
+        with pytest.raises(ValueError):
+            invoke()
+        launch.__getitem__.assert_not_called()

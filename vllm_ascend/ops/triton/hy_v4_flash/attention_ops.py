@@ -722,17 +722,6 @@ class PrefillAttentionOps:
         return quantized, scale.view(torch.uint8)
 
 
-BANDED_HEADS = 16
-
-BANDED_FUSED_HEADS = 4 * BANDED_HEADS
-
-BANDED_MIN_QUERIES = 512
-
-BANDED_MAX_QUERIES = 4096
-
-C8_DENSE_NATIVE_HEAD_GROUPS = (64, 32)
-
-
 _LOGIT_TILE = 512
 
 

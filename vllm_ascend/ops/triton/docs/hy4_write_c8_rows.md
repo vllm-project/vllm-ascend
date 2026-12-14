@@ -27,11 +27,11 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | latent, rope, scales, payload | Input | Separate FP8 latent/BF16 rotary/FP32 block scales, or already packed payload | FP8/BF16/FP32 / UINT8 | Row-aligned C8 fields |
 | keys, positions | Input | Optional BF16 token keys and INT64 single/multiaxis position coordinates | BF16 / INT64 / None | Entry-specific row views |
 | prefill, index_norm | Attribute/Input | Prefill segment mode and optional token-key normalization state | bool / tuple / None | N/A |
-| return | Output | No returned data; cache destination is mutated in place | None | N/A |
+| return | Output | `write_c8_rows` and `write_prefill_c8_rows` return normalized keys when `index_norm` is supplied, otherwise None; `write_packed_cache_rows` returns None. Cache is mutated in place. | BF16 / None | [T,key_width] / N/A |
 
 ## Constraints
 
-Cache rows must hold the complete 656-byte C8 payload plus any declared sidecars. Keys require matching positions; INT64 coordinates are packed by bit reinterpretation, not numeric cast. Slots and every source must describe the same token count, and nonnegative slots must remain within allocation. Negative slots leave reserved/history rows unchanged. Capture/replay preserves destination addresses and reads updated slot/position values. Inputs other than cache are read-only.
+Cache rows must hold the complete 656-byte C8 payload plus any declared sidecars. Keys require matching positions; INT64 coordinates are packed by bit reinterpretation, not numeric cast. Slots and every source must describe the same token count, and nonnegative slots must remain within allocation. Negative slots leave reserved/history rows unchanged. Capture/replay preserves destination addresses and reads updated slot/position values. Inputs other than cache are read-only. With `index_norm`, returned normalized keys cover every input token, including tokens whose negative slots suppress cache stores. The independent NPU reference checks normalized keys and the full nonzero-initialized cache across two writes, including skipped slots and multi-axis INT64 positions.
 
 ### JIT specialization and graph lifetime
 

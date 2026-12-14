@@ -46,12 +46,18 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed.
+- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. Valid-input arithmetic, output layout and kernel selection are retained. Unsupported public inputs are rejected before launch.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
-Standalone NPU coverage: N/A; this module has no separately named single-operator nightly test in this PR. The model-level CPU tests below exercise host dispatch/composition, not the Triton arithmetic. Hardware qualification for every exported entry therefore remains a gap; do not treat this document or a passing CPU test as a new operator-accuracy result.
+The paged scoring wrapper requires exactly six queries, dense matching layouts and supported dtypes before launch. The A5 test compares Q6 scoring with an independent CPU reference for both group-major R4/B511 and query-major R8/B255, including causal masks; Q5 and strided query inputs are rejected.
+
+[NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_indexpool_scores.py):
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_indexpool_scores.py
+```
 
 Host/model regression entry:
 

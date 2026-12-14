@@ -252,3 +252,35 @@ def test_compact_c8_graph_replay_reads_changed_pages_and_masks(batch, candidates
         assert torch.equal(output.values.cpu(), expected.values)
         assert torch.equal(output.mask.cpu(), expected.mask)
         assert pointers == (output.values.data_ptr(), output.mask.data_ptr())
+
+
+@pytest.mark.parametrize("candidates", [33, 65])
+@torch.inference_mode()
+def test_qk_sixteen_heads_and_partial_tile_match_reference(candidates):
+    queries, heads, block_size = 2, 16, 64
+    generator = torch.Generator().manual_seed(1024)
+    latent = (torch.randint(-8, 9, (256, 512), generator=generator).float() / 8).to(torch.float8_e4m3fn)
+    rope = torch.randn(256, 64, generator=generator).mul_(0.125).bfloat16()
+    scales = torch.tensor([0.25, 0.5, 1.0, 2.0]).expand(256, -1).contiguous()
+    payload = pack_c8_components(latent, rope, scales)
+    cache = torch.nn.functional.pad(payload, (0, 1000 - payload.shape[-1])).npu()
+    table = torch.tensor([2, 0, 3, 1])
+    positions = torch.arange(candidates)[None, :] + torch.tensor([0, 47])[:, None]
+    positions[:, ::7] = -1
+    query = torch.randn(queries, heads, 576, generator=generator).mul_(0.125).bfloat16()
+    physical = table[positions.clamp_min(0) // block_size] * block_size + positions.clamp_min(0) % block_size
+    latent_ref = (latent.float().reshape(256, 4, 128) * scales[..., None]).reshape(256, 512)
+    kv = torch.cat((latent_ref, rope.float()), -1)[physical].masked_fill(positions[..., None] < 0, 0)
+    expected = torch.einsum("qhd,qkd->qhk", query.float(), kv)
+    scores, values = c8_ops.gather_c8_qk(query.npu(), cache, table.npu(), block_size, positions.npu())
+    torch.testing.assert_close(values.cpu(), kv[..., :512], rtol=0, atol=0)
+    torch.testing.assert_close(scores.cpu(), expected, rtol=2**-10, atol=2**-16)
+    assert (scores.cpu() - expected).abs().max() <= 0.01
+    with pytest.raises(ValueError, match="between 1 and 16"):
+        c8_ops.gather_c8_qk(
+            torch.empty(queries, 17, 576, dtype=torch.bfloat16, device="npu"),
+            cache,
+            table.npu(),
+            block_size,
+            positions.npu(),
+        )

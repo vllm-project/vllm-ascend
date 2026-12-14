@@ -451,6 +451,27 @@ def supports_c8_qk_heads(heads: int) -> bool:
 
 def gather_c8_qk(query, cache, block_table, block_size, positions):
     """Return FP32 QK and the 512 latent values needed by PV for each candidate."""
+    if query.ndim != 3 or not supports_c8_qk_heads(query.shape[1]):
+        raise ValueError("C8 QK requires between 1 and 16 attention heads")
+    if (
+        query.shape[2] != _LATENT + _ROPE
+        or not query.is_contiguous()
+        or cache.ndim != 2
+        or cache.dtype != torch.uint8
+        or not cache.is_contiguous()
+        or cache.shape[1] < _LATENT + 2 * _ROPE + 16
+        or cache.shape[1] % 4
+        or cache.storage_offset() % 4
+        or block_table.ndim != 1
+        or not block_table.is_contiguous()
+        or block_table.dtype not in (torch.int32, torch.int64)
+        or block_size <= 0
+        or positions.ndim != 2
+        or positions.shape[0] != query.shape[0]
+        or positions.dtype not in (torch.int32, torch.int64)
+        or any(tensor.device != query.device for tensor in (cache, block_table, positions))
+    ):
+        raise ValueError("C8 QK requires dense 576-channel queries and compatible packed cache/table/position layouts")
     queries, heads, _ = query.shape
     topk = positions.shape[1]
     scores = torch.empty((queries, heads, topk), dtype=torch.float32, device=query.device)

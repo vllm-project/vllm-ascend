@@ -54,6 +54,18 @@ def _gate_dynamic_mx_quant(
 
 def gate_dynamic_mx_quant(value: torch.Tensor, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return OCP MXFP8 activation bytes for contiguous BF16 attention outputs."""
+    if (
+        value.ndim != 2
+        or value.shape != gate_logits.shape
+        or value.dtype != torch.bfloat16
+        or gate_logits.dtype != value.dtype
+        or gate_logits.device != value.device
+        or not value.is_contiguous()
+        or not gate_logits.is_contiguous()
+        or value.shape[1] == 0
+        or value.shape[1] % (_MX_GROUP_SIZE * _MX_SCALE_PAIR) != 0
+    ):
+        raise ValueError("MXFP8 gating requires matching contiguous BF16 matrices with width divisible by 64")
     rows, width = value.shape
     num_groups = rows * width // _MX_GROUP_SIZE
     groups_per_program = 16 if num_groups <= 512 else 32

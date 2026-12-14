@@ -7,7 +7,6 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.engram_lookup import _decode_e8m0
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 # HY4 uses per-row FP8 scales and also supports batched reads from a contiguous BF16 mapping.
@@ -608,85 +607,57 @@ def _engram_host_uva_gather_dequant_kernel(
     scales_ptrs,
     ids,
     output,
-    rows,
     vocab_start,
     vocab_end,
     ids_stride_t,
     CHUNK: tl.constexpr,
-    ROW_OFFSET: tl.constexpr,
     WIDTH: tl.constexpr,
     GROUP: tl.constexpr,
     HEAD_START: tl.constexpr,
     LOCAL_HEADS: tl.constexpr,
     PAD_HEADS: tl.constexpr,
     QUANTIZED: tl.constexpr,
-    MXFP8: tl.constexpr,
+    BLOCK_WIDTH: tl.constexpr,
     ROW_FP8: tl.constexpr = False,
     CLAMP_IDS: tl.constexpr = False,
-    BLOCK_WIDTH: tl.constexpr = 0,
     MASK_SHARD: tl.constexpr = True,
-    CHECK_ROWS: tl.constexpr = True,
 ):
+    # Every launched program owns one row; the host wrapper pads column lanes.
     row = tl.program_id(0)
-    if not CHECK_ROWS or row < rows:
-        token = row // LOCAL_HEADS
-        head_local = row % LOCAL_HEADS
-        index = tl.load(ids + token * ids_stride_t + HEAD_START + head_local).to(tl.int64)
-        owned = (index >= vocab_start) & (index < vocab_end)
-        if CLAMP_IDS:
-            local_row = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1) + ROW_OFFSET
-        else:
-            local_row = tl.where(owned, index - vocab_start, 0) + ROW_OFFSET
-        if not MASK_SHARD:
-            owned = index >= 0
-        chunk = local_row // CHUNK
-        local = local_row % CHUNK
-        if ROW_FP8:
-            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.uint8))
-        elif MXFP8:
-            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.float8e4nv))
-        elif QUANTIZED:
-            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.int8))
-        else:
-            codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
-        col = tl.arange(0, BLOCK_WIDTH if BLOCK_WIDTH else WIDTH)
-        if ROW_FP8:
-            bits = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0)
-            value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            value = tl.where((bits & 127) == 127, float("nan"), value)
-            scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
-            value *= tl.load(scales + local).to(tl.float32)
-        elif BLOCK_WIDTH:
-            value = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0).to(tl.float32)
-        else:
-            # Preserve the existing native-MXFP8 load: an integer `other=0`
-            # cannot be cast to an FP8 element by the Ascend Triton frontend.
-            value = tl.load(codes + local * WIDTH + col).to(tl.float32)
-        if QUANTIZED and not ROW_FP8:
-            if MXFP8:
-                scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.uint8))
-            else:
-                scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.float32))
-            if MXFP8:
-                # Read and decode each group scale once, then broadcast to
-                # its values instead of gathering WIDTH repeated bytes.
-                groups = tl.arange(0, WIDTH // GROUP)
-                scale = tl.load(scales + local * (WIDTH // GROUP) + groups)
-                scale = _decode_e8m0(scale)
-                value = tl.reshape(value, (WIDTH // GROUP, GROUP)) * scale[:, None]
-                value = tl.reshape(value, (WIDTH,))
-            else:
-                if BLOCK_WIDTH:
-                    scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP, col < WIDTH, other=0)
-                else:
-                    scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP)
-                value = value * scale
-        result = value.to(output.dtype.element_ty)
-        output_row = row if PAD_HEADS == LOCAL_HEADS else token * PAD_HEADS + head_local
-        if BLOCK_WIDTH:
-            tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)), col < WIDTH)
-        else:
-            tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)))
+    token = row // LOCAL_HEADS
+    head_local = row % LOCAL_HEADS
+    index = tl.load(ids + token * ids_stride_t + HEAD_START + head_local).to(tl.int64)
+    owned = (index >= vocab_start) & (index < vocab_end)
+    if CLAMP_IDS:
+        local_row = tl.minimum(tl.maximum(index - vocab_start, 0), vocab_end - vocab_start - 1)
+    else:
+        local_row = tl.where(owned, index - vocab_start, 0)
+    if not MASK_SHARD:
+        owned = index >= 0
+    chunk = local_row // CHUNK
+    local = local_row % CHUNK
+    if ROW_FP8:
+        codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.uint8))
+    elif QUANTIZED:
+        codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.int8))
+    else:
+        codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
+    col = tl.arange(0, BLOCK_WIDTH)
+    if ROW_FP8:
+        bits = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0)
+        value = bits.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        value = tl.where((bits & 127) == 127, float("nan"), value)
+        scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.bfloat16))
+        value *= tl.load(scales + local).to(tl.float32)
+    else:
+        value = tl.load(codes + local * WIDTH + col, col < WIDTH, other=0).to(tl.float32)
+        if QUANTIZED:
+            scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.float32))
+            scale = tl.load(scales + local * (WIDTH // GROUP) + col // GROUP, col < WIDTH, other=0)
+            value = value * scale
+    result = value.to(output.dtype.element_ty)
+    output_row = row if PAD_HEADS == LOCAL_HEADS else token * PAD_HEADS + head_local
+    tl.store(output + output_row * WIDTH + col, tl.where(owned, result, tl.zeros_like(result)), col < WIDTH)
 
 
 def host_uva_engram_gather(
@@ -723,24 +694,20 @@ def host_uva_engram_gather(
             scales_ptrs,
             ids,
             output,
-            rows,
             vocab_start,
             vocab_end,
             ids.stride(0),
             CHUNK=chunk_rows,
-            ROW_OFFSET=0,
             WIDTH=output.shape[-1],
             GROUP=group_size,
             HEAD_START=head_start,
             LOCAL_HEADS=local_heads,
             PAD_HEADS=output.shape[1],
             QUANTIZED=scales_ptrs is not None,
-            MXFP8=False,
             ROW_FP8=row_fp8,
             CLAMP_IDS=clamp_ids,
             BLOCK_WIDTH=triton.next_power_of_2(output.shape[-1]),
             MASK_SHARD=mask_shard,
-            CHECK_ROWS=False,
             num_warps=4,
         )
     return output

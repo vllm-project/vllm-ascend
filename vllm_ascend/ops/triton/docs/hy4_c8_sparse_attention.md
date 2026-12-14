@@ -44,6 +44,8 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Constraints
 
+The public QK wrapper accepts 1–16 heads and rejects H17 before allocation or launch. It requires dense 576-channel queries and compatible packed cache/table/position layouts. The A5 reference tests include H16 with partial candidate tiles of 33 and 65 entries.
+
 Compact rows support at most 8192 candidates. The direct read requires contiguous word-aligned byte cache rows and the wrapper-specific table/position strides; the batched wrapper preserves per-request mapping. Output buffers must have exact shape, dtype, device and contiguity. Negative sparse positions are zeroed; stable valid-order compaction is observable. read_c8_banded writes separate BF16 K/V fields. QK head eligibility is exposed by supports_c8_qk_heads; callers must not infer broader support. Captured output buffers may be reused only with the same allocation/layout.
 
 ### JIT specialization and graph lifetime

@@ -5,6 +5,8 @@
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.engram_lookup import _engram_host_uva_gather_dequant_kernel
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
@@ -15,7 +17,13 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
     [
         (torch.bfloat16, torch.bfloat16),
         (torch.int8, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.bfloat16),
+        pytest.param(
+            torch.float8_e4m3fn,
+            torch.bfloat16,
+            marks=pytest.mark.skipif(
+                get_ascend_device_type() != AscendDeviceType.A5, reason="Native MXFP8 Engram is qualified on A5 only"
+            ),
+        ),
         (torch.int8, torch.float32),
     ],
 )
