@@ -2,7 +2,7 @@ pr: 26010
 entries:
   - category: config
     text: >-
-      Models compiled on Ascend no longer receive the Q/K-only RMSNorm and RoPE
-      graph fusion. The existing `fuse_qknorm_rope` setting still controls the
-      graph fusion that also includes weightless V RMSNorm on supported hardware.
-      Existing configurations can keep this setting.
+      Models compiled on Ascend no longer receive the FX fusions for Q/K
+      RMSNorm and RoPE or the variant that also fuses weightless V RMSNorm.
+      The previous `fuse_qknorm_rope` setting has no effect and can be removed
+      from `ascend_compilation_config`.
