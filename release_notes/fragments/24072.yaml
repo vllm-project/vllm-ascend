@@ -1,0 +1,13 @@
+pr: 24072
+entries:
+  - category: performance
+    text: >-
+      Improved Qwen4Exp HyperConnection final-combine performance on Atlas A2
+      and Atlas A5 when the AscendC TextGatedResidual path is active, reducing
+      redundant HBM reads and launch overhead across prefill and decode with no
+      extra configuration required. On Atlas A2 with Qwen4-35B-A3B W4A8
+      (TP1, BF16, FULL_DECODE_ONLY), 1024/1024 serving output throughput
+      increased by 3.17% to 5.01% across concurrencies 1, 2, 4, and 8
+      (48.52 -> 50.06 to 284.56 -> 298.82 tok/s).
+    model: Qwen4
+    hardware: [A2, A5]

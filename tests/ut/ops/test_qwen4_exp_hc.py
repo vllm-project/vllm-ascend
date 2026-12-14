@@ -207,3 +207,123 @@ def test_hc_combine_norm_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch
     _, _, kwargs = kernel.launches[0]
     assert kwargs["STREAMS_PER_PROGRAM"] == 4
     assert kwargs["WIDE_OFFSETS"] is True
+
+
+@pytest.mark.parametrize(
+    ("rows", "group_dim", "has_injection", "expected_block_size", "expected_tiles"),
+    (
+        (1, 2048, True, 2048, 1),
+        (257, 2560, False, 4096, 1),
+        (16, 5000, True, 4096, 2),
+    ),
+)
+def test_hc_combine_final_row_wise_dispatch(
+    rows: int,
+    group_dim: int,
+    has_injection: bool,
+    expected_block_size: int,
+    expected_tiles: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
+
+    residual = torch.empty((rows, 4 * group_dim), dtype=torch.bfloat16)
+    block_output = torch.empty((rows, group_dim), dtype=torch.bfloat16)
+    injection = torch.empty((rows, 4), dtype=torch.bfloat16) if has_injection else None
+    output = hc._hc_combine_final(residual, block_output, injection, 4)
+
+    assert output.shape == residual.shape
+    assert len(kernel.launches) == 1
+    grid, args, kwargs = kernel.launches[0]
+    assert grid == (rows, expected_tiles)
+    assert args[2] is (injection if has_injection else residual)
+    assert args[4:8] == (
+        residual.stride(0),
+        block_output.stride(0),
+        injection.stride(0) if has_injection else 0,
+        output.stride(0),
+    )
+    assert kwargs["GROUP_DIM"] == group_dim
+    assert kwargs["HC_COUNT"] == 4
+    assert kwargs["HAS_INJECTION"] is has_injection
+    assert kwargs["BLOCK_SIZE"] == expected_block_size
+    assert kwargs["WIDE_OFFSETS"] is False
+
+
+@pytest.mark.parametrize("wide_tensor", ("residual", "block", "injection", "output"))
+def test_hc_combine_final_detects_wide_offsets_for_all_tensors(wide_tensor: str) -> None:
+    strides = {
+        "residual": 40,
+        "block": 10,
+        "injection": 4,
+        "output": 40,
+    }
+    strides[wide_tensor] = hc._INT32_MAX
+
+    assert hc._hc_combine_final_needs_wide_offsets(
+        2,
+        40,
+        10,
+        4,
+        strides["residual"],
+        strides["block"],
+        strides["injection"],
+        strides["output"],
+        True,
+    )
+    if wide_tensor == "injection":
+        assert not hc._hc_combine_final_needs_wide_offsets(
+            2,
+            40,
+            10,
+            4,
+            strides["residual"],
+            strides["block"],
+            strides["injection"],
+            strides["output"],
+            False,
+        )
+
+
+def test_hc_combine_final_passes_wide_offset_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
+    monkeypatch.setattr(hc, "_hc_combine_final_needs_wide_offsets", lambda *_: True)
+
+    residual = torch.empty((256, 40), dtype=torch.bfloat16)
+    block_output = torch.empty((256, 10), dtype=torch.bfloat16)
+    hc._hc_combine_final(residual, block_output, None, 4)
+
+    _, _, kwargs = kernel.launches[0]
+    assert kwargs["WIDE_OFFSETS"] is True
+
+
+@pytest.mark.parametrize(("rows", "residual_dim", "group_dim"), ((0, 40, 10), (4, 0, 0)))
+def test_hc_combine_final_empty_tensor_skips_kernel_launch(
+    rows: int,
+    residual_dim: int,
+    group_dim: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kernel = _KernelRecorder()
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
+
+    residual = torch.empty((rows, residual_dim), dtype=torch.bfloat16)
+    block_output = torch.empty((rows, group_dim), dtype=torch.bfloat16)
+    output = hc._hc_combine_final(residual, block_output, None, 4)
+
+    assert output.shape == (rows, residual_dim)
+    assert kernel.launches == []
+
+
+@pytest.mark.parametrize("has_injection", (False, True))
+def test_combine_final_cpu_fallback_matches_formula(has_injection: bool) -> None:
+    residual = torch.randn((3, 16), dtype=torch.float32)
+    block_output = torch.randn((3, 4), dtype=torch.float32)
+    injection = torch.rand((3, 4), dtype=torch.float32) * 2.0 if has_injection else None
+
+    actual = hc.combine_final(residual, block_output, injection, 4)
+    scaled = block_output.unsqueeze(1) * (injection.unsqueeze(-1) if injection is not None else 1.0)
+    expected = (residual.unflatten(-1, (4, 4)) + scaled).flatten(-2)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

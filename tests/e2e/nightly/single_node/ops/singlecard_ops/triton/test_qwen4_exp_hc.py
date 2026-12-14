@@ -11,9 +11,11 @@ from vllm_ascend.ops.triton.qwen4_exp import hc as hc_module
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _HC_GATE_MIX_BLOCK_SIZE,
     _HC_GATE_MIX_ROWS_PER_BLOCK,
+    _hc_combine_final_kernel,
     _hc_combine_norm_kernel,
     _hc_gate_mix_kernel,
     _hc_gate_mix_row_block_kernel,
+    combine_final,
     hc_combine_norm,
     hc_gate_mix,
 )
@@ -352,6 +354,93 @@ def test_hc_combine_norm_row_counts_reuse_compilation(monkeypatch: pytest.Monkey
             injection_backing[:rows],
             norm_weight,
             1e-6,
+            HC_COUNT,
+        )
+        torch.npu.synchronize()
+        assert len(compile_events) == 1, (rows, compile_events)
+
+
+@pytest.mark.parametrize(
+    ("rows", "group_dim", "row_strided", "has_injection", "force_wide_offsets"),
+    (
+        (1, 2048, False, True, False),
+        (256, GROUP_DIM, False, False, False),
+        (257, 2048, True, True, False),
+        (513, 513, True, True, True),
+        (16, 4608, True, True, False),
+    ),
+)
+@torch.inference_mode()
+def test_hc_combine_final_row_wise_matches_reference(
+    rows: int,
+    group_dim: int,
+    row_strided: bool,
+    has_injection: bool,
+    force_wide_offsets: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        hc_module,
+        "_hc_combine_final_needs_wide_offsets",
+        lambda *_: force_wide_offsets,
+    )
+    residual = _make_input(rows, HC_COUNT * group_dim, row_strided=row_strided)
+    block_output = _make_input(rows, group_dim, row_strided=row_strided)
+    injection = _make_input(rows, HC_COUNT, row_strided=row_strided) if has_injection else None
+
+    actual = combine_final(residual, block_output, injection, HC_COUNT)
+    expected = hc_module._fallback_hc_combine_final(residual, block_output, injection, HC_COUNT)
+    torch.npu.synchronize()
+
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_hc_combine_final_row_wise_npugraph_replay() -> None:
+    rows = 513
+    residual = _make_input(rows, HYPER_HIDDEN_SIZE, row_strided=True)
+    block_output = _make_input(rows, GROUP_DIM, row_strided=True)
+    injection = _make_input(rows, HC_COUNT, row_strided=True)
+    for _ in range(3):
+        combine_final(residual, block_output, injection, HC_COUNT)
+    torch.npu.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, capture_error_mode="thread_local", auto_dispatch_capture=True):
+        captured = combine_final(residual, block_output, injection, HC_COUNT)
+
+    for _ in range(2):
+        residual.copy_(_make_input(rows, HYPER_HIDDEN_SIZE, row_strided=True))
+        block_output.copy_(_make_input(rows, GROUP_DIM, row_strided=True))
+        injection.copy_(_make_input(rows, HC_COUNT, row_strided=True))
+        expected = combine_final(residual, block_output, injection, HC_COUNT)
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_hc_combine_final_row_counts_reuse_compilation(monkeypatch: pytest.MonkeyPatch) -> None:
+    max_rows = 521
+    residual_backing = _make_input(max_rows, HYPER_HIDDEN_SIZE, row_strided=True)
+    block_backing = _make_input(max_rows, GROUP_DIM, row_strided=True)
+    injection_backing = _make_input(max_rows, HC_COUNT, row_strided=True)
+    isolated_kernel = triton.jit(_hc_combine_final_kernel.fn)
+    compile_events = []
+    original_compile = isolated_kernel._do_compile
+
+    def record_compile(*args, **kwargs):
+        compile_events.append(args[0])
+        return original_compile(*args, **kwargs)
+
+    monkeypatch.setattr(isolated_kernel, "_do_compile", record_compile)
+    monkeypatch.setattr(hc_module, "_hc_combine_final_kernel", isolated_kernel)
+
+    for rows in (1, 16, 256, 513, 521):
+        combine_final(
+            residual_backing[:rows],
+            block_backing[:rows],
+            injection_backing[:rows],
             HC_COUNT,
         )
         torch.npu.synchronize()
