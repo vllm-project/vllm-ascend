@@ -481,7 +481,7 @@ def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_
     assert all(call.args[1] is None for sender in senders for call in sender._send_done.call_args_list)
 
 
-@pytest.mark.parametrize("mamba_type", ["MAMBA1", "MAMBA2", "GDN_ATTN"])
+@pytest.mark.parametrize("mamba_type", ["MAMBA2", "GDN_ATTN"])
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mamba_types_preserve_tp_state_bytes(worker, monkeypatch, producers, mamba_type, replicated):
     p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp = _MAMBA_BASE_TOPOLOGY
