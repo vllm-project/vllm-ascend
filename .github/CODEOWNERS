@@ -218,6 +218,7 @@
 
 # Worker V2
 /vllm_ascend/worker/v2/model_states @zzzzwwjj
+/vllm_ascend/worker/v2/model_states/diffusion_gemma.py @zzzzwwjj @do420
 /vllm_ascend/worker/v2/aclgraph_utils.py @yiz-liu @drslark
 /vllm_ascend/worker/v2/attn_utils.py @Angazenn @zzzzwwjj @zhenwenqi2024 @drslark
 /vllm_ascend/worker/v2/block_table.py @Tflowers-0129 @zzzzwwjj
@@ -267,8 +268,10 @@
 /vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
 /vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
-# /vllm_ascend/models/d3.py
+/vllm_ascend/models/clef_flash.py @do420
+/vllm_ascend/models/d3.py @do420
 # /vllm_ascend/models/gemma4_mm.py
+/vllm_ascend/models/lfm2_vl.py @do420
 /vllm_ascend/models/llama_eagle3.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/llama_eagle3_vwn.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 # /vllm_ascend/models/qwen3_5_vl.py
