@@ -388,7 +388,10 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
 
 
-def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
+    monkeypatch, tmp_path, use_replayssm
+):
     """Registered Ascend DFlash2 model resolves DFlash2SpeculatorConfig and routes to AscendDFlash2Speculator."""
     from vllm import ModelRegistry
     from vllm import envs as vllm_envs
@@ -439,7 +442,9 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
     )
 
-    cfg = SimpleNamespace(speculative_config=speculative)
+    cfg = SimpleNamespace(
+        speculative_config=speculative, cache_config=SimpleNamespace(use_replayssm=use_replayssm)
+    )
     with (
         patch("vllm_ascend.worker.v2.spec_decode.dflash2.speculator.AscendDFlash2Speculator") as d2,
         patch("vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator") as d1,

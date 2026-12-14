@@ -91,7 +91,8 @@ if not vllm_version_is("0.34.0"):
 
 @pytest.mark.skipif(vllm_version_is("0.34.0"), reason="This release stores Mamba state reservations in the spec.")
 @pytest.mark.parametrize("dim_first", [False, True])
-def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_first):
+@pytest.mark.parametrize("recover", [False, True])
+def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_first, recover):
     draft_depth = 15
     budget = 32
     conv_shape = (128, draft_depth + 3) if dim_first else (draft_depth + 3, 128)
@@ -105,7 +106,7 @@ def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_fir
     layer_config = MambaManager.layer_config(spec, num_speculative_blocks=draft_depth)
     layer = SimpleNamespace(is_draft_layer=False, get_kv_cache_config=lambda _: layer_config)
     config = SimpleNamespace(
-        additional_config={"tree_spec_config": {"budget": budget}},
+        additional_config={"tree_spec_config": {"budget": budget, "gdn_ssm_enabled": recover}},
         cache_config=SimpleNamespace(block_size=128, enable_prefix_caching=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=draft_depth),
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -118,7 +119,7 @@ def test_megatree_native_mamba_cache_fits_the_widened_state(monkeypatch, dim_fir
     backing = torch.zeros(2 * updated.spec.page_size_bytes, dtype=torch.int8)
     conv, temporal = attn_utils._reshape_mamba_kv_cache(backing, updated.spec)
 
-    assert updated.manager_config.params.num_speculative_blocks == budget
+    assert updated.manager_config.params.num_speculative_blocks == (2 if recover else budget)
     expected_columns = budget + 1 + 3
     expected_shape = (2, 128, expected_columns) if dim_first else (2, expected_columns, 128)
     assert conv.shape == expected_shape
