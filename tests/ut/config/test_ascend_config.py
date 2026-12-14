@@ -61,7 +61,7 @@ from vllm_ascend.platform import _fix_upstream_eplb_config
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
 
 
-def test_layer_packed_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
+def test_int8_long_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
     import pytest
 
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
@@ -82,7 +82,7 @@ def test_layer_packed_kv_accepts_pcp4_tp2_but_rejects_kv_transfer():
             enabled.derive_and_validate(config)
 
 
-def test_layer_packed_kv_rejects_unsupported_config():
+def test_int8_long_kv_rejects_unsupported_config():
     import pytest
 
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))

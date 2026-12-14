@@ -643,7 +643,7 @@ class TestPCPMetadata:
     @pytest.mark.parametrize("specialized", [True, False])
     def test_pcp_batch_swa_slots(self, builders, monkeypatch, world, tp, rank, scenario, sharded, specialized):
         from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-        from vllm_ascend.models.deepseek_v41.cache_config import LayerPackedKVCacheConfig
+        from vllm_ascend.models.deepseek_v41.cache_config import V41Int8LongKVCacheConfig
         from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
         template = builders(world, rank, decode_sharded=sharded, specialized=specialized)["swa"]
@@ -668,7 +668,7 @@ class TestPCPMetadata:
                 )
             )
         type(template).prepare_shared_buffers(owners)
-        cfg = LayerPackedKVCacheConfig(
+        cfg = V41Int8LongKVCacheConfig(
             num_blocks=1024,
             kv_cache_tensors=[],
             kv_cache_groups=[

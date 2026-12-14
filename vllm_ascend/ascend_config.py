@@ -971,7 +971,8 @@ class AscendConfig:
                 or self.sparse_kv_offload_config.enabled
             ):
                 raise ValueError(
-                    "Layer-packed KV requires worker-local KV without PP, DCP, KV transfer, KVPP or sparse KV offload."
+                    "dsv41_int8_long_kv requires worker-local KV without PP, DCP, KV transfer, "
+                    "KVPP or sparse KV offload."
                 )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram

@@ -267,7 +267,7 @@ def hc_post_reference(x, residual, post, comb):
     return y.to(x.dtype)
 
 
-def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=128, draft_layers=0, layer_packed=False):
+def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=128, draft_layers=0, int8_long_kv=False):
     config = SimpleNamespace(
         num_hidden_layers=40,
         compress_ratios=[0, 0] + [2] * 18 + [1] * 20,
@@ -290,7 +290,7 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
         )
     )
     specs = build_v41_cache_specs(config, runtime)
-    if layer_packed:
+    if int8_long_kv:
         for name, spec in specs.items():
             if name.endswith(".long_kv_cache"):
                 specs[name] = make_mla_cache_spec(
@@ -340,7 +340,7 @@ def pack_test_caches(caches, layers, device_table, swa_table, swa_pages):
     # Assign disjoint block IDs to the long group and each pair of SWA layers.
     long_pages = device_table.numel()
     blocks = 1 + long_pages + 20 * swa_pages
-    cfg = make_cache_config(blocks, layer_packed=True)
+    cfg = make_cache_config(blocks, int8_long_kv=True)
     (backing,), packed = allocate_cache_views(cfg, device=device_table.device)
     assert backing.numel() == blocks * (256 << 10) and len(cfg.page_owners) == 2
     packed_long_table = device_table + 1

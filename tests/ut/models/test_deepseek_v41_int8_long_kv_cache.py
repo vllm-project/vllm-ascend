@@ -20,7 +20,7 @@ from vllm_ascend.core.kv_cache_interface import (
     register_ascend_kv_cache_specs,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    LayerPackedKVCacheConfig,
+    V41Int8LongKVCacheConfig,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_cache_specs,
@@ -31,7 +31,7 @@ from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE
 from vllm_ascend.utils import vllm_version_is
 
 
-def _cache_specs(layer_packed=False):
+def _cache_specs(int8_long_kv=False):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     specs = {}
@@ -54,7 +54,7 @@ def _cache_specs(layer_packed=False):
             head_size=544,
             dtype=torch.int8,
             scale_dtype=torch.float32,
-            cache_dtype_str=DSV41_INT8_CACHE_DTYPE if layer_packed else None,
+            cache_dtype_str=DSV41_INT8_CACHE_DTYPE if int8_long_kv else None,
         )
         specs[prefix + ".indexer.k_cache"] = AscendMLAAttentionSpec(
             **common, head_size=128, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16
@@ -89,10 +89,10 @@ def _dummy_context_batch(num_reqs):
 
 
 @pytest.mark.parametrize("draft_layers", [0, 3])
-def test_layer_packed_views_and_capacity(draft_layers):
+def test_int8_long_kv_views_and_capacity(draft_layers):
     from tests.deepseek_v41_utils import allocate_cache_views
 
-    specs = _cache_specs(layer_packed=True)
+    specs = _cache_specs(int8_long_kv=True)
     for layer in range(draft_layers):
         specs[f"model.mtp.{layer}.swa_cache"] = specs["model.layers.0.self_attn.swa_cache"]
     groups = make_cache_groups(group_cache_specs(dict(reversed(list(specs.items())))))
@@ -103,7 +103,7 @@ def test_layer_packed_views_and_capacity(draft_layers):
     assert get_deepseek_v41_pool_bytes_per_block(groups) == page
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=3)
-    assert isinstance(cfg, LayerPackedKVCacheConfig)
+    assert isinstance(cfg, V41Int8LongKVCacheConfig)
     assert cfg.num_blocks == 3 and cfg.needs_kv_cache_zeroing
     assert len(cfg.page_owners) == 2
     assert all(d.size == 3 * page and d.block_stride == page // 2 for d in cfg.kv_cache_tensors)
@@ -129,8 +129,8 @@ def test_layer_packed_views_and_capacity(draft_layers):
     assert get_deepseek_v41_pool_bytes_per_block(legacy) == 4 * (128 << 10)
 
 
-def test_layer_packed_rejects_padded_ring_pages():
-    specs = _cache_specs(layer_packed=True)
+def test_int8_long_kv_rejects_padded_ring_pages():
+    specs = _cache_specs(int8_long_kv=True)
     # An extra C1 source overflows a ring slot even with 128-token blocks.
     for suffix in ("long_kv_cache", "indexer.k_cache"):
         specs[f"model.layers.24.self_attn.{suffix}"] = specs[f"model.layers.20.self_attn.{suffix}"]
@@ -181,7 +181,7 @@ def test_packed_dummy_ring_page_allocation(num_blocks, ring_ids):
     from vllm_ascend.patch.worker.patch_model_runner import set_dummy_context
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-    groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
+    groups = make_cache_groups(group_cache_specs(_cache_specs(int8_long_kv=True)))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
     (raw,), caches = allocate_cache_views(cfg)
@@ -264,7 +264,7 @@ def test_shared_unpacked_dummy_context_preserves_ring_pages(bf16):
         assert torch.count_nonzero(ring[3:]) == 0
 
 
-def test_layer_packed_ring_dummy_and_block_copy():
+def test_int8_long_kv_ring_dummy_and_block_copy():
     from vllm.v1.worker.utils import AttentionGroup
 
     from tests.deepseek_v41_utils import allocate_cache_views
@@ -272,7 +272,7 @@ def test_layer_packed_ring_dummy_and_block_copy():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.utils import prepare_v41_dummy_ring_state
 
-    groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
+    groups = make_cache_groups(group_cache_specs(_cache_specs(int8_long_kv=True)))
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=9)
     (raw,), caches = allocate_cache_views(cfg)
@@ -323,7 +323,7 @@ def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks, 
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
-    groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
+    groups = make_cache_groups(group_cache_specs(_cache_specs(int8_long_kv=True)))
     cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks=num_blocks)
     (raw,), caches = allocate_cache_views(cfg)
     raw.fill_(17)
@@ -369,7 +369,7 @@ def test_four_pcp_replicas_restore_and_store_int8_kv_in_their_packed_slots(monke
     from vllm_ascend.attention import dsa_v41
     from vllm_ascend.attention.context_parallel import dsa_v41_cp
 
-    specs = _cache_specs(layer_packed=True)
+    specs = _cache_specs(int8_long_kv=True)
     groups = make_cache_groups(group_cache_specs(specs))
     cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks=6)
     # Each PCP peer owns the front and back chunk of a prefill. Two physical
@@ -468,10 +468,10 @@ def test_h8_smoke_maps_long_and_swa_rows_into_the_shared_pool(monkeypatch):
 
 
 @pytest.mark.parametrize("pcp,tp", [(1, 8), (4, 2)])
-def test_layer_packed_rank_planner(pcp, tp):
+def test_int8_long_kv_rank_planner(pcp, tp):
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
-    specs = _cache_specs(layer_packed=True)
+    specs = _cache_specs(int8_long_kv=True)
     runtime = NS(
         model_config=NS(max_model_len=1024, original_max_model_len=1024, hf_config=NS(model_type="deepseek_v41")),
         max_in_flight_tokens=256,
@@ -500,7 +500,7 @@ def test_layer_packed_rank_planner(pcp, tp):
         ranks = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs] * 8, budgets, groups)
     assert len(ranks) == 8
     for rank in ranks:
-        assert isinstance(rank, LayerPackedKVCacheConfig)
+        assert isinstance(rank, V41Int8LongKVCacheConfig)
         assert rank.num_blocks == 256 and rank.kv_cache_tensors == ranks[0].kv_cache_tensors
         assert {d.size for d in rank.kv_cache_tensors} == {256 * page}
     assert len(kv_cache_utils.generate_scheduler_kv_cache_config(ranks).kv_cache_groups) == 23
@@ -510,7 +510,7 @@ def test_all_groups_share_one_block_pool_and_reuse_prefix():
     from vllm.sampling_params import SamplingParams
     from vllm.v1.request import Request
 
-    specs = _cache_specs(layer_packed=True)
+    specs = _cache_specs(int8_long_kv=True)
     if vllm_version_is("0.34.0"):
         groups = make_cache_groups(group_cache_specs(specs))
     else:

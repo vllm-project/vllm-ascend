@@ -184,7 +184,7 @@ def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime,
 
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
     runtime.cache_config.block_size = 128
-    config = make_cache_config(256, block_size=runtime.cache_config.block_size, layer_packed=True)
+    config = make_cache_config(256, block_size=runtime.cache_config.block_size, int8_long_kv=True)
     groups = config.kv_cache_groups
     attn_groups: list[list[SimpleNamespace]] = [[] for _ in groups]
     swa_groups = []
