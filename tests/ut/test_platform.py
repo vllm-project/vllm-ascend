@@ -20,6 +20,7 @@ from vllm_ascend.platform import (
     _validate_deepseek_v4_tp_config,
     _validate_draft_decode_context_parallel_config,
     _validate_eplb_config,
+    _validate_model_runner_config,
     _validate_parallel_config,
     _validate_pcp_dcp_config,
     _validate_routing_replay_config,
@@ -31,6 +32,23 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
+
+
+@pytest.mark.parametrize(
+    "architecture", ["KimiK3ForConditionalGeneration", "KimiK3ForCausalLM", "KimiLinearForCausalLM"]
+)
+def test_kimi_k3_requires_model_runner_v2(architecture):
+    config = SimpleNamespace(model_config=SimpleNamespace(architecture=architecture), use_v2_model_runner=False)
+    with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER=1"):
+        _validate_model_runner_config(config)
+
+    config.use_v2_model_runner = True
+    _validate_model_runner_config(config)
+
+
+def test_model_runner_v1_still_available_for_unrelated_models():
+    config = SimpleNamespace(model_config=SimpleNamespace(architecture="LlamaForCausalLM"), use_v2_model_runner=False)
+    _validate_model_runner_config(config)
 
 
 @pytest.mark.parametrize(
