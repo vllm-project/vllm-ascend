@@ -67,6 +67,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.NPU_TOP_K_TOP_P,
+        HardwareCapability.NATIVE_BATCH_INVARIANT_BF16_LINEAR,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
     },

@@ -61,6 +61,9 @@ class HardwareCapability(Enum):
     ATB_EXTENSIONS = auto()
     # Run the ATB matmul warmup that avoids first-request cache-write latency.
     ATB_WARMUP = auto()
+    # Native BF16 linear with vector bias preserves batch-invariant results
+    # at torch-npu deterministic level 3.
+    NATIVE_BATCH_INVARIANT_BF16_LINEAR = auto()
     # Register fake/meta implementations for the custom BGMV and SGMV LoRA ops.
     BGMV_SGMV_META_REGISTRATION = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
@@ -462,6 +465,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
             | {
+                HardwareCapability.NATIVE_BATCH_INVARIANT_BF16_LINEAR,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
