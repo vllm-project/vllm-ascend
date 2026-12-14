@@ -94,12 +94,6 @@ There is no handoff eviction protection. Run with enough pool capacity to
 avoid eviction; the soft-pin lifecycle below describes the intended native
 integration, not protection supplied by this mock.
 
-Before returning a handoff, P separately checks that every required object is
-published, including full blocks whose earlier allocation may have failed.
-This check does not retain objects or prevent eviction after the check.
-Compressed attention tails with no complete persistent rows produce no object
-or soft-pin key; their residual tokens remain in the separate circular state.
-
 Do not delete tails after a request completes. Let the pool's normal eviction
 policy reclaim them. P soft-pins published objects; D reads complete objects
 by key through the SDK, then unpins its share, including local cache hits.

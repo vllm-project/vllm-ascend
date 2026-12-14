@@ -95,7 +95,7 @@ class MemcacheStoreLayoutIO:
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         # Allocation alone is not a hit: only published objects are readable.
         values = self.backend.batch_is_readable(keys)
-        if values is None or len(values) != len(keys):
+        if len(values) != len(keys):
             raise RuntimeError("MemCache returned an incomplete readability response")
         return [int(value) for value in values]
 
