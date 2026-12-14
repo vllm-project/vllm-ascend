@@ -34,7 +34,7 @@ PATCH_DIR="$REPO_ROOT/vllm_ascend/"
 
 VIOLATIONS=0
 
-for FILE in $(find "$PATCH_DIR" -type f -name "*.py" 2>/dev/null); do
+while IFS= read -r -d '' FILE; do
     [[ -f "$FILE" ]] || continue
 
     # Find lines that call init_logger(__name__)
@@ -47,7 +47,7 @@ for FILE in $(find "$PATCH_DIR" -type f -name "*.py" 2>/dev/null); do
         echo "  $FILE:$LINENUM: $LINE"
         VIOLATIONS=$(( VIOLATIONS + 1 ))
     done < <(grep -n 'init_logger[[:space:]]*([[:space:]]*__name__[[:space:]]*)' "$FILE" 2>/dev/null || true)
-done
+done < <(find "$PATCH_DIR" -type f -name "*.py" -print0 2>/dev/null)
 
 if [[ $VIOLATIONS -gt 0 ]]; then
     echo ""
