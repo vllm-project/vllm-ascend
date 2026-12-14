@@ -78,6 +78,10 @@ class IndexerWrapper(nn.Module):
         return self.impl.k_cache
 
     @property
+    def causal_prefix_width(self) -> int:
+        return getattr(self.impl, "causal_prefix_width", 0)
+
+    @property
     def head_dim(self) -> int:
         return self.impl.head_dim
 

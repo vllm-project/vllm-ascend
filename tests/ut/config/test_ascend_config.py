@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -42,6 +42,7 @@ from vllm_ascend.ascend_config import (
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
+    PrecisionConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
     RlConfig,
@@ -1528,6 +1529,27 @@ class TestSubconfigPydanticTypeValidation(TestBase):
     These tests construct sub-configs directly (no vllm_config / init_ascend_config)
     so they run on CPU-only UT runners.
     """
+
+    def test_precision_config_survives_top_level_parsing(self):
+        cfg = TypeAdapter(AscendConfig).validate_python(
+            {
+                "sparse_kv_offload_config": None,
+                "precision_config": {"unfused_add_rms_norm": "true", "canonical_sfa_indices": "false"},
+            }
+        )
+        self.assertTrue(cfg.precision_config.unfused_add_rms_norm)
+        self.assertFalse(cfg.precision_config.canonical_sfa_indices)
+
+    def test_precision_config_parses_boolean_values_and_rejects_invalid_fields(self):
+        for field in ("unfused_add_rms_norm", "canonical_sfa_indices"):
+            with self.subTest(field=field):
+                self.assertFalse(getattr(PrecisionConfig(), field))
+                self.assertFalse(getattr(TypeAdapter(PrecisionConfig).validate_python({field: "false"}), field))
+                self.assertTrue(getattr(TypeAdapter(PrecisionConfig).validate_python({field: "true"}), field))
+                with self.assertRaises(ValueError):
+                    TypeAdapter(PrecisionConfig).validate_python({field: "invalid"})
+        with self.assertRaises(ValueError):
+            TypeAdapter(PrecisionConfig).validate_python({"unknown": True})
 
     def test_ascend_fusion_config_string_false_disables(self):
         # bool("false") is True in Python; pydantic lax must resolve to False.

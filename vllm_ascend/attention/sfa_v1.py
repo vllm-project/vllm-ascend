@@ -183,6 +183,35 @@ def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch
         raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
 
 
+def _causal_prefix_indices(metadata: "AscendSFAMetadata", width: int) -> torch.Tensor | None:
+    """Build the canonical top-k once per step when every causal key fits."""
+    positions = metadata.positions
+    lengths = metadata.seq_lens_cpu
+    if (
+        positions is None
+        or positions.ndim != 1
+        or not 0 < metadata.num_actual_tokens == metadata.num_input_tokens
+        or positions.numel() != metadata.num_actual_tokens
+        or lengths is None
+        or lengths.device.type != "cpu"
+        or not lengths.numel()
+        or lengths.shape != metadata.seq_lens.shape
+        or not 0 < int(lengths.max()) <= width
+    ):
+        return None
+    # Each query sees its own request's prefix, including previously cached
+    # chunks. Never read device positions back to decide whether to rank.
+    columns = torch.arange(width, dtype=torch.int32, device=positions.device)
+    return torch.where(columns <= positions.view(-1, 1, 1), columns, -1)
+
+
+def _canonical_sfa_indices(indices: torch.Tensor, sentinel: int) -> torch.Tensor:
+    """Order live positions, preserving duplicates and the first end marker."""
+    live = (indices < 0).to(torch.int32).cumsum(dim=-1, dtype=torch.int32) == 0
+    ordered = torch.sort(torch.where(live, indices, sentinel), dim=-1).values
+    return torch.where(live, ordered, -1)
+
+
 def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
     """Attend to original latent KV, using the platform's NoPE operator."""
     cache = _view_cache_as_operator_pages(cache, metadata.block_size)
@@ -610,6 +639,7 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    causal_prefix_indices: torch.Tensor | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -657,6 +687,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
     understand this class
     """
 
+    causal_prefix_width: int = 0
+
     def __init__(
         self,
         kv_cache_spec,
@@ -677,7 +709,14 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         # block_size is the final per-group kernel block size.
         self.kernel_block_size = kv_cache_spec.block_size
 
-        layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
+        context = vllm_config.compilation_config.static_forward_context
+        layer = context[layer_names[0]]
+        if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+            # One metadata instance is shared by the layers in this group.
+            impls = (getattr(context[name], "impl", None) for name in layer_names)
+            widths = {impl.causal_prefix_width if type(impl) is AscendSFAImpl else 0 for impl in impls}
+            if len(widths) == 1:
+                self.causal_prefix_width = widths.pop()
         self.nope = layer.qk_rope_head_dim == 0
         self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
@@ -853,6 +892,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         )
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
+        elif (
+            self.causal_prefix_width
+            and common_attn_metadata.causal is True
+            and draft_index is None
+            and pcp_context is None
+        ):
+            metadata.causal_prefix_indices = _causal_prefix_indices(metadata, self.causal_prefix_width)
         return metadata
 
     def _prepare_nope_metadata(self, metadata: AscendSFAMetadata, draft_index: int | None) -> None:
@@ -899,6 +945,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
     supports_dense_mha_prefill: bool = False
+    _canonical_index_sentinel: int | None = None
+    causal_prefix_width: int = 0
 
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
     # through ``replace_parameter``, which is ``setattr``-based and therefore
@@ -1004,6 +1052,18 @@ class AscendSFAImpl(MLAAttentionImpl):
             and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
         )
         self.use_rope = not (self.is_kimi_k31 and getattr(hf_text_config, "mla_use_nope", False))
+        # Kimi NoPE retains a nonzero projection width even when it skips RoPE.
+        if (
+            ascend_config.precision_config.canonical_sfa_indices
+            and type(self) is AscendSFAImpl
+            and self.use_rope
+            and self.qk_rope_head_dim > 0
+            and not self.pcp_enabled
+            and get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.STANDARD
+        ):
+            self._canonical_index_sentinel = min(
+                self.vllm_config.model_config.max_model_len, torch.iinfo(torch.int32).max
+            )
         config_candidates = (hf_config, hf_text_config)
         index_cache_enabled = _get_config_bool(
             config_candidates,
@@ -1062,6 +1122,15 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         # Shared signed-Hadamard transform plus the ops-nn quantizer.
         self.turboquant = TurboQuantLatent() if self.enable_sparse_sfa_turboquant else None
+        if (
+            self._canonical_index_sentinel is not None
+            and sliding_window is None
+            and not self.use_index_cache
+            and not self.uses_packed_sfa_main_cache
+            and self.vllm_config.cache_config.cache_dtype in ("auto", "bfloat16")
+            and self.vllm_config.kv_transfer_config is None
+        ):
+            self.causal_prefix_width = getattr(self.indexer, "causal_prefix_width", 0)
         self.preprocess_type = PreprocessType.NATIVE
 
         # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the
@@ -1855,6 +1924,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+        elif (
+            self._canonical_index_sentinel is not None
+            and kv_cache[0].dtype == torch.bfloat16
+            and ql_nope.dtype == torch.bfloat16
+            and topk_indices is not getattr(attn_metadata, "causal_prefix_indices", None)
+        ):
+            topk_indices = _canonical_sfa_indices(topk_indices, self._canonical_index_sentinel)
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
@@ -2327,17 +2403,22 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert indexer_attn_metadata is not None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
+            # Keep projecting and storing K for later steps beyond the top-k boundary.
+            prefix = attn_metadata.causal_prefix_indices if self.causal_prefix_width and not self.skip_topk else None
             topk_indices = self.indexer(
                 hidden_states,
                 q_c,
                 k_hidden_states,
                 indexer_attn_metadata,
-                compute_topk=not self.skip_topk
+                compute_topk=prefix is None
+                and not self.skip_topk
                 and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
             )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None
-            if self.skip_topk:
+            if prefix is not None:
+                topk_indices = prefix
+            elif self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
             elif self.use_index_cache and has_local_query:
                 self._update_indexcache_topk_indices(topk_indices)

@@ -14,6 +14,7 @@ from vllm.config.compilation import CUDAGraphMode
 import vllm_ascend.attention.sfa_v1 as sparse_mla
 from tests.ut.models.test_glm5next_kda_input_projection_tp import CollectiveReference
 from vllm_ascend import ascend_forward_context
+from vllm_ascend.ascend_config import PrecisionConfig
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, PreprocessType
@@ -316,6 +317,7 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         attention_config=SimpleNamespace(indexer_kv_dtype="int8"),
     )
     ascend_config = SimpleNamespace(
+        precision_config=PrecisionConfig(),
         enable_sparse_sfa_c8=enable_c8,
         enable_sparse_sfa_turboquant=False,
         rl_config=SimpleNamespace(enabled=False),

@@ -25,6 +25,7 @@ import hashlib
 import importlib
 import json
 import logging
+import math
 import multiprocessing
 import os
 import shlex
@@ -402,6 +403,20 @@ class MooncakeLauncher:
             pass
 
 
+def _startup_timeout(value: float | str | None, default: float = 2800.0) -> float:
+    """Normalize numeric YAML values before launching any server processes."""
+    if value is None:
+        return default
+    error = "max_wait_seconds must be a positive finite number"
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(error) from exc
+    if isinstance(value, bool) or not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(error)
+    return seconds
+
+
 class RemoteOpenAIServer:
     DUMMY_API_KEY = "token-abc123"  # vLLM's OpenAI server does not need API key
 
@@ -434,7 +449,7 @@ class RemoteOpenAIServer:
         nodes_info: list[NodeInfo] | None = None,
         disaggregated_prefill: DisaggregatedPrefillCfg | None = None,
         proxy_port: int | None = None,
-        max_wait_seconds: float | None = None,
+        max_wait_seconds: float | str | None = None,
         override_hf_configs: dict[str, Any] | None = None,
     ) -> None:
         if isinstance(vllm_serve_args, str):
@@ -466,13 +481,15 @@ class RemoteOpenAIServer:
         self.cur_index = os.getenv("LWS_WORKER_INDEX", 0)
         self.proxy_port = proxy_port
 
-        self._start_server(model, vllm_serve_args, env_dict)
-        max_wait_seconds = max_wait_seconds or 2800
+        timeout = _startup_timeout(max_wait_seconds)
         if self.disaggregated_prefill:
             assert proxy_port is not None, "for disaggregated_prefill, proxy port must be provided"
-            self._wait_for_server_pd(timeout=max_wait_seconds)
+            assert self.nodes_info, "cluster info must be provided"
+        self._start_server(model, vllm_serve_args, env_dict)
+        if self.disaggregated_prefill:
+            self._wait_for_server_pd(timeout=timeout)
         else:
-            self._wait_for_multiple_servers([(self.host, self.url_for("health"))], timeout=max_wait_seconds)
+            self._wait_for_multiple_servers([(self.host, self.url_for("health"))], timeout=timeout)
 
     def __enter__(self):
         return self
@@ -531,11 +548,15 @@ class RemoteOpenAIServer:
     def _wait_for_multiple_servers(
         self, targets, timeout: float, log_interval: float = 30.0, always_check_nodes: bool = False
     ):
-        """
-        targets: List[(node_ip, url)]
-        log_interval
-        """
-        start = time.time()
+        # A failed constructor never enters the server's context manager.
+        try:
+            self._poll_health_endpoints(targets, timeout, log_interval, always_check_nodes)
+        except BaseException:
+            self._terminate_server()
+            raise
+
+    def _poll_health_endpoints(self, targets, timeout: float, log_interval: float, always_check_nodes: bool):
+        deadline = time.monotonic() + timeout
         client = requests
 
         # Key by (node_ip, url): several servers may share one IP (e.g. the
@@ -547,7 +568,7 @@ class RemoteOpenAIServer:
         last_log_time = 0.0
 
         while True:
-            now = time.time()
+            now = time.monotonic()
             all_ready = True
             should_log = (now - last_log_time) >= log_interval
 
@@ -555,21 +576,28 @@ class RemoteOpenAIServer:
                 if ready[(node_ip, url)] and not always_check_nodes:
                     continue
 
+                # A server can accept the connection and stall before sending headers.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    all_ready = False
+                    break
                 try:
-                    resp = client.get(url)
-                    if resp.status_code == 200:
-                        ready[(node_ip, url)] = True
+                    resp = client.get(url, timeout=min(5.0, remaining))
+                    ready[(node_ip, url)] = resp.status_code == 200
+                    if ready[(node_ip, url)]:
                         logger.info("[READY] Node %s: %s is ready.", node_ip, url)
+                    else:
+                        all_ready = False
                 except RequestException:
+                    ready[(node_ip, url)] = False
                     all_ready = False
                     if should_log:
                         logger.debug("[WAIT] %s: connection failed", url)
 
-                    # check unexpected exit
-                    result = self._poll()
-                    if result is not None and result != 0:
-                        self._terminate_server()
-                        raise RuntimeError(f"Server at {node_ip} exited unexpectedly.") from None
+            # A stale server can still answer a probe after our child has exited.
+            result = self._poll()
+            if result is not None:
+                raise RuntimeError(f"Server exited during startup with status {result}.")
 
             if should_log:
                 last_log_time = now
@@ -577,14 +605,14 @@ class RemoteOpenAIServer:
             if all_ready:
                 break
 
-            if now - start > timeout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 not_ready_nodes = [url for (_, url), ok in ready.items() if not ok]
-                self._terminate_server()
                 raise RuntimeError(
                     f"Timeout: these nodes did not become ready: {not_ready_nodes} in time: {timeout}s"
                 ) from None
 
-            time.sleep(5)
+            time.sleep(min(5.0, remaining))
 
     @property
     def url_root(self) -> str:
@@ -657,16 +685,46 @@ def _get_pd_server_required_devices(vllm_serve_args: list[str]) -> int:
     return tensor_parallel_size * pipeline_parallel_size * prefill_context_parallel_size * data_parallel_size
 
 
-class RemotePDServer(RemoteOpenAIServer):
+class _RemoteServerGroup(RemoteOpenAIServer):
+    _proc_list: list[subprocess.Popen]
+    health_url_list: list[str]
+
+    def _start_instances(self) -> None:
+        raise NotImplementedError
+
+    def _start_group(self, timeout: float) -> None:
+        try:
+            self._start_instances()
+        except BaseException:
+            self._terminate_server()
+            raise
+        self._wait_for_multiple_servers(
+            [(self.host, url) for url in self.health_url_list], timeout=timeout, always_check_nodes=True
+        )
+
+    def _poll(self) -> int | None:
+        for proc in self._proc_list:
+            if (status := proc.poll()) is not None:
+                return status
+        return None
+
+    def _terminate_server(self) -> None:
+        for proc in self._proc_list:
+            self._terminate_process_tree(proc)
+        self._proc_list.clear()
+
+
+class RemotePDServer(_RemoteServerGroup):
     def __init__(
         self,
         vllm_serve_args: list[str] | list[list[str]],
         server_host: str = "127.0.0.1",
         env_dict: dict[str, str] | None = None,
         env_dicts: list[dict[str, str]] | None = None,
-        max_wait_seconds: float | None = 2800,
+        max_wait_seconds: float | str | None = 2800,
     ) -> None:
         self._proc_list = []
+        timeout_value = _startup_timeout(max_wait_seconds)
 
         self.env_dict: dict[str, str] = {}
         if env_dict is not None:
@@ -699,6 +757,9 @@ class RemotePDServer(RemoteOpenAIServer):
                     f"but there are {len(self.vllm_serve_args_list)} vllm serve instances"
                 )
         self.env_dicts = env_dicts
+        self._start_group(timeout_value)
+
+    def _start_instances(self) -> None:
         serve_arg_cmd = ["vllm", "serve"]
         start_device_id = 0
         visible_devices = self.env_dict.get(
@@ -734,18 +795,6 @@ class RemotePDServer(RemoteOpenAIServer):
             proc = self._start_server_with_prefix(vllm_serve_arg, server_env, f"[PD_{i}] ")
             self._proc_list.append(proc)
 
-        timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
-        self._wait_for_multiple_servers(
-            [(self.host, url) for url in self.health_url_list], timeout=timeout_value, always_check_nodes=True
-        )
-
-    def _poll(self) -> int | None:
-        for proc in self._proc_list:
-            result = proc.poll()
-            if result is not None and result != 0:
-                return result
-        return None
-
     def _read_output(self, pipe, prefix):
         try:
             with pipe:
@@ -771,11 +820,6 @@ class RemotePDServer(RemoteOpenAIServer):
         stderr_thread.start()
         return proc
 
-    def _terminate_server(self) -> None:
-        print("pd instance is stopping")
-        for proc in self._proc_list:
-            self._terminate_process_tree(proc)
-
 
 class DisaggPDProxy(RemotePDServer):
     def __init__(
@@ -785,8 +829,9 @@ class DisaggPDProxy(RemotePDServer):
         decoder_ports: list[int],
         host: str = "127.0.0.1",
         env_dict: dict[str, str] | None = None,
-        max_wait_seconds: float | None = 600,
+        max_wait_seconds: float | str | None = 600,
     ) -> None:
+        timeout_value = _startup_timeout(max_wait_seconds, default=600.0)
         self.env_dict: dict[str, str] = {}
         if env_dict is not None:
             self.env_dict.update(env_dict)
@@ -813,11 +858,10 @@ class DisaggPDProxy(RemotePDServer):
         proc = self._start_server_with_prefix(proxy_cmd, self.env_dict, "[PD_PROXY] ")
         self._proc_list.append(proc)
 
-        timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 600.0
         self._wait_for_multiple_servers([(self.host, self.url_for("healthcheck"))], timeout=timeout_value)
 
 
-class RemoteEPDServer(RemoteOpenAIServer):
+class RemoteEPDServer(_RemoteServerGroup):
     def _start_server(self, model: str, server_cmd: list[str], env_dict: dict[str, str] | None) -> None:
         """Subclasses override this method to customize server process launch"""
         raise NotImplementedError("RemoteEPDServer should use _start_server_with_prefix instead")
@@ -827,9 +871,10 @@ class RemoteEPDServer(RemoteOpenAIServer):
         vllm_serve_args: list[str] | list[list[str]],
         server_host: str = "0.0.0.0",
         env_dict: dict[str, str] | None = None,
-        max_wait_seconds: float | None = 2800,
+        max_wait_seconds: float | str | None = 2800,
     ) -> None:
         self._proc_list = []
+        timeout_value = _startup_timeout(max_wait_seconds)
 
         self.env_dict: dict[str, str] = {}
         if env_dict is not None:
@@ -854,8 +899,10 @@ class RemoteEPDServer(RemoteOpenAIServer):
         else:
             raise RuntimeError("vllm_serves_args must be a list")
 
-        serve_arg_cmd = ["vllm", "serve"]
+        self._start_group(timeout_value)
 
+    def _start_instances(self) -> None:
+        serve_arg_cmd = ["vllm", "serve"]
         for i, vllm_serve_arg in enumerate(self.vllm_serve_args_list):
             self.env_dict["ASCEND_RT_VISIBLE_DEVICES"] = str(i)
             if isinstance(vllm_serve_arg, list):
@@ -880,14 +927,6 @@ class RemoteEPDServer(RemoteOpenAIServer):
             vllm_serve_arg = [*serve_arg_cmd, *vllm_serve_arg]
             proc = self._start_server_with_prefix(vllm_serve_arg, self.env_dict, f"[VLLM_{i}] ")
             self._proc_list.append(proc)
-
-        timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
-        super()._wait_for_multiple_servers(
-            [(self.host, url) for url in self.health_url_list], timeout=timeout_value, always_check_nodes=True
-        )
-
-    def _poll(self) -> int | None:
-        return None
 
     def _delete_shm(self) -> None:
         for i, arg in enumerate(self.vllm_serve_args_list):
@@ -932,12 +971,6 @@ class RemoteEPDServer(RemoteOpenAIServer):
         stderr_thread.start()
         return proc
 
-    def _terminate_server(self) -> None:
-        """Kill server processes and their children."""
-        print("vllm instance is stopping")
-        for proc in self._proc_list:
-            self._terminate_process_tree(proc)
-
     def __enter__(self):
         """Context manager entry point."""
         return self
@@ -953,8 +986,9 @@ class DisaggEpdProxy(RemoteEPDServer):
         proxy_args: list[str] | str | None = None,
         env_dict: dict[str, str] | None = None,
         server_host: str = "0.0.0.0",
-        max_wait_seconds: float | None = 2800,
+        max_wait_seconds: float | str | None = 2800,
     ) -> None:
+        timeout_value = _startup_timeout(max_wait_seconds)
         if proxy_args is None:
             proxy_args_list: list[str] = []
         elif isinstance(proxy_args, str):
@@ -969,22 +1003,14 @@ class DisaggEpdProxy(RemoteEPDServer):
         self._proc_list = list()
         self.host = server_host
 
+        if "--port" not in self.proxy_args:
+            raise ValueError("You have to manually specify the port")
+        self.port = int(self.proxy_args[self.proxy_args.index("--port") + 1])
+
         print(f"proxy param is: {self.proxy_args}")
         proxy_cmd = ["python", str(DISAGG_EPD_PROXY_SCRIPT), *self.proxy_args]
         proc = self._start_server_with_prefix(proxy_cmd, self.env_dict, "[PROXY] ")
         self._proc_list.append(proc)
-
-        if "--port" not in self.proxy_args:
-            raise ValueError("You have manually specified the port ")
-        else:
-            try:
-                index = self.proxy_args.index("--port")
-            except ValueError:
-                raise ValueError("--port not found in proxy args")
-            port_str = self.proxy_args[index + 1]
-            self.port = int(port_str)
-
-        timeout_value = float(max_wait_seconds) if max_wait_seconds is not None else 2800.0
         super()._wait_for_multiple_servers([(self.host, super().url_for("health"))], timeout=timeout_value)
 
     def __enter__(self):

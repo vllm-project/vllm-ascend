@@ -15,6 +15,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 
 import vllm_ascend.attention.sfa_v1 as sparse_mla
+from vllm_ascend.ascend_config import PrecisionConfig
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
 from vllm_ascend.attention.context_parallel.sfa_cp import (
@@ -2194,6 +2195,7 @@ def _make_initialized_sfa_impl(pcp_size, dcp_size, physical_pcp_size=None):
         patch(
             "vllm_ascend.attention.sfa_v1.get_ascend_config",
             return_value=SimpleNamespace(
+                precision_config=PrecisionConfig(),
                 enable_sparse_sfa_c8=False,
                 enable_sparse_sfa_turboquant=False,
                 sparse_kv_offload_config=SimpleNamespace(enabled=False),

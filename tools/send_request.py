@@ -1,3 +1,4 @@
+import math
 import string
 from typing import Any
 
@@ -205,6 +206,17 @@ def send_v1_chat_completions(
     print(f"Status Code: {response.status_code}")
     response_json = response.json()
     print(f"Response json: {response_json}")
+    if data.get("logprobs") and data.get("return_token_ids"):
+        count = 0
+        for choice in response_json["choices"]:
+            assert choice.get("finish_reason") in {"stop", "length", "tool_calls"}, "unsuccessful chat completion"
+            ids = choice.get("token_ids") or []
+            entries = (choice.get("logprobs") or {}).get("content") or []
+            assert len(ids) == len(entries) > 0, "missing or misaligned token IDs and logprobs"
+            assert all(type(token) is int and token >= 0 for token in ids), "invalid token ID"
+            assert all(math.isfinite(entry["logprob"]) for entry in entries), "non-finite logprob"
+            count += len(ids)
+        assert count == response_json["usage"]["completion_tokens"], "token IDs disagree with completion usage"
     message = response_json["choices"][0]["message"]
     response_text = message.get("content") or message.get("reasoning", "")
     print(f"Response: {response_text}")

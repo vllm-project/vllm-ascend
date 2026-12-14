@@ -54,9 +54,13 @@ def _make_indexer(
     mock_get_vllm_config.return_value.cache_config.cache_dtype = "auto"
     mock_get_vllm_config.return_value.model_config.dtype = torch.bfloat16
     mock_get_vllm_config.return_value.attention_config.indexer_kv_dtype = "int8"
-    with patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False):
+    with (
+        patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False),
+        patch("vllm_ascend.attention.indexer.HAS_TRITON", True),
+    ):
         indexer = AscendSFAIndexerBackend(_make_vllm_indexer(), qk_rope_head_dim=64)
     assert indexer.enable_sparse_li_c8
+    assert not indexer._use_paired_rope
     return indexer
 
 

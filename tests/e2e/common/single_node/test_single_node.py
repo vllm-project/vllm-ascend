@@ -824,7 +824,9 @@ async def _run_single_node(config: SingleNodeConfig) -> None:
             model=config.model,
             vllm_serve_args=config.server_cmd,
             server_port=config.server_port,
+            server_host=extract_flag_value(config.server_cmd, "--host") or "0.0.0.0",
             env_dict={**config.envs, **kv_pool_manager.server_envs},
+            max_wait_seconds=config.extra_config.get("max_wait_seconds"),
             auto_port=False,
         ) as server,
     ):

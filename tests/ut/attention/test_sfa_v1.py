@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from vllm.config import AttentionConfig, set_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 
@@ -16,6 +17,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 if "torch_npu._inductor" not in sys.modules:
     sys.modules["torch_npu._inductor"] = MagicMock()
 
+from vllm_ascend.ascend_config import PrecisionConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_kv_offload import (
     AscendSFAKVOffloadImpl,
@@ -28,6 +30,8 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadata,
     AscendSFAMetadataBuilder,
     PreprocessType,
+    _canonical_sfa_indices,
+    _causal_prefix_indices,
     _int64_kv_slots,
     custom_kv_rmsnorm_rope,
     turboquant_kv_rmsnorm_rope,
@@ -35,7 +39,8 @@ from vllm_ascend.attention.sfa_v1 import (
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_packed_bytes
 from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_hardware_profile
+from vllm_ascend.ops.mla import IndexerWrapper
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -99,6 +104,85 @@ class TestAscendSFABackend(TestBase):
 
 
 class TestAscendSFADeviceOperator(TestBase):
+    def test_causal_prefix_matches_full_selection_and_falls_back_for_mixed_batches(self):
+        # Decode at the boundary alongside two tokens from a different request.
+        metadata = SimpleNamespace(
+            positions=torch.tensor([2047, 0, 1]),
+            seq_lens_cpu=torch.tensor([2048, 2]),
+            seq_lens=torch.tensor([2048, 2]),
+            num_input_tokens=3,
+            num_actual_tokens=3,
+        )
+        expected = torch.full((3, 1, 2048), -1, dtype=torch.int32)
+        expected[0, 0] = torch.arange(2048).flip(0)
+        expected[1, 0, 0] = 0
+        expected[2, 0, :2] = torch.tensor([1, 0])
+        prefix = _causal_prefix_indices(metadata, 2048)
+        torch.testing.assert_close(prefix, _canonical_sfa_indices(expected, 8192))
+        for changes in (
+            {"seq_lens_cpu": torch.tensor([2049, 2])},
+            {"seq_lens_cpu": torch.tensor([2])},
+            {"seq_lens_cpu": None},
+            {"seq_lens_cpu": torch.empty(2, device="meta")},
+            {"seq_lens_cpu": torch.empty(0)},
+            {"positions": None},
+            {"positions": metadata.positions[None, :]},
+            {"num_input_tokens": 4},
+            {"num_actual_tokens": 0, "num_input_tokens": 0},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(_causal_prefix_indices(SimpleNamespace(**(vars(metadata) | changes)), 2048))
+
+    def test_precomputed_prefix_bypasses_sort_only_for_the_same_tensor(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.enable_sparse_sfa_turboquant = False
+        impl.qk_rope_head_dim = 64
+        impl._canonical_index_sentinel = 8192
+        prefix = torch.tensor([[[0, 1, -1, -1]]], dtype=torch.int32)
+        metadata = SimpleNamespace(causal_prefix_indices=prefix)
+        query = torch.ones(1, 1, 1, dtype=torch.bfloat16)
+        lengths = torch.tensor([2], dtype=torch.int32)
+        with patch.object(DeviceOperator, "execute_sparse_flash_attention_process") as dispatch:
+            for indices in (prefix, prefix.clone()):
+                impl._execute_sparse_flash_attention_process(
+                    query, query, (query,), indices, metadata, lengths, lengths
+                )
+                self.assertEqual(dispatch.call_args.args[4] is indices, indices is prefix)
+
+    def test_canonical_sfa_indices_respect_terminators_and_duplicates(self):
+        limit = 8192
+        indices = torch.tensor([[[7, 1, 7, -1, 2]], [[-1, 4, 0, -1, -1]], [[limit - 1, 2, 5, 8, 0]]], dtype=torch.int32)
+        original = indices.clone()
+        expected = torch.tensor(
+            [[[1, 7, 7, -1, -1]], [[-1, -1, -1, -1, -1]], [[0, 2, 5, 8, limit - 1]]], dtype=torch.int32
+        )
+        torch.testing.assert_close(_canonical_sfa_indices(indices, limit), expected)
+        torch.testing.assert_close(indices, original)
+
+    def test_canonical_sfa_dispatch_only_sorts_opted_in_bf16(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        impl.enable_sparse_sfa_turboquant = False
+        impl.qk_rope_head_dim = 64
+        indices = torch.tensor([[[3, 1, -1, 2]]], dtype=torch.int32)
+        lengths = torch.tensor([4], dtype=torch.int32)
+        for limit, cache_dtype, query_dtype, sorts in (
+            (None, torch.bfloat16, torch.bfloat16, False),
+            (8192, torch.bfloat16, torch.bfloat16, True),
+            (8192, torch.int8, torch.bfloat16, False),
+            (8192, torch.float16, torch.float16, False),
+        ):
+            with self.subTest(limit=limit, cache_dtype=cache_dtype, query_dtype=query_dtype):
+                impl._canonical_index_sentinel = limit
+                cache = (torch.empty(4, 1, dtype=cache_dtype),)
+                query = torch.ones(1, 1, 1, dtype=query_dtype)
+                with patch.object(DeviceOperator, "execute_sparse_flash_attention_process") as dispatch:
+                    impl._execute_sparse_flash_attention_process(query, query, cache, indices, None, lengths, lengths)
+                received = dispatch.call_args.args[4]
+                if sorts:
+                    torch.testing.assert_close(received, torch.tensor([[[1, 3, -1, -1]]], dtype=torch.int32))
+                else:
+                    self.assertIs(received, indices)
+
     def _make_common_inputs(self):
         ql_nope = torch.randn(3, 4, 8)
         q_pe = torch.randn(3, 4, 2)
@@ -800,6 +884,7 @@ class TestAscendSFAMetadataBuilder(TestBase):
         self.patcher.start()
 
         mock_ascend_config = MagicMock()
+        mock_ascend_config.precision_config = PrecisionConfig()
         mock_ascend_config.enable_shared_expert_dp = False
         self.ascend_config_patcher = patch(
             "vllm_ascend.attention.sfa_v1.get_ascend_config",
@@ -1010,6 +1095,7 @@ class TestAscendSFAImpl(TestBase):
 
         # Default ascend config (non-C8)
         mock_ascend_config = MagicMock()
+        mock_ascend_config.precision_config = PrecisionConfig()
         mock_ascend_config.enable_sparse_sfa_c8 = False
         mock_ascend_config.enable_sparse_sfa_turboquant = False
         mock_ascend_config.enable_sparse_li_c8 = False
@@ -1144,6 +1230,105 @@ class TestAscendSFAImpl(TestBase):
                     self.assertEqual(builtin.call_count, int(not use_custom))
                     if use_custom:
                         self.assertFalse(custom.call_args.kwargs["return_softmax_lse"])
+
+    def test_causal_prefix_requires_an_opted_in_indexer_and_unshared_cache(self):
+        config = self.impl.vllm_config
+        config.model_config.max_model_len = 8192
+        config.model_config.dtype = torch.bfloat16
+        config.model_config.hf_config = SimpleNamespace(model_type="glm_moe_dsa", use_index_cache=False)
+        config.cache_config.cache_dtype = "auto"
+        config.speculative_config = None
+        wrapper = IndexerWrapper.__new__(IndexerWrapper)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.impl = SimpleNamespace(head_dim=128)
+        self.assertEqual(wrapper.causal_prefix_width, 0)
+        wrapper.impl.causal_prefix_width = 2048
+        with patch.multiple(
+            "vllm_ascend.attention.sfa_v1",
+            get_current_vllm_config=MagicMock(return_value=config),
+            get_current_hardware_profile=MagicMock(
+                return_value=SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.STANDARD)
+            ),
+            get_ascend_config=MagicMock(return_value=self.mock_ascend_config),
+            get_tensor_model_parallel_world_size=MagicMock(return_value=1),
+            enable_sp=MagicMock(return_value=False),
+        ):
+            for canonical, shared, window, expected in (
+                (True, False, None, 2048),
+                (False, False, None, 0),
+                (True, True, None, 0),
+                (True, False, 128, 0),
+            ):
+                self.mock_ascend_config.precision_config = SimpleNamespace(canonical_sfa_indices=canonical)
+                config.model_config.hf_config.use_index_cache = shared
+                impl = AscendSFAImpl(**dict(self.impl_kwargs, indexer=wrapper, skip_topk=False, sliding_window=window))
+                self.assertEqual(impl.causal_prefix_width, expected)
+
+    @patch_distributed_groups(dcp_size=1, needs_mocks=False)
+    def test_causal_prefix_keeps_indexer_writes_and_resumes_ranking(self):
+        from vllm_ascend.attention import sfa_v1
+
+        config = self.impl.vllm_config
+        config.model_config.dtype = torch.bfloat16
+        config.model_config.hf_text_config = SimpleNamespace()
+        config.speculative_config = None
+        layers = {
+            "a": SimpleNamespace(impl=self.impl, qk_rope_head_dim=64),
+            "b": SimpleNamespace(impl=AscendSFAImpl.__new__(AscendSFAImpl), qk_rope_head_dim=64),
+        }
+        config.compilation_config.static_forward_context = layers
+        self.impl.causal_prefix_width = 2048
+        for mode, second_width, expected_width in (
+            (CUDAGraphMode.FULL, 2048, 0),
+            (CUDAGraphMode.PIECEWISE, 0, 0),
+            (CUDAGraphMode.PIECEWISE, 2048, 2048),
+        ):
+            config.compilation_config.cudagraph_mode = mode
+            layers["b"].impl.causal_prefix_width = second_width
+            builder = AscendSFAMetadataBuilder(MagicMock(block_size=128), list(layers), config, torch.device("cpu"))
+            self.assertEqual(builder.causal_prefix_width, expected_width)
+
+        common = MagicMock(
+            num_input_tokens=2,
+            num_actual_tokens=2,
+            num_reqs=2,
+            causal=True,
+            pcp_context=None,
+            slot_mapping=torch.arange(2),
+            query_start_loc=torch.arange(3),
+            max_seq_len=8192,
+            block_table_tensor=torch.zeros(2, 18, dtype=torch.int32),
+            attn_state=AscendAttentionState.DecodeOnly,
+        )
+        hidden = torch.zeros(2, 4)
+        ranked = torch.zeros(2, 1, 2048, dtype=torch.int32)
+        self.impl.preprocess_type = PreprocessType.PROLOG_V3
+        self.impl.has_indexer = True
+        self.impl.skip_topk = self.impl.use_index_cache = False
+        self.impl._compose_sfa_kv_cache = lambda cache: cache
+        self.impl._get_sfa_kv_slot_mapping = lambda meta: meta.slot_mapping
+        self.impl._sfa_preprocess_prolog_v3 = lambda **kwargs: (hidden, hidden, hidden, hidden)
+        self.impl._v_up_proj = lambda x: x
+        self.impl._finalize_o_proj = lambda x, output: output.copy_(x)
+        with (
+            patch.object(sfa_v1, "get_cos_and_sin_mla", return_value=(hidden, hidden)),
+            patch.object(sfa_v1, "split_decodes_and_prefills", return_value=(2, 0, 2, 0)),
+            patch.object(sfa_v1, "wait_for_kv_layer_from_connector"),
+            patch.object(sfa_v1, "attention_transfer_window"),
+            patch.object(sfa_v1, "maybe_save_kv_layer_to_connector"),
+            patch.object(self.impl, "_execute_sparse_flash_attention_process", return_value=hidden) as dispatch,
+        ):
+            for length, causal, rank in ((2048, True, False), (2049, True, True), (2, False, True)):
+                common.causal = causal
+                common.seq_lens = common._seq_lens_cpu = torch.tensor([length, 2])
+                common.positions = common.seq_lens - 1
+                meta = builder.build(0, common)
+                self.impl._get_indexer_attn_metadata = MagicMock(return_value=meta)
+                self.impl.indexer = MagicMock(return_value=ranked if rank else None)
+                self.impl.forward("a", hidden, (hidden,), meta, torch.empty_like(hidden))
+                self.impl.indexer.assert_called_once()
+                self.assertIs(self.impl.indexer.call_args.kwargs["compute_topk"], rank)
+                self.assertIs(dispatch.call_args.args[3], ranked if rank else meta.causal_prefix_indices)
 
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1

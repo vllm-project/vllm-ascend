@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadataBuilder
 
 import vllm_ascend.attention.sfa_v1 as sfa
@@ -31,6 +32,7 @@ def _builder(
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=32 if speculative else 4),
         speculative_config=SimpleNamespace(num_speculative_tokens=5) if speculative else None,
         compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE,
             cudagraph_capture_sizes=[32] if speculative else [],
             static_forward_context={"layer": SimpleNamespace(qk_rope_head_dim=rope_dim)},
         ),
@@ -88,6 +90,7 @@ def _common(block_size):
 @pytest.mark.parametrize("a5", [False, True])
 def test_shared_sfa_nope_metadata_pages_and_draft_buffers(monkeypatch, block_size, a5):
     builder = _builder(block_size, a5, monkeypatch)
+    assert builder.causal_prefix_width == 0
     seen = []
 
     def plan(**kwargs):

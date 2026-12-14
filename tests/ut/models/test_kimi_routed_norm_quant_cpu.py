@@ -67,6 +67,7 @@ def runtime(monkeypatch):
         AscendW8A8MXFP8DynamicLinearMethod=scheme_cls,
         _NORM_BIAS_IN_QUANT_DESCRIPTION={},
         get_current_vllm_config=lambda: config,
+        get_precision_config=lambda: SimpleNamespace(unfused_add_rms_norm=False),
         get_current_hardware_profile=lambda: profile,
         HardwareCapability=SimpleNamespace(DYNAMIC_MX_QUANT_FUSION=object(), RMS_NORM_DYNAMIC_QUANT=object()),
         AscendLinearScheme=object,
