@@ -537,9 +537,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
 
         with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
         if with_row_mask is None:
-            from vllm_ascend.ascend_config import gdn_recoverssm_enabled
+            from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled
 
-            with_row_mask = self._tree_recoverssm_row_mask = gdn_recoverssm_enabled(
+            with_row_mask = self._tree_recoverssm_row_mask = gdn_tree_recoverssm_enabled(
                 self.vllm_config
             )
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(

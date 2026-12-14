@@ -43,7 +43,7 @@ from vllm.utils.torch_utils import get_dtype_size
 
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
     from vllm.model_executor.layers.mamba.mamba_utils import ConvComponentSpec
 
 if TYPE_CHECKING:
@@ -157,18 +157,8 @@ def _align_tree_mamba_page_size(page_size: int, spec: "MambaSpec", vllm_config: 
 
 def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slots: int) -> "MambaSpec":
     """Widen the convolution state layout for tree verification."""
-    from vllm_ascend.ascend_config import gdn_recoverssm_enabled
-
     validate_tree_state_slots(slots, spec.mamba_type)
     num_spec = vllm_config.speculative_config.num_speculative_tokens
-    if gdn_recoverssm_enabled(vllm_config):
-        # The record path never reads per-node pages back, so the pool keeps
-        # a small ring instead (baseline: one block per node).
-        state_blocks = RECOVERSSM_STATE_RING_BLOCKS - 1
-    else:
-        state_blocks = slots - 1
-    if state_blocks != spec.num_speculative_blocks:
-        spec = replace(spec, num_speculative_blocks=state_blocks)
     conv_shape = tuple(spec.shapes[0])
     width = tree_conv_width(spec.mamba_type, conv_shape, num_spec)
     extra_columns = slots - num_spec
@@ -178,7 +168,7 @@ def widen_mamba_spec_for_tree(spec: "MambaSpec", vllm_config: "VllmConfig", slot
     expected_columns = width - 1 + slots
     conv_shape = (conv_dim, expected_columns) if is_conv_state_dim_first() else (expected_columns, conv_dim)
     expanded = replace(spec, shapes=(conv_shape, *spec.shapes[1:]), page_size_padded=None)
-    if not vllm_version_is("0.34.0"):
+    if not vllm_version_is("0.35.0"):
         # Native vLLM sizes the page from its named components instead of shapes.
         expanded = replace(
             expanded,
