@@ -536,6 +536,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+        *,
+        projected_qkvz: torch.Tensor | None = None,
     ):
         """
         Forward pass with three parts:
@@ -558,7 +560,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout:
-                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                if projected_qkvz is None:
+                    mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                else:
+                    mixed_qkvz = projected_qkvz
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
