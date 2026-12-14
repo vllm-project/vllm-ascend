@@ -22,6 +22,7 @@ from vllm_ascend.core.recompute_scheduler import (
     DyntraLBRecomputeScheduler,
     RecomputeScheduler,
 )
+from vllm_ascend.core.scheduler_output import _can_trim_local_hit
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 
@@ -161,3 +162,42 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     local_zeroed = set(local_output.new_block_ids_to_zero or [])
     assert local_block_ids <= local_zeroed
     assert local_zeroed.isdisjoint(block_id for group_blocks in blocks for block_id in group_blocks)
+
+
+@pytest.mark.parametrize("blocks,cacheable,expected", [(1, True, False), (2, True, True), (0, False, True)])
+def test_trim_local_hit_checks_each_cacheable_groups_coverage(blocks, cacheable, expected):
+    manager = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            single_type_managers=[SimpleNamespace(block_size=32), SimpleNamespace(block_size=16)]
+        ),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=SimpleNamespace(prefix_cacheable=flag)) for flag in (True, cacheable)
+            ]
+        ),
+    )
+    scheduler = SimpleNamespace(kv_cache_manager=manager)
+    local = SimpleNamespace(blocks=([1], list(range(blocks))))
+    assert _can_trim_local_hit(scheduler, local, 32) is expected
+
+
+def test_incomplete_partial_prefix_is_reset_before_connector_lookup(monkeypatch):
+    block_size = 16
+    config = make_dyntra_test_config(block_size=block_size)
+    config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=RecomputeScheduler)
+    connector = MagicMock(spec=KVConnectorBase_V1)
+    connector.get_num_new_matched_tokens.return_value = (0, False)
+    scheduler.connector = connector
+    request = create_request(1, num_tokens=4 * block_size, block_size=block_size)
+    scheduler.add_request(request)
+    # The reported length includes one whole block but the group has no pages.
+    monkeypatch.setattr(
+        scheduler,
+        "_get_local_prefix_cache_hit",
+        lambda req: (scheduler.kv_cache_manager.empty_kv_cache_blocks, block_size + 1, block_size, True),
+    )
+    output = scheduler.schedule()
+    connector.get_num_new_matched_tokens.assert_called_once_with(request, 0)
+    assert request.shared_prefix_boundary == 0
+    assert output.num_scheduled_tokens[request.request_id] == 4 * block_size

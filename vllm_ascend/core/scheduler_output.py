@@ -18,6 +18,19 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.core.sched.output import IterationDetails
 
 
+def _can_trim_local_hit(scheduler: Scheduler, computed_blocks: KVCacheBlocks, boundary: int) -> bool:
+    manager = scheduler.kv_cache_manager
+    return all(
+        not group.kv_cache_spec.prefix_cacheable or len(blocks) * mgr.block_size >= boundary
+        for blocks, mgr, group in zip(
+            computed_blocks.blocks,
+            manager.coordinator.single_type_managers,
+            manager.kv_cache_config.kv_cache_groups,
+            strict=True,
+        )
+    )
+
+
 def get_prefix_cache_hit(scheduler: Scheduler, request: Request) -> tuple[KVCacheBlocks, int, int, bool] | None:
     """Return blocks, local tokens, external tokens and async load mode, or defer a pending lookup."""
     blocks, local, request.shared_prefix_boundary, hit_diverged = scheduler._get_local_prefix_cache_hit(request)
@@ -29,6 +42,13 @@ def get_prefix_cache_hit(scheduler: Scheduler, request: Request) -> tuple[KVCach
     # replaces the local tail, so the load and CoW never share a destination.
     tail = local % scheduler.block_size
     aligned = local - tail
+    # A hybrid group can be too short to cover the aligned prefix.
+    # Reset before lookup so the connector sees the actual local boundary.
+    if tail and aligned and not _can_trim_local_hit(scheduler, blocks, aligned):
+        blocks = scheduler.kv_cache_manager.empty_kv_cache_blocks
+        local = aligned = tail = 0
+        request.shared_prefix_boundary = 0
+        hit_diverged = False
     external, load_async = connector.get_num_new_matched_tokens(request, aligned)
     if external is None:
         return None
