@@ -267,8 +267,10 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     ```shell
     # GLM-5.3:
     MODEL_PATH=/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8
-    # GLM-5.2 (use this line instead):
+    MEMORY_UTILIZATION=0.92
+    # GLM-5.2 (use both lines below instead):
     # MODEL_PATH=/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.2-w8a8c8
+    # MEMORY_UTILIZATION=0.95
 
     export HCCL_BUFFSIZE=200
     export HCCL_OP_EXPANSION_MODE="AIV"
@@ -292,12 +294,12 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --max-model-len 32768 \
       --max-num-batched-tokens 8192 \
       --trust-remote-code \
-      --gpu-memory-utilization 0.92 \
+      --gpu-memory-utilization "$MEMORY_UTILIZATION" \
       --quantization ascend \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-cache-dtype int8 \
       --attention_config.indexer_kv_dtype int8 \
-      --additional-config '{"enable_balance_scheduling": true, "multistream_overlap_shared_expert": true, "enable_flashcomm1": true}' \
+      --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "multistream_overlap_shared_expert": true, "enable_flashcomm1": true}' \
       --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
@@ -305,6 +307,9 @@ variable in the selected script. Use the same checkpoint path on all nodes.
 
     - DP1/TP16 uses all 16 logical devices for one engine. This is the
       reduced-context W8A8C8 layout, with a maximum of 32768 total tokens.
+    - For GLM-5.2, `0.95` leaves more room for KV cache blocks within the
+      executor budget than `0.92`. Check available device memory before
+      startup and verify peak usage under load.
     - `--max-num-seqs 12` and `--max-num-batched-tokens 8192` cap concurrent
       sequences and scheduled tokens per iteration; adjust them to KV capacity.
     - `--quantization ascend` loads ModelSlim W8A8C8 weights. Both attention
@@ -567,7 +572,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export OMP_NUM_THREADS=1
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_ASCEND_ENABLE_MLAPO=1
 
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -600,7 +604,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
-        --additional-config '{"enable_balance_scheduling": true, "enable_fused_mc2": 1, "enable_flashcomm1": true}'  \
+        --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "enable_fused_mc2": 1, "enable_flashcomm1": true}'  \
         --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
@@ -627,7 +631,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export OMP_NUM_THREADS=1
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_ASCEND_ENABLE_MLAPO=1
 
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -661,7 +664,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
-        --additional-config '{"enable_balance_scheduling": true, "enable_fused_mc2": 1, "enable_flashcomm1": true}' \
+        --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "enable_fused_mc2": 1, "enable_flashcomm1": true}' \
         --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
@@ -698,7 +701,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ACL_OP_INIT_MODE=1
     export CPU_AFFINITY_CONF=1
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -765,7 +767,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ACL_OP_INIT_MODE=1
     export CPU_AFFINITY_CONF=1
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
     export VLLM_USE_V2_MODEL_RUNNER=1
 
@@ -857,7 +858,7 @@ change throughput, TTFT, and TPOT; remeasure them for your workload. See
 
 - `CPU_AFFINITY_CONF=1`: Enables CPU core affinity binding for worker processes.
 - `ACL_OP_INIT_MODE=1`: ACL operator initialization mode to speed up operator compilation.
-- `VLLM_RPC_TIMEOUT=360000` / `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000` / `HCCL_EXEC_TIMEOUT=200` / `HCCL_CONNECT_TIMEOUT=120` / `VLLM_ENGINE_READY_TIMEOUT_S=1200`: Timeout settings for multi-node startup and model execution on the slower A2 platform. Increase them if the engine fails to become ready in time.
+- `VLLM_RPC_TIMEOUT=360000` / `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000` / `HCCL_EXEC_TIMEOUT=3600` / `HCCL_CONNECT_TIMEOUT=120` / `VLLM_ENGINE_READY_TIMEOUT_S=1200`: Timeout settings for multi-node startup and model execution on the slower A2 platform. Increase them if the engine fails to become ready in time.
 - `VLLM_USE_V2_MODEL_RUNNER=1`: Selects Model Runner V2 for all serving examples on this page.
 
 **KV cache configuration:**
@@ -1392,9 +1393,9 @@ layerwise setting and topology.
       on Decode, with base KV ports `29100` and `29200`, respectively.
       The connector describes each Prefill instance as DP1/PP2/TP1/PCP8 and
       the shared Decode group as DP16/TP1.
-    - Both roles enable shared-expert DP and prefix caching, and use memory
-      utilization 0.95. Prefill enables FlashComm1 and fused MC2 mode 2,
-      and disables shared-expert multistream overlap. Decode enables MLAPO,
+    - Both roles enable prefix caching and use memory utilization 0.95.
+      FlashComm1 and shared-expert DP are inactive at TP1. Prefill uses
+      fused MC2 mode 2 and disables shared-expert multistream overlap. Decode enables MLAPO,
       `weight_nz_mode: 1`, LM-head TP8, shared-expert multistream overlap
       and recomputation scheduling through `scheduler_config`.
     - Both roles use `VLLM_KV_CACHE_LAYOUT=HND`. Prefill sets
@@ -1982,9 +1983,10 @@ layerwise setting and topology.
       memory utilization `0.92`. It uses `FULL_DECODE_ONLY` with five MTP
       tokens and `enforce_eager: false` in `--speculative-config`.
       `scheduler_config.recompute_scheduler_enable=true` enables recomputation scheduling.
-    - Both roles use `enable_fused_mc2: 3`, shared-expert DP, prefix caching,
-      async scheduling, `glm47` parsers and the served model name `glm5`.
-      Prefill also enables FlashComm1.
+    - Both roles use `enable_fused_mc2: 3`, prefix caching, async scheduling,
+      `glm47` parsers and the served model name `glm5`.
+      With TP1/PCP16/PP2, Prefill cannot use FlashComm1 or shared-expert DP
+      even when both flags are set. Decode uses shared-expert DP with TP2.
     - Both roles set `VLLM_KV_CACHE_LAYOUT=HND`. `HCCL_BUFFSIZE` is 512 on
       Prefill and 1024 on Decode. The non-pooled MooncakeConnectorV2 base KV
       ports are 30000 on Prefill and 30200 on Decode; reserve derived worker ports.
@@ -2220,7 +2222,6 @@ layerwise setting and topology.
     export HCCL_CONNECT_TIMEOUT=7200
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export VLLM_ASCEND_ENABLE_MLAPO=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
     export HCCL_BUFFSIZE=1024
@@ -2367,8 +2368,8 @@ layerwise setting and topology.
 
     Both roles use a 200,000-token maximum length and memory utilization 0.92.
     Prefill uses one MTP token and Decode uses three. Prefill uses eager mode,
-    an 8,192-token batch budget,
-    64 sequences, and FlashComm1. Decode uses a 256-token
+    an 8,192-token batch budget and 64 sequences. FlashComm1 and shared-expert
+    DP are inactive on TP1 Prefill. Decode uses a 256-token
     batch budget, 32 sequences, `FULL_DECODE_ONLY` graphs, sparse C8 options,
     and recomputation scheduling.
 
@@ -3027,9 +3028,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       Mooncake uses base port `29100` on Prefill and `29200` on Decode.
     - Both Prefill nodes enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup)
       and prefetch four layers. Both roles set `lookup_rpc_port` to `520`.
-    - Both roles enable prefix caching, shared-expert DP and FP8 attention
-      and indexer KV caches, with `VLLM_KV_CACHE_LAYOUT=HND`. Prefill enables
-      FlashComm1 and fused MC2 mode 2, with shared-expert overlap disabled.
+    - Both roles enable prefix caching and FP8 attention and indexer KV caches
+      with `VLLM_KV_CACHE_LAYOUT=HND`. FlashComm1 and shared-expert DP are
+      inactive at TP1. Prefill uses fused MC2 mode 2 with shared-expert overlap disabled.
       Decode enables MLAPO, LM-head TP8, recomputation and shared-expert overlap.
     - `HCCL_BUFFSIZE` is `1200` on Prefill and `1800` on Decode.
       `MMC_LOCAL_CONFIG_PATH` selects each node's MemCache configuration.
@@ -3043,6 +3044,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     DP16/TP2 across D0/D1, with eight ranks per node. Retain the launcher,
     PP placement and API endpoints from [ordinary PD](#glm52-53-5-1-3-a3).
     Both roles use the same serving limits and MTP settings as ordinary PD.
+    FlashComm1 and shared-expert DP remain inactive on TP1 Prefill.
+    Decode uses shared-expert DP with TP2.
     `MultiConnector` combines layerwise `MooncakeConnectorV2` with
     `AscendStoreConnector`: Prefill uses layerwise pooling with four-layer
     prefetch; Decode uses non-layerwise pooling.
@@ -4446,9 +4449,9 @@ Select the tab that matches your deployment hardware.
       Base KV ports are `29100` on Prefill and `29200` on Decode; both roles
       declare Prefill DP1/PP2/TP1/PCP8 and Decode DP2/TP8/DCP8.
     - Both roles use FP8 attention and indexer KV caches, HND layout,
-      prefix caching, shared-expert DP and recomputation scheduling.
-      Prefill enables fused MC2 mode 2 and FlashComm1; Decode enables
-      MLAPO, shared-expert overlap and NPU graph execution.
+      prefix caching and recomputation scheduling. TP1 Prefill uses fused
+      MC2 mode 2 with FlashComm1 and shared-expert DP inactive. TP8 Decode
+      enables shared-expert DP, MLAPO, shared-expert overlap and NPU graph execution.
 
     ##### 1M PD with a KV cache pool {: #glm53-950-1m-pool }
 
@@ -5254,13 +5257,15 @@ Select the tab that matches your deployment hardware.
     - PCP remains 1, while DCP is 16 on Prefill and 8 on Decode.
       `--cp-kv-cache-interleave-size 128` and int8 attention/indexer KV caches
       are configured on both roles.
-    - Prefill enables chunked prefill, prefix caching, async scheduling,
-      FlashComm1, fused MC2 mode 2 and shared-expert DP. Decode enables prefix
+    - This 1M example uses TP16 with expert parallelism on Prefill.
+      It requests FlashComm1 and shared-expert DP and enables chunked prefill,
+      prefix caching, async scheduling and fused MC2 mode 2. Decode enables prefix
       caching, recomputation scheduling, fused MC2 mode 2 and shared-expert DP.
     - MTP uses an eager draft with one speculative token on Prefill and five
       on Decode. Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
-      Prefill sets `HCCL_BUFFSIZE=512` and Decode sets `1024`; both set HCCL execution/connection timeouts
-      to 1800 seconds, and `ASCEND_TRANSFER_TIMEOUT=10000`.
+      Prefill sets `HCCL_BUFFSIZE=512` and Decode sets `1024`.
+      Both roles set `HCCL_EXEC_TIMEOUT=3600`, `HCCL_CONNECT_TIMEOUT=1800`
+      and `ASCEND_TRANSFER_TIMEOUT=10000`.
     - `MooncakeConnectorV2` uses `kv_producer` on Prefill and `kv_consumer`
       on Decode, with base KV ports 30000 and 30200 and `use_ascend_direct: true`.
       Both roles use `VLLM_KV_CACHE_LAYOUT=HND` and MTP method `mtp`.
