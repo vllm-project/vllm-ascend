@@ -619,7 +619,6 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     monkeypatch.setattr(loader, "_resolve_socket_path", lambda: socket_path)
     error = WeightCacheUnavailableError if failure == "unavailable" else CacheConfigMismatchError
     monkeypatch.setattr(loader, "_fetch_state", Mock(side_effect=error(failure)))
-    monkeypatch.setattr(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 135})
 
     model = torch.nn.Module()
     private_weights = 120
@@ -648,7 +647,7 @@ def test_zero_copy_fallback_drops_charge_and_rebases_observed_release(
     @contextmanager
     def profile(snapshot, weights_memory):
         yield SimpleNamespace(
-            before_profile=SimpleNamespace(torch_peak=private_weights),
+            torch_peak_increase=15,
             after_profile=SimpleNamespace(
                 free_memory=initial_free + observed_release - private_weights - runtime_memory
             ),

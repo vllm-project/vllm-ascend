@@ -6,7 +6,7 @@ finding to a changed line and a concrete input or execution path.
 For changes under `tests/ut/ops/`, apply these rules only to tests that
 exercise a Triton operator or its callers.
 
-- `L2-triton#dispatch-contract`: When a PR optimizes an existing kernel, prefer
+- `L2-triton#dispatch-contract` [Default: MUST-FIX]: When a PR optimizes an existing kernel, prefer
   a direct replacement across its supported inputs. If the PR adds a branch
   to retain the old kernel for some inputs, ask what prevents one implementation
   from serving both paths. If benchmarks show a regression on part of the
@@ -22,31 +22,31 @@ exercise a Triton operator or its callers.
   optional arguments, output allocation and mutations against the caller.
   For a fused replacement, distinguish the caller's algorithm choice from
   implementation eligibility and trace which existing implementation still runs.
-- `L2-triton#indexing`: Trace program IDs, tile indices and masks to each
+- `L2-triton#indexing` [Default: MUST-FIX]: Trace program IDs, tile indices and masks to each
   load and store. Check tails, padding, sentinels and empty inputs where
   supported. Verify stride units and the integer width of offset products
   before pointer addition. If independent buffers share a grid sized by their
   maximum length, derive the elements covered per program and verify each
   mask when either buffer is longer.
-- `L2-triton#write-ownership`: For in-place or cache updates, identify which
+- `L2-triton#write-ownership` [Default: MUST-FIX]: For in-place or cache updates, identify which
   program owns each destination and which readers need its previous value.
   Check for overlapping stores, clobbered history or writes to padded slots
   under the declared input and stream contract.
-- `L2-triton#numerics`: Compare reductions, casts and rounding points with
+- `L2-triton#numerics` [Default: MUST-FIX]: Compare reductions, casts and rounding points with
   the reference for the changed path. For a data-movement output, check exact
   values. For fused arithmetic, distinguish tests against an independent
   reference from tests comparing two modes that share the same computation.
-- `L2-triton#specialization`: Trace changing token counts, strides, optional
+- `L2-triton#specialization` [Default: SHOULD-FIX]: Trace changing token counts, strides, optional
   pointers and launch options into the JIT signature. Identify which concrete
   inputs can create distinct variants. Compare that analysis with reported
   compilation counts during startup and serving. Where warmup is used, compare its
   registered variants and wrapper calls with those used at runtime.
-- `L2-triton#performance-evidence`: Match each speedup claim to its baseline,
+- `L2-triton#performance-evidence` [Default: SHOULD-FIX]: Match each speedup claim to its baseline,
   shapes, device and timing scope. Inspect the grid for the claimed workload
   (for example, a token-only grid at single-token decode). Record missing
   measurements in the review summary. A small grid or a possible compiler
   optimization alone does not establish a regression.
-- `L2-triton#delivery-evidence`: For an operator contribution, use the guide
+- `L2-triton#delivery-evidence` [Default: SHOULD-FIX]: For an operator contribution, use the guide
   to check the operator document, production integration and tests. Within
   each test suite, keep one file per operator, named `test_<operator>.py`
   after the operator it exercises. When adding cases, extend that file.

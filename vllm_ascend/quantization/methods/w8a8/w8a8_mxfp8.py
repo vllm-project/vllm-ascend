@@ -49,6 +49,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
     maybe_trans_nz_with_scale,
 )
+from vllm_ascend.weight_switch import WeightLoadPartition, WeightSwitchConfig, WeightSwitchLoadState
 
 from ..base import (
     AscendLinearScheme,
@@ -61,6 +62,26 @@ from ..base import (
 from ..registry import register_scheme
 
 _MIN_AVG_ROWS_PER_EXPERT = 513
+
+
+def _per_expert_nz_weights(weight: torch.Tensor) -> list[torch.Tensor]:
+    """Split a batched MoE weight into per-expert clones tiled as FRACTAL_NZ.
+
+    The MegaMoe and batched paths disagree on whether they transpose (n, k) to
+    (k, n) first, but both hand the kernel per-expert FRACTAL_NZ weights, so
+    they share this clone-and-cast loop.
+    """
+    weight_list = []
+    for expert in weight.unbind(dim=0):
+        # unbind() returns views into the batched storage; npu_format_cast()
+        # cannot consume a non-zero storage_offset out of place (it sizes the
+        # destination from numel() and raises setStorage "out of bounds"), so
+        # clone first and cast in place.
+        expert = expert.clone()
+        if expert.device.type == "npu":
+            mxfp8_nz().cast_(expert)
+        weight_list.append(expert)
+    return weight_list
 
 
 @register_scheme("W8A8_MXFP8", "linear")
@@ -91,6 +112,20 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
+
+    def prepare_layer_for_parallel_weight_load(
+        self,
+        layer: torch.nn.Module,
+        config: WeightSwitchConfig,
+        load_partition: WeightLoadPartition,
+    ) -> WeightSwitchLoadState:
+        state = super().prepare_layer_for_parallel_weight_load(layer, config, load_partition)
+        if config.world_size > 1:
+            # PCP O-proj gathers along K after post-processing. Keep the local
+            # compute weight in ND too, so HCCL can use the same storage without
+            # an NZ-to-ND conversion or a separate communication copy.
+            layer.skip_weight_nz_conversion = True
+        return state
 
     def get_weight(self, input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         params_dict = {"weight": torch.empty(output_size, input_size, dtype=torch.float8_e4m3fn)}
@@ -297,9 +332,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         target_scale = reshaped_scale.transpose(0, 1)
 
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
+        skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
             getattr(layer, "_single_group_gmm_nz", False)
             and not getattr(layer, "_fused_preprocess_managed", False)
+            and not skip_weight_nz_conversion
             and _should_trans_nz(transposed_weight)
         )
         if layer._mxfp8_gmm_nz_layout:
@@ -312,7 +349,6 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             # First call: allocate the persistent transformed buffers.
             layer._mxfp8_weight_buf = transposed_weight
             fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
-            skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
             if not fused_preprocess_managed and not skip_weight_nz_conversion:
                 layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
             layer._mxfp8_scale_buf = target_scale.contiguous()
@@ -582,17 +618,12 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             g_num, n_size, k_size = scale.shape
             scale_nd = scale.data.reshape(g_num, n_size, k_size // 2, 2)
             if use_mega_moe:
-                weight_list = [expert.clone() for expert in weight.data.unbind(dim=0)]
+                weight_list = _per_expert_nz_weights(weight.data)
                 list_prefix = "cann_mega_moe_"
             else:
                 weight_nd = weight.data.transpose(1, 2).contiguous()
                 scale_nd = scale_nd.transpose(1, 2).contiguous()
-                weight_list = []
-                for expert in weight_nd.unbind(dim=0):
-                    expert = expert.clone()
-                    if expert.device.type == "npu":
-                        mxfp8_nz().cast_(expert)
-                    weight_list.append(expert)
+                weight_list = _per_expert_nz_weights(weight_nd)
                 list_prefix = ""
             # Checkpoint E8M0 scales are stored as bytes; CANN requires their semantic dtype.
             scale_list = [expert.clone().view(torch.float8_e8m0fnu) for expert in scale_nd.unbind(dim=0)]

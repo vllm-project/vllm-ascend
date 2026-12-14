@@ -16,17 +16,9 @@
 #
 """Ascend operator rebinds that do not involve Triton.
 
-These swap upstream CUDA kernels for AscendC operators or torch
-implementations: the AscendC ``causal_conv1d`` entry points, ``torch_npu``
-RMSNorm for the fused Q/K RMSNorm, and the mHC pre/post torch fallbacks. They
-used to live in ``patch_triton.py`` and were split out because nothing here is
-Triton.
-
-The AscendC wrappers installed here are the live path for the causal_conv1d
-entry points. The retired ``patch_triton.py`` tried to overwrite
-``_cc1d.causal_conv1d_update`` with an NPU Triton kernel after these rebinds,
-but that import never resolved (the symbol did not exist anywhere), so nothing
-is lost with the patch's retirement and no import order is required anymore.
+These swap upstream CUDA kernels for the PyTorch ``causal_conv1d``
+implementations, ``torch_npu`` RMSNorm for the fused Q/K RMSNorm, and the
+mHC pre/post PyTorch fallbacks.
 """
 
 import vllm.model_executor.layers.mamba.ops.causal_conv1d as _cc1d
@@ -56,9 +48,9 @@ def _npu_causal_conv1d_update(*args, **kwargs):
 
 
 # npu_kda_causal_conv1d_bind: CUDA causal_conv1d kernels use tl.extra.cuda.gdc_wait
-# which Ascend Triton does not provide. Swap the NPU update kernel and a PyTorch
-# prefill fn. Models that live in vllm-ascend import the Ascend entry points
-# directly and do not rely on this rebind.
+# which Ascend Triton does not provide. Bind the generic PyTorch prefill and
+# update implementations. Ascend models that import their convolution
+# implementations directly do not rely on this rebind.
 _CC1D_FN_DROP = (
     "null_block_id",
     "block_idx_first_scheduled_token",
