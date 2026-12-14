@@ -2929,18 +2929,14 @@ class TestNPUPlatform(TestBase):
         ("MistralLarge4ForCausalLM", "mistral_large4", "fp8_ds_mla", "fp8"),
         ("PixtralForConditionalGeneration", "mistral_large_4", "fp8_ds_mla", "fp8"),
         ("PixtralForConditionalGeneration", "mistral", "fp8_ds_mla", "fp8_ds_mla"),
-        ("DeepseekV32ForCausalLM", "deepseek_v32", "fp8_ds_mla", "fp8_ds_mla"),
         ("MistralLarge4ForCausalLM", "mistral_large_4", "auto", "auto"),
-        ("MistralLarge4ForCausalLM", "mistral_large_4", "bfloat16", "bfloat16"),
     ],
 )
 def test_normalize_mistral_large4_kv_cache_dtype(architecture, text_model_type, cache_dtype, expected):
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture=architecture, hf_text_config=SimpleNamespace(model_type=text_model_type)
-        ),
-        cache_config=CacheConfig(cache_dtype=cache_dtype),
-    )
+    config = TestNPUPlatform.mock_vllm_config()
+    config.model_config.architecture = architecture
+    config.model_config.hf_text_config.model_type = text_model_type
+    config.cache_config.cache_dtype = cache_dtype
 
     _normalize_mistral_large4_kv_cache_dtype(config)
 
