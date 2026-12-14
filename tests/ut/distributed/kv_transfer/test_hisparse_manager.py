@@ -126,6 +126,9 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("pd_default", 2, False),
         ("pd_memfabric", 2, True),
         ("pd_memfabric", 1, False),
+        ("pd_shared_urma", 1, False),
+        ("pd_shared_urma", 2, True),
+        ("pd_shared_fallback", 1, False),
         ("ascendstore", 2, False),
         ("ascendstore_memfabric", 2, False),
     ],
@@ -143,6 +146,9 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.platform import NPUPlatform
 
     use_private_memfabric = connector == "ascendstore_memfabric"
+    if connector in ("pd_shared_urma", "pd_shared_fallback"):
+        child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
+        child["kv_connector_extra_config"]["hisparse_shared_urma"] = True
     if connector == "standalone":
         config.kv_transfer_config.kv_connector = "HiSparseConnector"
     elif connector == "pd_default":
@@ -183,7 +189,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     tp_group = NS(rank_in_group=0)
 
     def allocate_shared(sizes, *, group):
-        assert shared or connector == "pd_memfabric"
+        assert shared or connector in ("pd_memfabric", "pd_shared_fallback")
         assert sizes == [64]
         assert group is (tp_group if shared else None)
         return region
@@ -194,6 +200,20 @@ def test_core_pool_plan_selects_memfabric_allocator(
         assert memfabric is use_private_memfabric
         return backing
 
+    if connector in ("pd_shared_urma", "pd_shared_fallback"):
+        from vllm_ascend.hisparse import urma_group
+
+        owners = []
+        monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
+        monkeypatch.setattr(urma_group, "can_use_urma_prefetch", lambda cfg: True)
+
+        def allocate_singleton(size, *, shared_singleton):
+            assert shared_singleton and tp_size == 1 and size == 64
+            if connector == "pd_shared_fallback":
+                raise RuntimeError("missing SHARED DVA")
+            return NS(tensor=backing[:size], _memfabric_cleanup=object(), _urma_pool=object())
+
+        monkeypatch.setattr(host_pool, "allocate_urma_host", allocate_singleton)
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate_shared)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
@@ -206,16 +226,22 @@ def test_core_pool_plan_selects_memfabric_allocator(
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
     source = pool.allocate(64)
-    if shared or connector == "pd_memfabric":
+    if shared or connector in ("pd_memfabric", "pd_shared_urma", "pd_shared_fallback"):
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
+        if connector in ("pd_shared_urma", "pd_shared_fallback"):
+            assert bool(owners) == (connector == "pd_shared_urma" and not shared)
+            assert manager.is_host_writer
+            if owners:
+                assert pool.registered._hisparse_registration._memfabric_cleanup is None
     else:
         assert pool.shared_region is None
         assert not hasattr(pool.registered._hisparse_registration, "offload_manager")
     assert cache_config.hisparse_shared_host_pool is shared
     assert pool.allocate(64) is source
     assert pool.registered.data_ptr() == backing.data_ptr()
-    assert pool.registered.numel() == 256 and source.numel() == 64
+    expected_bytes = 64 if connector == "pd_shared_urma" and not shared else 256
+    assert pool.registered.numel() == expected_bytes and source.numel() == 64
     source.fill_(7)
     assert backing[:64].eq(7).all() and backing[64:].eq(-1).all()
 

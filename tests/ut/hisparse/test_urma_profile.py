@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """CPU regression tests for profile-time URMA descriptor storage."""
 
+import ctypes
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
-from vllm_ascend.hisparse import backend, urma_group, urma_prefetch
+from vllm_ascend.hisparse import backend, host_pool, urma_group, urma_prefetch
 
 
 class _Producer(nullcontext):
@@ -158,3 +160,97 @@ class TestUrmaProfile(TestCase):
             self.profile(leader)
             allocate.assert_not_called()
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+
+    def _pd(self, role="kv_consumer", enabled=True):
+        child = {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": role,
+            "kv_connector_extra_config": {"transfer_backend": "memfabric", "hisparse_shared_urma": enabled},
+        }
+        self.config.kv_transfer_config = NS(
+            kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [child]}
+        )
+        self.config.parallel_config = NS(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=8,
+            data_parallel_rank=6,
+        )
+
+    def test_dp_shared_bank_is_opt_in_and_singleton_only(self):
+        for role, enabled, tp, expect in [
+            ("kv_consumer", True, 1, True),
+            ("kv_both", True, 1, True),
+            ("kv_producer", True, 1, False),
+            ("kv_consumer", False, 1, False),
+            ("kv_consumer", True, 2, False),
+        ]:
+            self._pd(role, enabled)
+            self.config.parallel_config.tensor_parallel_size = tp
+            leader = _leader()
+            self.profile(leader)
+            self.assertEqual(urma_group.can_use_urma_prefetch(self.config), expect)
+            self.assertEqual(leader.runtime.index_group._ascend_urma_bank is not None, expect)
+        self._pd()
+        self.config.model_config.enforce_eager = True
+        self.assertFalse(urma_group.can_use_urma_prefetch(self.config))
+        self._pd(enabled="false")
+        with self.assertRaises(ValueError):
+            host_pool.use_pd_shared_urma(self.config)
+
+    def _allocate_singleton(self, alias_offset):
+        arena = Mock()
+        arena.initialize.return_value = 0
+        backing = ctypes.create_string_buffer(4 * host_pool.mmap.PAGESIZE)
+        arena.malloc.return_value = ctypes.addressof(backing)
+        arena.get_dva.side_effect = (
+            alias_offset if callable(alias_offset) else lambda addr: addr + alias_offset if alias_offset else 0
+        )
+        sdk = NS(Offload=lambda: arena, OffloadConfig=NS, Scene=NS(SHARED="shared"), Executor=NS(AICPU="aicpu"))
+        with (
+            patch.dict(sys.modules, memfabric_hybrid=NS(offload=sdk)),
+            patch("vllm.v1.hisparse.runtime.check_hisparse_host_memory"),
+            patch("vllm.utils.network_utils.get_open_port", return_value=19200),
+            patch.object(urma_prefetch, "_device_builder"),
+            patch.object(
+                host_pool,
+                "MappedHostTensor",
+                side_effect=lambda t, memfabric_device_ptr: NS(tensor=t, device="npu", device_ptr=memfabric_device_ptr),
+            ),
+            patch.object(
+                host_pool, "torch", NS(int8=torch.int8, frombuffer=torch.frombuffer, npu=NS(current_device=lambda: 6))
+            ),
+            patch.object(host_pool, "_pd_urma_owners", []),
+        ):
+            registration = host_pool._try_pd_shared_urma(656)
+        config = arena.initialize.call_args.args[0]
+        self.assertEqual((config.scene, config.executor), ("shared", "aicpu"))
+        self.assertEqual((config.world_size, config.rank_id, config.device_id), (1, 0, 6))
+        self.assertEqual(config.store_url, "tcp://127.0.0.1:19200")
+        self.assertEqual(config.alloc_size, config.reserve_size)
+        arena.host_get_device_pointer.assert_not_called()
+        return registration, arena, backing
+
+    def test_dp_shared_uses_owner_va_and_distinct_aiv_alias(self):
+        registration, arena, backing = self._allocate_singleton(8192)
+        self.assertIs(registration._urma_pool.arena, arena)
+        self.assertEqual(registration.device_ptr, registration.tensor.data_ptr() + 8192)
+        self.assertGreaterEqual(registration._urma_pool.zero_address, registration.tensor.data_ptr() + 656)
+        registration._memfabric_cleanup.close()
+        arena.free.assert_called_once_with(ctypes.addressof(backing))
+        arena.uninitialize.assert_called_once()
+
+    def test_dp_shared_missing_dva_rolls_back_before_mte(self):
+        registration, arena, backing = self._allocate_singleton(0)
+        self.assertIsNone(registration)
+        arena.free.assert_called_once_with(ctypes.addressof(backing))
+        arena.uninitialize.assert_called_once()
+        arena.sparse_copy.assert_not_called()
+
+    def test_dp_shared_rejects_non_linear_alias(self):
+        registration, arena, backing = self._allocate_singleton(lambda addr: 0x10000)
+        self.assertIsNone(registration)
+        arena.free.assert_called_once_with(ctypes.addressof(backing))
+        arena.uninitialize.assert_called_once()

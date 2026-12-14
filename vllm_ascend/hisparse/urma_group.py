@@ -33,17 +33,34 @@ def is_urma_prefetch_available() -> bool:
     return True
 
 
+def can_use_urma_prefetch(vllm_config) -> bool:
+    """Use the same deployment gate for group construction and bank profiling."""
+    from .host_pool import is_memfabric_pd_deployment, use_pd_shared_urma
+
+    if is_memfabric_pd_deployment(vllm_config.kv_transfer_config):
+        if not use_pd_shared_urma(vllm_config) or vllm_config.model_config.enforce_eager:
+            return False
+        mode = vllm_config.compilation_config.cudagraph_mode
+        if mode is None or not mode.has_full_cudagraphs():
+            return False
+        try:
+            from memfabric_hybrid import offload
+
+            if not (hasattr(offload.Scene, "SHARED") and hasattr(offload.Offload, "get_dva")):
+                return False
+        except Exception:
+            return False
+    return is_urma_prefetch_available()
+
+
 def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
     """Profile only groups that can use rank-local URMA during FULL decode."""
-    from .host_pool import is_memfabric_pd_deployment
-
     mode = vllm_config.compilation_config.cudagraph_mode
     if (
         vllm_config.model_config.enforce_eager
         or mode is None
         or not mode.has_full_cudagraphs()
-        or is_memfabric_pd_deployment(vllm_config.kv_transfer_config)
-        or not is_urma_prefetch_available()
+        or not can_use_urma_prefetch(vllm_config)
     ):
         return
 
