@@ -1,0 +1,10 @@
+pr: 25050
+entries:
+  - category: breaking
+    text: >-
+      Renamed the bundled Sparse Flash MLA Metadata ACLNN operator to avoid CANN
+      symbol collisions. Direct ACLNN callers must include
+      `aclnn_sparse_flash_mla_metadata_vllm.h` and call
+      `aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize` and
+      `aclnnSparseFlashMlaMetadataVllm`; the PyTorch
+      `torch.ops._C_ascend.npu_sparse_flash_mla_metadata` interface remains unchanged.

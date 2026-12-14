@@ -88,7 +88,7 @@ plugins:
 
 # ---- Hooks ----
 hooks:
-  # Sets per-page and per-section titles for the active language.
+  # Sets navigation titles for the active language.
   # See docs/hooks/nav_titles.py for the title mapping.
   - docs/hooks/nav_titles.py
   # Extend the TOC only on MiniMax-M3; other pages keep the site-wide depth.
@@ -172,31 +172,34 @@ extra:
   # release and its complete compatible stack have been published and verified;
   # do not update it for main development. Git and container tags include the
   # leading "v" and are used across tutorials.
-  vllm_version: v0.32.0
-  vllm_ascend_version: v0.32.0rc1
+  vllm_version: v0.34.0
+  vllm_ascend_version: v0.34.0rc1
   # Stable documentation target used by the developer-preview banner.
   stable_vllm_ascend_version: v0.30.0
   # PyPI versions omit the leading "v" and are used by installation commands/tests.
-  release_vllm_ascend_version: 0.32.0rc1
-  release_vllm_version: 0.32.0
+  release_vllm_ascend_version: 0.34.0rc1
+  release_vllm_version: 0.34.0
   # The supported Python range and the Python version inside release images differ.
   release_python_version: ">= 3.10, < 3.13"
   release_image_python_version: "3.12"
   release_hdk_version_a2_a3_300i_200i: "26.2.RC1"
   release_hdk_version_a5: "25.6.RC3.1"
-  release_cann_version: "9.2.1"
+  release_cann_version: "9.3.0_20261128161700"
   release_pytorch_version: "2.10.0"
   release_torch_npu_version: "2.10.0.post7"
-  release_nnal_version: "9.2.1"
+  release_nnal_version: "9.3.0"
   release_triton_ascend_version: "3.6.0.post2"
-  release_fla_npu_version: "26.9.1"
+  release_fla_npu_version: "26.11.0.dev20261126"
+  release_mooncake_version: "0.3.14.post1"
+  release_memfabric_hybrid_version: "1.3.1"
+  release_memcache_hybrid_version: "1.3.1"
   # ================== Current main development stack ==========================
   # The compatibility policy and CPU-only build instructions use these values.
   # docs/hooks/macros_main.py reads framework versions from requirements.txt.
   # Update this group when the verified main build image changes.
-  cann_image_tag: 9.2.1-910b-ubuntu22.04-py3.12
+  cann_image_tag: 9.3.0_20261128161700-910b-ubuntu22.04-py3.12
   main_python_version: ">= 3.10, < 3.13"
-  main_cann_version: "9.2.1"
+  main_cann_version: "9.3.0_20261128161700"
   social:
     - icon: fontawesome/brands/github
       link: https://github.com/vllm-project/vllm-ascend
@@ -204,8 +207,8 @@ extra:
 
 # ---- Navigation ----
 # File paths are listed without labels; titles come from each page's H1
-# (or the bilingual mapping in docs/hooks/nav_titles.py). Section titles
-# are translated by the same hook based on the section's first child.
+# (or the bilingual mapping in docs/hooks/nav_titles.py). The same hook
+# translates section and link labels from this configuration.
 nav:
   - index.md
   - Getting Started:
@@ -236,6 +239,7 @@ nav:
         - tutorials/models/Qwen3.8-2.4T-A95B.md
         - tutorials/models/Qwen3.8-27B.md
         - tutorials/models/Qwen3.8-Flash-Next.md
+        - tutorials/models/Qwen4-35B-A3B.md
         - tutorials/models/DeepSeek-V3.1.md
         - tutorials/models/DeepSeek-V3.2.md
         - tutorials/models/DeepSeek-V4-Flash.md
@@ -321,7 +325,7 @@ nav:
         - user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md
         - user_guide/feature_guide/kvpp.md
         - user_guide/feature_guide/kv_cache_cpu_offload.md
-        - user_guide/feature_guide/encoder_cache_cpu_offload.md
+        - user_guide/feature_guide/encoder_cache_offload.md
         - user_guide/feature_guide/preempt_offload_connector.md
         - user_guide/feature_guide/qwen_shared_ple.md
         - user_guide/feature_guide/large_scale_ep.md
@@ -331,7 +335,7 @@ nav:
         - user_guide/feature_guide/context_parallel.md
         - user_guide/feature_guide/sequence_parallelism.md
         - user_guide/feature_guide/batch_invariance.md
-        - user_guide/feature_guide/lmcache_ascend_deployment.md
+        - user_guide/feature_guide/lmcache_deployment.md
         - user_guide/feature_guide/pipeline_parallel.md
         - user_guide/feature_guide/flash_attention.md
         - user_guide/feature_guide/short_request_first.md
@@ -343,17 +347,24 @@ nav:
     - developer_guide/index.md
     - Contribution:
         - developer_guide/contribution/index.md
+        - developer_guide/contribution/setup.md
+        - developer_guide/contribution/code_style.md
+        - developer_guide/contribution/pull_requests.md
         - developer_guide/contribution/testing.md
-        - developer_guide/contribution/doc_writing.md
-        - developer_guide/contribution/multi_node_test.md
-        - developer_guide/contribution/nightly_ci_test.md
+        - developer_guide/contribution/ci.md
         - developer_guide/contribution/e2e_ci_test.md
-        - developer_guide/contribution/dependency_version_management.md
+        - developer_guide/contribution/nightly_ci_test.md
+        - developer_guide/contribution/multi_node_test.md
+        - developer_guide/contribution/ci_profiling.md
+        - developer_guide/contribution/operator_quality_bar.md
         - developer_guide/contribution/triton_operators.md
         - developer_guide/contribution/contributing_tilelang_operators.md
+        - developer_guide/contribution/doc_writing.md
+        - developer_guide/contribution/dependency_version_management.md
     - Design Documents:
         - developer_guide/Design_Documents/index.md
         - developer_guide/Design_Documents/triton_jit_warmup.md
+        - developer_guide/Design_Documents/tilelang_jit_warmup.md
         - developer_guide/Design_Documents/persistent_csrc_build_cache.md
         - developer_guide/Design_Documents/patch.md
         - developer_guide/Design_Documents/cpu_binding.md
@@ -380,6 +391,7 @@ nav:
         - developer_guide/performance_and_debug/index.md
         - developer_guide/performance_and_debug/performance_benchmark.md
         - developer_guide/performance_and_debug/optimization_and_tuning.md
+        - developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md
         - developer_guide/performance_and_debug/service_profiling_guide.md
         - developer_guide/performance_and_debug/msprobe_guide.md
   - Community:
@@ -393,6 +405,7 @@ nav:
     - User Stories:
         - community/user_stories/index.md
         - community/user_stories/llamafactory.md
+    - Blog: https://vllm-ascend.github.io/blog/
 
 # ---- Watch ----
 watch:

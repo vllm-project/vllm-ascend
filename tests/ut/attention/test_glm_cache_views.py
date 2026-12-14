@@ -424,6 +424,97 @@ def test_glm_with_full_attention_draft_uses_unified_pool(head_size_v, kernel_blo
 
 
 @pytest.mark.parametrize(
+    "backend_kind,logical_head_size,expected_head_size",
+    [
+        ("fa_v1", 128, 128),
+        ("fa_v1", 192, 256),
+        ("fa3", 128, 128),
+    ],
+)
+def test_glm_with_flash_attention_draft_uses_unified_pool(
+    monkeypatch,
+    backend_kind,
+    logical_head_size,
+    expected_head_size,
+):
+    import sys
+
+    if backend_kind == "fa_v1":
+        from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend as DraftBackend
+    else:
+        monkeypatch.setitem(
+            sys.modules,
+            "flash_attn_npu_3",
+            SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None),
+        )
+        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend as DraftBackend
+
+    runtime = _make_glm_runtime()
+    main = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        num_query_heads=16,
+        dtype=torch.bfloat16,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+    )
+    indexer = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.int8,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
+    )
+    draft = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=2,
+        head_size=logical_head_size,
+        dtype=torch.bfloat16,
+        is_draft=True,
+    )
+    if hasattr(DraftBackend, "customize_spec"):
+        draft = DraftBackend.customize_spec(draft)
+    specs = {
+        "model.layers.0.self_attn.attn": main,
+        "model.layers.0.self_attn.indexer.k_cache": indexer,
+        "draft.layers.0.self_attn.attn": draft,
+    }
+    config = _build_glm_plan(runtime, specs, num_blocks=3)
+    raw, caches = _allocate_unified(
+        config,
+        runtime,
+        extra_layers={
+            "draft.layers.0.self_attn.attn": SimpleNamespace(get_attn_backend=lambda: DraftBackend, num_heads=1)
+        },
+        kernel_block_sizes=[128, 128, 128],
+    )
+
+    assert {part.untyped_storage().data_ptr() for components in caches.values() for part in components} == {
+        raw.untyped_storage().data_ptr()
+    }
+    draft_k, draft_v = caches["draft.layers.0.self_attn.attn"]
+    assert draft_k.shape == (3, 128, 2, expected_head_size)
+    assert draft_v.shape == (3, 128, 2, expected_head_size)
+    assert draft_k.is_contiguous() and draft_v.is_contiguous()
+    assert draft_v.data_ptr() == draft_k.data_ptr() + draft_k.nbytes
+
+    snapshot = raw.clone()
+    for name, parts in caches.items():
+        for part in parts:
+            part.view(torch.uint8).fill_(77)
+            for other_name, other_parts in caches.items():
+                for other_part in other_parts:
+                    if other_part.data_ptr() != part.data_ptr():
+                        assert bool((other_part.view(torch.uint8) == 33).all()), (
+                            f"Write into {name} bled into {other_name}"
+                        )
+            raw.copy_(snapshot)
+
+
+@pytest.mark.parametrize(
     "scenario",
     [
         "kimi_linear",
@@ -551,6 +642,7 @@ def _register_mooncake_worker(config, caches, monkeypatch, kvpp_size=1):
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=kvpp_size))
     worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.dcp_size = 1
     worker.kv_cache_config = config
     worker.engine_id, worker.te_rpc_port = "test", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 4, "127.0.0.1", 5000
@@ -596,7 +688,7 @@ def test_mooncake_exports_per_component_addresses_for_glm(connector, monkeypatch
 @pytest.mark.parametrize("li_c4", [False, True], ids=["li_c8", "li_c4"])
 @pytest.mark.parametrize("decode_blocks", [1, 3], ids=["single_block_decode", "multi_block_decode"])
 def test_mooncake_asymmetric_kvpp_prefill_to_unified_decode(monkeypatch, li_c4, decode_blocks):
-    from tests.ut.kv_offload.mooncake_v2.helpers import make_pp_metadata
+    from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 
@@ -673,9 +765,10 @@ def test_ascend_attention_runtime_shapes_rejects_subclasses_and_hnd(monkeypatch)
     spec = FullAttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
     with pytest.raises(NotImplementedError, match="does not implement unified runtime shapes"):
         _DerivedAttentionBackend.get_runtime_shapes(spec, 3, None)
-    monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", "LBHNC")
-    with pytest.raises(ValueError, match="HND layout"):
-        AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
+    for layout in ("LBHNC", "HND", "BLHNC"):
+        monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", layout)
+        with pytest.raises(ValueError, match="HND layout"):
+            AscendAttentionBackend.get_runtime_shapes(spec, 3, None)
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():

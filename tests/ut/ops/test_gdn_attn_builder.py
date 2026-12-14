@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
@@ -51,6 +51,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets as runtime_prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -545,7 +546,7 @@ def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("full_graph", [False, True])
-def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
+def test_zero_draft_static_decode_keeps_previous_accepted_state(builder_cls, full_graph):
     config = _make_vllm_config(
         num_speculative_tokens=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE,
@@ -555,9 +556,12 @@ def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
     common = create_common_attn_metadata(BatchSpec([24, 48], [1, 1]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4) + 100
     metadata = builder.build(0, common, torch.tensor([3, 2], dtype=torch.int32), torch.zeros(2, dtype=torch.int32))
-    assert metadata.num_spec_decodes == 0
-    assert metadata.spec_decode_metadata is None
-    assert metadata.non_spec_decode_metadata is not None
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_decodes == 0
+    assert metadata.spec_decode_metadata is not None
+    assert metadata.num_accepted_tokens.tolist() == [3, 2]
+    assert metadata.spec_state_indices_tensor[0, 2] == 102
+    assert metadata.spec_state_indices_tensor[1, 1] == 105
 
 
 def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
@@ -686,6 +690,7 @@ def _make_vllm_config(
         ),
         speculative_config=speculative_config,
         num_speculative_tokens=num_speculative_tokens,
+        num_spec_tokens_for_verification=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(
@@ -1343,11 +1348,19 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
     config = _make_vllm_config(mamba_cache_mode="align")
     config.cache_config.hash_block_size = 16
     config.cache_config.cache_hit_alignment_tokens = 128
+    checkpoint_alignment: dict[str, object]
+    if vllm_version_is("0.34.0"):
+        checkpoint_alignment = {"get_kv_cache_checkpoint_alignment": lambda _: 16}
+    else:
+        checkpoint_alignment = {
+            "get_cache_checkpoint_alignment": lambda: 16,
+            "requires_grid_checkpoint_alignment": False,
+        }
     config.compilation_config.static_forward_context = {
         name: Mock(
             spec=AscendGatedDeltaNetAttention,
             _ascend_internal_checkpoint_enabled=True,
-            get_kv_cache_checkpoint_alignment=lambda _: 16,
+            **checkpoint_alignment,
         )
         for name in ("g0", "g1")
     }
@@ -1364,6 +1377,8 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
+        if not vllm_version_is("0.34.0"):
+            common.mamba_prefill_checkpoints = {0: (128, page)}
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())
@@ -1625,6 +1640,57 @@ def test_static_trimmed_drafts_preserve_accepted_state(
     )
 
 
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
+@pytest.mark.parametrize("query_lens", [[4, 4], [4, 2], [1, 1]])
+def test_short_spec_query_preserves_previous_accepted_state_with_native_2d(graph_mode, query_lens):
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3,
+        cudagraph_mode=graph_mode,
+    )
+    common = create_common_attn_metadata(BatchSpec([64, 64], query_lens), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(16, dtype=torch.int32).reshape(2, 8) + 10
+    accepted = torch.tensor([1, 3], dtype=torch.int32)
+
+    metadata = builder.build(
+        0,
+        common,
+        num_accepted_tokens=accepted,
+        num_decode_draft_tokens_cpu=torch.tensor(query_lens, dtype=torch.int32) - 1,
+    )
+
+    spec = metadata.spec_decode_metadata
+    assert spec.use_native_2d_state_indices is True
+    assert spec.use_upstream_recurrent is False
+    assert metadata.spec_state_indices_tensor.shape == (2, 4)
+    assert metadata.spec_state_indices_tensor[1, accepted[1] - 1] == 20
+    assert spec.actual_seq_lengths.tolist() == [0, *query_lens]
+
+
+def test_native_spec_graph_capture_and_cached_replay_keep_index_abi():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        num_speculative_blocks=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    for step, lengths in enumerate(([4, 4], [4, 2], [4, 2], [1, 1])):
+        common = create_common_attn_metadata(BatchSpec([64, 64], lengths), 16, torch.device("cpu"))
+        common.block_table_tensor = torch.arange(16, dtype=torch.int32).reshape(2, 8) + step * 20
+        common.is_prefilling.zero_()
+        metadata = builder.build(
+            0, common, torch.tensor([1, 3], dtype=torch.int32), torch.tensor(lengths, dtype=torch.int32) - 1
+        )
+        spec = metadata.spec_decode_metadata
+        assert spec.use_native_2d_state_indices is True
+        assert spec.use_upstream_recurrent is False
+        assert metadata.spec_state_indices_tensor[1, 2] == 10 + step * 20
+        assert metadata.num_accepted_tokens.tolist() == [1, 3]
+
+
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize(
     "draft_count,host_lens,device_queries,expected_queries,expected_lens",
@@ -1749,6 +1815,13 @@ def test_varlen_graph_capability_requires_adaptive_recurrent_path(builder_cls, a
     assert builder_cls.get_varlen_cudagraph_max_query_len(config, None) == (4 if adaptive else None)
 
 
+def test_gdn_verification_width_on_prefill_only_node():
+    config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
+    config.num_spec_tokens_for_verification = 0
+    width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
+    assert width == (4 if vllm_version_is("0.34.0") else 1)
+
+
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder = AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder)
     builder._spec_conv_indices = torch.empty(3, dtype=torch.int32)
@@ -1765,7 +1838,7 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("query_len", [1, 4])
-def test_static_capture_keeps_native_recurrent_route(builder_cls, query_len):
+def test_static_capture_keeps_runtime_recurrent_route(builder_cls, query_len):
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1774,15 +1847,19 @@ def test_static_capture_keeps_native_recurrent_route(builder_cls, query_len):
         builder_cls=builder_cls,
     )
     common = create_common_attn_metadata(BatchSpec([64, 64], [query_len, query_len]), 16, torch.device("cpu"))
-    metadata = builder.build_for_cudagraph_capture(common)
-    if query_len == 1:
-        assert metadata.num_spec_decodes == 0
-        assert metadata.num_decodes == 2
-        assert metadata.spec_decode_metadata is None
-    else:
+    captured = builder.build_for_cudagraph_capture(common)
+    runtime = builder.build(
+        0,
+        common,
+        torch.tensor([1, 3], dtype=torch.int32),
+        torch.full((2,), query_len - 1, dtype=torch.int32),
+        num_actual_reqs=2,
+    )
+    for metadata in (captured, runtime):
         assert metadata.num_spec_decodes == 2
         assert metadata.num_decodes == 0
-        assert not metadata.spec_decode_metadata.use_upstream_recurrent
+        assert metadata.spec_decode_metadata.use_upstream_recurrent is False
+        assert metadata.spec_decode_metadata.use_native_2d_state_indices is True
 
 
 def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
@@ -2712,11 +2789,16 @@ def test_host_conv_indices_are_shared_and_refreshed(monkeypatch):
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("num_speculative_tokens", [7, 8, 9])
-def test_long_fixed_drafts_use_strided_recurrent_route(monkeypatch, builder_cls, device_type, num_speculative_tokens):
-    monkeypatch.setattr(
-        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+@pytest.mark.parametrize("fallback_min_query_len", [None, 9])
+def test_long_fixed_drafts_use_strided_recurrent_route(
+    monkeypatch, builder_cls, device_type, num_speculative_tokens, fallback_min_query_len
+):
+    profile = replace(
+        get_hardware_profile(device_type),
+        gdn_fixed_spec_recurrent_fallback_min_query_len=fallback_min_query_len,
     )
-    expected_fused = False
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: profile)
+    expected_fallback = fallback_min_query_len is not None and num_speculative_tokens + 1 >= fallback_min_query_len
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -2734,9 +2816,10 @@ def test_long_fixed_drafts_use_strided_recurrent_route(monkeypatch, builder_cls,
     metadata = builder.build_for_cudagraph_capture(common)
     assert metadata.num_spec_decodes == 2
     torch.testing.assert_close(metadata.spec_state_indices_tensor, state_slots[:, :query_len])
-    assert metadata.spec_decode_metadata.use_upstream_recurrent is expected_fused
+    assert metadata.spec_decode_metadata.use_upstream_recurrent is expected_fallback
+    assert metadata.spec_decode_metadata.use_native_2d_state_indices is not expected_fallback
     assert not metadata.spec_decode_metadata.use_upstream_conv
-    assert (metadata.spec_decode_metadata.actual_seq_lengths is None) is expected_fused
+    assert (metadata.spec_decode_metadata.actual_seq_lengths is None) is expected_fallback
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -2764,6 +2847,7 @@ def test_adaptive_recurrent_route_is_hardware_independent(monkeypatch, builder_c
     )
     spec = metadata.spec_decode_metadata
     assert spec.use_upstream_recurrent and spec.use_upstream_conv
+    assert not spec.use_native_2d_state_indices
     assert spec.actual_seq_lengths is None
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 9]
     torch.testing.assert_close(metadata.spec_state_indices_tensor, common.block_table_tensor[:, :9])
@@ -2789,6 +2873,7 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
     spec = builder.build_for_cudagraph_capture(common).spec_decode_metadata
     assert not spec.use_upstream_recurrent
     assert not spec.use_upstream_conv
+    assert not spec.use_native_2d_state_indices
 
 
 def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
@@ -2929,3 +3014,10 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.num_prefills == len(expected_rows)
     assert metadata.prefill_state_indices.numel() == len(expected_rows)
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
+
+
+def test_spec_padding_keeps_existing_token_limit() -> None:
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder)
+    builder.decode_cudagraph_max_bs = 4
+    assert builder._can_pad_spec_decode(4, 4)
+    assert not builder._can_pad_spec_decode(4, 16)
