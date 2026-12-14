@@ -376,18 +376,11 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             dtype=torch.int64, device="cpu"
         )
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-        # seq_lens_cpu can be None in async spec-decode mode; try the CPU
-        # mirrors first and only pay the device copy as a last resort. In
-        # non-async mode the mirror matches the device seq_lens exactly
-        # (same source values), and the copy is a few hundred int64s on
-        # sharded prefill batches only.
-        if common_attn_metadata._seq_lens_cpu is not None:
-            seq_lens_source = common_attn_metadata._seq_lens_cpu
-        elif common_attn_metadata.seq_lens_cpu is not None:
-            seq_lens_source = common_attn_metadata.seq_lens_cpu
-        else:
-            seq_lens_source = common_attn_metadata.seq_lens.cpu()
-        seq_lens_cpu = seq_lens_source[:num_reqs].to(dtype=torch.int64, device="cpu")
+        # The CPU mirrors can be the upper bound of the scheduler when the model runner
+        # skips the per-step length copy (see NPUModelRunner._can_skip_spec_cpu_length_sync),
+        # and a sliced request reports its visible length from these values. This path only
+        # runs for large sharded prefills, so read the exact device lengths once.
+        seq_lens_cpu = common_attn_metadata.seq_lens[:num_reqs].to(dtype=torch.int64, device="cpu")
         sizes = balanced_indexer_row_shard(
             seq_lens_cpu,
             query_lens_cpu,

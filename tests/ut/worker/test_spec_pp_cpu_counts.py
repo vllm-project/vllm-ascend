@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend import envs
 from vllm_ascend.utils import get_mamba_cache_mode
 
 
@@ -46,6 +47,12 @@ def runner_cls(mamba_state_cls):
     )
     # Execute the real production methods with a CPU parent instead of importing NPU workers.
     init.body = [assignment]
+    device_length_backends = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(getattr(target, "id", None) == "GLM5_NEXT_DEVICE_LENGTH_BACKENDS" for target in node.targets)
+    )
     cls.body = [
         node
         for node in cls.body
@@ -54,6 +61,7 @@ def runner_cls(mamba_state_cls):
             "__init__",
             "_can_skip_spec_cpu_length_sync",
             "initialize_spec_cpu_length_sync",
+            "_glm5_next_mtp_reads_lengths_on_device",
             "postprocess_sampled",
             "postprocess_num_computed_tokens",
             "_update_seq_lens_cpu",
@@ -92,6 +100,7 @@ def runner_cls(mamba_state_cls):
 
     namespace = {
         "Parent": Parent,
+        "envs": envs,
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
         "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
@@ -101,7 +110,9 @@ def runner_cls(mamba_state_cls):
     predicate = next(
         node for node in utils.body if isinstance(node, ast.FunctionDef) and node.name == "is_deepseek_v41"
     )
-    module = ast.fix_missing_locations(ast.Module(body=[predicate, copy_ctx, cls], type_ignores=[]))
+    module = ast.fix_missing_locations(
+        ast.Module(body=[predicate, device_length_backends, copy_ctx, cls], type_ignores=[])
+    )
     exec(compile(module, str(source), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["NPUModelRunner"]
 

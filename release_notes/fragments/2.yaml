@@ -1,0 +1,7 @@
+# Placeholder PR number: rename this file to <PR number>.yaml and set "pr" before opening the PR.
+pr: 2
+entries:
+  - category: performance
+    text: GLM-5.3-Flash with MTP speculative decoding no longer copies the sequence lengths of the batch from the device to the host after every decode step, so the host thread does not wait for that copy. It applies when every target attention layer uses SFA, the KPool indexer or GDN and the deployment uses no pipeline or context parallelism, sparse KV offload, xlite graph mode or adaptive verification; in all other cases the copy stays. No setting is needed.
+    model: glm-5.3-flash
+    hardware: [A3]

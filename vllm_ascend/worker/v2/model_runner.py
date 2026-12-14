@@ -167,6 +167,12 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
+# Attention backends whose metadata builders read the sequence lengths on the device.
+GLM5_NEXT_DEVICE_LENGTH_BACKENDS = frozenset(
+    {"ASCEND_SFA", "ASCEND_INDEXER_KPOOL", "ASCEND_INDEXER_KPOOL_TAIL", "GDN_ATTN"}
+)
+
+
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
@@ -1516,6 +1522,46 @@ class NPUModelRunner(GPUModelRunner):
             for backend in draft_backends
         )
 
+    def _glm5_next_mtp_reads_lengths_on_device(self) -> bool:
+        """Whether GLM-5.3-Flash with its MTP draft reads the lengths on the device.
+
+        SFA (with or without HiSparse), the KPool indexer and GDN build their metadata from
+        the device sequence lengths; the host mirror is only an upper bound for them. Paths
+        that still need the rejection-corrected host snapshot keep the copy.
+        """
+        spec = self.speculative_config
+        if (
+            spec is None
+            or self.speculator is None
+            or spec.method != "mtp"
+            or getattr(spec, "draft_model_config", None) is None
+            or "Glm5NextMTPModel" not in (spec.draft_model_config.architectures or ())
+            or self.model_config.hf_text_config.model_type != "glm5_next_text"
+            or getattr(spec, "enable_adaptive_verification", False)
+            or self.ascend_config.sparse_kv_offload_config.enabled
+            or self.ascend_config.xlite_graph_config.enabled
+        ):
+            return False
+        parallel_config = self.parallel_config
+        if (
+            parallel_config.pipeline_parallel_size != 1
+            or parallel_config.prefill_context_parallel_size != 1
+            or parallel_config.decode_context_parallel_size != 1
+        ):
+            return False
+        draft_layer_names = getattr(self.speculator, "draft_attn_layer_names", None)
+        if not draft_layer_names or not self.attn_groups:
+            return False
+        target_backends = [
+            group.backend
+            for groups in self.attn_groups
+            for group in groups
+            if any(name not in draft_layer_names for name in group.layer_names)
+        ]
+        return bool(target_backends) and all(
+            backend.get_name() in GLM5_NEXT_DEVICE_LENGTH_BACKENDS for backend in target_backends
+        )
+
     def _can_skip_spec_cpu_length_sync(self) -> bool:
         """Allow device lengths for supported speculative-decoding paths."""
         if self.sync_spec_pp_cpu_counts:
@@ -1526,6 +1572,9 @@ class NPUModelRunner(GPUModelRunner):
 
         model_can_skip = getattr(getattr(self, "model_state", None), "can_skip_spec_cpu_length_sync", None)
         if callable(model_can_skip) and model_can_skip() is True:
+            return True
+
+        if self._glm5_next_mtp_reads_lengths_on_device():
             return True
 
         spec = self.speculative_config
