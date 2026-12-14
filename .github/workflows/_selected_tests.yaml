@@ -155,6 +155,19 @@ jobs:
       - name: Install vllm-project/vllm from source
         working-directory: ./vllm-empty
         run: |
+          # The container-level UV_EXTRA_INDEX_URL also carries the PyTorch index
+          # (https://download.pytorch.org/whl/cpu/), and uv looks every package up
+          # there, one HTTPS request per package; most of them are not on that index
+          # and end in a 403. That path drops packets for this pool, so the install
+          # stalls or fails (e.g.
+          # https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+          # The mirror is the same PEP 503 index (same packages, same wheel sha256),
+          # so the lookups stay identical and the wheels stay the same, they just no
+          # longer leave the country. Only the 310P branch takes it; every other pool
+          # keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
@@ -299,6 +312,15 @@ jobs:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: the container-level
+          # UV_EXTRA_INDEX_URL carries the PyTorch index, and uv looks every package
+          # up there (226 lookups for requirements-dev.txt, 129 for the editable
+          # install below) even though almost none of them are on it. Pointing that
+          # index at the domestic mirror keeps the same wheels and the same resolved
+          # set, and takes the lookups off the cross-border path.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
