@@ -322,7 +322,7 @@ Before starting:
 **Common settings:**
 
 - All three examples enable Model Runner V2, async scheduling, expert parallelism, prefix caching, decode graph capture (`FULL_DECODE_ONLY`), and three-token MTP. MTP explicitly sets `enforce_eager=false` to allow graph execution; `true` forces eager execution for MTP.
-- `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Use a checkpoint with supported n-gram layers and sufficient host memory.
+- `cpu_offload=true` places Engram embedding tables in host memory; `dp_shared_memory=false` disables sharing for DP1. Setting `dp_shared_memory=true` requires `data_parallel_size > 1` or `prefill_context_parallel_size > 1`. Within these valid DP/PCP topologies, ranks without a node-local DP sharing group use private host tables. Use a checkpoint with supported n-gram layers and sufficient host memory.
 - CPU binding, FlashComm1, shared expert DP, and shared expert overlap are enabled. Shared expert DP requires expert parallelism and TP > 1. `enable_fused_mc2=0` disables fused MC2; norm/quantization fusion is disabled.
 - `--mamba-cache-mode align` aligns GDN and PLE state checkpoints for prefix caching. Tool calling and reasoning parsing are covered in [Section 6](#6-functional-verification).
 - Multimodal requests require a vision encoder; add `--language-model-only` for text-only serving.
