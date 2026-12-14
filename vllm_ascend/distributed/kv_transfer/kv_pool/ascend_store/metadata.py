@@ -94,6 +94,14 @@ class StoreLookupResult:
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
 
 
+class StateCopy(NamedTuple):
+    """Copy one loaded recurrent page before forward overwrites the state."""
+
+    group_id: int
+    source: int
+    destination: int
+
+
 class BoundaryPut(NamedTuple):
     """Core-owned state snapshot or attention proof for an exact prefix key."""
 
@@ -130,6 +138,7 @@ class LoadSpec:
     layerwise_previous_step: bool = False
     # Append protocol extensions to preserve legacy positional construction.
     tail_key_boundaries: tuple[TailKeyBoundary, ...] = ()
+    state_copies: tuple[StateCopy, ...] = ()
 
     @property
     def pool_hit_tokens(self) -> int:
@@ -444,6 +453,8 @@ class AscendConnectorMetadata(KVConnectorMetadata):
 class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     completed_events: dict[int, int] = field(default_factory=dict)
     """key: event_id, value: completed worker count"""
+    # First reserved page -> ranks which copied every recurrent layer.
+    restored_states: dict[int, int] = field(default_factory=dict)
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, AscendStoreKVConnectorWorkerMetadata), (
@@ -456,4 +467,7 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
                 merged[event_id] = other.completed_events[event_id]
             else:
                 merged[event_id] = merged[event_id] + other.completed_events[event_id]
-        return AscendStoreKVConnectorWorkerMetadata(merged)
+        restored = self.restored_states.copy()
+        for page, ranks in other.restored_states.items():
+            restored[page] = restored.get(page, 0) + ranks
+        return AscendStoreKVConnectorWorkerMetadata(merged, restored)

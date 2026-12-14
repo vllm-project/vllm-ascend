@@ -52,7 +52,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
-    ExternalCachedBlockPool,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
@@ -80,7 +79,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
     ReqMeta,
     StoreLookupResult,
-    TailKeyBoundary,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metrics import (
     AscendStoreKVConnectorStats,
@@ -138,6 +136,8 @@ class BaseKVPoolWorker(ABC):
             if self.use_kvpp:
                 raise ValueError("Shared pool KVPP buffer ownership is not implemented")
         self.kv_cache_config = kv_cache_config
+        self._copied_state_layers: dict[int, set[str]] = {}
+        self._restored_states: dict[int, int] = {}
         hf_text_config = getattr(model_config, "hf_text_config", None)
         hf_config = getattr(model_config, "hf_config", hf_text_config)
         self.hf_config = hf_text_config or hf_config
@@ -1024,7 +1024,40 @@ class BaseKVPoolWorker(ABC):
         )
         self._previous_save_batch = None
 
+    def _copy_loaded_state(self, request: ReqMeta, group_id: int, layers: list[str] | None = None) -> None:
+        """Preserve convolution and recurrent state on the forward stream before the next token."""
+        load = request.load_spec
+        if load is None or not load.can_load or not load.state_copies:
+            return
+        assert self.kv_cache_config is not None
+        if layers is None:
+            layers = self.kv_cache_config.kv_cache_groups[group_id].layer_names
+        for snapshot in load.state_copies:
+            if snapshot.group_id != group_id:
+                continue
+            for name in layers:
+                caches = self._as_cache_tuple(self.kv_caches[name])
+                for cache in caches:
+                    cache[snapshot.destination].copy_(cache[snapshot.source])
+                if caches:
+                    self._copied_state_layers.setdefault(snapshot.destination, set()).add(name)
+
+    def _finish_state_copies(self, meta: AscendConnectorMetadata) -> None:
+        for req in meta.requests:
+            load = req.load_spec
+            if load is None or not load.state_copies:
+                continue
+            assert self.kv_cache_config is not None
+            complete = True
+            for snapshot in load.state_copies:
+                names = self.kv_cache_config.kv_cache_groups[snapshot.group_id].layer_names
+                copied = self._copied_state_layers.pop(snapshot.destination, set())
+                if not copied or copied != set(names):
+                    complete = False
+            self._restored_states[load.state_copies[0].destination] = int(complete)
+
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        self._finish_state_copies(meta)
         if self.kv_send_thread is not None:
             send_thread = self.kv_send_thread
             for req_id in meta.preempted_req_ids:
@@ -1276,29 +1309,6 @@ class BaseKVPoolWorker(ABC):
                 yield index
             offset = end
 
-    def _tail_key_boundaries(
-        self,
-        coordinator: AscendStoreCoordinator,
-        hashes: Sequence[BlockHash],
-        hit: int,
-        pool: ExternalCachedBlockPool,
-    ) -> tuple[TailKeyBoundary, ...]:
-        """Find the stored key for each group's last recoverable physical page."""
-        boundaries = []
-        hit_index = hit // self.hash_block_size - 1
-        for group in coordinator.cacheable_group_ids:
-            page = coordinator.group_effective_block_sizes[group]
-            # A later key in this page can contain all Attention bytes
-            # needed at hit. Mamba managers require an exact state key.
-            page_end = min(((hit - 1) // page + 1) * page // self.hash_block_size, len(hashes))
-            for index in range(hit_index, page_end):
-                if pool.contains(group, hashes[index]):
-                    boundaries.append(TailKeyBoundary(group, (index + 1) * self.hash_block_size))
-                    break
-            else:
-                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
-        return tuple(boundaries)
-
     def _lookup_with_coordinator(
         self,
         token_len: int,
@@ -1331,22 +1341,9 @@ class BaseKVPoolWorker(ABC):
             if not keys:
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
-            pool = ExternalCachedBlockPool(
-                self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
+            return coordinator.resolve_partial_hit(
+                hashes, token_len, present, hbm_hit_tokens=hbm_hit_tokens, apply_eagle=self.kv_role != "kv_producer"
             )
-            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
-            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
-            # the process-wide roles and this worker sees the AscendStore child role.
-            hit = coordinator.find_partial_hit_tokens(
-                hashes,
-                token_len,
-                pool,
-                hbm_hit_tokens=hbm_hit_tokens,
-                apply_eagle=self.kv_role != "kv_producer",
-            )
-            if hit <= hbm_hit_tokens:
-                return StoreLookupResult(hit)
-            return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
 
         def query_group_hits(
             group_id: int,
@@ -1560,10 +1557,14 @@ class BaseKVPoolWorker(ABC):
             events = self.shared_pool.completed_events
             self.shared_pool.completed_events = {}
             return AscendStoreKVConnectorWorkerMetadata(events) if events else None
-        if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
-        return None
+        thread = self.kv_send_thread
+        events = thread.get_completed_events() if isinstance(thread, KVCacheStoreSendingThread) else {}
+        return self._drain_worker_meta(events or {})
+
+    def _drain_worker_meta(self, events: dict[int, int]) -> AscendStoreKVConnectorWorkerMetadata | None:
+        restored = getattr(self, "_restored_states", {})
+        self._restored_states = {}
+        return AscendStoreKVConnectorWorkerMetadata(events, restored) if events or restored else None
 
 
 class KVPoolWorker(BaseKVPoolWorker):
@@ -1817,6 +1818,10 @@ class KVPoolWorker(BaseKVPoolWorker):
                         request.req_id,
                         missing_block_ids,
                     )
+            if load_spec.state_copies and ret is not None and len(ret) == len(key_list_c) and not any(ret):
+                for snapshot in load_spec.state_copies:
+                    if snapshot.source in block_id_list_c:
+                        self._copy_loaded_state(request, snapshot.group_id)
             logger.debug(
                 "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,

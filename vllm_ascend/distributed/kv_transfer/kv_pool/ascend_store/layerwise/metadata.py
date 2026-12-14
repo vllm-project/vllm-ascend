@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.distributed.kv_events import BlockStored
+from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
@@ -15,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     PoolKey,
+    get_block_hashes,
 )
 
 if TYPE_CHECKING:
@@ -93,6 +95,27 @@ class LayerPoolKey(PoolKey):
             f"@layer_id:{self.layer_id}"
             f"@{self.chunk_hash}"
         )
+
+
+def load_page_hashes(
+    request: ReqMeta, group_id: int, block_size: int, hash_size: int, hit: int
+) -> tuple[Sequence[BlockHash | str], int]:
+    """Resolve physical pages without increasing the scheduler's logical hit."""
+    hashes = get_block_hashes(request.block_hashes, block_size, hash_size)
+    pages, remainder = divmod(hit, block_size)
+    spec = request.load_spec
+    if not remainder or spec is None or not spec.tail_key_boundaries:
+        return hashes, min(pages, len(hashes))
+    for group, boundary in spec.tail_key_boundaries:
+        if group != group_id:
+            continue
+        if not hit <= boundary <= (pages + 1) * block_size or boundary % hash_size:
+            break
+        if boundary // hash_size > len(request.block_hashes):
+            break
+        tail = request.block_hashes[boundary // hash_size - 1]
+        return [*hashes[:pages], tail], pages + 1
+    raise ValueError(f"Missing or invalid tail key for group {group_id} at {hit}")
 
 
 def get_partial_block_index(

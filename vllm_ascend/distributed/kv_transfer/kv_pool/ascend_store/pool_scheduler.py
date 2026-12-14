@@ -15,7 +15,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import (
     RSWASpec,
@@ -44,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     BoundaryPut,
     LoadSpec,
     ReqMeta,
+    StateCopy,
     StoreLookupResult,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import (
@@ -179,6 +180,7 @@ class BaseKVPoolScheduler(ABC):
         self._async_loading_req_ids: set[str] = set()
 
         self._block_pool: BlockPool | None = None
+        self._restored_states: dict[int, tuple[Request, BlockHash, int, tuple[StateCopy, ...]]] = {}
         self._kv_cache_manager: KVCacheManager | None = None
 
         use_mla = getattr(vllm_config.model_config, "use_mla", False)
@@ -528,7 +530,88 @@ class BaseKVPoolScheduler(ABC):
         if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
             start, end = meta.save_start_token, meta.save_end_token
             meta.token_ids = request.all_token_ids[start : end + self.num_hash_lookahead_tokens]
+        if meta is not None and meta.load_spec is not None and meta.load_spec.tail_key_boundaries:
+            self._reserve_restored_state(request, meta, meta.load_spec)
         return meta
+
+    def _reserve_restored_state(self, request: Request, meta: ReqMeta, load: LoadSpec) -> None:
+        """Reserve detached pages only for a selected, synchronous partial restore."""
+        pool = self._block_pool
+        groups = sorted(self.num_mamba_speculative_blocks_by_group)
+        end = load.kvpool_cached_tokens
+        page = self.cache_transfer_granularity
+        if (
+            not groups
+            or pool is None
+            or not pool.enable_caching
+            or not load.can_load
+            or self.load_async
+            or self.layerwise_offload
+            or self.shared_pool_enabled
+            or self.kv_role != "kv_both"
+            or self.pp_size != 1
+            or self.pcp_size != 1
+            or self.dcp_size != 1
+            or end <= load.vllm_cached_tokens
+            or end % page == 0
+            or end % self.hash_block_size
+            or len(set(self.grouped_block_size)) != 1
+            or end + self.num_hash_lookahead_tokens > request.num_prompt_tokens
+            or end // self.hash_block_size > len(request.block_hashes)
+        ):
+            return
+        # Attention may use a longer key. A recurrent state must match exactly.
+        boundaries = dict(load.tail_key_boundaries)
+        index = end // page
+        sources = []
+        for gid in groups:
+            if boundaries.get(gid) != end or gid >= len(meta.block_ids_by_group):
+                return
+            ids = meta.block_ids_by_group[gid]
+            if index >= len(ids) or ids[index] <= 0:
+                return
+            sources.append(ids[index])
+        digest = request.block_hashes[end // self.hash_block_size - 1]
+        if pool.get_num_free_blocks() < len(groups) or pool.get_cached_block(digest, groups) is not None:
+            return
+        blocks = pool.get_new_blocks(len(groups))
+        load.state_copies = tuple(
+            StateCopy(gid, src, block.block_id) for gid, src, block in zip(groups, sources, blocks, strict=True)
+        )
+        # Reserved blocks are uniquely owned until the aggregated step result.
+        self._restored_states[blocks[0].block_id] = (request, digest, end, load.state_copies)
+
+    def _finish_restored_state(self, page: int, ranks: int, failed: set[str]) -> None:
+        pending = self._restored_states.pop(page, None)
+        if pending is None:
+            return
+        pool = self._block_pool
+        assert pool is not None
+        request, digest, end, copies = pending
+        blocks = [pool.blocks[copy.destination] for copy in copies]
+        try:
+            index = end // self.hash_block_size - 1
+            # A one-token response can finish normally before Core drains
+            # this step's connector output. Its loaded prefix is still valid.
+            if request.status in (
+                RequestStatus.FINISHED_ABORTED,
+                RequestStatus.FINISHED_ERROR,
+                RequestStatus.FINISHED_IGNORED,
+                RequestStatus.PREEMPTED,
+            ):
+                return
+            if (
+                ranks != self.tp_size
+                or request.request_id in failed
+                or index >= len(request.block_hashes)
+                or request.block_hashes[index] != digest
+            ):
+                return
+            for copy, block in zip(copies, blocks, strict=True):
+                if pool.get_cached_block(digest, [copy.group_id]) is None:
+                    pool.cache_partial_block(request, block, end, copy.group_id, self.grouped_block_size[copy.group_id])
+        finally:
+            pool.free_blocks(blocks)
 
     def _process_new_request(
         self,
@@ -904,6 +987,10 @@ class BaseKVPoolScheduler(ABC):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update requests whose external loads have finished."""
+        meta = connector_output.kv_connector_worker_meta
+        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and meta.restored_states:
+            for page, ranks in meta.restored_states.items():
+                self._finish_restored_state(page, ranks, connector_output.failed_recving or set())
         if connector_output.finished_recving:
             self._async_loading_req_ids.difference_update(connector_output.finished_recving)
 

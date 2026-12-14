@@ -28,6 +28,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     infer_cacheable_group_ids,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_bytes,
     get_block_hashes,
@@ -257,6 +258,48 @@ class AscendStoreCoordinator:
         )
         masks = tuple([block is not cached_block_pool.null_block for block in blocks] for blocks in blocks_per_group)
         return masks, hit_length
+
+    def resolve_partial_hit(
+        self,
+        hashes: Sequence[BlockHash],
+        token_len: int,
+        present: set[tuple[int, bytes]],
+        *,
+        hbm_hit_tokens: int,
+        apply_eagle: bool,
+    ) -> StoreLookupResult:
+        """Keep the joint hit and the key actually backing each tail page together."""
+        pool = ExternalCachedBlockPool(
+            self.hash_block_size, present, num_hash_lookahead_tokens=self.num_hash_lookahead_tokens
+        )
+        hit = self.find_partial_hit_tokens(
+            hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens, apply_eagle=apply_eagle
+        )
+        if hit <= hbm_hit_tokens:
+            return StoreLookupResult(hit)
+        return StoreLookupResult(hit, self._tail_key_boundaries(hashes, hit, pool))
+
+    def _tail_key_boundaries(
+        self,
+        hashes: Sequence[BlockHash],
+        hit: int,
+        pool: ExternalCachedBlockPool,
+    ) -> tuple[TailKeyBoundary, ...]:
+        """Find the stored key for each group's last recoverable physical page."""
+        boundaries = []
+        hit_index = hit // self.hash_block_size - 1
+        for group in self.cacheable_group_ids:
+            page = self.group_effective_block_sizes[group]
+            # A later key in this page can contain all Attention bytes
+            # needed at hit. Mamba managers require an exact state key.
+            page_end = min(((hit - 1) // page + 1) * page // self.hash_block_size, len(hashes))
+            for index in range(hit_index, page_end):
+                if pool.contains(group, hashes[index]):
+                    boundaries.append(TailKeyBoundary(group, (index + 1) * self.hash_block_size))
+                    break
+            else:
+                raise ValueError(f"No recoverable tail value for group {group} at {hit}")
+        return tuple(boundaries)
 
     def find_partial_hit_tokens(
         self,

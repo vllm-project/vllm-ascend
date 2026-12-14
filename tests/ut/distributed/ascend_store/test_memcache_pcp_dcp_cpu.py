@@ -399,7 +399,13 @@ class TestMemcachePCPDCP(unittest.TestCase):
             ),
         )
         request = SimpleNamespace(
-            req_id="request", can_save=True, save_end_token=12288, num_prompt_tokens=20000, block_hashes=[]
+            req_id="request",
+            can_save=True,
+            save_end_token=12288,
+            num_prompt_tokens=20000,
+            block_hashes=[],
+            boundary_puts=None,
+            load_spec=None,
         )
         with self.assertRaisesRegex(RuntimeError, "store mask.*request.*12288"):
             self.production["_compute_reachable_store_masks"](worker, request)
