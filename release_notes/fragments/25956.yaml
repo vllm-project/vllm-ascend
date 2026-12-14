@@ -1,0 +1,4 @@
+pr: 25956
+entries:
+  - category: performance
+    text: DFlash2 spends less time scoring candidate tokens in small decode batches on A3.
