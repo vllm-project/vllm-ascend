@@ -40,8 +40,9 @@ def test_scheduler_keeps_host_copies_and_source_ids(resident):
 @pytest.mark.parametrize("sparse_config", [SimpleNamespace(), SimpleNamespace(enable_avsg=False)])
 def test_native_shared_pool_does_not_request_avsg_hugepages(sparse_config):
     cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=sparse_config), kv_transfer_config=None)
-    pool = SimpleNamespace(backing=None, kv_cache_config=SimpleNamespace(hisparse_shared_host_pool=True),
-                           vllm_config=cfg)
+    pool = SimpleNamespace(
+        backing=None, kv_cache_config=SimpleNamespace(hisparse_shared_host_pool=True), vllm_config=cfg
+    )
     backend = Mock(spec=AscendHiSparseBackend)
     with (
         patch.object(runtime.HiSparseHostPool, "allocate", runtime.HiSparseHostPool.allocate),

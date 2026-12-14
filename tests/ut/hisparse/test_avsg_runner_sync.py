@@ -35,16 +35,24 @@ def test_layers_share_plan_and_reuse_their_own_binding():
     group = NS(previous=torch.tensor([5]), page_size=4, table=torch.zeros(2, 1))
     index_group = object()
     runtime = NS(groups={id(index_group): group})
+
     def layer():
-        return NS(source=None, hot=torch.zeros(3, 4, 4), index_group=index_group,
-                  is_group_leader=False, runtime=runtime, avsg_host_rows=None,
-                  host_pool=NS(registered=NS(_hisparse_registration=None)))
+        return NS(
+            source=None,
+            hot=torch.zeros(3, 4, 4),
+            index_group=index_group,
+            is_group_leader=False,
+            runtime=runtime,
+            avsg_host_rows=None,
+            host_pool=NS(registered=NS(_hisparse_registration=None)),
+        )
 
     first, second = layer(), layer()
     tp = NS(world_size=1, rank_in_group=0)
-    with patch.object(runner, "get_tp_group", return_value=tp), patch.object(
-        runner.kv, "mapped_source", return_value=torch.zeros(3, 4, 4)
-    ) as create:
+    with (
+        patch.object(runner, "get_tp_group", return_value=tp),
+        patch.object(runner.kv, "mapped_source", return_value=torch.zeros(3, 4, 4)) as create,
+    ):
         original = runner.bind(first)
         other = runner.bind(second)
         assert original is not other and original.group is other.group is group
@@ -54,8 +62,10 @@ def test_layers_share_plan_and_reuse_their_own_binding():
 
 
 def test_host_copy_reports_target_and_draft_writes_after_completion():
-    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import connector, worker as core
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import connector
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+
     from vllm_ascend.hisparse.avsg.worker import AVSGConnectorWorker
 
     worker = object.__new__(AVSGConnectorWorker)

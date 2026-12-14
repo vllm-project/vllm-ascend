@@ -1,4 +1,5 @@
 """Bind AVSG to the packed C8 Host destination already owned by PD."""
+
 import torch
 import torch_npu
 
@@ -30,8 +31,14 @@ class AVSGPlanGroup:
         # Match overwrites its input. The caller owns this masked TopK temporary.
         remapped = private_topk.contiguous()
         _, mapping, count = torch.ops.custom.npu_avsg_match(
-            self.table[:rows], self.status[:rows], remapped, source_table, lengths, ends,
-            selection_topk_block_size=1, kv_block_size=self.page_size,
+            self.table[:rows],
+            self.status[:rows],
+            remapped,
+            source_table,
+            lengths,
+            ends,
+            selection_topk_block_size=1,
+            kv_block_size=self.page_size,
         )
         # Zero work for graph padding. The Match kernel owns all live MTP tags.
         count.masked_fill_(padded[:, None], 0)

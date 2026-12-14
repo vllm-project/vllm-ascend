@@ -4,17 +4,31 @@ from vllm.triton_utils import tl, triton
 
 
 @triton.jit
-def _update_plan_rows(previous, previous_source, old_state, old_epochs,
-                    new_source, state, epochs, first, status,
-                    cols: tl.constexpr, src_stride: tl.constexpr, src_col_stride: tl.constexpr, saved_stride: tl.constexpr,
-                    page: tl.constexpr, tile: tl.constexpr, status_width: tl.constexpr, status_tile: tl.constexpr):
+def _update_plan_rows(
+    previous,
+    previous_source,
+    old_state,
+    old_epochs,
+    new_source,
+    state,
+    epochs,
+    first,
+    status,
+    cols: tl.constexpr,
+    src_stride: tl.constexpr,
+    src_col_stride: tl.constexpr,
+    saved_stride: tl.constexpr,
+    page: tl.constexpr,
+    tile: tl.constexpr,
+    status_width: tl.constexpr,
+    status_tile: tl.constexpr,
+):
     row = tl.program_id(0)
     prior = tl.load(previous + row)
     start = tl.load(first + row)
     state_id = tl.load(state + row)
     epoch = tl.load(epochs + row)
-    changed = ((start < prior) | (state_id != tl.load(old_state + row))
-               | (epoch != tl.load(old_epochs + row)))
+    changed = (start < prior) | (state_id != tl.load(old_state + row)) | (epoch != tl.load(old_epochs + row))
     prior_pages = (tl.maximum(prior, 0) + page - 1) // page
     for offset in range(0, cols, tile):
         col = offset + tl.arange(0, tile)
@@ -36,7 +50,22 @@ def update_plan_rows(group, source, state, epochs, first):
     rows, cols = source.shape
     width = group.status.size(1)
     tile = min(triton.next_power_of_2(cols), 1024)
-    _update_plan_rows[(rows,)](group.previous, group.previous_source, group.state, group.epochs,
-                            source, state, epochs, first,
-                            group.status, cols, source.stride(0), source.stride(1), group.previous_source.stride(0),
-                            group.page_size, tile, width, min(triton.next_power_of_2(width), 1024))
+    _update_plan_rows[(rows,)](
+        group.previous,
+        group.previous_source,
+        group.state,
+        group.epochs,
+        source,
+        state,
+        epochs,
+        first,
+        group.status,
+        cols,
+        source.stride(0),
+        source.stride(1),
+        group.previous_source.stride(0),
+        group.page_size,
+        tile,
+        width,
+        min(triton.next_power_of_2(width), 1024),
+    )

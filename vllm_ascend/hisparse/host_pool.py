@@ -26,6 +26,7 @@ import torch
 from vllm.triton_utils import triton
 
 from vllm_ascend.hisparse import avsg_enabled
+
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
 
@@ -185,6 +186,7 @@ class MemFabricSharedHostRegion:
                 status = register(compute_addr, pool_size, 0x10000002)
                 if status:
                     raise RuntimeError(f"aclrtHostRegisterV2 returned {status}")
+
                 def unregister_compute(mapped_view):
                     address = ctypes.addressof(ctypes.c_char.from_buffer(mapped_view))
                     status = unregister(address)
@@ -211,7 +213,10 @@ class MemFabricSharedHostRegion:
 
             logger.info(
                 "A2 HiSparse PD pool rank=%d inode=%d bytes=%d transport_alias=%s",
-                group.rank_in_group, os.fstat(fd).st_ino, pool_size, leader,
+                group.rank_in_group,
+                os.fstat(fd).st_ino,
+                pool_size,
+                leader,
             )
             mapping._memfabric_cleanup = cleanup.pop_all()
             self.base_tensor = owner
@@ -509,7 +514,9 @@ def install() -> None:
             and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
         )
         manager = AscendHiSparseOffloadManager(
-            size, shared=shared, a2_pd=a2_pd,
+            size,
+            shared=shared,
+            a2_pd=a2_pd,
             place_pages=shared and avsg,
         )
         registration = manager.source._hisparse_registration

@@ -22,10 +22,20 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     handle.request_state_indices = states
     handle.host_pool = NS(registered=NS(_hisparse_registration=None))
     handle.avsg_host_rows = torch.empty((size * page, 1), dtype=torch.int8)
-    impl = NS(avsg_layer=handle, _attention_hot_pages=lambda *args: None, enable_sparse_sfa_c8=True,
-              preprocess_type=runner.PreprocessType.PROLOG_V3, pcp_enabled=False, topk=1)
-    config = NS(speculative_config=None, model_config=NS(enforce_eager=True),
-                parallel_config=NS(tensor_parallel_size=1), compilation_config=NS())
+    impl = NS(
+        avsg_layer=handle,
+        _attention_hot_pages=lambda *args: None,
+        enable_sparse_sfa_c8=True,
+        preprocess_type=runner.PreprocessType.PROLOG_V3,
+        pcp_enabled=False,
+        topk=1,
+    )
+    config = NS(
+        speculative_config=None,
+        model_config=NS(enforce_eager=True),
+        parallel_config=NS(tensor_parallel_size=1),
+        compilation_config=NS(),
+    )
     worker = object.__new__(AVSGConnectorWorker)
     with patch.object(runner, "max_decode_query_len", return_value=1):
         worker.runtime = runner.configure_direct([handle], [impl], config)
@@ -35,15 +45,14 @@ def test_capture_reset_survives_small_then_large_batch(replay):
     lengths = {n: torch.full_like(states[:n], 15) for n in (2, 8)}
 
     def match(table, status, selected, *args, **kwargs):
-        seen[:status.size(0)].copy_(status[:, 0])
+        seen[: status.size(0)].copy_(status[:, 0])
         status.fill_(37)
         return None, None, selected.new_zeros((selected.size(0), 1))
 
     def step(n):
         owners = states[:n]
         meta = NS(num_prefills=0, num_actual_tokens=n, req_id_per_token=owners)
-        runner.run(impl, hot[:n, :1], None, owners.new_zeros((n, 1)), meta,
-                   owners + 1, lengths[n])
+        runner.run(impl, hot[:n, :1], None, owners.new_zeros((n, 1)), meta, owners + 1, lengths[n])
 
     with (
         patch.object(torch.ops, "load_library"),

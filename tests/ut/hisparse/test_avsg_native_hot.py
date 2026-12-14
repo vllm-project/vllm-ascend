@@ -1,4 +1,5 @@
 """AVSG native page binding and shared Plan geometry."""
+
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -11,8 +12,14 @@ from vllm_ascend.hisparse.avsg import kv, runner
 def layer(group, leader, table, backing, stride, offset):
     width, page = 656, 128
     handle = runner.DirectLayer(group, leader, 2, 512, width, torch.int8)
-    handle.bind_hot_cache(backing, byte_offset=offset * width, block_stride=stride * width,
-                          num_blocks=4, block_size=page, block_table=table)
+    handle.bind_hot_cache(
+        backing,
+        byte_offset=offset * width,
+        block_stride=stride * width,
+        num_blocks=4,
+        block_size=page,
+        block_table=table,
+    )
     handle.source_block_table = torch.zeros((2, 8), dtype=torch.int32)
     return handle
 
@@ -59,8 +66,9 @@ def test_rebind_replaces_device_views_and_preserves_shared_plan():
         handle.bind_source_cache(hosts[0], registered_host_pool=None)
         plan = runner.bind(handle).group
         new_raw = torch.zeros_like(raw)
-        handle.bind_hot_cache(new_raw, block_table=table, byte_offset=0, block_stride=page * width,
-                              num_blocks=4, block_size=page)
+        handle.bind_hot_cache(
+            new_raw, block_table=table, byte_offset=0, block_stride=page * width, num_blocks=4, block_size=page
+        )
         assert handle.source is None and handle.registration is None
         runner.bind(handle)
         assert handle.group is plan and handle.empty_dst.untyped_storage().data_ptr() == new_raw.data_ptr()
@@ -82,10 +90,13 @@ def test_group_checks_native_page_geometry_at_configuration(mismatch):
     backing = torch.empty((8 * 128 * 656,), dtype=torch.uint8)
     h1 = layer(gid, True, native, backing, 128, 0)
     h2 = layer(gid, False, other, backing, 256 if mismatch == "stride" else 128, 128)
-    config = NS(speculative_config=None, model_config=NS(enforce_eager=True),
-                parallel_config=NS(tensor_parallel_size=1), compilation_config=NS())
-    impl = NS(enable_sparse_sfa_c8=True, preprocess_type=runner.PreprocessType.PROLOG_V3,
-              pcp_enabled=False, topk=128)
+    config = NS(
+        speculative_config=None,
+        model_config=NS(enforce_eager=True),
+        parallel_config=NS(tensor_parallel_size=1),
+        compilation_config=NS(),
+    )
+    impl = NS(enable_sparse_sfa_c8=True, preprocess_type=runner.PreprocessType.PROLOG_V3, pcp_enabled=False, topk=128)
     with patch.object(runner, "max_decode_query_len", return_value=4):
         if mismatch == "none":
             runtime = runner.configure_direct([h1, h2], [impl, impl], config)

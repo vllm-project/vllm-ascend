@@ -21,5 +21,6 @@ class HiSparseConnector(CoreHiSparseConnector):
         worker = AscendHiSparseConnectorWorker
         if avsg_enabled(vllm_config.attention_config.hisparse_config):
             from vllm_ascend.hisparse.avsg.worker import AVSGConnectorWorker
+
             worker = AVSGConnectorWorker
         self.connector_worker = worker(vllm_config, kv_cache_config)

@@ -7,14 +7,15 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse.avsg import runner
-from vllm_ascend.hisparse.avsg.runner import prepare_query_inputs
 from vllm_ascend.hisparse.avsg.kv import AVSGPlanGroup
+from vllm_ascend.hisparse.avsg.runner import prepare_query_inputs
 
 
 def plan_group(columns):
     table = torch.ones(4, columns, dtype=torch.int32)
-    return AVSGPlanGroup(SimpleNamespace(hot_block_table=table, source_block_table=table,
-                                         max_num_reqs=4, hot=torch.empty(1, 128, 1)))
+    return AVSGPlanGroup(
+        SimpleNamespace(hot_block_table=table, source_block_table=table, max_num_reqs=4, hot=torch.empty(1, 128, 1))
+    )
 
 
 @pytest.mark.parametrize("strided", [False, True])
@@ -55,12 +56,20 @@ def test_plan_consumes_private_topk_and_masks_padding(strided):
 def test_decode_passes_per_request_hot_lengths_to_attention():
     group = plan_group(64)
     handle = SimpleNamespace(
-        group=group, marker=None, empty_src=None, empty_dst=None, hot=None, source=torch.empty(0),
-        is_group_leader=True, source_block_table=group.table,
-        request_state_indices=torch.tensor([0, 1, -1, 3]), runtime=SimpleNamespace(row_epochs=torch.zeros(4)),
+        group=group,
+        marker=None,
+        empty_src=None,
+        empty_dst=None,
+        hot=None,
+        source=torch.empty(0),
+        is_group_leader=True,
+        source_block_table=group.table,
+        request_state_indices=torch.tensor([0, 1, -1, 3]),
+        runtime=SimpleNamespace(row_epochs=torch.zeros(4)),
     )
+
     def read_lengths(q, rope, hot, indices, meta, ends, plan):
-        return plan.hot_lengths[:ends.numel()].tolist()
+        return plan.hot_lengths[: ends.numel()].tolist()
 
     impl = SimpleNamespace(avsg_layer=handle, _attention_hot_pages=read_lengths)
     meta = SimpleNamespace(
