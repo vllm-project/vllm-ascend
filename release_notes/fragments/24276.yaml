@@ -1,5 +1,5 @@
 pr: 24276
 entries:
   - category: feature
-    hardware: [A3]
-    text: Added opt-in FLA RecoverSSM Verify for GLM. Ordinary PD Decode with input-projection TP8 supports FULL_DECODE_ONLY when the installed FLA build provides npu_glm_kda_pd_verify.
+    hardware: [A2]
+    text: Added opt-in GLM RecoverSSM Verify with kda_verify_backend="fla". A2 PD Decode with input-projection TP8 and MTP5 uses flashinfer.glm_kda_pd_verify in FULL_DECODE_ONLY. Without input-projection TP, FLA Verify remains available outside full capture.

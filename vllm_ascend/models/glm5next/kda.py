@@ -3,6 +3,7 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 import inspect
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -531,26 +532,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         compilation_config = get_current_vllm_config().compilation_config
-        self._pd_verify_op = None
-        self._pd_norm_weight = None
+        # Keep the existing opt-in. The post-TP operator is distributed by FlashInfer.
         use_fla = (
             self.use_recoverssm and get_ascend_config().kda_verify_backend == "fla" and vllm_config.lora_config is None
         )
-        if (
-            use_fla
-            and self.projection_tp is not None
-            and self.projection_tp.size == 8
-            and self.pcp_size == self.tp_size == 1
-            and self.num_heads == 64
-            and self.num_spec == 5
-            and get_current_hardware_profile().supports(HardwareCapability.FLA_GLM_KDA_PD_VERIFY)
-        ):
-            try:
-                from fla_npu.ops.ascendc import npu_glm_kda_pd_verify
-            except ImportError as exc:
-                raise RuntimeError("GLM PD Verify requires an FLA build with npu_glm_kda_pd_verify") from exc
-
-            self._pd_verify_op = npu_glm_kda_pd_verify
+        self._pd_verify_op = self._resolve_pd_verify_op() if use_fla else None
+        self._pd_norm_weight = None
         self._use_fla_verify = (
             use_fla
             and self.projection_tp is None
@@ -572,6 +559,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+
+    def _resolve_pd_verify_op(self) -> Callable[..., torch.Tensor] | None:
+        """Bind the post-projection operator once, before graph capture."""
+        if (
+            self.projection_tp is None
+            or self.projection_tp.size != 8
+            or self.pcp_size != 1
+            or self.tp_size != 1
+            or self.num_heads != 64
+            or self.num_spec != 5
+            or not get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_GLM_KDA_PD_VERIFY)
+        ):
+            return None
+        try:
+            from flashinfer import glm_kda_pd_verify
+        except ImportError as exc:
+            raise RuntimeError("GLM PD Verify requires flashinfer-ascend with flashinfer.glm_kda_pd_verify") from exc
+        return glm_kda_pd_verify
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:

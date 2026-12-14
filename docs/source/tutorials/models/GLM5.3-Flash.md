@@ -1086,13 +1086,8 @@ For DP>1, the launcher executes the role script without filtering.
       Static Kernel, Super Kernel, FlashComm1 and shared-expert multistream
       overlap are disabled.
       QKV input-projection TP is 8 and output-projection TP is 1.
-      To select FLA for pure speculative Decode batches, install an A3 FLA
-      build that exports `fla_npu.ops.ascendc.npu_glm_kda_pd_verify` and add
-      `"kda_verify_backend": "fla"` to the top level of the Decode
-      `--additional-config`. Keep the BF16 SSM checkpoint and use the same
-      `SD` convolution history layout on both roles
-      (`VLLM_SSM_CONV_STATE_LAYOUT=SD`). The operator runs after the TP8
-      exchange inside the Decode graph. The default Verify backend is Triton.
+      A3 keeps the model's Triton Verify path for this graph because the
+      FlashInfer Ascend910C kernel does not support graph capture yet.
       Recompute scheduling is enabled through
       `scheduler_config.recompute_scheduler_enable` in `--additional-config`.
     - Both roles allow up to seven images per prompt and disable video input.
@@ -1117,6 +1112,17 @@ For DP>1, the launcher executes the role script without filtering.
     Decode engines. The topology names the two Prefill nodes P0/P1 and the
     two Decode nodes D0/D1. P0 serves the Prefill API endpoint; P1 is
     headless. The proxy addresses the API endpoints on both Decode nodes.
+
+    **Optional A2 RecoverSSM Verify for TP1 Decode.** The TP2/MTP3 example
+    below uses the original path. For a separate TP1/PCP1 Decode deployment
+    with `--use-replayssm`, five speculative tokens, QKV input-projection
+    TP8 and output-projection TP1, keep `"kda_verify_backend": "fla"` at
+    the top level of the Decode `--additional-config` to select
+    `flashinfer.glm_kda_pd_verify`. Install flashinfer-ascend with its
+    Ascend910B AOT package and ACLNN adapter before starting the worker.
+    Use BF16 checkpoints and `VLLM_SSM_CONV_STATE_LAYOUT=SD` on both roles.
+    Pure speculative batches run the fused operator after the TP8 exchange
+    in `FULL_DECODE_ONLY`. Triton remains the default Verify backend.
 
     The shared `launch_online_dp.py` launcher from [PD Disaggregated Deployment](#53-1p1d-pd-disaggregated-deployment) starts the
     engines on all four nodes. Save the common serving templates below and the

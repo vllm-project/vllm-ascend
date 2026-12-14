@@ -160,6 +160,10 @@ def test_legacy_mega_export_does_not_satisfy_glm_verify(monkeypatch):
 
 def make_pd_layer():
     layer = make_layer()
+    layer.projection_tp = SimpleNamespace(size=8)
+    layer.pcp_size = 1
+    layer.num_heads = 64
+    layer.num_spec = 5
     layer._conv_state_dim_first = False
     layer._use_fla_verify = False
     layer._pd_verify_op = Mock()
@@ -169,6 +173,43 @@ def make_pd_layer():
         torch.empty(4, 64, 128, 128, dtype=torch.bfloat16),
     )
     return layer
+
+
+def test_pd_verify_requires_flashinfer_export(monkeypatch):
+    layer = make_pd_layer()
+    profile = Mock()
+    profile.supports.return_value = True
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: profile)
+    extension = ModuleType("flashinfer")
+    monkeypatch.setitem(sys.modules, "flashinfer", extension)
+    with pytest.raises(RuntimeError, match=r"flashinfer\.glm_kda_pd_verify"):
+        layer._resolve_pd_verify_op()
+    extension.glm_kda_pd_verify = Mock()
+    assert layer._resolve_pd_verify_op() is extension.glm_kda_pd_verify
+    profile.supports.assert_called_with(model_kda.HardwareCapability.FLASHINFER_GLM_KDA_PD_VERIFY)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"projection_tp": None},
+        {"projection_tp": SimpleNamespace(size=4)},
+        {"pcp_size": 2},
+        {"tp_size": 2},
+        {"num_heads": 96},
+        {"num_spec": 3},
+        {},
+    ],
+)
+def test_pd_verify_skips_flashinfer_on_unsupported_layout_or_hardware(monkeypatch, overrides):
+    layer = make_pd_layer()
+    for name, value in overrides.items():
+        setattr(layer, name, value)
+    profile = Mock()
+    profile.supports.return_value = bool(overrides)
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setitem(sys.modules, "flashinfer", None)
+    assert layer._resolve_pd_verify_op() is None
 
 
 @pytest.mark.parametrize("buffered", [False, True])
