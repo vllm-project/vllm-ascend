@@ -35,6 +35,7 @@ def npu():
 
 @pytest.fixture
 def mocked_commit(monkeypatch):
+    monkeypatch.setattr(gdn_ops, "_resolve_ops", lambda *args: None)
     layer, _ = packed_layer(torch.device("cpu"), 3, 1, 2, 8, 8, 3, torch.float32, True)
     monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: True)
     context = gdn_context.GDNRecoverSSMCommitContext.create([layer], spec_query_len=3, max_num_reqs=1)

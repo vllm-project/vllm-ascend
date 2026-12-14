@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU tests for A5 RecoverSSM contracts and backend binding."""
 
+from functools import lru_cache
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -57,6 +58,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
     monkeypatch.setattr(provider, "_triton_commit", triton.commit)
     monkeypatch.setattr(provider, "prepare_commit_plan", triton.plan)
     monkeypatch.setattr(provider, "compact_conv_state", triton.compact)
+    monkeypatch.setattr(provider, "_tilelang_ops", lru_cache(provider._tilelang_ops.__wrapped__))
     provider.prepare_gdn_recoverssm(cfg, groups)
 
     packed = torch.empty(1, 4, 12, 128, dtype=torch.bfloat16)
@@ -75,7 +77,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
         k,
         v,
         checkpoint_state=checkpoint,
-        replay_cache=replay,
+        replay_cache=replay.view_as(replay),
         query_start_loc=offsets,
         state_indices=indices,
         spec_query_len=4,
@@ -87,6 +89,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
     context.commit(accepted, indices, offsets, request_indices=mapping, commit_conv=False)
     if device_type == AscendDeviceType.A5:
         # With CPU tensors, leave both defaults to the operator contract.
+        resolve.assert_called_once()
         options = resolve.call_args.args[0]
         assert (options["local_num_k_heads"], options["local_num_v_heads"]) == (2, 8)
         assert options["state_dtype"] == "bfloat16"
@@ -104,6 +107,16 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type):
         triton.compact.assert_not_called()
 
 
+def test_recurrent_only_windows_keep_triton(monkeypatch):
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    config = _config()
+    state = torch.empty(1, 8, 128, 128, dtype=torch.bfloat16)
+    for drafts in (1, 2, 4):
+        config.speculative_config.num_speculative_tokens = drafts
+        assert not provider.uses_tilelang_gdn_recovery(config)
+        assert provider._resolve_ops(state, 2, drafts + 1) is None
+
+
 def test_a5_missing_runtime_is_not_silently_ignored(monkeypatch):
     monkeypatch.setattr(provider, "HAS_TILELANG", False)
     with pytest.raises(ImportError, match="A5 RecoverSSM"):
@@ -111,13 +124,8 @@ def test_a5_missing_runtime_is_not_silently_ignored(monkeypatch):
 
 
 def test_checkpoint_contract_and_invalid_geometry(monkeypatch):
-    cfg = _config()
-    cfg.cache_config.mamba_ssm_cache_dtype = "float32"
-    options = provider._tilelang_options(cfg, 28, 56)
-    assert options["state_dtype"] == "float32"
-    assert (options["max_cube_blocks"], options["max_vector_blocks"]) == (28, 56)
+    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     with pytest.raises(ValueError, match="TP must divide"):
-        provider._tilelang_options(_config(tp=3))
-    monkeypatch.setattr(provider, "_gdn_checkpoint_dtype", lambda cfg: torch.float16)
+        provider.prepare_gdn_recoverssm(_config(tp=3), NS())
     with pytest.raises(ValueError, match="BF16 or FP32"):
-        provider._tilelang_options(cfg)
+        provider._resolve_ops(torch.empty(1, 8, 128, 128, dtype=torch.float16), 2, 4)

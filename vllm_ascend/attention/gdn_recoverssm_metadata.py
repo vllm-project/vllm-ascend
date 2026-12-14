@@ -219,8 +219,13 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     # creation and caching. Remove this override once the upstream path can
     # instantiate Ascend's GDNRecoverSSMCommitContext.
     def _get_context(self):
-        if self._context is None:
-            layers = self.vllm_config.compilation_config.static_forward_context
+        layers = self.vllm_config.compilation_config.static_forward_context
+        # The address tables cover all layers, including layers that share a page pool.
+        # Compare references only, without reading any device data.
+        if self._context is None or not all(
+            cache.matches(layers[name])
+            for name, cache in zip(self.layer_names, self._context.layer_caches, strict=True)
+        ):
             self._context = GDNRecoverSSMCommitContext.create(
                 [layers[name] for name in self.layer_names],
                 spec_query_len=self.num_spec + 1,

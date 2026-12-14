@@ -4,8 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from importlib import import_module
 from typing import Any
 
@@ -41,6 +41,12 @@ class GDNRecoverSSMLayerCache:
     checkpoint: torch.Tensor
     replay: torch.Tensor
     num_key_heads: int
+    # Keep the original view for identity checks when conv is normalized by transpose.
+    source_conv: torch.Tensor = field(repr=False)
+
+    def matches(self, layer: Any) -> bool:
+        conv, checkpoint, replay = layer.kv_cache
+        return conv is self.source_conv and checkpoint is self.checkpoint and replay is self.replay
 
     @classmethod
     def from_layer(cls, layer: Any) -> GDNRecoverSSMLayerCache:
@@ -54,6 +60,7 @@ class GDNRecoverSSMLayerCache:
             checkpoint=checkpoint,
             replay=replay,
             num_key_heads=layer.num_k_heads // layer.tp_size,
+            source_conv=layer.kv_cache[0],
         )
 
     def state_pages(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -142,15 +149,26 @@ def validate_layer_caches(
     return history_len
 
 
+# Only MTP3 has a measured Chunked path. Recurrent-only windows are faster
+# on Triton, so keep both Verify and Commit on that backend for those windows.
+_TILELANG_VERIFY_WINDOW = 4
+
+
+def _prefer_tilelang(window: int) -> bool:
+    return window == _TILELANG_VERIFY_WINDOW and get_current_hardware_profile().supports(
+        HardwareCapability.SUPPORT_TILELANG
+    )
+
+
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
-    """Return whether hardware and speculative ReplaySSM flags select the A5 TileLang backend."""
-    if not get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG):
-        return False
+    """Check the target model's ReplaySSM configuration before registering TileLang warmup."""
     spec = getattr(config, "speculative_config", None)
     if spec is None or getattr(config, "model_config", None) is getattr(spec, "draft_model_config", None):
         return False
     num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    return num_spec >= 1 and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))
+    return _prefer_tilelang(num_spec + 1) and bool(
+        getattr(getattr(config, "cache_config", None), "use_replayssm", False)
+    )
 
 
 def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
@@ -163,19 +181,14 @@ def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
     )[1]
 
 
-def _resolve_device_core_limits(
-    layers: Sequence[Any],
-) -> tuple[int, int] | None:
-    """Resolve physical AIC/AIV core limits on initialized NPU workers without probing in offline/CPU mode."""
-    device = next(
-        (layer.A_log.device for layer in layers if isinstance(getattr(layer, "A_log", None), torch.Tensor)), None
-    )
-    if device is not None and device.type != "npu":
+def _resolve_device_core_limits(device: torch.device) -> tuple[int, int] | None:
+    """Read core limits only for an initialized worker device."""
+    if device.type != "npu":
         return None
     npu = getattr(torch, "npu", None)
     if npu is None or not npu.is_available() or not npu.is_initialized():
         return None
-    index = device.index if device is not None and device.index is not None else npu.current_device()
+    index = device.index if device.index is not None else npu.current_device()
     props = npu.get_device_properties(index)
     cube = int(getattr(props, "cube_core_num", 0) or 0)
     vector = int(getattr(props, "vector_core_num", 0) or 0)
@@ -188,50 +201,35 @@ def _resolve_device_core_limits(
     return cube, vector
 
 
-def _tilelang_options(config: Any, cube: int | None = None, vector: int | None = None) -> dict[str, Any]:
-    """Translate model geometry to per-rank kernel parameters."""
-    spec = config.speculative_config
-    hf = config.model_config.hf_text_config
-    tp = config.parallel_config.tensor_parallel_size
-    if tp < 1 or hf.linear_num_key_heads % tp or hf.linear_num_value_heads % tp:
-        raise ValueError("A5 recovery TP must divide both GDN head counts")
-    dtype = _gdn_checkpoint_dtype(config)
-    if dtype == torch.bfloat16:
-        state_dtype = "bfloat16"
-    elif dtype == torch.float32:
-        state_dtype = "float32"
-    else:
-        raise ValueError("A5 recovery requires BF16 or FP32 checkpoints")
-    options: dict[str, Any] = {
-        "local_num_k_heads": hf.linear_num_key_heads // tp,
-        "local_num_v_heads": hf.linear_num_value_heads // tp,
-        "state_dtype": state_dtype,
-        "spec_query_len": spec.num_speculative_tokens + 1,
-        "head_k_dim": hf.linear_key_head_dim,
-        "head_v_dim": hf.linear_value_head_dim,
-    }
-    # Without hardware counters, use the operator contract's own launch defaults.
-    if cube is not None and vector is not None:
-        options.update(max_cube_blocks=cube, max_vector_blocks=vector)
-    return options
-
-
-def resolve_tilelang_ops(options: dict[str, Any]):
-    # Load the optional package only on selected workers. Its resolver
-    # validates head dimensions, GQA and the speculative window.
+def resolve_tilelang_ops(options: dict[str, Any], *, device_index: int = 0):
     if not HAS_TILELANG:
         raise ImportError("A5 RecoverSSM requires upstream TileLang with the Ascend backend")
     tilelang = import_module("vllm_ascend.ops.tilelang.gdn_recoverssm")
-    return tilelang.resolve_tilelang_ops(tilelang.GDNRecoverSSMContract(**options))
+    return tilelang.resolve_tilelang_ops(tilelang.GDNRecoverSSMContract(**options), device_index=device_index)
 
 
-_KERNELS_ATTR = "_gdn_recoverssm_kernels"
+@lru_cache
+def _tilelang_ops(device: torch.device, hk: int, hv: int, state_dtype: torch.dtype, window: int):
+    """Bind one model geometry to the operator's device-local JIT cache. Never retain tensors."""
+    if state_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError("A5 recovery requires BF16 or FP32 checkpoints")
+    options: dict[str, Any] = dict(
+        local_num_k_heads=hk,
+        local_num_v_heads=hv,
+        state_dtype="bfloat16" if state_dtype == torch.bfloat16 else "float32",
+        spec_query_len=window,
+    )
+    limits = _resolve_device_core_limits(device)
+    if limits is not None:
+        options.update(max_cube_blocks=limits[0], max_vector_blocks=limits[1])
+    return resolve_tilelang_ops(options, device_index=device.index if device.index is not None else 0)
 
 
-def _kernels(replay: torch.Tensor) -> Any:
-    # The replay view belongs to a single worker's cache allocation. Never
-    # share a device-specific kernel set through process-global state.
-    return getattr(replay, _KERNELS_ATTR, None)
+def _resolve_ops(checkpoint: torch.Tensor, hk: int, window: int):
+    """Called only for active GDN recovery. The hardware policy is shared by warmup, Verify and Commit."""
+    if not _prefer_tilelang(window):
+        return None
+    return _tilelang_ops(checkpoint.device, hk, checkpoint.shape[1], checkpoint.dtype, window)
 
 
 def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
@@ -240,7 +238,12 @@ def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
         return
     from vllm_ascend.utils import get_mamba_cache_mode
 
-    kernels = None
+    hf = vllm_config.model_config.hf_text_config
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    if tp < 1 or hf.linear_num_key_heads % tp or hf.linear_num_value_heads % tp:
+        raise ValueError("A5 recovery TP must divide both GDN head counts")
+    expected_heads = (hf.linear_num_key_heads // tp, hf.linear_num_value_heads // tp)
+    expected_dtype = _gdn_checkpoint_dtype(vllm_config)
     forward_ctx = vllm_config.compilation_config.static_forward_context
     capacity = int(vllm_config.scheduler_config.max_num_seqs)
     align = get_mamba_cache_mode(vllm_config.cache_config) == "align"
@@ -257,21 +260,20 @@ def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
         first_layer = gdn_layers[0]
         if not getattr(first_layer, "kv_cache", None):
             continue
-        if kernels is None:
-            cube, vector = _resolve_device_core_limits(gdn_layers) or (None, None)
-            options = _tilelang_options(vllm_config, cube, vector)
-            kernels = resolve_tilelang_ops(options)
-            logger.info_once(
-                "GDN RecoverSSM using TileLang backend (state_dtype=%s, hk/hv=%d/%d, cube/vec_blocks=%s/%s)",
-                options["state_dtype"],
-                options["local_num_k_heads"],
-                options["local_num_v_heads"],
-                cube or "default",
-                vector or "default",
-            )
         caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in gdn_layers)
         conv_history_len = validate_layer_caches(caches, spec_query_len)
         first_cache = caches[0]
+        checkpoint = first_cache.checkpoint
+        if (first_cache.num_key_heads, checkpoint.shape[1]) != expected_heads or checkpoint.dtype != expected_dtype:
+            raise ValueError("GDN recovery checkpoint does not match the configured heads or state dtype")
+        if checkpoint.shape[2:] != (hf.linear_value_head_dim, hf.linear_key_head_dim):
+            raise ValueError("GDN recovery checkpoint does not match the configured head dimensions")
+        kernels = _resolve_ops(checkpoint, first_cache.num_key_heads, spec_query_len)
+        if kernels is None:
+            continue
+        logger.info_once(
+            "GDN RecoverSSM using TileLang backend (state_dtype=%s, hk/hv=%d/%d)", checkpoint.dtype, *expected_heads
+        )
         block_size = int(getattr(group.kv_cache_spec, "block_size", 1)) if align else 1
         # Only the operator knows which storage offsets allow Chunked Verify.
         # Keep layer-specific gate dtypes and page pitches in the warmup inputs.
@@ -302,8 +304,6 @@ def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
                 align=align,
                 block_sizes=(block_size,) if align else (),
             )
-        for cache in caches:
-            setattr(cache.replay, _KERNELS_ATTR, kernels)
 
 
 def gdn_recoverssm_verify(
@@ -327,7 +327,7 @@ def gdn_recoverssm_verify(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Verify strided Q/K/V, reusing a compatible optional output buffer."""
-    kernels = _kernels(replay_cache)
+    kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len)
     verify = _triton_verify if kernels is None else kernels.verify
     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
         out = None
@@ -412,9 +412,7 @@ def prepare_gdn_commit(
     conv_dim_stride: int | None,
 ) -> GDNCommitDescriptors:
     cache = caches[0]
-    kernels = _kernels(cache.replay)
-    if any(_kernels(c.replay) is not kernels for c in caches):
-        raise ValueError("GDN RecoverSSM group requires consistently prepared caches")
+    kernels = _resolve_ops(cache.checkpoint, cache.num_key_heads, window)
     state_table = _create_state_commit_cache_address_stride_table(caches)
     conv_table = _create_conv_cache_address_stride_table(caches)
     if kernels is None:

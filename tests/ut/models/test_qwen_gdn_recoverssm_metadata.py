@@ -179,8 +179,13 @@ def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
         compilation_config=SimpleNamespace(static_forward_context=dict(zip(builder.layer_names, layers))),
         scheduler_config=SimpleNamespace(max_num_seqs=12),
     )
-    create = Mock(return_value=object())
+    caches = [Mock(), Mock()]
+    create = Mock(return_value=SimpleNamespace(layer_caches=caches))
     monkeypatch.setattr(metadata_module.GDNRecoverSSMCommitContext, "create", create)
     assert builder._get_context() is create.return_value
     assert builder._get_context() is create.return_value
     create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12)
+    # Replacing a non-leading layer also invalidates the group's pointer tables.
+    caches[1].matches.return_value = False
+    builder._get_context()
+    assert create.call_count == 2

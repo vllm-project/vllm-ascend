@@ -85,6 +85,13 @@ class GDNRecoverSSMCommitContext:
             raise ValueError("GDN RecoverSSM sampler mapping must be one-dimensional and cover every request")
         if request_indices is None and num_accepted_tokens.numel() < batch:
             raise ValueError("GDN RecoverSSM acceptance counts are too short")
+        if num_accepted_tokens.ndim != 1 or (num_computed_tokens is not None and num_computed_tokens.ndim != 1):
+            raise ValueError("GDN RecoverSSM requires one-dimensional sampler counts")
+        if any(
+            t is not None and t.dtype not in (torch.int32, torch.int64)
+            for t in (num_accepted_tokens, state_indices, query_start_loc, request_indices, num_computed_tokens)
+        ):
+            raise ValueError("GDN RecoverSSM requires integer request metadata")
         device = self.layer_caches[0].checkpoint.device
         if any(t.device != device for t in (num_accepted_tokens, state_indices, query_start_loc)):
             raise ValueError("GDN RecoverSSM commit tensors must share the cache device")
@@ -95,6 +102,12 @@ class GDNRecoverSSMCommitContext:
                 raise ValueError("GDN RecoverSSM align metadata must be on the cache device")
             if request_indices is None and (block_table.shape[0] < batch or num_computed_tokens.numel() < batch):
                 raise ValueError("GDN RecoverSSM align metadata must cover the sampler rows")
+        if request_indices is not None and request_indices.device.type == "cpu":
+            limit = num_accepted_tokens.numel()
+            if block_table is not None and num_computed_tokens is not None:
+                limit = min(limit, block_table.shape[0], num_computed_tokens.numel())
+            if any(not 0 <= row < limit for row in request_indices[:batch].tolist()):
+                raise ValueError("GDN RecoverSSM mapping exceeds sampler metadata")
         if not batch:
             return
 
