@@ -66,10 +66,17 @@ def _agree_skip_drafts_across_dp(local_allow_skip: bool) -> bool:
     global batch size.
     """
     dp_group = get_dp_group()
-    vote = torch.zeros(1, dtype=torch.int32)
+    # The vote lives on the CPU, like the DP metadata tensor upstream reduces
+    # (``torch.zeros(..., device="cpu")`` in ``sync_cudagraph_and_dp_padding``):
+    # ``cpu_all_reduce_`` takes its gloo fast path for a CPU tensor and
+    # otherwise falls back to a plain all-reduce over the gloo group, which
+    # does not take a device tensor.
+    vote = torch.zeros(1, dtype=torch.int32, device="cpu")
     vote[0] = 1 if local_allow_skip else 0
     dp_group.cpu_all_reduce_(vote)
-    return bool(int(vote[0].item()) == dp_group.world_size)
+    # Read the reduced vote out of the tensor directly, the way upstream reads
+    # it out of the reduced metadata tensor (``torch.all(... == 1)``).
+    return bool(vote[0] == dp_group.world_size)
 
 
 def _dp_size(args: tuple, kwargs: dict) -> int:
