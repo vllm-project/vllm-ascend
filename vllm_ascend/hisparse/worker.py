@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from copy import copy
+
 import numpy as np
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
@@ -13,7 +17,20 @@ from vllm_ascend.hisparse.backend import initialize_worker_dma
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
 
 
+class _RestoreEvent:
+    """Core polls this alongside ordinary DMA events without waiting for submission."""
+
+    def __init__(self, submission: Future):
+        self.submission = submission
+
+    def query(self) -> bool:
+        return self.submission.done() and self.submission.result().query()
+
+
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
+    async_restore = False
+    _restore_executor = None
+
     _promote_imports = False
 
     def initialize(
@@ -54,6 +71,45 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         initialize_worker_dma(self)
 
     def _restore_pages(self, transfers):
+        if transfers and self.async_restore:
+            if self._restore_executor is None:
+                self._restore_stream = torch.npu.Stream()
+                # Only the descriptor/event queues are mutable during Core's
+                # restore. Keep them private to the submitter, sharing KV storage.
+                self._restore_worker = copy(self)
+                self._restore_worker._dma_free_descriptors = []
+                self._restore_worker._pending_dma_descriptors = deque()
+                self._restore_worker._pending_transfer_events = deque()
+                self._restore_worker._enqueued_transfer_ids = []
+                self._restore_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="HiSparseRestore")
+            ready = torch.npu.Event()
+            ready.record()
+            future = self._restore_executor.submit(self._restore_worker._submit_restore, transfers, ready)
+            ids = tuple(t.transfer_id for t in transfers)
+            self._pending_transfer_events.append((_RestoreEvent(future), ids))
+            self._enqueued_transfer_ids.extend(ids)
+            return
+        self._copy_pages(transfers)
+
+    def _submit_restore(self, transfers, ready):
+        torch.npu.set_device(self._restore_stream.device)
+        with torch.npu.stream(self._restore_stream):
+            self._restore_stream.wait_event(ready)
+            self._release_completed_dma_descriptors()
+            self._copy_pages(transfers)
+            event, _ = self._pending_transfer_events.popleft()
+            self._enqueued_transfer_ids.clear()
+            return event
+
+    def shutdown(self) -> None:
+        if self._restore_executor is not None:
+            self._restore_executor.shutdown()
+            self._restore_stream.synchronize()
+            self._restore_worker = None
+            self._restore_executor = None
+        super().shutdown()
+
+    def _copy_pages(self, transfers):
         mapping = None
         if self.shared_host_region is not None and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration

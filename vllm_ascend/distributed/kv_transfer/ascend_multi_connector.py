@@ -123,6 +123,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+        from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
@@ -175,6 +176,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             )
             if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
                 impl.delay_free = False
+
+        if "HiSparseConnector" in names and uses_memfabric_pd(transfer):
+            from vllm_ascend.hisparse.connector import HiSparseConnector
+
+            for child in self._connectors:
+                if isinstance(child, HiSparseConnector):
+                    child.enable_async_restore()
 
         self._requires_full_dspark_prompt = (
             uses_sfa_dspark_kv_transfer(vllm_config) and transfer.is_kv_producer and not transfer.is_kv_consumer
