@@ -7,7 +7,6 @@ test module. The mock backend and the HTTP helpers are reused from
 process and its ports.
 """
 
-import asyncio
 import contextlib
 import json
 import os
@@ -21,16 +20,13 @@ from pathlib import Path
 import httpx
 import pytest
 
-from examples.disaggregated_prefill_v1.load_balance_proxy_layerwise_server_example import iter_response_frames
 from tests.ut.examples.disaggregated_prefill_v1.test_load_balance_proxy_server import (
     DONE,
     MODEL,
     _chat_req,
     _completion_body,
     _kill_port,
-    _post,
     _set_script,
-    _sse,
     _wait_health,
     _worker_port,
 )
@@ -44,7 +40,6 @@ MOCK_BACKEND_SCRIPT = Path(__file__).resolve().parent / "test_load_balance_proxy
 MOCK_PREFILL_PORT = _worker_port(19101)
 MOCK_DECODE_PORT = _worker_port(19102)
 PROXY_PORT = _worker_port(19181)
-MAX_RETRIES = 3
 
 
 def _tail(path: Path, lines: int = 40) -> str:
@@ -89,8 +84,6 @@ def layerwise_proxy_server():
                         "127.0.0.1",
                         "--port",
                         str(PROXY_PORT),
-                        "--max-retries",
-                        str(MAX_RETRIES),
                         "--prefiller-hosts",
                         "127.0.0.1",
                         "--prefiller-ports",
@@ -164,105 +157,6 @@ def test_nonstream_truncated_body_returns_error(
         assert body["error"]["code"] == "decode_backend_incomplete"
     else:
         assert body["choices"][0]["message"]["content"] == "hi"
-
-
-@pytest.mark.parametrize("ending", ["eof", "stalled", "closed"])
-def test_done_drains_http_response_with_deadline(ending: str) -> None:
-    async def run():
-        reached_eof = False
-
-        async def source():
-            nonlocal reached_eof
-            yield DONE
-            if ending == "stalled":
-                await asyncio.Event().wait()
-            if ending == "closed":
-                raise httpx.StreamClosed()
-            reached_eof = True
-
-        assert [frame.raw async for frame in iter_response_frames(source())] == [DONE]
-        assert reached_eof == (ending == "eof")
-
-    asyncio.run(asyncio.wait_for(run(), timeout=2))
-
-
-@pytest.mark.parametrize(
-    ("first", "retry"),
-    [
-        pytest.param(b'data: {"id":', True, id="partial"),
-        pytest.param(b'data: {"usage":{}}\n\n', False, id="usage"),
-        pytest.param(_sse("first"), False, id="mid-stream"),
-        pytest.param(b": ping\n\n" + DONE, False, id="done-without-choices"),
-        pytest.param(_sse("first") + DONE, False, id="after-done"),
-    ],
-)
-def test_stream_retry_only_before_first_event(layerwise_proxy_server: str, first: bytes, retry: bool) -> None:
-    _set_script(
-        MOCK_DECODE_PORT,
-        [
-            {"kind": "stream", "chunks": [first], "mid_stream_error": "lost connection", "error_after": 1},
-            {"kind": "stream", "chunks": [_sse("retry") + DONE]},
-        ],
-    )
-    status, body = _post(layerwise_proxy_server, _chat_req(stream=True), stream=True)
-    assert status == 200
-    if retry or first.endswith(DONE):
-        assert body == (_sse("retry") + DONE if retry else first)
-    else:
-        assert body.startswith(first) and body.endswith(DONE)
-        error = body[len(first) : -len(DONE)]
-        assert json.loads(error.removeprefix(b"data: "))["error"]["code"] == "500"
-
-
-@pytest.mark.parametrize(
-    ("request_data", "stream"),
-    [
-        pytest.param({"prompt": ["a", "b"]}, False, id="batch"),
-        pytest.param({"prompt": [1, 2]}, True, id="token-ids"),
-        pytest.param({"prompt_embeds": "one"}, True, id="embedding"),
-        pytest.param({"prompt": [[1], [2]]}, True, id="token-batch"),
-    ],
-)
-def test_unresumable_recompute_reports_error(layerwise_proxy_server: str, request_data: dict, stream: bool) -> None:
-    document = {"choices": [{"index": 0, "text": "abc", "stop_reason": "recomputed"}]}
-    if not stream:
-        document["choices"].append({"index": 1, "text": "xyz", "stop_reason": None})
-    event = b"data: " + json.dumps(document).encode() + b"\n\n" + DONE
-    _set_script(MOCK_DECODE_PORT, [{"kind": "stream", "chunks": [event]}])
-    response = httpx.post(f"{layerwise_proxy_server}/v1/completions", json={**request_data, "stream": stream})
-    assert response.status_code == (200 if stream else 503)
-    if stream:
-        assert response.content.endswith(DONE)
-        payload = json.loads(response.content.removesuffix(DONE).removeprefix(b"data: "))
-    else:
-        payload = response.json()
-    assert payload["error"]["code"] == "recompute_unsupported"
-    assert "choices" not in payload
-
-
-def test_recompute_limit_resets_after_progress(layerwise_proxy_server: str) -> None:
-    empty = _completion_body("", stop_reason="recomputed")
-    progress = _completion_body("gen", stop_reason="recomputed")
-    finished = {**_completion_body("done"), "id": "last"}
-    attempts = [empty] * MAX_RETRIES + [progress] + [empty] * MAX_RETRIES + [finished]
-    _set_script(MOCK_DECODE_PORT, [{"kind": "json", "body": attempt} for attempt in attempts])
-    status, body = _post(layerwise_proxy_server, _chat_req())
-    assert status == 200
-    assert json.loads(body) == _completion_body("gendone")
-
-
-@pytest.mark.parametrize("stream", [False, True])
-def test_recompute_limit_reports_incomplete_generation(layerwise_proxy_server: str, stream: bool) -> None:
-    empty = _completion_body("", stop_reason="recomputed")
-    event = b"data: " + json.dumps(empty).encode() + b"\n\n" + DONE
-    attempt = {"kind": "stream", "chunks": [event]} if stream else {"kind": "json", "body": empty}
-    _set_script(MOCK_DECODE_PORT, [attempt] * (MAX_RETRIES + 1))
-    status, body = _post(layerwise_proxy_server, _chat_req(stream=stream), stream=stream)
-    assert status == (200 if stream else 503)
-    if stream:
-        assert body.endswith(DONE)
-        body = body.removesuffix(DONE).removeprefix(b"data: ")
-    assert json.loads(body)["error"]["code"] == "recompute_unsupported"
 
 
 def test_nonstream_chat_recompute_in_unterminated_tail_resumes(layerwise_proxy_server: str) -> None:

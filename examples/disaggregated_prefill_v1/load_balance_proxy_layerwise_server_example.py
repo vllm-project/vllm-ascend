@@ -43,7 +43,7 @@
 #     --decoder-ports 8200 8201
 #
 # This will start the proxy on port 9000, load balancing between two prefiller
-# and two decoder servers. P and D must reach callback ports 9001 through 9004.
+# and two decoder servers. D must also reach callback ports 9001 through 9004.
 #
 # Step 3: Send a Request to the Proxy
 # -----------------------------------
@@ -99,7 +99,6 @@ import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
@@ -124,8 +123,6 @@ WORKER_STOP_TIMEOUT = 10
 WORKER_POLL_INTERVAL = 0.1
 MAX_PORT = 65535
 PREFILL_KV_WEIGHT = 0.3
-REGISTRATION_POLL_INTERVAL = 25  # Leave time for D's 30 second HTTP read deadline.
-PREFILL_CLAIM_TIMEOUT = 300  # Include P-side preprocessing and engine admission.
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -146,12 +143,12 @@ class SSEFrameParser:
         self._done = False
 
     @property
-    def pending(self) -> bytes:
-        return bytes(self._buffer)
-
-    @property
     def done(self) -> bool:
         return self._done
+
+    @property
+    def pending(self) -> bytes:
+        return bytes(self._buffer)
 
     def feed(self, chunk: bytes) -> list[SSEFrame]:
         if self._done:
@@ -414,16 +411,6 @@ class LayerwiseManager(BaseManager):
 LayerwiseManager.register("Scheduler", LayerwiseScheduler)
 
 
-@dataclass
-class PrefillTicket:
-    token: str
-    params: dict
-    result: asyncio.Future
-    claim_deadline: float
-    owner: str | None = None
-    task: asyncio.Task | None = None
-
-
 class ProxyState:
     def __init__(self, prefiller_instances, decoder_instances, scheduler=None, worker_token=None):
         self.prefillers: list[ServerState] = [ServerState(h, p) for h, p in prefiller_instances]
@@ -445,10 +432,6 @@ class ProxyState:
         self.metaserver_ready_events = {}
         self.metaserver_dispatch_tasks = {}
         self.metaserver_lock = asyncio.Lock()
-        self.prefill_tickets: dict[str, PrefillTicket] = {}
-        self.registrations: dict[str, PrefillTicket] = {}
-        self.not_dispatched: OrderedDict[str, None] = OrderedDict()
-        self.prefill_tasks: set[asyncio.Task] = set()
 
     def abort_prefiller_request(self, server_idx: int, request_id):  # Changed to synchronous
         """
@@ -492,41 +475,12 @@ class ProxyState:
             request_ids = self.metaserver_expected_ids.pop(parent_request_id, ())
             for request_id in request_ids:
                 self.req_data_dict.pop(request_id, None)
-                entry = self.registrations.get(request_id)
-                if entry is not None:
-                    if not entry.owner or entry.result.done():
-                        self.revoke_ticket(entry)
-                    # A disconnect alone cannot invalidate an active owner.
-                    # It can still retry or abandon a pre-allocation claim.
-                elif request_id not in self.metaserver_params.get(parent_request_id, {}):
-                    self.remember_undispatched(request_id)
             self.metaserver_params.pop(parent_request_id, None)
             ready = self.metaserver_ready_events.pop(parent_request_id, None)
             if ready is not None:
                 ready.set()
             self.metaserver_dispatch_tasks.pop(parent_request_id, None)
             self.req_to_prefiller.pop(parent_request_id, None)
-
-    def remember_undispatched(self, request_id):
-        # Late registrations can outlive D's HTTP request. Missing history
-        # is never proof that no producer started.
-        self.not_dispatched[request_id] = None
-        if len(self.not_dispatched) > 65536:
-            self.not_dispatched.popitem(last=False)
-
-    def revoke_ticket(self, entry: PrefillTicket):
-        # The callback loop serializes claim and removal. Only an unclaimed
-        # destination can be released without waiting for the worker signal.
-        request_id = entry.params["request_id"]
-        if request_id not in self.req_data_dict:
-            self.registrations.pop(request_id, None)
-            if not entry.owner:
-                self.remember_undispatched(request_id)
-        if self.prefill_tickets.pop(entry.token, None) is None:
-            return
-        entry.result.set_result(entry.owner is not None)
-        if entry.task and entry.task is not asyncio.current_task():
-            entry.task.cancel()
 
     def select_prefiller(self, token_count):
         key = self.scheduler.reserve(self.worker_token, ServerRole.PREFILL, token_count)
@@ -653,7 +607,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        tasks = [*proxy_state.metaserver_dispatch_tasks.values(), *proxy_state.prefill_tasks]
+        tasks = list(proxy_state.metaserver_dispatch_tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -708,43 +662,24 @@ async def send_request_to_service(
     if "stream_options" in req_data:
         del req_data["stream_options"]
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    ticket = req_data.get("kv_transfer_params", {}).get("prefill_claim")
-    entry = proxy_state.prefill_tickets.get(ticket) if ticket else None
+    last_exc = None
     for attempt in range(1, max_retries + 1):
-        if ticket:
-            if entry is None or entry.result.done():
-                return
-            # Use a separate P request ID even with ID randomization off.
-            headers["X-Request-Id"] = entry.token
         try:
             response = await client.post(endpoint, json=req_data, headers=headers)
             response.raise_for_status()
-            if ticket:
-                # An abort can arrive as HTTP 200 before P's asynchronous
-                # abandon. Only an actual inference result settles a claim.
-                choices = response.json().get("choices")
-                if not choices or choices[0].get("finish_reason") not in ("stop", "length", "tool_calls"):
-                    raise ValueError("Prefill ended without a normal completion")
             if request_id in proxy_state.req_id_future:
                 result_future = proxy_state.req_id_future[request_id]
                 result_future.set_result(response.json()["kv_transfer_params"])
             return
-        except (httpx.RequestError, httpx.HTTPStatusError) as error:
-            if attempt == max_retries:
-                raise
-            if entry:
-                if entry.owner or entry.result.done():
-                    raise
-                # Fence a delayed P before retrying. Its HTTP result must
-                # never settle a different attempt's ownership.
-                del proxy_state.prefill_tickets[entry.token]
-                entry.token = uuid.uuid4().hex
-                proxy_state.prefill_tickets[entry.token] = entry
-                req_data["kv_transfer_params"]["prefill_claim"] = entry.token
-            elif not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
-                raise
-            logger.warning("Prefill attempt %s failed for request %s: %s", attempt, request_id, error)
-            await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+        # Retrying after P may have started could write into reused D blocks.
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+            logger.warning("Attempt %s failed for %s (request_id=%s): %s", attempt, endpoint, request_id, e)
+            last_exc = e
+            if attempt < max_retries:
+                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+            else:
+                logger.error("All %s attempts failed for %s (request_id=%s).", max_retries, endpoint, request_id)
+                raise last_exc
 
 
 async def stream_service_response_with_retry(
@@ -754,12 +689,9 @@ async def stream_service_response_with_retry(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
-    prepare_retry: Callable[[], Awaitable[str]] | None = None,
-    response_started: Callable[[], bool] | None = None,
+    prepare_retry: Callable[[], Awaitable[str | None]] | None = None,
 ):
     for attempt in range(1, max_retries + 1):
-        if attempt > 1 and prepare_retry is not None:
-            request_id = await prepare_retry()
         headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
         first_chunk_sent = False
         try:
@@ -770,14 +702,16 @@ async def stream_service_response_with_retry(
                     yield chunk
                 return  # Success, exit after streaming
         except Exception as error:
-            # A partial read can be discarded, but replaying a delivered event
-            # would duplicate content and change the request ID mid-stream.
-            if first_chunk_sent and (response_started() if response_started else req_data.get("stream")):
+            if attempt == max_retries:
                 raise
             if first_chunk_sent and not isinstance(error, (httpx.RequestError, httpx.HTTPStatusError)):
-                logger.error("Streaming to client interrupted after response started: %s", error)
-                return
-            if attempt == max_retries:
+                raise
+            if prepare_retry is not None:
+                new_id = await prepare_retry()
+                if new_id is None:
+                    raise
+                request_id = new_id
+            elif first_chunk_sent:
                 raise
             logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, error)
             await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
@@ -864,10 +798,9 @@ async def _handle_completions(api: str, request: Request):
             "do_remote_decode": False,
             "do_remote_prefill": True,
             "metaserver": metaserver_url(global_args),
-            "use_prefill_claim": True,
         }
         if len(request_ids_api) > 1:
-            # Count local cache hits towards the batch without scheduling a receive.
+            # A fully cached prompt still counts towards the list of D registrations.
             req_data["kv_transfer_params"]["notify_local_prefill"] = True
         # Select decoder
         decoder_score = proxy_state.calculate_decode_scores(request_length)
@@ -901,55 +834,14 @@ async def _handle_completions(api: str, request: Request):
             retry = True
             completion_tokens = 0
             parser = SSEFrameParser()
-            stream_started = False
-            received_document = False
-            final_document = None
-            recompute_prefix = (generated_token, completion_tokens, public_response_id)
             empty_recomputes = 0
+            stream_started: bool
+            received_document: bool
+            final_document: dict | None
+            prefix: tuple[str, int, str | None]
 
-            def response_started() -> bool:
-                return stream_started or parser.done
-
-            def should_recompute(choices: list[dict]) -> bool:
-                nonlocal empty_recomputes
-                if not any(choice.get("stop_reason") == "recomputed" for choice in choices):
-                    return False
-                if not chat_flag and not isinstance(origin_prompt, str):
-                    raise RecomputeUnsupportedError(
-                        "Generation was interrupted by recompute; only a single text prompt "
-                        "can be resumed. Please resend the complete request."
-                    )
-                if req_data.get("stop"):
-                    raise StopRecomputeUnsupportedError(
-                        "Generation was interrupted by recompute; resuming requests with stop strings "
-                        "is unsupported because cross-attempt stop matching cannot be preserved. "
-                        "Please resend the complete request."
-                    )
-                if any(float(req_data.get(name) or 0) != 0 for name in ("frequency_penalty", "presence_penalty")):
-                    raise RecomputeUnsupportedError(
-                        "Generation was interrupted by recompute; resuming with nonzero "
-                        "frequency_penalty or presence_penalty would lose generated token counts. "
-                        "Please resend the complete request."
-                    )
-                if len(request_ids_api) > 1 or len(choices) != 1:
-                    raise RecomputeUnsupportedError("Cannot replay a recomputed multi-choice or batched completion")
-                # Bound retries that repeat the same input, but allow a first retry without text.
-                empty_recomputes = empty_recomputes + 1 if generated_token == recompute_prefix[0] else 0
-                if empty_recomputes > max(1, global_args.max_retries):
-                    raise RecomputeUnsupportedError(
-                        "The decoder could not resume generation after repeated recomputes."
-                    )
-                return True
-
-            async def prepare_retry() -> str:
-                nonlocal attempt_id, cleanup_request_id, received_document, final_document, stream_started
-                nonlocal generated_token, completion_tokens, public_response_id
-                # Keep partial HTTP frames and KV destinations local to a single decode attempt.
-                parser.reset()
-                stream_started = False
-                received_document = False
-                final_document = None
-                generated_token, completion_tokens, public_response_id = recompute_prefix
+            async def next_attempt() -> str:
+                nonlocal attempt_id, cleanup_request_id
                 await proxy_state.cleanup_request_batch(attempt_id)
                 cleanup_request_id = None
                 attempt_id = await proxy_state.next_req_id()
@@ -959,9 +851,26 @@ async def _handle_completions(api: str, request: Request):
                 )
                 return attempt_id
 
+            async def retry_decode() -> str | None:
+                nonlocal generated_token, completion_tokens, public_response_id, received_document, final_document
+                if stream_started or parser.done:
+                    return None  # Never issue a second KV transfer after publishing a response.
+                # Discard the failed D attempt, including partially parsed frames.
+                # Only an explicit recomputation can carry a prefix into the next request.
+                parser.reset()
+                received_document = False
+                final_document = None
+                generated_token, completion_tokens, public_response_id = prefix
+                return await next_attempt()
+
             try:
                 while retry:
                     retry = False
+                    parser.reset()
+                    stream_started = False
+                    received_document = False
+                    final_document = None
+                    prefix = (generated_token, completion_tokens, public_response_id)
                     attempt_text_offset = next_logprob_offset
                     gen = stream_service_response_with_retry(
                         decoder.client,
@@ -970,8 +879,7 @@ async def _handle_completions(api: str, request: Request):
                         request_id=attempt_id,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
-                        prepare_retry=prepare_retry,
-                        response_started=response_started,
+                        prepare_retry=retry_decode,
                     )
                     async with aclosing(iter_response_frames(gen, parser)) as frames:
                         async for frame in frames:
@@ -1030,7 +938,37 @@ async def _handle_completions(api: str, request: Request):
                                 if stream_flag
                                 else (completion_tokens + usage.get("completion_tokens", 0))
                             )
-                            if should_recompute(choices):
+                            if any(item.get("stop_reason") == "recomputed" for item in choices):
+                                if not chat_flag and not isinstance(origin_prompt, str):
+                                    raise RecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; only a single text prompt "
+                                        "can be resumed. Please resend the complete request."
+                                    )
+                                if req_data.get("stop"):
+                                    raise StopRecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; resuming requests with stop strings "
+                                        "is unsupported because cross-attempt stop matching cannot be preserved. "
+                                        "Please resend the complete request."
+                                    )
+                                if any(
+                                    float(req_data.get(name) or 0) != 0
+                                    for name in ("frequency_penalty", "presence_penalty")
+                                ):
+                                    raise RecomputeUnsupportedError(
+                                        "Generation was interrupted by recompute; resuming with nonzero "
+                                        "frequency_penalty or presence_penalty would lose generated token counts. "
+                                        "Please resend the complete request."
+                                    )
+                                if len(request_ids_api) > 1 or len(choices) != 1:
+                                    raise RecomputeUnsupportedError(
+                                        "Cannot replay a recomputed multi-choice or batched completion"
+                                    )
+                                # Do not allocate fresh KV destinations forever for the same input.
+                                empty_recomputes = empty_recomputes + 1 if generated_token == prefix[0] else 0
+                                if empty_recomputes > max(1, global_args.max_retries):
+                                    raise RecomputeUnsupportedError(
+                                        "The decoder could not resume generation after repeated recomputes."
+                                    )
                                 retry = True
                                 retry_count += 1
                                 previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
@@ -1056,8 +994,7 @@ async def _handle_completions(api: str, request: Request):
                                     previous_max_tokens,
                                     req_data["max_tokens"],
                                 )
-                                recompute_prefix = (generated_token, completion_tokens, public_response_id)
-                                await prepare_retry()
+                                await next_attempt()
                                 break
                             if not stream_flag:
                                 # Non-streaming: merge into final_document instead
@@ -1266,91 +1203,9 @@ async def dispatch_prefill_batch(
         proxy_state.release_prefiller_kv(prefiller_idx, prefiller_score)
 
 
-async def _dispatch_registered_prompt(record, request_id: str, entry: PrefillTicket):
-    """Dispatch each ready child without waiting for D to admit its siblings."""
-    data, length, api, parent = record
-    try:
-        ids = proxy_state.metaserver_expected_ids[parent]
-        if len(ids) > 1:
-            index = ids.index(request_id)
-            data = dict(data, prompt=[data["prompt"][index]])
-            parent = f"{parent}-{index}"
-        # Withhold all destination information until P has actually started.
-        params = {"prefill_claim": entry.token, "metaserver": metaserver_url(global_args)}
-        await dispatch_prefill_batch(data, length, api, parent, [request_id], {request_id: params})
-        if not entry.owner and not entry.result.done() and len(ids) == 1:
-            # A legacy P can finish local inference without understanding
-            # tickets. Fence the ticket before one direct, non-replayable POST.
-            entry.owner = uuid.uuid4().hex
-            try:
-                await dispatch_prefill_batch(data, length, api, parent, ids, {request_id: entry.params})
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-                entry.owner = None
-                raise
-    except Exception:
-        logger.exception("Prefill failed for %s", request_id)
-        # A gateway error after the claim can precede P reading its
-        # response. Keep the ticket available for the same owner's retry.
-        if entry.owner:
-            return
-    proxy_state.revoke_ticket(entry)
-
-
-async def _register_prompt(params):
-    request_id = params["request_id"]
-    generation = params["remote_request_id"]
-    record = proxy_state.req_data_dict.get(request_id)
-    if record is None and request_id not in proxy_state.registrations:
-        if request_id in proxy_state.not_dispatched:
-            return JSONResponse(status_code=410, content={"not_dispatched": generation})
-        raise HTTPException(status_code=404, detail="Unknown prefill registration")
-    # All registry changes run on the callback owner's event loop. Install
-    # the shared future before the first await so a duplicate cannot redrive P.
-    if request_id not in proxy_state.registrations:
-        if params.get("received"):
-            return {"status": "ok"}
-        loop = asyncio.get_running_loop()
-        entry = PrefillTicket(uuid.uuid4().hex, params, loop.create_future(), time.monotonic() + PREFILL_CLAIM_TIMEOUT)
-        proxy_state.prefill_tickets[entry.token] = proxy_state.registrations[request_id] = entry
-        entry.task = asyncio.create_task(_dispatch_registered_prompt(record, request_id, entry))
-        proxy_state.prefill_tasks.add(entry.task)
-        entry.task.add_done_callback(proxy_state.prefill_tasks.discard)
-    entry = proxy_state.registrations[request_id]
-    if entry.params["remote_request_id"] != generation:
-        return JSONResponse(status_code=410, content={"not_dispatched": generation})
-    if params.get("received"):
-        proxy_state.revoke_ticket(entry)
-        return {"status": "ok"}
-    try:
-        await asyncio.wait_for(asyncio.shield(entry.result), timeout=REGISTRATION_POLL_INTERVAL)
-    except asyncio.TimeoutError:
-        if entry.owner or time.monotonic() < entry.claim_deadline:
-            # D's read deadline is independent of P's queue. Once claimed,
-            # only the sender can decide when writes have stopped.
-            return JSONResponse(status_code=202, content={"pending": generation})
-        proxy_state.revoke_ticket(entry)
-    if not entry.result.result():
-        return JSONResponse(status_code=410, content={"not_dispatched": generation})
-    return {"status": "ok"}
-
-
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
     kv_transfer_params = await request.json()
-    if ticket := kv_transfer_params.get("prefill_claim"):
-        entry = proxy_state.prefill_tickets.get(ticket)
-        owner = kv_transfer_params.get("claim_id")
-        if not owner or entry is None or entry.owner not in (None, owner):
-            raise HTTPException(status_code=410, detail="Prefill registration closed")
-        if kv_transfer_params.get("abandon"):
-            # P explicitly discarded this claim before handing it to a worker.
-            entry.owner = None
-            proxy_state.revoke_ticket(entry)
-            return {"status": "ok"}
-        entry.owner = owner
-        return entry.params
-    if kv_transfer_params.get("use_prefill_claim") and kv_transfer_params.get("remote_request_id"):
-        return await _register_prompt(kv_transfer_params)
     request_id = kv_transfer_params.get("request_id")
     async with proxy_state.metaserver_lock:
         request_record = proxy_state.req_data_dict.get(request_id)

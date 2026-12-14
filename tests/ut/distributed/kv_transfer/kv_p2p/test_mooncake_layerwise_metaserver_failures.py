@@ -66,9 +66,8 @@ def make_scheduler_worker(service, *, url="http://metaserver/v1/metaserver", all
     scheduler.side_channel_port = 30000
     scheduler._reqs_need_recv = {}
     scheduler._reqs_need_send_layerwise = {}
+    scheduler._cancelled_sends = []
     scheduler._metaserver_futures = {}
-    scheduler._abandon_futures = set()
-    scheduler._prefill_claims = {}
     scheduler.executor = cast(Any, ControlledExecutor())
     if service is None:
         client = MetaserverClient(SimpleNamespace(kv_transfer_config=KVTransferConfig()))
@@ -157,7 +156,7 @@ def test_definite_no_dispatch_failure_finishes_wait_and_releases_aborted_load(ur
         upstream_consume(scheduler, request, results, aborted=aborted)
 
 
-@pytest.mark.parametrize("failure", ["503", "read", "write"])
+@pytest.mark.parametrize("failure", [404, 410, 503, "read", "write"])
 @pytest.mark.parametrize("aborted", [False, True])
 @pytest.mark.parametrize("sender_failed", [False, True])
 def test_uncertain_dispatch_waits_for_every_sender_and_uses_transfer_outcome(failure, aborted, sender_failed):
@@ -165,8 +164,8 @@ def test_uncertain_dispatch_waits_for_every_sender_and_uses_transfer_outcome(fai
 
     def service(request):
         calls.append(request)
-        if failure == "503":
-            return httpx.Response(503, request=request)
+        if isinstance(failure, int):
+            return httpx.Response(failure, request=request)
         raise (httpx.ReadTimeout if failure == "read" else httpx.WriteTimeout)("reply lost")
 
     scheduler, worker, receiver, request, client = make_scheduler_worker(service)
@@ -259,15 +258,48 @@ def test_terminal_before_initial_metadata_survives_read_timeout(sender_failed):
         assert not worker.get_transfer_results().finished_recving
 
 
-def test_cancel_before_executor_dispatch_still_delivers_receive_completion():
-    service = MagicMock()
-    scheduler, worker, _, request, client = make_scheduler_worker(service)
+@pytest.mark.parametrize("undispatched", [True, False])
+def test_failed_batch_member_skips_only_before_dispatch(undispatched):
+    scheduler, worker, _, request, client = make_scheduler_worker(MagicMock(), allocate=False)
     with closing(client):
+        request.kv_transfer_params["notify_local_prefill"] = True
+        scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(7)],)), 128)
+        error = MetaserverError("registration failed", definitely_not_dispatched=undispatched)
+        scheduler.executor.future.set_exception(error)
+        assert deliver_metadata(scheduler, worker).metaserver_errors == {request.request_id: undispatched}
+        msg = scheduler.executor.kwargs["message"]
+        assert bool(msg.get("skip_prefill")) == undispatched
+        assert ("remote_block_ids" in msg) != undispatched
+
+
+@pytest.mark.parametrize("batch,deferred", [(False, False), (True, False), (True, True)])
+def test_cancel_before_executor_dispatch_retires_registration(batch, deferred):
+    service = MagicMock(side_effect=lambda post: httpx.Response(200, request=post))
+    scheduler, worker, _, request, client = make_scheduler_worker(service, allocate=False)
+    with closing(client):
+        request.kv_transfer_params["notify_local_prefill"] = batch
+        if not deferred:
+            scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(7)],)), 128)
         scheduler.request_finished_all_groups(request, ([7],))
-        assert scheduler.executor.future.cancelled()
+        if not deferred:
+            assert scheduler._metaserver_futures[request.request_id].cancelled()
+        notification = scheduler.executor.future
+        scheduler.request_finished(request, [])
+        assert scheduler.executor.future is notification
         scheduler.executor.run()
-        service.assert_not_called()
+        if batch:
+            service.assert_called_once()
+            assert json.loads(service.call_args.args[0].content) == {
+                "request_id": "cmpl-user",
+                "remote_request_id": request.request_id,
+                "skip_prefill": True,
+            }
+        else:
+            service.assert_not_called()
         metadata = deliver_metadata(scheduler, worker)
+        if deferred:
+            assert not metadata.requests and not metadata.metaserver_errors
+            return
         assert request.request_id in metadata.requests
         assert metadata.metaserver_errors == {request.request_id: True}
         results = worker.get_transfer_results()
@@ -281,6 +313,9 @@ def test_late_http_error_cannot_reopen_completed_receive(safe_to_release):
     with closing(client):
         future = scheduler.executor.future
         assert future.set_running_or_notify_cancel()
+        request.kv_transfer_params["notify_local_prefill"] = True
+        scheduler.request_finished(request, [])
+        assert scheduler.executor.future is future
         deliver_metadata(scheduler, worker)
         receiver.update_done_task(("cmpl-user", request.request_id), 1, "producer:30000")
         results = worker.get_transfer_results()
@@ -395,29 +430,3 @@ def test_zero_external_tokens_preserve_independent_producer_bookkeeping():
         assert not scheduler._reqs_need_recv and not scheduler._metaserver_futures
         assert not hasattr(scheduler.executor, "future")
         service.assert_not_called()
-
-
-@pytest.mark.parametrize("lost", ["503", "read", "unreachable"])
-def test_registration_rechecks_only_its_own_generation_after_a_lost_reply(lost):
-    calls = []
-
-    def service(post):
-        calls.append(json.loads(post.content))
-        # Each valid pending reply starts a new poll. Transient losses
-        # between polls must not consume a future poll's retry budget.
-        if len(calls) <= (2 if lost == "unreachable" else 6):
-            if len(calls) % 2:
-                return httpx.Response(202, json={"pending": "one"})
-            if lost == "503":
-                return httpx.Response(503)
-            raise httpx.ReadTimeout("reply lost")
-        if lost == "unreachable":
-            raise httpx.ConnectError("closed")
-        return httpx.Response(410, json={"not_dispatched": "one"})
-
-    scheduler, _, _, _, client = make_scheduler_worker(service, allocate=False)
-    message = {"use_prefill_claim": True, "remote_request_id": "one"}
-    with closing(client), pytest.raises(MetaserverError) as error:
-        scheduler.metaserver_client.access("http://proxy", message)
-    assert error.value.definitely_not_dispatched == (lost != "unreachable")
-    assert calls == [message] * (4 if lost == "unreachable" else 7)

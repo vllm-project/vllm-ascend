@@ -25,7 +25,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector imp
     MooncakeLayerwiseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import metaserver
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import scheduler as layerwise_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import worker as layerwise_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.metaserver import MetaserverClient
 
@@ -57,16 +56,6 @@ def test_scheduler_shutdown_order_and_idempotent(fails):
     scheduler.shutdown()
 
     assert resources.mock_calls == [call.client.close(), call.executor.shutdown(wait=True, cancel_futures=True)]
-
-
-def test_shutdown_allows_slow_abandon_queue_to_drain_while_progressing():
-    scheduler = _make_scheduler(MagicMock(), MagicMock())
-    first, second = MagicMock(), MagicMock()
-    scheduler._abandon_futures = {first, second}
-    # Two batches together can exceed a single HTTP read deadline.
-    with patch.object(layerwise_scheduler, "wait", side_effect=[({first}, {second}), ({second}, set())]) as wait:
-        scheduler.shutdown()
-    assert [call.args[0] for call in wait.call_args_list] == [{first, second}, {second}]
 
 
 def _assert_bounded_scheduler_shutdown(client, url, request_started):
@@ -410,36 +399,3 @@ def test_sending_thread_drops_queued_tasks_at_shutdown():
 
     assert sending_thread._drop_queued_send_tasks() == 2
     assert sending_thread.send_queue.empty()
-
-
-@pytest.mark.parametrize("finished", [False, True])
-def test_shutdown_relinquishes_prefill_before_closing_client(finished):
-    # Immediate engine shutdown can queue abandonment behind a claim whose
-    # reply has not arrived. Neither operation has handed blocks to a worker.
-    client = MagicMock()
-    scheduler = _make_scheduler(client, ThreadPoolExecutor(max_workers=1))
-    scheduler._reqs_need_send_layerwise = {}
-    scheduler._abandon_futures = set()
-    request = types.SimpleNamespace(request_id="queued")
-    message = {"prefill_claim": "ticket", "claim_id": "owner"}
-    entered = threading.Event()
-
-    def claim(url, data):
-        if not data.get("abandon"):
-            entered.set()
-            threading.Event().wait(0.15)
-        return {}
-
-    client.claim.side_effect = claim
-    future = scheduler._submit_metaserver("proxy", message)
-    scheduler._prefill_claims = {request.request_id: ("proxy", message, future)}
-    assert entered.wait(2)
-    if finished:
-        scheduler.request_finished(request, [])
-    scheduler.shutdown()
-    assert client.mock_calls == [
-        call.claim("proxy", message),
-        call.claim("proxy", dict(message, abandon=True)),
-        call.close(),
-    ]
-    assert not scheduler._abandon_futures and not scheduler._prefill_claims

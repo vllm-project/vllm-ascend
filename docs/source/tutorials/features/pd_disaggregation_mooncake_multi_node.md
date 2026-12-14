@@ -1281,20 +1281,13 @@ The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
 `regex`, and `uvicorn` on the proxy host.
 
-For V1 layerwise transfers, upgrade prefill (P) servers first, then decode (D)
-servers and finally the example proxy. With matching versions, the proxy dispatches
-uncached prompts independently. Use one prompt per request during upgrades.
-For rollback, drain requests and restore the proxy before the endpoints.
-Use `n=1` with the layerwise proxy. Send each prompt embedding in its own
-request without a separate `prompt` field.
-
-In multi-worker mode, clients use `--port`. D registers its target blocks with
-the owning worker on ports `--port + 1` through `--port + --workers`. V1 also
-requires P to reach these ports to claim the destination before transfer. For example,
-`--port 1999 --workers 4` requires port `1999` for clients and ports `2000`–`2003`
-for callbacks. All five ports must be free on the proxy host. The highest callback
-port must not exceed `65535`. With `--workers 1`, callbacks use `--port`.
-The proxy supplies the callback URL automatically.
+In layerwise multi-worker mode, clients use `--port`, while D nodes send callbacks
+directly to the owning worker on ports `--port + 1` through `--port + --workers`.
+For example, `--port 1999 --workers 4` requires port `1999` for clients and ports
+`2000`–`2003` reachable from D nodes. All five ports must be free on the proxy
+host, including when P/D services run on the same host. The highest callback port
+must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
+ports are needed. The proxy supplies the callback URL to D automatically.
 
 Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
 
@@ -1425,7 +1418,7 @@ Both proxies share the following backend options.
 | Parameter | Applies to | Default | Example value | Meaning and constraints |
 | --- | --- | --- | --- | --- |
 | `--port` | Both | `9000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`. |
-| `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes and, for V1, P nodes. |
+| `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
 | `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
 | `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
 | `--prefiller-ports` | Both | `8001` | `7100 7101 7100 7101` | P-instance ports. Each host-port pair must be unique and reachable. |

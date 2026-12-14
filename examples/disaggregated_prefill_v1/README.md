@@ -5,15 +5,10 @@ Both example proxies default to four request-handling workers sharing the proxy 
 Both proxies default to port `9000`. The layerwise proxy additionally listens on
 one metaserver TCP port per worker:
 `--port + 1` through `--port + --workers`. For `--port 9000 --workers 4`, clients use
-`9000` and D nodes must reach `9001`–`9004` on the proxy host.
-V1 prefill nodes also use these ports to claim a destination. Reserve the full port
+`9000` and D nodes must reach `9001`–`9004` on the proxy host. Reserve the full port
 range without overlapping backend services and open the callback ports in the
-firewall. With `--workers 1`, callbacks use `--port` instead. The non-layerwise
+firewall. With `--workers 1`, D callbacks use `--port` instead. The non-layerwise
 proxy does not need these additional callback ports.
-
-Use `n=1` with the layerwise proxy. Send each prompt embedding separately
-without a `prompt` field. Unsupported input combinations return HTTP `400`
-before the proxy reserves a decoder.
 
 After recompute, the layerwise proxy can resume single-choice Chat or a single
 text Completion prompt without stop strings and with zero frequency and

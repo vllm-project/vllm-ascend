@@ -3,7 +3,7 @@
 
 import logging
 import threading
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -31,8 +31,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.block_selecti
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.endpoints import layerwise_scheduler_base_port
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import get_external_request_id
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.metaserver import (
-    METASERVER_CONNECT_ATTEMPTS,
-    METASERVER_READ_TIMEOUT_SECONDS,
     MetaserverClient,
     MetaserverError,
 )
@@ -78,7 +76,7 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         # the scheduler. Used to make metadata passed to Worker.
         self._reqs_need_recv: dict[str, tuple[Request, list[int], list[list[int]]]] = {}
         self._reqs_need_send_layerwise: dict[str, SendReqInfo] = {}
-        self._cancelled_sends: dict[str, ReqMeta] = {}
+        self._cancelled_sends: list[tuple[str, ReqMeta]] = []
         self.need_truncate = has_attn_mamba_hybrid_cache(kv_cache_config)
         self._state_groups = frozenset(
             idx
@@ -88,8 +86,6 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         self.executor = ThreadPoolExecutor(32)
         self.metaserver_client = MetaserverClient(vllm_config)
         self._metaserver_futures: dict[str, Future[None]] = {}
-        self._prefill_claims: dict[str, tuple[str, dict, Future]] = {}
-        self._abandon_futures: set[Future] = set()
         self._shutdown_complete = False
 
     def shutdown(self) -> None:
@@ -97,19 +93,10 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         if getattr(self, "_shutdown_complete", False):
             return
         self._shutdown_complete = True
-        # During an immediate shutdown finish_requests can enqueue the last
-        # abandon behind an in-flight claim. Drain only these acknowledgements
-        # before closing the client and cancelling remaining registrations.
-        for req_id in list(getattr(self, "_prefill_claims", {})):
-            self._abandon_prefill(req_id)
-        pending: set[Future] = getattr(self, "_abandon_futures", set()).copy()
-        # A healthy backlog can take several rounds of the executor pool.
-        # Bound the time without progress, independently of the queue depth.
-        while pending:
-            done, pending = wait(pending, timeout=METASERVER_READ_TIMEOUT_SECONDS, return_when=FIRST_COMPLETED)
-            if not done:
-                logger.warning("Timed out relinquishing %d pending prefill claims", len(pending))
-                break
+        # Close first: queued tasks and later retries fail immediately instead
+        # of starting new posts. An in-flight post is not interrupted by close;
+        # the finite read timeout bounds it instead, so wait=True cannot block
+        # forever. cancel_futures drops the queued requests.
         try:
             self.metaserver_client.close()
         except Exception as error:
@@ -119,7 +106,6 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         except Exception as error:
             logger.warning("Failed to shutdown layerwise scheduler executor. error=%s. ", error)
         getattr(self, "_metaserver_futures", {}).clear()
-        getattr(self, "_prefill_claims", {}).clear()
         logger.info("MooncakeLayerwiseConnectorScheduler shutdown complete. engine_id=%s", self.engine_id)
 
     @staticmethod
@@ -142,27 +128,24 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         # The cache lookup must reserve a forward token *after* truncation.
         # Otherwise a warm N - 1 prefix can cover the entire producer prompt.
         params = self._request_params(request)
-        if not params:
+        if not params or not params.get("do_remote_decode"):
             return
-        if (params.get("do_remote_decode") or params.get("prefill_claim")) and self.need_truncate:
+        if self.need_truncate:
             request.kv_transfer_params = params.copy()
             truncate_request_for_prefill(
                 request,
                 hash_block_size=self.kv_cache_config.hash_block_size,
                 num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
             )
-        # Run the lookup while P waits for a scheduler slot. An engine
-        # that rejects a request still enqueues it before aborting it.
-        if (
-            params.get("prefill_claim")
-            and not getattr(request, "abort_immediately", False)
-            and request.request_id not in self._prefill_claims
-        ):
-            url = params["metaserver"]
-            message = {"prefill_claim": params["prefill_claim"], "claim_id": uuid4().hex}
-            self._prefill_claims[request.request_id] = url, message, self._submit_metaserver(url, message)
 
-    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
+        # D has already registered its destination. P can be cancelled while
+        # queued, even before update_state_after_alloc supplies source blocks.
+        if params.get("remote_request_id") and not params.get("do_virtual"):
+            self._reqs_need_send_layerwise[request.request_id] = SendReqInfo(
+                local_block_ids=[], local_transferred_tokens=0, local_computed_tokens=0, request=request
+            )
+
+    def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         """
         For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
@@ -179,24 +162,6 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         """
 
         params = self._request_params(request)
-        if params and params.get("prefill_claim"):
-            if getattr(request, "abort_immediately", False):
-                return 0, False
-            if request.request_id not in self._prefill_claims:
-                self.on_new_request(request)
-                params = request.kv_transfer_params
-                assert params is not None
-            _, _, future = self._prefill_claims[request.request_id]
-            if not future.done():
-                return None, False
-            try:
-                destination = future.result()
-            except Exception as error:
-                logger.warning("Prefill claim failed for %s: %s", request.request_id, error)
-                destination = {}
-            if not destination:
-                self._prefill_claims.pop(request.request_id)
-            request.kv_transfer_params = params = {**destination, "_p_side_truncated": params.get("_p_side_truncated")}
         logger.debug(
             "MooncakeLayerwiseConnector get_num_new_matched_tokens: num_computed_tokens=%s, kv_transfer_params=%s",
             num_computed_tokens,
@@ -207,6 +172,8 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
             # Recompute schedulers can consult us for scored prompts even
             # though vLLM forbids using external KV for these rows.
             if getattr(request, "skip_reading_external_kv", False):
+                # A scored child still needs its own local-hit notification.
+                request.kv_transfer_params = params.copy()
                 return 0, False
             # The immediate allocation hook sees zero computed tokens, while
             # deferred loads see local + external. Retain the scheduler's
@@ -236,21 +203,7 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
             # A local hit never enters the receive lifecycle.
             params.pop("_local_prefix_tokens", None)
             params["do_remote_prefill"] = False
-            if (
-                params.get("notify_local_prefill")
-                and not params.get("do_virtual")
-                and not params.get("use_prefill_claim")
-            ):
-                # This notification belongs to the batch, not the receive
-                # lifetime. Finishing the local request must not cancel it.
-                self._submit_metaserver(
-                    url=params.get("metaserver"),
-                    message={
-                        "request_id": get_external_request_id(request.request_id),
-                        "remote_request_id": request.request_id,
-                        "skip_prefill": True,
-                    },
-                )
+            self._notify_skip_prefill(request)
 
         if params is not None and params.get("do_remote_prefill"):
             do_virtual = params.get("do_virtual", False)
@@ -299,13 +252,12 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
                 remote_cached_tokens=remote_cached_tokens,
             )
             if not do_virtual:
-                if params.get("use_prefill_claim"):
-                    kv_transfer_params["use_prefill_claim"] = True
-                elif params.get("notify_local_prefill"):
+                if params.get("notify_local_prefill"):
                     kv_transfer_params["notify_local_prefill"] = True
-                self._submit_metaserver(
-                    url=params.get("metaserver"), message=kv_transfer_params, request_id=request.request_id
-                )
+                future = self._submit_metaserver(url=params.get("metaserver"), message=kv_transfer_params)
+                self._metaserver_futures[request.request_id] = future
+                if params.get("notify_local_prefill"):
+                    self._notify_skip_prefill(request, future)
 
         # Layerwise prefiller add request need send
         if params is not None and params.get("do_remote_decode"):
@@ -321,7 +273,7 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
                 local_transferred_tokens=params["remote_cached_tokens"],
                 local_computed_tokens=0,
                 request=request,
-                last_chunk=prior.last_chunk if prior else None,
+                last_chunk=prior.last_chunk if prior and prior.request is request else None,
             )
 
     def build_connector_meta(
@@ -348,8 +300,8 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
             self._reqs_need_recv.clear()
             self._collect_metaserver_errors(meta)
         else:
-            meta.cancelled_sends = getattr(self, "_cancelled_sends", {})
-            self._cancelled_sends = {}
+            meta.cancelled_sends = getattr(self, "_cancelled_sends", [])
+            self._cancelled_sends = []
             cached = scheduler_output.scheduled_cached_reqs
             pending = self._reqs_need_send_layerwise
             for req_id, new_blocks in zip(cached.req_ids, cached.new_block_ids):
@@ -368,7 +320,6 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
                 info.update_computed_tokens(computed.get(req_id, 0) + scheduled - len(draft))
                 blocks, transferred, total, request = info.unpack()
                 params = request.kv_transfer_params
-                getattr(self, "_prefill_claims", {}).pop(req_id, None)
                 prompt_len = len(request.all_token_ids)
                 chunk_finish = total >= prompt_len
                 meta.add_new_req(
@@ -405,24 +356,45 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
                     info.last_chunk = meta.requests[req_id]
         return meta
 
-    def _submit_metaserver(self, url: Any, message: dict[str, Any], request_id: str | None = None) -> Future[Any]:
+    def _notify_skip_prefill(self, request: "Request", registration: Future[None] | None = None) -> None:
+        # A batch needs one registration per child. Never publish block IDs
+        # for a local hit or a load that was cancelled or failed before dispatch.
+        params = request.kv_transfer_params
+        if not params or not params.get("notify_local_prefill") or params.get("do_virtual"):
+            return
+        url = params.get("metaserver")
+        message = {
+            "request_id": get_external_request_id(request.request_id),
+            "remote_request_id": params.get("remote_request_id", request.request_id),
+            "skip_prefill": True,
+        }
+        if registration is None:
+            self._submit_metaserver(url=url, message=message)
+            return
+
+        def on_failure(future: Future[None]) -> None:
+            if future.cancelled():  # request_finished handles queued cancellations.
+                return
+            error = future.exception()
+            if isinstance(error, MetaserverError) and error.definitely_not_dispatched:
+                self._submit_metaserver(url=url, message=message)
+
+        registration.add_done_callback(on_failure)
+
+    def _submit_metaserver(self, url: Any, message: dict[str, Any]) -> Future[None]:
         # ThreadPoolExecutor queues work before starting a new thread. Even
         # if submit raises, another worker can pick up that registration.
         gate = threading.RLock()
         accepted = False
         deferred = False
 
-        def send(url, message):
+        def send(url, message) -> None:
             nonlocal deferred
             with gate:
                 if not accepted:
                     deferred = True
                     return
-            if request_id is not None and message.get("use_prefill_claim"):
-                return self.metaserver_client.access(
-                    url, message, received=lambda: self._metaserver_futures.get(request_id) is not future
-                )
-            return self._access_metaserver(url, message)
+            self._access_metaserver(url, message)
 
         with gate:
             try:
@@ -430,25 +402,22 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
             except RuntimeError as error:
                 future = Future()
                 future.set_exception(MetaserverError(str(error), definitely_not_dispatched=True))
-            else:
-                accepted = True
-                if deferred:
-                    future = Future()
-            if request_id is not None:
-                self._metaserver_futures[request_id] = future
+                return future
+            accepted = True
 
         # Only a synchronous executor can reenter the gate before submit
         # returns. Run its deferred POST now and preserve any HTTP error.
-        if accepted and deferred:
+        if deferred:
+            future = Future()
             try:
-                future.set_result(send(url, message))
+                self._access_metaserver(url, message)
             except Exception as error:
                 future.set_exception(error)
+            else:
+                future.set_result(None)
         return future
 
     def _access_metaserver(self, url, message):
-        if "prefill_claim" in message:
-            return self.metaserver_client.claim(url, message)
         self.metaserver_client.access(url, message)
 
     def _collect_metaserver_errors(self, metadata: MooncakeLayerwiseConnectorMetadata) -> None:
@@ -482,25 +451,6 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
             if future is not None:
                 future.cancel()
 
-    def _abandon_prefill(self, request_id: str) -> None:
-        # Only claims not yet handed to a worker can be relinquished here.
-        claim = getattr(self, "_prefill_claims", {}).pop(request_id, None)
-        if claim is None:
-            return
-        url, message, pending = claim
-        if pending.cancel():
-            return
-        # A rejected pool expansion can leave a gated task in the queue.
-        # Retry the same abandonment. The rejected task cannot send.
-        abandon = dict(message, abandon=True)
-        for _ in range(METASERVER_CONNECT_ATTEMPTS):
-            future = self._submit_metaserver(url, abandon)
-            if not future.done() or not isinstance(future.exception(), MetaserverError):
-                self._abandon_futures.add(future)
-                future.add_done_callback(self._abandon_futures.discard)
-                return
-        logger.warning("Could not submit prefill cancellation for %s", request_id)
-
     def request_finished(
         self,
         request: "Request",
@@ -510,27 +460,62 @@ class MooncakeLayerwiseConnectorScheduler(MooncakeConnectorSchedulerBase):
         Once a request is finished, determine whether request blocks
         should be freed now or will be sent asynchronously and freed later.
         """
-        info = self._reqs_need_send_layerwise.pop(request.request_id, None)
-        if info is not None and info.last_chunk is not None:
+        info = self._reqs_need_send_layerwise.get(request.request_id)
+        if info is not None and info.request is request:
+            del self._reqs_need_send_layerwise[request.request_id]
+            self._cancel_send(info)
+        future = getattr(self, "_metaserver_futures", {}).get(request.request_id)
+        # cancel() also returns True for an already cancelled future. Only the
+        # first cancellation before dispatch owes the proxy a skip notification.
+        if future is not None and not future.done() and future.cancel():
+            # Retain the cancelled future for the aborted load's terminal result.
+            self._notify_skip_prefill(request)
+        elif future is None:
+            # A deferred load can be cancelled before update_state_after_alloc.
+            params = getattr(request, "kv_transfer_params", None)
+            if params and params.get("do_remote_prefill") and params.get("notify_local_prefill"):
+                request.kv_transfer_params = dict(params, do_remote_prefill=False)
+                self._notify_skip_prefill(request)
+        return False, None
+
+    def _cancel_send(self, info: SendReqInfo) -> None:
+        request = info.request
+        if info.last_chunk is not None:
             # The worker must drain the partial writes before D can release
             # this destination. Only the routing information survives abort.
             last = info.last_chunk
-            self._cancelled_sends[request.request_id] = replace(
+            cancelled = replace(
                 last,
                 chunk_finish=True,
                 local_block_ids=[[] for _ in last.local_block_ids],
                 remote_block_ids=[[] for _ in last.remote_block_ids],
             )
-        self._abandon_prefill(request.request_id)
-        future = getattr(self, "_metaserver_futures", {}).get(request.request_id)
-        if future is not None:
-            # Cancellation succeeds only before the executor starts this POST.
-            # Keep the future so build_connector_meta still emits a safe
-            # terminal receive result for the scheduler's aborted async load.
-            future.cancel()
-        # Layerwise sends drain before model output; release scheduler references
-        # even when a partial prefill is cancelled before its final chunk.
-        return False, None
+            self._cancelled_sends.append((request.request_id, cancelled))
+            return
+
+        # Before the first forward only the decoder's registration exists.
+        # Use its original suffix and sender quorum without retaining any KV.
+        params = getattr(request, "kv_transfer_params", None)
+        if (
+            not params
+            or params.get("do_virtual")
+            or not params.get("do_remote_decode")
+            or not params.get("remote_request_id")
+            or not params.get("remote_block_ids")
+            or not params.get("remote_host")
+            or not params.get("remote_port")
+        ):
+            return
+        metadata = MooncakeLayerwiseConnectorMetadata()
+        metadata.add_new_req(
+            request_id=request.request_id,
+            local_block_ids=[[] for _ in self.block_size],
+            kv_transfer_params=dict(params, remote_block_ids=[[] for _ in self.block_size]),
+            chunk_finish=True,
+            prompt_len=len(request.all_token_ids),
+            remote_cache_tokens=params["remote_cached_tokens"],
+        )
+        self._cancelled_sends.append((request.request_id, metadata.requests[request.request_id]))
 
     def request_finished_all_groups(
         self,

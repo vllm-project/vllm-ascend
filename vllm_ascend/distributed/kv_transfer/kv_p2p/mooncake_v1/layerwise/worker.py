@@ -952,16 +952,16 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             send_task_factory=SendTask,
         )
 
-    def _fail_cancelled_sends(self, cancelled: dict[str, ReqMeta]) -> None:
+    def _fail_cancelled_sends(self, cancelled: list[tuple[str, ReqMeta]]) -> None:
         """Reconstruct the final sender quorum even if no full block was sent."""
         self.wait_for_save()
         assert self.kv_send_layer_thread is not None
-        self.kv_send_layer_thread.retire_finished_requests(set(cancelled))
+        self.kv_send_layer_thread.retire_finished_requests({req_id for req_id, _ in cancelled})
         # Hybrid models require every Mamba shard. Otherwise attention
         # groups share a final quorum, including any idle CP ranks.
         state_group = next((i for i, spec in enumerate(self.kv_cache_specs) if isinstance(spec, MambaSpec)), None)
         split = self._get_kv_split_metadata if state_group is None else self._get_kv_split_metadata_for_mamba
-        for req_id, req in cancelled.items():
+        for req_id, req in cancelled:
             routes = split(req, 0, req_id, state_group or 0, completion_only=True)
             for (host, port), route in routes.items():
                 peer = replace(req, remote_host=host, remote_port=port, trans_count=[route["trans_count"]])

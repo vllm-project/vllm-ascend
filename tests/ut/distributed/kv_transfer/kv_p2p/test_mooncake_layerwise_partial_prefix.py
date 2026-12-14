@@ -267,10 +267,12 @@ def test_pcp_counts_only_suffix_writers_and_drains_prior_chunk_failure():
         assert not thread.failed_reqs
 
 
-@pytest.mark.parametrize("end,hybrid", [(64, False), (256, False), (256, True)])
-def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end, hybrid):
+@pytest.mark.parametrize("end,hybrid", [(None, False), (0, True), (64, False), (256, False), (256, True)])
+def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end, hybrid, monkeypatch):
     # Rank 1 writes the first uncached page. Rank 2 has no work until
     # the missing last chunk. A shorter first chunk uses no rank at all.
+    if end is None:
+        monkeypatch.setenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "1")
     scheduler, decoder, receiver, receive, client = make_scheduler_worker(None, allocate=False)
     client.close()
     groups = 2 if hybrid else 1
@@ -284,20 +286,37 @@ def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end
     params = scheduler.executor.kwargs["message"]
     req = SimpleNamespace(request_id="req", all_token_ids=receive.prompt_token_ids, kv_transfer_params=params)
     blocks = KVCacheBlocks(tuple([KVCacheBlock(10), KVCacheBlock(11)] for _ in range(groups)))
-    scheduler.update_state_after_alloc(req, blocks, 0)
+    scheduler.on_new_request(req)
     output = SchedulerOutput.make_empty()
-    output.num_scheduled_tokens["req"] = end
+    # Cancel in the admission queue, after allocation or after a partial forward.
+    if end is not None:
+        scheduler.update_state_after_alloc(req, blocks, 0)
+    if end:
+        output.num_scheduled_tokens["req"] = end
     first = scheduler.build_connector_meta(output)
     if end == 256 and not hybrid:
         # Preemption followed by a sibling connector's async pool hit:
         # cancellation can precede the first forward with the new blocks.
         scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(12)],)), 0)
     scheduler.request_finished(req, [])
+    generations = [params["remote_request_id"]]
+    if end is None:
+        # P can queue and cancel another generation under the same ID before
+        # any worker gets the first cancellation.
+        next_params = dict(params, remote_request_id="next")
+        next_req = SimpleNamespace(request_id="req", all_token_ids=req.all_token_ids, kv_transfer_params=next_params)
+        scheduler.on_new_request(next_req)
+        scheduler.request_finished(next_req, [])
+        generations.append("next")
     output = SchedulerOutput.make_empty()
     output.finished_req_ids.add("req")
     retired = scheduler.build_connector_meta(output)
+    scheduler.request_finished_all_groups(req, ())
     assert not retired.requests and not scheduler.build_connector_meta(output).cancelled_sends
-    assert not first.requests["req"].chunk_finish
+    if end:
+        assert not first.requests["req"].chunk_finish
+    else:
+        assert not first.requests
     layers = {"kv": _producer(0).kv_cache_specs[0]}
     if hybrid:
         layers["state"] = MambaSpec(block_size=128, shapes=((2, 3), (2, 2)), dtypes=(torch.float32, torch.float32))
@@ -312,9 +331,10 @@ def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end
         if not hybrid and rank not in (1, 2):
             worker.send_done_send_signal.assert_not_called()
             continue
-        sent = worker.send_done_send_signal.call_args
-        producer_id, route, group = sent.args
-        assert producer_id == "req" and not sent.kwargs["trans_flag"]
+        notifications = worker.send_done_send_signal.call_args_list
+        assert [call.args[1].remote_request_id for call in notifications] == generations
+        assert all(call.args[0] == "req" and not call.kwargs["trans_flag"] for call in notifications)
+        _, route, group = notifications[0].args
         assert route.remote_port == 30000 and not any(route.local_block_ids) and not any(route.remote_block_ids)
         receiver.update_failed_task(
             (route.remote_external_request_id, route.remote_request_id), route.trans_count[group], f"P{rank}"
@@ -322,6 +342,28 @@ def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end
         result = decoder.get_transfer_results()
         expected = {receive.request_id} if rank == (3 if hybrid else 2) else set()
         assert result.finished_recving == result.failed_recving == expected
+
+
+@pytest.mark.parametrize("case", ["unregistered", "local", "virtual", "completed"])
+def test_finish_without_pending_send_does_not_report_failure(case):
+    scheduler, _, _, _, client = make_scheduler_worker(None)
+    client.close()
+    scheduler.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_consumer=False))
+    params = scheduler.executor.kwargs["message"]
+    req = SimpleNamespace(request_id="req", all_token_ids=list(range(128)), kv_transfer_params=params)
+    if case == "local":
+        req.kv_transfer_params = None
+    elif case == "virtual":
+        params["do_virtual"] = True
+    if case != "unregistered":
+        scheduler.on_new_request(req)
+    if case == "completed":
+        scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(10)],)), 0)
+        output = SchedulerOutput.make_empty()
+        output.num_scheduled_tokens["req"] = 128
+        assert scheduler.build_connector_meta(output).requests["req"].chunk_finish
+    scheduler.request_finished(req, [])
+    assert not scheduler.build_connector_meta(SchedulerOutput.make_empty()).cancelled_sends
 
 
 @pytest.mark.parametrize("sizes", [(128, 256), (256, 128)])
@@ -445,3 +487,4 @@ def test_prompt_scoring_never_requests_remote_prefill():
         assert scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
         scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(7)],)), 0)
         assert not scheduler._reqs_need_recv and not scheduler._metaserver_futures
+        assert template.kv_transfer_params["do_remote_prefill"]

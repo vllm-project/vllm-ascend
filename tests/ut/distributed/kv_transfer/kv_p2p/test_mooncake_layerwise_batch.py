@@ -107,7 +107,7 @@ def _check_completions(plans, parent, active, worker, receiver):
     "hits", [(False, False), (True, False), (False, True), (True, True), (True, False, True, False), (False,) * 33]
 )
 @pytest.mark.parametrize("tokenized", [False, True])
-def test_legacy_batch_preserves_each_decoder_destination(monkeypatch, proxy_state, hits, tokenized):
+def test_layerwise_batch_preserves_each_decoder_destination(monkeypatch, proxy_state, hits, tokenized):
     prompts = [[i, i + 1] if tokenized else f"prompt {i}" for i in range(len(hits))]
     active = [i for i, hit in enumerate(hits) if not hit]
 
@@ -124,8 +124,6 @@ def test_legacy_batch_preserves_each_decoder_destination(monkeypatch, proxy_stat
     scheduler.executor.submit = submit
 
     async def decode(client, api, body, *, request_id, **kwargs):
-        # An older proxy only negotiates the original grouped registration.
-        body["kv_transfer_params"].pop("use_prefill_claim")
         for i, hit in enumerate(hits):
             rid = f"cmpl-{request_id}-{i}-aaaaaaaa"
             request = _request(rid, body["kv_transfer_params"], 128 if hit else 0)
@@ -230,7 +228,7 @@ def test_decoder_retry_replaces_prefill_destinations(monkeypatch, proxy_state, r
 
 
 @pytest.mark.parametrize("prompts", [["a"], ["a", "b"]], ids=["queued", "waiting-for-sibling"])
-def test_retiring_legacy_batch_during_registration(monkeypatch, proxy_state, prompts):
+def test_retiring_batch_during_registration(monkeypatch, proxy_state, prompts):
     send = AsyncMock()
     monkeypatch.setattr(proxy, "send_request_to_service", send)
 
@@ -328,205 +326,6 @@ def test_boundary_hit_keeps_aligned_mamba_state_before_speculative_slots(pages, 
     producer._get_kv_split_metadata_for_mamba(plan, 0, "req", 1)
     assert plan.planning_error is None
     assert plan.mamba_state_blocks == {1: (20, 10)}
-
-
-@pytest.mark.parametrize(
-    "failure",
-    ["retired", "unavailable", "transient", "after_claim", "queued", "stuck", "abandon", "late_abort", "lost_post"],
-)
-def test_prefill_destination_has_one_owner(monkeypatch, proxy_state, failure):
-    """Run the D client and the async proxy on opposite sides of an HTTP transport."""
-    parent = "batch"
-    ids = ["cmpl-batch-0", "cmpl-batch-1"]
-    proxy_state.register_request_batch(parent, ids, {"prompt": ["first", "second"]}, 4, "/completions")
-    attempts: list[str] = []
-    claim = {"claim_id": "first"}
-    polled = asyncio.Event()
-    acknowledgements: list[dict] = []
-    monkeypatch.setattr(proxy, "PREFILL_CLAIM_TIMEOUT", 0 if failure == "stuck" else 5)
-    monkeypatch.setattr(proxy, "REGISTRATION_POLL_INTERVAL", 0.1)
-
-    async def prefill(post):
-        data = json.loads(post.content)
-        # D has not admitted the first prompt. Only the second can proceed.
-        assert data["prompt"] == ["second"] and "remote_block_ids" not in data["kv_transfer_params"]
-        token = data["kv_transfer_params"]["prefill_claim"]
-        assert token not in attempts and post.headers["X-Request-Id"] == token
-        attempts.append(token)
-        if failure == "queued":
-            # P is still processing the API request when D first polls.
-            await polled.wait()
-        if failure == "stuck":
-            await asyncio.Event().wait()
-        if failure == "unavailable" or (failure == "transient" and len(attempts) == 1):
-            return httpx.Response(503)
-        if len(attempts) == 2:
-            with pytest.raises(HTTPException, match="410"):
-                await proxy.metaserver(_http_request(dict(claim, prefill_claim=attempts[0])))
-        claim["prefill_claim"] = token
-        destination = await proxy.metaserver(_http_request(claim))
-        assert destination["remote_block_ids"] == [[8]]
-        assert await proxy.metaserver(_http_request(claim)) == destination
-        with pytest.raises(HTTPException, match="410"):
-            await proxy.metaserver(_http_request(dict(claim, claim_id="other")))
-        if failure == "lost_post":
-            await asyncio.Event().wait()
-        if failure == "abandon":
-            await proxy.metaserver(_http_request(dict(claim, abandon=True)))
-        reason = "abort" if failure == "late_abort" else "length"
-        return httpx.Response(503 if failure == "after_claim" else 200, json={"choices": [{"finish_reason": reason}]})
-
-    async def register(msg):
-        if msg.get("received"):
-            acknowledgements.append(msg)
-            if len(acknowledgements) == 1:
-                return httpx.Response(503)
-        reply = await proxy.metaserver(_http_request(msg))
-        if isinstance(reply, dict):
-            return httpx.Response(200, json=reply)
-        if reply.status_code == 202 and failure == "queued":
-            polled.set()
-        elif reply.status_code == 202:
-            # D's HTTP response can end in abort or error before the P
-            # scheduler relinquishes a destination. Only the worker knows
-            # whether the transfer completed.
-            await proxy_state.cleanup_request_batch(parent)
-            if failure == "late_abort":
-                await proxy.metaserver(_http_request(dict(claim, abandon=True)))
-            else:
-                receiver.update_done_task((ids[1], req.request_id), 1, "prefill:32000")
-                result = worker.get_transfer_results()
-                assert result.finished_recving == {req.request_id}
-                scheduler.update_connector_output(result)
-        return httpx.Response(reply.status_code, content=reply.body)
-
-    def service(post):
-        return asyncio.run_coroutine_threadsafe(register(json.loads(post.content)), loop).result(timeout=3)
-
-    scheduler, worker, receiver, req, client = make_scheduler_worker(service, allocate=False)
-
-    async def run():
-        if failure == "retired":
-            await proxy_state.cleanup_request_batch(parent)
-        async with httpx.AsyncClient(base_url="http://p/v1", transport=httpx.MockTransport(prefill)) as http:
-            proxy_state.prefillers[0].client = http
-            await asyncio.to_thread(scheduler.executor.run)
-            await proxy_state.cleanup_request_batch(parent)
-            await asyncio.gather(*proxy_state.prefill_tasks, return_exceptions=True)
-            assert not proxy_state.registrations and not proxy_state.prefill_tickets
-            load = next(iter(proxy_state.scheduler.prefillers.values()))
-            assert load.active_tokens == load.active_kv_cache == 0
-
-    with closing(asyncio.new_event_loop()) as loop, closing(client):
-        req.request_id = ids[1] + "-aaaaaaaa"
-        req.kv_transfer_params["use_prefill_claim"] = True
-        scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(8)],)), 128)
-        deliver_metadata(scheduler, worker)
-        loop.run_until_complete(asyncio.wait_for(run(), timeout=5))
-        metadata = deliver_metadata(scheduler, worker)
-        assert len(attempts) == {"retired": 0, "unavailable": 2, "transient": 2}.get(failure, 1)
-        if failure == "lost_post":
-            assert len(acknowledgements) == 2 and acknowledgements[0] == acknowledgements[1]
-        if failure in ("retired", "unavailable", "stuck", "abandon", "late_abort"):
-            assert metadata.metaserver_errors == {req.request_id: True}
-            result = worker.get_transfer_results()
-            assert result.failed_recving == result.finished_recving == {req.request_id}
-        else:
-            assert not metadata.metaserver_errors
-            if failure in ("transient", "queued"):
-                assert not worker.get_transfer_results().finished_recving
-                receiver.update_done_task((ids[1], req.request_id), 1, "prefill:32000")
-                assert worker.get_transfer_results().finished_recving == {req.request_id}
-        assert not worker._recving_metadata
-
-
-@pytest.mark.parametrize("case", ["lost", "expired", "exhausted", "cancel", "rejected", "abort_immediately"])
-def test_prefill_claim_does_not_block_scheduler(case):
-    calls = []
-
-    def claim(post):
-        message = json.loads(post.content)
-        calls.append(message)
-        if message.get("abandon"):
-            return httpx.Response(200, json={})
-        if case == "exhausted" or (case == "lost" and len(calls) == 1):
-            raise httpx.ReadError("lost reply")
-        body = {"do_remote_decode": True, "remote_cached_tokens": 0, "remote_block_ids": [[7]]}
-        return httpx.Response(410 if case == "expired" else 200, json=body)
-
-    scheduler, _, _, _, client = make_scheduler_worker(claim, allocate=False)
-    params = {"prefill_claim": "ticket", "metaserver": "http://proxy/v1/metaserver"}
-    req = _request("cmpl-parent-0-aaaaaaaa", params)
-    req.abort_immediately = case == "abort_immediately"
-    with closing(client):
-        if case == "rejected":
-            with patch.object(scheduler.executor, "submit", side_effect=RuntimeError("rejected")):
-                scheduler.on_new_request(req)
-            assert scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
-            assert not calls and not scheduler._prefill_claims
-            return
-        scheduler.on_new_request(req)
-        if req.abort_immediately:
-            scheduler.request_finished(req, [])
-            assert not calls and not hasattr(scheduler.executor, "future")
-            return
-        # A full P queue can defer the first cache lookup past D's read
-        # timeout. Acquisition must already run while waiting for a slot.
-        assert req.request_id in scheduler._prefill_claims
-        if case != "cancel":
-            assert scheduler.get_num_new_matched_tokens(req, 0) == (None, False)
-        scheduler.executor.run()
-        assert scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
-        if case == "cancel":
-            scheduler.request_finished(req, [])
-            scheduler.executor.run()
-        else:
-            scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(20)],)), 0)
-            assert (req.request_id in scheduler._reqs_need_send_layerwise) == (case == "lost")
-            if case == "lost":
-                assert len(calls) == 2
-                scheduler.vllm_config.kv_transfer_config.is_kv_consumer = False
-                req.all_token_ids = req._all_token_ids
-                output = SimpleNamespace(
-                    scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[], num_computed_tokens=[]),
-                    scheduled_new_reqs=[SimpleNamespace(req_id=req.request_id, num_computed_tokens=0)],
-                    scheduled_spec_decode_tokens={},
-                    num_scheduled_tokens={req.request_id: 129},
-                )
-                meta = scheduler.build_connector_meta(output)
-                assert meta.requests[req.request_id].remote_block_ids == [[7]]
-        assert len({msg["claim_id"] for msg in calls}) == 1
-        assert bool(calls[-1].get("abandon")) == (case in ("exhausted", "cancel"))
-        assert not scheduler._prefill_claims
-
-
-def test_legacy_prefiller_fallback_fences_unclaimed_ticket(proxy_state):
-    msg = {
-        "request_id": "cmpl-parent-0",
-        "remote_request_id": "generation",
-        "use_prefill_claim": True,
-        "do_remote_decode": True,
-        "remote_block_ids": [[7]],
-    }
-    proxy_state.register_request_batch("parent", [msg["request_id"]], {"prompt": "text"}, 4, "/completions")
-    attempts = []
-
-    async def prefill(post):
-        attempts.append(json.loads(post.content)["kv_transfer_params"])
-        if len(attempts) == 2:
-            assert post.headers["X-Request-Id"] == "parent"
-            with pytest.raises(HTTPException, match="410"):
-                await proxy.metaserver(_http_request(dict(attempts[0], claim_id="late")))
-        return httpx.Response(200, json={"choices": [{"finish_reason": "length"}]})
-
-    async def run():
-        async with httpx.AsyncClient(base_url="http://p/v1", transport=httpx.MockTransport(prefill)) as client:
-            proxy_state.prefillers[0].client = client
-            assert await proxy.metaserver(_http_request(msg)) == {"status": "ok"}
-
-    asyncio.run(run())
-    assert len(attempts) == 2 and attempts[1] == msg
-    assert "remote_block_ids" not in attempts[0]
 
 
 @pytest.mark.parametrize(

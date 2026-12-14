@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Layerwise metaserver registration must never outlive a rejected submit."""
 
-import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -86,29 +85,3 @@ def test_inline_executor_defers_post_until_submit_returns(outcome):
         expected = {} if outcome == "success" else {request.request_id: outcome == "rejected"}
         assert metadata.metaserver_errors == expected
         assert service.call_count == (0 if outcome == "rejected" else 1)
-
-
-def test_claim_abandon_survives_transient_pool_growth_failure(monkeypatch):
-    service = MagicMock(side_effect=lambda req: httpx.Response(200, json={}))
-    scheduler, _, _, request, client = make_scheduler_worker(service, allocate=False)
-    release = threading.Event()
-    with closing(client), ThreadPoolExecutor(max_workers=2) as pool:
-        scheduler.executor = pool
-        message = {"prefill_claim": "ticket", "claim_id": "one"}
-        claim = pool.submit(lambda: None)
-        claim.result(timeout=5)
-        scheduler._prefill_claims[request.request_id] = ("http://proxy", message, claim)
-        pool.submit(release.wait, 5)
-        start = threading.Thread.start
-
-        def fail_once(thread):
-            monkeypatch.setattr(threading.Thread, "start", start)
-            raise RuntimeError("can't start new thread")
-
-        monkeypatch.setattr(threading.Thread, "start", fail_once)
-        try:
-            scheduler.request_finished(request, [])
-        finally:
-            release.set()
-    service.assert_called_once()
-    assert json.loads(service.call_args.args[0].content) == dict(message, abandon=True)

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 # The example metaserver can await producer dispatch/inference before replying.
 # A read timeout is therefore not proof that P never started. Five seconds
-# covers the TCP/TLS handshake and a connection-pool wait. Replaying a legacy
+# covers the TCP/TLS handshake and a connection-pool wait. Replaying a
 # registration after a read/write failure could launch a second producer.
 METASERVER_CONNECT_TIMEOUT_SECONDS = 5.0
 METASERVER_READ_TIMEOUT_SECONDS = 30.0
@@ -73,71 +73,26 @@ class MetaserverClient:
             self._client = httpx.Client(limits=httpx.Limits(max_connections=100000), timeout=timeout)
         self._closed = False
 
-    def claim(self, url: str, message: dict[str, Any]) -> dict[str, Any]:
-        """Only this P attempt may repeat a claim after a lost response."""
-        for attempt in range(METASERVER_CONNECT_ATTEMPTS):
-            try:
-                response = self._client.post(url, json=message, timeout=METASERVER_CONNECT_TIMEOUT_SECONDS)
-                if response.status_code == 410:
-                    return {}
-                response.raise_for_status()
-                return response.json()
-            except Exception:
-                if attempt + 1 == METASERVER_CONNECT_ATTEMPTS:
-                    # No destination reached the scheduler. A lost response
-                    # may still have recorded our ownership at the proxy.
-                    if not message.get("abandon"):
-                        self.claim(url, dict(message, abandon=True))
-                    raise
-        return {}
-
-    def access(self, url, message, *, received=None) -> None:
+    def access(self, url, message) -> None:
         if self._closed:
             raise MetaserverError("Metaserver client is closed", definitely_not_dispatched=True)
         if not isinstance(url, (str, httpx.URL)):
             raise MetaserverError("Metaserver URL must be a string or httpx.URL", definitely_not_dispatched=True)
-        generation = message.get("remote_request_id") if message.get("use_prefill_claim") else None
-        may_have_dispatched = False
-        attempt = 0
-        while True:
-            attempt += 1
+        for attempt in range(1, METASERVER_CONNECT_ATTEMPTS + 1):
             try:
                 response = self._client.post(url, json=message)
-                # A live P claim can span multiple read deadlines. Recheck
-                # only this same generation, never resubmit a legacy POST.
-                if generation and response.status_code == 202 and response.json().get("pending") == generation:
-                    if self._closed or message.get("received"):
-                        return
-                    may_have_dispatched = True
-                    # A valid reply resets consecutive failures. When D has
-                    # drained, retry only the final acknowledgement.
-                    attempt = 0
-                    if received is not None and received():
-                        message = dict(message, received=True)
-                    continue
-                # A generic 404/5xx can arrive after P started writing. Only an
-                # explicit rejection for this registration proves it never could.
-                if generation and response.status_code == 410 and response.json().get("not_dispatched") == generation:
-                    raise MetaserverError("Prefill was not dispatched", definitely_not_dispatched=True)
                 response.raise_for_status()
                 return
-            except MetaserverError:
-                raise
             except Exception as error:
                 retryable = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
                 definitely_not_dispatched = retryable or isinstance(
                     error, (httpx.InvalidURL, httpx.UnsupportedProtocol)
                 )
                 logger.error("Metaserver registration failed. url=%s, attempt=%d, error=%s", url, attempt, error)
-                # The negotiated proxy deduplicates registrations and can
-                # repeat an explicit rejection if its first reply was lost.
-                # A later connect error cannot settle an earlier ambiguous POST.
-                may_have_dispatched |= not definitely_not_dispatched
-                if attempt < METASERVER_CONNECT_ATTEMPTS and (
-                    retryable or (generation and isinstance(error, httpx.HTTPError))
-                ):
+                if retryable and attempt < METASERVER_CONNECT_ATTEMPTS:
                     continue
-                raise MetaserverError(str(error), definitely_not_dispatched=not may_have_dispatched) from error
+                # HTTP errors can follow dispatch. Wait for P's terminal signal.
+                raise MetaserverError(str(error), definitely_not_dispatched=definitely_not_dispatched) from error
 
     def close(self) -> None:
         """Close the underlying client once; idempotent and best effort."""

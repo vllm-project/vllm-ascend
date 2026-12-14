@@ -11,4 +11,4 @@ entries:
   - category: bugfix
     text: Mooncake workers now surface recorded fatal transfer-thread failures during result polling and retain ownership of partial memory registrations for startup rollback retries.
   - category: bugfix
-    text: Mooncake layerwise skips shared prefix blocks and preserves the decoder destination of each uncached prompt in a batch. Upgrade prefill servers, decode servers and the example proxy in that order. Both servers need access to the proxy callback ports for independent prompt dispatch and safe retries.
+    text: Mooncake layerwise skips shared prefix blocks and preserves the decoder destination of each uncached prompt in a batch. Upgrade the example proxy and both endpoints together for mixed prefix hits.

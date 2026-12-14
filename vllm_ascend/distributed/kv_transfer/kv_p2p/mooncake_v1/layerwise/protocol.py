@@ -123,8 +123,8 @@ class SendReqInfo:
 class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
     def __init__(self):
         self.requests: dict[str, ReqMeta] = {}
-        # The next forward may already have reused a cancelled producer ID.
-        self.cancelled_sends: dict[str, ReqMeta] = {}
+        # A producer ID may be reused and cancelled again before the next step.
+        self.cancelled_sends: list[tuple[str, ReqMeta]] = []
         self.send_task: SendTask = SendTask()
         # Internal request ID -> definitely not dispatched. False requires
         # a real producer terminal notification before blocks can be freed.
