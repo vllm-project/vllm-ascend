@@ -13,7 +13,9 @@ from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3 or A5"
+)
 
 
 def _strided(values: torch.Tensor) -> torch.Tensor:
@@ -270,3 +272,36 @@ def test_packed_cache_slots_respect_replaced_device_backend():
     assert not queued
     assert torch.all(request.slot_mapping.cpu() == 11)
     assert torch.all(request.flat_slot_mapping.cpu() == 14)
+
+
+@pytest.mark.parametrize(
+    "ratio,with_positions,skip",
+    [(1, False, False), (2, False, False), (2, True, False), (2, True, True), (4, False, False)],
+)
+def test_nonpacked_slots_preserve_plane_padding(ratio, with_positions, skip):
+    slots = torch.tensor([-1, 0, 1, 3, 95, 191, 193, 195], dtype=torch.int64)
+    positions = torch.tensor([0, 1, 2, 3, 5, 7, 9, 11]) if with_positions else None
+    tokens = slots.numel()
+    coordinates, flat = packed_cache_slot_mapping.build_packed_cache_slot_mapping(
+        _strided(slots.npu()),
+        positions.npu() if positions is not None else None,
+        torch.tensor([0, 6, 8], dtype=torch.int32, device="npu"),
+        tokens,
+        1,
+        7,
+        48,
+        ratio,
+        skip_update=skip,
+        mask_all_padded_rows=False,
+        coordinates_output=torch.empty((tokens, 2), device="npu", dtype=torch.int32),
+        flat_output=torch.empty(tokens, device="npu", dtype=torch.int64),
+    )
+    valid = (slots >= 0) & ((slots + 1).remainder(ratio) == 0)
+    if ratio == 2:
+        valid &= (torch.arange(tokens) < 6) & (not skip)
+        if positions is not None:
+            valid &= positions.remainder(2) == 1
+    physical = slots // ratio
+    expected = torch.stack([physical // 48, physical % 48], dim=1)
+    torch.testing.assert_close(flat.cpu(), torch.where(valid, physical, -1))
+    torch.testing.assert_close(coordinates.cpu(), torch.where(valid[:, None], expected, -1).int())
