@@ -9,14 +9,11 @@ from unittest.mock import patch
 import numpy as np
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
 from tests.ut.distributed.ascend_store import test_mooncake_hybrid as hybrid_tests
 from tests.ut.distributed.ascend_store import test_mooncake_pipeline as pipeline_tests
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 
 
 class TestMooncakePCP(unittest.TestCase):
@@ -95,19 +92,7 @@ class TestMooncakePCP(unittest.TestCase):
                         saved = {name: array.copy() for name, array in arrays.items()}
                         workers.append((worker, arrays, saved))
                 first = workers[0][0]
-                with (
-                    patch.object(BaseKVPoolScheduler, "_build_cache_coordinator", return_value=None),
-                    patch(
-                        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."
-                        "MooncakeBackend.create_scheduler_client"
-                    ),
-                ):
-                    scheduler = create_kv_pool_scheduler(
-                        first.vllm_config,
-                        use_layerwise=True,
-                        kv_cache_config=make_resolved_cache_config(first.vllm_config, first.kv_cache_config),
-                    )
-                scheduler.store_scheduler = store
+                scheduler = pipeline_tests.TestMooncakePipeline.make_scheduler(self, first, store)
                 self.assertEqual(first.grouped_block_size, first.original_block_size)
                 self.assertEqual(scheduler.grouped_block_size, first.grouped_block_size)
                 self.assertEqual(scheduler.hash_block_size, first.hash_block_size)
