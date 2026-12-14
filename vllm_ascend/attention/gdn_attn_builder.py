@@ -1331,6 +1331,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=num_accepted_tokens,
             checkpoint=checkpoint,
         )
+        # The CPU upper bound proves a zero starting context without NPU sync.
+        seq_lens_bound = m.seq_lens_cpu_upper_bound
+        attn_metadata.fla_zero_initial_state = (
+            num_prefills > 0
+            and num_decodes == 0
+            and num_spec_decodes == 0
+            and seq_lens_bound is not None
+            and torch.equal(seq_lens_bound[: m.num_reqs], m.query_start_loc_cpu.diff()[: m.num_reqs])
+        )
         if (
             self.use_full_cuda_graph
             and num_spec_decodes > 0
