@@ -7,7 +7,7 @@ and moved the block-zeroing decision and the pipeline-stage layers into
 planning.
 """
 
-from collections.abc import Collection
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import fields
 from types import SimpleNamespace
@@ -76,7 +76,7 @@ def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
     return kv_cache_config
 
 
-def pipeline_stage(bytes_per_block: int, layers: Collection[str] = ()):
+def pipeline_stage(bytes_per_block: int, layers: Iterable[str] = ()):
     """One pipeline stage's KV cache geometry, readable on every supported vLLM version."""
     try:
         from vllm.v1.kv_cache_interface import KVCacheStage

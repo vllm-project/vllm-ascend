@@ -61,7 +61,7 @@ def apply_patch() -> None:
     # binding replaced.
     engine_core = sys.modules.get("vllm.v1.engine.core")
     if engine_core is not None and hasattr(engine_core, "EngineCore"):
-        engine_core.plan_kv_cache = patched
+        engine_core.plan_kv_cache = patched  # type: ignore[attr-defined]
 
 
 apply_patch()
