@@ -154,8 +154,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             assert meta.spec_query_start_loc is not None
             count = meta.spec_state_indices_tensor.shape[0]
             # Materialize a contiguous 1D checkpoint-index view once per step
-            # (before _get_context() binds layer ops on first build); this avoids
-            # per-layer .contiguous() copies on both TileLang and Triton paths.
+            # to avoid per-layer .contiguous() copies.
             checkpoint = self._checkpoint_indices[:count]
             checkpoint.copy_(meta.spec_state_indices_tensor[:, 0])
             base["spec_state_indices_tensor"] = checkpoint.view(-1, 1)
@@ -222,12 +221,10 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
     def _get_context(self):
         if self._context is None:
             layers = self.vllm_config.compilation_config.static_forward_context
-            gdn_layers = [layers[name] for name in self.layer_names]
             self._context = GDNRecoverSSMCommitContext.create(
-                gdn_layers,
+                [layers[name] for name in self.layer_names],
                 spec_query_len=self.num_spec + 1,
                 max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
-                bind_commit=getattr(gdn_layers[0], "_gdn_recoverssm_bind_commit", None),
             )
         return self._context
 

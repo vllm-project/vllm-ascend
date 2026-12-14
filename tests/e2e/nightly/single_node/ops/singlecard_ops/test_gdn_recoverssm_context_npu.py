@@ -22,6 +22,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     verify,
 )
 from vllm_ascend.attention import recoverssm_gdn as gdn_context  # noqa: E402
+from vllm_ascend.ops import gdn_recoverssm as gdn_ops  # noqa: E402
 
 
 @pytest.fixture
@@ -35,11 +36,11 @@ def npu():
 @pytest.fixture
 def mocked_commit(monkeypatch):
     layer, _ = packed_layer(torch.device("cpu"), 3, 1, 2, 8, 8, 3, torch.float32, True)
-    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: True)
     context = gdn_context.GDNRecoverSSMCommitContext.create([layer], spec_query_len=3, max_num_reqs=1)
     launches = Mock()
-    for name in ("prepare_commit_plan", "compact_conv_state", "gdn_recoverssm_commit"):
-        monkeypatch.setattr(gdn_context, name, getattr(launches, name))
+    for name in ("prepare_commit_plan", "compact_conv_state", "_triton_commit"):
+        monkeypatch.setattr(gdn_ops, name, getattr(launches, name))
     return context, launches
 
 
@@ -53,7 +54,7 @@ def test_context_reuses_plan_and_respects_commit_conv(mocked_commit, commit_conv
 
     context.commit(counts, indices, offsets, commit_conv=commit_conv)
 
-    expected_order = ["prepare_commit_plan", "gdn_recoverssm_commit"]
+    expected_order = ["prepare_commit_plan", "_triton_commit"]
     if commit_conv:
         expected_order.insert(1, "compact_conv_state")
         conv = launches.compact_conv_state.call_args.args
@@ -65,7 +66,7 @@ def test_context_reuses_plan_and_respects_commit_conv(mocked_commit, commit_conv
     assert prepared[1] is indices
     assert prepared[2] is offsets
     assert prepared[3] is plan.commit_lens
-    kernel_args = launches.gdn_recoverssm_commit.call_args
+    kernel_args = launches._triton_commit.call_args
     assert kernel_args.args[3] is indices
     assert kernel_args.args[4] is plan.commit_lens
     assert kernel_args.args[5] is plan.final_state_indices
@@ -102,7 +103,7 @@ def logical_conv(layer, channel_first):
 def test_multilayer_verify_and_commit_across_steps(
     npu, monkeypatch, record_property, global_hv, tp, spec_query_len, state_dtype, channel_first
 ):
-    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: channel_first)
+    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: channel_first)
     hk, hv = 16 // tp, global_hv // tp
     pairs = [
         packed_layer(npu, 5, hk, hv, 128, 128, spec_query_len, state_dtype, channel_first, gap) for gap in (256, 512)
@@ -171,7 +172,7 @@ def test_align_final_and_boundary_routes(
     npu, monkeypatch, record_property, prior, count, table, graph_mode, state_dtype
 ):
     hk, hv, dim, spec_query_len, block_size = 4, 12, 128, 5, 8
-    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: True)
     pairs = [packed_layer(npu, 8, hk, hv, dim, dim, spec_query_len, state_dtype, layout) for layout in (True, False)]
     layers, backings = zip(*pairs)
     layers[1].kv_cache = (layers[1].kv_cache[0].transpose(-1, -2), *layers[1].kv_cache[1:])
@@ -230,7 +231,7 @@ def test_align_final_and_boundary_routes(
 def test_model_packed_page_commit(
     npu, monkeypatch, record_property, global_hv, tp, spec_query_len, batch, layer_count, graph_mode
 ):
-    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: False)
+    monkeypatch.setattr(gdn_ops, "is_conv_state_dim_first", lambda: False)
     hk, hv = 16 // tp, global_hv // tp
     pairs = [
         packed_layer(npu, batch + 2, hk, hv, 128, 128, spec_query_len, torch.float32, False) for _ in range(layer_count)

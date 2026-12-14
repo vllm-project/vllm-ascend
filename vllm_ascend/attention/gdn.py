@@ -54,12 +54,12 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.gdn_recoverssm import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
@@ -374,7 +374,7 @@ def _rearrange_decode_qkv(
     *,
     allow_strided: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split decode QKV, preserving views for the native fused recurrent API.
+    """Split decode QKV, preserving views for fused recurrent and RecoverSSM kernels.
 
     Packed rows may have padding and a storage offset. The native API accepts
     those views when each head is contiguous and the DMA row gap fits uint32.
@@ -997,7 +997,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        use_tilelang_recoverssm = use_recoverssm and getattr(self, "_gdn_recoverssm_bind_commit", None) is not None
         if mixed_qkv_spec is not None:
             query_spec, key_spec, value_spec = _rearrange_decode_qkv(
                 mixed_qkv_spec,
@@ -1005,7 +1004,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
-                allow_strided=fuse_recurrent or use_tilelang_recoverssm,
+                allow_strided=fuse_recurrent or use_recoverssm,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -1091,17 +1090,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 assert a_spec is not None
                 assert b_spec is not None
                 assert value_spec is not None
-                verify = getattr(self, "_gdn_recoverssm_verify", gdn_recoverssm_verify)
                 # With gated normalization, the final buffer must not alias its input.
-                if use_tilelang_recoverssm and not is_mixed_batch and z is None:
-                    output_view = core_attn_out[:num_actual_tokens].unsqueeze(0)
-                    if (
-                        output_view.shape == value_spec.shape
-                        and output_view.dtype == value_spec.dtype
-                        and output_view.is_contiguous()
-                    ):
-                        verify_out = output_view
-                core_attn_out_spec = verify(
+                if not is_mixed_batch and z is None:
+                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+                core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,
                     a_spec,
                     b_spec,
@@ -1114,7 +1106,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
-                    **({"out": verify_out} if verify_out is not None else {}),
+                    out=verify_out,
                 )
             else:
                 assert g_spec is not None

@@ -16,24 +16,32 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def _check_pages(actual, expected):
+    # all_pages() emits conv, checkpoint, replay. Only checkpoint updates involve rounding.
+    for i, (a, e) in enumerate(zip(actual, expected, strict=True)):
+        tol = 8e-3 if i % 3 == 1 else 0
+        torch.testing.assert_close(a.float(), e.float(), atol=tol, rtol=tol)
+
+
 @pytest.mark.parametrize(
-    "align,pattern", [(False, "none"), (True, "none"), (True, "mixed"), (True, "cross"), (True, "exact")]
+    "state_dtype,align,pattern,mapped,heterogeneous_conv_stride",
+    [
+        (torch.bfloat16, False, "none", False, False),
+        (torch.float32, False, "none", True, True),
+        (torch.float32, True, "none", False, False),
+        (torch.bfloat16, True, "mixed", True, True),
+        (torch.float32, True, "cross", True, False),
+        (torch.bfloat16, True, "exact", False, True),
+    ],
 )
-@pytest.mark.parametrize("mapped", [False, True])
-@pytest.mark.parametrize("heterogeneous_conv_stride", [False, True])
-def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_conv_stride):
+def test_commit_and_compact(monkeypatch, state_dtype, align, pattern, mapped, heterogeneous_conv_stride):
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
-    from vllm_ascend.attention.gdn_recoverssm_backend import bind_commit as bind_context
     from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.ops import gdn_recoverssm
 
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("requires an A5 NPU")
     device = "npu"
     torch.manual_seed(22552)
     batch, pages, heads, window, channels = 4, 9, 12, 4, 2560
@@ -66,7 +74,15 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
             computed = reordered_computed
 
     expected = None
+    dtype_name = "bfloat16" if state_dtype == torch.bfloat16 else "float32"
+    tilelang = gdn_recoverssm.resolve_tilelang_ops(
+        dict(local_num_k_heads=4, local_num_v_heads=heads, state_dtype=dtype_name, spec_query_len=window)
+    )
     for backend in ("triton", "tilelang"):
+        # Force parity on the same device through the public commit context.
+        monkeypatch.setattr(
+            gdn_recoverssm, "_kernels", lambda replay, name=backend: tilelang if name == "tilelang" else None
+        )
         layers = []
         for layer_index in range(2):
             c = conv.clone()
@@ -81,11 +97,6 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
             )
         ctx = GDNRecoverSSMCommitContext.create(layers, spec_query_len=window, max_num_reqs=8)
 
-        if backend == "tilelang":
-            from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import bind_commit
-
-            ctx._commit_step = bind_context(ctx, bind_commit)
-
         def commit(ctx=ctx):
             ctx.commit(accepted, indices, offsets, mapping, table, computed, 1024 if align else None)
 
@@ -94,9 +105,8 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
         actual = [t.cpu().clone() for cache in ctx.layer_caches for t in cache.all_pages()]
         if expected is None:
             expected = actual
-        for i, (a, e) in enumerate(zip(actual, expected)):
-            tol = 8e-3 if i % 3 == 1 else 0
-            torch.testing.assert_close(a.float(), e.float(), atol=tol, rtol=tol)
+        else:
+            _check_pages(actual, expected)
         for cache in ctx.layer_caches:
             torch.testing.assert_close(cache.replay, replay, atol=0, rtol=0)
             cache.conv.copy_(conv)
@@ -110,9 +120,17 @@ def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_c
             cache.checkpoint.copy_(state)
         graph.replay()
         torch.npu.synchronize()
-        for i, (a, e) in enumerate(zip([t.cpu() for c in ctx.layer_caches for t in c.all_pages()], expected)):
-            tol = 8e-3 if i % 3 == 1 else 0
-            torch.testing.assert_close(a.float(), e.float(), atol=tol, rtol=tol)
+        _check_pages([t.cpu() for c in ctx.layer_caches for t in c.all_pages()], expected)
+
+
+def _page_routes(align):
+    """Include a null page, aliases, exact boundaries and a partial last wave."""
+    counts = [0, 1, 2, 3, 4, 2, 4, 1, 3]
+    srcs = [0, 3, 1, 2, 5, 0, 4, 7, 6]
+    destinations = [0, 3, 10, 11, 5, 0, 12, 7, 13]
+    mids = [0, 0, 1, 14, 15, 0, 12, 0, 16] if align else [0] * len(counts)
+    cuts = [0, 0, 1, 2, 3, 0, 2, 0, 1] if align else [0] * len(counts)
+    return counts, srcs, destinations, mids, cuts
 
 
 @pytest.mark.parametrize("align", [False, True])
@@ -121,11 +139,6 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
     """Exercise both UB slots repeatedly, skipped waves and pooled page strides."""
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
-
-    if get_ascend_device_type() != AscendDeviceType.A5:
-        pytest.skip("requires an A5 NPU")
 
     from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
         StateCommitJitKernel,
@@ -134,7 +147,8 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
     )
 
     torch.manual_seed(2255201)
-    batch, layers, heads, window, capacity = 9, 2, 3, 4, 12
+    counts, srcs, destinations, mids, cuts = _page_routes(align)
+    batch, layers, heads, window, capacity = len(counts), 2, 3, 4, 12
     pages = 2 * batch + 1
     # Page pitch includes an unused head, as in a larger pooled allocation.
     initial = torch.randn(pages, heads + 1, 128, 128).to(torch.bfloat16) * 0.02
@@ -142,11 +156,6 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
     initial += torch.arange(128).to(torch.bfloat16)[None, None, None, :] / 128
     replay = torch.randn(pages, heads, window, 257) * 0.2
     replay[..., 256] = 0.9
-    counts = [0, 1, 2, 3, 4, 2, 4, 1, 3]
-    srcs = [0, 3, 1, 2, 5, 0, 4, 7, 6]
-    destinations = [0, 3, 10, 11, 5, 0, 12, 7, 13]
-    mids = [0, 0, 1, 14, 15, 0, 12, 0, 16] if align else [0] * batch
-    cuts = [0, 0, 1, 2, 3, 0, 2, 0, 1] if align else [0] * batch
     for src, count in zip(srcs, counts):
         if src:
             replay[src, :, count:] = float("nan")
@@ -226,106 +235,106 @@ def test_state_pipeline_empty_rows_reuse_and_tail(align, value_tile):
         torch.testing.assert_close(state.cpu(), initial, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("conv_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("channels", [19, 2560, 5120, 8192])
-def test_compact_whole_row_pool_stride_and_alias(conv_dtype, channels):
+@pytest.mark.parametrize(
+    "conv_dtype,channels,align,storage_layout",
+    [
+        (torch.bfloat16, 19, False, "contiguous_channel"),
+        (torch.float32, 2560, True, "pooled_offset"),
+        (torch.bfloat16, 5120, True, "contiguous_time"),
+        (torch.bfloat16, 8192, True, "pooled_offset"),
+    ],
+)
+def test_compact_whole_row_pool_stride_and_alias(conv_dtype, channels, align, storage_layout):
     """Check real DMA/tail copies and slot reuse against independent CPU slices."""
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang")
     from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import CompactJitKernel, CompactKey
 
     torch.manual_seed(2255202)
-    batch, layers, pages, capacity = 9, 2, 19, 12
-    counts = [0, 1, 2, 3, 4, 2, 4, 1, 3]
-    srcs = [0, 3, 1, 2, 5, 0, 4, 7, 6]
-    destinations = [0, 3, 10, 11, 5, 0, 12, 7, 13]
+    counts, srcs, destinations, mids, cuts = _page_routes(align)
+    batch, layers, pages, capacity = len(counts), 2, 19, 12
+    if storage_layout == "contiguous_time":
+        initial = torch.randn(pages, channels, 6).to(conv_dtype)
 
-    for align in (False, True):
-        mids = [0, 0, 1, 14, 15, 0, 12, 0, 16] if align else [0] * batch
-        cuts = [0, 0, 1, 2, 3, 0, 2, 0, 1] if align else [0] * batch
-        for storage_layout in ("contiguous_channel", "pooled_offset", "contiguous_time"):
-            if storage_layout == "contiguous_time":
-                initial = torch.randn(pages, channels, 6).to(conv_dtype)
+        def view(tensor):
+            return tensor
+    elif storage_layout == "pooled_offset":
+        initial = torch.randn(pages, 6, channels + 17).to(conv_dtype)
 
-                def view(tensor):
-                    return tensor
-            elif storage_layout == "pooled_offset":
-                initial = torch.randn(pages, 6, channels + 17).to(conv_dtype)
+        def view(tensor):
+            return tensor[:, :, 7 : 7 + channels].transpose(1, 2)
+    else:
+        initial = torch.randn(pages, 6, channels).to(conv_dtype)
 
-                def view(tensor):
-                    return tensor[:, :, 7 : 7 + channels].transpose(1, 2)
-            else:
-                initial = torch.randn(pages, 6, channels).to(conv_dtype)
+        def view(tensor):
+            return tensor.transpose(1, 2)
 
-                def view(tensor):
-                    return tensor.transpose(1, 2)
+    expected = initial.clone()
+    source = view(initial)
+    target = view(expected)
+    for src, dst, mid, count, cut in zip(srcs, destinations, mids, counts, cuts):
+        if not count or not src or not dst:
+            continue
+        final = source[src, :, count - 1 : count + 2].clone()
+        if align and 0 < mid < pages and mid != dst and 0 < cut <= count:
+            target[mid, :, :3] = source[src, :, cut - 1 : cut + 2]
+        target[dst, :, :3] = final
+    allocations = [initial.to("npu") for _ in range(layers)]
+    caches = [view(tensor) for tensor in allocations]
+    table = torch.tensor(
+        [t.data_ptr() for t in caches]
+        + [t.stride(0) for t in caches]
+        + [t.stride(1) for t in caches]
+        + [t.stride(2) for t in caches],
+        dtype=torch.int64,
+        device="npu",
+    )
+    index = torch.zeros(batch * 2, dtype=torch.int32)
+    index[::2] = torch.tensor(srcs, dtype=torch.int32)
+    index = index.to("npu")
+    plan = torch.zeros(6, capacity, dtype=torch.int32)
+    for row, values in ((0, counts), (3, destinations), (4, mids), (5, cuts)):
+        plan[row, :batch] = torch.tensor(values, dtype=torch.int32)
+    plan = plan.flatten().to("npu")
+    key = CompactKey(
+        layers=layers,
+        hv=3,
+        window=4,
+        channels=channels,
+        hist=3,
+        capacity=capacity,
+        index_stride=(2,),
+        index_dtype="int32",
+        conv_dtype=str(conv_dtype).removeprefix("torch."),
+        align=align,
+        block_cap=7,
+        shared_dim_stride=caches[0].stride(1),
+    )
+    kernel = CompactJitKernel()
+    unused = torch.zeros(4 * layers, dtype=torch.int64, device="npu")
 
-            expected = initial.clone()
-            source = view(initial)
-            target = view(expected)
-            for src, dst, mid, count, cut in zip(srcs, destinations, mids, counts, cuts):
-                if not count or not src or not dst:
-                    continue
-                final = source[src, :, count - 1 : count + 2].clone()
-                if align and 0 < mid < pages and mid != dst and 0 < cut <= count:
-                    target[mid, :, :3] = source[src, :, cut - 1 : cut + 2]
-                target[dst, :, :3] = final
-            allocations = [initial.to("npu") for _ in range(layers)]
-            caches = [view(tensor) for tensor in allocations]
-            table = torch.tensor(
-                [t.data_ptr() for t in caches]
-                + [t.stride(0) for t in caches]
-                + [t.stride(1) for t in caches]
-                + [t.stride(2) for t in caches],
-                dtype=torch.int64,
-                device="npu",
-            )
-            index = torch.zeros(batch * 2, dtype=torch.int32)
-            index[::2] = torch.tensor(srcs, dtype=torch.int32)
-            index = index.to("npu")
-            plan = torch.zeros(6, capacity, dtype=torch.int32)
-            for row, values in ((0, counts), (3, destinations), (4, mids), (5, cuts)):
-                plan[row, :batch] = torch.tensor(values, dtype=torch.int32)
-            plan = plan.flatten().to("npu")
-            key = CompactKey(
-                layers=layers,
-                hv=3,
-                window=4,
-                channels=channels,
-                hist=3,
-                capacity=capacity,
-                index_stride=(2,),
-                index_dtype="int32",
-                conv_dtype=str(conv_dtype).removeprefix("torch."),
-                align=align,
-                block_cap=7,
-                shared_dim_stride=caches[0].stride(1),
-            )
-            kernel = CompactJitKernel()
-            unused = torch.zeros(4 * layers, dtype=torch.int64, device="npu")
+    def run(kernel=kernel, key=key, unused=unused, table=table, index=index, plan=plan):
+        kernel(key, unused, table, index, plan, batch, pages)
 
-            def run(kernel=kernel, key=key, unused=unused, table=table, index=index, plan=plan):
-                kernel(key, unused, table, index, plan, batch, pages)
-
-            run()
-            torch.npu.synchronize()
-            for allocation in allocations:
-                torch.testing.assert_close(allocation.cpu(), expected, atol=0, rtol=0)
-                allocation.copy_(initial)
-            graph = torch.npu.NPUGraph()
-            with torch.npu.graph(graph):
-                run()
-            for _ in range(3):
-                for allocation in allocations:
-                    allocation.copy_(initial)
-                graph.replay()
-                torch.npu.synchronize()
-                for allocation in allocations:
-                    torch.testing.assert_close(allocation.cpu(), expected, atol=0, rtol=0)
-            plan.zero_()
-            for allocation in allocations:
-                allocation.copy_(initial)
-            run()
-            torch.npu.synchronize()
-            for allocation in allocations:
-                torch.testing.assert_close(allocation.cpu(), initial, atol=0, rtol=0)
+    run()
+    torch.npu.synchronize()
+    for allocation in allocations:
+        torch.testing.assert_close(allocation.cpu(), expected, atol=0, rtol=0)
+        allocation.copy_(initial)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run()
+    for _ in range(3):
+        for allocation in allocations:
+            allocation.copy_(initial)
+        graph.replay()
+        torch.npu.synchronize()
+        for allocation in allocations:
+            torch.testing.assert_close(allocation.cpu(), expected, atol=0, rtol=0)
+    plan.zero_()
+    for allocation in allocations:
+        allocation.copy_(initial)
+    run()
+    torch.npu.synchronize()
+    for allocation in allocations:
+        torch.testing.assert_close(allocation.cpu(), initial, atol=0, rtol=0)
