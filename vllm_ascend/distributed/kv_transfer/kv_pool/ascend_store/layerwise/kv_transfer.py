@@ -996,6 +996,13 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 self._group_load_indices[task.group_id] = (shared, self._active_load_indices)
         return loaded
 
+    def _discard_stopped_request(self, request_data: LayerLoadTask) -> None:
+        super()._discard_stopped_request(request_data)
+        # Normal shutdown drains all device waits before stopping this thread.
+        # A concurrent submission may already have a consumer waiting on it.
+        if request_data.completion is not None:
+            abort_npu_load_protocol(f"discarding queued load at layer {request_data.layer_id}")
+
     def _handle_request(  # type: ignore[override]
         self, data: LayerLoadTask
     ):
@@ -1063,7 +1070,9 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                     self.load_disabled.set()
                     self._mark_failed_requests([br.request for task in data.transfer_tasks for br in task.block_ranges])
             except Exception as exc:
-                if self.abort_on_load_failure:
+                # An exception may precede or interrupt external slot release.
+                # Recording then could allow compute to overwrite a live slot.
+                if self.abort_on_load_failure or self.external_slot_release_waiter is not None:
                     self.load_disabled.set()
                     self.save_disabled.set()
                     self._load_abort_event.set()

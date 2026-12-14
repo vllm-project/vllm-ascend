@@ -1072,6 +1072,75 @@ def test_failed_get_releases_consumer_and_preserves_error(failure):
         receiver.raise_if_async_load_failed()
 
 
+@pytest.mark.parametrize("failure", ["slot", "metadata"])
+def test_external_slot_failure_never_releases_dense_consumer(failure):
+    receiver = make_receiver()
+    assert not receiver.abort_on_load_failure
+    # Install after construction to cover late MultiConnector registration.
+    receiver.external_slot_release_waiter = Mock(side_effect=RuntimeError("slot unavailable"))
+    builder = receiver.group_builders[0]
+    if failure == "metadata":
+        builder.build.side_effect = RuntimeError("metadata unavailable")
+    else:
+        builder.build.return_value = None
+    completion = Mock()
+    task = LayerLoadTask((), [LayerTransferTask(0, [])], 0, completion=completion)
+    assert receiver.add_request(task)
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)), pytest.raises(SystemExit):
+        receiver._handle_request(receiver.request_queue.get())
+
+    if failure == "slot":
+        receiver.external_slot_release_waiter.assert_called_once_with(0)
+    else:
+        receiver.external_slot_release_waiter.assert_not_called()
+    completion.record.assert_not_called()
+    assert receiver.request_queue.unfinished_tasks == 0
+
+
+@pytest.mark.parametrize("failure", ["stopping", "failed", "queue"])
+def test_unaccepted_layer_load_aborts_before_device_wait(failure):
+    receiver = make_receiver()
+    if failure == "stopping":
+        receiver.stop()
+    elif failure == "failed":
+        receiver._fatal_error = RuntimeError("receiver failed")
+    else:
+        receiver.request_queue.put = Mock(side_effect=RuntimeError("enqueue failed"))
+
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        current_layer=0,
+        next_layer_to_submit=0,
+        num_layers=1,
+        num_prefetch_layers=0,
+        layer_load_tasks=[[Mock()]],
+        prefetch_layer_map={},
+        has_shared_kv=False,
+        _layer_load_completions=make_completions(1),
+        kv_recv_thread=receiver,
+    )
+    with patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)), pytest.raises(SystemExit):
+        worker._submit_ready_layer_loads()
+
+    worker._layer_load_completions[0].done.wait.assert_not_called()
+
+
+def test_stop_after_enqueue_cannot_silently_discard_a_device_signal():
+    receiver = make_receiver()
+    completion = Mock()
+    assert receiver.add_request(LayerLoadTask((), [], 0, completion=completion))
+    receiver.stop()
+    receiver.request_queue.put(None)
+    with (
+        patch.object(receiver, "_initialize_for_transfer", return_value=True),
+        patch.object(load_completion.os, "_exit", side_effect=SystemExit(1)),
+        pytest.raises(SystemExit),
+    ):
+        receiver.run()
+
+    completion.record.assert_not_called()
+
+
 def test_prefetched_layers_have_independent_signals_without_gates():
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker.current_layer = 0

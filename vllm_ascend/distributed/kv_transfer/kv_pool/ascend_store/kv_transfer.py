@@ -136,14 +136,16 @@ class KVTransferThread(threading.Thread):
             return self.block_size[kv_cache_group_id]
         return self.block_size
 
-    def add_request(self, request: Any) -> None:
+    def add_request(self, request: Any) -> bool:
+        """Return whether the transfer thread accepted this request."""
         with self._request_submit_lock:
             if self._stopping.is_set():
-                return
+                return False
             if self._fatal_error is not None:
                 self._reject_failed_submission(request)
-                return
+                return False
             self.request_queue.put(request)
+            return True
 
     def stop(self) -> None:
         with self._request_submit_lock:
@@ -265,10 +267,11 @@ class KVTransferThread(threading.Thread):
             request_data = None
             try:
                 request_data = self.request_queue.get()
-                if request_data is None or self._stopping.is_set():
+                if request_data is None:
                     self.request_queue.task_done()
-                    if request_data is None:
-                        return
+                    return
+                if self._stopping.is_set():
+                    self._discard_stopped_request(request_data)
                     continue
                 self._handle_request(request_data)
             except Exception as e:
@@ -288,6 +291,9 @@ class KVTransferThread(threading.Thread):
 
     def _handle_request(self, req_meta: Any):
         pass
+
+    def _discard_stopped_request(self, request_data: Any) -> None:
+        self.request_queue.task_done()
 
     def _handle_request_exception(self, request_data: Any):
         """Allow subclasses to complete queue/request bookkeeping on errors."""

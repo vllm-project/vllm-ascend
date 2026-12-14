@@ -1823,16 +1823,21 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         boundary = torch.npu.Event()
                         boundary.record()
             completion = self._layer_load_completions[layer_id]
-            completion.prepare()
-            recv_thread.add_request(
-                LayerLoadTask(  # type: ignore[arg-type]
-                    wait_for_save_layers=reuse_sources,
-                    transfer_tasks=self.layer_load_tasks[layer_id],
-                    layer_id=layer_id,
-                    compute_boundary=boundary,
-                    completion=completion,
-                )
+            task = LayerLoadTask(
+                wait_for_save_layers=reuse_sources,
+                transfer_tasks=self.layer_load_tasks[layer_id],
+                layer_id=layer_id,
+                compute_boundary=boundary,
+                completion=completion,
             )
+            # The receiver can record immediately after enqueue. Once prepared,
+            # even teardown would wait for this signal, so never drop the task.
+            completion.prepare()
+            try:
+                if recv_thread.add_request(task) is False:  # type: ignore[arg-type]
+                    raise RuntimeError("Layer load rejected by the receive thread")
+            except Exception:
+                abort_npu_load_protocol(f"load submission at layer {layer_id}")
             return True
 
         if getattr(self, "has_shared_kv", False):
