@@ -3,6 +3,7 @@
 import json
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -150,6 +151,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._fault_lock = threading.Lock()
         # Set before mutating recovery state; only a fully successful recovery clears it.
         self._requires_restart = False
+        if not vllm_version_is("0.34.0"):
+            # NPU uses its own backend validation but inherits Core's scale-down cleanup.
+            self._device_cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FTDeviceCleanup")
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:
