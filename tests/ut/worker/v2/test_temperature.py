@@ -54,8 +54,10 @@ def _capture_block_size(monkeypatch, dtype: torch.dtype) -> int:
     "dtype,expected",
     [
         (torch.float32, _FP32_TILE),
+        # One 16-bit representative is enough here: the wrapper branches on
+        # dtype == torch.float32, so fp16 and bf16 pick the same tile without
+        # running the kernel. Both are covered numerically by the NPU test.
         (torch.float16, _WIDE_TILE),
-        (torch.bfloat16, _WIDE_TILE),
     ],
 )
 def test_temperature_tile_fits_ub_for_dtype(monkeypatch, dtype, expected):
