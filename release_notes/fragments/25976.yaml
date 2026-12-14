@@ -1,0 +1,7 @@
+pr: 25976
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an EngineCore crash (aivec error) when MTP speculative decoding
+      approached max_model_len, by clamping the number of speculative tokens
+      scheduled per step to the remaining KV-cache headroom.
