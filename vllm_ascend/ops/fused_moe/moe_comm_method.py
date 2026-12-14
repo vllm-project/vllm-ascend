@@ -329,8 +329,13 @@ class FusedMC2CommImpl(MC2CommImpl):
     def __init__(self, moe_config):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
+        self._p_fc3 = None
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
+            if get_ascend_config().enable_a3_fused_prefill:
+                from vllm_ascend.models.minimax_m3.ops.a3_prefill.megamoe import for_prefill
+
+                self._p_fc3 = for_prefill(self)
             self.mega_moe_symm_buffer = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
             # TODO(ZT-AIA): Different CANN versions accept a different set of
@@ -693,6 +698,29 @@ class FusedMC2CommImpl(MC2CommImpl):
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
+        if (
+            self._p_fc3 is not None
+            and ((weight_type == 285 and 0 < num_tokens <= 4096) or (weight_type == 258 and num_tokens == 4096))
+            and not is_decode_only_node
+            and x_active_mask is not None
+        ):
+            result = self._p_fc3(
+                layer,
+                self.mega_moe_symm_buffer,
+                weights,
+                activation_kwargs,
+                fused_experts_input.hidden_states,
+                fused_experts_input.topk_ids.to(torch.int32),
+                topk_weights,
+                x_active_mask,
+                weight_type,
+            )
+            if result is not None:
+                return result
+        if getattr(layer, "_m31_tpacked", False):
+            from vllm_ascend.models.minimax_m3.ops.a3_prefill.weights import native_weights
+
+            weight1, weight2 = native_weights(weights, shared_kwargs)
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
             fused_experts_input.topk_ids.to(torch.int32),

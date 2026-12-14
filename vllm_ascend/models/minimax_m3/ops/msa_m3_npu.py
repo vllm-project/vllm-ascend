@@ -371,6 +371,34 @@ def _run_generic_block_sparse_attention(
         )
         if cache is not None:
             cache[cache_key] = gbsa_metadata
+    if full_count_prefill and getattr(cache, "counts", None) is not None:
+        from vllm_ascend.models.minimax_m3.ops.a3_prefill.gbsa import try_prefill
+
+        out = try_prefill(
+            cache,
+            q,
+            key,
+            value,
+            topk_idx,
+            select_num_idx,
+            gbsa_metadata,
+            cu_seqlens_q,
+            seq_lens,
+            block_table,
+            q_scale,
+            int8_k_scale,
+            int8_v_scale,
+            int8_p_scale,
+            full_count_prefill=full_count_prefill,
+            indices_are_sorted=indices_are_sorted,
+            sm_scale=sm_scale,
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            quant_mode=quant_mode,
+            softmax_precision=softmax_precision,
+        )
+        if out is not None:
+            return out
     out, _ = generic_block_sparse_attention(
         q,
         key,

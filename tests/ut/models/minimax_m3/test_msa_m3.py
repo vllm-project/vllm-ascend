@@ -265,6 +265,7 @@ def _make_vllm_config(
         speculative_config=None,
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            pipeline_parallel_size=1,
             tensor_parallel_size=1,
         ),
     )

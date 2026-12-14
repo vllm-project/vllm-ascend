@@ -456,6 +456,7 @@ class AscendMiniMaxM3IndexerPrefillMetadata:
     start_loc: torch.Tensor | None = None
     gather_page_ids: torch.Tensor | None = None
     c8_pages: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    score_plan: Any = None
 
 
 @dataclass
@@ -506,8 +507,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         self.block_size = kv_cache_spec.block_size
         self.index_page_shards = get_indexer_cp_size(vllm_config)
         parallel = vllm_config.parallel_config
-        self.split_c8_pages = (
-            kv_cache_spec.dtype == torch.int8
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        fused = parallel.pipeline_parallel_size == 4 and get_ascend_config().enable_a3_fused_prefill
+        self.split_score_pages = (
+            (kv_cache_spec.dtype == torch.int8 or (fused and kv_cache_spec.dtype == torch.bfloat16))
             and self.index_page_shards == 1
             and self.block_size == _MSA_INDEX_BLOCK_SIZE
             and parallel.tensor_parallel_size == 4
@@ -518,6 +522,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             and vllm_config.model_config.enforce_eager
             and get_ascend_device_type() == AscendDeviceType.A3
         )
+        self.fused_prefill = self.split_score_pages and fused
         self._init_reorder_batch_threshold(
             1, supports_spec_as_decode=True, supports_dcp_with_varlen=self.index_page_shards > 1
         )
@@ -650,10 +655,16 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 start_loc=prefill_start_loc,
                 gather_page_ids=gather_page_ids,
             )
-            if self.split_c8_pages and not num_decodes and _USE_ASCENDC_INDEX_SCORE_PREFILL:
+            if self.split_score_pages and not num_decodes and _USE_ASCENDC_INDEX_SCORE_PREFILL:
                 prefill_metadata.c8_pages = _c8_score_pages(
                     gathered_block_table, prefill_query_lens_cpu, prefill_seq_lens_cpu, num_tokens
                 )
+                if self.fused_prefill:
+                    from vllm_ascend.models.minimax_m3.ops.a3_prefill.index import plan
+
+                    prefill_metadata.score_plan = plan(
+                        prefill_metadata.c8_pages, prefill_query_lens_cpu, prefill_seq_lens_cpu, num_tokens
+                    )
 
         decode_metadata: AscendMiniMaxM3IndexerDecodeMetadata | None = None
         active_decodes = 0
@@ -917,6 +928,19 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 prefill_iq = prefill_iq[:, first_head : first_head + self.num_kv_heads].contiguous()
             if _USE_ASCENDC_INDEX_SCORE_PREFILL:
                 table, cu, lengths, start = p.block_table, p.cu_seqlens_q, p.seq_lens, p.start_loc
+                if (
+                    p.score_plan is not None
+                    and self.index_cache.dtype == torch.bfloat16
+                    and query_scale is None
+                    and index_md.causal_mask is not None
+                    and (self.topk_blocks, self.init_blocks, self.local_blocks) == (16, 0, 1)
+                    and _can_use_index_score_topk_fusion(self.topk_blocks)
+                ):
+                    from vllm_ascend.models.minimax_m3.ops.a3_prefill.index_bf16 import try_bf16_score
+
+                    bf16 = try_bf16_score(p.score_plan, prefill_iq, prefill_kv, index_md.causal_mask)
+                    if bf16 is not None:
+                        return decode_topk, bf16, decode_select_num_idx
                 split = (
                     p.c8_pages is not None
                     and index_md.causal_mask is not None
@@ -927,6 +951,12 @@ class AscendMiniMaxM3IndexerImpl(nn.Module):
                 )
                 if split:
                     table, cu, lengths, start = p.c8_pages
+                    if p.score_plan is not None and query_scale is None:
+                        from vllm_ascend.models.minimax_m3.ops.a3_prefill.index import try_score
+
+                        result = try_score(p.score_plan, prefill_iq, prefill_kv, index_md.causal_mask)
+                        if result is not None:
+                            return decode_topk, _OrderedC8Prefill(*result), decode_select_num_idx
                 prefill_topk = minimax_m3_index_prefill_ascendc(
                     prefill_iq,
                     prefill_kv,
@@ -1398,7 +1428,18 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
                     (1, num_prefill_tokens), 16, dtype=torch.int32, device=seq_lens.device
                 )
                 prefill_metadata.cu_seqlens_q_int64 = cu_seqlens_q.to(torch.int64)
+                from vllm_ascend.ascend_config import get_ascend_config
+
                 prefill_metadata.c8_cache = {}
+                if (
+                    self.vllm_config.parallel_config.pipeline_parallel_size == 4
+                    and get_ascend_config().enable_a3_fused_prefill
+                ):
+                    from vllm_ascend.models.minimax_m3.ops.a3_prefill.gbsa import prefill_cache
+
+                    prefill_metadata.c8_cache = prefill_cache(
+                        self.vllm_config, prefill_metadata, prefill_query_lens_cpu, prefill_kv_lens_cpu
+                    )
             if self.union_gbsa_metadata_buffers:
                 cu_q_int64 = self.prefill_cu_seqlens_q_int64_buffer[: active_prefills + 1]
                 cu_q_int64.copy_(cu_seqlens_q)

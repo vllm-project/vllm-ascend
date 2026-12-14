@@ -274,6 +274,27 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
 
     def post_process(self, vllm_config):
         super().post_process(vllm_config)
+        if (
+            get_ascend_config().enable_a3_fused_prefill
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.model_config.enforce_eager
+            and get_tp_group().world_size == get_pp_group().world_size == 4
+            and get_pp_group().rank_in_group == 3
+        ):
+            fc = self.model.fc
+            if fc.weight.shape == (6144, 30720) and fc.weight.dtype == torch.bfloat16 and fc.bias is None:
+                # Keep combine_hidden_states, including its norms, bias policy and TP gather.
+                original = fc.quant_method.apply
+
+                def project(layer, x, bias=None):
+                    if bias is None and x.shape == (4096, 30720) and x.dtype == torch.bfloat16:
+                        return F.linear(layer.weight, x).T.contiguous()
+                    return original(layer, x, bias)
+
+                fc.quant_method = copy(fc.quant_method)
+                fc.quant_method.apply = project
+                if getattr(fc, "custom_op", None) is not None:
+                    fc.custom_op.update_attrs()
         if not get_ascend_config().enable_dspark_tp_markov:
             return
         head = self.lm_head
