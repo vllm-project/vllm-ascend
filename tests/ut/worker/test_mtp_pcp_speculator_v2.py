@@ -30,10 +30,9 @@ from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator_module
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
-from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.platform import _fix_upstream_eplb_config
+from vllm_ascend.platform import _validate_eplb_config
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import (
     AscendMTPSpeculator,
@@ -165,17 +164,13 @@ def eplb_worker_config(tmp_path):
 @pytest.fixture
 def validate_eplb_on_cpu(monkeypatch):
     # The real platform hook skips Ascend validation for this fixture's CPU
-    # device. Run the EPLB checks on the derived config during reconstruction,
-    # in the same order as check_and_update_config.
+    # device. Run the actual EPLB validator during reconstruction.
     platform = current_platform
     original_check = platform.check_and_update_config
 
     def check_and_update_config(config):
         original_check(config)
-        eplb_config = EplbConfig.from_additional_config((config.additional_config or {}).get("eplb_config", {}))
-        ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), eplb_config=eplb_config)
-        ascend_config.derive_and_validate(config)
-        _fix_upstream_eplb_config(config, ascend_config)
+        _validate_eplb_config(config)
 
     monkeypatch.setattr(platform, "check_and_update_config", check_and_update_config)
 
@@ -562,7 +557,6 @@ def test_capture_follows_upstream_contract() -> None:
     speculator = object.__new__(AscendMTPSpeculator)
     events: list[tuple[str, object]] = []
     speculator.num_speculative_steps = 3
-    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=3)
     speculator.max_num_reqs = 4
     speculator.last_token_indices = torch.full((4,), 7)
     speculator.idx_mapping = torch.full((4,), 9, dtype=torch.int32)
@@ -620,10 +614,22 @@ def test_capture_follows_upstream_contract() -> None:
 
 
 def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_config):
+    target_eplb = eplb_worker_config.parallel_config.eplb_config
+    target_eplb.num_redundant_experts = 8
+    marker = "_vllm_ascend_eplb_auto_selected"
+
     speculator = object.__new__(AscendEagleSpeculator)
     speculator.vllm_config = eplb_worker_config
     speculator.draft_model_config = eplb_worker_config.speculative_config.draft_model_config
     speculator.draft_vllm_config = speculator._create_draft_vllm_config()
+    draft_parallel = speculator.draft_vllm_config.parallel_config
+    assert draft_parallel.enable_expert_parallel is False
+    assert draft_parallel.enable_eplb is False
+    assert draft_parallel.eplb_config.num_redundant_experts == 0
+    assert marker not in vars(draft_parallel.eplb_config)
+    assert target_eplb.num_redundant_experts == 8
+    assert vars(target_eplb)[marker] is True
+
     original_tag = backends.model_tag
     seen = []
 
