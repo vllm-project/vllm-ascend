@@ -11,7 +11,7 @@ HBM and host-offload paths retain their normal behavior.
 
 The unified consumer input is the following option:
 
-```
+```bash
 `--additional-config '{"engram_config":{"cpu_offload":true,"standalone_pool":{"endpoints":["OWNER_ADDRESS:29500"]}}}'`.
 ```
 
