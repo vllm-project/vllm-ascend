@@ -52,7 +52,7 @@ def test_cached_kernel_arity_real_structures(source, expected):
     assert ci._cached_kernel_arity(source) == expected
 
 
-def test_forward_fallback_when_kernel_is_ambiguous():
+def test_unrelated_forward_cannot_resolve_ambiguous_kernel():
     source = """
 def forward(*args, node_info=[], is_capturing: bool = False):
     a, b, c, d, e = args
@@ -63,8 +63,13 @@ def kernel(*args, **kwargs):
     p, q, r = args
     return x
 """
-    # kernel declares two different widths -> ambiguous -> None; forward wins.
-    assert ci._cached_kernel_arity(source) == 5
+    assert ci._cached_kernel_arity(source) is None
+
+
+@pytest.mark.parametrize("body", ["args = args[:2]\n    a, b = args", "return args", "if debug:\n        a, b = args"])
+def test_internal_unpack_is_not_an_input_contract(body):
+    source = f"def forward(*args):\n    x, y = args\ndef kernel(*args):\n    {body}\n"
+    assert ci._cached_kernel_arity(source) is None
 
 
 def test_ambiguous_kernel_only_returns_none():
@@ -114,7 +119,7 @@ def fake_npugraph(monkeypatch):
     mod.__dict__["_CompiledFxArtifacts"] = _CompiledFxArtifacts
     mod.__dict__["_CompiledFxGraph"] = _CompiledFxGraph
     parent = sys.modules.get("npugraph_ex") or types.ModuleType("npugraph_ex")
-    parent.__dict__["npu_fx_compiler"] = mod
+    monkeypatch.setitem(parent.__dict__, "npu_fx_compiler", mod)
     monkeypatch.setitem(sys.modules, "npugraph_ex", parent)
     monkeypatch.setitem(sys.modules, "npugraph_ex.npu_fx_compiler", mod)
     return state
@@ -133,6 +138,12 @@ def compiler(monkeypatch, tmp_path, fake_npugraph):
         "get_ascend_config",
         lambda: types.SimpleNamespace(ascend_compilation_config=object()),
     )
+
+    # Exercise replay independently of the writer's on-disk naming scheme.
+    def open_artifact(path, **kwargs):
+        return (tmp_path / "artifact").open(**kwargs)
+
+    monkeypatch.setattr(ci, "open", open_artifact, raising=False)
     comp = ci.AscendCompiler()
     comp.cache_dir = str(tmp_path)
     comp.vllm_config = object()
@@ -140,7 +151,7 @@ def compiler(monkeypatch, tmp_path, fake_npugraph):
 
 
 def test_load_rejects_mismatched_and_recompiles(compiler, tmp_path, fake_npugraph):
-    bad = tmp_path / "artifact_bad"
+    bad = tmp_path / "artifact"
     bad.write_text(_poison(REAL_ARTIFACT, 8), encoding="utf-8")
     result = compiler.load(("artifact_bad", str(bad)), object(), [None] * 10, 0, None)
     assert result(*[]) == "RECOMPILED"
@@ -150,7 +161,7 @@ def test_load_rejects_mismatched_and_recompiles(compiler, tmp_path, fake_npugrap
 
 @pytest.mark.parametrize("signature", ["arg0_1, = args", "arg0_1,\t=  args"])
 def test_load_replays_single_argument_signatures(compiler, tmp_path, fake_npugraph, signature):
-    path = tmp_path / "artifact_single"
+    path = tmp_path / "artifact"
     path.write_text(f"def kernel(*args):\n    {signature}\n", encoding="utf-8")
     result = compiler.load(("artifact_single", str(path)), object(), [None], 0, None)
     assert result(*[]) == "REPLAYED"
@@ -158,16 +169,30 @@ def test_load_replays_single_argument_signatures(compiler, tmp_path, fake_npugra
 
 
 def test_load_replays_matching_artifact(compiler, tmp_path, fake_npugraph):
-    good = tmp_path / "artifact_good"
+    good = tmp_path / "artifact"
     good.write_text(REAL_ARTIFACT, encoding="utf-8")
     result = compiler.load(("artifact_good", str(good)), object(), [None] * 10, 0, None)
     assert result(*[]) == "REPLAYED"
     assert fake_npugraph["replay"] == 1
 
 
-def test_load_recovers_missing_path_from_cache_dir(compiler, tmp_path, fake_npugraph):
-    # cache_dir == tmp_path; the artifact sits at cache_dir/key.
-    (tmp_path / "artifact_good").write_text(REAL_ARTIFACT, encoding="utf-8")
-    result = compiler.load(("artifact_good", None), object(), [None] * 10, 0, None)
-    assert result(*[]) == "REPLAYED"
-    assert fake_npugraph["replay"] == 1
+@pytest.mark.parametrize("source", [b"\xff", b"triton_kernel_wrapper", b""])
+def test_invalid_entry_recompiles(compiler, tmp_path, fake_npugraph, source):
+    path = tmp_path / "artifact"
+    path.write_bytes(source)
+    result = compiler.load(("artifact", str(path)), object(), [None], 0, None)
+    assert result() == "RECOMPILED"
+    assert fake_npugraph["replay"] == 0
+
+
+def test_replay_error_recompiles(compiler, tmp_path, monkeypatch):
+    path = tmp_path / "artifact"
+    path.write_text(REAL_ARTIFACT, encoding="utf-8")
+
+    def fail(artifact):
+        raise RuntimeError("invalid cache")
+
+    backend = sys.modules["npugraph_ex.npu_fx_compiler"]
+    monkeypatch.setattr(backend.__dict__["_CompiledFxGraph"], "load_artifacts", staticmethod(fail))
+    result = compiler.load(("artifact", str(path)), object(), [None] * 10, 0, None)
+    assert result() == "RECOMPILED"

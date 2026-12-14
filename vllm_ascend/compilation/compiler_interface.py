@@ -238,55 +238,42 @@ def npugraph_ex_compile(
 
 
 def _cached_kernel_arity(source: str) -> int | None:
-    """Best-effort input arity of a saved npugraph_ex artifact.
-
-    The generated module defines ``kernel(*args, **kwargs)`` whose body unpacks
-    the positional inputs (``arg0_1, arg1_1, ... = args``). That unpack is
-    commonly nested under a ``global``/``if _is_first_run:`` guard, so we walk
-    the whole body (not just the first statement). Returns the unpack width, or
-    None when it cannot be determined unambiguously (caller treats None as
-    "unknown" and keeps backward-compatible replay behaviour).
-    """
+    """Recognize direct input unpacking in kernel or its first-run guard."""
     try:
         module = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return None
 
-    def unique_fn(name: str) -> ast.FunctionDef | None:
-        fns = [n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == name]
-        return fns[0] if len(fns) == 1 else None
+    kernels = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "kernel"]
+    if len(kernels) != 1:
+        return None
+    kernel = kernels[0]
+    params = kernel.args
+    if kernel.decorator_list or params.posonlyargs or params.args or params.vararg is None:
+        return None
+    vararg = params.vararg.arg
+    # A later unpack can refer to a transformed tuple. Keep replay behaviour
+    # when we cannot prove that the original argument tuple is being unpacked.
+    if any(
+        isinstance(node, ast.Name) and node.id == vararg and isinstance(node.ctx, ast.Store)
+        for node in ast.walk(kernel)
+    ):
+        return None
 
-    def unpack_arity(fn: ast.FunctionDef) -> int | None:
-        params = fn.args
-        if params.posonlyargs or params.args or params.vararg is None or fn.decorator_list:
-            return None
-        vararg = params.vararg.arg
-        found: set[int] = set()
-        stack: list[ast.AST] = list(fn.body)
-        while stack:
-            node = stack.pop()
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-                continue
-            if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target, value = node.targets[0], node.value
-                if (
-                    isinstance(value, ast.Name)
-                    and value.id == vararg
-                    and isinstance(target, (ast.Tuple, ast.List))
-                    and target.elts
-                    and all(isinstance(item, ast.Name) for item in target.elts)
-                ):
-                    found.add(len(target.elts))
-            stack.extend(ast.iter_child_nodes(node))
-        return next(iter(found)) if len(found) == 1 else None
-
-    for name in ("kernel", "forward"):
-        fn = unique_fn(name)
-        if fn is not None:
-            arity = unpack_arity(fn)
-            if arity is not None:
-                return arity
-    return None
+    widths = set()
+    statements = list(kernel.body)
+    for stmt in kernel.body:
+        if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) and stmt.test.id == "_is_first_run":
+            statements.extend(stmt.body)
+    for stmt in statements:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        if not isinstance(stmt.value, ast.Name) or stmt.value.id != vararg:
+            continue
+        target = stmt.targets[0]
+        if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(item, ast.Name) for item in target.elts):
+            widths.add(len(target.elts))
+    return next(iter(widths)) if len(widths) == 1 else None
 
 
 class AscendCompiler(CompilerInterface):
@@ -369,17 +356,11 @@ class AscendCompiler(CompilerInterface):
 
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
-
-        # Recover a missing path deterministically: a concurrent compile may have
-        # skipped persistence while another process published the artifact at the
-        # canonical location (important when the handle was persisted as (key, None)
-        # because the writer abstained on that startup).
-        if not path and key:
-            cache_dir = getattr(self, "cache_dir", None)
-            if cache_dir:
-                candidate = os.path.join(cache_dir, key)
-                if os.path.exists(candidate):
-                    path = candidate
+        # Cache file may be absent when the graph was skipped at save time (e.g. it
+        # contained Triton kernels whose kernel_side_table indices are process-local
+        # and cannot be serialized).  Fall back to a fresh compilation so the Triton
+        # kernels are properly registered in the current process.
+        py_code = None
 
         def _recompile(reason: str):
             logger.info(
@@ -417,7 +398,6 @@ class AscendCompiler(CompilerInterface):
             )
             return compiled_fn
 
-        py_code = None
         if path:
             try:
                 with open(path, encoding="utf-8") as cache_file:
