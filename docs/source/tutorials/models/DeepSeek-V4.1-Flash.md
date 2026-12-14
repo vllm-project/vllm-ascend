@@ -1390,7 +1390,7 @@ that includes that change to get the optimization with the same serving flags.
       model in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model
       and allows graph execution for the DSpark draft model as well.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
-      Engram tables in host memory. On A3, `dp_shared_memory` is required
+      Engram tables in host memory. `dp_shared_memory` is required on A3
       when `cpu_offload` is enabled and either DP or PCP is greater than 1.
       Under MRV2, dummy DP ranks skip Engram hash computation. If the tables
       were sharded across DP ranks, even dummy ranks would have to participate
