@@ -84,9 +84,27 @@ def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
         expert_replica_routing_table = eplb_state.allgather_expert_replica_routing_table
     if expert_replica_routing_table is None:
         raise RuntimeError("Ascend EPLB expert replica routing table is not initialized.")
+    # Reuse the persistent per-router output buffer: one allocation per
+    # router instead of one per layer per step, and a graph-stable address
+    # for capture. The buffer only grows: it is reallocated only when the
+    # token count exceeds it (or the top-k width/dtype/device changes), so a
+    # shrinking dynamic batch reuses the larger buffer instead of
+    # reallocating. Reuse is safe because the mapped ids are fully consumed
+    # by dispatch/record within the same step before the next mapping runs.
+    out_buf = getattr(self, "_eplb_mapped_ids_buffer", None)
+    if (
+        out_buf is None
+        or out_buf.device != topk_ids.device
+        or out_buf.dtype != topk_ids.dtype
+        or out_buf.shape[0] < topk_ids.shape[0]
+        or out_buf.shape[1] != topk_ids.shape[1]
+    ):
+        out_buf = torch.empty_like(topk_ids)
+        self._eplb_mapped_ids_buffer = out_buf
     return torch.ops.vllm.ascend_eplb_map_to_physical(
         topk_ids,
         expert_replica_routing_table,
+        out=out_buf[: topk_ids.shape[0]],
     )
 
 

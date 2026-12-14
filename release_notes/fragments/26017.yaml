@@ -1,0 +1,11 @@
+pr: 26017
+entries:
+  - category: performance
+    text: >-
+      With EPLB enabled (`--enable-eplb`), the per-call host overhead of the
+      expert-id mapping operator drops by about 15% (233.99 µs to 198.70 µs
+      per call) on an Ascend 910B3 x8 TP8/EP8 DeepSeek V4 Flash deployment,
+      removing roughly 1.6 ms of host time per decode step across 46 mappings.
+      Mapped expert ids are unchanged and no configuration is required.
+    model: deepseek-v4
+    hardware: [A2, A3]

@@ -25,6 +25,25 @@ from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
 
+def _map_to_physical_with_out(
+    topk_ids: torch.Tensor,
+    expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CPU stand-in for the registered op, accepting the ``out``/``out_dtype``
+    kwargs that the buffer-reuse path passes. Mirrors ``map_to_physical_for_ascend``
+    semantics: when ``out`` is given, write in-place and return it; otherwise
+    allocate (in ``out_dtype`` when given)."""
+    result = map_to_physical(topk_ids, expert_replica_routing_table)
+    if out is not None:
+        out.copy_(result.to(out.dtype))
+        return out
+    if out_dtype is not None and result.dtype != out_dtype:
+        return result.to(out_dtype)
+    return result
+
+
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size):
     profile = get_hardware_profile(AscendDeviceType.A5)
@@ -34,7 +53,7 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
         "get_forward_context",
         lambda: SimpleNamespace(additional_kwargs={"moe_comm_type": afc.MoECommType.ALLGATHER}),
     )
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", _map_to_physical_with_out)
     # Default initial layout: four owners, eight logical experts, four replicas.
     # Expert 1's copies live on ranks 0 and 3, so rank-dependent choices
     # disagree on whether either owner should execute the same token.
@@ -142,7 +161,7 @@ def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
         "vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: get_hardware_profile(device)
     )
     monkeypatch.setattr(afc, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={"moe_comm_type": comm}))
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", _map_to_physical_with_out)
     ranked = torch.full((1024, 2), 3, dtype=torch.int32)
     router = SimpleNamespace(
         _validate_eplb_state=lambda: None,
