@@ -139,3 +139,22 @@ class TestUrmaProfile(TestCase):
         )
         self.profile(leader)
         self.assertIsNone(urma_prefetch.prepare_prefetch(leader.runtime))
+
+    def test_pd_producer_node_skips_bank_allocation(self):
+        leader = _leader()
+        self.config.kv_transfer_config = NS(
+            kv_connector="MultiConnector",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_role": "kv_producer",
+                        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                    }
+                ]
+            },
+        )
+        with patch.object(urma_prefetch, "allocate_descriptor_bank") as allocate:
+            self.profile(leader)
+            allocate.assert_not_called()
+        self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)

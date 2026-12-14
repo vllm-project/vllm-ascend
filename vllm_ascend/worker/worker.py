@@ -551,9 +551,9 @@ class NPUWorker(GPUWorker):
         self._refresh_after_weight_update()
 
     def shutdown(self) -> None:
-        from vllm_ascend.hisparse.urma_group import is_urma_prefetch_available
+        from vllm_ascend.hisparse.urma_prefetch import has_active_resources
 
-        if is_urma_prefetch_available():
+        if has_active_resources():
             from vllm_ascend.hisparse.urma_prefetch import shutdown
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.

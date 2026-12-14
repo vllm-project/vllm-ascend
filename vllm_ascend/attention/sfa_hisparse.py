@@ -243,9 +243,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = C8_ROW_BYTES
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
+        from vllm_ascend.hisparse.host_pool import is_memfabric_pd_deployment
         from vllm_ascend.hisparse.urma_group import is_urma_prefetch_available, register_urma_index_layer
 
-        if is_urma_prefetch_available():
+        if (
+            not is_memfabric_pd_deployment(self.vllm_config.kv_transfer_config)
+            and is_urma_prefetch_available()
+        ):
             self.index_group, self.index_group_index = register_urma_index_layer(
                 builder,
                 self.has_indexer and not self.skip_topk,

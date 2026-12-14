@@ -389,6 +389,19 @@ def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
     return False
 
 
+def is_memfabric_pd_deployment(transfer) -> bool:
+    """Return whether KV transfer uses MemFabric PD (P or D node)."""
+    if transfer is None or transfer.kv_connector != "MultiConnector":
+        return False
+    connectors = (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    return any(
+        child.get("kv_connector") == "MooncakeConnectorV2"
+        and child.get("kv_role") in ("kv_producer", "kv_consumer", "kv_both")
+        and (child.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
+        for child in connectors
+    )
+
+
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
     """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
@@ -461,7 +474,7 @@ def install() -> None:
             return original(pool, size)
         pd = uses_memfabric_pd(pool.vllm_config.kv_transfer_config)
         # Prefer rank-local URMA Host KV pool by default on Ascend 950 when available.
-        if not (shared or pd):
+        if not (shared or pd or is_memfabric_pd_deployment(pool.vllm_config.kv_transfer_config)):
             from vllm_ascend.hisparse.urma_group import is_urma_prefetch_available
 
             if is_urma_prefetch_available():

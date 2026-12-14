@@ -186,9 +186,9 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
     capture = nullcontext()
     if isinstance(graph, UpdatableGraph):
-        from vllm_ascend.hisparse.urma_group import is_urma_prefetch_available
+        from vllm_ascend.hisparse.urma_prefetch import has_active_resources
 
-        if is_urma_prefetch_available():
+        if has_active_resources():
             from vllm_ascend.hisparse.urma_sync import capture_scope
 
             capture = capture_scope(graph)
