@@ -273,11 +273,6 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
-        speculative = vllm_config.speculative_config
-        if speculative is not None:
-            builder = getattr(getattr(speculative, "speculator_config", None), "kv_cache_config_builder_class", None)
-            if builder is not None:
-                return builder
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
     @property

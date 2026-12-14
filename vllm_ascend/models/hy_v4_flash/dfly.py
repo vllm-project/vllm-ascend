@@ -20,24 +20,21 @@ from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
 from vllm_ascend.models.hy_v4_flash.dfly_attention import (
     ATTENTION_BATCH_CHUNK,
     FP8,
-    cache_slots,
     dequantize_c8_rows,
     draft_c8_attention,
-    draft_paged_c8_attention,
     head_bmm,
     mla_attention_probs,
 )
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
-from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_paged_field
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
@@ -47,8 +44,6 @@ logger = init_logger_ascend(__name__)
 
 CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
-ACL_FORMAT_ND = 2
-# Bound the temporary gathered KV and FP32 value tensors for wide draft graphs.
 
 
 def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.Tensor:
@@ -95,15 +90,6 @@ class DFlyTargetAttention(Protocol):
     topk_snapshot: torch.Tensor | None
 
 
-class PagedC8TargetAttention(DFlyTargetAttention, Protocol):
-    """Optional compact mirror maintained by the native target cache writer."""
-
-    dfly_c8_scratch_pages: int
-    dfly_c8_cache: torch.Tensor | None
-
-    def write_dfly_c8_cache(self, slots, payload, rope, scales) -> None: ...
-
-
 def target_attention_layers(target_model, config):
     """Validate the narrow target contract without importing its implementation."""
     target = getattr(target_model, "language_model", target_model)
@@ -125,7 +111,7 @@ def is_decode_consumer(vllm_config):
     return transfer is not None and transfer.kv_role == "kv_consumer"
 
 
-class DFlyAttention(nn.Module):
+class DFlyAttention(HY4MLACacheMixin, nn.Module):
     _decode_key_projection: torch.Tensor | None
     _decode_value_projection: torch.Tensor | None
 
@@ -259,68 +245,6 @@ class DFlyAttention(nn.Module):
         context = torch.bmm(probabilities, kv_selected[..., : self.latent_dim].float()).to(query.dtype)
         out.copy_(head_bmm(context, wv).reshape_as(out))
 
-    def _pack_kv(self, latent, rope):
-        if not self.use_fp8_cache:
-            return torch.cat((latent, rope), dim=-1)
-        payload, scales = self._quantize_c8(latent)
-        return pack_c8_components(payload, rope.contiguous(), scales)
-
-    @staticmethod
-    def _quantize_c8(latent):
-        return torch_npu.npu_dynamic_block_quant(
-            latent.contiguous().unsqueeze(1),
-            dst_type=torch.float8_e4m3fn,
-            row_block_size=1,
-            col_block_size=SFA_QSFA_TILE_SIZE,
-        )
-
-    def _kv_b_weights(self):
-        weight = self.kv_b_proj.weight.data
-        if torch_npu.get_npu_format(weight) != ACL_FORMAT_ND:
-            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
-        return weight.reshape(self.local_heads, self.nope_dim + self.v_dim, self.latent_dim).split(
-            (self.nope_dim, self.v_dim), dim=1
-        )
-
-    def _absorb_query(self, q_nope, q_pe):
-        wk = self._decode_key_projection
-        wv = self._decode_value_projection
-        if wk is None:
-            wk, wv = self._kv_b_weights()
-            wk = wk.contiguous()
-            wv = wv.transpose(1, 2).contiguous()
-        q_latent = head_bmm(q_nope, wk)
-        return torch.cat((q_latent, q_pe), dim=-1), wv
-
-    @staticmethod
-    def _gather(cache, block_table, block_size, positions, columns: slice):
-        start, end, step = columns.indices(cache.shape[-1])
-        if (
-            HAS_TRITON
-            and cache.device.type == "npu"
-            and cache.dtype == torch.uint8
-            and cache.ndim == 2
-            and cache.is_contiguous()
-            and cache.storage_offset() % 4 == 0
-            and cache.shape[-1] % 4 == 0
-            and step == 1
-            and 0 < end - start <= 1024
-            and start % 4 == end % 4 == 0
-            and positions.device == block_table.device == cache.device
-            and positions.dtype in (torch.int32, torch.int64)
-            and block_table.dtype in (torch.int32, torch.int64)
-            and positions.is_contiguous()
-            and block_table.ndim in (1, 2)
-            and block_table.stride(-1) == 1
-            and (block_table.ndim == 1 or (positions.ndim == 2 and positions.shape[0] <= block_table.shape[0]))
-        ):
-            return gather_paged_field(cache, block_table, positions, block_size, start, end)
-        # Gather from dense rows before slicing fields. A column slice of the
-        # full cache can cause torch-npu to materialize every page for each read.
-        slots = cache_slots(block_table, block_size, positions)
-        rows = cache.index_select(0, slots.flatten())[:, columns].contiguous()
-        return rows.view(*positions.shape, rows.shape[-1])
-
     def bind_target(self, source):
         # Weak ownership: registering the target as a submodule would make it
         # part of draft weight traversal and post-processing.
@@ -336,33 +260,6 @@ class DFlyAttention(nn.Module):
         cache = cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
         query, wv = self._absorb_query(q_nope, q_pe)
-        draft_cache = getattr(source, "dfly_c8_cache", None)
-        if draft_cache is not None and 1 < width <= block_size and width < indices.shape[-1]:
-            paged_source = cast(PagedC8TargetAttention, source)
-            if min(batch, ATTENTION_BATCH_CHUNK) > paged_source.dfly_c8_scratch_pages:
-                raise ValueError("HY4 DFly draft batch exceeds the reserved C8 scratch pages")
-            payload, scales = self._quantize_c8(kv_c)
-            scratch_first_page = cache.shape[0] // block_size
-            for first in range(0, batch, ATTENTION_BATCH_CHUNK):
-                last = min(first + ATTENTION_BATCH_CHUNK, batch)
-                tokens = slice(first * width, last * width)
-                context = draft_paged_c8_attention(
-                    query[tokens],
-                    draft_cache,
-                    block_table[first:last],
-                    block_size,
-                    scratch_first_page,
-                    payload[tokens],
-                    k_pe[tokens],
-                    scales[tokens],
-                    query_positions[first:last],
-                    indices[first:last],
-                    self.learnable_sink_param,
-                    self.scale,
-                    write_cache=paged_source.write_dfly_c8_cache,
-                )
-                out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
-            return out
         query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (
