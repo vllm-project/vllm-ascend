@@ -1,38 +1,24 @@
-import pytest
-import torch
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+# ruff: noqa: E402
+"""PR two-card entry point for the scale_and_add Triton correctness cases.
 
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.scale_and_add import scale_and_add_triton
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+The three basic cases are shared with the nightly single-card job via
+``scale_and_add_test_utils``; this file only re-exports them so they run under
+the PR (two-card) CI lane. Suite-specific nightly coverage (FP32, boundary,
+guard rows) lives in the nightly test file.
+"""
 
+import sys
+from pathlib import Path
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+# The shared utils live under the nightly triton directory; add the repo root
+# so the absolute import resolves regardless of the pytest rootdir.
+sys.path.insert(0, str(Path(__file__).resolve().parents[5]))
+
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.scale_and_add_test_utils import (  # noqa: E402
+    init_triton_device_properties,  # noqa: F401  (autouse fixture, must be imported to register)
+    test_scale_and_add_triton_correctness,
 )
-@pytest.mark.parametrize(
-    ("shape", "dtype", "scale"),
-    [
-        ((1, 2048), torch.float16, 1.25),
-        ((4000, 2048), torch.float16, 0.75),
-        ((4, 2048), torch.bfloat16, 1.0),
-    ],
-)
-@torch.inference_mode()
-def test_scale_and_add_triton_correctness(shape, dtype, scale):
-    """compare the correctness of scale_and_add_triton with the PyTorch baseline implementation."""
-    init_device_properties_triton()
-    device = "npu"
 
-    torch.manual_seed(0)
-    x = torch.randn(*shape, dtype=dtype, device=device)
-    y = torch.randn(*shape, dtype=dtype, device=device)
-
-    out_triton = scale_and_add_triton(x, y, scale)
-    out_ref = x * scale + y
-
-    rtol, atol = 1e-3, 1e-3
-
-    assert out_triton.shape == out_ref.shape
-    assert out_triton.dtype == out_ref.dtype
-    assert torch.allclose(out_triton, out_ref, rtol=rtol, atol=atol)
+__all__ = ["test_scale_and_add_triton_correctness"]
