@@ -43,48 +43,33 @@ def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
     monkeypatch.setattr(attention_dispatch, "qsa_union_gbsa_attention", union)
     monkeypatch.setattr(attention_dispatch, "qsa_union_gbsa_attention_batch", union_batch)
     plan = attention_dispatch.build_qsa_request_plan(torch.tensor(starts), total, torch.tensor(phases))
-    plan = attention_dispatch.prepare_qsa_union_batches(
-        plan,
-        torch.tensor(kv_lengths),
-        torch.zeros(len(phases), 256),
-        candidate_slots=4,
-    )
+    seq_lens = torch.tensor(kv_lengths)
+    table = torch.zeros(len(phases), 256)
+    plan = attention_dispatch.prepare_qsa_union_batches(plan, seq_lens, table, candidate_slots=4)
     requests = torch.repeat_interleave(torch.arange(len(phases)), torch.tensor(query_lengths))
     attention_dispatch.dispatch_qsa_attention(
-        q,
-        q,
-        q,
-        torch.zeros(total, 7),
-        torch.zeros(len(phases), 256),
-        requests,
-        torch.arange(total),
-        torch.tensor(kv_lengths),
-        out,
-        plan,
+        q, q, q, torch.zeros(total, 7), table, requests, torch.arange(total), seq_lens, out, plan
     )
     torch.testing.assert_close(out, torch.full_like(out, 7))
     return calls
 
 
-def test_prefill_uses_union_for_first_crossing_and_cached_chunks(monkeypatch):
-    calls = run_stub_batch(monkeypatch, [True, True, True], [2, 4, 1], [2, 24578, 24577])
-    assert calls == [("union_batch", list(range(7)))]
+@pytest.mark.parametrize(
+    "query_lengths,kv_lengths",
+    [
+        pytest.param([2, 4, 1], [2, 24578, 24577], id="first-crossing-and-cached"),
+        pytest.param([1, 7, 8, 9, 15, 16, 17, 19], [32768] * 8, id="eight-requests"),
+        pytest.param([5, 0, 7], [32768, 0, 65536], id="empty-request-gap"),
+    ],
+)
+def test_prefill_requests_share_one_union_launch(monkeypatch, query_lengths, kv_lengths):
+    calls = run_stub_batch(monkeypatch, [True] * len(query_lengths), query_lengths, kv_lengths)
+    assert calls == [("union_batch", list(range(sum(query_lengths))))]
 
 
 def test_pure_decode_is_one_gbsa_call_including_mtp(monkeypatch):
     calls = run_stub_batch(monkeypatch, [False, False, False], [1, 4, 8], [1, 8192, 32768])
     assert calls == [("gbsa", list(range(13)))]
-
-
-def test_eight_prefill_requests_share_one_union_launch(monkeypatch):
-    query_lengths = [1, 7, 8, 9, 15, 16, 17, 19]
-    calls = run_stub_batch(monkeypatch, [True] * 8, query_lengths, [32768] * 8)
-    assert calls == [("union_batch", list(range(sum(query_lengths))))]
-
-
-def test_empty_requests_preserve_original_page_table_indices(monkeypatch):
-    calls = run_stub_batch(monkeypatch, [True, True, True], [5, 0, 7], [32768, 0, 65536])
-    assert calls == [("union_batch", list(range(12)))]
 
 
 def test_union_batches_do_not_include_decode_rows(monkeypatch):

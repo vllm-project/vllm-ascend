@@ -684,8 +684,9 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     assert kwargs["dcp_world_size"] == 2 and kwargs["cp_interleave"] == 128
     torch.testing.assert_close(args[1], slots)
     torch.testing.assert_close(main_view.slot_mapping, slots if prefill else common.slot_mapping)
-    for metadata in (read, main_view):
-        _, _, view = metadata.qsa_dcp_batches[0].views[0]
+    _, _, index_view = read.qsa_dcp_batches[0].views[0]
+    _, _, attention_view = main_view.qsa_dcp_batches[0].views[0]
+    for view in (index_view, attention_view):
         torch.testing.assert_close(view.query_start_loc, common.query_start_loc, check_dtype=False)
     layer = SimpleNamespace(
         layer_name="main",
@@ -706,15 +707,13 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     monkeypatch.delattr("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton.prepare_qsa_lengths")
     config.compilation_config.static_forward_context["main"] = layer
     main.prepare_step_metadata(step_metadata, ["main"], len(indices), set())
-    _, _, index_view = read.qsa_dcp_batches[0].views[0]
     torch.testing.assert_close(index_view.qsa_cu_seqlens_q, common.query_start_loc)
     torch.testing.assert_close(index_view.qsa_compressed_lengths, read.seq_lens // 4)
     torch.testing.assert_close(index_view.qsa_residual_lengths, read.seq_lens % 4)
     assert index_view.qsa_score_weights.shape == (len(indices), 2)
     if prefill:
-        _, _, view = main_view.qsa_dcp_batches[0].views[0]
-        (prepared,) = view.qsa_request_plan.prepared_union_batches
-        torch.testing.assert_close(prepared.block_table, view.block_table)
+        (prepared,) = attention_view.qsa_request_plan.prepared_union_batches
+        torch.testing.assert_close(prepared.block_table, attention_view.block_table)
         assert prepared.sparse_counts.tolist() == [[4, 4]]
         torch.testing.assert_close(prepared.seq_lens, read.seq_lens)
     else:
@@ -1033,6 +1032,7 @@ def test_target_topk_sharing_respects_parallel_modes(
     assert config.parallel_config.prefill_context_parallel_size == pcp_size
     assert config.parallel_config.decode_context_parallel_size == dcp_size
     for layer in first.layers:
+        assert layer.qsa_kv_format is qsa.QSAKVCacheFormat.BF16
         if pcp_size > 1:
             layer.indexer.configure_pcp_cache_backends.assert_called_once_with(config)
         else:

@@ -477,10 +477,11 @@ def test_qsa_dcp_support(architecture, layer_type, heads, supported):
 
 
 _PD_PRODUCER = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}
+_POOL_EXTRA = {"use_layerwise": True, "backend": "memcache"}
 _LAYERWISE_POOL = {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_producer",
-    "kv_connector_extra_config": {"use_layerwise": True},
+    "kv_connector_extra_config": _POOL_EXTRA,
 }
 
 
@@ -520,7 +521,7 @@ def test_qsa_dcp_interleave(dcp_size, interleave, valid):
         (2, ({**_PD_PRODUCER, "kv_role": "kv_consumer"}, {**_LAYERWISE_POOL, "kv_role": "kv_consumer"})),
         (2, ({**_PD_PRODUCER, "kv_role": "kv_consumer"}, _LAYERWISE_POOL)),
         pytest.param(2, ({**_PD_PRODUCER, "kv_connector": "MooncakeConnectorV1"}, _LAYERWISE_POOL), id="mooncake-v1"),
-        (2, (_PD_PRODUCER, {**_LAYERWISE_POOL, "kv_connector_extra_config": {"use_layerwise": False}})),
+        (2, (_PD_PRODUCER, {**_LAYERWISE_POOL, "kv_connector_extra_config": _POOL_EXTRA | {"use_layerwise": False}})),
     ],
 )
 def test_qsa_dcp_requires_pooled_pd_producer_with_pcp(pcp, connectors):

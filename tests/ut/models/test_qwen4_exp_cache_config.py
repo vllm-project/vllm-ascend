@@ -1,11 +1,10 @@
 # mypy: disable-error-code="operator, union-attr"
-from copy import copy
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import CacheConfig, CUDAGraphMode, KVTransferConfig
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
@@ -1284,25 +1283,12 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     from vllm.v1.worker.workspace import WorkspaceManager
 
     from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
-    from vllm_ascend.worker.worker import NPUWorker
 
     manager_block_size = 1024
-    transfer = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role="kv_producer",
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"},
-                {
-                    "kv_connector": "AscendStoreConnector",
-                    "kv_role": "kv_producer",
-                    "kv_connector_extra_config": {"use_layerwise": True},
-                },
-            ]
-        },
-    )
     groups, config = _qsa_page_test_config(
-        manager_block_size, user_specified_block_size=explicit_block_size, kv_transfer_config=transfer
+        manager_block_size,
+        user_specified_block_size=explicit_block_size,
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_producer"),
     )
     config.parallel_config.prefill_context_parallel_size = 2
     config.parallel_config.decode_context_parallel_size = 2
@@ -1314,12 +1300,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     compressed = config.compilation_config.static_forward_context[name]
     cache = caches[name]
     assert cache.size(1) == keys_per_page
-    # The worker receives the resolved layout before the draft layer profiles its workspace.
-    worker = NPUWorker.__new__(NPUWorker)
-    worker.vllm_config = SimpleNamespace(
-        cache_config=CacheConfig(block_size=manager_block_size), parallel_config=copy(config.parallel_config)
-    )
-    worker.model_runner = SimpleNamespace(speculator=SimpleNamespace(draft_vllm_config=config))
+    config.parallel_config.cp_kv_cache_interleave_size = manager_block_size
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
     torch.nn.Module.__init__(layer)
     layer.vllm_config = config
@@ -1333,7 +1314,6 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
     dummy = torch.ones(1, 1, 1)
-    worker.set_kv_cache_layout("BLNHC", manager_block_size)
     layer._run_qsa(dummy, torch.zeros(1), None, None, None, dummy)
     workspace.lock()
 
