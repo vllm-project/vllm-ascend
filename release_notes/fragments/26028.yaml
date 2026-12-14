@@ -1,0 +1,5 @@
+pr: 26028
+entries:
+  - category: performance
+    text: >-
+      Set `reuse_gva_ranges` to `true` in `kv_connector_extra_config` to plan block ranges once per step for a uniform Memcache layerwise group using `device_sdma`. The option is disabled by default and other protocols keep per-layer planning.
