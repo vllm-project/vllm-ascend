@@ -1310,7 +1310,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
         requests = compressed_metadata.seq_lens.shape[0]
         prepare_lengths = getattr(lengths_ops, "prepare_qsa_lengths", None)
-        if prepare_lengths is not None:
+        if prepare_lengths is not None and device.type == "npu":
             prepare_lengths(
                 compressed_metadata.seq_lens,
                 compressed_metadata.query_start_loc,
