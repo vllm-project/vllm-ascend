@@ -26,7 +26,12 @@ from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
+from vllm_ascend.models.hy_v4_flash.attention_utils import (
+    absorb_mla_query,
+    gather_paged_cache_rows,
+    pack_hy4_kv,
+    prepare_mla_decode_projections,
+)
 from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions
 from vllm_ascend.models.hy_v4_flash.dfly_attention import (
     ATTENTION_BATCH_CHUNK,
@@ -115,7 +120,7 @@ def is_decode_consumer(vllm_config):
     return transfer is not None and transfer.kv_role == "kv_consumer"
 
 
-class DFlyAttention(HY4MLACacheMixin, nn.Module):
+class DFlyAttention(nn.Module):
     _decode_key_projection: torch.Tensor | None
     _decode_value_projection: torch.Tensor | None
 
@@ -233,14 +238,22 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
     def process_weights_after_loading(self):
         if not self.use_pd_decode or self.kv_b_proj.weight.device.type != "npu":
             return
-        wk, wv = self._kv_b_weights()
-        wv = wv.transpose(1, 2)
-        if self._decode_key_projection is None:
-            self._decode_key_projection, self._decode_value_projection = wk.contiguous(), wv.contiguous()
+        wk, wv = prepare_mla_decode_projections(
+            self.kv_b_proj, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
+        )
+        if self._decode_key_projection is None or self._decode_value_projection is None:
+            self._decode_key_projection, self._decode_value_projection = wk, wv
         else:
-            assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
+
+    def _decode_projections(self) -> tuple[torch.Tensor, torch.Tensor]:
+        wk, wv = self._decode_key_projection, self._decode_value_projection
+        if wk is None or wv is None:
+            return prepare_mla_decode_projections(
+                self.kv_b_proj, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
+            )
+        return wk, wv
 
     def _attend(self, query, selected, kv_selected, wv, out):
         if self.use_fp8_cache:
@@ -263,8 +276,9 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
         cache = source.kv_cache
         cache = cache.view(-1, source.cache_width)
         batch, width = query_positions.shape
-        query, wv = self._absorb_query(q_nope, q_pe)
-        query_kv = self._pack_kv(kv_c, k_pe).reshape(batch, width, -1)
+        wk, wv = self._decode_projections()
+        query = absorb_mla_query(q_nope, q_pe, wk)
+        query_kv = pack_hy4_kv(kv_c, k_pe, use_fp8_cache=self.use_fp8_cache).reshape(batch, width, -1)
         flat_query_kv = query_kv.flatten(0, 1)
         share_history = (
             is_950()
@@ -282,7 +296,9 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
                 # Draft metadata shares history across queries in both deployment
                 # modes. Only the causal tail changes for each query.
                 history = selected[:, 0, :-width].clamp_min(0)
-                history_rows = self._gather(cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES))
+                history_rows = gather_paged_cache_rows(
+                    cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES)
+                )
                 rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
                 context = draft_c8_attention(
                     query[tokens], rows, selected, self.learnable_sink_param, self.scale, block_size=block_size
@@ -294,7 +310,7 @@ class DFlyAttention(HY4MLACacheMixin, nn.Module):
             # Substitute temporary draft rows for causal queries after reading
             # the rest of the candidates from the target's cache.
             histories = selected.masked_fill(is_query, 0).clamp_min(0)
-            rows = self._gather(
+            rows = gather_paged_cache_rows(
                 cache, block_table[first:last], block_size, histories.flatten(1), slice(source.kv_storage_width)
             )
             rows = rows.view(*selected.shape, source.kv_storage_width)
