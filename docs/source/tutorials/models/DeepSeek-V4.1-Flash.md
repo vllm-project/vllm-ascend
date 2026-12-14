@@ -3492,8 +3492,6 @@ For common environment, installation, and parameter issues, refer to the
 
 ## 11 Limitations
 
-For producer-side DCP on Ascend 950, see [DSA V4.1 producer DCP](../../user_guide/feature_guide/context_parallel.md#dsa-v41-producer-dcp).
-
 - The documented A3 deployments use either one server in colocated mode or two
   servers in 1P1D mode, with an Ascend W4A8 checkpoint and INT8 Engram storage.
 - The documented A2 deployments use two servers: one Prefill and one Decode
