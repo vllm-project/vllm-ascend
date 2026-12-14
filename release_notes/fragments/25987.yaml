@@ -1,0 +1,9 @@
+pr: 25987
+entries:
+  - category: bugfix
+    text: >-
+      Fixed whole-block and layerwise Memcache misses with paired prefill
+      and decode context parallelism across pipeline stages. Hybrid cache
+      hits with incomplete local blocks now fall back to recomputation.
+      On the affected layouts, previously stored entries
+      will be repopulated on first use.
