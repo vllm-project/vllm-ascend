@@ -1373,13 +1373,7 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         )
         for name in ("g0", "g1")
     }
-    spec = LegacyMambaSpec(
-        block_size=128,
-        shapes=((1,), (1,)),
-        dtypes=(torch.float32,),
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=16,
-    )
+    spec = MambaSpec(block_size=128, shapes=((1,), (1,)), dtypes=(torch.float32,))
     offsets = []
     for name, page in (("g0", NULL_BLOCK_ID), ("g1", 42)):
         builder = AscendGDNHostMetadataBuilder(spec, [name], config, torch.device("cpu"))

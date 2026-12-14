@@ -114,6 +114,27 @@ def test_boundary_policy(transfer, drop, lookahead, expected):
     assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is not transfer
 
 
+def test_initialize_gdn_checkpoints(monkeypatch):
+    config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
+    monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
+    layer = torch.nn.Module()
+    layer.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
+        kv_transfer_config=None,
+    )
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.conv_kernel_size = 4
+
+    gdn_checkpoint.initialize_gdn_checkpoints(layer)
+
+    assert layer._ascend_internal_checkpoint_enabled
+    assert layer._checkpoint_alignment == 64
+    assert layer._checkpoint_exporter.state_len == 3
+
+
 def test_workspace_sharing_and_fallback():
     context: dict[str, SimpleNamespace] = {}
     config = SimpleNamespace(
