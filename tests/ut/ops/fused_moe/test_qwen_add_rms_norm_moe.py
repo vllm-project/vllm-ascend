@@ -117,7 +117,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.assertEqual(self.op.configuration_reason(config), "parallel_collective_required")
         config = make_config()
         config.model_config.enforce_eager = False
-        self.assertEqual(self.op.configuration_reason(config), "unsupported_graph_mode")
+        self.assertIsNone(self.op.configuration_reason(config))
         config.model_config.enforce_eager = True
         config.lora_config = object()
         self.assertEqual(self.op.configuration_reason(config), "lora")
@@ -290,8 +290,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.assertFalse(adapter.can_run(x, x.clone()))
             context._EXTRA_CTX.in_profile_run = False
             context._EXTRA_CTX.capturing = True
-            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "unsupported_graph_mode"):
-                adapter.can_run(x, x.clone())
+            self.assertTrue(adapter.can_run(x, x.clone()))
             with self.assertRaises(self.op.UnsupportedQwenMoE):
                 adapter.can_run(x, None)
 
@@ -381,7 +380,9 @@ class TestQwenMoEAdapter(unittest.TestCase):
             layer = layer_type(**make_decoder().__dict__)
             model = NS(named_modules=lambda: [("layers.0", layer)])
             with patch.object(self.op, "load_backend", return_value=Mock()):
-                self.op.initialize_qwen_moe_adapters(model, make_config())
+                config = make_config()
+                config.model_config.enforce_eager = False
+                self.op.initialize_qwen_moe_adapters(model, config)
             self.assertIsInstance(layer._qwen_moe_adapter, self.op.QwenMoEAdapter)
             layer = layer_type(**make_decoder().__dict__)
             model = NS(named_modules=lambda: [("layers.0", layer)])
