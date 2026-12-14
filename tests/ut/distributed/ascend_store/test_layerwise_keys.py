@@ -473,6 +473,12 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                     self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config), reference)
 
     def test_paired_pp_keys_follow_worker_projections_and_use_the_planned_identity(self):
+        self._check_paired_pp_keys(sharded_mamba=False)
+
+    def test_paired_pp_sharded_mamba_only_on_last_stage(self):
+        self._check_paired_pp_keys(sharded_mamba=True)
+
+    def _check_paired_pp_keys(self, sharded_mamba):
         from vllm_ascend.patch.platform import patch_engine_core
 
         config = self.make_config(pp_size=4)
@@ -488,6 +494,10 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         workers = []
         for pp in range(4):
             groups = self.make_cache_config(2).kv_cache_groups
+            if sharded_mamba:
+                groups[1].kv_cache_spec = MambaSpec(
+                    block_size=512, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align"
+                )
             if pp != 3:
                 groups[1].layer_names.clear()
             cache = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -516,6 +526,9 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
             }
             self.assertEqual(len(expected), count)
             self.assertEqual(set(expected), writers)
+            if sharded_mamba and group == 1:
+                self.assertEqual(reader.group_pp_ranks[group], (3,))
+                self.assertTrue(all("@pcp_size:16@" in key and "@dcp_size:" not in key for key in expected))
         workers[-1] = deepcopy(workers[-1])
         workers[-1].layerwise_cp_identity = ((256, 512), "other")
         with self.assertRaisesRegex(ValueError, "disagree"):

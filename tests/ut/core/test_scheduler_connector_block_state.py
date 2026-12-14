@@ -8,8 +8,10 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -22,7 +24,7 @@ from vllm_ascend.core.recompute_scheduler import (
     DyntraLBRecomputeScheduler,
     RecomputeScheduler,
 )
-from vllm_ascend.core.scheduler_output import _can_trim_local_hit
+from vllm_ascend.core.scheduler_output import _can_trim_local_hit, get_prefix_cache_hit
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 
@@ -195,9 +197,39 @@ def test_incomplete_partial_prefix_is_reset_before_connector_lookup(monkeypatch)
     monkeypatch.setattr(
         scheduler,
         "_get_local_prefix_cache_hit",
-        lambda req: (scheduler.kv_cache_manager.empty_kv_cache_blocks, block_size + 1, block_size, True),
+        lambda req: (scheduler.kv_cache_manager.empty_kv_cache_blocks, block_size + 1, block_size, False),
     )
     output = scheduler.schedule()
     connector.get_num_new_matched_tokens.assert_called_once_with(request, 0)
     assert request.shared_prefix_boundary == 0
     assert output.num_scheduled_tokens[request.request_id] == 4 * block_size
+
+
+def test_remote_mamba_state_preserves_aligned_attention_prefix():
+    manager = object.__new__(KVCacheManager)
+    fa = FullAttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    mamba = MambaSpec(block_size=128, shapes=((4,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+    manager.kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec(["attention"], fa), KVCacheGroupSpec(["state"], mamba)],
+    )
+    manager.coordinator = SimpleNamespace(
+        single_type_managers=[SimpleNamespace(block_size=64), SimpleNamespace(block_size=128)]
+    )
+    pages = [KVCacheBlock(block_id=i) for i in range(1, 4)]
+    local = KVCacheBlocks((pages, []))
+    request = SimpleNamespace(num_tokens=512)
+    connector = MagicMock(spec=KVConnectorBase_V1)
+    connector.get_num_new_matched_tokens.side_effect = lambda req, offset: (384 - offset, True)
+    scheduler = SimpleNamespace(
+        connector=connector,
+        block_size=128,
+        kv_cache_manager=manager,
+        _get_local_prefix_cache_hit=lambda req: (local, 192, 0, True),
+    )
+    blocks, kept, fetched, async_load = get_prefix_cache_hit(scheduler, request)
+    connector.get_num_new_matched_tokens.assert_called_once_with(request, 128)
+    assert (kept, fetched, async_load) == (128, 256, True)
+    assert blocks.blocks == (pages[:2], [])
+    assert len(local.blocks[0]) == 3
