@@ -239,6 +239,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             resident = _ResidentDraftDescriptor(**vars(desc))
             if resident in self.graphs:
                 desc = resident
+                logger.info_once("[hisparse] Replaying the resident paged draft decode graph")
         num_tokens = desc.num_tokens
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",

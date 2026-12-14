@@ -64,6 +64,19 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Draft lengths for which the paged draft decode graph (draft layers that read
+# the resident KV pages directly) may be captured.
+_PAGED_DRAFT_GRAPH_STEPS = (3, 5)
+
+
+def paged_draft_graph_enabled(num_speculative_steps: int) -> bool:
+    """Whether the paged draft decode graph may be captured for a draft length.
+
+    Drafts with 3 or 5 steps get the graph. Every other length keeps the
+    resolver in the draft decode graph.
+    """
+    return num_speculative_steps in _PAGED_DRAFT_GRAPH_STEPS
+
 
 class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDependentARSpeculator):
     """Shared Ascend spec-decode loop for AscendEagle/AscendMTPSpeculator.
@@ -99,7 +112,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             vllm_config.attention_config.hisparse_config is not None
             and vllm_config.cache_config.cache_dtype == "int8"
             and self.speculative_config.method in ("mtp", "deepseek_mtp")
-            and self.num_speculative_steps == 5
+            and paged_draft_graph_enabled(self.num_speculative_steps)
         ):
             from vllm_ascend.attention.sfa_hisparse import supports_hisparse_resident_decode_graph
 
