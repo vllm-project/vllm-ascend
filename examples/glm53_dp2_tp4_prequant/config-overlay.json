@@ -6,6 +6,6 @@
     "enable_glm53_ep16_transport": true,
     "enable_glm53_ep8_prequantized_dispatch": true,
     "enable_fused_mc2": 0,
-    "enable_mc2_hierarchy_comm": false
+    "mc2_comm_alg": ""
   }
 }

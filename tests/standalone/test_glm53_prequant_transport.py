@@ -11,6 +11,7 @@ import __future__
 import ast
 import sys
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -216,10 +217,12 @@ def make_item(rows, rank, case):
     )
 
 
-def oracle(item, destination):
+def oracle(item, destination, domains=2):
     ids = item.topk_ids
-    owned = item.routing.mc2_mask[:, None] & (ids >= destination * 128) & (ids < (destination + 1) * 128)
-    local_ids = torch.where(owned, ids - destination * 128, 128).int()
+    experts_per_domain = 256 // domains
+    first_expert = destination * experts_per_domain
+    owned = item.routing.mc2_mask[:, None] & (ids >= first_expert) & (ids < first_expert + experts_per_domain)
+    local_ids = torch.where(owned, ids - first_expert, experts_per_domain).int()
     weights = torch.where(owned, item.topk_weights, 0)
     has_route = owned.any(dim=1)
     q, scales = payload(item.hidden_states)
@@ -237,14 +240,17 @@ def oracle(item, destination):
     return q, scales, local_ids, weights, packet
 
 
-@pytest.mark.parametrize("rows", [1, 6, 12, 24, 48, 72, 96])
-@pytest.mark.parametrize("rank", range(8))
+@pytest.mark.parametrize(
+    "rows,rank,domains",
+    [*product((1, 6, 12, 24, 48, 72, 96), range(8), (2,)), *product((1, 12, 96), (0, 5, 10, 15), (4,))],
+)
 @pytest.mark.parametrize("case", ["mixed", "padding", "domain0_only", "inactive"])
-def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, case):
+def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, domains, case):
     transport = load_transport()
     domain, lane = divmod(rank, 4)
-    pair = [make_item(rows, lane, case), make_item(rows, lane + 4, case)]
-    item, peer = pair[domain], pair[1 - domain]
+    sources = [make_item(rows, lane + 4 * index, case) for index in range(domains)]
+    item = sources[domain]
+    peers = [index for index in range(domains) if index != domain]
     saved = [tensor.clone() for tensor in (item.hidden_states, item.topk_ids, item.topk_weights, item.routing.mc2_mask)]
     npu = SimpleNamespace(float4_e2m1fn_x2=FP4, float8_e8m0fnu=torch.float8_e8m0fnu)
     monkeypatch.setitem(sys.modules, "torch_npu", npu)
@@ -260,13 +266,13 @@ def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, ca
 
     def exchange(recv, send, output_split_sizes, input_split_sizes, group):
         assert group == "lane"
-        assert input_split_sizes == output_split_sizes == ([0, rows] if domain == 0 else [rows, 0])
-        assert send.shape == recv.shape == (rows, 832)
-        assert torch.equal(send, oracle(item, 1 - domain)[4])
-        recv.copy_(oracle(peer, domain)[4])
+        assert input_split_sizes == output_split_sizes == [0 if i == domain else rows for i in range(domains)]
+        assert send.shape == recv.shape == ((domains - 1) * rows, 832)
+        assert torch.equal(send, torch.cat([oracle(item, peer, domains)[4] for peer in peers]))
+        recv.copy_(torch.cat([oracle(sources[peer], domain, domains)[4] for peer in peers]))
 
     def options(experts, capacity):
-        assert experts == 128 and capacity == 8 * rows
+        assert experts == 256 // domains and capacity == 4 * domains * rows
         return dict(ep_world_size=4, ep_rank_id=lane, global_bs=capacity, group_ep="island")
 
     def dispatch(**kwargs):
@@ -275,7 +281,7 @@ def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, ca
         assert kwargs["scales_dtype"] is kwargs["scales"].dtype is torch.float8_e8m0fnu
         assert kwargs["expert_token_nums_type"] == 0 and kwargs["zero_expert_num"] == 1
         assert kwargs["x_active_mask"] is None
-        expected = [oracle(source, domain) for source in pair]
+        expected = [oracle(source, domain, domains) for source in sources]
         for name, index in (("x", 0), ("scales", 1), ("expert_ids", 2)):
             actual = kwargs[name].view(torch.uint8) if name == "scales" else kwargs[name]
             assert torch.equal(actual, torch.cat([entry[index] for entry in expected]))
@@ -283,7 +289,7 @@ def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, ca
         observed["weights"] = torch.cat([entry[3] for entry in expected])
         return kwargs["x"], kwargs["scales"], "assist", "counts", "ep", "tp", "expanded"
 
-    partial = (torch.arange(2 * rows).reshape(-1, 1).expand(-1, 6144) % 17).to(torch.bfloat16)
+    partial = (torch.arange(domains * rows).reshape(-1, 1).expand(-1, 6144) % 17).to(torch.bfloat16)
     other = (partial + 3).to(torch.bfloat16)
 
     def combine(**kwargs):
@@ -298,7 +304,7 @@ def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, ca
     def reduce_scatter(output, contributions, group):
         assert group == "lane" and contributions.dtype == torch.bfloat16
         assert torch.equal(contributions, partial)
-        output.copy_((contributions + other).chunk(2)[domain])
+        output.copy_((contributions + other).chunk(domains)[domain])
 
     npu.npu_dynamic_mx_quant = quantize
     npu.npu_moe_distribute_dispatch_v2 = dispatch
@@ -307,14 +313,15 @@ def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, ca
     transport["dist"].reduce_scatter_tensor = reduce_scatter
     worker = dispatcher["DomainEPTokenDispatcher"]()
     worker._domain_groups = SimpleNamespace(
-        ep_size=8, domains=2, domain=domain, lane=lane, link="lane", mc2_options=options
+        ep_size=4 * domains, domains=domains, domain=domain, lane=lane, link="lane", mc2_options=options
     )
+    worker.global_bs = 4 * domains * rows
     result = worker.token_dispatch(item)
     assert observed["quant_calls"] == 1
     assert result.group_list == "counts" and result.group_list_type == 0
     assert isinstance(result.combine_metadata, dispatcher["PrequantizedDomainEPCombineMetadata"])
     worker._prequantized_ep8 = False
-    assert torch.equal(worker.token_combine(partial, result.combine_metadata), (partial + other).chunk(2)[domain])
+    assert torch.equal(worker.token_combine(partial, result.combine_metadata), (partial + other).chunk(domains)[domain])
     assert all(
         torch.equal(before, after)
         for before, after in zip(
@@ -325,19 +332,21 @@ def test_production_packets_dispatch_and_bf16_return(monkeypatch, rows, rank, ca
         worker.token_combine(partial, result.combine_metadata, bias=torch.zeros(1))
 
 
-@pytest.mark.parametrize("condition", ["disabled", "counts", "ep16", "redundant", "float32", "large"])
-def test_ineligible_dispatch_preserves_original_paths(monkeypatch, condition):
+@pytest.mark.parametrize("condition", ["disabled", "counts", "fp8", "no_y_dtype", "redundant", "float32", "large"])
+def test_ineligible_dispatch_preserves_original_paths(condition):
     transport = load_transport()
     npu = SimpleNamespace(float4_e2m1fn_x2=FP4)
     scope = load_dispatcher(transport, npu, SimpleNamespace(enable_glm53_ep8_prequantized_dispatch=True))
     worker = scope["DomainEPTokenDispatcher"]()
-    worker._domain_groups = SimpleNamespace(
-        ep_size=16 if condition == "ep16" else 8, domains=4 if condition == "ep16" else 2
-    )
+    worker._domain_groups = SimpleNamespace(ep_size=16, domains=4)
     item = make_item(12, 0, "mixed")
     worker._prequantized_ep8 = condition != "disabled"
     item.quant.count_type = int(condition == "counts")
     item.routing.global_redundant_expert_num = int(condition == "redundant")
+    if condition == "fp8":
+        item.quant.dtype = torch.float8_e4m3fn
+    if condition == "no_y_dtype":
+        item.quant.dtype = None
     if condition == "float32":
         item.hidden_states = item.hidden_states.float()
     if condition == "large":
@@ -353,6 +362,87 @@ def test_ineligible_dispatch_preserves_original_paths(monkeypatch, condition):
         with pytest.raises(LookupError, match="original BF16 domain"):
             worker.token_dispatch(item)
     assert worker.token_combine(torch.empty(1), object()) == "flat-return"
+
+
+def test_remote_packet_writes_every_router_slot_and_padding():
+    transport = load_transport()
+    rows, width, topk, experts = 2, 128, 3, 256
+    groups = SimpleNamespace(ep_size=16, domains=4, domain=1, lane=0)
+    instance = transport["EPDomainTransport"](groups, rows, width, topk, experts, "cpu")
+    instance.send.fill_(-12345)
+    item = make_item(rows, 0, "mixed")
+    item.hidden_states = item.hidden_states[:, :width]
+    item.topk_ids = torch.tensor([[0, 127, 192], [170, 193, 200]])
+    item.topk_weights = torch.tensor([[0.5, 0.25, 0.125], [0.75, 0.875, 0.625]])
+    q, scales = payload(item.hidden_states)
+    transport["pack_domains"][rows, groups.domains](
+        q.contiguous().view(torch.int32),
+        scales.contiguous().view(torch.int32),
+        item.topk_ids.int(),
+        item.topk_weights,
+        item.routing.mc2_mask,
+        instance.send,
+        instance.joined.view(torch.int32),
+        instance.scales.view(torch.int32),
+        instance.ids,
+        instance.weights,
+        rows,
+        width // 8,
+        width // 128,
+        topk,
+        instance.stride,
+        experts // 4,
+        groups.domain,
+        16,
+        1,
+        4,
+        1,
+    )
+    packets = torch.cat([oracle(item, peer, 4)[4] for peer in (0, 2, 3)])
+    expected = torch.nn.functional.pad(packets, (0, 1))
+    assert torch.equal(instance.send, expected)
+
+
+@pytest.mark.parametrize(
+    "devices,valid",
+    [
+        (list(range(8)), True),
+        (list(range(8, 16)) + list(range(8)), True),
+        ([1, 2, 3, 4, 8, 9, 10, 11], False),
+        ([0, 1, 4, 5, 2, 3, 6, 7], False),
+        ([0, 1, 2, 3] * 2, False),
+        ([0, 1, 2, -1, 4, 5, 6, 7], False),
+    ],
+)
+def test_worker_checks_physical_devices_across_engine_boundaries(devices, valid):
+    path = OPS / "ep16_dispatcher.py"
+    nodes = [
+        node
+        for node in ast.parse(path.read_text()).body
+        if getattr(node, "name", "") == "_check_prequantized_domain_devices"
+    ]
+    ep = SimpleNamespace(ranks=list(range(len(devices))), cpu_group="ep-cpu")
+
+    def gather(output, physical_id, group):
+        assert group is ep.cpu_group
+        assert physical_id.device.type == "cpu"
+        for tensor, device in zip(output, devices, strict=True):
+            tensor.fill_(device)
+
+    scope = dict(
+        DOMAIN_SIZE=4,
+        get_ep_group=lambda: ep,
+        torch=torch,
+        torch_npu=SimpleNamespace(npu=SimpleNamespace(current_device=lambda: 0)),
+        current_platform=SimpleNamespace(visible_device_id_to_physical_device_id=lambda _: devices[0]),
+        dist=SimpleNamespace(all_gather=gather),
+    )
+    execute_nodes(nodes, path, scope)
+    if valid:
+        scope["_check_prequantized_domain_devices"]()
+    else:
+        with pytest.raises(RuntimeError, match="physical"):
+            scope["_check_prequantized_domain_devices"]()
 
 
 @pytest.mark.parametrize(

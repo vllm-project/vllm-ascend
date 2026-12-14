@@ -45,32 +45,26 @@ _MEGA_MOE_SUPPORTED = None
 
 
 def _glm53_domain_ep_prequantized_allowed(vllm_config: VllmConfig) -> bool:
-    """Allow prequantized transport on single-node Decode layouts whose EP
-    group is built from contiguous four-rank UB domains (DP2×TP4, DP1×TP8,
-    DP8×TP2, DP1×TP16)."""
+    """Check launch eligibility; workers verify actual chip placement together."""
     parallel = vllm_config.parallel_config
     transfer = vllm_config.kv_transfer_config
     assigned = parallel.assigned_physical_gpu_ids
-    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size
+    tp_size = parallel.tensor_parallel_size
+    ep_size = tp_size * parallel.data_parallel_size
+    domain_size = 4
     return (
         transfer is not None
         and transfer.is_kv_consumer
         and not transfer.is_kv_producer
-        and ep_size >= 8
-        and ep_size % 4 == 0
+        and ep_size >= 2 * domain_size
+        and ep_size % domain_size == 0
+        and parallel.data_parallel_size_local == parallel.data_parallel_size
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and parallel.pipeline_parallel_size == parallel.nnodes_within_dp == 1
-        # vLLM assigns each EngineCore its ordered devices before spawning; the
-        # unbound parent has no assignment yet. Every four-rank UB domain slice
-        # must be physically contiguous.
-        and (
-            assigned is None
-            or all(
-                assigned[start + offset + 1] - assigned[start + offset] == 1
-                for start in range(0, len(assigned), 4)
-                for offset in range(3)
-            )
-        )
+        # The parent may hold all device IDs; each EngineCore gets a TP shard.
+        # TP1 and TP2 expose only a fragment of a domain, and visibility may
+        # renumber the IDs. Verify physical order after the worker binds.
+        and (assigned is None or (len(assigned) in (tp_size, ep_size) and len(set(assigned)) == len(assigned)))
         and parallel.data_parallel_backend != "ray"
         and parallel.distributed_executor_backend not in ("ray", "external_launcher")
         and not parallel.enable_elastic_ep
@@ -897,6 +891,9 @@ class AscendConfig:
         if self.enable_glm53_ep16_transport and vc.model_config is not None:
             parallel = vc.parallel_config
             architecture = getattr(vc.model_config, "architecture", "")
+            ep_size = (
+                parallel.data_parallel_size * parallel.prefill_context_parallel_size * parallel.tensor_parallel_size
+            )
             if (
                 not is_950()
                 or architecture != "GlmMoeDsaForCausalLM"
@@ -906,7 +903,7 @@ class AscendConfig:
                 # TP1xDP8 are also accepted as long as the whole EP group is a
                 # multiple of four, so UB domains cut across DP chunks on
                 # contiguous physical ranks.
-                or (parallel.data_parallel_size * parallel.prefill_context_parallel_size * parallel.tensor_parallel_size) % 4
+                or ep_size % 4
                 or not parallel.enable_expert_parallel
                 or parallel.expert_placement_strategy != "linear"
                 or self.enable_fused_mc2

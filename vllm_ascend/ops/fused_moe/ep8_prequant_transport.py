@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fixed-capacity MXFP4 exchange for DP2×TP4 on two 950PR UB domains."""
+"""Fixed-capacity MXFP4 exchange across 950PR UB domains."""
 
 import torch
 import torch.distributed as dist
@@ -60,8 +60,8 @@ def pack_domains(
     else:
         # One packet segment per peer domain so any number of domains can be
         # exchanged without overwriting each other.
-        slot = dest if dest < LOCAL else dest - 1
-        packet = Send + slot * M * STRIDE + row * STRIDE
+        peer_segment = dest if dest < LOCAL else dest - 1
+        packet = Send + peer_segment * M * STRIDE + row * STRIDE
         tl.store(packet + col, q, col < W)
         tl.store(packet + W + sc, scale, sc < S)
         tl.store(packet + W + S + slot, local_ids, slot < K)
@@ -89,12 +89,12 @@ def unpack_domains(
     BK: tl.constexpr,
 ):
     row = tl.program_id(0)
-    slot = tl.program_id(1)
+    peer_segment = tl.program_id(1)
     # recv lays the peer domains out in ascending domain order, skipping the
     # empty own segment; joined lays segments out by source domain.
-    dest = tl.where(slot < LOCAL, slot, slot + 1)
-    packet = Recv + slot * M * STRIDE + row * STRIDE
-    index = dest * M + row
+    source = tl.where(peer_segment < LOCAL, peer_segment, peer_segment + 1)
+    packet = Recv + peer_segment * M * STRIDE + row * STRIDE
+    index = source * M + row
     col = tl.arange(0, BW)
     sc = tl.arange(0, BS)
     slot = tl.arange(0, BK)
@@ -112,8 +112,7 @@ class EPDomainTransport:
     """Quantize once, exchange fixed packets, then sum domain contributions.
 
     Works for any EP group made of at least two contiguous DOMAIN_SIZE-rank
-    UB domains (EP8: DP2×TP4 / DP1×TP8; EP16: DP8×TP2 / DP1×TP16). Source
-    chunks remain in ascending domain order. Buffers belong to one
+    UB domains. Source chunks remain in ascending domain order. Buffers belong to one
     dispatch/combine pair and must not be reused by concurrent prepares.
     """
 
@@ -135,8 +134,7 @@ class EPDomainTransport:
             and 0 <= groups.lane < DOMAIN_SIZE
         ):
             raise ValueError(
-                "Expected EP groups made of contiguous four-rank UB domains "
-                "(at least two domains) and a valid lane"
+                "Expected EP groups made of contiguous four-rank UB domains (at least two domains) and a valid lane"
             )
         self.groups = groups
         self.rows = rows
@@ -183,7 +181,7 @@ class EPDomainTransport:
         blocks = tuple(triton.next_power_of_2(size) for size in (self.words, self.scale_words, self.topk))
         tail = triton.next_power_of_2(max(1, self.stride - self.words - self.scale_words - 2 * self.topk))
         joined = (self.joined.view(torch.int32), self.scales.view(torch.int32), self.ids, self.weights)
-        pack_domains[(self.rows, DOMAINS)](
+        pack_domains[(self.rows, self.domains)](
             q_words,
             scale_words,
             ids.int().contiguous(),
@@ -215,7 +213,7 @@ class EPDomainTransport:
 
     def finish(self, partial):
         if partial.shape != (self.domains * self.rows, self.width) or partial.dtype != torch.bfloat16:
-            raise ValueError("Expected BF16 partial results with two domains of configured rows")
+            raise ValueError(f"Expected BF16 partial results with {self.domains} domains of configured rows")
         if partial.device != self.send.device:
             raise ValueError("Partial results must be on the configured device")
         output = torch.empty_like(partial[: self.rows])

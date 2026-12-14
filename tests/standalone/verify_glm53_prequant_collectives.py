@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Eight-process Gloo wire/return check; this does not execute NPU MC2."""
+"""EP8/EP16 Gloo wire and return check; this does not execute NPU MC2."""
 
+import argparse
 import json
 import sys
 import tempfile
@@ -15,18 +16,19 @@ import torch.multiprocessing as mp
 from test_glm53_prequant_transport import FP4, load_transport, make_item, oracle, payload
 
 
-def worker(rank, rendezvous):
+def worker(rank, rendezvous, ep_size):
     torch.set_num_threads(1)
     dist.init_process_group(
-        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=8, timeout=timedelta(seconds=60)
+        "gloo", init_method="file://" + rendezvous, rank=rank, world_size=ep_size, timeout=timedelta(seconds=60)
     )
     domain, lane = divmod(rank, 4)
+    domains = ep_size // 4
     link = None
     for index in range(4):
-        group = dist.new_group([index, index + 4], backend="gloo")
+        group = dist.new_group(list(range(index, ep_size, 4)), backend="gloo")
         if index == lane:
             link = group
-    groups = SimpleNamespace(ep_size=8, domains=2, domain=domain, lane=lane, link=link)
+    groups = SimpleNamespace(ep_size=ep_size, domains=domains, domain=domain, lane=lane, link=link)
     transport = load_transport()
     transport["dist"] = dist
     npu = SimpleNamespace(float4_e2m1fn_x2=FP4)
@@ -46,13 +48,13 @@ def worker(rank, rendezvous):
             q, scales, ids, weights = current.prepare(
                 item.hidden_states, item.topk_ids, item.topk_weights, item.routing.mc2_mask
             )
-            expected = [oracle(make_item(rows, source, case), domain) for source in (lane, lane + 4)]
+            expected = [oracle(make_item(rows, source, case), domain, domains) for source in range(lane, ep_size, 4)]
             for actual, index in ((q, 0), (scales.view(torch.uint8), 1), (ids, 2), (weights, 3)):
                 assert torch.equal(actual, torch.cat([entry[index] for entry in expected]))
-            assert current.send.shape == (rows, 832)
-            base = torch.arange(1, 2 * rows + 1).reshape(-1, 1).expand(-1, 6144).to(torch.bfloat16)
+            assert current.send.shape == ((domains - 1) * rows, 832)
+            base = (torch.arange(domains * rows) % 17 + 1).reshape(-1, 1).expand(-1, 6144).to(torch.bfloat16)
             output = current.finish(base * (domain + 1))
-            assert torch.equal(output, (base * 3).chunk(2)[domain])
+            assert torch.equal(output, (base * sum(range(1, domains + 1))).chunk(domains)[domain])
             checked += 1
     count = torch.tensor(checked, dtype=torch.int64)
     dist.all_reduce(count)
@@ -61,7 +63,8 @@ def worker(rank, rendezvous):
             json.dumps(
                 {
                     "backend": "gloo",
-                    "ranks": 8,
+                    "ranks": ep_size,
+                    "domains": domains,
                     "cases": int(count),
                     "packet_bytes_per_capacity_row": 3328,
                     "wire_bytes": "exact",
@@ -75,5 +78,8 @@ def worker(rank, rendezvous):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ep-size", type=int, choices=(8, 16), default=8)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="glm53-prequant-gloo-") as directory:
-        mp.spawn(worker, args=(str(Path(directory) / "rendezvous"),), nprocs=8, join=True)
+        mp.spawn(worker, args=(str(Path(directory) / "rendezvous"), args.ep_size), nprocs=args.ep_size, join=True)

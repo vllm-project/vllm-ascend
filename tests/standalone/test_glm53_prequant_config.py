@@ -5,6 +5,7 @@
 import __future__
 
 import ast
+import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,10 +16,10 @@ CONFIG = ROOT / "vllm_ascend/ascend_config.py"
 
 def load_guard():
     tree = ast.parse(CONFIG.read_text())
-    name = "_glm53_domain_ep8_prequantized_allowed"
+    name = "_glm53_domain_ep_prequantized_allowed"
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
     if len(functions) != 1:
-        raise AssertionError("DP2×TP4 prequantization configuration guard is missing")
+        raise AssertionError("Domain EP prequantization configuration guard is missing")
     scope = {}
     code = compile(
         ast.Module(body=functions, type_ignores=[]),
@@ -52,11 +53,21 @@ def make_config(**overrides):
 
 
 class TestPrequantizedConfig(unittest.TestCase):
-    def test_parent_and_both_tp4_children_are_allowed(self):
+    def test_local_ep8_and_ep16_launches_accept_parent_and_engine_shards(self):
         allowed = load_guard()
-        for assigned in (None, [0, 1, 2, 3], [4, 5, 6, 7]):
-            with self.subTest(assigned=assigned):
-                self.assertTrue(allowed(make_config(assigned_physical_gpu_ids=assigned)))
+        for tp, dp in ((4, 2), (8, 1), (2, 4), (1, 8), (4, 4), (16, 1), (2, 8)):
+            for assigned in (None, list(range(tp * dp)), list(range(tp)), list(range((dp - 1) * tp, dp * tp))):
+                with self.subTest(tp=tp, dp=dp, assigned=assigned):
+                    self.assertTrue(
+                        allowed(
+                            make_config(
+                                tensor_parallel_size=tp,
+                                data_parallel_size=dp,
+                                data_parallel_size_local=dp,
+                                assigned_physical_gpu_ids=assigned,
+                            )
+                        )
+                    )
 
     def test_different_parallel_layouts_are_rejected(self):
         allowed = load_guard()
@@ -76,16 +87,14 @@ class TestPrequantizedConfig(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 self.assertFalse(allowed(make_config(**{field: value})))
 
-    def test_malformed_or_cross_domain_assigned_devices_are_rejected(self):
+    def test_malformed_engine_shards_are_rejected(self):
         allowed = load_guard()
         for assigned in (
             [0, 1],
-            [3, 2, 1, 0],
-            [0, 1, 4, 5],
-            [1, 2, 3, 4],
+            [],
             [0, 1, 2, 2],
-            list(range(8)),
-            [8, 9, 10, 11],
+            list(range(12)),
+            [0, 1, 2, 3] * 2,
         ):
             with self.subTest(assigned=assigned):
                 self.assertFalse(allowed(make_config(assigned_physical_gpu_ids=assigned)))
@@ -125,7 +134,7 @@ class TestPrequantizedConfig(unittest.TestCase):
         ]
         self.assertEqual(len(checks), 1, "configuration must reject invalid prequantization before runtime")
         check = checks[0]
-        scope = {"_glm53_domain_ep8_prequantized_allowed": load_guard()}
+        scope = {"_glm53_domain_ep_prequantized_allowed": load_guard()}
         for enabled, domain, cfg, valid in (
             (False, False, make_config(), True),
             (True, True, make_config(), True),
@@ -142,8 +151,20 @@ class TestPrequantizedConfig(unittest.TestCase):
             if valid:
                 exec(code, scope)
             else:
-                with self.assertRaisesRegex(ValueError, "DP2.*TP4"):
+                with self.assertRaisesRegex(ValueError, "single-node Decode"):
                     exec(code, scope)
+
+    def test_example_overlay_uses_supported_ascend_config_fields(self):
+        overlay = ROOT / "examples/glm53_dp2_tp4_prequant/config-overlay.json"
+        options = json.loads(overlay.read_text())["additional-config"]
+        (config,) = [
+            node
+            for node in ast.parse(CONFIG.read_text()).body
+            if isinstance(node, ast.ClassDef) and node.name == "AscendConfig"
+        ]
+        fields = {node.target.id for node in config.body if isinstance(node, ast.AnnAssign)}
+        self.assertEqual(options.keys() - fields, set())
+        self.assertIs(options["enable_glm53_ep8_prequantized_dispatch"], True)
 
 
 if __name__ == "__main__":

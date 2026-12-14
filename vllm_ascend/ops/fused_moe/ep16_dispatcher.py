@@ -24,7 +24,7 @@ token rows.
 Every shape is static and every data-dependent value stays on device, so
 decode runs under FULL_DECODE_ONLY cudagraph replay.
 
-The opt-in DP2×TP4 EP8 path quantizes at the source, exchanges FP4/E8M0
+The opt-in prequantized path quantizes at the source, exchanges FP4/E8M0
 packets, and uses quant_mode=0 for in-domain MC2 dispatch. Its combine and
 return lane retain BF16.
 """
@@ -38,6 +38,7 @@ import torch.distributed as dist
 import torch_npu
 from vllm.distributed import get_ep_group
 from vllm.logger import logger
+from vllm.platforms import current_platform
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
@@ -66,7 +67,7 @@ def check_domain_layout() -> None:
     """Fail fast on a non-domain-aligned EP group, creating no communicator.
 
     The EP group is DP chunks of PCP*TP ranks; every DOMAIN_SIZE-sized slice
-    (one UB domain) must itself be physically contiguous. Chunks may be apart
+    (one UB domain) must be contiguous in the EP rank list. Chunks may be apart
     when DP > 1. Group creation (with its warm-up all-reduce) must NOT happen
     here: workers reach model construction at different times, so a
     constructor-time HCCL comm init races across workers (EI0015 /
@@ -88,11 +89,39 @@ def check_domain_layout() -> None:
         )
 
 
+def _check_prequantized_domain_devices() -> None:
+    """Validate the bound physical IDs in EP rank order before warming HCCL groups."""
+    ep_group = get_ep_group()
+    try:
+        device = current_platform.visible_device_id_to_physical_device_id(torch_npu.npu.current_device())
+    except Exception:
+        # Participate even if the lookup fails locally, so all ranks see the
+        # invalid layout instead of leaving peers blocked in the gather.
+        logger.exception("Could not resolve the physical NPU ID for prequantized domain EP")
+        device = -1
+    local = torch.tensor([device], device="cpu", dtype=torch.int64)
+    gathered = [torch.empty_like(local) for _ in ep_group.ranks]
+    dist.all_gather(gathered, local, group=ep_group.cpu_group)
+    devices = [int(value.item()) for value in gathered]
+    if len(set(devices)) != len(devices) or any(
+        devices[start] < 0
+        or devices[start] % DOMAIN_SIZE
+        or devices[start : start + DOMAIN_SIZE] != list(range(devices[start], devices[start] + DOMAIN_SIZE))
+        for start in range(0, len(devices), DOMAIN_SIZE)
+    ):
+        raise RuntimeError(
+            "GLM-5.3 prequantized domain EP requires aligned, ordered physical NPU quartets, "
+            f"got devices {devices} for EP ranks {ep_group.ranks}"
+        )
+
+
 def get_domain_groups() -> DomainGroups:
     check_domain_layout()
     world = dist.group.WORLD
     groups = _DOMAIN_GROUPS.get(world)
     if groups is None:
+        if get_ascend_config().enable_glm53_ep8_prequantized_dispatch:
+            _check_prequantized_domain_devices()
         groups = DomainGroups.create()
         _DOMAIN_GROUPS[world] = groups
     return groups
@@ -147,17 +176,9 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
         x = item.hidden_states
         experts = options["moe_expert_num"]
         topk = item.topk_ids.shape[1]
-        # NOTE(weixuezheng): the v0.34 compile/cudagraph path always sets a
-        # compile-time global_bs (num_tokens_per_tp_rank * ep_world_size), and
-        # the island MC2 options actually REQUIRE that non-zero value for the
-        # capacity block (global_bs=0 deadlocks the island operators), so the
-        # original `self.global_bs != 0` guard inverted the intended contract
-        # and made the transport unreachable on single-node 8-rank EP stacks.
-        # The island dispatch shares the flat MC2 contract (quant_mode=4 with
-        # the same x/y dtypes), so the y_dtype==fp4 guard is likewise dropped:
-        # profile runs carry bf16 dummy weights and must reach the transport
-        # too, otherwise the flat MC2 fallback crashes on stacks without MC2
-        # multicast links.
+        # Both domain paths supply their own non-zero island capacity.
+        # BF16 transport retains the flat MC2 x/y dtype contract, including
+        # profile runs without an FP4 output dtype.
         if (
             self.domain_groups.ep_size < 2 * DOMAIN_SIZE
             or experts % self.domain_groups.ep_size != 0
@@ -192,6 +213,7 @@ class DomainEPTokenDispatcher(TokenDispatcherWithMC2):
             and self.domain_groups.ep_size % DOMAIN_SIZE == 0
             and self.domain_groups.ep_size >= 2 * DOMAIN_SIZE
             and (width, topk, experts) == PREQUANTIZED_GLM53_SHAPE
+            and options.get("y_dtype") == torch_npu.float4_e2m1fn_x2
             and options["expert_token_nums_type"] == 0
         ):
             if not getattr(self, "_prequantized_logged", False):
