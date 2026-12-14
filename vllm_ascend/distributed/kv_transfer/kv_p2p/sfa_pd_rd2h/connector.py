@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -56,6 +56,10 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
     """
 
     supports_layerwise_buffer_reuse = True
+
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return True
 
     def __init__(
         self,

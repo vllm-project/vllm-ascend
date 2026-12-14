@@ -18,6 +18,27 @@ KV Cache supports the following three external storage backends, choose the stor
 | Memcache backend | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
 | Yuanrong backend | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
 
+### MTP prefix hashes
+
+With automatic prefix caching, a draft model can require tokens after a block to
+identify its KV. If the model needs one such token, two prompts that first differ
+immediately after a block cannot reuse that block. The same rule applies to
+local prefix caching and to Store keys, including layerwise transfers. Layerwise
+transfers still require complete transfer units and do not publish the bulk
+connector's partial checkpoints or CPU KV events.
+
+Use the same model, drafter, hash settings and hash seed on the prefill and
+decode instances. Upgrade both instances together and allow the pool to warm
+up again. Entries written with legacy MTP hashes will miss. On vLLM v0.34.0,
+every child of a MultiConnector must support lookahead hashing for it to be
+enabled. The resolved length depends on the drafter, not the number of
+speculative tokens requested per step.
+
+For a stateful model, prefill can leave the last prompt token for decode. When
+the producer's sample cannot prove a reusable draft page, decode replays from
+its verified prefix. An incomplete page transferred without a matching proof
+stays private even if generation later fills it.
+
 ### Constraints and Limitations
 
 **Common**
@@ -83,8 +104,6 @@ To migrate an intended interval of `4096`, pass `--prefix-cache-retention-interv
 on the same instances that previously exported the environment variable.
 
 ## Scenario 1: Mooncake Backend
-
-With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
 
@@ -666,8 +685,6 @@ done
 For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
-
-With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
 
