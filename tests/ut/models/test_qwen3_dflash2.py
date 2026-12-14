@@ -13,6 +13,7 @@ from torch import nn
 
 upstream_dflash = pytest.importorskip("vllm.model_executor.models.qwen3_dflash")
 
+from vllm.model_executor.models.qwen3_dflash2 import _score_edges_reference
 from vllm.models.kimi_k3.amd import linear as upstream_kimi
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
@@ -22,18 +23,14 @@ from vllm_ascend.ops import mla
 
 
 def test_score_edges_matches_indexing():
-    predecessor = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    predecessor = torch.arange(20, dtype=torch.bfloat16).reshape(5, 4)
     successor = predecessor.flip(0)
-    anchors = torch.tensor([-1, 0, -5, 0], dtype=torch.int32)[::2]
+    anchors = torch.tensor([-1, 0, 5, 0], dtype=torch.int32)[::2]
     candidates = torch.tensor([[[0, 4], [3, 3]]]).expand(2, -1, -1)
-    logits = torch.arange(8, dtype=torch.float32).reshape_as(candidates)
-    hidden = torch.arange(16, dtype=torch.float32).reshape(2, 2, 4)
-    actual = dflash2._score_edges(predecessor, successor, candidates, logits, hidden, anchors, 2)
-
-    for i, prev_ids in enumerate((anchors[:, None].expand(-1, 2), candidates[:, 0])):
-        weighted = predecessor[prev_ids] * hidden[:, i, None]
-        expected = logits[:, i, None] + weighted @ successor[candidates[:, i]].transpose(1, 2)
-        torch.testing.assert_close(actual[:, i], expected, rtol=0, atol=0)
+    logits = torch.arange(8, dtype=torch.bfloat16).reshape_as(candidates)
+    hidden = torch.arange(16, dtype=torch.bfloat16).reshape(2, 2, 4)
+    args = (predecessor, successor, candidates, logits, hidden, anchors, 2)
+    torch.testing.assert_close(dflash2._score_edges(*args), _score_edges_reference(*args), rtol=0, atol=0)
 
 
 @pytest.fixture

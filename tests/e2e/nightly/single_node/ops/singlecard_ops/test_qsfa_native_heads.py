@@ -181,11 +181,19 @@ def test_packed_query_changed_input_graph_replay(heads, rope_dim):
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 C8 paired KV gather")
-@pytest.mark.parametrize("mode", [0, 3])
+@pytest.mark.parametrize(
+    "mode,heads,query_tokens",
+    [
+        (0, 96, 8),
+        (3, 96, 8),
+        # The prepared KV path needs 64 heads and at least 8 reads per physical row.
+        pytest.param(3, 64, 32, id="prepared-kv"),
+    ],
+)
 @torch.inference_mode()
-def test_qsfa_page_permutation_preserves_topk_order(mode):
+def test_qsfa_page_permutation_preserves_topk_order(mode, heads, query_tokens):
     """Physical KV page placement must not change the Top-K reduction order."""
-    inputs, _, _ = _make_case(heads=96, rope_dim=64, query_tokens=8, count=2048)
+    inputs, _, _ = _make_case(heads=heads, rope_dim=64, query_tokens=query_tokens, count=2048)
     inputs["sparse_mode"] = mode
     if mode == 0:
         # Alternate complete pairs and one unpaired tail row.

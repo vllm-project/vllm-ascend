@@ -311,7 +311,6 @@ def _merge_owner_prefix(
                 better = valid & ((scores > pivot_score) | ((scores == pivot_score) & (ids < pivot_id)))
                 residual = tl.sum(better.to(tl.float32), 1)
                 per_peer = offset.to(tl.float32) + tl.where(offset < K, residual, 0.0)
-                # Padded lanes read the last real peer but must not count it again.
                 count = pivot.to(tl.float32) + tl.sum(tl.where(head_mask, per_peer, 0.0), 0)
             else:
                 count = pivot.to(tl.float32)

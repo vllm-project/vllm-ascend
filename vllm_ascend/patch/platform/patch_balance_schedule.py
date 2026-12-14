@@ -129,23 +129,36 @@ class BalanceScheduler(Scheduler):
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
-        result = super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
-        blocks, num_local, _, diverged = result
-        if not diverged or not num_local:
-            return result
-
-        # The connector lookup uses the first full-attention group as its
-        # reference. A second MLA group may have evicted part of that prefix.
-        # A suffix transfer can restore Mamba state but cannot fill this gap.
         cache = self.kv_cache_manager
-        for manager, hit in zip(cache.coordinator.single_type_managers, blocks.blocks, strict=True):
-            if (
-                isinstance(manager, FullAttentionManager)
-                and manager.kv_cache_spec.prefix_cacheable
-                and len(hit) * manager.block_size < num_local
-            ):
-                return (*cache.get_computed_blocks(request, max_cache_hit_length), False)
-        return result
+        coordinator = cache.coordinator
+        if (
+            self.connector is None
+            or not self.connector.supports_divergent_local_hybrid_hits
+            or not cache.kv_cache_config.has_mamba_layers
+            or not isinstance(coordinator, HybridKVCacheCoordinator)
+            or coordinator.full_attention_group_id is None
+        ):
+            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+
+        # Each lookup group shares one hit length. Only independent attention
+        # groups can disagree with the connector's first full-attention group.
+        other_groups = [
+            group.group_ids[0]
+            for group in coordinator.attention_groups[1:]
+            if issubclass(group.manager_cls, FullAttentionManager)
+        ]
+        if not other_groups or not cache.prefix_cache_lookup_enabled(request):
+            return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+
+        # A suffix transfer can restore Mamba state but cannot fill a hole in
+        # another attention prefix. Block counts lose the partial tail length.
+        limit = request.get_max_cache_hit_length(max_cache_hit_length)
+        args = () if vllm_version_is("0.34.0") else (request.num_tokens,)
+        blocks, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, limit, *args)
+        local = hits[coordinator.full_attention_group_id]
+        if max(hits) > local or any(hits[gid] < local for gid in other_groups):
+            return (*cache.get_computed_blocks(request, limit), False)
+        return cache.create_kv_cache_blocks(blocks), local, 0, min(hits) < local
 
     def balance_gather(self):
         """All-gather per-rank running counts into ``self.balance_queue``.
@@ -553,39 +566,12 @@ class BalanceScheduler(Scheduler):
                     if not vllm_version_is("0.35.0") and self.prefill_chunk_alignment > 1:
                         # A one-token tail would run on the decode kernel.
                         max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
-                    # Get locally-cached tokens.
-                    if (
-                        self.connector is not None
-                        and self.has_mamba_layers
-                        and isinstance(
-                            self.kv_cache_manager.coordinator,
-                            HybridKVCacheCoordinator,
-                        )
-                    ):
-                        computed, per_group_hits = self.kv_cache_manager.coordinator.find_longest_cache_hit_per_group(
-                            request.block_hashes,
-                            request.num_tokens - 1 if max_cache_hit_length is None else max_cache_hit_length,
-                        )
-                        new_computed_blocks = self.kv_cache_manager.create_kv_cache_blocks(computed)
-                        # NOTE(ZhanqiuHu): For Mamba hybrid models,
-                        # num_new_local_computed_tokens should be the FA hit
-                        # length. This value is passed to the connector's
-                        # get_num_new_matched_tokens which computes:
-                        # external = total - local_computed.
-                        # Using the FA hit skips re-transferring FA blocks
-                        # already cached on D-side. The Mamba state (always
-                        # the last block) is transferred unconditionally by
-                        # _apply_prefix_caching in nixl/worker.py.
-                        num_new_local_computed_tokens = max(per_group_hits)
-                        # Prefix-cache stats for this per-group lookup are
-                        # recorded at admission together with the common path
-                        # below; recording here as well would double count.
-                    else:
-                        (
-                            new_computed_blocks,
-                            num_new_local_computed_tokens,
-                            request.shared_prefix_boundary,
-                        ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                    (
+                        new_computed_blocks,
+                        num_new_local_computed_tokens,
+                        request.shared_prefix_boundary,
+                        hit_diverged,
+                    ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -601,6 +587,14 @@ class BalanceScheduler(Scheduler):
                             continue
 
                         num_external_computed_tokens = ext_tokens
+                        if hit_diverged and not ext_tokens:
+                            # Without a transfer there is no remote state to
+                            # back the divergent local attention prefix.
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens

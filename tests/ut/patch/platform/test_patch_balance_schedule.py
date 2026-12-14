@@ -58,6 +58,7 @@ import torch
 import vllm.v1.core.sched.scheduler as _upstream_sched_mod
 import vllm.v1.engine.core as _upstream_engine_mod
 from vllm.model_executor.models import ModelRegistry
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine.core import DPEngineCoreProc as _UpstreamDPEngineCoreProc
@@ -1170,27 +1171,32 @@ def test_balance_schedule_forwards_uses_mrope_to_new_request_data():
     assert spy.call_args.kwargs["uses_mrope"] is True
 
 
-@pytest.mark.parametrize("blocks,cacheable,reconcile", [(3, True, True), (4, True, False), (0, False, False)])
-def test_connector_checks_second_full_attention_group(blocks, cacheable, reconcile):
+@pytest.mark.parametrize("second_hit", [None, 24, 28, 32, 36])
+def test_connector_checks_second_full_attention_group(second_hit):
     scheduler = object.__new__(BalanceScheduler)
     scheduler.connector = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
     cache = scheduler.kv_cache_manager = MagicMock()
-
-    def dense(size, enabled=True):
-        return MagicMock(
-            spec=FullAttentionManager, block_size=size, kv_cache_spec=SimpleNamespace(prefix_cacheable=enabled)
-        )
-
-    # Two 16-token blocks require four 8-token blocks in the second attention group.
-    cache.coordinator.single_type_managers = [dense(16), SimpleNamespace(), dense(8, cacheable)]
-    hit = SimpleNamespace(blocks=([1, 2], [], [3] * blocks))
+    coordinator = cache.coordinator = MagicMock(spec=HybridKVCacheCoordinator)
+    coordinator.full_attention_group_id = 0
+    coordinator.attention_groups = [SimpleNamespace(manager_cls=FullAttentionManager, group_ids=[0])]
+    # A 28-token hit and a 32-token hit both occupy four 8-token blocks.
+    hit = SimpleNamespace(blocks=([1, 2], [], [3] * (((second_hit or 0) + 7) // 8)))
+    if second_hit is not None:
+        coordinator.attention_groups.append(SimpleNamespace(manager_cls=FullAttentionManager, group_ids=[2]))
+    coordinator.attention_groups.append(SimpleNamespace(manager_cls=object, group_ids=[1]))
+    coordinator.find_longest_cache_hit_per_group.return_value = (hit.blocks, (32, 0, second_hit or 0))
+    cache.create_kv_cache_blocks.return_value = hit
     cache.get_computed_blocks_for_connector.return_value = (hit, 32, 0, True)
     common = SimpleNamespace(blocks=([1], [], [3, 4]))
     cache.get_computed_blocks.return_value = (common, 16, 8)
-    request = MagicMock()
+    request = MagicMock(num_tokens=48)
+    request.get_max_cache_hit_length.return_value = 39
     result = scheduler._get_local_prefix_cache_hit(request, 39)
-    if reconcile:
+    if second_hit is None:
+        cache.get_computed_blocks_for_connector.assert_called_once_with(request, 39)
+    if second_hit not in (None, 32):
         cache.get_computed_blocks.assert_called_once_with(request, 39)
         assert result == (common, 16, 8, False)
     else:
+        cache.get_computed_blocks.assert_not_called()
         assert result == (hit, 32, 0, True)
