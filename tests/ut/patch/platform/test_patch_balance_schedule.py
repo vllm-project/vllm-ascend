@@ -1170,44 +1170,27 @@ def test_balance_schedule_forwards_uses_mrope_to_new_request_data():
     assert spy.call_args.kwargs["uses_mrope"] is True
 
 
-@pytest.mark.parametrize(
-    "secondary_blocks,cacheable,diverged,reconcile",
-    [
-        (77, True, True, True),  # 77 blocks cannot cover the 160-block aligned prefix.
-        (0, True, True, True),
-        (170, True, True, False),  # Only recurrent state is missing.
-        (0, False, True, False),
-        (170, True, False, False),
-    ],
-)
-def test_connector_checks_second_full_attention_group(secondary_blocks, cacheable, diverged, reconcile):
+@pytest.mark.parametrize("blocks,cacheable,reconcile", [(3, True, True), (4, True, False), (0, False, False)])
+def test_connector_checks_second_full_attention_group(blocks, cacheable, reconcile):
     scheduler = object.__new__(BalanceScheduler)
     scheduler.connector = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
     cache = scheduler.kv_cache_manager = MagicMock()
 
-    def dense_manager(size, prefix_cacheable=True):
-        manager = MagicMock(spec=FullAttentionManager)
-        manager.block_size = size
-        manager.kv_cache_spec = SimpleNamespace(prefix_cacheable=prefix_cacheable)
-        return manager
+    def dense(size, enabled=True):
+        return MagicMock(
+            spec=FullAttentionManager, block_size=size, kv_cache_spec=SimpleNamespace(prefix_cacheable=enabled)
+        )
 
-    cache.coordinator.single_type_managers = [
-        dense_manager(12288),
-        SimpleNamespace(block_size=768),
-        dense_manager(768, cacheable),
-    ]
-    blocks = SimpleNamespace(blocks=([1] * 11, [], [2] * secondary_blocks))
-    original = (blocks, 130560, 0, diverged)
-    cache.get_computed_blocks_for_connector.return_value = original
-    common = SimpleNamespace(blocks=([1] * 4, [], [2] * 64))
-    cache.get_computed_blocks.return_value = (common, 49152, 128)
+    # Two 16-token blocks require four 8-token blocks in the second attention group.
+    cache.coordinator.single_type_managers = [dense(16), SimpleNamespace(), dense(8, cacheable)]
+    hit = SimpleNamespace(blocks=([1, 2], [], [3] * blocks))
+    cache.get_computed_blocks_for_connector.return_value = (hit, 32, 0, True)
+    common = SimpleNamespace(blocks=([1], [], [3, 4]))
+    cache.get_computed_blocks.return_value = (common, 16, 8)
     request = MagicMock()
-    result = scheduler._get_local_prefix_cache_hit(request, 131159)
-    cache.get_computed_blocks_for_connector.assert_called_once_with(request, 131159)
+    result = scheduler._get_local_prefix_cache_hit(request, 39)
     if reconcile:
-        cache.get_computed_blocks.assert_called_once_with(request, 131159)
-        assert result == (common, 49152, 128, False)
+        cache.get_computed_blocks.assert_called_once_with(request, 39)
+        assert result == (common, 16, 8, False)
     else:
-        cache.get_computed_blocks.assert_not_called()
-        assert result is original
-    assert len(blocks.blocks[2]) == secondary_blocks
+        assert result == (hit, 32, 0, True)

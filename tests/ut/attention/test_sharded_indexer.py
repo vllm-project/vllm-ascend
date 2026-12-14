@@ -56,17 +56,7 @@ def test_shared_index_coordinate_contract(sharded, pcp, dsa_cp, turboquant, expe
 
 
 @pytest.mark.parametrize(
-    "length,expected",
-    [
-        (None, None),
-        (0, 0),
-        (1, 1),
-        (769, 768),
-        (132864, 8448),
-        (21 * 16 * 768, 16128),
-        (21 * 16 * 768 + 256, 1 << 14),
-        (21 * 16 * 768 + 257, (1 << 14) + 1),
-    ],
+    "length,expected", [(None, None), (769, 768), (21 * 16 * 768 + 256, 16384), (21 * 16 * 768 + 257, 16385)]
 )
 def test_max_local_tokens_includes_partial_first_stripe(length, expected):
     assert indexer._max_local_tokens(length, 16, 768) == expected

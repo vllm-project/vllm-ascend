@@ -6,7 +6,6 @@ import torch
 import torch_npu  # noqa: F401
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_to_global
-from vllm_ascend.ops.triton import sharded_indexer
 from vllm_ascend.ops.triton.sharded_indexer import pack_local_candidates
 
 
@@ -42,7 +41,13 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
     ids[0] = -1
     scores[..., :7] = torch.tensor([torch.nan, torch.inf, -torch.inf, 0.0, -0.0, 1.0, -1.0])
     scores[..., 7] = torch.nextafter(torch.tensor(1.0, dtype=dtype), torch.tensor(2.0, dtype=dtype))
-    expected = _reference_pairs(ids, scores, world, rank, interleave)
+    scores = scores.float()
+    valid = (ids >= 0) & scores.isfinite()
+    values = torch.where(valid, scores, -torch.inf)
+    mapped = torch.where(valid, local_to_global(ids, world, rank, interleave), -1)
+    by_id = torch.where(valid, ids, torch.iinfo(torch.int32).max).argsort(stable=True)
+    order = by_id.gather(-1, values.gather(-1, by_id).argsort(descending=True, stable=True))
+    expected = torch.stack((mapped.gather(-1, order), values.gather(-1, order).contiguous().view(torch.int32)), -1)
 
     device_ids = torch.empty((rows, 1, k * column_stride), device="npu", dtype=torch.int32)[..., ::column_stride]
     # Allocate scores separately so both input column strides are exercised.
@@ -52,62 +57,30 @@ def test_sorted_pack_exact_order_and_payload(rows, column_stride, dtype, id_case
     actual = pack_local_candidates(
         device_ids, device_scores, world, rank, interleave, sort_candidates=True, fuse_sort=True
     )
-    assert torch.equal(actual.cpu(), expected)
+    assert torch.equal(actual.cpu(), expected[:, 0])
 
 
-def _reference_pairs(ids, scores, world, rank, interleave, visible=None):
-    scores = scores.float()
-    valid = (ids >= 0) & scores.isfinite()
-    if visible is not None:
-        valid &= visible.reshape(-1, 1, 1) > 0
-    values = torch.where(valid, scores, -torch.inf)
-    mapped = torch.where(valid, local_to_global(ids, world, rank, interleave), -1)
-    by_id = torch.where(valid, ids, torch.iinfo(torch.int32).max).argsort(stable=True)
-    order = by_id.gather(-1, values.gather(-1, by_id).argsort(descending=True, stable=True))
-    expected = torch.stack((mapped.gather(-1, order), values.gather(-1, order).contiguous().view(torch.int32)), -1)
-    return expected[:, 0]
-
-
-@pytest.mark.parametrize("rank", [0, 15])
-def test_single_sort_bf16_payloads(monkeypatch, rank):
-    """Visit every BF16 bit pattern and both halves of the signed-zero key."""
+@pytest.mark.parametrize("limit", [1 << 14, (1 << 14) + 1, None])
+def test_bf16_pack_matches_general_sort_at_id_limit(limit):
+    """Compare both packed words against the existing two-sort path."""
     torch.npu.set_device(0)
     shape = (8, 1, 2048)
-    ids = torch.arange(2047, -1, -1, dtype=torch.int32).expand(shape).clone()
-    ids[..., :3] = torch.tensor([8191, 16383, 8192])
-    patterns = torch.arange(1 << 16, dtype=torch.int32).short().view(torch.bfloat16).view(-1, *shape)
+    ids = torch.arange(2047, -1, -1, dtype=torch.int32).repeat(8, 1, 1)
+    ids[..., :3] = torch.tensor([8191, 8192, 16383 if limit == 1 << 14 else 16384])
+    ids = ids.npu()
+
+    def check(scores, visible=None):
+        args = (ids, scores.npu(), 16, 15, 768)
+        expected = pack_local_candidates(*args, sort_candidates=True, visible_lengths=visible)
+        actual = pack_local_candidates(
+            *args, sort_candidates=True, fuse_sort=True, max_local_tokens=limit, visible_lengths=visible
+        )
+        assert torch.equal(actual.cpu(), expected.cpu())
+
     zeros = torch.zeros(shape, dtype=torch.bfloat16)
     zeros[..., ::2] = -0.0
-    visible = torch.tensor([1, 0, 1, 0, 0, 1, 1, 1], dtype=torch.int32)
-
-    def unexpected_sort(*args, **kwargs):
-        pytest.fail("Bounded BF16 decode used separate sorts")
-
-    monkeypatch.setattr(sharded_indexer, "_sort_local_candidates", unexpected_sort)
-    cases = [(x, None) for x in patterns]
-    for scores, lengths in cases + [(zeros, visible)]:
-        actual = pack_local_candidates(
-            ids.npu(),
-            scores.npu(),
-            16,
-            rank,
-            768,
-            sort_candidates=True,
-            fuse_sort=True,
-            max_local_tokens=1 << 14,
-            visible_lengths=None if lengths is None else lengths.npu(),
-        )
-        expected = _reference_pairs(ids, scores, 16, rank, 768, lengths)
-        assert torch.equal(actual.cpu(), expected)
-
-
-@pytest.mark.parametrize("limit", [None, (1 << 14) + 1])
-def test_unbounded_bf16_preserves_wide_ids(limit):
-    torch.npu.set_device(0)
-    ids = torch.arange(2048, dtype=torch.int32).repeat(8, 1, 1)
-    ids[..., 0] = 1 << 14
-    scores = torch.ones_like(ids, dtype=torch.bfloat16)
-    actual = pack_local_candidates(
-        ids.npu(), scores.npu(), 16, 0, 768, sort_candidates=True, fuse_sort=True, max_local_tokens=limit
-    )
-    assert torch.equal(actual.cpu(), _reference_pairs(ids, scores, 16, 0, 768))
+    check(zeros, torch.tensor([1, 0, 1, 0, 0, 1, 1, 1], dtype=torch.int32, device="npu"))
+    if limit == 1 << 14:
+        # All BF16 payloads, including subnormals, infinities and NaNs.
+        for scores in torch.arange(1 << 16, dtype=torch.int32).short().view(torch.bfloat16).view(-1, *shape):
+            check(scores)

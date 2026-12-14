@@ -184,47 +184,24 @@ def test_packed_query_changed_input_graph_replay(heads, rope_dim):
 @pytest.mark.parametrize("mode", [0, 3])
 @torch.inference_mode()
 def test_qsfa_page_permutation_preserves_topk_order(mode):
-    """Changing the physical page order must leave every reduction lane unchanged."""
-    generator = torch.Generator().manual_seed(20261215)
-    pages, page_size, rows = 66, 128, 8
-    query = torch.randn(rows, 96, 576, dtype=torch.bfloat16, generator=generator).npu()
-    keys = torch.randint(-64, 64, (pages, page_size, 1, 512), dtype=torch.int8, generator=generator)
-    rope = torch.randn(pages, page_size, 1, 64, dtype=torch.bfloat16, generator=generator)
-    scales = torch.rand(pages, page_size, 1, 4, generator=generator) * 0.095 + 0.005
-    cache = torch.cat((keys, rope.view(torch.int8), scales.view(torch.int8)), dim=-1)
-    indices = torch.full((rows, 1, 2048), -1, dtype=torch.int32)
-    for i in range(rows):
-        count = 2048 if mode == 3 else 128 + i % 2
-        indices[i, 0, :count] = torch.randperm(pages * page_size - rows + i + 1, generator=generator)[:count]
-    indices = indices.npu()
+    """Physical KV page placement must not change the Top-K reduction order."""
+    inputs, _, _ = _make_case(heads=96, rope_dim=64, query_tokens=8, count=2048)
+    inputs["sparse_mode"] = mode
+    if mode == 0:
+        # Alternate complete pairs and one unpaired tail row.
+        indices = inputs["sparse_indices"].cpu()
+        indices[::2, :, 128:] = -1
+        indices[1::2, :, 129:] = -1
+        inputs["sparse_indices"].copy_(indices)
 
-    def run(physical_order):
-        kv = cache[physical_order].npu()
-        return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-            query=query,
-            key=kv,
-            value=kv,
-            sparse_indices=indices,
-            scale_value=576**-0.5,
-            sparse_block_size=1,
-            block_table=physical_order.argsort().int().unsqueeze(0).npu(),
-            actual_seq_lengths_query=torch.tensor([rows], dtype=torch.int32).npu(),
-            actual_seq_lengths_kv=torch.tensor([pages * page_size], dtype=torch.int32).npu(),
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=mode,
-            attention_mode=2,
-            quant_scale_repo_mode=1,
-            tile_size=128,
-            key_quant_mode=2,
-            value_quant_mode=2,
-            rope_head_dim=64,
-            return_softmax_lse=True,
-        )
-
-    order = torch.arange(pages)
-    expected = run(order)
+    expected = _run_adaptor(inputs, return_lse=True, packed=True)
     assert torch.isfinite(expected[0]).all()
-    for perm in (order.flip(0), torch.randperm(pages, generator=generator)):
-        for actual, reference in zip(run(perm), expected, strict=True):
-            assert torch.equal(actual.cpu(), reference.cpu())
+    cache = inputs["key"].cpu()
+    pages = cache.shape[0]
+    generator = torch.Generator().manual_seed(20261215)
+    for order in (torch.arange(pages).flip(0), torch.randperm(pages, generator=generator)):
+        inputs["key"] = cache[order].npu()
+        inputs["block_table"] = order.argsort().int().unsqueeze(0).npu()
+        actual = _run_adaptor(inputs, return_lse=True, packed=True)
+        for result, reference in zip(actual, expected, strict=True):
+            assert torch.equal(result.cpu(), reference.cpu())

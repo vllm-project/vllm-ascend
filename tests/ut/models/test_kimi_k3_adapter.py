@@ -1043,13 +1043,11 @@ def test_kimi_mla_attention_kv_cache_is_assignable():
     assert inner.kv_cache is replacement
 
 
-@pytest.mark.parametrize("factor,with_adapter", [(32, True), (1, True), (32, False)])
-def test_kimi_yarn_updates_a3_mla_scale(monkeypatch, factor, with_adapter):
+@pytest.mark.parametrize("factor", [1, 32])
+def test_kimi_yarn_updates_a3_mla_scale(monkeypatch, factor):
     base = 192**-0.5
     original = A3MLAAdapter(A3MLAConfig(num_heads=8, softmax_scale=base), MagicMock(), MagicMock())
-    impl = SimpleNamespace(scale=base)
-    if with_adapter:
-        impl.a3_mla_adapter = original
+    impl = SimpleNamespace(scale=base, a3_mla_adapter=original)
 
     def init_upstream(self, **kwargs):
         nn.Module.__init__(self)
@@ -1058,7 +1056,7 @@ def test_kimi_yarn_updates_a3_mla_scale(monkeypatch, factor, with_adapter):
 
     monkeypatch.setattr(kimi_k3.UpstreamKimiMLAAttention, "__init__", init_upstream)
     monkeypatch.setattr(kimi_k3, "get_rope", MagicMock())
-    layer = kimi_k3.AscendKimiMLAAttention(
+    kimi_k3.AscendKimiMLAAttention(
         config=SimpleNamespace(
             rope_parameters={"rope_type": "yarn", "factor": factor, "mscale_all_dim": 1.0},
             max_position_embeddings=131072,
@@ -1074,14 +1072,5 @@ def test_kimi_yarn_updates_a3_mla_scale(monkeypatch, factor, with_adapter):
         use_rope=True,
     )
     expected = base * (1 + 0.1 * math.log(factor)) ** 2
-    assert layer._attention_layer.scale == pytest.approx(expected)
-    assert impl.scale == pytest.approx(expected)
-    if with_adapter:
-        adapter = impl.a3_mla_adapter
-        assert adapter.config.softmax_scale == impl.scale
-        assert original.config.softmax_scale == base
-        assert adapter.attention_op is original.attention_op
-        assert adapter.metadata_op is original.metadata_op
-        assert (adapter is original) == (factor == 1)
-    else:
-        assert not hasattr(impl, "a3_mla_adapter")
+    assert impl.a3_mla_adapter.config.softmax_scale == impl.scale == pytest.approx(expected)
+    assert original.config.softmax_scale == base

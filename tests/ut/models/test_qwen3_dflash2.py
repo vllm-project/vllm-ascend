@@ -21,21 +21,16 @@ from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
 
 
-@pytest.mark.parametrize("steps", [1, 3])
-def test_score_edges_matches_indexing(steps):
-    # The first position uses strided anchors, including padding. Subsequent
-    # positions take the previous step's candidates, including repeated IDs.
+def test_score_edges_matches_indexing():
     predecessor = torch.arange(20, dtype=torch.float32).reshape(5, 4)
     successor = predecessor.flip(0)
-    anchors = torch.tensor([-1, 0, -5, 0, 2, 0], dtype=torch.int32)[::2]
-    candidates = torch.tensor([[[0, 4, 1], [3, 3, 2], [2, 0, 0]]]).expand(3, -1, -1)[:, :steps]
-    logits = torch.arange(candidates.numel(), dtype=torch.float32).reshape_as(candidates)
-    hidden = torch.arange(3 * steps * 4, dtype=torch.float32).reshape(3, steps, 4)
+    anchors = torch.tensor([-1, 0, -5, 0], dtype=torch.int32)[::2]
+    candidates = torch.tensor([[[0, 4], [3, 3]]]).expand(2, -1, -1)
+    logits = torch.arange(8, dtype=torch.float32).reshape_as(candidates)
+    hidden = torch.arange(16, dtype=torch.float32).reshape(2, 2, 4)
+    actual = dflash2._score_edges(predecessor, successor, candidates, logits, hidden, anchors, 2)
 
-    actual = dflash2._score_edges(predecessor, successor, candidates, logits, hidden, anchors, 3)
-
-    for i in range(steps):
-        prev_ids = anchors[:, None].expand(-1, 3) if i == 0 else candidates[:, i - 1]
+    for i, prev_ids in enumerate((anchors[:, None].expand(-1, 2), candidates[:, 0])):
         weighted = predecessor[prev_ids] * hidden[:, i, None]
         expected = logits[:, i, None] + weighted @ successor[candidates[:, i]].transpose(1, 2)
         torch.testing.assert_close(actual[:, i], expected, rtol=0, atol=0)

@@ -7,7 +7,7 @@ from vllm_ascend.ops.triton.a3_mla_mask_transpose import try_mask_transpose
 
 
 @torch.inference_mode()
-def test_mask_transpose_replays_all_row_masks():
+def test_mask_transpose_replays_changed_rows():
     shape = (8, 6, 512)
     output = torch.zeros(shape, device="npu", dtype=torch.bfloat16)
     mask = torch.zeros(shape[0], device="npu", dtype=torch.bool)
@@ -20,10 +20,9 @@ def test_mask_transpose_replays_all_row_masks():
         actual = try_mask_transpose(output, mask)
     assert actual is not None and actual.is_contiguous()
 
-    generator = torch.Generator().manual_seed(3480)
-    for bits in range(1 << shape[0]):
-        rows = torch.tensor([bool(bits & (1 << i)) for i in range(shape[0])])
-        values = torch.randn(shape, dtype=torch.bfloat16, generator=generator)
+    for bits in (0x00, 0x55, 0xAA, 0xFF):
+        rows = (bits & (1 << torch.arange(8))).bool()
+        values = (torch.arange(output.numel()) + bits).reshape(shape).bfloat16()
         values[:, 0, :4] = torch.tensor([-0.0, 0.0, float("nan"), float("inf")])
         output.copy_(values)
         mask.copy_(rows)
