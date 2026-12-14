@@ -100,7 +100,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._draft_vllm_config = config
         self.reuse = AscendDFlyTargetReuse(target_model, draft, self.max_num_tokens, self.query_capacity, self.device)
         self.target = self.reuse.target
-        draft.bind_lm_head(self.target.lm_head, vllm_config=self.vllm_config)
+        draft.bind_lm_head(self.target.lm_head)
         self.query_model = HYV4DFlyQueryModel(
             FlashDFlyQueryAdapter(draft, self.target), self.draft_tokens, self._sample_step
         )

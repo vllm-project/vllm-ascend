@@ -40,9 +40,7 @@ def test_draft_attention_substitutes_causal_query_rows():
     target = torch.nn.Module()
     target.kv_cache = cache
     target.cache_width = target.kv_storage_width = latent + rope
-    target.use_pd_decode = False
     layer.bind_target(target)
-    layer._decode_index_constants = {}
     layer._decode_key_projection = torch.randn(heads, nope, latent, generator=generator)
     layer._decode_value_projection = torch.randn(heads, latent, value, generator=generator)
     layer.use_fp8_cache = layer.native_decode_attention = False

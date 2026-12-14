@@ -16,6 +16,7 @@
 #
 
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import lcm
@@ -632,6 +633,9 @@ class AscendLogitsProcessor(LogitsProcessor):
     Added the feature of lmheadTP in pure dp scenario
     """
 
+    # A draft may share the head weights while owning its projection policy.
+    projection_hook: Callable[[ParallelLMHead, torch.Tensor, torch.dtype | None], torch.Tensor | None] | None = None
+
     def _apply_head(
         self,
         lm_head: AscendParallelLMHead,
@@ -639,6 +643,8 @@ class AscendLogitsProcessor(LogitsProcessor):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         projection_hook = getattr(lm_head, "projection_hook", None)
+        if projection_hook is None:
+            projection_hook = self.projection_hook
         # The hook decides if its kernel supports the local vocabulary shard.
         if projection_hook is not None and embedding_bias is None:
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)

@@ -1,61 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from typing import Protocol, cast
 from weakref import ref
 
 import torch
 import torch_npu
 from torch import nn
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import ColumnParallelLinear, ReplicatedLinear, RowParallelLinear
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.rotary_embedding import get_rope
-from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
-from vllm.models.hy_v4.nvidia.dfly import HYV4DFlyForCausalLM, HYV4DFlyFusion, HYV4DFlyHiddenCorrection
-from vllm.models.hy_v4.nvidia.moe import HYV4FeedForward
-from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.models.hy_v4.nvidia.dfly import (
+    HYV4DFlyFeedForward,
+    HYV4DFlyForCausalLM,
+    HYV4DFlyFusion,
+    HYV4DFlyHiddenCorrection,
+)
+from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-from vllm_ascend.logger import init_logger_ascend
-from vllm_ascend.models.hy_v4_flash.attention_utils import (
-    absorb_mla_query,
-    gather_paged_cache_rows,
-    pack_hy4_kv,
-    prepare_mla_decode_projections,
-)
-from vllm_ascend.models.hy_v4_flash.config import uses_decode_fusions
-from vllm_ascend.models.hy_v4_flash.dfly_attention import (
-    ATTENTION_BATCH_CHUNK,
-    FP8,
-    dequantize_c8_rows,
-    draft_c8_attention,
-    head_bmm,
-    mla_attention_probs,
-)
-from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
+from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, mxfp8_scale_alg
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
-from vllm_ascend.ops.vocab_parallel_embedding import project_fp32_lm_head
+from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, project_fp32_lm_head
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
-from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
-
-logger = init_logger_ascend(__name__)
 
 CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
 MODEL_PREFIX = "dfly"
 
 
-def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.Tensor:
+def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a: RMSNorm, norm_b: RMSNorm) -> torch.Tensor:
     """Normalize strided [T, H] inputs and return a fresh [T, 2H] tensor.
 
     Each norm supplies a contiguous weight [H] and variance_epsilon. Both
@@ -73,7 +51,9 @@ def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a, norm_b) -> torch.
     )
 
 
-def _draft_add_rms_norm(hidden: torch.Tensor, residual: torch.Tensor, norm) -> tuple[torch.Tensor, torch.Tensor]:
+def _draft_add_rms_norm(
+    hidden: torch.Tensor, residual: torch.Tensor, norm: RMSNorm
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Keep the residual out of place while fusing its addition and norm."""
     if (
         get_ascend_device_type() != AscendDeviceType.A5
@@ -88,285 +68,40 @@ def _draft_add_rms_norm(hidden: torch.Tensor, residual: torch.Tensor, norm) -> t
     return rounded_add_rms_norm(hidden, residual, norm.weight, norm.variance_epsilon)
 
 
-class DFlyTargetAttention(Protocol):
-    """Read-only target cache/index contract; owned by the target model PR."""
-
-    layer_name: str
-    kv_cache: torch.Tensor
-    cache_width: int
-    kv_storage_width: int
-    indexer: object | None
-    topk_snapshot: torch.Tensor | None
-
-
-def target_attention_layers(target_model, config):
-    """Validate the narrow target contract without importing its implementation."""
-    target = getattr(target_model, "language_model", target_model)
-    if not hasattr(getattr(target, "model", None), "layers"):
-        raise ValueError("HY4 DFly requires an Ascend HY4 target with paged KV and Top-K reuse")
-    layers = target.model.layers
-    indices = tuple(layers[i].self_attn for i in config.target_index_layer)
-    caches = tuple(layers[i].self_attn for i in config.target_kv_layers)
-    if any(getattr(layer, "indexer", None) is None for layer in indices):
-        raise ValueError("HY4 DFly target index layers must produce sparse Top-K selections")
-    for layer in caches:
-        if not all(hasattr(layer, field) for field in ("layer_name", "kv_cache", "cache_width", "kv_storage_width")):
-            raise ValueError("HY4 DFly requires the Ascend target's paged KV reuse interface")
-    return target, indices, caches
-
-
-def is_decode_consumer(vllm_config):
-    transfer = vllm_config.kv_transfer_config
-    return transfer is not None and transfer.kv_role == "kv_consumer"
-
-
-class DFlyAttention(nn.Module):
-    _decode_key_projection: torch.Tensor | None
-    _decode_value_projection: torch.Tensor | None
-
-    def __init__(self, vllm_config, config, layer_idx, prefix):
-        super().__init__()
-        if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
-            raise ValueError("HY4 DFly requires a 512-wide MLA latent and 64 rotary dimensions")
-        self.layer_name = f"{prefix}.attn"
-        self.latent_dim, self.rope_dim = config.kv_lora_rank, config.qk_rope_head_dim
-        self.nope_dim, self.v_dim = config.qk_nope_head_dim, config.v_head_dim
-        self.kv_width = self.latent_dim + self.rope_dim
-        self.local_heads = config.num_attention_heads // get_tensor_model_parallel_world_size()
-        self.scale = (self.nope_dim + self.rope_dim) ** -0.5
-        self.use_fp8_cache = vllm_config.cache_config.cache_dtype == "fp8"
-        self.use_pd_decode = is_decode_consumer(vllm_config)
-        quant, hidden = vllm_config.quant_config, config.hidden_size
-        self.q_a_proj = ReplicatedLinear(
-            hidden, config.q_lora_rank, bias=False, quant_config=quant, prefix=f"{prefix}.q_a_proj"
-        )
-        self.kv_a_proj_with_mqa = ReplicatedLinear(
-            hidden, self.kv_width, bias=False, quant_config=quant, prefix=f"{prefix}.kv_a_proj_with_mqa"
-        )
-        self.q_a_layernorm = RMSNorm(config.q_lora_rank, config.rms_norm_eps)
-        self.kv_a_layernorm = RMSNorm(self.latent_dim, config.rms_norm_eps)
-        self.q_b_proj = ColumnParallelLinear(
-            config.q_lora_rank,
-            config.num_attention_heads * (self.nope_dim + self.rope_dim),
-            bias=False,
-            quant_config=quant,
-            prefix=f"{prefix}.q_b_proj",
-        )
-        self.kv_b_proj = ColumnParallelLinear(
-            self.latent_dim,
-            config.num_attention_heads * (self.nope_dim + self.v_dim),
-            bias=False,
-            quant_config=quant,
-            prefix=f"{prefix}.kv_b_proj",
-        )
-        self.kv_b_proj.skip_weight_nz_conversion = True
-        self.linear_gate = ColumnParallelLinear(
-            hidden,
-            config.num_attention_heads * self.v_dim,
-            bias=False,
-            quant_config=quant,
-            prefix=f"{prefix}.linear_gate",
-        )
-        self.o_proj = RowParallelLinear(
-            config.num_attention_heads * self.v_dim, hidden, bias=False, quant_config=quant, prefix=f"{prefix}.o_proj"
-        )
-        self.rotary_emb = get_rope(
-            self.rope_dim,
-            max_position=vllm_config.model_config.max_model_len,
-            rope_parameters=config.rope_parameters,
-            is_neox_style=False,
-        )
-        self.learnable_sink_param = make_attention_sink(self.local_heads, torch.float32)
-        self.register_buffer("_decode_key_projection", None, persistent=False)
-        self.register_buffer("_decode_value_projection", None, persistent=False)
-        self.fuse_swa_q_norm = is_950() and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
-        self.fuse_output_gate = is_950() and HAS_TRITON and vllm_config.model_config.dtype == torch.bfloat16
-        if self.fuse_output_gate:
-            register_flash_attention_gate_warmup(vllm_config.model_config.dtype, self.local_heads * self.v_dim)
-        self.target_attention = cast(ref[DFlyTargetAttention], None)
-        self.context = None
-        self._decode_index_constants = {}
-        self.post_proj_norm = RMSNorm(hidden, config.rms_norm_eps) if config.attn_post_proj_norm is not False else None
-
-    def _project_query(self, hidden):
-        query = self.q_a_proj(hidden)[0]
-        scheme = getattr(self.q_b_proj.quant_method, "quant_method", None)
-        norm = self.q_a_layernorm
-        if (
-            self.fuse_swa_q_norm
-            and isinstance(scheme, AscendFp8BlockLinearMethod)
-            and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == 32
-            and not any(getattr(self.q_b_proj, "mxfp8_tp_padding", (0, 0)))
-            and query.device.type == "npu"
-            and query.dtype == norm.weight.dtype == torch.bfloat16
-            and query.ndim == 2
-            and query.numel() > 0
-            and query.is_contiguous()
-            and query.shape[-1] % 64 == 0
-            and (getattr(norm, "bias", None) is None or not getattr(norm, "bias_loaded", True))
-        ):
-            quantized, scale, _ = torch.ops.npu.npu_rms_norm_dynamic_mx_quant(
-                query,
-                norm.weight,
-                epsilon=norm.variance_epsilon,
-                dst_type=torch.float8_e4m3fn,
-                scale_alg=scheme.mxfp8_method.dynamic_mx_quant_scale_alg,
-            )
-            return self.q_b_proj(PreparedLinearInput(quantized, scale, query.dtype))[0]
-        return self.q_b_proj(norm(query))[0]
-
-    def forward(self, positions, hidden_states):
-        query = self._project_query(hidden_states).view(-1, self.local_heads, self.nope_dim + self.rope_dim)
-        latent, rope = self.kv_a_proj_with_mqa(hidden_states)[0].split((self.latent_dim, self.rope_dim), -1)
-        latent = self.kv_a_layernorm(latent)
-        q_nope, q_rope = query.split((self.nope_dim, self.rope_dim), -1)
-        q_rope, k_rope = self.rotary_emb(positions, q_rope.flatten(1).contiguous(), rope.contiguous())
-        q_rope = q_rope.view(-1, self.local_heads, self.rope_dim)
-        output = hidden_states.new_zeros((hidden_states.shape[0], self.local_heads * self.v_dim))
-        self._forward_paged(q_nope, q_rope, latent, k_rope, output)
-        gate = self.linear_gate(hidden_states)[0]
-        if self.fuse_output_gate and output.device.type == "npu":
-            # output is fresh local storage; the public fusion preserves the
-            # BF16 sigmoid boundary while removing its temporary and a launch.
-            flash_attention_gate(output, gate)
-        else:
-            output = output * gate.sigmoid()
-        output = self.o_proj(output)[0]
-        return self.post_proj_norm(output) if self.post_proj_norm is not None else output
-
-    def process_weights_after_loading(self):
-        if not self.use_pd_decode or self.kv_b_proj.weight.device.type != "npu":
-            return
-        wk, wv = prepare_mla_decode_projections(
-            self.kv_b_proj, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
-        )
-        if self._decode_key_projection is None or self._decode_value_projection is None:
-            self._decode_key_projection, self._decode_value_projection = wk, wv
-        else:
-            self._decode_key_projection.copy_(wk)
-            self._decode_value_projection.copy_(wv)
-
-    def _decode_projections(self) -> tuple[torch.Tensor, torch.Tensor]:
-        wk, wv = self._decode_key_projection, self._decode_value_projection
-        if wk is None or wv is None:
-            return prepare_mla_decode_projections(
-                self.kv_b_proj, self.local_heads, self.nope_dim, self.v_dim, self.latent_dim
-            )
-        return wk, wv
-
-    def _attend(self, query, selected, kv_selected, wv, out):
-        if self.use_fp8_cache:
-            kv_selected = dequantize_c8_rows(kv_selected)
-        probabilities = mla_attention_probs(query, kv_selected, selected, self.learnable_sink_param, self.scale)
-        context = torch.bmm(probabilities, kv_selected[..., : self.latent_dim].float()).to(query.dtype)
-        out.copy_(head_bmm(context, wv).reshape_as(out))
-
-    def bind_target(self, source):
-        # Weak ownership: registering the target as a submodule would make it
-        # part of draft weight traversal and post-processing.
-        self.target_attention = ref(source)
-
-    def _forward_paged(self, q_nope, q_pe, kv_c, k_pe, out):
-        if self.context is None:
-            return out
-        block_size, block_table, indices, query_positions = self.context
-        source = self.target_attention()
-        assert source is not None
-        cache = source.kv_cache
-        cache = cache.view(-1, source.cache_width)
-        batch, width = query_positions.shape
-        wk, wv = self._decode_projections()
-        query = absorb_mla_query(q_nope, q_pe, wk)
-        query_kv = pack_hy4_kv(kv_c, k_pe, use_fp8_cache=self.use_fp8_cache).reshape(batch, width, -1)
-        flat_query_kv = query_kv.flatten(0, 1)
-        share_history = (
-            is_950()
-            and query.device.type == "npu"
-            and self.use_fp8_cache
-            and cache.dtype == torch.uint8
-            and source.kv_storage_width == query_kv.shape[-1] == C8_ROW_BYTES
-            and 1 < width < indices.shape[-1]
-        )
-        for first in range(0, batch, ATTENTION_BATCH_CHUNK):
-            last = min(first + ATTENTION_BATCH_CHUNK, batch)
-            selected = indices[first:last]
-            tokens = slice(first * width, last * width)
-            if share_history:
-                # Draft metadata shares history across queries in both deployment
-                # modes. Only the causal tail changes for each query.
-                history = selected[:, 0, :-width].clamp_min(0)
-                history_rows = gather_paged_cache_rows(
-                    cache, block_table[first:last], block_size, history, slice(C8_ROW_BYTES)
-                )
-                rows = torch.cat((history_rows, query_kv[first:last]), dim=1)
-                context = draft_c8_attention(
-                    query[tokens], rows, selected, self.learnable_sink_param, self.scale, block_size=block_size
-                )
-                out[tokens].copy_(head_bmm(context, wv).reshape_as(out[tokens]))
-                continue
-            start = query_positions[first:last, :1, None]
-            is_query = selected >= start
-            # Substitute temporary draft rows for causal queries after reading
-            # the rest of the candidates from the target's cache.
-            histories = selected.masked_fill(is_query, 0).clamp_min(0)
-            rows = gather_paged_cache_rows(
-                cache, block_table[first:last], block_size, histories.flatten(1), slice(source.kv_storage_width)
-            )
-            rows = rows.view(*selected.shape, source.kv_storage_width)
-            offsets = (selected - start).clamp(0, width - 1)
-            row_key = ("draft_rows", first, last, width, indices.device)
-            row_offsets = self._decode_index_constants.get(row_key)
-            if row_offsets is None:
-                row_offsets = torch.arange(first * width, last * width, width, device=indices.device)[:, None, None]
-                self._decode_index_constants[row_key] = row_offsets
-            local = row_offsets + offsets
-            draft_rows = flat_query_kv.index_select(0, local.flatten()).reshape_as(rows)
-            rows = torch.where(is_query[..., None], draft_rows, rows)
-            self._attend(query[tokens], selected.flatten(0, 1), rows.flatten(0, 1), wv, out[tokens])
-        return out
-
-
-class DFlyFeedForward(HYV4FeedForward):
+class DFlyFeedForward(HYV4DFlyFeedForward):
     """Dense draft FFN with fused activation and MXFP8 quantization."""
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        scheme = getattr(self.down_proj.quant_method, "quant_method", None)
-        if not (
-            is_950()
-            and gate_up.device.type == "npu"
-            and gate_up.dtype == torch.bfloat16
-            and gate_up.ndim == 2
-            and gate_up.shape[-1] % 64 == 0
-            and isinstance(scheme, AscendFp8BlockLinearMethod)
-            and scheme.use_mxfp8
-            and scheme.mxfp8_method.group_size == 32
-            and not any(getattr(self.down_proj, "mxfp8_tp_padding", (0, 0)))
-        ):
+        scale_alg = mxfp8_scale_alg(self.down_proj, gate_up)
+        if scale_alg is None:
             return self.down_proj(self.act_fn(gate_up))[0]
         quantized, scale = torch_npu.npu_swiglu_mx_quant(
             gate_up,
             activate_left=True,
             swiglu_mode=0,
             dst_type=torch.float8_e4m3fn,
-            scale_alg=scheme.mxfp8_method.dynamic_mx_quant_scale_alg,
+            scale_alg=scale_alg,
         )
         return self.down_proj(PreparedLinearInput(quantized, scale, gate_up.dtype))[0]
 
 
 class DFlyLayer(nn.Module):
-    def __init__(self, vllm_config, config, index):
+    def __init__(self, vllm_config: VllmConfig, config: HYV4Config, index: int) -> None:
         super().__init__()
         prefix = f"{MODEL_PREFIX}.layers.{index}"
         hidden = config.hidden_size
         eps = config.rms_norm_eps
         self.input_layernorm = RMSNorm(hidden, eps)
         self.post_attention_layernorm = RMSNorm(hidden, eps)
-        self.self_attn = DFlyAttention(vllm_config, config, index, f"{prefix}.self_attn")
-        self.mlp = cast(nn.Module, None)
+        self.self_attn = DFlyAttention(vllm_config, config, f"{prefix}.self_attn")
+        self.mlp = DFlyFeedForward(
+            hidden, config.intermediate_size, config.hidden_act, vllm_config.quant_config, prefix=f"{prefix}.mlp"
+        )
 
-    def forward(self, positions, hidden_states, residual):
+    def forward(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor, residual: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -376,20 +111,15 @@ class DFlyLayer(nn.Module):
         hidden_states, residual = _draft_add_rms_norm(hidden_states, residual, self.post_attention_layernorm)
         return self.mlp(hidden_states), residual
 
-    def materialize_mlp(self, config, quant_config, index, width):
-        self.mlp = DFlyFeedForward(
-            config.hidden_size, width, config.hidden_act, quant_config, prefix=f"{MODEL_PREFIX}.layers.{index}.mlp"
-        )
-
 
 class DFlyFusion(HYV4DFlyFusion):
-    def forward(self, anchor, hidden):
+    def forward(self, anchor: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
         fused, _ = self.eh_proj(_dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
         return gated_residual(anchor, fused, self.gate)
 
 
 class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
-    def forward(self, hidden, previous_embed):
+    def forward(self, hidden: torch.Tensor, previous_embed: torch.Tensor) -> torch.Tensor:
         combined = _dual_rms_concat(hidden, previous_embed, self.hidden_norm, self.embed_norm)
         gate_up, _ = self.gate_up_proj(combined)
         correction, _ = self.down_proj(torch_npu.npu_swiglu(gate_up, dim=-1))
@@ -404,29 +134,32 @@ class FlashDFlyDraft(nn.Module):
         orig_to_new_stacked={".gate_proj.": (".gate_up_proj.", 0), ".up_proj.": (".gate_up_proj.", 1)}
     )
 
-    def __init__(self, vllm_config):
+    def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__()
+        self._vllm_config = vllm_config
         self.config = config = vllm_config.model_config.hf_text_config
         self.query_width = vllm_config.speculative_config.num_speculative_tokens + 1
         self.quant_config = vllm_config.quant_config
         self.layers = nn.ModuleList(DFlyLayer(vllm_config, config, i) for i in range(config.num_hidden_layers))
-        logger.info("HYV4 DFly always uses residual AddRMSNorm for %d layers and final norm", len(self.layers))
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion")
-        self.hidden_correction = DFlyHiddenCorrection(config, prefix=f"{MODEL_PREFIX}.hidden_correction")
-        self._lm_head = None
-        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion", quant_config=self.quant_config)
+        self.hidden_correction = DFlyHiddenCorrection(
+            config, prefix=f"{MODEL_PREFIX}.hidden_correction", quant_config=self.quant_config
+        )
+        self._lm_head: ref[nn.Module] | None = None
+        self.logits_processor = AscendLogitsProcessor(config.vocab_size)
         self.logits_processor.use_all_gather = True
-        self.ffn_width = None
+        transfer = vllm_config.kv_transfer_config
+        if is_950() and (transfer is None or transfer.kv_role != "kv_producer"):
+            self.logits_processor.projection_hook = project_fp32_lm_head
+        self.ffn_width: int | None = None
 
-    def bind_lm_head(self, head: nn.Module, *, vllm_config: VllmConfig) -> None:
+    def bind_lm_head(self, head: nn.Module) -> None:
         self._lm_head = ref(head)
-        if uses_decode_fusions(vllm_config) and getattr(head, "projection_hook", None) is None:
-            head.projection_hook = project_fp32_lm_head
 
     @staticmethod
     @contextmanager
-    def use_attention_metadata(layers, metadata):
+    def use_attention_metadata(layers: nn.ModuleList, metadata: dict) -> Iterator[None]:
         contexts = [(layer.self_attn, layer.self_attn.context) for layer in layers]
         try:
             for attention, _ in contexts:
@@ -442,93 +175,118 @@ class FlashDFlyDraft(nn.Module):
             raise RuntimeError("HY4 Flash DFly target LM head is not bound.")
         return self.logits_processor(head, hidden_states)
 
-    def forward(self, embeddings, positions):
+    def forward(self, embeddings: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         hidden, residual = embeddings, None
         for layer in self.layers:
             hidden, residual = layer(positions, hidden, residual)
         return _draft_add_rms_norm(hidden, residual, self.norm)[0]
 
+    is_unused_checkpoint_weight = staticmethod(HYV4DFlyForCausalLM.is_unused_checkpoint_weight)
+
     @staticmethod
-    def is_unused_checkpoint_weight(name):
-        return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
+    def _normalize_weight_name(name: str) -> str:
+        name = name.removeprefix(CHECKPOINT_PREFIX)
+        if name.partition(".")[0].isdigit():
+            return f"layers.{name}"
+        if name.startswith("final_norm."):
+            return name.replace("final_norm.", "norm.", 1)
+        return name
 
-    def _materialize_mlp(self, width):
-        if width < 1 or width % get_tensor_model_parallel_world_size():
-            raise ValueError("DFly FFN width must be positive and divisible by TP")
-        if self.config.dfly_intermediate_size not in (None, width) or self.ffn_width not in (None, width):
-            raise ValueError("Inconsistent DFly FFN width")
-        if self.ffn_width is None:
-            with torch.device(self.norm.weight.device), set_default_torch_dtype(self.norm.weight.dtype):
-                for i, layer in enumerate(self.layers):
-                    layer.materialize_mlp(self.config, self.quant_config, i, width)
-            self.ffn_width = width
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        draft_weights = {}
-        for name, tensor in weights:
-            if self.is_unused_checkpoint_weight(name):
-                continue
-            name = name.removeprefix(CHECKPOINT_PREFIX)
-            if name.split(".", 1)[0].isdigit():
-                name = f"layers.{name}"
-            elif name.startswith("final_norm."):
-                name = f"norm.{name.removeprefix('final_norm.')}"
-            if name in draft_weights:
-                raise ValueError(f"Duplicate DFly tensor {name}")
-            draft_weights[name] = tensor
-
-        norm_names = {f"layers.{i}.self_attn.post_proj_norm.weight" for i in range(len(self.layers))}
-        norms = norm_names & draft_weights.keys()
-        if norms and norms != norm_names:
+    def _resolve_post_proj_norm(self, seen: set[str]) -> None:
+        norms = {f"layers.{i}.self_attn.post_proj_norm.weight" for i in range(len(self.layers))}
+        if norms & seen and not norms <= seen:
             raise ValueError("DFly requires consistent attention post-projection norms")
-        if not norms and self.config.attn_post_proj_norm is None:
+        if norms.isdisjoint(seen) and self.config.attn_post_proj_norm is None:
             for layer in self.layers:
                 layer.self_attn.post_proj_norm = None
 
-        for i in range(len(self.layers)):
-            prefix = f"layers.{i}"
-            for projection in ("gate_proj", "up_proj", "down_proj"):
-                name = f"{prefix}.mlp.{projection}.weight"
-                weight = draft_weights[name]
-                shape = weight.shape if projection != "down_proj" else weight.T.shape
-                if len(shape) != 2 or shape[1] != self.config.hidden_size:
-                    raise ValueError(f"Invalid DFly FFN weight shape: {name} {tuple(weight.shape)}")
-                self._materialize_mlp(shape[0])
+    def _validate_and_materialize_ffn(self, name: str, weight: torch.Tensor) -> None:
+        shape = weight.shape[::-1] if name.endswith(".down_proj.weight") else weight.shape
+        if len(shape) != 2 or shape[1] != self.config.hidden_size:
+            raise ValueError(f"Invalid DFly FFN weight shape: {name} {tuple(weight.shape)}")
+        width = shape[0]
+        if self.ffn_width not in (None, width) or self.config.dfly_intermediate_size not in (None, width):
+            raise ValueError(f"Inconsistent DFly FFN width for {name}: {width}")
+        if self.ffn_width is not None:
+            return
+        if width < 1 or width % get_tensor_model_parallel_world_size():
+            raise ValueError("DFly FFN width must be positive and divisible by TP")
+        with set_current_vllm_config(self._vllm_config):
+            for layer in self.layers:
+                layer.mlp.materialize(width)
+        self.ffn_width = width
 
-        expected = {}
-        for name, parameter in self.named_parameters():
-            names = [name]
+    def _required_weights(self) -> dict[str, torch.dtype]:
+        required = {}
+        for name, param in self.named_parameters():
             if ".gate_up_proj." in name:
-                names = [name.replace(".gate_up_proj.", f".{proj}.") for proj in ("gate_proj", "up_proj")]
-            for source in names:
-                expected[source] = parameter.dtype
-        missing = expected.keys() - draft_weights.keys()
-        extra = draft_weights.keys() - expected.keys()
-        if missing or extra:
-            raise ValueError(f"DFly checkpoint mismatch: missing={sorted(missing)}, unexpected={sorted(extra)}")
-        for name, dtype in expected.items():
-            tensor = draft_weights[name]
-            if (dtype == FP8) != (tensor.dtype == FP8):
-                raise ValueError(f"DFly FP8 storage mismatch for {name}: {tensor.dtype} vs {dtype}")
-        return AutoWeightsLoader(self).load_weights(draft_weights.items(), mapper=self.weight_mapper)
+                for proj in self.packed_modules_mapping["gate_up_proj"]:
+                    required[name.replace(".gate_up_proj.", f".{proj}.")] = param.dtype
+            else:
+                required[name] = param.dtype
+        return required
+
+    def _checkpoint_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+        # Only FFN scales arriving before the first matrix need buffering.
+        pending = []
+        for name, weight in weights:
+            if self.is_unused_checkpoint_weight(name):
+                continue
+            name = self._normalize_weight_name(name)
+            _, separator, leaf = name.partition(".mlp.")
+            if separator:
+                if leaf in ("gate_proj.weight", "up_proj.weight", "down_proj.weight"):
+                    self._validate_and_materialize_ffn(name, weight)
+                    yield from pending
+                    pending.clear()
+                elif self.ffn_width is None:
+                    pending.append((name, weight))
+                    continue
+            yield name, weight
+        if self.ffn_width is None:
+            raise ValueError("Missing required DFly FFN weights")
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        seen: set[str] = set()
+
+        def checked_weights() -> Iterator[tuple[str, torch.Tensor]]:
+            required = self._required_weights()
+            for name, weight in self._checkpoint_weights(weights):
+                if name in seen:
+                    raise ValueError(f"Duplicate DFly tensor {name}")
+                if name not in required and ".mlp." in name:
+                    required = self._required_weights()
+                if name not in required:
+                    raise ValueError(f"Unexpected DFly tensor {name}")
+                if (required[name] == FP8) != (weight.dtype == FP8):
+                    raise ValueError(f"DFly FP8 storage mismatch for {name}: {weight.dtype} vs {required[name]}")
+                seen.add(name)
+                yield name, weight
+
+        loaded = AutoWeightsLoader(self).load_weights(checked_weights(), mapper=self.weight_mapper)
+        self._resolve_post_proj_norm(seen)
+        missing = self._required_weights().keys() - seen
+        if missing:
+            raise ValueError(f"Missing required DFly weights: {sorted(missing)}")
+        return loaded
 
 
 class FlashDFlyQueryAdapter(nn.Module):
     """Present the upstream query-model interface without registering the target."""
 
-    def __init__(self, draft, target):
+    def __init__(self, draft: FlashDFlyDraft, target: nn.Module) -> None:
         super().__init__()
         self.model = draft
         self._target = ref(target)
 
-    def embed_input_ids(self, ids):
+    def embed_input_ids(self, ids: torch.Tensor) -> torch.Tensor:
         target = self._target()
         if target is None:
             raise RuntimeError("HY4 Flash DFly target embedding is not bound")
         return target.embed_input_ids(ids)
 
-    def apply_hidden_correction(self, hidden, previous):
+    def apply_hidden_correction(self, hidden: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
         return self.model.hidden_correction(hidden, self.embed_input_ids(previous))
 
-    def forward(self, input_ids, positions, inputs_embeds):
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor, inputs_embeds: torch.Tensor) -> torch.Tensor:
         return self.model(inputs_embeds, positions)

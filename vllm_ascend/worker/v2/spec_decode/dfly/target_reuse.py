@@ -2,12 +2,44 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bind the draft to target KV and Top-K snapshots through the reuse interface."""
 
+from typing import Protocol
+
 import torch
+from torch import nn
+from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-from vllm_ascend.models.hy_v4_flash.dfly import target_attention_layers
 
 from .attention_metadata import DFlyAttentionMetadataBuilder
+
+
+class DFlyTargetAttention(Protocol):
+    """Target KV storage and index snapshots shared with the draft."""
+
+    layer_name: str
+    kv_cache: torch.Tensor
+    cache_width: int
+    kv_storage_width: int
+    indexer: object | None
+    topk_snapshot: torch.Tensor | None
+
+
+def target_attention_layers(
+    target_model: nn.Module, config: HYV4Config
+) -> tuple[nn.Module, tuple[DFlyTargetAttention, ...], tuple[DFlyTargetAttention, ...]]:
+    """Validate the narrow target contract without importing its implementation."""
+    target = getattr(target_model, "language_model", target_model)
+    if not hasattr(getattr(target, "model", None), "layers"):
+        raise ValueError("HY4 DFly requires an Ascend HY4 target with paged KV and Top-K reuse")
+    layers = target.model.layers
+    indices = tuple(layers[i].self_attn for i in config.target_index_layer)
+    caches = tuple(layers[i].self_attn for i in config.target_kv_layers)
+    if any(getattr(layer, "indexer", None) is None for layer in indices):
+        raise ValueError("HY4 DFly target index layers must produce sparse Top-K selections")
+    for layer in caches:
+        if not all(hasattr(layer, field) for field in ("layer_name", "kv_cache", "cache_width", "kv_storage_width")):
+            raise ValueError("HY4 DFly requires the Ascend target's paged KV reuse interface")
+    return target, indices, caches
 
 
 class AscendDFlyTargetReuse:
