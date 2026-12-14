@@ -123,6 +123,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         kernel_block_sizes=None,
     ):
         self.model_state = model_state
+        self.reuse.bind_block_tables(kv_cache_config, block_tables)
         rope = getattr(model_state, "rope_state", None)
         if rope is not None:
             if rope.num_dims <= 0 or rope.prefill_delta.gpu.ndim != 1:

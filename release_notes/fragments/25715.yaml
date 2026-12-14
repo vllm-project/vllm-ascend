@@ -6,5 +6,4 @@ entries:
       compatible HY4 target adapter. Enable it with
       --speculative-config '{"method":"dfly","num_speculative_tokens":5}';
       a compatible target adapter is required to provide paged KV and sparse
-      Top-K reuse, and packed C8 direct reads additionally require the native
-      HY4 C8 mirror allocator and writer.
+      Top-K reuse.

@@ -22,8 +22,8 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
     from vllm_ascend.worker.v2.spec_decode.dfly import aclgraph as dfly_aclgraph
+    from vllm_ascend.worker.v2.spec_decode.dfly import attention_metadata, target_reuse
     from vllm_ascend.worker.v2.spec_decode.dfly import speculator as dfly_speculator
-    from vllm_ascend.worker.v2.spec_decode.dfly import target_reuse
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +47,22 @@ def cpu_query_inputs(monkeypatch):
             k["active"][request], k["source_rows"][request], k["anchors"][request] = bool(active), source, anchor
 
     monkeypatch.setattr(upstream_dfly, "prepare_dfly_inputs", prepare)
-    monkeypatch.setattr(target_reuse, "prepare_scratch_storage", lambda *args: None)
+
+    def indices(out, snapshots, slots, active, sources, anchors, topk, window, width, batch):
+        for layer, slot in enumerate(slots.tolist()):
+            for request in range(batch):
+                start = anchors[request] - window
+                history = snapshots[slot, sources[request]]
+                history = history.masked_fill((history < 0) | (history >= start), -1)
+                for query in range(width):
+                    row = out[layer, request * width + query]
+                    row.fill_(-1)
+                    if active[request]:
+                        row[:topk] = history
+                        row[topk : topk + window] = torch.arange(start, start + window).clamp_min(-1)
+                        row[topk + window : topk + window + query + 1] = anchors[request] + torch.arange(query + 1)
+
+    monkeypatch.setattr(attention_metadata, "build_dfly_reuse_indices", indices)
 
 
 def make_speculator(capacity=3):
@@ -115,10 +130,43 @@ def make_speculator(capacity=3):
     spec.reuse = target_reuse.AscendDFlyTargetReuse(
         spec.target, spec.model, spec.vllm_config, spec.max_num_tokens, spec.query_capacity, spec.device
     )
+    spec.set_attn(
+        spec.model_state,
+        SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[source.layer_name], kv_cache_spec=object())]),
+        SimpleNamespace(input_block_tables=[torch.zeros(capacity, 16, dtype=torch.int32)]),
+        None,
+        [],
+    )
     source.topk_snapshot.copy_(torch.tensor([1, 2, -1, 500]).repeat(spec.max_num_tokens, 1))
     spec._storage_validated = False
     spec._real_num_reqs = None
     return spec
+
+
+def test_auto_fit_uses_finalized_target_table_width():
+    spec = make_speculator(1)
+    source = spec.reuse.kv_layers[0]
+    source.kv_cache = torch.zeros(1, 1, 128, 576)
+    spec.vllm_config.model_config.max_model_len = 131072
+    # Loading sees 128K; set_attn receives the finalized 32K target table.
+    spec.reuse = target_reuse.AscendDFlyTargetReuse(
+        spec.target, spec.model, spec.vllm_config, spec.max_num_tokens, 1, spec.device
+    )
+    spec.vllm_config.model_config.max_model_len = 32768
+    final_table = torch.arange(32768 // 128, dtype=torch.int32)[None]
+    spec.set_attn(
+        spec.model_state,
+        SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[source.layer_name], kv_cache_spec=object())]),
+        SimpleNamespace(input_block_tables=[final_table]),
+        None,
+        [],
+    )
+    spec.reuse.prepare_query(1, torch.arange(6))
+    with spec.reuse.use_target_metadata({source.layer_name: SimpleNamespace(block_table_tensor=final_table)}):
+        spec.reuse.update_indices(torch.tensor([True]), torch.tensor([0]), torch.tensor([10]), 1)
+    metadata = spec.reuse.metadata["draft.0"]
+    assert metadata.block_table.shape == final_table.shape
+    torch.testing.assert_close(metadata.block_table, final_table)
 
 
 def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch):

@@ -11,8 +11,6 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
 
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
 
-    kv_cache_config_builder_class = "vllm_ascend.worker.v2.spec_decode.dfly.cache_config.DFlyKVCacheConfigBuilder"
-
     @classmethod
     def adapt_draft_model_config(cls, spec):
         target, draft = spec.target_model_config, spec.draft_model_config

@@ -24,7 +24,7 @@ The model dispatcher checks dense/aligned input storage. Invalid logical IDs mus
 ## Origin and Differences
 
 - **Origin**: HY4 Flash DFly adaptation from #24524, split into #25715.
-- **Differences**: This reorganization moves the existing implementation into its own operator module. Arithmetic, rounding, tiling, specialization controls and launch options are unchanged. Moving source modules may invalidate old JIT artifacts once. There is no standalone warmup registration; runtime/dummy/capture share the wrapper.
+- **Differences**: Target and draft now use the canonical target gather kernel. The aligned byte-field entry retains 16 rows per program and four warps; the same kernel also serves the target’s contiguous-page and strided packed-row readers. Moving source modules may invalidate old JIT artifacts once. There is no standalone warmup registration; runtime/dummy/capture share the wrapper.
 
 ## Test Cases
 
