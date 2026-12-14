@@ -91,7 +91,6 @@ from vllm.model_executor.models.utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.sequence import IntermediateTensors
@@ -144,7 +143,13 @@ from vllm_ascend.ops.agmm import all_gather_matmul, is_agmm_supported
 from vllm_ascend.ops.fused_moe.moe_utils import maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type, is_rl_weight_update_enabled, vllm_version_is
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    get_ascend_device_type,
+    is_rl_weight_update_enabled,
+    needs_legacy_target_embed,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -1325,7 +1330,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = text_config.vocab_size
         self.num_hidden_layers = text_config.num_hidden_layers
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank or needs_legacy_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 text_config.vocab_size,
                 text_config.hidden_size,

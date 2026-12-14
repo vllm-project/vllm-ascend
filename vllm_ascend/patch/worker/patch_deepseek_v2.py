@@ -38,14 +38,13 @@ from vllm.model_executor.models.utils import (
     PPMissingLayer,
     extract_layer_index,
     sequence_parallel_chunk,
-    spec_decode_needs_target_embed,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
 from vllm_ascend.attention.context_parallel.common_cp import use_dcp_q_replicate
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
-from vllm_ascend.utils import is_mtp_layer, should_reuse_topk, vllm_version_is
+from vllm_ascend.utils import is_mtp_layer, needs_legacy_target_embed, should_reuse_topk, vllm_version_is
 from vllm_ascend.worker.v2 import pp_transport
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
@@ -317,12 +316,8 @@ def _patched_deepseek_v2_model_init(self, *args, **kwargs):
         # Only main tracks the sequence-parallel layout at the model level.
         self.use_sequence_parallel_moe = False
     vllm_config = kwargs["vllm_config"]
-    # GLM-5.x uses the generic DeepseekV2Model on Ascend. Provision the
-    # last-stage embedding before the normal target checkpoint load, so
-    # upstream DFlash sharing needs no override. Preserve an embedding that
-    # a newer upstream constructor already provides. Draft QuaRot alignment
-    # remains a separate post-processing step on private draft weights.
-    if isinstance(self.embed_tokens, PPMissingLayer) and spec_decode_needs_target_embed(vllm_config):
+    # Older loaders need the missing embedding before the target checkpoint is loaded.
+    if isinstance(self.embed_tokens, PPMissingLayer) and needs_legacy_target_embed(vllm_config):
         self.embed_tokens = VocabParallelEmbedding(
             self.config.vocab_size,
             self.hidden_size,

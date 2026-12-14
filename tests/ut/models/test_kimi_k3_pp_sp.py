@@ -268,7 +268,7 @@ def runtime(monkeypatch):
         # BaseModel models the cumulative release protocol, so the module
         # takes its v0.34.0 path. The native fixture installs the real check.
         "vllm_version_is": lambda _target: True,
-        "spec_decode_needs_target_embed": lambda _: False,
+        "needs_legacy_target_embed": lambda _: False,
     }
     # Transport and sharding use the repository implementations, including
     # multi-dimensional residuals and zero-length token tensors.
@@ -315,7 +315,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(torch.ops._C_ascend, "attn_res_fwd", attn_res_fwd_cpu, raising=False)
     load_definitions(
         "vllm_ascend/models/kimi_k3/kimi_k3.py",
-        {"AscendKimiLinearModel", "AscendKimiDecoderLayer", "AscendKimiMLP", "_needs_target_embedding"},
+        {"AscendKimiLinearModel", "AscendKimiDecoderLayer", "AscendKimiMLP"},
         namespace,
         bases={
             "AscendKimiLinearModel": "BaseModel",
@@ -582,7 +582,11 @@ def test_pipeline_shards_match_unsplit_model(runtime, materialized, sp, tp, num_
             torch.testing.assert_close(actual, reference_aux)
 
 
-def build_aux_model(runtime, stage, spec_config):
+def build_aux_model(runtime, stage, spec_config, *, share_embed=None):
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    from tests.ut.pp_embedding_utils import provision_draft_embedding
+
     namespace, context = runtime
     context.tp = 2
     context.pp = SimpleNamespace(is_first_rank=stage == 0, is_last_rank=stage == 3, world_size=4)
@@ -598,14 +602,24 @@ def build_aux_model(runtime, stage, spec_config):
     cfg.speculative_config = spec_config
     namespace.update(
         VocabParallelEmbedding=lambda vocab, hidden, **kwargs: nn.Embedding(vocab, hidden),
-        PPMissingLayer=nn.Identity,
+        PPMissingLayer=PPMissingLayer,
         RMSNorm=lambda *args, **kwargs: nn.Identity(),
         ReplicatedLinear=lambda *args, **kwargs: nn.Identity(),
         make_layers=lambda *args, **kwargs: (stage * 2, stage * 2 + 2, nn.ModuleList()),
     )
     # AST extraction retains methods only, so supply the production class default.
     namespace["AscendKimiLinearModel"].dspark_aux_capture_materialized = False
-    return namespace["AscendKimiLinearModel"](vllm_config=cfg)
+    model = namespace["AscendKimiLinearModel"](vllm_config=cfg)
+    if share_embed is not None:
+        cfg.quant_config = None
+        provision_draft_embedding(
+            model,
+            cfg,
+            cfg.model_config.hf_text_config,
+            namespace["VocabParallelEmbedding"],
+            owns_embedding=not share_embed,
+        )
+    return model
 
 
 @pytest.mark.parametrize("stage", range(4))
@@ -645,11 +659,12 @@ def test_aux_contract_selected_before_draft_load(runtime, stage, draft_type, dra
 )
 def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream, share_embed, materialized, owns_embed):
     from vllm.distributed import parallel_state
-    from vllm.model_executor.models.utils import spec_decode_needs_target_embed
+
+    from vllm_ascend.utils import needs_legacy_target_embed
 
     namespace, context = runtime
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: context.pp)
-    namespace["spec_decode_needs_target_embed"] = spec_decode_needs_target_embed
+    namespace["needs_legacy_target_embed"] = needs_legacy_target_embed
     draft_hf = SimpleNamespace()
     if stream is not None:
         draft_hf.dflash_config = {"aux_hidden_stream": stream}
@@ -658,7 +673,7 @@ def test_dflash_pp_aux_stream_and_embedding(runtime, monkeypatch, stage, stream,
         uses_target_hidden_states=True,
         draft_model_config=SimpleNamespace(hf_config=draft_hf, may_use_target_embed=share_embed),
     )
-    model = build_aux_model(runtime, stage, spec_config)
+    model = build_aux_model(runtime, stage, spec_config, share_embed=share_embed)
     assert model.dspark_aux_capture_materialized is materialized
     assert isinstance(model.embed_tokens, nn.Embedding) is owns_embed
 

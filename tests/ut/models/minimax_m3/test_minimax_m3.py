@@ -13,6 +13,7 @@ from transformers import PretrainedConfig
 from vllm.config import CompilationConfig, CompilationMode
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 
+from tests.ut.pp_embedding_utils import provision_draft_embedding
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.models.minimax_m3 import (
     MiniMaxM3Attention,
@@ -185,11 +186,12 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
             patch(f"{module}.get_pp_group", return_value=pp),
             patch("vllm.distributed.parallel_state.get_pp_group", return_value=pp),
             patch(f"{module}.make_layers", return_value=(3, 4, nn.ModuleList())),
-            patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)),
+            patch(f"{module}.VocabParallelEmbedding", return_value=nn.Embedding(4, 2)) as embedding,
             patch(f"{module}.GemmaRMSNorm", return_value=nn.Identity()),
             patch.object(MiniMaxM3Model, "get_expert_mapping", return_value=[]),
         ):
             model = MiniMaxM3Model(vllm_config=config)
+            provision_draft_embedding(model, config, config.model_config.hf_text_config, embedding)
             weight = torch.arange(8, dtype=torch.float32).reshape(4, 2)
             assert model.load_weights([("embed_tokens.weight", weight)]) == {"embed_tokens.weight"}
             torch.testing.assert_close(model.embed_tokens.weight, weight)
@@ -845,7 +847,7 @@ class TestAGMMIntegration(unittest.TestCase):
 
         with (
             patch.object(m3, "get_pp_group", return_value=SimpleNamespace(is_first_rank=False, is_last_rank=False)),
-            patch.object(m3, "spec_decode_needs_target_embed", return_value=False),
+            patch.object(m3, "needs_legacy_target_embed", return_value=False),
             patch.object(m3, "make_layers", return_value=(1, 5, layers)),
             patch.object(m3, "make_pp_empty_intermediate_tensors"),
             patch.object(m3, "is_rl_weight_update_enabled", return_value=False) as rl_enabled,

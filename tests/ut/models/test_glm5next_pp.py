@@ -21,6 +21,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
+from tests.ut.pp_embedding_utils import provision_draft_embedding
 from vllm_ascend.models.glm5next import model as glm5next_model
 from vllm_ascend.models.glm5next.model import Glm5NextModel
 
@@ -121,7 +122,9 @@ def test_spec_decode_pp_embedding_is_loaded_by_target(monkeypatch, pp_rank, draf
             else None
         ),
     )
+    config.quant_config = None
     target = Glm5NextModel(vllm_config=config)
+    provision_draft_embedding(target, config, config.model_config.hf_text_config, glm5next_model.VocabParallelEmbedding)
     if not has_embedding:
         assert isinstance(target.embed_tokens, PPMissingLayer)
         return

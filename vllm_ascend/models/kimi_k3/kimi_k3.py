@@ -53,7 +53,6 @@ from vllm.model_executor.models.utils import (
     init_vllm_registered_model,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 from vllm.models.common.ops.sequence_parallel import (
@@ -112,7 +111,7 @@ from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimCon
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.utils import get_rotation_path, is_950, npu_stream_switch, vllm_version_is
+from vllm_ascend.utils import get_rotation_path, is_950, needs_legacy_target_embed, npu_stream_switch, vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
@@ -1095,11 +1094,6 @@ class AscendKimiDecoderLayer(UpstreamKimiDecoderLayer):
         return prefix_sum, block_residual, self.mlp(hidden_states)
 
 
-def _needs_target_embedding(vllm_config: VllmConfig) -> bool:
-    """Whether this PP stage must own the target input embedding."""
-    return get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config)
-
-
 class AscendKimiLinearModel(UpstreamKimiLinearModel):
     """Kimi text model assembled from the Ascend decoder layer."""
 
@@ -1187,7 +1181,7 @@ class AscendKimiLinearModel(UpstreamKimiLinearModel):
         )
         self.use_sequence_parallel = parallel_config.enable_expert_parallel and parallel_config.tensor_parallel_size > 1
 
-        if _needs_target_embedding(vllm_config):
+        if get_pp_group().is_first_rank or needs_legacy_target_embed(vllm_config):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
