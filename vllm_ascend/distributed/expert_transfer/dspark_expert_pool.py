@@ -73,6 +73,8 @@ class DSparkExpertPool:
         # Size only the reusable scratch. Graph admission remains with expert offload.
         self.workspace_rows = min(capacity, num_device_experts // TOP_K)
         self.roles = torch.empty(capacity, dtype=torch.int32, device=device)
+        # The host roles this batch was prepared from; None until the first batch.
+        self.role_values: np.ndarray | None = None
         self.workspaces: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.active = False
         self.has_native_rows = False
@@ -89,6 +91,7 @@ class DSparkExpertPool:
             padded_rows=self.num_rows,
             protected_positions=self.protected_positions,
         )
+        self.role_values = values
         self.active = bool(np.any(values == RESTRICTED))
         self.has_native_rows = self.active and bool(np.any(values[: batch.num_tokens] == UNRESTRICTED))
         if self.active:

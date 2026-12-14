@@ -453,6 +453,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.global_redundant_expert_num: int = 0
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
+        # Expert offload substitution ranks all experts, so it reads the gate's own logits.
+        self.ascend_router_logits: torch.Tensor | None = None
         self.return_with_event = False
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
@@ -673,13 +675,15 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         *,
         pertoken_scale: torch.Tensor | None = None,
         mc2_mask: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
         mega_gate: torch.nn.Module | None = None,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ) -> FusedExpertsResult:
-        """Apply routed experts while scoping per-step scale and mask attributes."""
+        """Apply routed experts while scoping per-step scale, mask and router-logit attributes."""
         self.ascend_pertoken_scale = pertoken_scale
         self.ascend_mc2_mask = mc2_mask
+        self.ascend_router_logits = router_logits
         try:
             if mega_gate is None:
                 return self.quant_method.apply(
@@ -703,6 +707,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         finally:
             self.ascend_pertoken_scale = None
             self.ascend_mc2_mask = None
+            self.ascend_router_logits = None
 
     def can_use_mega_gate(self, backend, gate, hidden_states, image_token_mask=None):
         return (
@@ -854,6 +859,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_ids,
             pertoken_scale=pertoken_scale,
             mc2_mask=mc2_mask,
+            router_logits=router_logits,
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
             image_token_mask=image_token_mask,
