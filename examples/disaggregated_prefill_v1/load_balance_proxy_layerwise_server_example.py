@@ -812,8 +812,11 @@ async def _handle_completions(api: str, request: Request):
         completion_count = "completion_frames" if stream_flag else "completion_tokens"
         messages = req_data.get("messages")
         origin_prompt = messages[0].get("content") if messages else req_data.get("prompt")
-        # vLLM CompletionRequest uses 16 for both omitted and null max_tokens.
-        origin_max_tokens = req_data.get("max_tokens")
+        # Match vLLM's chat limit precedence on the initial request and every replay.
+        limit_field = (
+            "max_completion_tokens" if chat_flag and req_data.get("max_completion_tokens") is not None else "max_tokens"
+        )
+        origin_max_tokens = req_data.get(limit_field)
         if origin_max_tokens is None:
             origin_max_tokens = 16
 
@@ -939,7 +942,7 @@ async def _handle_completions(api: str, request: Request):
                                     raise RecomputeUnsupportedError("No generation budget left for recomputation")
                                 retry = True
                                 retry_count += 1
-                                previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
+                                previous_max_tokens = req_data.get(limit_field, origin_max_tokens)
                                 if chat_flag:
                                     messages[0]["content"] = (
                                         origin_prompt
@@ -949,18 +952,19 @@ async def _handle_completions(api: str, request: Request):
                                     )
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = remaining
+                                req_data[limit_field] = remaining
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
-                                    "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
+                                    "retry_count=%d, generated_chars=%d, %s=%d, %s=%s->%s",
                                     request_id,
                                     proxy_state.req_to_prefiller.get(attempt_id, "-"),
                                     retry_count,
                                     len(generated_token),
                                     completion_count,
                                     completion_tokens,
+                                    limit_field,
                                     previous_max_tokens,
-                                    req_data["max_tokens"],
+                                    remaining,
                                 )
                                 # Isolate callbacks and completed P dispatch tasks by attempt.
                                 # A late callback from a retired attempt must never start the next one.

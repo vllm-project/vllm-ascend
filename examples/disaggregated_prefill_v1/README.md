@@ -21,7 +21,9 @@ Resend the complete request. Previously streamed content belongs to the
 interrupted response.
 
 The layerwise proxy limits recomputations to `--max-retries` (default `3`).
-It stops when the generation budget runs out or a non-streaming decoder omits
+For Chat, retries deduct generated tokens from `max_completion_tokens` when
+set, falling back to `max_tokens` when the field is absent or null.
+The proxy stops when the generation budget runs out or a non-streaming decoder omits
 `usage.completion_tokens` on recompute. Invalid token counts cause an HTTP
 `502` response or a streaming error event followed by `[DONE]`.
 

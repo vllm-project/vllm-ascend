@@ -828,9 +828,27 @@ def test_recompute_redispatches_updated_prompt(monkeypatch):
     assert result.endswith(DONE)
 
 
-@pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize(("chat", "max_tokens"), [(True, 3), (False, None), (False, 3)])
-def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_tokens):
+@pytest.mark.parametrize(
+    "stream,chat,limits,used,retry_limits",
+    [
+        (False, True, {"max_completion_tokens": 64}, 20, {"max_completion_tokens": 44}),
+        (False, True, {"max_completion_tokens": 8}, 3, {"max_completion_tokens": 5}),
+        (True, True, {"max_tokens": 2, "max_completion_tokens": 8}, 1, {"max_tokens": 2, "max_completion_tokens": 7}),
+        (
+            False,
+            True,
+            {"max_tokens": 8, "max_completion_tokens": None},
+            3,
+            {"max_tokens": 5, "max_completion_tokens": None},
+        ),
+        (True, True, {"max_tokens": 3}, 1, {"max_tokens": 2}),
+        (False, False, {"max_tokens": None}, 1, {"max_tokens": 15}),
+        (True, False, {"max_tokens": None}, 1, {"max_tokens": 15}),
+        (False, False, {"max_tokens": 3}, 1, {"max_tokens": 2}),
+        (True, False, {"max_tokens": 3}, 1, {"max_tokens": 2}),
+    ],
+)
+def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, limits, used, retry_limits):
     state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
     monkeypatch.setattr(proxy, "proxy_state", state)
     monkeypatch.setattr(
@@ -842,14 +860,15 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
     p_requests, d_requests = [], []
     first_message = "system" if stream else [{"type": "text", "text": "system"}]
 
-    def prompt(data):
-        return data["messages"][0]["content"] if chat else data["prompt"]
+    def snapshot(data):
+        prompt = data["messages"][0]["content"] if chat else data["prompt"]
+        return prompt, {key: data[key] for key in ("max_tokens", "max_completion_tokens") if key in data}
 
     async def prefill(client, idx, api, data, parent, **kwargs):
-        p_requests.append((prompt(data), data["max_tokens"]))
+        p_requests.append(snapshot(data))
 
     async def decode(client, api, data, request_id, **kwargs):
-        d_requests.append((prompt(data), data["max_tokens"]))
+        d_requests.append(snapshot(data))
         await proxy.metaserver(_FakeResponse({"request_id": proxy.get_api_request_id(api, request_id)}))
         first = len(d_requests) == 1
 
@@ -859,7 +878,7 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
                 choice["delta" if stream else "message"] = {"content": text}
             else:
                 choice["text"] = text
-            return {"choices": [choice], "usage": {"completion_tokens": 1}}
+            return {"choices": [choice], "usage": {"completion_tokens": used if first else 1}}
 
         if stream:
             yield proxy.encode_response(event("a" if first else "b"), True)
@@ -872,13 +891,12 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
     monkeypatch.setattr(proxy, "stream_service_response_with_retry", decode)
 
     async def run():
-        body = {"model": "m", "stream": stream, "max_tokens": max_tokens}
+        body = {"model": "m", "stream": stream, **limits}
         if chat:
             body["messages"] = [
                 {"role": "system", "content": first_message},
                 {"role": "user", "content": "hi"},
             ]
-            body["max_completion_tokens"] = 3
         else:
             body["prompt"] = "hi"
         response = await proxy._handle_completions("/chat/completions" if chat else "/completions", _FakeResponse(body))
@@ -887,19 +905,16 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
         if chat:
             assert body["messages"][0]["role"] == "system"
             assert body["messages"][1]["content"] == "hi"
-            assert body["max_completion_tokens"] == 3
         for backend in state.prefillers + state.decoders:
             await backend.client.aclose()
         return result
 
     result = asyncio.run(run())
-    budget = 16 if max_tokens is None else max_tokens
-    remaining = budget - 1
     if chat:
         replayed = "systema" if stream else [{"type": "text", "text": "system"}, {"type": "text", "text": "a"}]
-        assert p_requests == d_requests == [(first_message, max_tokens), (replayed, remaining)]
+        assert p_requests == d_requests == [(first_message, limits), (replayed, retry_limits)]
     else:
-        assert p_requests == d_requests == [("hi", max_tokens), ("hia", remaining)]
+        assert p_requests == d_requests == [("hi", limits), ("hia", retry_limits)]
     if stream:
         assert result.endswith(DONE)
         assert b'"error"' not in result
