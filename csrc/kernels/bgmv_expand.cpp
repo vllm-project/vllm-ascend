@@ -65,7 +65,7 @@ public:
         outputHiddenDim_ = outputHiddenDim;
         sliceOffset_ = sliceOffset;
         outputFullDim_ = outputFullDim;
-        singleLoRAWeightLen_ = static_cast<uint64_t>(maxLoRARank_) * outputHiddenDim_;
+        singleLoRAWeightLen_ = maxLoRARank_ * outputHiddenDim_;
 
         xGm_.SetGlobalBuffer((__gm__ X_T *)x);
         wGm_.SetGlobalBuffer((__gm__ W_T *)weight);
@@ -99,7 +99,7 @@ public:
             endIdx = batchSize_;
         }
         for (int64_t idx = startIdx; idx < endIdx; idx++) {
-            yOffset_ = static_cast<uint64_t>(outputFullDim_) * idx + sliceOffset_;
+            yOffset_ = outputFullDim_ * idx + sliceOffset_;
 
             // Set up LoRA index
             CopyInIndex(idx);
@@ -226,7 +226,7 @@ private:
     __aicore__ inline void CopyInW(int32_t progress, int32_t numElements = W_IN_TILE_NUM_ELEMENTS)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
-        vllm_ascend::LoraCopyIn(wLocal, wGm_[reqLoRAWeightOffset_ + static_cast<uint64_t>(progress) * W_IN_TILE_NUM_ELEMENTS], numElements);
+        vllm_ascend::LoraCopyIn(wLocal, wGm_[reqLoRAWeightOffset_ + progress * W_IN_TILE_NUM_ELEMENTS], numElements);
         inQueueW_.EnQue(wLocal);
     }
 
@@ -400,7 +400,7 @@ private:
     uint32_t outputHiddenDim_;
     uint32_t sliceOffset_;
     uint32_t outputFullDim_;
-    uint64_t singleLoRAWeightLen_;
+    uint32_t singleLoRAWeightLen_;
     int64_t reqLoRAIndex_;
     uint64_t reqLoRAWeightOffset_;
     uint32_t numOutputElementsPerInputTile_;
