@@ -1,0 +1,6 @@
+pr: 25968
+entries:
+  - category: hardware
+    text: Step-5-Preview can now use INT8 sparse region selection on Ascend A3 with BF16 model weights.
+    model: Step-5-Preview
+    hardware: [A3]

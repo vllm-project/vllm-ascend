@@ -1,0 +1,97 @@
+# Step5 INT8 region selection on A3
+
+On A3, Step5 quantizes Indexer queries and completed region summaries to
+INT8 and scores regions with existing NPU operations. GBSA consumes the
+selected region IDs. A5 uses FP8 queries and summaries with the fused Indexer.
+
+## Quantization contract
+
+Queries are quantized after the existing norm/RoPE output has been rounded
+to the input dtype. A query is one 256-element vector per token/head.
+Summaries retain the existing FP32 aggregation followed by BF16 rounding;
+each completed region supplies one 256-element vector. K/Z and the open
+region ring retain their existing dtypes.
+
+For each vector `x`, use the DeepSeek V4 DynamicQuant convention:
+
+```text
+amax = max(abs(float32(x)))
+factor = 127.0 / (amax if amax > 0 else 1.0)
+q = clamp(round_to_nearest_even(float32(x) * factor), -127, 127)
+stored_scale = float16(amax * (1.0 / 127.0))
+```
+
+Both integers and stored scale are zero for an all-zero vector. Integer
+rounding uses the FP32 multiplier before the scale is stored. This is
+different from the V4.1 query helper that rounds its scale before division.
+Inputs must be finite and their scale representable in FP16; this path does
+not introduce saturation or nonfinite recovery rules beyond the reference.
+INT8 is a new quantization scheme, not a bit-equivalent encoding of FP8.
+
+`quantize_step5_indexer_query(query)` accepts BF16/FP16
+`[tokens, heads, 256]` and returns INT8 values and FP16 `[tokens, heads]`
+scales. It writes groups of 16 scale entries so each program owns a full
+32-byte store block, with allocation padding for the final group.
+
+`fused_indexer_qkz_norm_rope(..., q_output_dtype=...)` keeps its default FP8
+output for existing callers. The A3 model requests the input dtype then
+calls the INT8 quantizer. The positive query scale is multiplied into the
+existing FP32 signed head weight, outside ReLU. No negative head weight is
+folded into the query tensor.
+
+## Managed summary pages
+
+The three public summary-update wrappers gain a keyword-only
+`mean_scale=None` argument. FP8 callers keep uint8 storage and no scale.
+INT8 callers supply INT8 `mean [P,S,256]` and FP16 `mean_scale [P,S,1]`.
+
+Each managed cache row uses 288 bytes: 256 INT8 values followed by a full
+32-byte scale block. Only the first FP16 scale entry is meaningful; the
+writer clears the remaining scale padding. Separate programs never share a
+scale store block. Both views alias the same KV allocation, including the
+physical page ID, prefix-cache lifetime, copy/transfer and recycling.
+
+For 128 tokens per page and 8 tokens per region, a summary page grows from
+4096 to 4608 bytes. The planner uses the modified `FullAttentionSpec` and
+accounts for those bytes. Main attention KV and ring geometry are unchanged.
+The data and scale views must not be repacked independently after binding.
+
+## Decomposed Indexer
+
+`indexer_score_topk(..., summary_scale=...)` dispatches INT8 inputs to:
+
+1. Device-side request ownership, causal bounds and paged summary gather.
+2. `torch_npu.npu_quant_matmul`, INT8 inputs and INT32 output.
+3. FP32 conversion, ReLU per head, signed scaled weight and head reduction,
+   then the positive region scale.
+4. Causal masking, bounded TopK merging and ascending logical-ID output.
+
+The [NPU API contract](https://github.com/Ascend/op-plugin/blob/master/docs/zh/custom_APIs/torch_npu/torch_npu-npu_quant_matmul.md)
+documents A3 INT32 output and raw INT8 matrix products when bias is absent;
+the required API scale argument does not dequantize that output. Actual
+runtime support must still be checked against the installed stack.
+
+With positive query and summary scales, the score formula is
+`sum_h((weight_h * query_scale_h) * relu(int32_dot_h)) * summary_scale`.
+This preserves the intended signed-weight/ReLU ordering. FP32 multiplication
+and reduction order can differ from the original fused implementation.
+
+Working tiles are at most 32 queries by 4096 regions. No full
+`tokens * heads * all_regions * proxy_dim` intermediate is materialized.
+The output remains INT32 `[groups * tokens, topk]`, with ascending logical
+region IDs and `-1` tail padding. A token's current region is excluded.
+Equal scores select the smaller logical ID, without perturbing scores by
+an epsilon. Visible unmapped regions retain the existing zero-score rule.
+
+Eager execution can bound the scan with sequence lengths already available
+on the host. Graph replay uses a static bound and device-side masking.
+
+## Validation
+
+The single-card tests cover query quantization, summary writes, region
+selection and replay with changed inputs. Run them on A3 with:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_int8_quantization.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_step5_indexer_int8.py
+```

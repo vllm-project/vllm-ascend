@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import MappingProxyType
+from typing import Literal
 
 from vllm_ascend.device.device_config import get_device_config
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -365,6 +366,12 @@ class HardwareProfile:
     # A5 uses mixed softmax for compatibility with CANN GBSA packages that
     # reject BF16 precision 0. A3 retains FP32 online softmax.
     minimax_m3_gbsa_bf16_softmax_precision: int = 0
+    # Step5 generic GBSA metadata and execution must select the same mode.
+    # A3's operator package accepts precision 0; A5 retains precision 1.
+    step5_gbsa_softmax_precision: int = 1
+    # Step5 sparse selection uses INT8 + per-row scales on A3; this does
+    # not alter the main attention KV dtype or model weights.
+    step5_indexer_dtype: Literal["fp8", "int8"] = "fp8"
     # Fixed GDN verification uses the strided recurrent kernel at/above this
     # query length to work around native operator numerical failures. None
     # retains native dispatch; this is a stack workaround, not a silicon limit.
@@ -487,6 +494,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            step5_gbsa_softmax_precision=0,
+            step5_indexer_dtype="int8",
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),

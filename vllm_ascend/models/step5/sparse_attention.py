@@ -8,13 +8,13 @@ the upstream deterministic layout --
 * one ``Step5CSATailRing`` per request inside its own KV block, addressed as
   ``block_table[req] * rows_per_block + position % capacity`` (the slot
   allocation has no atomics, no async assertions and no cross-step state);
-* one FP8 summary per closed eight-token region in a
+* one FP8 summary (A5), or INT8 summary with FP16 scale (A3), per closed eight-token region in a
   ``Step5SparseSummaryCacheLayer`` page that shares the DSA layer's block
   ids, so block lifetime and prefix caching follow the normal KV manager.
 
-The heavy compute stays on the operators proven on Ascend MRV1: region
-scoring / causal top-k / ascending sort are fused into the aclnn
-``IndexerRegionScore`` operator, and the exact sparse attention runs in the
+Region scoring / causal top-k / ascending sort use decomposed NPU
+operations for INT8 and the fused aclnn ``IndexerRegionScore`` for FP8.
+The exact sparse attention remains in the
 aclnn ``GenericBlockSparseAttention`` operator reading the paged KV cache
 directly (``PA_BBND``). The AICPU scheduling metadata of the attention
 operator is built once per step inside the metadata builder -- outside the
@@ -28,7 +28,7 @@ or relies on cross-step event ordering.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar
 
 import torch
@@ -50,8 +50,9 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     GBSAPrefillMetadata,
@@ -62,6 +63,7 @@ from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     gbsa_sparse_attention_metadata,
 )
 from vllm_ascend.models.step5.ops.indexer_region_score import indexer_score_topk
+from vllm_ascend.models.step5.summary_cache import INT8_SUMMARY_ROW_BYTES, bind_int8_summary_cache
 from vllm_ascend.ops.triton.step5.summary_update import (
     build_prefill_groups,
     update_decode,
@@ -93,6 +95,7 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
         target_impl: Any,
         static_forward_context: dict[str, Any],
     ) -> None:
+        self.use_int8_summary = get_current_hardware_profile().step5_indexer_dtype == "int8"
         super().__init__(
             prefix=prefix,
             target_impl=target_impl,
@@ -105,14 +108,30 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
     def get_attn_backend(self) -> type[AscendStep5SparseSummaryBackend]:
         return AscendStep5SparseSummaryBackend
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        spec = super().get_kv_cache_spec(vllm_config)
+        if self.use_int8_summary:
+            # Same region geometry and managed page identity, with room for
+            # an independently writable scale block beside each summary.
+            spec = replace(spec, head_size=INT8_SUMMARY_ROW_BYTES)
+        return spec
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self.use_int8_summary:
+            summary = bind_int8_summary_cache(kv_cache)
+            self.kv_cache = kv_cache
+            self._target_impl.summary_cache = summary
+        else:
+            super().bind_kv_cache(kv_cache)
+
 
 @dataclass
 class AscendStep5SparseSummaryMetadata(AttentionMetadata):
     """Addresses from the summary KV group, in full-batch token/request order.
 
-    The summary layer forms its own KV cache group on Ascend, so its manager
-    block ids differ from the DSA layer's. Every summary read and write must
-    go through these tensors -- the MRV2 runner swaps the common metadata to
+    The cache planner normally joins summaries to their parent DSA group,
+    but can retain a separate group when upstream rejects mixed geometry.
+    Every summary read and write goes through these tensors -- the runner swaps the common metadata to
     each group's own slot mapping / block table before calling this builder,
     and graph replay refreshes those persistent buffers in place.
     """
@@ -244,6 +263,13 @@ class AscendStep5DSADecodeMetadata:
     """Per-step AICPU scheduling tensor for the (possibly flattened verify)
     decode path, built once in the builder and shared across all layers."""
 
+    indexer_max_region_len: int | None = None
+    """Eager INT8 selector width from existing CPU sequence-length bounds.
+
+    Graph execution retains the fixed model-wide width: a shorter Python
+    loop captured for one step must never truncate a later replay.
+    """
+
 
 @dataclass
 class AscendStep5DSAMetadata(AttentionMetadata):
@@ -299,6 +325,28 @@ def _active_prefill_num_reqs(
     return active
 
 
+def _eager_decode_region_bound(
+    common_attn_metadata: CommonAttentionMetadata,
+    num_decodes: int,
+    region_size: int,
+) -> int:
+    """Bound visible history without copying sequence lengths off device.
+
+    The runner supplies CPU upper bounds even when asynchronous scheduling
+    or speculative acceptance keeps the exact lengths on device. Overestimates
+    only add masked work; the indexer still applies its device-side causal mask.
+    """
+    if num_decodes <= 0:
+        return 0
+    seq_lens_cpu = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+    if seq_lens_cpu is not None and seq_lens_cpu.device.type == "cpu" and seq_lens_cpu.numel() >= num_decodes:
+        max_seq_len = int(seq_lens_cpu[:num_decodes].max())
+    else:
+        # CommonAttentionMetadata.max_seq_len is already a host upper bound.
+        max_seq_len = int(common_attn_metadata.max_seq_len)
+    return max(0, (max_seq_len - 1) // region_size)
+
+
 class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetadata]):
     # Decode forward is fully tensor-driven: static shapes per capture
     # bucket, all data-dependent choices realized with device-side validity
@@ -332,6 +380,9 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
         self.gbsa_region_size = impl.region_size
         self.gbsa_topk = impl.topk_regions
         self.gbsa_block_size = kv_cache_spec.block_size
+        self._use_eager_indexer_bound = (
+            vllm_config.model_config.enforce_eager and get_current_hardware_profile().step5_indexer_dtype == "int8"
+        )
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         # Graph-replay metadata buffers: on capture-sized steps the AICPU
         # tensor must live at a stable address (baked into the captured
@@ -532,6 +583,11 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
                 block_table=block_table[:active_decodes],
                 query_len=decode_query_len,
                 gbsa_metadata=gbsa_metadata,
+                indexer_max_region_len=(
+                    _eager_decode_region_bound(common_attn_metadata, active_decodes, self.gbsa_region_size)
+                    if self._use_eager_indexer_bound
+                    else None
+                ),
             )
 
         return AscendStep5DSAMetadata(
@@ -625,6 +681,11 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
             )
         return summary_md
 
+    def _indexer_summary_values(self) -> torch.Tensor:
+        mean = self.summary_cache.mean
+        values = mean if mean.dtype == torch.int8 else mean.view(torch.float8_e4m3fn)
+        return values.unsqueeze(2)
+
     def _update_summary_state(
         self,
         md: AscendStep5DSAMetadata,
@@ -675,6 +736,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
                 mean,
                 ring.rows,
                 ring.capacity,
+                mean_scale=getattr(summary, "scale", None),
             )
         elif md.num_decodes > 0 and md.decode is not None:
             d = md.decode
@@ -689,6 +751,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
                 mean,
                 ring.rows,
                 ring.capacity,
+                mean_scale=getattr(summary, "scale", None),
             )
 
         p = md.prefill
@@ -713,6 +776,7 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
                 mean,
                 ring.rows,
                 ring.capacity,
+                mean_scale=getattr(summary, "scale", None),
             )
 
     def _forward_decode(
@@ -747,13 +811,14 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         ids = indexer_score_topk(
             index_q[:n],
             weights[:n],
-            self.summary_cache.mean.view(torch.float8_e4m3fn).unsqueeze(2),
+            self._indexer_summary_values(),
             summary_md.block_table[:n],
             cu_seq_lens,
             actual_kv_lengths,
-            max_region_len=self._max_regions,
+            max_region_len=d.indexer_max_region_len if d.indexer_max_region_len is not None else self._max_regions,
             topk=self.topk_regions,
             region_size=self.region_size,
+            summary_scale=getattr(self.summary_cache, "scale", None),
         )
         out = gbsa_sparse_attention(
             query,
@@ -812,13 +877,16 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         ids = indexer_score_topk(
             index_q[:total_tokens],
             weights[:total_tokens],
-            self.summary_cache.mean.view(torch.float8_e4m3fn).unsqueeze(2),
+            self._indexer_summary_values(),
             summary_md.block_table[:num_decodes],
             cu_seq_lens,
             actual_kv_lengths,
-            max_region_len=self._max_regions,
+            max_region_len=(
+                decode_md.indexer_max_region_len if decode_md.indexer_max_region_len is not None else self._max_regions
+            ),
             topk=self.topk_regions,
             region_size=self.region_size,
+            summary_scale=getattr(self.summary_cache, "scale", None),
         )
         out = gbsa_sparse_attention(
             query,
@@ -879,13 +947,14 @@ class AscendStep5DSAImpl(AttentionImplBase[AscendStep5DSAMetadata]):
         ids = indexer_score_topk(
             index_q[:num_query_tokens],
             weights[:num_query_tokens],
-            self.summary_cache.mean.view(torch.float8_e4m3fn).unsqueeze(2),
+            self._indexer_summary_values(),
             summary_md.block_table[md.num_decodes : md.num_decodes + num_reqs],
             cu_seq_lens,
             actual_kv_lengths,
             max_region_len=width,
             topk=self.topk_regions,
             region_size=self.region_size,
+            summary_scale=getattr(self.summary_cache, "scale", None),
         )
         out = gbsa_prefill_attention(
             query,

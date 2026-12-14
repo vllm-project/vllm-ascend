@@ -1,0 +1,374 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""A3 Step5 INT8 producers against CPU math and native DynamicQuant.
+
+Norm/RoPE and summary aggregation use independent CPU math. Quantization
+uses CANN DynamicQuant as its exact oracle, as required by the DSV4 ABI:
+CPU FP32 division can differ at half-way boundaries from Ascend lowering.
+Query integers/scales are exact. Uniform-weight summaries are exact;
+nonuniform-weight summaries allow at most one integer code and require 99%
+exact codes, plus the BF16-stage tolerance for scales. Cache guards, scale
+padding, untouched regions, metadata and ring writes are always exact.
+"""
+
+import pytest
+import torch
+import torch_npu
+
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.step5.indexer_qkz_norm_rope import fused_indexer_qkz_norm_rope
+from vllm_ascend.ops.triton.step5.quantization import quantize_step5_indexer_query
+from vllm_ascend.ops.triton.step5.summary_update import (
+    build_prefill_groups,
+    update_decode,
+    update_prefill,
+    update_verify,
+)
+
+pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+
+PROXY = 256
+REGION = 8
+PAGE_TOKENS = 128
+REGIONS_PER_PAGE = PAGE_TOKENS // REGION
+REGION_BYTES = PROXY + 32
+CAPACITY = 16
+
+
+def _quantize_reference(values):
+    if not values.numel():
+        return torch.empty_like(values, dtype=torch.int8, device="cpu"), torch.empty(
+            values.shape[:-1], dtype=torch.float16
+        )
+    vector = values.ndim == 1
+    source = values.unsqueeze(0) if vector else values
+    quantized, scale = torch_npu.npu_dynamic_quant(source.contiguous().npu(), dst_type=torch.int8)
+    quantized, scale = quantized.cpu(), scale.cpu().half()
+    return (quantized[0], scale[0]) if vector else (quantized, scale)
+
+
+@pytest.mark.parametrize("shape", [(0, 4, PROXY), (1, 1, PROXY), (1, 17, PROXY), (129, 4, PROXY)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_query_dynamic_quant(shape, dtype):
+    generator = torch.Generator().manual_seed(27)
+    # Noncontiguous final-dimensional view exercises the wrapper copy.
+    backing = torch.randn((*shape[:-1], 2 * PROXY), generator=generator).to(dtype)
+    query = backing[..., ::2]
+    if query.numel():
+        query.reshape(-1, PROXY)[0].zero_()
+    expected, expected_scale = _quantize_reference(query)
+    actual, actual_scale = quantize_step5_indexer_query(backing.npu()[..., ::2])
+    assert actual.dtype == torch.int8 and actual_scale.dtype == torch.float16
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_scale.cpu(), expected_scale, rtol=0, atol=0)
+
+
+def test_query_rejects_fp32():
+    with pytest.raises(TypeError, match="BF16 or FP16"):
+        quantize_step5_indexer_query(torch.zeros((1, 1, PROXY), dtype=torch.float32))
+
+
+def test_query_rounding_uses_fp32_factor_and_ties_to_even():
+    query = torch.zeros((1, 17, PROXY), dtype=torch.bfloat16)
+    query[0, 0, -1] = 3.8125
+    query[0, 0, :2] = torch.tensor([1.90625, -1.90625])
+    query[0, 1, -1] = 127.0
+    query[0, 1, :8] = torch.tensor([0.5, 1.5, 2.5, 3.5, -0.5, -1.5, -2.5, -3.5])
+    # Regression: scalar and row-vector division lowering differed here on
+    # A3. Native arithmetic may produce +/-63 although exact-real RNE is 64.
+    query[0, 2, 0] = 4.3125
+    query[0, 2, 1:3] = torch.tensor([2.15625, -2.15625])
+    expected, expected_scale = _quantize_reference(query)
+    rounded_scale_division = (
+        torch.round(query[0, 0].float() / expected_scale[0, 0].float()).clamp(-127, 127).to(torch.int8)
+    )
+    assert not torch.equal(expected[0, 0], rounded_scale_division), "Fixture must expose early FP16 scale rounding"
+    # The max=127 row has exact unit scale: FP64 supplies an independent
+    # ties-to-even oracle without CPU/NPU FP32 reciprocal-rounding ambiguity.
+    mathematical = torch.round(query[0, 1].double()).to(torch.int8)
+    torch.testing.assert_close(expected[0, 1], mathematical, rtol=0, atol=0)
+    actual, scales = quantize_step5_indexer_query(query.npu())
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(scales.cpu(), expected_scale, rtol=0, atol=0)
+
+
+def _bf16_norm_rope_reference(q, k, z, qw, kw, kb, cache, positions, heads):
+    tokens = q.shape[0]
+    dtype = q.dtype
+    qf = q.reshape(tokens, heads, PROXY).float()
+    qn = (qf * torch.rsqrt(qf.square().mean(-1, keepdim=True) + 1e-6) * (qw.float() + 1)).to(dtype)
+    kf = k.reshape(tokens, 1, PROXY).float()
+    centered = kf - kf.mean(-1, keepdim=True)
+    kn = (centered * torch.rsqrt(centered.square().mean(-1, keepdim=True) + 1e-6) * kw.float() + kb.float()).to(dtype)
+    angles = cache[positions.long()].float()
+
+    def rope(values):
+        result = values.float()
+        real, imaginary = result[..., :16].clone(), result[..., 16:32].clone()
+        cos, sin = angles[:, None, :16], angles[:, None, 16:32]
+        result[..., :16] = real * cos - imaginary * sin
+        result[..., 16:32] = real * sin + imaginary * cos
+        return result.to(dtype).reshape(tokens, -1)
+
+    return rope(qn), rope(kn), z
+
+
+@pytest.mark.parametrize("heads", [1, 4, 16])
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_indexer_input_precision_output_before_int8(heads, position_dtype, dtype):
+    generator = torch.Generator().manual_seed(31)
+    tokens = 17
+    packed = torch.randn((tokens, (heads + 2) * PROXY + 16), generator=generator).to(dtype)
+    qw = (torch.randn(PROXY, generator=generator) * 0.1).to(dtype)
+    kw = (torch.randn(PROXY, generator=generator) * 0.1 + 1).to(dtype)
+    kb = (torch.randn(PROXY, generator=generator) * 0.1).to(dtype)
+    inv_freq = 1 / (1e7 ** (torch.arange(0, 32, 2).float() / 32))
+    angles = torch.arange(64).float()[:, None] * inv_freq[None, :]
+    cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(dtype)
+    positions = torch.arange(7, 7 + tokens, dtype=position_dtype)
+
+    def split(value):
+        return (
+            value[:, : heads * PROXY],
+            value[:, heads * PROXY : (heads + 1) * PROXY],
+            value[:, (heads + 1) * PROXY : (heads + 2) * PROXY],
+        )
+
+    expected = _bf16_norm_rope_reference(*split(packed), qw, kw, kb, cache, positions, heads)
+    positions_npu = positions.npu()
+    actual = fused_indexer_qkz_norm_rope(
+        *split(packed.npu()),
+        qw.npu(),
+        kw.npu(),
+        cache.npu(),
+        positions_npu,
+        kb.npu(),
+        head_dim=PROXY,
+        num_q_heads=heads,
+        num_k_heads=1,
+        rotary_dim=32,
+        q_output_dtype=dtype,
+    )
+    for value, reference in zip(actual[:2], expected[:2]):
+        assert value.dtype == dtype
+        difference = (value.cpu().float() - reference.float()).abs()
+        tolerance = 2**-6 if dtype == torch.bfloat16 else 2**-9
+        maximum = 1.0 if dtype == torch.bfloat16 else 0.1
+        assert (difference <= tolerance + tolerance * reference.float().abs()).float().mean() >= 0.99
+        assert difference.max() <= maximum
+    torch.testing.assert_close(actual[2].cpu(), expected[2], rtol=0, atol=0)
+    torch.testing.assert_close(positions_npu.cpu(), positions, rtol=0, atol=0)
+
+
+def _summary_fixture(operation, weighted):
+    generator = torch.Generator().manual_seed(47)
+    starts = [7, 127, 6, 7, 7] if operation == "decode" else [6, 126, 7, 6, 6]
+    length = {"decode": 1, "verify": 3, "prefill": 17}[operation]
+    batch = len(starts)
+    blocks_per_request = 3
+    positions = torch.tensor(
+        [position for start in starts for position in range(start, start + length)], dtype=torch.int64
+    )
+    slots = torch.tensor(
+        [
+            request * blocks_per_request * PAGE_TOKENS + position
+            for request, start in enumerate(starts)
+            for position in range(start, start + length)
+        ],
+        dtype=torch.int64,
+    )
+    bases = torch.tensor([request * CAPACITY for request in range(batch) for _ in range(length)], dtype=torch.int64)
+    slots[3 * length : 4 * length] = -1
+    bases[4 * length :] = -1
+    query_start = torch.arange(batch + 1, dtype=torch.int32) * length
+    seq_lens = torch.tensor([start + length for start in starts], dtype=torch.int32)
+    key = (torch.randint(-100, 101, (batch * length, 1, PROXY), generator=generator).float() / 16).bfloat16()
+    z = (torch.randn(key.shape, generator=generator) * 0.5).bfloat16() if weighted else torch.zeros_like(key)
+    ring = (torch.randint(-100, 101, (batch * CAPACITY, 2 * PROXY), generator=generator).float() / 16).bfloat16()
+    ring[:, PROXY:] = (torch.randn((batch * CAPACITY, PROXY), generator=generator) * 0.5).bfloat16() if weighted else 0
+    backing = torch.full((batch * blocks_per_request, REGIONS_PER_PAGE + 2, REGION_BYTES), 0xA5, dtype=torch.uint8)
+    metadata = torch.full((batch * length, 10), -1, dtype=torch.int64)
+    metadata[:, 1] = REGION
+    for request, start in enumerate(starts):
+        for local_row in range(length):
+            row = request * length + local_row
+            position = start + local_row
+            if local_row and position % REGION:
+                continue
+            for offset in range(REGION):
+                member = row + offset - position % REGION
+                if offset >= position % REGION and member < (request + 1) * length and slots[member] >= 0:
+                    metadata[row, 2 + offset] = member
+                    metadata[row, 1] = min(int(metadata[row, 1]), offset)
+                    metadata[row, 0] = max(int(metadata[row, 0]), int(slots[member]) // REGION)
+    ring_slots = torch.tensor(
+        [
+            request * CAPACITY + position % CAPACITY if request < 3 and position >= start + length - CAPACITY else -1
+            for request, start in enumerate(starts)
+            for position in range(start, start + length)
+        ],
+        dtype=torch.int64,
+    )
+    # Inactive requests also have invalid summary slots, matching production's
+    # paired summary/ring mapping contract. Decode/verify separately exercise
+    # a negative ring base with a nonnegative summary slot.
+    if operation == "prefill":
+        slots[4 * length :] = -1
+        metadata[4 * length :, 0] = -1
+        metadata[4 * length :, 1] = REGION
+        metadata[4 * length :, 2:] = -1
+    return dict(
+        starts=starts,
+        length=length,
+        key=key,
+        z=z,
+        ring=ring,
+        backing=backing,
+        positions=positions,
+        slots=slots,
+        bases=bases,
+        query_start=query_start,
+        seq_lens=seq_lens,
+        metadata=metadata,
+        ring_slots=ring_slots,
+    )
+
+
+def _summary_reference(fixture, operation):
+    reference = fixture["backing"].clone()
+    ring = fixture["ring"].clone()
+    touched = []
+    key, z = fixture["key"][:, 0], fixture["z"][:, 0]
+
+    def close(slot, keys, zs):
+        zs = torch.stack(zs).float()
+        keys = torch.stack(keys).float()
+        weight = torch.exp(zs - zs.max())
+        summary = ((weight * keys).sum(0) / weight.sum(0).clamp_min(1e-20)).bfloat16()
+        quantized, scale = _quantize_reference(summary)
+        page, region = slot // PAGE_TOKENS, slot % PAGE_TOKENS // REGION
+        reference[page, region, :PROXY] = quantized.view(torch.uint8)
+        reference[page, region, PROXY:] = 0
+        reference[page, region, PROXY : PROXY + 2] = scale.reshape(1).view(torch.uint8)
+        touched.append((page, region))
+
+    for request, start in enumerate(fixture["starts"]):
+        for local_row in range(fixture["length"]):
+            row = request * fixture["length"] + local_row
+            slot, base, position = (int(fixture[name][row]) for name in ("slots", "bases", "positions"))
+            if slot < 0 or base < 0:
+                continue
+            if operation == "verify":
+                ring[base + position % CAPACITY, :PROXY] = key[row]
+                ring[base + position % CAPACITY, PROXY:] = z[row]
+            if position % REGION == REGION - 1:
+                keys, zs = [], []
+                for history in range(position - REGION + 1, position + 1):
+                    if operation == "prefill" and history >= start:
+                        source = request * fixture["length"] + history - start
+                        keys.append(key[source])
+                        zs.append(z[source])
+                    elif operation == "decode" and history == position:
+                        keys.append(key[row])
+                        zs.append(z[row])
+                    else:
+                        keys.append(ring[base + history % CAPACITY, :PROXY])
+                        zs.append(ring[base + history % CAPACITY, PROXY:])
+                close(slot, keys, zs)
+            elif operation == "decode":
+                ring[base + position % CAPACITY, :PROXY] = key[row]
+                ring[base + position % CAPACITY, PROXY:] = z[row]
+    if operation == "prefill":
+        for row, slot in enumerate(fixture["ring_slots"].tolist()):
+            if slot >= 0:
+                ring[slot, :PROXY] = key[row]
+                ring[slot, PROXY:] = z[row]
+    return reference, ring, touched
+
+
+@pytest.mark.parametrize("operation", ["decode", "verify", "prefill"])
+@pytest.mark.parametrize("scenario", ["zero", "uniform_exact", "native_halfway", "weighted"])
+def test_int8_summary_and_padded_scales(operation, scenario):
+    weighted = scenario == "weighted"
+    fixture = _summary_fixture(operation, weighted)
+    if scenario == "zero":
+        fixture["key"].zero_()
+        fixture["ring"][:, :PROXY].zero_()
+    elif scenario == "native_halfway":
+        # Constant eight-row means isolate quantization from exp/reduction:
+        # the same row must get the same codes from query and all summaries.
+        row = torch.zeros(PROXY, dtype=torch.bfloat16)
+        row[0] = 4.3125
+        row[1:3] = torch.tensor([2.15625, -2.15625])
+        fixture["key"].copy_(row.view(1, 1, PROXY))
+        fixture["ring"][:, :PROXY].copy_(row)
+    expected, expected_ring, touched = _summary_reference(fixture, operation)
+    assert touched, "Each scenario must actually close a region"
+    device = {name: value.npu() for name, value in fixture.items() if isinstance(value, torch.Tensor)}
+    mean = device["backing"][:, :REGIONS_PER_PAGE, :PROXY].view(torch.int8)
+    mean_scale = device["backing"][:, :REGIONS_PER_PAGE, PROXY:].view(torch.float16)[..., :1]
+    key, z = device["key"], device["z"]
+    if operation == "decode":
+        update_decode(
+            key[:, 0],
+            z[:, 0],
+            device["slots"],
+            device["positions"],
+            device["bases"],
+            mean,
+            device["ring"],
+            CAPACITY,
+            mean_scale=mean_scale,
+        )
+    elif operation == "verify":
+        update_verify(
+            key,
+            z,
+            device["slots"],
+            device["query_start"],
+            device["seq_lens"],
+            device["bases"],
+            mean,
+            device["ring"],
+            CAPACITY,
+            mean_scale=mean_scale,
+        )
+    else:
+        owners = torch.arange(len(fixture["starts"]), dtype=torch.int32, device="npu").repeat_interleave(
+            fixture["length"]
+        )
+        metadata = build_prefill_groups(device["slots"], device["positions"], owners, device["query_start"])
+        torch.testing.assert_close(metadata.cpu(), fixture["metadata"], rtol=0, atol=0)
+        update_prefill(
+            key,
+            z,
+            metadata,
+            device["positions"],
+            device["bases"],
+            device["ring_slots"],
+            mean,
+            device["ring"],
+            CAPACITY,
+            mean_scale=mean_scale,
+        )
+    actual = device["backing"].cpu()
+    if not weighted:
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    else:
+        guards = torch.ones_like(expected, dtype=torch.bool)
+        for page, region in touched:
+            a = actual[page, region, :PROXY].view(torch.int8).short()
+            b = expected[page, region, :PROXY].view(torch.int8).short()
+            assert ((a - b).abs() <= 1).all()
+            assert (a == b).float().mean() >= 0.99
+            torch.testing.assert_close(
+                actual[page, region, PROXY : PROXY + 2].view(torch.float16).float(),
+                expected[page, region, PROXY : PROXY + 2].view(torch.float16).float(),
+                rtol=2**-6,
+                atol=2**-24,
+            )
+            guards[page, region, : PROXY + 2] = False
+        torch.testing.assert_close(actual[guards], expected[guards], rtol=0, atol=0)
+    torch.testing.assert_close(device["ring"].cpu(), expected_ring, rtol=0, atol=0)
