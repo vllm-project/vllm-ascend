@@ -35,6 +35,8 @@ docker info --format 'default={{.DefaultRuntime}}'
 
 The output must be `default=ascend`. If it prints `runc`, install or repair the runtime as described in [Use Ascend Docker Runtime](installation.md#installation-ascend-docker-runtime); a container started without it has no NPU inside. If the host cannot install it, use the device and driver flags in [Manual device mapping without Ascend Docker Runtime](installation.md#installation-container-without-runtime).
 
+If the container exits during startup with a GLIBC version error, the host GLIBC is newer than the one in the image. See [Why does the container fail to start with a GLIBC version error?](../faqs.md#faq-glibc-version-error) for the two workarounds.
+
 {% include "getting_started/quick_start/ascend_image/atlas-a2.inc.md" %}
 
 {% filter indent(4, true) %}{% include "getting_started/quick_start/ascend_image/verify_container.inc.md" %}{% endfilter %}

@@ -1004,10 +1004,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta=beta_spec.squeeze(0),
                         scale=key_spec.shape[-1] ** -0.5,
                         actual_seq_lengths=actual_seq_lengths,
-                        ssm_state_indices=_flatten_recurrent_state_indices(
-                            spec_state_indices_tensor,
-                            query_spec.shape[1],
-                            spec_causal_conv1d_meta.query_start_loc,
+                        ssm_state_indices=(
+                            spec_state_indices_tensor
+                            if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
+                            else _flatten_recurrent_state_indices(
+                                spec_state_indices_tensor,
+                                query_spec.shape[1],
+                                spec_causal_conv1d_meta.query_start_loc,
+                            )
                         ),
                         num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
                         **recurrent_fusion_kwargs,

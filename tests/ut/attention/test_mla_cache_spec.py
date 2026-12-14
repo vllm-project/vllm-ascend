@@ -9,7 +9,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVQuantMode, SparseCacheRole
+from vllm.v1.kv_cache_interface import KVQuantMode, MLAAttentionSpec, SparseCacheRole
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -230,3 +230,62 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
     assert actual.head_size == source.head_size + 1
     expected_alignment = alignment if alignment is not None else MultipleOf(128)
     assert actual.block_stride_alignment == expected_alignment
+
+
+@pytest.mark.parametrize("use_c8", [False, True])
+@pytest.mark.parametrize("is_leader", [False, True])
+def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c8, is_leader):
+    from vllm.v1.worker.utils import customize_attention_spec
+
+    from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+
+    source = MLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16,
+        cache_role=SparseCacheRole.SPARSE,
+    )
+    _mock_parent_cache_spec(monkeypatch, source)
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.enable_sparse_sfa_c8 = use_c8
+    impl.c8_cache_dtype = torch.int8
+    layer = _make_owner(impl, AscendSFABackend)
+    layer.hisparse_cache = SimpleNamespace(runtime=SimpleNamespace(is_group_leader=is_leader))
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v3")),
+    )
+
+    owner_spec = layer.get_kv_cache_spec(config)
+    assert type(owner_spec) is MLAAttentionSpec
+    assert owner_spec.is_index_group_leader is is_leader
+    assert owner_spec.block_stride_alignment is None
+    assert owner_spec.head_size == (C8_ROW_BYTES if use_c8 else 576)
+    assert owner_spec.dtype == (torch.int8 if use_c8 else torch.bfloat16)
+
+    if vllm_version_is("0.34.0"):
+        customized = customize_attention_spec(AscendSFABackend, owner_spec)
+    else:
+        customized = customize_attention_spec(AscendSFABackend, owner_spec, "layer_0")
+    assert type(customized) is MLAAttentionSpec
+    assert customized.block_stride_alignment == (MultipleOf(PA_BLOCK_ALIGNMENT) if use_c8 else 1)
+
+    if use_c8:
+        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs, customize_hisparse_source_spec
+
+        unaligned = customize_hisparse_source_spec(replace(owner_spec, block_size=8))
+        assert unaligned.block_stride_alignment == 1
+        realigned = align_hisparse_indexer_specs(
+            {"main": replace(unaligned, block_size=128)},
+            packed_row_bytes=C8_ROW_BYTES,
+        )["main"]
+        assert realigned.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
+
+    # Non-HiSparse MLA layers (hisparse_cache=None) keep AscendMLAAttentionSpec even when hisparse_config is set.
+    dense_impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    dense_impl.fa_quant_layer = False
+    dense_layer = _make_owner(dense_impl, AscendMLABackend)
+    dense_layer.hisparse_cache = None
+    assert isinstance(dense_layer.get_kv_cache_spec(config), AscendMLAAttentionSpec)

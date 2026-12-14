@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-import logging
 import queue
 import threading
 import time
@@ -19,14 +18,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
-    ChunkedTokenDatabase,
-    ReqMeta,
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database import (
+    ChunkedTokenDatabase,
+)
 
 _TRANSFER_SHUTDOWN_POLL_S = 0.1
+_MEMCACHE_GET_DATA_FOR_LAYER_WISE = 1
 
 
 def get_bulk_by_memory_location(
@@ -188,23 +190,53 @@ class KVTransferThread(threading.Thread):
         if self._fatal_error is not None:
             raise RuntimeError(f"{self.name} failed during asynchronous transfer") from self._fatal_error
 
+    def drain(self) -> None:
+        """Wait for copies before callers publish or release source buffers.
+
+        A failed worker may leave unstarted tasks queued. Join it first so no
+        native copy can still read the source, then discard those tasks. The
+        caller retains ownership of task resources and receives the failure.
+        """
+        pending = self.request_queue
+        with pending.all_tasks_done:
+            while pending.unfinished_tasks and self._fatal_error is None:
+                if not self.is_alive():
+                    raise RuntimeError(f"{self.name} stopped with pending transfers")
+                pending.all_tasks_done.wait(timeout=0.1)
+        if self._fatal_error is not None:
+            self.join()
+            while True:
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    break
+                pending.task_done()
+        self.raise_if_failed()
+
     def set_finished_request(self, req_id):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    def _batch_copy(self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int) -> int:
+    def _batch_copy(
+        self,
+        gvas: np.ndarray,
+        addrs: np.ndarray,
+        sizes: np.ndarray,
+        direction: int,
+        *,
+        uses_scheduler_lease: bool = False,
+    ) -> int:
         if len(gvas) == 0:
             return 0
 
-        # direction: 0/SMEMB_COPY_L2G = save (write), 1/SMEMB_COPY_G2L = load (read)
-        dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
-        gva_list, size_list = gvas.tolist(), sizes.tolist()
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
-            logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
-        res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
+        batch_copy = self.m_store.store.batch_copy
+        if uses_scheduler_lease and direction == 1:
+            res = batch_copy(gvas, addrs, sizes, direction, _MEMCACHE_GET_DATA_FOR_LAYER_WISE)
+        else:
+            res = batch_copy(gvas, addrs, sizes, direction)
         if res != 0:
+            dir_name = "save(L2G)" if direction == 0 else "load(G2L)" if direction == 1 else f"dir{direction}"
             logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
         return res
 
@@ -422,6 +454,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         worker: Any = None,
         sharded_mamba_group_ids: set[int] | None = None,
         host_memory_group_ids: frozenset[int] = frozenset(),
+        num_hash_lookahead_tokens: int = 0,
     ):
         super().__init__(
             m_store,
@@ -444,6 +477,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         self.group_uses_align_state = group_uses_align_state or []
         self.sharded_mamba_group_ids = sharded_mamba_group_ids or set()
         self.enable_kv_event = enable_kv_event
+        self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         self.completed_events_lock = threading.Lock()
         self.completed_events: dict[int, int] = {}
         self.worker = worker
@@ -590,9 +624,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             retry = self._retry_token_ids.get(req_meta.req_id)
             if retry is not None:
                 retry_start, retry_ids = retry
-                if retry_start + len(retry_ids) == token_ids_start:
+                retry_end = retry_start + len(retry_ids)
+                if max(retry_start, retry_end - self.num_hash_lookahead_tokens) <= token_ids_start <= retry_end:
+                    token_ids = retry_ids[: token_ids_start - retry_start] + token_ids
                     token_ids_start = retry_start
-                    token_ids = retry_ids + token_ids
         token_ids_end = token_ids_start + len(token_ids)
         if start < token_ids_start or end > token_ids_end:
             return []
@@ -609,9 +644,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             retry = self._retry_token_ids.get(req_meta.req_id)
             if retry is not None:
                 retry_start, retry_ids = retry
-                if retry_start + len(retry_ids) == token_ids_start:
+                retry_end = retry_start + len(retry_ids)
+                if max(retry_start, retry_end - self.num_hash_lookahead_tokens) <= token_ids_start <= retry_end:
+                    token_ids = retry_ids[: token_ids_start - retry_start] + token_ids
                     token_ids_start = retry_start
-                    token_ids = retry_ids + token_ids
             self._retry_token_ids[req_meta.req_id] = (token_ids_start, token_ids)
 
     def _clear_retry_token_ids(self, req_meta: ReqMeta) -> None:
@@ -793,15 +829,19 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         for block_idx in sorted(stored_blocks):
             start = block_idx * group_block_size
             end = start + group_block_size
+            tokens = self.get_event_token_ids(req_meta, start, end + self.num_hash_lookahead_tokens)
+            if self.num_hash_lookahead_tokens and not tokens:
+                continue
             stored_event = BlockStored(
                 block_hashes=[all_hashes[block_idx]],
                 parent_block_hash=all_hashes[block_idx - 1] if block_idx > 0 else None,
-                token_ids=self.get_event_token_ids(req_meta, start, end),
+                token_ids=tokens[:group_block_size] if tokens is not None else None,
                 block_size=group_block_size,
                 lora_id=None,
                 medium="cpu",
                 lora_name=None,
                 group_idx=group_id,
+                lookahead_token_ids=[tokens[group_block_size:]] if self.num_hash_lookahead_tokens and tokens else None,
             )
             stored_events.append(stored_event)
             logger.debug("Built kv cache event '%s'", stored_event)

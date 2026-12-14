@@ -60,6 +60,18 @@ def test_all_empty_components_are_noop(zeroer_factory, container):
     zeroer.warmup(4)
 
 
+def test_mixed_cache_zeroing_skips_only_mxfp8_static_v_scales(zeroer_factory):
+    cls, parent = zeroer_factory
+    context = {
+        name: SimpleNamespace(kv_cache_dtype=dtype, kv_cache=tuple(torch.ones(4) for _ in range(4)))
+        for name, dtype in (("target", "mxfp8"), ("other", "auto"))
+    }
+    cls(torch.device("cpu"), [_group(list(context))], [1], context, 4, cache_dtype="mxfp8")
+    components = [call.kwargs["static_forward_context"] for call in parent.call_args_list]
+    assert [set(component) for component in components] == [{"target", "other"}] * 3 + [{"other"}]
+    assert components[3]["other"].kv_cache is context["other"].kv_cache[3]
+
+
 def test_nonempty_components_and_exclusions_are_preserved(zeroer_factory):
     cls, parent = zeroer_factory
     key, value = torch.ones(4, 1, 1, 8), torch.ones(4, 1, 1, 4)

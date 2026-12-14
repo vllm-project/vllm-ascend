@@ -37,6 +37,11 @@ on:
         required: false
         default: ''
         description: 'The vllm-ascend ref to test.'
+      repository:
+        type: string
+        required: false
+        default: ''
+        description: 'The vllm-ascend repository to test (e.g. a fork); empty uses the current repository.'
       base_ref:
         type: string
         required: false
@@ -90,7 +95,12 @@ defaults:
 
 permissions:
   contents: read
-  pull-requests: write
+  # paths-filter reads the PR changed-file list through the API, which needs
+  # pull-requests: read. Write is deliberately not requested: nothing here
+  # calls the API with the GITHUB_TOKEN (the daily-issue dispatch passes
+  # PAT_TOKEN), and a caller whose permissions block omits pull-requests
+  # would fail workflow validation if this asked for write.
+  pull-requests: read
 
 jobs:
   selected-tests:
@@ -145,12 +155,28 @@ jobs:
       - name: Install vllm-project/vllm from source
         working-directory: ./vllm-empty
         run: |
+          # The container-level UV_EXTRA_INDEX_URL also carries the PyTorch index
+          # (https://download.pytorch.org/whl/cpu/), and uv looks every package up
+          # there, one HTTPS request per package; most of them are not on that index
+          # and end in a 403. That path drops packets for this pool, so the install
+          # stalls or fails (e.g.
+          # https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+          # The mirror is the same PEP 503 index (same packages, same wheel sha256),
+          # so the lookups stay identical and the wheels stay the same, they just no
+          # longer leave the country. Only the 310P branch takes it; every other pool
+          # keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
-      - name: Checkout vllm-project/vllm-ascend repo
+      - name: Checkout vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          # A caller can point this at a fork branch (e.g. the main2main fix
+          # chain's verification branch); empty falls back to this repository.
+          repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           submodules: recursive
@@ -197,6 +223,9 @@ jobs:
               - 'cmake/**'
               - 'tests/ut/**'
               - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests). Mirrors pr_test.yaml.
+              - '!tools/tests/**'
               - 'CMakeLists.txt'
               - '!**/*.md'
               - '!vllm_ascend/patch/__init__.py'
@@ -283,6 +312,15 @@ jobs:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: the container-level
+          # UV_EXTRA_INDEX_URL carries the PyTorch index, and uv looks every package
+          # up there (226 lookups for requirements-dev.txt, 129 for the editable
+          # install below) even though almost none of them are on it. Pointing that
+          # index at the domestic mirror keeps the same wheels and the same resolved
+          # set, and takes the lookups off the cross-border path.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
           uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
@@ -304,7 +342,7 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: |
           set -euo pipefail
-          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261126"
+          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
 
       - name: Install A5 TileLang
@@ -325,6 +363,33 @@ jobs:
             "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
             "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"
           cat "$RUNNER_TEMP/tilelang-a5/manifest.json"
+
+      - name: Install A5 deep-build wheels and JIT cache
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 10
+        run: |
+          set -eo pipefail
+          if [[ "$(uname -m)" != "aarch64" ]]; then
+            echo "Skipping deep-build on $(uname -m)"
+            exit 0
+          fi
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
+          python3 -m pip install --no-deps --force-reinstall --only-binary=:all: \
+            "deep-gemm-ascend===0.1.6+gfd5d22d.cann9.3.0.20261203200000" \
+            "deep-ep-ascend===1.1.0+ga161447.cann9.3.0.20261203200000" \
+            "deep-select-ascend===1.0.0+gbfa4507.cann9.3.0.20261203200000" \
+            "flash-mla-ascend===0.1.0+gbfba1fd.cann9.3.0.20261203200000" \
+            "tile-kernels===2.2.0+g370fc7f.cann9.3.0.20261203200000" \
+            "deep-jit-cache-a5===26.12.0+cann9.3.0.20261203200000.tl0115"
+          cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+            "import deep_gemm, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
+          {
+            echo "DG_JIT_CACHE_DIR=$RUNNER_TEMP/deep_gemm_jit:${cache_dir}/dg_jit"
+            echo "EP_JIT_CACHE_DIR=$RUNNER_TEMP/deep_ep_jit:${cache_dir}/ep_jit"
+            echo "TILELANG_CACHE_DIR=${cache_dir}/tilelang"
+          } >> "$GITHUB_ENV"
 
       - name: Build MemFabric AccOffload for sparse KV lifecycle test
         if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
@@ -380,7 +445,7 @@ jobs:
         run: |
           set -euo pipefail
           uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests

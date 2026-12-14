@@ -2678,8 +2678,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         else:
             q_quant, q_pertoken_scale = self.cv_wq_a.quantize(hidden_states)
             e_q_quant_done = main_stream.record_event()
+            # Fork from the capturing stream so torch-npu tracks auxiliary
+            # allocations in the graph pool on replay.
+            aux_stream.wait_event(e_q_quant_done)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_q_quant_done)
                 kv_quant, kv_pertoken_scale = self.cv_wkv.quantize(hidden_states)
                 e_kv_quant_done = torch.npu.current_stream().record_event()
 
@@ -2690,8 +2692,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if e_kv_quant_done is not None:
             main_stream.wait_event(e_kv_quant_done)
 
+        aux_stream.wait_event(e_part2_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(e_part2_start)
             kv = self.cv_wkv.matmul(kv_quant, kv_pertoken_scale)
             e_kv_matmul_done = torch.npu.current_stream().record_event()
 
@@ -2720,8 +2722,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         # unaffected as it overlaps with q_b_matmul.
         main_stream.wait_event(e_kv_matmul_done)
 
+        aux_stream.wait_event(e_part3_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(e_part3_start)
             kv = self.kv_norm(kv)
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
@@ -2755,8 +2757,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         tail_overlap_output: CompressorOverlapOutput | None = None
         if tail_overlap_fn is not None:
             e_tail_start = main_stream.record_event()
+            aux_stream.wait_event(e_tail_start)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_tail_start)
                 overlap_result = tail_overlap_fn()
                 e_tail_overlap_done = torch.npu.current_stream().record_event()
             tail_overlap_output = overlap_result, e_tail_overlap_done

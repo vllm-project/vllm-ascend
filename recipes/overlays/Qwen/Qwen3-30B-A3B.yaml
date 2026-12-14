@@ -2,6 +2,7 @@
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 variants:
   ascend_w8a8:
+    hub: modelscope
     model_id: Eco-Tech/Qwen3-30B-A3B-w8a8
     precision: int8
     label: W8A8 (ASCEND A3)
@@ -14,8 +15,6 @@ variants:
       - '--trust-remote-code'
       - '--quantization'
       - ascend
-    extra_env:
-      VLLM_USE_MODELSCOPE: 'True'
     hardware_overrides:
       ascend_910c:
         docker_image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:v0.23.0-a3

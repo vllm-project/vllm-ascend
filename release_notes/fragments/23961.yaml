@@ -1,0 +1,24 @@
+pr: 23961
+entries:
+  - category: dependency
+    text: >-
+      Updated PyTorch from 2.10.0 to 2.13.0 and TorchNPU from 2.10.0.post7 to
+      2.13.0.post1, with TorchVision 0.28.0 and TorchAudio 2.11.0. Reinstall the
+      pinned runtime and build dependencies before rebuilding the Ascend extension.
+  - category: dependency
+    text: >-
+      Updated MemFabric Hybrid and MemCache Hybrid to 1.5.0.dev20261203.
+      Reinstall both packages when upgrading the PyTorch dependency stack.
+  - category: dependency
+    text: >-
+      Updated XLite from 0.2.0rc7 to 0.2.0rc7.dev213 for PyTorch 2.13
+      environments. Reinstall XLite before using XliteGraph.
+  - category: bugfix
+    text: >-
+      Fixed startup failures with "TypeError: 'NoneType' object is not callable"
+      when reusing AOT compilation caches on Ascend with newer PyTorch releases.
+      Ascend now disables the unsupported VLLM_USE_MEGA_AOT_ARTIFACT option even
+      when explicitly set to 1, while retaining ordinary AOT caching and ACL
+      Graph execution. No configuration change is required, but the first
+      startup after upgrading may recompile instead of reusing an existing
+      Mega AOT cache.

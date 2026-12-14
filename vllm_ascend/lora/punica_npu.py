@@ -55,16 +55,19 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.sgmv_expand = sgmv_expand
         self.sgmv_expand_slice = sgmv_expand_slice
         self.sgmv_shrink = sgmv_shrink
-        self._single_lora_slot = (
-            ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3}
-            and self.lora_config is not None
+        single_lora_slot = (
+            self.lora_config is not None
             and self.lora_config.max_loras == 1
             and not self.lora_config.fully_sharded_loras
         )
+        # The Triton / packed-matmul fast paths stay A2/A3-only. The mask is
+        # device-agnostic and also backs the matmul fallback for shapes the
+        # direct LoRA kernels reject on other SoCs (e.g. 310P with TP).
+        self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
         self._single_lora_mask = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
         _LORA_WRAPPERS[self._wrapper_id] = self
-        if self._single_lora_slot:
+        if single_lora_slot:
             assert self.lora_config is not None
             lora_dtype = self.lora_config.lora_dtype
             if not isinstance(lora_dtype, torch.dtype):
@@ -460,19 +463,41 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if len(lora_b_stacked) == 1:
             a_mat = lora_a_stacked[0][0, 0]
             b_mat = lora_b_stacked[0][0, 0, : output_slices[0]].transpose(0, 1)
-        else:
-            assert packed_lora_a is not None and packed_lora_b is not None
-            a_mat = packed_lora_a[0, 0]
-            b_mat = packed_lora_b[0, 0]
+            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.matmul(shrink, b_mat)
+            if add_inputs:
+                y.add_(delta)
+            else:
+                y.copy_(delta)
+            return
 
-        shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
-        if scale != 1.0:
-            shrink.mul_(scale)
-        delta = torch.matmul(shrink, b_mat)
-        if add_inputs:
-            y.add_(delta)
-        else:
-            y.copy_(delta)
+        if packed_lora_a is not None and packed_lora_b is not None:
+            shrink = torch.matmul(x, packed_lora_a[0, 0].transpose(0, 1)).mul_(adapter_mask)
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.matmul(shrink, packed_lora_b[0, 0])
+            if add_inputs:
+                y.add_(delta)
+            else:
+                y.copy_(delta)
+            return
+
+        offset = 0
+        for slice_idx, out_size in enumerate(output_slices):
+            a_mat = lora_a_stacked[slice_idx][0, 0]
+            b_mat = lora_b_stacked[slice_idx][0, 0, :out_size].transpose(0, 1)
+            shrink = torch.matmul(x, a_mat.transpose(0, 1)).mul_(adapter_mask)
+            if scale != 1.0:
+                shrink.mul_(scale)
+            delta = torch.matmul(shrink, b_mat)
+            y_slice = y[:, offset : offset + out_size]
+            if add_inputs:
+                y_slice.add_(delta)
+            else:
+                y_slice.copy_(delta)
+            offset += out_size
 
     def add_lora_fused_moe(
         self,

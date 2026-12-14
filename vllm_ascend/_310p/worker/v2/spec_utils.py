@@ -551,51 +551,46 @@ def prepare_decode_inputs_cpu(
     max_num_reqs: int,
     advance_draft_positions: bool = True,
 ) -> None:
-    """Prepare draft decode inputs with small host syncs (K>1 path).
-
-    Signature matches upstream ``prepare_decode_inputs`` (incl.
-    ``sample_src_positions``) so patched call sites stay compatible.
-    """
+    """Prepare draft decode inputs 100% on-device (zero D2H syncs on K>1 path)."""
     del max_num_reqs
     num_reqs = draft_tokens.shape[0]
     device = input_buffers.input_ids.device
-    draft_np = draft_tokens[:num_reqs].detach().cpu().numpy()
-    target_seq_np = target_seq_lens[:num_reqs].detach().cpu().numpy()
-    rejected_np = num_rejected[:num_reqs].detach().cpu().numpy()
-
-    input_ids_host = draft_np.astype(np.int64, copy=False)
-    seq_host = np.zeros(input_buffers.seq_lens.shape[0], dtype=np.int64)
-    qsl_host = np.arange(num_reqs + 1, dtype=np.int64)
-    if qsl_host.shape[0] < input_buffers.query_start_loc.shape[0]:
-        qsl_full = np.zeros(input_buffers.query_start_loc.shape[0], dtype=np.int64)
-        qsl_full[: qsl_host.shape[0]] = qsl_host
-        qsl_full[qsl_host.shape[0] :] = num_reqs
-        qsl_host = qsl_full
-
-    for req_idx in range(num_reqs):
-        seq_len = int(target_seq_np[req_idx]) - int(rejected_np[req_idx])
+    full_offsets = cached_offsets(
+        device,
+        max(
+            input_buffers.input_ids.numel(),
+            input_buffers.query_start_loc.numel(),
+            input_buffers.seq_lens.numel(),
+            num_reqs + 1,
+        ),
+    )
+    if num_reqs > 0:
+        copy_prefix_310p(
+            input_buffers.input_ids,
+            draft_tokens[:num_reqs].to(input_buffers.input_ids.dtype),
+            full_offsets,
+        )
+        sample_src_positions[:num_reqs].add_(1)
         if advance_draft_positions:
-            seq_len = min(seq_len + 1, max_model_len)
-        seq_host[req_idx] = seq_len
-
-    input_buffers.input_ids[:num_reqs].copy_(
-        torch.from_numpy(input_ids_host).to(device=device, dtype=input_buffers.input_ids.dtype, non_blocking=True),
-        non_blocking=True,
-    )
-    # Align with Triton: always advance the draft sampling key for decode steps.
-    sample_src_positions[:num_reqs].add_(1)
-    if advance_draft_positions:
-        # positions += 1 on-device for the active rows (avoid full-buffer D2H).
-        pos = input_buffers.positions[:num_reqs]
-        pos.add_(1)
-        pos.clamp_max_(max_model_len - 1)
-    input_buffers.query_start_loc.copy_(
-        torch.from_numpy(qsl_host).to(device=device, dtype=input_buffers.query_start_loc.dtype, non_blocking=True),
-        non_blocking=True,
-    )
-    input_buffers.seq_lens.copy_(
-        torch.from_numpy(seq_host).to(device=device, dtype=input_buffers.seq_lens.dtype, non_blocking=True),
-        non_blocking=True,
+            pos = input_buffers.positions[:num_reqs]
+            pos.add_(1)
+            pos.clamp_max_(max_model_len - 1)
+        seq = target_seq_lens[:num_reqs].to(torch.int64) - num_rejected[:num_reqs].to(torch.int64)
+        if advance_draft_positions:
+            seq = (seq + 1).clamp_max(max_model_len)
+        input_buffers.seq_lens.zero_()
+        copy_prefix_310p(
+            input_buffers.seq_lens,
+            seq.to(input_buffers.seq_lens.dtype),
+            full_offsets,
+        )
+    else:
+        input_buffers.seq_lens.zero_()
+    input_buffers.query_start_loc.fill_(num_reqs)
+    copy_prefix_310p(
+        input_buffers.query_start_loc,
+        full_offsets[: num_reqs + 1].to(input_buffers.query_start_loc.dtype),
+        full_offsets,
     )
 
 
@@ -648,6 +643,8 @@ def update_draft_inputs_cpu(
     max_model_len: int,
     num_speculative_steps: int,
     advance_draft_positions: bool = True,
+    *,
+    num_tokens_padded: int | None = None,
 ) -> None:
     """Update draft buffers for the next step using on-device ops where possible.
 
@@ -664,7 +661,11 @@ def update_draft_inputs_cpu(
         return
     # Align with Triton: advance sampling key before preparing next draft inputs.
     sample_src_positions[:num_reqs].add_(1)
-    input_buffers.input_ids[:num_reqs].copy_(tokens)
+    input_ids = input_buffers.input_ids
+    # Unlike copy_, the unaligned index_copy_ path requires matching dtypes.
+    copy_prefix_310p(input_ids, tokens.to(input_ids.dtype), cached_offsets(input_ids.device, input_ids.shape[0]))
+    if num_tokens_padded is not None and num_tokens_padded > num_reqs:
+        input_ids[num_reqs:num_tokens_padded].zero_()
     next_input_hidden_states[:num_reqs].copy_(hidden_states[:num_reqs])
     if advance_draft_positions:
         pos = input_buffers.positions[:num_reqs]

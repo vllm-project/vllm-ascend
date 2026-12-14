@@ -10,7 +10,7 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, get_moe_comm_type_for_layer
 from vllm_ascend.ops.rotary_embedding import rope_forward_oot
 from vllm_ascend.ops.triton.muls_add import muls_add_triton
 
@@ -163,7 +163,7 @@ def _maybe_pad_and_reduce_impl(x: torch.Tensor) -> torch.Tensor:
 def _routed_output_is_reduced(layer_name: str) -> bool:
     runner = get_forward_context().no_compile_layers[layer_name]
     is_sequence_parallel = runner.moe_config.is_sequence_parallel
-    comm = _EXTRA_CTX.moe_comm_type
+    comm = get_moe_comm_type_for_layer(_EXTRA_CTX, layer_name)
     return comm in {
         MoECommType.MC2,
         MoECommType.ALLTOALL,
