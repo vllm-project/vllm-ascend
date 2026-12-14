@@ -162,6 +162,7 @@
 /vllm_ascend/quantization @kunpengW-code @menogrey @Tflowers-0129 @lcfenglinwan @earthmanylf
 
 /vllm_ascend/worker/v2/sample @realliujiaxu @zouzy5137 @zhenwenqi2024
+/vllm_ascend/worker/v2/sample/aclgraph.py @Liuchenbing-2026 @realliujiaxu @zouzy5137 @zhenwenqi2024
 
 # spec decode
 /vllm_ascend/worker/v2/spec_decode @wxsIcey @Tflowers-0129 @HF-001 @drslark @slippersss @lilinsiman @zhenwenqi2024 @yiz-liu @jiajinzhu2
