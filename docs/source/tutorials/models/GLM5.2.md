@@ -862,7 +862,7 @@ change throughput, TTFT, and TPOT; remeasure them for your workload. See
 
 **KV cache configuration:**
 
-- `--kv-cache-dtype turboquant_4bit_nc`: Enables 4-bit TurboQuant quantization for the SFA packed main KV cache, as an alternative to `--kv-cache-dtype int8`. It requires an A2/A3 device, does not support context parallelism (DCP/PCP), cannot be combined with the C8 cache, and in Prefill-Decode disaggregation the Mooncake option `"use_ascend_direct"` must be `false`.
+- `--kv-cache-dtype turboquant_4bit_nc`: Enables 4-bit TurboQuant quantization for the SFA packed main KV cache, as an alternative to `--kv-cache-dtype int8`. It requires an A2/A3 device, does not support context parallelism (DCP/PCP), and cannot be combined with the C8 cache.
 
 **A3-specific fused MC2 notice:**
 This scenario enables `additional_config.enable_fused_mc2=1` (fused `dispatch_ffn_combine`/`mega_moe` operators). Fused MC2 conflicts with `multistream_overlap_shared_expert` — the two optimizations must not be enabled at the same time (the runtime forcibly disables `multistream_overlap_shared_expert` when fused MC2 is on).
@@ -1049,7 +1049,6 @@ layerwise setting and topology.
                 "engine_id": "0",
                 "kv_port": "29100",
                 "kv_connector_extra_config": {
-                            "use_ascend_direct": true,
                             "prefill": {
                                     "dp_size": 1,
                                     "tp_size": 1, "pcp_size": 8,
@@ -1160,7 +1159,6 @@ layerwise setting and topology.
                 "engine_id": "1",
                 "kv_port": "29100",
                 "kv_connector_extra_config": {
-                            "use_ascend_direct": true,
                             "prefill": {
                                     "dp_size": 1,
                                     "tp_size": 1, "pcp_size": 8,
@@ -1263,7 +1261,6 @@ layerwise setting and topology.
                 "engine_id": "3",
                 "kv_port": "29200",
                 "kv_connector_extra_config": {
-                  "use_ascend_direct": true,
                   "prefill": {
                     "dp_size": 1,
                     "pp_size": 2,
@@ -1610,10 +1607,7 @@ layerwise setting and topology.
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
-                    "kv_port": "30000",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30000"
                 }'
             ```
 
@@ -1718,10 +1712,7 @@ layerwise setting and topology.
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
-                    "kv_port": "30000",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30000"
                 }' \
                 --headless
             ```
@@ -1806,10 +1797,7 @@ layerwise setting and topology.
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
-                    "kv_port": "30200",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30200"
                 }'
             ```
 
@@ -1893,10 +1881,7 @@ layerwise setting and topology.
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
-                    "kv_port": "30200",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30200"
                 }'
             ```
 
@@ -2179,7 +2164,6 @@ layerwise setting and topology.
         "engine_id": "0",
         "kv_port": "30000",
         "kv_connector_extra_config": {
-          "use_ascend_direct": true,
           "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 1, "pcp_size": 8, "pp_layer_partition": "20,20,20,18"},
           "decode": {"dp_size": 16, "tp_size": 2}
         }
@@ -2267,7 +2251,6 @@ layerwise setting and topology.
         "engine_id": "1",
         "kv_port": "30100",
         "kv_connector_extra_config": {
-          "use_ascend_direct": true,
           "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 1, "pcp_size": 8, "pp_layer_partition": "20,20,20,18"},
           "decode": {"dp_size": 16, "tp_size": 2}
         }
@@ -2636,7 +2619,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_role": "kv_producer",
                         "kv_port": 29100,
                         "kv_connector_extra_config": {
-                          "use_ascend_direct": true,
                           "use_layerwise": true,
                           "prefill": {
                             "dp_size": 1,
@@ -2777,7 +2759,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_role": "kv_producer",
                         "kv_port": 29100,
                         "kv_connector_extra_config": {
-                          "use_ascend_direct": true,
                           "use_layerwise": true,
                           "prefill": {
                             "dp_size": 1,
@@ -2911,7 +2892,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_role": "kv_consumer",
                         "kv_port": 29200,
                         "kv_connector_extra_config": {
-                          "use_ascend_direct": true,
                           "use_layerwise": true,
                           "prefill": {
                             "dp_size": 1,
@@ -3218,7 +3198,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_role": "kv_producer",
                                 "kv_port": "30000",
                                 "kv_connector_extra_config": {
-                                    "use_ascend_direct": true,
                                     "use_layerwise": true
                                 }
                             },
@@ -3349,7 +3328,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_role": "kv_producer",
                                 "kv_port": "30000",
                                 "kv_connector_extra_config": {
-                                    "use_ascend_direct": true,
                                     "use_layerwise": true
                                 }
                             },
@@ -3461,7 +3439,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_role": "kv_consumer",
                                 "kv_port": "30200",
                                 "kv_connector_extra_config": {
-                                    "use_ascend_direct": true,
                                     "use_layerwise": true
                                 }
                             },
@@ -3572,7 +3549,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_role": "kv_consumer",
                                 "kv_port": "30200",
                                 "kv_connector_extra_config": {
-                                    "use_ascend_direct": true,
                                     "use_layerwise": true
                                 }
                             },
@@ -3880,7 +3856,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               "kv_role": "kv_producer",
               "kv_port": "30000",
               "kv_connector_extra_config": {
-                "use_ascend_direct": true,
                 "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 8, "pp_layer_partition": "20,20,20,18"},
                 "decode": {"dp_size": 16, "tp_size": 2}
               }
@@ -4001,7 +3976,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               "kv_role": "kv_consumer",
               "kv_port": "30200",
               "kv_connector_extra_config": {
-                "use_ascend_direct": true,
                 "prefill": {"dp_size": 1, "pp_size": 4, "tp_size": 8, "pp_layer_partition": "20,20,20,18"},
                 "decode": {"dp_size": 16, "tp_size": 2}
               }
@@ -4245,7 +4219,6 @@ Select the tab that matches your deployment hardware.
                   "engine_id": "p0",
                   "kv_load_failure_policy": "fail",
                   "kv_connector_extra_config": {
-                    "use_ascend_direct": true,
                     "use_layerwise": false,
                     "prefill": {
                       "dp_size": 1,
@@ -4369,7 +4342,6 @@ Select the tab that matches your deployment hardware.
                   "engine_id": "3",
                   "kv_load_failure_policy": "fail",
                   "kv_connector_extra_config": {
-                    "use_ascend_direct": true,
                     "use_layerwise": false,
                     "prefill": {
                       "dp_size": 1,
@@ -4445,7 +4417,7 @@ Select the tab that matches your deployment hardware.
       utilization `0.83`; Decode sets 40 and 240 with utilization `0.95`.
     - MTP uses one speculative token on Prefill and five on Decode,
       with an eager draft. Prefill is eager; Decode uses `FULL_DECODE_ONLY`.
-    - `MooncakeConnectorV2` uses direct transfer without layerwise mode.
+    - `MooncakeConnectorV2` uses pull mode (`use_layerwise: false`).
       Base KV ports are `29100` on Prefill and `29200` on Decode; both roles
       declare Prefill DP1/PP2/TP1/PCP8 and Decode DP2/TP8/DCP8.
     - Both roles use FP8 attention and indexer KV caches, HND layout,
@@ -4900,10 +4872,7 @@ Select the tab that matches your deployment hardware.
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
                     "engine_id": "0",
-                    "kv_port": "30000",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30000"
                 }'
             ```
 
@@ -5003,10 +4972,7 @@ Select the tab that matches your deployment hardware.
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
                     "engine_id": "1",
-                    "kv_port": "30000",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30000"
                 }'
             ```
 
@@ -5094,10 +5060,7 @@ Select the tab that matches your deployment hardware.
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
                     "engine_id": "2",
-                    "kv_port": "30200",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30200"
                 }'
             ```
 
@@ -5185,10 +5148,7 @@ Select the tab that matches your deployment hardware.
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_consumer",
                     "engine_id": "3",
-                    "kv_port": "30200",
-                    "kv_connector_extra_config": {
-                        "use_ascend_direct": true
-                    }
+                    "kv_port": "30200"
                 }'
             ```
 
@@ -5267,7 +5227,7 @@ Select the tab that matches your deployment hardware.
       Both roles set `HCCL_EXEC_TIMEOUT=3600`, `HCCL_CONNECT_TIMEOUT=1800`
       and `ASCEND_TRANSFER_TIMEOUT=10000`.
     - `MooncakeConnectorV2` uses `kv_producer` on Prefill and `kv_consumer`
-      on Decode, with base KV ports 30000 and 30200 and `use_ascend_direct: true`.
+      on Decode, with base KV ports 30000 and 30200, respectively.
       Both roles use `VLLM_KV_CACHE_LAYOUT=HND` and MTP method `mtp`.
       This example does not enable MemCache pooling.
     - TurboQuant cannot be combined with DCP or the int8 C8 cache and therefore
@@ -5454,9 +5414,8 @@ Use `--dtype bfloat16` on A2/A3 and disable xLite graph mode.
 and cannot be combined with `enable_sparse_sfa_c8: true`.
 It does not support context parallelism (DCP/PCP), so it must not be
 enabled in the DCP-enabled 1M reference deployment in [Section 5.2](#52-1m-context-configuration).
-In PD deployments, set `"use_ascend_direct": false` on the Mooncake
-connector on both roles, and keep the cache format consistent across
-Prefill and Decode. Revalidate capacity and accuracy after changing it.
+In PD deployments, use the same KV cache format on Prefill and Decode.
+Revalidate capacity and accuracy after changing the format.
 This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ

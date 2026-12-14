@@ -1182,7 +1182,6 @@ For DP>1, the launcher executes the role script without filtering.
         "engine_id": "0",
         "kv_port": "36000",
         "kv_connector_extra_config": {
-          "use_ascend_direct": true,
           "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 8},
           "decode": {"dp_size": 8, "tp_size": 2, "pcp_size": 1}
         }
@@ -1329,7 +1328,6 @@ For DP>1, the launcher executes the role script without filtering.
         "engine_id": "1",
         "kv_port": "30100",
         "kv_connector_extra_config": {
-          "use_ascend_direct": true,
           "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 8},
           "decode": {"dp_size": 8, "tp_size": 2, "pcp_size": 1}
         }
@@ -1426,10 +1424,8 @@ For DP>1, the launcher executes the role script without filtering.
       exposes the Prefill API with `--api-server-count 1`; P1 is headless.
       D0 and D1 each run four API-serving TP2 engines(total DP8) through their
       node-specific wrapper scripts.
-    - `kv_connector_extra_config` enables `use_ascend_direct` for direct
-      NPU-to-NPU KV transfer and declares the actual Prefill and Decode
-      `{dp_size, tp_size, pcp_size}` topology. The declared values must match the
-      real deployment.
+    - In `kv_connector_extra_config`, set `dp_size`, `tp_size` and `pcp_size`
+      to match the Prefill and Decode topologies.
     - Prefill uses `--max-num-seqs 64` and `--max-num-batched-tokens 4096`
       without `--enforce-eager`; Decode uses `--max-num-seqs 40` and
       `--max-num-batched-tokens 240` with `gpu-memory-utilization=0.92` and
@@ -1955,7 +1951,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
             "kv_role": "kv_producer",
             "kv_port": "36000",
             "kv_connector_extra_config": {
-              "use_ascend_direct": true,
               "prefill": {
                 "dp_size": 2,
                 "tp_size": 1,
@@ -1999,7 +1994,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
             "kv_role": "kv_consumer",
             "kv_port": "30100",
             "kv_connector_extra_config": {
-              "use_ascend_direct": true,
               "prefill": {
                 "dp_size": 2,
                 "tp_size": 1,
