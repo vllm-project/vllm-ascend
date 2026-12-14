@@ -1,64 +1,160 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""CPU unit tests for main-model FULL_DECODE_ONLY ACLGraph release and recapture."""
+"""CPU unit tests for V2 target and speculator FULL_DECODE_ONLY ACLGraph recapture."""
 
 from __future__ import annotations
 
-import ast
-import sys
-from collections import namedtuple
-from contextlib import contextmanager, nullcontext
-from pathlib import Path
+import gc
+import json
+import weakref
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
-MODES = SimpleNamespace(
-    NONE="none",
-    FULL="full",
-    PIECEWISE="piecewise",
-    FULL_DECODE_ONLY="full_decode_only",
-    FULL_AND_PIECEWISE="full_and_piecewise",
-)
-DESC = namedtuple("DESC", "cg_mode num_tokens")
-
-
-def _load_cls_methods(rel_path: str, cls_name: str, method_names: tuple[str, ...], ns: dict) -> type:
-    tree = ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"))
-    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
-    picked = [n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name in method_names]
-    assert {n.name for n in picked} == set(method_names)
-    cls_def = ast.ClassDef(name=cls_name, bases=[], keywords=[], body=picked, decorator_list=[])
-    mod = ast.Module(body=[ast.ImportFrom("__future__", [ast.alias("annotations")], 0), cls_def], type_ignores=[])
-    exec(compile(ast.fix_missing_locations(mod), rel_path, "exec"), ns)
-    return ns[cls_name]
+from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+from vllm_ascend.worker.v2 import aclgraph_recapture as recapture_mod
+from vllm_ascend.worker.v2 import aclgraph_utils as aclgraph_utils_mod
+from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
+from vllm_ascend.worker.worker import NPUWorker
 
 
-def _load_top_defs(rel_path: str, names: tuple[str, ...], ns: dict) -> dict:
-    tree = ast.parse((REPO_ROOT / rel_path).read_text(encoding="utf-8"))
-    picked = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in names]
-    assert {n.name for n in picked} == set(names)
-    mod = ast.Module(body=[ast.ImportFrom("__future__", [ast.alias("annotations")], 0), *picked], type_ignores=[])
-    exec(compile(ast.fix_missing_locations(mod), rel_path, "exec"), ns)
-    return ns
+class _FakeGraph:
+    """Lightweight weakref-able stand-in for torch.npu.NPUGraph."""
+
+    def __init__(self) -> None:
+        self.reset_calls = 0
+
+    def reset(self) -> None:
+        self.reset_calls += 1
 
 
-def _build_harness(*, mode=MODES.FULL_DECODE_ONLY, desc_mode=None, frozen_gc=False, speculator=None, has_enc=False):
+def _make_updatable_graph() -> MagicMock:
+    """Create a CPU-safe UpdatableGraph mock with real metadata containers."""
+    graph = MagicMock(spec=UpdatableGraph)
+    graph.tasks = [MagicMock(name="task")]
+    graph.provider_sizes = {MagicMock(name="provider"): 1}
+    graph.capture_resources = {"ws": object()}
+    return graph
+
+
+class _FakeWorkspaceManager:
+    """Stand-in matching vllm.v1.worker.workspace.WorkspaceManager lock/unlock."""
+
+    def __init__(self, *, locked: bool = True) -> None:
+        self._locked = locked
+        self.unlock_calls = 0
+        self.lock_calls = 0
+
+    def unlock(self) -> None:
+        self._locked = False
+        self.unlock_calls += 1
+
+    def lock(self) -> None:
+        self._locked = True
+        self.lock_calls += 1
+
+
+def _make_desc(num_tokens: int, cg_mode: CUDAGraphMode = CUDAGraphMode.FULL) -> BatchExecutionDescriptor:
+    return BatchExecutionDescriptor(cg_mode=cg_mode, num_tokens=num_tokens, num_reqs=num_tokens)
+
+
+class _BaseDummyManager(CudaGraphManager):
+    """Minimal CudaGraphManager subclass avoiding GPU/NPU initialization."""
+
+    def __init__(
+        self,
+        *,
+        mode: CUDAGraphMode = CUDAGraphMode.FULL_DECODE_ONLY,
+        descs: list[BatchExecutionDescriptor] | None = None,
+        pool: Any = None,
+        captured: bool = True,
+        events: list[str] | None = None,
+        event_prefix: str = "",
+        use_breakable_cg: bool = False,
+        updatable_graphs: bool = False,
+    ) -> None:
+        self.cudagraph_mode = mode
+        self.use_breakable_cg = use_breakable_cg
+        self.breakable_cg_runner = None
+        self.pool = pool
+        self.capture_stream = None
+        self._events = events if events is not None else []
+        self._event_prefix = event_prefix
+        self._updatable = updatable_graphs
+        if descs is None:
+            descs = [_make_desc(8), _make_desc(2)] if mode != CUDAGraphMode.NONE else []
+        self._capture_descs = {CUDAGraphMode.FULL: list(descs)} if descs else {}
+        self.graphs: dict[BatchExecutionDescriptor, Any] = {}
+        self._graphs_captured = False
+        if captured and descs:
+            self.populate_fresh_graphs()
+
+    def populate_fresh_graphs(self) -> list[Any]:
+        all_descs = [d for ds in self._capture_descs.values() for d in ds]
+        self.graphs = {d: (_make_updatable_graph() if self._updatable else _FakeGraph()) for d in all_descs}
+        self._graphs_captured = True
+        return list(self.graphs.values())
+
+    def release_graphs(self) -> None:
+        self._events.append(f"{self._event_prefix}base_release_graphs")
+        self.graphs.clear()
+        self._graphs_captured = False
+
+    def captured_token_counts(self) -> list[int]:
+        return sorted({d.num_tokens for d in self.graphs})
+
+
+class _TestTargetManager(ModelAclGraphManager, _BaseDummyManager):
+    """Uses real ModelAclGraphManager + AscendGraphManagerMixin release/pool methods."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _BaseDummyManager.__init__(self, **kwargs)
+        self.hidden_states: Any = object()
+        self.aux_hidden_states: list[Any] = [object()]
+        self.intermediate_tensors: Any = object()
+        self.intermediate_tensor_rows: dict[Any, Any] = {"dummy": {"x": 1}}
+
+
+class _TestAscendSpecManager(AutoRegressiveAclGraphManager, _BaseDummyManager):
+    """Uses real AutoRegressiveAclGraphManager + AscendGraphManagerMixin.release_graphs."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _BaseDummyManager.__init__(self, **kwargs)
+
+
+class _TestDFlashManager(DFlashAclGraphManager, _BaseDummyManager):
+    """Unsupported speculator manager stand-in for fail-closed tests."""
+
+    def __init__(self, *, speculator: Any = None, **kwargs: Any) -> None:
+        _BaseDummyManager.__init__(self, **kwargs)
+        self.speculator = speculator
+
+
+def _build_harness(
+    *,
+    mode: CUDAGraphMode = CUDAGraphMode.FULL_DECODE_ONLY,
+    desc_mode: CUDAGraphMode = CUDAGraphMode.FULL,
+    frozen_gc: bool = False,
+    speculator: Any = None,
+    has_enc: bool = False,
+    num_spec_tokens_for_verification: int = 0,
+    updatable_graphs: bool = False,
+    real_gc: bool = False,
+):
     events: list[str] = []
-    desc_mode = mode_override = desc_mode or MODES.FULL
-    descs = [DESC(mode_override, 8), DESC(mode_override, 2)]
+    descs = [_make_desc(8, desc_mode), _make_desc(2, desc_mode)] if mode != CUDAGraphMode.NONE else []
     old_pool = MagicMock(name="old_pool")
     fresh_pool = MagicMock(name="fresh_pool")
-    ws_mgr = SimpleNamespace(_locked=True)
-    sys.modules["vllm.v1.worker.workspace"] = SimpleNamespace(_manager=ws_mgr)
-
-    class _BaseMgr:
-        def release_graphs(self) -> None:
-            events.append("base_release_graphs")
-            self.graphs.clear()
-            self._graphs_captured = False
+    isolated_pools = [MagicMock(name="isolated_pool_1"), MagicMock(name="isolated_pool_2")]
+    ws_mgr = _FakeWorkspaceManager(locked=True)
 
     gc_state = {"frozen": frozen_gc, "unfreeze_calls": 0, "freeze_calls": 0}
     fake_gc = SimpleNamespace(
@@ -71,100 +167,186 @@ def _build_harness(*, mode=MODES.FULL_DECODE_ONLY, desc_mode=None, frozen_gc=Fal
             gc_state.update(frozen=True, freeze_calls=gc_state["freeze_calls"] + 1),
             events.append("gc_freeze"),
         ),
-        collect=lambda: (events.append("gc_collect"), 0)[1],
+        collect=lambda: (events.append("gc_collect"), gc.collect() if real_gc else 0)[1],
     )
     wrapper_cls = SimpleNamespace(
         clear_all_graphs=MagicMock(side_effect=lambda: (events.append("clear_wrappers"), 2)[1]),
         rebind_global_graph_pool=MagicMock(side_effect=lambda p: (events.append("rebind_wrappers"), 2)[1]),
     )
     breakable_cls = SimpleNamespace(_all_instances=[SimpleNamespace(graph_pool=old_pool)])
+    pool_iter = iter(isolated_pools)
     plat = SimpleNamespace(
         reset_global_graph_pool=MagicMock(side_effect=lambda: events.append("reset_pool")),
         get_global_graph_pool=MagicMock(return_value=fresh_pool),
+        graph_pool_handle=MagicMock(side_effect=lambda: (events.append("isolated_pool"), next(pool_iter))[1]),
     )
-
-    mgr_base = _load_cls_methods(
-        "vllm_ascend/worker/v2/aclgraph_utils.py",
-        "ModelAclGraphManager",
-        ("release_graphs", "_collect_released_graphs", "reset_graph_pool", "validate_main_model_recapture"),
-        {
-            "gc": fake_gc,
-            "CUDAGraphMode": MODES,
-            "ACLGraphWrapper": wrapper_cls,
-            "BreakableACLGraphWrapper": breakable_cls,
-            "current_platform": plat,
-        },
-    )
-    class Mgr(mgr_base, _BaseMgr):
-        def captured_token_counts(self):
-            return sorted(d.num_tokens for d in self.graphs)
-
-    mgr = Mgr()
-    mgr.cudagraph_mode = mode
-    mgr._capture_descs = {MODES.FULL: list(descs)}
-    mgr.graphs = {d: object() for d in descs}
-    mgr._graphs_captured = True
-    mgr.pool = old_pool
-    mgr.hidden_states, mgr.aux_hidden_states, mgr.intermediate_tensors = object(), [object()], object()
-
-    unlock_ns = _load_top_defs(
-        "vllm_ascend/worker/v2/model_runner.py",
-        ("_temporary_workspace_unlock",),
-        {"sys": sys, "contextmanager": contextmanager, "Iterator": object},
-    )
+    stream_state = {"capturing": False}
     fake_torch = SimpleNamespace(
-        inference_mode=lambda: lambda fn: fn,
-        npu=SimpleNamespace(synchronize=lambda: events.append("sync")),
+        npu=SimpleNamespace(
+            synchronize=lambda: events.append("sync"),
+            is_current_stream_capturing=lambda: stream_state["capturing"],
+            empty_cache=lambda: None,
+            mem_get_info=lambda: (100_000_000, 200_000_000),
+        ),
     )
-    runner_cls = _load_cls_methods(
-        "vllm_ascend/worker/v2/model_runner.py",
-        "NPUModelRunner",
-        ("_validate_main_model_aclgraph_recapture", "release_main_model_aclgraphs", "recapture_main_model_aclgraphs"),
-        {
-            "torch": fake_torch,
-            "CUDAGraphMode": MODES,
-            "ACLGraphWrapper": wrapper_cls,
-            "ModelAclGraphManager": Mgr,
-            "set_current_vllm_config": lambda _: nullcontext(),
-            "_temporary_workspace_unlock": unlock_ns["_temporary_workspace_unlock"],
-        },
+
+    mgr = _TestTargetManager(
+        mode=mode,
+        descs=descs,
+        pool=old_pool,
+        events=events,
+        updatable_graphs=updatable_graphs,
     )
-    runner = runner_cls()
+
+    runner = object.__new__(NPUModelRunner)
     runner.cudagraph_manager = mgr
     runner.compilation_config = SimpleNamespace(cudagraph_mode=mode)
-    runner.vllm_config = object()
+    runner.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=num_spec_tokens_for_verification)
     runner.speculator = speculator
+    runner.execute_model_state = None
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=has_enc,
         encoder_runner=SimpleNamespace(has_cudagraph=lambda: has_enc),
+        capture_inner_cudagraphs=MagicMock(),
     )
+    runner.lora_config = None
+    runner.maybe_setup_dummy_loras = lambda _: nullcontext()
+    runner.pcp_manager = None
+    runner.input_buffers = object()
+    runner.intermediate_tensors = None
+    runner.block_tables = object()
+    runner.attn_groups = []
+    runner.kv_cache_config = object()
+    runner.use_aux_hidden_state_outputs = False
+    runner.pp_handler = None
+    runner.model = object()
+    runner.kv_connector = SimpleNamespace(reset_capture_state=MagicMock())
 
-    def _capture():
+    @contextmanager
+    def _draft_ctx():
+        events.append("draft_context_enter")
+        try:
+            yield
+        finally:
+            events.append("draft_context_exit")
+
+    runner.draft_context = _draft_ctx
+
+    def _capture_model() -> int:
         assert not ws_mgr._locked, "workspace must be unlocked during recapture"
         events.append("capture_model")
-        mgr.graphs = {d: object() for d in mgr._capture_descs[MODES.FULL]}
-        mgr._graphs_captured = True
+        mgr.populate_fresh_graphs()
+        if runner.speculator is not None and hasattr(runner.speculator, "capture"):
+            with runner.draft_context():
+                runner.speculator.capture()
         return 171798691
 
-    runner.capture_model = _capture
-    worker_cls = _load_cls_methods(
-        "vllm_ascend/worker/worker.py", "NPUWorker", ("release_acl_graphs", "recapture_acl_graphs"), {}
-    )
-    worker = worker_cls()
+    def _target_mgr_capture(*args: Any, **kwargs: Any) -> None:
+        assert not ws_mgr._locked, "workspace must be unlocked during target capture"
+        events.append("target_capture_only")
+        mgr.populate_fresh_graphs()
+
+    mgr.capture = _target_mgr_capture  # type: ignore[method-assign]
+    runner.capture_model = _capture_model  # type: ignore[method-assign]
+
+    worker = object.__new__(NPUWorker)
     worker._kv_cache_suspended = False
     worker._extra_cleanup_pending = False
     worker.npugraph_memory_bytes = 0
     worker.model_runner = runner
-    return worker, runner, mgr, ws_mgr, events, gc_state, fresh_pool, breakable_cls
+
+    @contextmanager
+    def _patches():
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(recapture_mod.workspace, "_manager", ws_mgr))
+            stack.enter_context(patch.object(aclgraph_utils_mod, "gc", fake_gc))
+            stack.enter_context(patch.object(aclgraph_utils_mod, "ACLGraphWrapper", wrapper_cls))
+            stack.enter_context(patch.object(aclgraph_utils_mod, "BreakableACLGraphWrapper", breakable_cls))
+            stack.enter_context(patch.object(aclgraph_utils_mod, "current_platform", plat))
+            stack.enter_context(patch.object(recapture_mod, "torch", fake_torch))
+            stack.enter_context(patch.object(recapture_mod, "ACLGraphWrapper", wrapper_cls))
+            stack.enter_context(patch.object(recapture_mod, "BreakableACLGraphWrapper", breakable_cls))
+            stack.enter_context(patch.object(recapture_mod, "current_platform", plat))
+            stack.enter_context(patch.object(recapture_mod, "set_current_vllm_config", lambda _: nullcontext()))
+            stack.enter_context(patch.object(recapture_mod, "torch_cuda_wrapper", lambda: nullcontext()))
+            stack.enter_context(patch.object(recapture_mod, "communicator_switch", lambda: nullcontext()))
+            stack.enter_context(patch.object(recapture_mod, "freeze_gc_for_cudagraph_capture", lambda: nullcontext()))
+            stack.enter_context(patch.object(recapture_mod, "create_lora_capture_hook", lambda *_: None))
+            yield
+
+    return SimpleNamespace(
+        worker=worker,
+        runner=runner,
+        mgr=mgr,
+        ws_mgr=ws_mgr,
+        events=events,
+        gc_state=gc_state,
+        old_pool=old_pool,
+        fresh_pool=fresh_pool,
+        isolated_pools=isolated_pools,
+        breakable_cls=breakable_cls,
+        wrapper_cls=wrapper_cls,
+        plat=plat,
+        stream_state=stream_state,
+        patches=_patches,
+    )
+
+
+def _make_ar_speculator(
+    *,
+    old_pool: Any,
+    events: list[str],
+    num_spec_steps: int = 3,
+    prefill_mode: CUDAGraphMode = CUDAGraphMode.FULL_DECODE_ONLY,
+    decode_mode: CUDAGraphMode = CUDAGraphMode.FULL_DECODE_ONLY,
+    updatable_graphs: bool = False,
+) -> Any:
+    prefill_mgr = _TestAscendSpecManager(
+        mode=prefill_mode,
+        descs=[_make_desc(8), _make_desc(4)] if prefill_mode != CUDAGraphMode.NONE else [],
+        pool=old_pool,
+        captured=prefill_mode != CUDAGraphMode.NONE,
+        events=events,
+        event_prefix="spec_prefill_",
+        updatable_graphs=updatable_graphs,
+    )
+    decode_captured = decode_mode != CUDAGraphMode.NONE and num_spec_steps > 1
+    decode_mgr = _TestAscendSpecManager(
+        mode=decode_mode,
+        descs=[_make_desc(4), _make_desc(1)] if decode_mode != CUDAGraphMode.NONE else [],
+        pool=old_pool,
+        captured=decode_captured,
+        events=events,
+        event_prefix="spec_decode_",
+        updatable_graphs=updatable_graphs,
+    )
+
+    class _FakeARSpeculator:
+        def __init__(self) -> None:
+            self.num_speculative_steps = num_spec_steps
+            self.prefill_cudagraph_manager = prefill_mgr
+            self.decode_cudagraph_manager = decode_mgr
+
+        def capture(self) -> None:
+            events.append("speculator_capture")
+            if self.prefill_cudagraph_manager.needs_capture():
+                self.prefill_cudagraph_manager.populate_fresh_graphs()
+            if self.num_speculative_steps <= 1:
+                return
+            if self.decode_cudagraph_manager.needs_capture():
+                self.decode_cudagraph_manager.populate_fresh_graphs()
+
+    return _FakeARSpeculator()
 
 
 def test_recapture_main_model_ordering_pool_and_worker_delegation():
-    worker, _, mgr, ws_mgr, events, _, fresh_pool, breakable_cls = _build_harness(frozen_gc=True)
-    old_graphs = dict(mgr.graphs)
+    h = _build_harness(frozen_gc=True, updatable_graphs=True)
+    old_graphs = dict(h.mgr.graphs)
 
-    res = worker.recapture_acl_graphs(reset_global_pool=True)
+    with h.patches():
+        res = h.worker.recapture_acl_graphs(reset_global_pool=True)
 
-    assert events == [
+    assert h.events == [
         "sync",
         "clear_wrappers",
         "base_release_graphs",
@@ -176,71 +358,403 @@ def test_recapture_main_model_ordering_pool_and_worker_delegation():
         "capture_model",
         "sync",
     ]
-    assert res["cudagraph_mode"] == MODES.FULL_DECODE_ONLY
+    assert res["cudagraph_mode"] == str(CUDAGraphMode.FULL_DECODE_ONLY)
     assert res["released_graphs"] == 2
     assert res["recaptured_graphs"] == 2
+    assert res["target_released_graphs"] == 2
+    assert res["target_recaptured_graphs"] == 2
+    assert res["speculator_released_graphs"] == 0
+    assert res["speculator_recaptured_graphs"] == 0
     assert res["cleared_wrappers"] == 2
     assert res["pool_reset"] is True
+    assert res["pool_isolated"] is False
     assert res["graph_memory_bytes"] == 171798691
     assert res["captured_token_counts"] == [2, 8]
-    assert worker.npugraph_memory_bytes == 171798691
-    assert mgr.pool is fresh_pool
-    assert breakable_cls._all_instances[0].graph_pool is fresh_pool
-    assert ws_mgr._locked is True
-    assert mgr.hidden_states is None and mgr.aux_hidden_states == [] and mgr.intermediate_tensors is None
-    assert all(mgr.graphs[d] is not old_graphs[d] for d in old_graphs)
+    assert res["speculator"] == {}
+    assert h.worker.npugraph_memory_bytes == 171798691
+    assert h.mgr.pool is h.fresh_pool
+    assert h.breakable_cls._all_instances[0].graph_pool is h.fresh_pool
+    assert h.ws_mgr._locked is True
+    assert h.ws_mgr.unlock_calls == 1 and h.ws_mgr.lock_calls == 1
+    assert h.mgr.hidden_states is None and h.mgr.aux_hidden_states == [] and h.mgr.intermediate_tensors is None
+    assert h.mgr.intermediate_tensor_rows == {}
+    assert all(h.mgr.graphs[d] is not old_graphs[d] for d in old_graphs)
+    for old_g in old_graphs.values():
+        old_g.reset.assert_called_once_with()
+
+
+def test_recapture_releases_old_graphs_for_gc_before_capture():
+    h = _build_harness(real_gc=True)
+    old_refs = [weakref.ref(g) for g in h.mgr.graphs.values()]
+    alive_during_capture: list[bool] = []
+
+    def _capture_checking_gc() -> int:
+        alive_during_capture.extend(ref() is not None for ref in old_refs)
+        h.mgr.populate_fresh_graphs()
+        return 1024
+
+    h.runner.capture_model = _capture_checking_gc  # type: ignore[method-assign]
+    with h.patches():
+        h.worker.recapture_acl_graphs(reset_global_pool=True)
+
+    # Weakref tracking must allow old graphs to be GC'd before new capture begins.
+    assert alive_during_capture == [False, False]
 
 
 def test_split_release_then_recapture_without_second_pool_reset():
-    worker, _, mgr, _, events, _, _, _ = _build_harness()
+    h = _build_harness()
 
-    rel = worker.release_acl_graphs(reset_global_pool=True)
-    assert rel == {
-        "cudagraph_mode": MODES.FULL_DECODE_ONLY,
-        "released_graphs": 2,
-        "cleared_wrappers": 2,
-        "pool_reset": True,
-        "planned_descriptors": 2,
-    }
-    assert mgr.graphs == {} and not mgr._graphs_captured
+    with h.patches():
+        rel = h.worker.release_acl_graphs(reset_global_pool=True)
+        assert rel["cudagraph_mode"] == str(CUDAGraphMode.FULL_DECODE_ONLY)
+        assert rel["released_graphs"] == 2
+        assert rel["cleared_wrappers"] == 2
+        assert rel["pool_reset"] is True
+        assert rel["planned_descriptors"] == 2
+        assert h.mgr.graphs == {} and not h.mgr._graphs_captured
 
-    rec = worker.recapture_acl_graphs(reset_global_pool=False)
+        rec = h.worker.recapture_acl_graphs(reset_global_pool=False)
+
     assert rec["released_graphs"] == 0 and rec["recaptured_graphs"] == 2 and rec["pool_reset"] is False
-    assert "reset_pool" in events[: events.index("capture_model")]
-    assert events.count("reset_pool") == 1
+    assert "reset_pool" in h.events[: h.events.index("capture_model")]
+    assert h.events.count("reset_pool") == 1
+
+
+def test_recapture_ar_speculator_mtp3_full_and_split():
+    h = _build_harness(num_spec_tokens_for_verification=3, updatable_graphs=True)
+    spec = _make_ar_speculator(old_pool=h.old_pool, events=h.events, num_spec_steps=3, updatable_graphs=True)
+    h.runner.speculator = spec
+    old_target = dict(h.mgr.graphs)
+    old_prefill = dict(spec.prefill_cudagraph_manager.graphs)
+    old_decode = dict(spec.decode_cudagraph_manager.graphs)
+
+    with h.patches():
+        res = h.worker.recapture_acl_graphs(reset_global_pool=True)
+
+    assert res["released_graphs"] == 6
+    assert res["recaptured_graphs"] == 6
+    assert res["target_released_graphs"] == 2
+    assert res["target_recaptured_graphs"] == 2
+    assert res["speculator_released_graphs"] == 4
+    assert res["speculator_recaptured_graphs"] == 4
+    assert res["pool_reset"] is True
+    assert res["pool_isolated"] is False
+    assert res["speculator"]["prefill_cudagraph_manager"]["recaptured_graphs"] == 2
+    assert res["speculator"]["prefill_cudagraph_manager"]["captured_token_counts"] == [4, 8]
+    assert res["speculator"]["decode_cudagraph_manager"]["recaptured_graphs"] == 2
+    assert res["speculator"]["decode_cudagraph_manager"]["captured_token_counts"] == [1, 4]
+    assert h.mgr.pool is h.fresh_pool
+    assert spec.prefill_cudagraph_manager.pool is h.fresh_pool
+    assert spec.decode_cudagraph_manager.pool is h.fresh_pool
+    assert all(h.mgr.graphs[d] is not old_target[d] for d in old_target)
+    assert all(spec.prefill_cudagraph_manager.graphs[d] is not old_prefill[d] for d in old_prefill)
+    assert all(spec.decode_cudagraph_manager.graphs[d] is not old_decode[d] for d in old_decode)
+    for g in (*old_prefill.values(), *old_decode.values()):
+        g.reset.assert_called_once_with()
+
+    # Split two-step release -> recapture with speculator.
+    with h.patches():
+        rel = h.worker.release_acl_graphs(reset_global_pool=True)
+        assert rel["released_graphs"] == 6
+        assert rel["speculator_released_graphs"] == 4
+        assert spec.prefill_cudagraph_manager.graphs == {}
+        assert spec.decode_cudagraph_manager.graphs == {}
+        rec = h.worker.recapture_acl_graphs(reset_global_pool=False)
+        assert rec["released_graphs"] == 0
+        assert rec["recaptured_graphs"] == 6
+        assert rec["speculator_recaptured_graphs"] == 4
+
+
+def test_recapture_ar_speculator_mtp1_skips_decode_manager_cleanly():
+    h = _build_harness(num_spec_tokens_for_verification=1)
+    spec = _make_ar_speculator(old_pool=h.old_pool, events=h.events, num_spec_steps=1)
+    h.runner.speculator = spec
+    assert len(spec.prefill_cudagraph_manager.graphs) == 2
+    assert len(spec.decode_cudagraph_manager.graphs) == 0
+
+    with h.patches():
+        res = h.worker.recapture_acl_graphs(reset_global_pool=True)
+
+    assert res["target_recaptured_graphs"] == 2
+    assert res["speculator_recaptured_graphs"] == 2
+    assert res["speculator"]["prefill_cudagraph_manager"]["recaptured_graphs"] == 2
+    assert res["speculator"]["decode_cudagraph_manager"]["recaptured_graphs"] == 0
+    # Uncaptured decode manager still gets its pool rebound so it holds no stale pool reference.
+    assert spec.prefill_cudagraph_manager.pool is h.fresh_pool
+    assert spec.decode_cudagraph_manager.pool is h.fresh_pool
+
+    # Also handle FULL_DECODE_ONLY decode manager whose _capture_descs is empty (e.g. MTP=1 / MoE filter).
+    spec.decode_cudagraph_manager._capture_descs = {}
+    spec.decode_cudagraph_manager.pool = h.old_pool
+    with h.patches():
+        res_empty = h.worker.recapture_acl_graphs(reset_global_pool=True)
+    assert res_empty["target_recaptured_graphs"] == 2
+    assert res_empty["speculator_recaptured_graphs"] == 2
+    assert set(res_empty["speculator"]) == {"prefill_cudagraph_manager"}
+    assert spec.decode_cudagraph_manager.pool is h.fresh_pool
+
+
+def test_recapture_multi_module_ar_speculator_and_rejects_unsupported_speculator_managers():
+    # MultiModuleMTP uses AutoRegressiveAclGraphManager on `cudagraph_manager`.
+    h = _build_harness()
+    mm_mgr = _TestAscendSpecManager(mode=CUDAGraphMode.FULL_DECODE_ONLY, descs=[_make_desc(4)], pool=h.old_pool)
+
+    class _FakeMultiModuleSpec:
+        def __init__(self) -> None:
+            self.cudagraph_manager = mm_mgr
+
+        def capture(self) -> None:
+            self.cudagraph_manager.populate_fresh_graphs()
+
+    h.runner.speculator = _FakeMultiModuleSpec()
+    with h.patches():
+        res = h.worker.recapture_acl_graphs()
+    assert set(res["speculator"]) == {"cudagraph_manager"}
+    assert res["speculator_recaptured_graphs"] == 1
+    assert mm_mgr.pool is h.fresh_pool
+
+    # Active DFlashAclGraphManager and generic non-AR CudaGraphManager fail closed.
+    h_dflash = _build_harness()
+    h_dflash.runner.speculator = SimpleNamespace(
+        query_cudagraph_manager=_TestDFlashManager(
+            mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            descs=[_make_desc(16)],
+            pool=h_dflash.old_pool,
+        )
+    )
+    with h_dflash.patches():
+        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
+            h_dflash.worker.release_acl_graphs()
+        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
+            h_dflash.worker.recapture_acl_graphs()
+
+    h_custom = _build_harness()
+    h_custom.runner.speculator = SimpleNamespace(
+        custom_draft_manager=_BaseDummyManager(
+            mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            descs=[_make_desc(2)],
+            pool=h_custom.old_pool,
+        )
+    )
+    with h_custom.patches():
+        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
+            h_custom.worker.release_acl_graphs()
+        with pytest.raises(NotImplementedError, match="AutoRegressiveAclGraphManager"):
+            h_custom.worker.recapture_acl_graphs()
+
+
+def test_partial_recapture_isolates_pools_and_preserves_untouched_side():
+    h = _build_harness(num_spec_tokens_for_verification=3)
+    spec = _make_ar_speculator(old_pool=h.old_pool, events=h.events, num_spec_steps=3)
+    h.runner.speculator = spec
+    h.worker.npugraph_memory_bytes = 999999
+    old_target_graphs = dict(h.mgr.graphs)
+    old_prefill_graphs = dict(spec.prefill_cudagraph_manager.graphs)
+
+    # 1. Speculator-only recapture: target untouched, isolated pool used, draft_context entered.
+    with h.patches():
+        res_spec = h.worker.recapture_acl_graphs(include_target=False, include_speculator=True)
+
+    assert res_spec["target_released_graphs"] == 0
+    assert res_spec["target_recaptured_graphs"] == 0
+    assert res_spec["speculator_released_graphs"] == 4
+    assert res_spec["speculator_recaptured_graphs"] == 4
+    assert res_spec["cleared_wrappers"] == 0
+    assert res_spec["pool_reset"] is True
+    assert res_spec["pool_isolated"] is True
+    assert h.mgr.pool is h.old_pool
+    assert h.mgr.graphs == old_target_graphs
+    assert spec.prefill_cudagraph_manager.pool is h.isolated_pools[0]
+    assert spec.decode_cudagraph_manager.pool is h.isolated_pools[0]
+    assert all(spec.prefill_cudagraph_manager.graphs[d] is not old_prefill_graphs[d] for d in old_prefill_graphs)
+    assert "draft_context_enter" in h.events and "draft_context_exit" in h.events
+    assert "reset_pool" not in h.events
+    assert h.worker.npugraph_memory_bytes == 999999
+
+    # 2. Target-only recapture while speculator is live: speculator untouched, isolated pool used.
+    old_spec_after = dict(spec.prefill_cudagraph_manager.graphs)
+    with h.patches():
+        res_target = h.worker.recapture_acl_graphs(include_target=True, include_speculator=False)
+
+    assert res_target["target_released_graphs"] == 2
+    assert res_target["target_recaptured_graphs"] == 2
+    assert res_target["speculator_released_graphs"] == 0
+    assert res_target["speculator_recaptured_graphs"] == 0
+    assert res_target["pool_isolated"] is True
+    assert h.mgr.pool is h.isolated_pools[1]
+    assert spec.prefill_cudagraph_manager.graphs == old_spec_after
+    assert h.worker.npugraph_memory_bytes == 999999
+
+
+def test_nongraph_speculator_allows_target_recapture_and_rejects_speculator_only():
+    h = _build_harness()
+    # Eager / ngram-like speculator with no active graph managers.
+    h.runner.speculator = SimpleNamespace(
+        cudagraph_manager=_TestAscendSpecManager(mode=CUDAGraphMode.NONE, descs=[], captured=False),
+        capture=lambda: None,
+    )
+
+    with h.patches():
+        res = h.worker.recapture_acl_graphs()
+        assert res["target_recaptured_graphs"] == 2
+        assert res["speculator"] == {}
+
+        with pytest.raises(RuntimeError, match="No active speculator ACLGraph managers"):
+            h.worker.recapture_acl_graphs(include_target=False, include_speculator=True)
+
+
+def test_collective_rpc_string_bool_parsing_and_state_inspection():
+    h = _build_harness(num_spec_tokens_for_verification=3)
+    spec = _make_ar_speculator(old_pool=h.old_pool, events=h.events, num_spec_steps=3)
+    h.runner.speculator = spec
+    h.worker.npugraph_memory_bytes = 42_000
+
+    with h.patches():
+        state = h.worker.get_acl_graph_state()
+        # Must be strictly JSON-serializable for FastAPI JSONResponse in /collective_rpc.
+        roundtrip = json.loads(json.dumps(state))
+        assert roundtrip["sleeping"] is False
+        assert roundtrip["graph_memory_bytes"] == 42_000
+        assert roundtrip["target"]["captured_graphs"] == 2
+        assert roundtrip["speculator"]["prefill_cudagraph_manager"]["captured_graphs"] == 2
+        assert roundtrip["speculator"]["decode_cudagraph_manager"]["captured_graphs"] == 2
+
+        # "/collective_rpc" sends stringified kwargs ("false" must NOT evaluate truthy).
+        rel = h.worker.release_acl_graphs(
+            reset_global_pool="false",
+            include_target="false",
+            include_speculator="true",
+        )
+        assert rel["pool_reset"] is False
+        assert rel["target_released_graphs"] == 0
+        assert rel["speculator_released_graphs"] == 4
+
+        with pytest.raises(ValueError, match="Expected a boolean"):
+            h.worker.recapture_acl_graphs(reset_global_pool="not-a-bool")
 
 
 @pytest.mark.parametrize(
     "bad_kwargs",
     [
-        {"mode": MODES.NONE},
-        {"mode": MODES.PIECEWISE},
-        {"mode": MODES.FULL},
-        {"mode": MODES.FULL_AND_PIECEWISE},
-        {"speculator": object()},
+        {"mode": CUDAGraphMode.NONE},
+        {"mode": CUDAGraphMode.PIECEWISE},
+        {"mode": CUDAGraphMode.FULL},
+        {"mode": CUDAGraphMode.FULL_AND_PIECEWISE},
+        {"desc_mode": CUDAGraphMode.PIECEWISE},
         {"has_enc": True},
     ],
 )
 def test_recapture_rejects_unsupported_modes_and_auxiliary_graphs(bad_kwargs):
-    worker, _, _, _, _, _, _, _ = _build_harness(**bad_kwargs)
-    with pytest.raises(NotImplementedError):
-        worker.release_acl_graphs()
-    with pytest.raises(NotImplementedError):
-        worker.recapture_acl_graphs()
+    h = _build_harness(**bad_kwargs)
+    with h.patches():
+        with pytest.raises(NotImplementedError):
+            h.worker.release_acl_graphs()
+        with pytest.raises(NotImplementedError):
+            h.worker.recapture_acl_graphs()
 
 
-def test_recapture_guards_sleep_state_stale_handles_and_missing_descriptors():
-    worker, runner, mgr, _, _, _, _, _ = _build_harness()
-    worker._kv_cache_suspended = True
-    with pytest.raises(RuntimeError, match="sleep mode"):
-        worker.recapture_acl_graphs()
-    worker._kv_cache_suspended = False
+@pytest.mark.parametrize(
+    "spec_mgr_kwargs",
+    [
+        {"mode": CUDAGraphMode.PIECEWISE, "descs": [_make_desc(4, CUDAGraphMode.PIECEWISE)]},
+        {"mode": CUDAGraphMode.FULL_AND_PIECEWISE, "descs": [_make_desc(4, CUDAGraphMode.FULL)]},
+        {"mode": CUDAGraphMode.FULL_DECODE_ONLY, "descs": [_make_desc(4, CUDAGraphMode.PIECEWISE)]},
+        {"mode": CUDAGraphMode.FULL_DECODE_ONLY, "descs": [_make_desc(4)], "use_breakable_cg": True},
+    ],
+)
+def test_recapture_rejects_unsupported_speculator_graph_modes(spec_mgr_kwargs):
+    h = _build_harness()
+    h.runner.speculator = SimpleNamespace(
+        prefill_cudagraph_manager=_TestAscendSpecManager(**spec_mgr_kwargs),
+    )
+    with h.patches():
+        with pytest.raises(NotImplementedError):
+            h.worker.release_acl_graphs()
+        with pytest.raises(NotImplementedError):
+            h.worker.recapture_acl_graphs()
 
-    stale_graphs = dict(mgr.graphs)
-    runner.capture_model = lambda: (mgr.graphs.update(stale_graphs), setattr(mgr, "_graphs_captured", True), 0)[2]
-    with pytest.raises(RuntimeError, match="stale graph handle"):
-        worker.recapture_acl_graphs()
 
-    runner.capture_model = lambda: (mgr.graphs.clear(), setattr(mgr, "_graphs_captured", True), 0)[2]
-    with pytest.raises(RuntimeError, match="missing descriptors"):
-        worker.recapture_acl_graphs()
+def test_recapture_guards_sleep_state_inflight_capturing_stale_handles_and_failures():
+    h = _build_harness(num_spec_tokens_for_verification=3)
+    spec = _make_ar_speculator(old_pool=h.old_pool, events=h.events, num_spec_steps=3)
+    h.runner.speculator = spec
+
+    with h.patches():
+        with pytest.raises(ValueError, match="At least one of include_target or include_speculator"):
+            h.worker.recapture_acl_graphs(include_target=False, include_speculator=False)
+
+        h.worker._kv_cache_suspended = True
+        with pytest.raises(RuntimeError, match="sleep mode"):
+            h.worker.recapture_acl_graphs()
+        h.worker._kv_cache_suspended = False
+
+        h.runner.execute_model_state = object()
+        with pytest.raises(RuntimeError, match="execute_model step is in flight"):
+            h.worker.recapture_acl_graphs()
+        h.runner.execute_model_state = None
+
+        h.stream_state["capturing"] = True
+        with pytest.raises(RuntimeError, match="stream is capturing"):
+            h.worker.recapture_acl_graphs()
+        h.stream_state["capturing"] = False
+
+        # Stale target handle detection.
+        stale_target = dict(h.mgr.graphs)
+        h.runner.capture_model = lambda: (
+            h.mgr.graphs.update(stale_target),
+            setattr(h.mgr, "_graphs_captured", True),
+            spec.prefill_cudagraph_manager.populate_fresh_graphs(),
+            spec.decode_cudagraph_manager.populate_fresh_graphs(),
+            0,
+        )[-1]
+        with pytest.raises(RuntimeError, match="stale graph handle"):
+            h.worker.recapture_acl_graphs()
+
+        # Stale speculator handle detection.
+        h.mgr.populate_fresh_graphs()
+        stale_spec = dict(spec.prefill_cudagraph_manager.graphs)
+        h.runner.capture_model = lambda: (
+            h.mgr.populate_fresh_graphs(),
+            spec.prefill_cudagraph_manager.graphs.update(stale_spec),
+            setattr(spec.prefill_cudagraph_manager, "_graphs_captured", True),
+            spec.decode_cudagraph_manager.populate_fresh_graphs(),
+            0,
+        )[-1]
+        with pytest.raises(RuntimeError, match="stale graph handle"):
+            h.worker.recapture_acl_graphs()
+
+        # Missing descriptor detection.
+        h.mgr.populate_fresh_graphs()
+        h.runner.capture_model = lambda: (h.mgr.graphs.clear(), setattr(h.mgr, "_graphs_captured", True), 0)[-1]
+        with pytest.raises(RuntimeError, match="missing descriptors"):
+            h.worker.recapture_acl_graphs()
+
+        # Mid-capture exception cleans up partial graphs cleanly.
+        h.mgr.populate_fresh_graphs()
+        spec.prefill_cudagraph_manager.populate_fresh_graphs()
+        spec.decode_cudagraph_manager.populate_fresh_graphs()
+        partial_graph = _make_updatable_graph()
+
+        def _failing_capture() -> int:
+            h.mgr.graphs[_make_desc(8)] = partial_graph
+            raise RuntimeError("boom during capture")
+
+        h.runner.capture_model = _failing_capture  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="boom during capture"):
+            h.worker.recapture_acl_graphs()
+        assert h.mgr.graphs == {}
+        partial_graph.reset.assert_called_once_with()
+
+
+def test_updatable_graph_reset_clears_metadata_and_calls_base_reset():
+    base_cls = UpdatableGraph.__mro__[1]
+    graph = UpdatableGraph()
+    graph.tasks = [MagicMock(name="task")]
+    graph.provider_sizes = {MagicMock(name="provider"): 1}
+    graph.capture_resources = {"ws": object()}
+    with patch.object(base_cls, "reset", create=True) as mock_super_reset:
+        graph.reset()
+    assert graph.tasks == []
+    assert graph.provider_sizes == {}
+    assert graph.capture_resources == {}
+    mock_super_reset.assert_called_once_with()

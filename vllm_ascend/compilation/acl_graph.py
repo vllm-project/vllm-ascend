@@ -156,7 +156,13 @@ class ACLGraphWrapper:
         """
         cleared = 0
         for wrapper in list(_acl_graph_wrappers):
+            for entry in wrapper.concrete_aclgraph_entries.values():
+                if entry.aclgraph is not None:
+                    entry.aclgraph.reset()
+                    entry.aclgraph = None
+                entry.output = None
             wrapper.concrete_aclgraph_entries.clear()
+            wrapper.draft_model_metadata.clear()
             wrapper.first_run_finished = False
             cleared += 1
         return cleared

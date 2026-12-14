@@ -173,6 +173,12 @@ class UpdatableGraph(torch.npu.NPUGraph):
                     task.kwargs["workspace"] = ws_buffer[ws_key]
                 task.apply(update_stream)
 
+    def reset(self) -> None:
+        self.tasks.clear()
+        self.provider_sizes.clear()
+        self.capture_resources.clear()
+        super().reset()
+
 
 def register_task(
     operation: Callable[..., Any],
