@@ -478,7 +478,10 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
     def test_paired_pp_sharded_mamba_only_on_last_stage(self):
         self._check_paired_pp_keys(sharded_mamba=True)
 
-    def _check_paired_pp_keys(self, sharded_mamba):
+    def test_paired_pp_keys_use_multiconnector_store_child_role(self):
+        self._check_paired_pp_keys(sharded_mamba=True, multi=True)
+
+    def _check_paired_pp_keys(self, sharded_mamba, multi=False):
         from vllm_ascend.patch.platform import patch_engine_core
 
         config = self.make_config(pp_size=4)
@@ -491,6 +494,17 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
             kv_connector="AscendStoreConnector",
             kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
         )
+        if multi:
+            config.kv_transfer_config = SimpleNamespace(
+                kv_role="kv_both",
+                kv_connector="MultiConnector",
+                kv_connector_extra_config={
+                    "connectors": [
+                        {"kv_connector": "OtherConnector", "kv_role": "kv_consumer"},
+                        vars(config.kv_transfer_config),
+                    ]
+                },
+            )
         workers = []
         for pp in range(4):
             groups = self.make_cache_config(2).kv_cache_groups

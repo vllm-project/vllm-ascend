@@ -598,9 +598,8 @@ def _attach_transfer_and_speculation_metadata(
     kv_cache_config.kv_transfer_config = kv_transfer_config
     parallel = getattr(vllm_config, "parallel_config", None)
     if (
-        getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
-        and parallel is not None
-        and get_layerwise_gva_config(kv_transfer_config) is not None
+        parallel is not None
+        and get_layerwise_gva_config(kv_transfer_config, producer_only=True) is not None
         and parallel.pipeline_parallel_size > 1
         and parallel.tensor_parallel_size == 1
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size > 1
