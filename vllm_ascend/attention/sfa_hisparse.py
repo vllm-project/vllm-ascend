@@ -55,6 +55,10 @@ def _record_row_fetch(cache) -> None:
     fails.
     """
     ledger = _EXTRA_CTX.hisparse_offload_graph
+    if ledger is None:
+        # Not inside a row-fetch capture (for example the warm-up run of the
+        # speculative decoder's prefill graph): there is nothing to write down.
+        return
     runtime = cache.runtime
     ledger.record(runtime)
     # The leader fetches the rows of these layers too and marks them first.

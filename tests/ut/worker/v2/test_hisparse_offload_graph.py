@@ -758,3 +758,15 @@ def test_step_metadata_is_none_without_a_hisparse_connector(monkeypatch: pytest.
 
     assert lookup(metadata) is None
     assert lookup(multi((object(),))) is None
+
+
+def test_record_row_fetch_without_a_capture_does_not_read_the_cache() -> None:
+    """Outside a row-fetch capture nothing is recorded, and the cache is not read."""
+    layer = _layer_code(None)
+
+    class _Cache:
+        @property
+        def runtime(self) -> object:
+            raise AssertionError("the cache was read outside a row-fetch capture")
+
+    layer["_record_row_fetch"](_Cache())
