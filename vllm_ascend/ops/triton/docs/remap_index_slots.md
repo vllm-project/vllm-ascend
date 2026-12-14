@@ -8,8 +8,6 @@ equal-length contiguous 1-D INT32/INT64 tensors on one NPU;
 For nonnegative slot `s`, page `p = s // 128` belongs to rank `p % shards`.
 The owner writes `(p // shards) * 128 + s % 128`; negative and nonowner slots
 write `-1`. Larger scheduling spans contain consecutive local pages.
-TP4 removes owner bits 7 and 8 from the slot while retaining the full INT64
-page number. Other shard counts use the division formula above.
 
 `AscendMiniMaxM3IndexerMetadataBuilder` validates page/TP geometry, reads the
 Index K group's native slot mapping and slices its separate persistent INT64

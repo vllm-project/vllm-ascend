@@ -156,15 +156,3 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_u
 
 The same FP8-query tests are exposed to A5 PR CI through
 `tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.
-
-## A3 packed INT8 queries
-
-The fused decode path can write INT8 main and index queries together with
-contiguous FP32 output scales of shape `[tokens, heads]` for each query.
-This applies to packed BF16 projections with INT8 main and index caches,
-one local KV head and sharded indexer pages. One normalization and rotation
-pass covers both projections. Cache writes still use the raw V rows.
-Each query is rounded to BF16 before per-head quantization. Index rows
-with zero amplitude use a positive scale of one as required by MsaIndexScoreV2.
-The caller passes the scales into the score and attention operators.
-Calls without scale buffers retain the original query dtypes and layout.

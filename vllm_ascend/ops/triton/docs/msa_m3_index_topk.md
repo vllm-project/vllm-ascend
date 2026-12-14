@@ -95,33 +95,3 @@ ordinary candidates from the shared pack/merge; ordinary candidates must
 exclude these pages. CP supplies contiguous output buffers and preserves
 their addresses across graph replay. Scoring and legacy output layouts
 are unchanged.
-
-### Merging 16 candidates per shard
-
-For the CANN Indexer CP path, `merge_index_decode_topk16` reads the owned
-head slice directly from the gathered INT32 pairs. Input shape is
-`[TP, local_heads, tokens, 16, 2]` with contiguous rows and a potentially
-larger stride between ranks. TP2 and TP4 supply 32 and 64 candidates per row.
-At 320 or more token rows with equally partitioned heads, AllToAll sends
-each head to its owner. Smaller or uneven batches use AllGather and slicing.
-With TP4, four heads and forced recent pages, the exchange can send
-FP32 scores for up to 16 local pages. Prequantized INT8 queries extend
-this to 36 pages with no forced prefix and one forced recent page.
-The receive shape is `[4, 1, tokens, aligned_width]`. The kernel reads
-with the CANN row stride and recovers page IDs as `4 * column + source_rank`.
-When only the most recent page is forced, it reserves that page directly
-and sorts ties only if they cross the cutoff for the other 15 slots.
-
-The FP32 score cutoff reserves room for forced pages. Every page above
-the cutoff wins, and lower logical IDs win ties at the cutoff. The kernel
-inserts the forced initial and recent pages, filters invisible slots and
-sorts the selected IDs in ascending order for GBSA. It emits INT32 IDs
-`[local_heads, tokens, 16]` with trailing `-1` and INT32 counts
-`[local_heads, tokens]`. Padded rows have zero count.
-
-The kernel specializes on the TP width, page size and forced-page policy.
-Row count, token count, rank stride and decode query length vary at runtime.
-Other TopK widths use the separate merge and sorted postprocess.
-The A3 comparison against those two operations covers ties, nonfinite scores,
-strided head slices, padding and page boundaries in
-`test_msa_topk16_fused_merge_matches_split`.

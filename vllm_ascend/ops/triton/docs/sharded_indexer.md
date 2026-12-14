@@ -60,15 +60,3 @@ pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_candi
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_candidate_radix.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_pre_post.py -k local_lengths
 ```
-
-## MiniMax-M3 Indexer CP packing
-
-`pack_local_msa_candidates` takes local page IDs and scores of shape
-`[heads, tokens, K]` and a contiguous INT32 vector of `tokens` exclusive
-page limits. With interleave one, page `i` belongs at `i * world_size + rank`.
-The pack kernel masks negative IDs, IDs at or beyond the per-token limit,
-reserved initial pages and nonfinite scores. Each invalid candidate becomes
-`(-1, -inf)`. The result is an INT32 tensor of shape
-`[heads * tokens, K, 2]` with FP32 score bits in the second lane.
-The token count follows the runtime row count divided by the head count.
-The collective and its byte layout stay the same.
