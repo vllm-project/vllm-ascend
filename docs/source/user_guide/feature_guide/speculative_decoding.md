@@ -348,9 +348,17 @@ vllm serve /models/Qwen3.6-35B-A3B \
   --speculative-config '{"method":"dflash","model":"/models/run/draft","num_speculative_tokens":7,"draft_sample_method":"greedy","enforce_eager":true}'
 ```
 
-To capture the native MTP and residual draft in separate ACL graphs, set `"enforce_eager": false` in the speculative config and pass `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}'` for one- and two-request decode batches with this export. The first graph runs native MTP and T1 selection on exact, uniform verifier batches. The second runs the fixed-width draft and candidate selector using the current KV page tables. Prefill, mixed batches and startup memory profiling run eagerly. The worker logs the first replay of each phase. The draft graph masks both ends of the shared attention window on device. When the next block may exceed the model length, the draft falls back to eager execution.
+To capture the native MTP and residual draft in separate ACL graphs, set `"enforce_eager": false` in the speculative config and pass `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}'` for one- and two-request decode batches with this export. The first graph runs native MTP and T1 selection on exact, uniform verifier batches. The second runs the fixed-width draft and candidate selector using the current KV page tables. Prefill, mixed batches and startup memory profiling run eagerly. The worker logs the first replay of each phase. In the default mode, the draft graph masks both ends of the shared attention window on device. When the next block may exceed the model length, the draft falls back to eager execution.
 
 Use a single pipeline and data-parallel rank, PCP=DCP=1, and an unquantized LM head and draft KV cache. To compare acceptance across checkpoints, send the same prompts with `temperature=0` and compare the per-position acceptance reported by the server.
+
+To compare attention modes on the same residual draft, set `DMTP_ATTENTION=dflash` in your launch shell and add this argument to the command above. Merge the key into your existing JSON if you already pass `--additional-config`.
+
+```bash
+--additional-config "{\"draft_attention_mode\":\"${DMTP_ATTENTION:-anchor}\"}"
+```
+
+The shell expands the variable at startup. Restart with `DMTP_ATTENTION=anchor` to restore the default. The default shares a fixed left context boundary across all draft slots. Standard DFlash attention moves the boundary with each query, so acceptance can change on long prompts. Both modes keep bidirectional attention within the draft block, native MTP for T1, and the same selector. Compare per-position acceptance and latency with identical prompts and graph settings. The worker logs `DMTP2 draft_attention_mode` during initialization.
 
 ##### DFlash2
 

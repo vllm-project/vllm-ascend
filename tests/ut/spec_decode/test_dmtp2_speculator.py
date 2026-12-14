@@ -256,6 +256,10 @@ def test_dummy_run_profiles_t1_before_draft_without_kv(is_profile):
 
 
 def test_enforce_eager_disables_both_graphs(monkeypatch):
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.spec_decode.dmtp2.speculator.get_ascend_config",
+        lambda: SimpleNamespace(draft_attention_mode="dflash"),
+    )
     calls: list[CUDAGraphMode] = []
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.spec_decode.dflash.speculator.AscendDFlashSpeculator.init_cudagraph_manager",

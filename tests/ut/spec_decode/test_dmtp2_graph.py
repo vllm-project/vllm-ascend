@@ -14,7 +14,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
-from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import DMTPFirstTokenGraphManager, DMTPResidualGraphManager
+from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import (
+    DMTPDFlashGraphManager,
+    DMTPFirstTokenGraphManager,
+    DMTPResidualGraphManager,
+)
 from vllm_ascend.worker.v2.spec_decode.dmtp2.speculator import AscendDMTP2Speculator
 
 
@@ -82,6 +86,30 @@ def test_t1_rereads_verifier_states_and_last_valid_rows(monkeypatch):
         assert spec.t1_tokens.tolist() == [(r + rotation) % width for r in last_rows]
 
 
+def test_dflash_trunk_keeps_backend_metadata_and_t1_graph(monkeypatch):
+    from vllm_ascend.worker.v2.spec_decode.dmtp2 import speculator as module
+
+    monkeypatch.setattr(module, "get_ascend_config", lambda: SimpleNamespace(draft_attention_mode="dflash"))
+    spec = AscendDMTP2Speculator.__new__(AscendDMTP2Speculator)
+    spec.speculative_config = SimpleNamespace(enforce_eager=False)
+    spec.attn_cg_support = SimpleNamespace(min_cg_support=module.AttentionCGSupport.UNIFORM_BATCH)
+    spec.supports_decode_metadata_update = False
+    spec.model = SimpleNamespace(_mtp_attn_layer_names=lambda: ["mtp"])
+    spec.attn_backends = {"mtp": module.AscendAttentionBackend}
+    trunk = SimpleNamespace(needs_capture=lambda: True)
+    monkeypatch.setattr(module, "DMTPDFlashGraphManager", lambda owner: trunk)
+    monkeypatch.setattr(module, "DMTPFirstTokenGraphManager", lambda owner, names: names)
+    spec.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert spec.query_cudagraph_manager is trunk
+    assert spec.t1_graph == {"mtp"}
+    assert not spec.supports_decode_metadata_update
+
+    monkeypatch.setattr(AscendDFlash2Speculator, "_prepare_graph_forward", lambda self, n, md: md.update(live=n))
+    metadata = {}
+    spec._prepare_graph_forward(2, metadata)
+    assert metadata == {"live": 2}
+
+
 def test_residual_capture_reads_live_per_layer_pages(monkeypatch):
     tables = [torch.tensor([[2], [4], [6]]), torch.tensor([[1], [3], [5]])]
     groups = [
@@ -103,10 +131,11 @@ def test_residual_capture_reads_live_per_layer_pages(monkeypatch):
 
 
 @pytest.mark.parametrize("prefill,captured_reqs,expected", [(True, 2, False), (False, 3, False), (False, 2, True)])
-def test_residual_dispatch_preserves_eager_fallback(monkeypatch, prefill, captured_reqs, expected):
+@pytest.mark.parametrize("manager_class", [DMTPResidualGraphManager, DMTPDFlashGraphManager])
+def test_residual_dispatch_preserves_eager_fallback(monkeypatch, prefill, captured_reqs, expected, manager_class):
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_reqs=captured_reqs, num_tokens=captured_reqs * 8)
     monkeypatch.setattr(DFlashCudaGraphManager, "dispatch", lambda *args, **kwargs: desc)
-    manager = object.__new__(DMTPResidualGraphManager)
+    manager = object.__new__(manager_class)
     manager.decode_query_len = 8
     manager.speculator = SimpleNamespace(
         input_batch=SimpleNamespace(has_prefill=prefill, seq_lens_cpu_upper_bound=torch.tensor([20, 33])),

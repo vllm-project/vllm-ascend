@@ -57,10 +57,16 @@ def test_window_gather_with_poisoned_null_page(layout):
 
 
 @pytest.mark.parametrize("checkpoint_len, serving_len", [(16384, 135168), (262144, 135168)])
-def test_default_rope_covers_serving_positions(monkeypatch, checkpoint_len, serving_len):
+@pytest.mark.parametrize("mode,window", [("anchor", 2056), ("dflash", 2048)])
+def test_default_rope_covers_serving_positions(monkeypatch, checkpoint_len, serving_len, mode, window):
+    monkeypatch.setattr(qwen3_dmtp2, "get_ascend_config", lambda: SimpleNamespace(draft_attention_mode=mode))
+
     def init_parent(self, vllm_config, *, config, layer_idx):
         nn.Module.__init__(self)
         assert config.rope_parameters == {"rope_type": "default", "rope_theta": 10000000}
+        assert config.dflash_config["swa_window_size"] == window
+        if mode == "dflash":
+            assert config.is_causal is False and config.dflash_config["causal"] is False
         cache = torch.empty(config.max_position_embeddings, 1)
         self.self_attn = SimpleNamespace(rotary_emb=SimpleNamespace(cos_sin_cache=cache))
 
@@ -74,6 +80,12 @@ def test_default_rope_covers_serving_positions(monkeypatch, checkpoint_len, serv
     layer = T1ResidualDecoderLayer(runtime, config=config, layer_idx=0)
     assert layer.self_attn.rotary_emb.cos_sin_cache.shape[0] == max(checkpoint_len, serving_len)
     assert config.max_position_embeddings == checkpoint_len
+    assert "swa_window_size" not in config.dflash_config
+    if mode == "dflash":
+        layer.self_attn = lambda *, positions, hidden_states: hidden_states + positions[:, None]
+        positions = torch.arange(8)
+        hidden = torch.ones(8, 2)
+        torch.testing.assert_close(layer.attend(positions, hidden), hidden + positions[:, None])
 
 
 @pytest.mark.parametrize("window,anchors", [(3, [0, 3, 5]), (2048, [15, 2048, 2059])])
@@ -194,7 +206,7 @@ def test_window_layer_reads_current_page_table_and_ignores_padded_tail(monkeypat
         k_norm=nn.Identity(),
         rotary_emb=lambda p, q, k: (q, k),
     )
-    decoder = SimpleNamespace(self_attn=attention, slots=3, window=3)
+    decoder = SimpleNamespace(self_attn=attention, slots=3, window=3, use_dflash_attention=False)
     hidden = torch.randn(4, 16)
     positions = torch.tensor([5, 6, 7, 0])
     q, k, v = hidden[:3].split((8, 4, 4), dim=-1)

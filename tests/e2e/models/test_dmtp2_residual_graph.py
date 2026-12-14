@@ -66,7 +66,8 @@ def test_dmtp_window_capture_with_runtime_mode_none():
     not (os.getenv("DMTP_TARGET") and os.getenv("DMTP_DRAFT")),
     reason="Set DMTP_TARGET and DMTP_DRAFT to the verifier and the exported draft directory",
 )
-def test_residual_draft_graph_matches_eager(monkeypatch, capfd):
+@pytest.mark.parametrize("attention_mode", ["anchor", "dflash"])
+def test_residual_draft_graph_matches_eager(monkeypatch, capfd, attention_mode):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["List the first twenty prime numbers.", "Write a Python function that merges two sorted lists."]
@@ -82,6 +83,7 @@ def test_residual_draft_graph_matches_eager(monkeypatch, capfd):
             async_scheduling=False,
             disable_log_stats=False,
             enable_prefix_caching=False,
+            additional_config={"draft_attention_mode": attention_mode},
             compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "decode_cudagraph_capture_request_sizes": [1, 2]},
             speculative_config={
                 "method": "dflash",

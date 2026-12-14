@@ -29,6 +29,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.models.utils import maybe_prefix
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.utils import SWA_INT_MAX
 from vllm_ascend.models.dmtp2_residual import T1HiddenResidual, anchor_window_attention, target_mtp_weights
@@ -185,13 +186,12 @@ def _paged_anchor_attention(
 
 
 class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
-    """All slots in the standalone draft see the same context window."""
+    """Use an anchor-relative window by default, or DFlash per-query SWA."""
 
     def __init__(self, vllm_config, *, config, layer_idx, **kwargs):
         self.window = config.dflash_config["draft_layer_context_windows"][layer_idx]
         self.slots = config.dflash_config["block_size"]
-        # Reserve enough pages for the oldest visible prefix even at the last
-        # proposal slot. The exact window is applied at the anchor below.
+        self.use_dflash_attention = get_ascend_config().draft_attention_mode == "dflash"
         layer_config = copy(config)
         # Absolute positions in the draft use the serving position space even
         # when only a short sliding window is attended. Keep scaled RoPE's
@@ -201,7 +201,18 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
         rope_parameters = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
         if rope_parameters.get("rope_type", rope_parameters.get("type", "default")) == "default":
             layer_config.max_position_embeddings = max(config.max_position_embeddings, max_model_len)
-        layer_config.dflash_config = dict(config.dflash_config, use_swa=True, swa_window_size=self.window + self.slots)
+        if self.use_dflash_attention:
+            # The DFlash backend interprets the window relative to each query.
+            # Preserve the bidirectional block even on older sliding-only exports.
+            layer_config.is_causal = False
+            layer_config.dflash_config = dict(
+                config.dflash_config, use_swa=True, swa_window_size=self.window, causal=False
+            )
+        else:
+            # Reserve the full anchor window even at the last proposal slot.
+            layer_config.dflash_config = dict(
+                config.dflash_config, use_swa=True, swa_window_size=self.window + self.slots
+            )
         super().__init__(vllm_config, config=layer_config, layer_idx=layer_idx, **kwargs)
         cache_len = self.self_attn.rotary_emb.cos_sin_cache.shape[0]
         if cache_len < max_model_len:
@@ -210,6 +221,8 @@ class T1ResidualDecoderLayer(DFlash2Qwen3DecoderLayer):
             )
 
     def attend(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.use_dflash_attention:
+            return super().attend(positions, hidden_states)
         attention = self.self_attn
         layer = attention.attn
         context = get_forward_context()

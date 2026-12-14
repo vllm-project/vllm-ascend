@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -33,13 +34,18 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     prepare_prefill_inputs,
 )
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
     AscendDFlash2Speculator,
 )
-from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import DMTPFirstTokenGraphManager, DMTPResidualGraphManager
+from vllm_ascend.worker.v2.spec_decode.dmtp2.aclgraph import (
+    DMTPDFlashGraphManager,
+    DMTPFirstTokenGraphManager,
+    DMTPResidualGraphManager,
+)
 
 
 class AscendDMTP2Speculator(AscendDFlash2Speculator):
@@ -48,6 +54,7 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
     _speculator_name = "DMTP2"
     uses_target_seq_lens_cpu_for_fia = True
     t1_graph: DMTPFirstTokenGraphManager | None = None
+    use_dflash_attention = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -109,6 +116,9 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         self.t1_graph = None
+        mode = get_ascend_config().draft_attention_mode
+        self.use_dflash_attention = mode == "dflash"
+        logger.info_once("DMTP2 draft_attention_mode=%s", mode)
         if (
             self.speculative_config.enforce_eager
             or cudagraph_mode.decode_mode() != CUDAGraphMode.FULL
@@ -116,12 +126,15 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         ):
             super().init_cudagraph_manager(CUDAGraphMode.NONE)
             return
-        self.query_cudagraph_manager = DMTPResidualGraphManager(self)
+        if self.use_dflash_attention:
+            self.query_cudagraph_manager = DMTPDFlashGraphManager(self)
+        else:
+            self.query_cudagraph_manager = DMTPResidualGraphManager(self)
         if not self.query_cudagraph_manager.needs_capture():
             return
-        # The trunk rebuilds its window from persistent positions, slot
-        # mappings and device page tables inside the graph.
-        self.supports_decode_metadata_update = True
+        if not self.use_dflash_attention:
+            # Only the anchor path rebuilds its window entirely on device.
+            self.supports_decode_metadata_update = True
         names = set(self.model._mtp_attn_layer_names())
         if all(self.attn_backends.get(name) in (AscendAttentionBackend, AscendFlashAttentionBackend) for name in names):
             self.t1_graph = DMTPFirstTokenGraphManager(self, names)
@@ -133,6 +146,8 @@ class AscendDMTP2Speculator(AscendDFlash2Speculator):
         super().capture()
 
     def _prepare_graph_forward(self, num_reqs, attn_metadata):
+        if self.use_dflash_attention:
+            return super()._prepare_graph_forward(num_reqs, attn_metadata)
         # Keep upstream's hidden fusion, rejection-adjusted anchor and context
         # KV stores. Residual attention does not consume its FIA/FA query plan.
         super()._prepare_graph_forward(num_reqs, None)

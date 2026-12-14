@@ -12,24 +12,12 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.compilation.updatable_graph import ContextSource
 from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
+from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
-class DMTPResidualGraphManager(DFlashCudaGraphManager):
-    """Fixed-width query and selector; the residual layers read device page tables."""
-
-    def __init__(self, speculator):
-        super().__init__(
-            speculator.vllm_config,
-            speculator.device,
-            CUDAGraphMode.FULL_DECODE_ONLY,
-            {speculator.num_query_per_req: speculator.max_num_reqs},
-        )
-        self.speculator = speculator
-
-    def capture(self, *args, **kwargs):
-        with communicator_switch(), model_capture_wrapper(self.speculator, False):
-            super().capture(*args, **kwargs)
+class _DMTPTrunkDispatch:
+    """Both attention modes require exact decode batches with a full live block."""
 
     def dispatch(self, num_reqs, num_tokens, uniform_token_count, num_active_loras, **kwargs):
         desc = super().dispatch(num_reqs, num_tokens, uniform_token_count, num_active_loras, **kwargs)
@@ -50,6 +38,37 @@ class DMTPResidualGraphManager(DFlashCudaGraphManager):
     def run_fullgraph(self, desc):
         logger.info_once("ACL graph replay is active for the DMTP2 residual draft trunk.")
         return super().run_fullgraph(desc)
+
+
+class DMTPResidualGraphManager(_DMTPTrunkDispatch, DFlashCudaGraphManager):
+    """Fixed-width query and selector; the residual layers read device page tables."""
+
+    def __init__(self, speculator):
+        super().__init__(
+            speculator.vllm_config,
+            speculator.device,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            {speculator.num_query_per_req: speculator.max_num_reqs},
+        )
+        self.speculator = speculator
+
+    def capture(self, *args, **kwargs):
+        with communicator_switch(), model_capture_wrapper(self.speculator, False):
+            super().capture(*args, **kwargs)
+
+
+class DMTPDFlashGraphManager(_DMTPTrunkDispatch, DFlashAclGraphManager):
+    """Use DFlash's normal capture and live FIA task updates for the trunk."""
+
+    def __init__(self, speculator):
+        super().__init__(
+            speculator.vllm_config,
+            speculator.device,
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            {speculator.num_query_per_req: speculator.max_num_reqs},
+            speculator=speculator,
+        )
+        self.update_stream = speculator.update_stream
 
 
 class DMTPFirstTokenGraphManager(DFlashCudaGraphManager):
