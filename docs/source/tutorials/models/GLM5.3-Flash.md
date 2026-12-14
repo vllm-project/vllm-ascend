@@ -178,19 +178,10 @@ list alone does not establish that a container has released its devices.
 
     Start the Docker container on each node.
 
-    If you use the A2 KV Cache Pool deployment with SSD offload, mount a
-    fast, writable host SSD directory into the container on **all four nodes**.
-    The mount is required: creating `/mnt/mooncake_offload` inside the
-    container without it writes to the container's overlay filesystem and can
-    exhaust the container root filesystem. Replace the host path below with a
-    local SSD filesystem that has sufficient capacity and permissions for the
-    container user.
-
     ```shell
 
     export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend
-    export MOONCAKE_SSD_PATH=/path/to/host/ssd
 
     docker run --rm \
     -e ASCEND_VISIBLE_DEVICES=0-7 \
@@ -203,7 +194,6 @@ list alone does not establish that a container has released its devices.
     -v /usr/local/sbin:/usr/local/sbin \
     -v /etc/hccn.conf:/etc/hccn.conf:ro \
     -v /root/.cache:/root/.cache \
-    -v "$MOONCAKE_SSD_PATH:/mnt/mooncake_offload" \
     -it $IMAGE bash
     ```
 
@@ -222,11 +212,6 @@ list alone does not establish that a container has released its devices.
     [installation guide](../../getting_started/installation.md) and use the
     matching vLLM, vLLM-Ascend, and Transformers dependencies for the checked-out
     revision.
-
-    Before starting the pool, verify the mount inside the container with
-    `df -h /mnt/mooncake_offload` and ensure that the path is writable. The
-    `enable_ssd_offload` configuration in the A2 KV Cache Pool section assumes this
-    host-to-container mount is present.
 
 ## 5 Online Service Deployment
 
@@ -358,7 +343,9 @@ Only the key parameters specific to this model/scenario are described below. `ma
 - `--attention-config.indexer_kv_dtype`: Uses FP8 KPool indexer cache on 950DT products, independently of `--kv-cache-dtype`. The A3 series example leaves the indexer cache dtype at its default.
 - `--mamba-ssm-cache-dtype bfloat16`: Uses BF16 SSM state in the A3 series single-node example.
 - `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'`: Enables graph capture for the decode phase only, improving decode performance by reducing kernel launch overhead.
-- `--limit-mm-per-prompt '{"image":1,"video":0}'`: Allows at most one image per prompt and disables video input where specified. A3 ordinary PD uses `'{"image":1}'` to limit image input only.
+- `--limit-mm-per-prompt '{"image":1,"video":0}'`: Allows at most one image per prompt and disables video input where specified.
+  [A3 ordinary PD](#glm53-flash-5-3-a3) uses `'{"image":7,"video":0}'` for up to seven images and no video.
+  The [A3 pool example](#glm53-flash-5-4-a3) uses `'{"image":1}'`.
 - `--speculative-config`: Enables Multi-Token Prediction (MTP) speculative decoding with the DeepSeek-style MTP draft head of GLM-5.3-Flash. The single-node examples use five speculative tokens. GLM-5.3-Flash supports MTP draft graph execution.
 
 ### 5.2 Multi-Node Colocated Deployment
@@ -495,18 +482,18 @@ role scripts on each node. Use this tutorial's launcher, rather than a different
 copy found in an older image; its arguments and DP1 handling are part of these
 examples. Use `python3` in the same environment as `vllm`.
 
-With `--net=host`, `LOCAL_IP` is this host's peer-reachable communication IP,
-and `NIC_NAME` is the interface that owns it. Inspect them inside the container:
+With `--net=host`, the container shares the host's network interfaces.
+Run these commands inside each container to identify the interface and IPv4 address.
 
 ```shell
-ip -br -4 addr
-ip route get "<PEER_HOST_IP>"
+ifconfig -a
+route -n
 ```
 
-The route's `src` and `dev` identify the selected source IP and interface.
-Confirm they are the intended communication network on both hosts. Use that
-interface for the socket variables and its IP for `HCCL_IF_IP` and
-`VLLM_HOST_IP`.
+Find the route to the peer host in `route -n`. Set `NIC_NAME` to its `Iface`
+and `LOCAL_IP` to the peer-reachable IPv4 address listed for that interface
+by `ifconfig -a`. Use the same interface for the socket variables and the
+same address for `HCCL_IF_IP` and `VLLM_HOST_IP`.
 
 ```python
 import argparse
@@ -1855,8 +1842,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     Use the common A2 Prefill/Decode templates and PCP-aware launcher from
     [Section 5.3](#glm53-flash-5-3-a2) as the baseline. This subsection gives
-    only the pool-specific configuration; it does not repeat the serving or
-    proxy scripts. Keep the Section 5.3 model parameters, including prefix
+    the pool-specific changes and the proxy command. Keep the Section 5.3
+    model parameters, including prefix
     caching and MTP with three speculative tokens.
 
     The pool topology is Prefill DP2/TP1/PCP8 and Decode DP8/TP2/PCP1.
@@ -1876,8 +1863,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
     | Role | Engines | API endpoints |
     | --- | --- | --- |
-    | Prefill | P0 rank 0; P1 rank 1 | P0:8000; P1:8000 |
-    | Decode | D0 ranks 0-3; D1 ranks 4-7 | D0:8000-8003; D1:8000-8003 |
+    | Prefill | P0 rank 0; P1 rank 1 | P0:9081, P1:9082 |
+    | Decode | D0 ranks 0-3; D1 ranks 4-7 | D0:9900-9903, D1:9900-9903 |
     | Pool proxy | one proxy instance | listen on 28000; route to both Prefill endpoints and all eight Decode endpoints |
 
     Keep `MooncakeConnectorV2` for Prefill-to-Decode KV transfer and configure
@@ -2059,12 +2046,30 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     MetaService ports 5000/6000 and metrics port 8009 are reachable from all
     engine nodes.
 
-    Use the Section 5.3 launcher commands for the Prefill and Decode nodes with the pool
-    role settings above. Wait for all eight Decode APIs on ports 8000-8003 and
-    both Prefill APIs on port 8000 to become ready, and confirm the Memcache
-    LocalServices initialize before starting the existing proxy on port 28000.
-    Route it to both Prefill endpoints and all eight Decode endpoints, then
-    send the functional-verification requests from Section 6.
+    Use the [Section 5.3 launcher commands](#glm53-flash-5-3-a2) with the pool
+    role settings above. Wait for `P0:9081`, `P1:9082` and ports `9900-9903`
+    on each of D0 and D1. Confirm that the Memcache LocalServices are ready.
+
+    Start the pool proxy with both Prefill endpoints and all eight Decode endpoints.
+
+    ```shell
+    P0_IP="<PREFILL_NODE0_IP>"
+    P1_IP="<PREFILL_NODE1_IP>"
+    D0_IP="<DECODE_NODE0_IP>"
+    D1_IP="<DECODE_NODE1_IP>"
+
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
+    python3 /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+      --host 0.0.0.0 \
+      --port 28000 \
+      --prefiller-hosts "$P0_IP" "$P1_IP" \
+      --prefiller-ports 9081 9082 \
+      --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
+      --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
+    ```
+
+    Send the [functional verification requests](#6-functional-verification)
+    to the pool proxy on port `28000`.
 
     Warm the pool with a prompt longer than one cache block, then repeat the
     same prefix on a different Prefill rank. Check both Prefill launch logs for
