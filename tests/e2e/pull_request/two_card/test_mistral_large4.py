@@ -54,6 +54,7 @@ class MistralLarge4ParallelWorker(MistralLarge4Worker):
         # MoE is sharded along the intermediate size instead.
         assert experts.moe_config.ep_size == 1, experts.moe_config.ep_size
         assert experts.routed_experts.local_num_experts == NUM_EXPERTS
+        assert self.model_runner.model.num_local_physical_experts == experts.routed_experts.local_num_experts
         return True
 
     def _routed_experts(self):

@@ -7,6 +7,7 @@ import math
 from typing import Any, TypedDict
 
 import pytest
+import torch
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
@@ -92,10 +93,7 @@ class MistralLarge4Worker:
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
     def check_mistral_large4_paths(self) -> bool:
-        from vllm_ascend.models.mistral_large4 import (
-            AscendMistralMLAAttention,
-            has_shared_kv_skip,
-        )
+        from vllm_ascend.models.mistral_large4 import AscendMistralMLAAttention
 
         model = self.model_runner.model
         # DummyModelLoader skips the model's load_weights hook, which normally
@@ -121,11 +119,6 @@ class MistralLarge4Worker:
         for moe_layer in model.moe_layers:
             assert moe_layer.ascend_shared_experts.enable_block_fp8_swiglu_mx
 
-        # The write skip is on the borrowing layers and nowhere else: a missed
-        # layer would overwrite the latent cache it reads, silently.
-        shared = [i for i, attn in enumerate(attentions) if has_shared_kv_skip(attn.attn.impl)]
-        assert shared == SHARING_LAYERS, f"{shared} != {SHARING_LAYERS}"
-
         # The per-layer patterns survived the reduced config.
         assert [attn.spec.kv_source_layer for attn in attentions] == KV_SOURCE_LAYERS
         assert [attn.spec.use_rope for attn in attentions] == [not nope for nope in NOPE_FLAGS]
@@ -135,6 +128,30 @@ class MistralLarge4Worker:
         for i in SHARING_LAYERS:
             assert not hasattr(attentions[i], "kv_a_proj_with_mqa")
         return True
+
+    def watch_shared_kv_cache(self) -> None:
+        layers = self.model_runner.model.model.layers
+        self.shared_kv_checks = 0
+        for index in SHARING_LAYERS:
+            attention = layers[index].self_attn
+            owner = layers[attention.spec.kv_source_layer].self_attn
+            snapshots: list[tuple[torch.Tensor, ...]] = []
+
+            def before(module, inputs, owner=owner, snapshots=snapshots):
+                cache = owner.attn.kv_cache
+                assert cache
+                snapshots.append(tuple(tensor.clone() for tensor in cache))
+
+            def after(module, inputs, output, owner=owner, snapshots=snapshots):
+                for actual, expected in zip(owner.attn.kv_cache, snapshots.pop(), strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+                self.shared_kv_checks += 1
+
+            attention.register_forward_pre_hook(before)
+            attention.register_forward_hook(after)
+
+    def shared_kv_cache_was_checked(self) -> bool:
+        return self.shared_kv_checks >= len(SHARING_LAYERS)
 
     def decode_graphs_captured(self) -> tuple[bool, str]:
         """Whether the decode path really ended up captured, and what it is.
@@ -261,6 +278,10 @@ def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager
         if not enforce_eager:
             captured = runner.model.collective_rpc("decode_graphs_captured")
             assert captured and all(flag for flag, _ in captured), captured
+        if enforce_eager:
+            runner.model.collective_rpc("watch_shared_kv_cache")
         baseline = _generate(runner)
         replay = _generate(runner)
+        if enforce_eager:
+            assert runner.model.collective_rpc("shared_kv_cache_was_checked") == [True]
     _assert_replay_matches(baseline, replay)

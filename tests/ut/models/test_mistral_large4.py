@@ -165,62 +165,6 @@ def test_restore_modelslim_mxfp8_kv_projection_checks_scale_shape():
         )
 
 
-# --------------------------------------------------------------- KV sharing
-
-
-@pytest.mark.parametrize("nested", [False, True])
-def test_shared_kv_skip_narrows_the_slot_mapping_to_nothing(nested):
-    """A borrowing layer must write no latent rows at all."""
-    impl = _Impl()
-    attn = SimpleNamespace(impl=None, mla_attn=SimpleNamespace(impl=impl)) if nested else SimpleNamespace(impl=impl)
-    ml4.adopt_shared_kv_skip(SimpleNamespace(attn=attn))
-    assert ml4.has_shared_kv_skip(impl)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(8, dtype=torch.int32))
-
-    mapped = impl._get_sfa_kv_slot_mapping(metadata)
-
-    assert mapped.numel() == 0
-    # A zero-row view, not a sentinel: -1 would scatter onto the last slot.
-    assert mapped.dtype == torch.int32
-
-
-def test_adopt_installs_the_skip_on_borrowing_layers_only():
-    # Layer 35 owns its cache; 39 and 43 read it. Mirrors the real pattern.
-    model = _Model([_spec(35, 35), _spec(38, 38), _spec(39, 35), _spec(43, 35)])
-
-    shared = ml4.adopt_ascend_modules(model)
-
-    assert shared == 2
-    installed = [ml4.has_shared_kv_skip(layer.attn.impl) for layer in model.layers]
-    assert installed == [False, False, True, True]
-
-
-def test_adopt_is_idempotent():
-    """A second walk must leave the installed skip alone.
-
-    Comparing the impl's type would pass for free, since the skip no longer
-    changes it. What has to hold is that the override itself is not replaced:
-    reinstalling would wrap the function already in the instance dict.
-    """
-    model = _Model([_spec(39, 35)])
-
-    ml4.adopt_ascend_modules(model)
-    impl = model.layers[0].attn.impl
-    first = impl._get_sfa_kv_slot_mapping
-    ml4.adopt_ascend_modules(model)
-
-    assert model.layers[0].attn.impl is impl
-    assert impl._get_sfa_kv_slot_mapping is first
-
-
-def test_the_skip_refuses_a_layer_with_no_impl():
-    attn = _attn(_spec(39, 35))
-    attn.attn = SimpleNamespace(impl=None)
-
-    with pytest.raises(ValueError, match="overwrite the latent cache"):
-        ml4.adopt_shared_kv_skip(attn)
-
-
 # -------------------------------------------------------------- CUDA paths
 
 
@@ -561,8 +505,8 @@ def test_a_dense_config_is_left_alone(monkeypatch):
 class _FakeMoE:
     """Stands in for upstream's MistralMoE, counting expert-map rewrites."""
 
-    def __init__(self):
-        self.experts = SimpleNamespace(remaps=0)
+    def __init__(self, local_num_experts):
+        self.experts = SimpleNamespace(remaps=0, local_num_experts=local_num_experts)
         self.experts.update_expert_map = self._remap
 
     def _remap(self):
@@ -583,13 +527,12 @@ def _eplb_config(num_redundant_experts=0, n_shared_experts=1, n_routed_experts=1
     )
 
 
-def _moe_view(monkeypatch, num_moe=3, num_dense=1, ep_size=8, **config_kwargs):
+def _moe_view(monkeypatch, num_moe=3, num_dense=1, local_num_experts=16, **config_kwargs):
     """Build the mixin over a stage of ``num_moe`` MoE and ``num_dense`` dense layers."""
     monkeypatch.setattr(ml4, "MistralMoE", _FakeMoE)
-    monkeypatch.setattr(ml4, "get_ep_group", lambda: SimpleNamespace(world_size=ep_size))
 
     layers = [SimpleNamespace(mlp=object()) for _ in range(num_dense)]
-    layers += [SimpleNamespace(mlp=_FakeMoE()) for _ in range(num_moe)]
+    layers += [SimpleNamespace(mlp=_FakeMoE(local_num_experts)) for _ in range(num_moe)]
 
     view = ml4.MistralLarge4MixtureOfExperts()
     view.model = SimpleNamespace(layers=layers)
@@ -605,8 +548,8 @@ def test_only_moe_layers_of_this_stage_are_collected(monkeypatch):
     assert view.expert_weights == []
 
 
-def test_counts_come_from_the_config_and_the_expert_parallel_group(monkeypatch):
-    view = _moe_view(monkeypatch, ep_size=8, n_shared_experts=1)
+def test_counts_come_from_the_config_and_the_local_expert_layout(monkeypatch):
+    view = _moe_view(monkeypatch, n_shared_experts=1)
 
     assert view.num_routed_experts == 128
     assert view.num_logical_experts == 128
@@ -618,7 +561,7 @@ def test_counts_come_from_the_config_and_the_expert_parallel_group(monkeypatch):
 
 
 def test_redundant_experts_widen_the_physical_placement(monkeypatch):
-    view = _moe_view(monkeypatch, ep_size=8, num_redundant_experts=16)
+    view = _moe_view(monkeypatch, local_num_experts=18, num_redundant_experts=16)
 
     assert view.num_logical_experts == 128
     assert view.num_physical_experts == 144
@@ -637,7 +580,7 @@ def test_a_stage_without_moe_layers_reports_no_experts(monkeypatch):
 
 
 def test_rebalancing_rewrites_the_counts_and_remaps_every_layer(monkeypatch):
-    view = _moe_view(monkeypatch, num_moe=3, ep_size=8, num_redundant_experts=16)
+    view = _moe_view(monkeypatch, num_moe=3, local_num_experts=18, num_redundant_experts=16)
 
     view.update_physical_experts_metadata(144, 18)
 
@@ -647,7 +590,7 @@ def test_rebalancing_rewrites_the_counts_and_remaps_every_layer(monkeypatch):
 
 
 def test_rebalancing_refuses_to_resize_the_local_expert_slots(monkeypatch):
-    view = _moe_view(monkeypatch, ep_size=8)
+    view = _moe_view(monkeypatch)
 
     with pytest.raises(AssertionError):
         view.update_physical_experts_metadata(128, 8)

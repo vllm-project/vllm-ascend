@@ -36,7 +36,6 @@ What this module does replace:
 * **``record_logical_topk_ready``.** Upstream calls it on the attention impl
   for sparse layers. The Ascend SFA impl has no such method, so the call is
   made only where it exists.
-* **The KV-sharing write.** See :func:`adopt_shared_kv_skip`.
 * **FlashComm1.** Keep residual, normalization and MoE token rows sharded,
   gathering attention inputs and reduce-scattering its output projection.
   Model outputs and DSpARK taps retain their original full-token layout.
@@ -116,8 +115,6 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, KRoPEFusion
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 
-_SHARED_KV_SKIP_MARKER = "_ascend_shared_kv_skip"
-
 
 def _produces_topk_for_shared_layers(config: Any, spec: Any) -> bool:
     """Whether this indexer layer feeds a following shared-index layer."""
@@ -129,71 +126,6 @@ def _produces_topk_for_shared_layers(config: Any, spec: Any) -> bool:
         and next_layer < len(index_sharing)
         and index_sharing[next_layer] == "shared"
     )
-
-
-def has_shared_kv_skip(impl: Any) -> bool:
-    """Whether the KV-sharing write skip is installed on *impl*."""
-    return bool(getattr(impl, _SHARED_KV_SKIP_MARKER, False))
-
-
-def adopt_shared_kv_skip(attn: nn.Module) -> None:
-    """Stop a KV-sharing layer from writing over the cache it borrows.
-
-    Nine of the 72 layers hold no KV compression weights: they read layer 35's
-    576-wide latent and expand it with their own ``kv_b_proj``. Upstream
-    expresses that by handing those layers ``kv_sharing_target_layer_name`` and
-    feeding them a never-written zero latent.
-
-    On Ascend that argument is only half honoured. ``AscendSFAImpl`` reads it
-    when it resolves *indexer* metadata, which is what we want — the borrowing
-    layer should read the source layer's indexer cache. But the main latent
-    write runs unconditionally through ``_get_sfa_kv_slot_mapping``, so the
-    layer would scatter its zero latent into the slots it is supposed to be
-    reading. The failure is silent: the model runs and produces fluent, wrong
-    output.
-
-    (``AscendMLAImpl`` is worse: it accepts ``kv_sharing_target_layer_name``
-    in its constructor and never reads it at all. Mistral Large 4 selects the
-    SFA backend, so that path is not taken here.)
-
-    Narrowing the slot mapping to zero rows is the one hook that covers every
-    write site, since all of them route through this method.
-
-    The override is installed on the instance, not by reassigning ``__class__``
-    to a subclass carrying a mixin. That reassignment is refused for this
-    chain: ``AttentionImplBase`` derives from ``abc.ABC`` and ``Generic`` and
-    declares no slots, so it is the class that adds the instance dict, and a
-    mixin in front of it adds one too. CPython compares the two layouts and
-    raises::
-
-        TypeError: __class__ assignment:
-        'AscendSharedKVAscendSFAImpl' object layout differs from 'AscendSFAImpl'
-
-    A function in the instance dict shadows the method for this impl alone and
-    needs no class. Stored unbound on purpose: attribute lookup from ``self``
-    finds it before the class attribute and does not bind it, so it receives
-    the single argument the call site passes.
-    """
-    inner = getattr(attn, "attn", None)
-    impl = getattr(inner, "impl", None)
-    if impl is None:
-        impl = getattr(getattr(inner, "mla_attn", None), "impl", None)
-    if impl is None:
-        raise ValueError(
-            "KV-sharing layer has no attention impl to install the write skip on; "
-            "refusing to run, because the layer would otherwise overwrite the "
-            "latent cache it borrows."
-        )
-    if has_shared_kv_skip(impl):
-        return
-
-    def _get_sfa_kv_slot_mapping(attn_metadata: Any) -> torch.Tensor:
-        # A zero-row mapping, not a sentinel value: the Ascend scatter writes
-        # at the indices it is given, so -1 would land on the last slot.
-        return attn_metadata.slot_mapping[:0]
-
-    impl._get_sfa_kv_slot_mapping = _get_sfa_kv_slot_mapping
-    setattr(impl, _SHARED_KV_SKIP_MARKER, True)
 
 
 def install_log_positions_hook(attention: "AscendMistralMLAAttention", impl: Any) -> None:
@@ -223,7 +155,7 @@ def install_log_positions_hook(attention: "AscendMistralMLAAttention", impl: Any
         if isinstance(backend, AscendMistralIndexerBackend):
             backend.log_positions = log_positions
 
-    # Stored unbound on purpose, as in adopt_shared_kv_skip: the op looks the
+    # Stored unbound on purpose: the op looks the
     # hook up on the instance, which does not bind it, so it receives the
     # single argument the call site passes.
     attention.attn.set_log_positions = set_log_positions
@@ -674,18 +606,14 @@ def prepare_indexer_for_ascend(indexer: nn.Module, config: Any) -> nn.Module:
     return indexer
 
 
-def adopt_ascend_modules(model: nn.Module) -> int:
+def adopt_ascend_modules(model: nn.Module) -> None:
     """Switch every attention module to the Ascend subclass, in place.
-
-    Returns the number of KV-sharing layers the write skip was installed on, so
-    a caller can check it against the config rather than trusting the walk.
 
     The subclass adds no state, so switching ``__class__`` after construction
     leaves parameters and buffers alone. The aux stream and its events are
     dropped here as well: they are built in upstream's constructor and are
     never used once the forward is serial.
     """
-    shared = 0
     for module in model.modules():
         if not isinstance(module, MistralMLAAttention):
             continue
@@ -693,10 +621,6 @@ def adopt_ascend_modules(model: nn.Module) -> int:
             module.__class__ = AscendMistralMLAAttention
         module.indexer_stream = None
         module.indexer_events = []
-        if module.spec.shares_kv:
-            adopt_shared_kv_skip(module)
-            shared += 1
-    return shared
 
 
 def _reject_unsupported(vllm_config: VllmConfig) -> None:
@@ -1021,9 +945,7 @@ class MistralLarge4MixtureOfExperts(MixtureOfExperts):
         self.num_logical_experts = self.num_routed_experts
         self.num_redundant_experts = eplb_config.num_redundant_experts
         self.num_physical_experts = self.num_logical_experts + self.num_redundant_experts
-        # vLLM refuses EPLB without expert parallelism, so the physical
-        # experts are spread over exactly the expert-parallel group.
-        self.num_local_physical_experts = self.num_physical_experts // get_ep_group().world_size
+        self.num_local_physical_experts = self.moe_layers[0].local_num_experts
 
     def update_physical_experts_metadata(
         self,
@@ -1129,17 +1051,7 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         self.model.specialized_decode = None
         _adopt_flashcomm1(self.model, vllm_config)
 
-        shared = adopt_ascend_modules(self)
-        specs = self.model.layer_specs
-        if isinstance(self.model, AscendMistralPipelineModel):
-            specs = specs[self.model.start_layer : self.model.end_layer]
-        expected = sum(spec.shares_kv for spec in specs)
-        if shared != expected:
-            raise ValueError(
-                f"Installed the KV-sharing write skip on {shared} layers, but "
-                f"the config declares {expected}. Refusing to run: a missed "
-                f"layer would overwrite the latent cache it borrows."
-            )
+        adopt_ascend_modules(self)
 
         self.extract_moe_parameters(vllm_config)
         # Mistral enables the eligible block-FP8 fusion on its own shared experts.
