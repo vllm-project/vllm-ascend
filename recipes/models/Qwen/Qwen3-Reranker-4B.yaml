@@ -70,9 +70,9 @@ strategy_overrides:
 guide: |
   ## Overview
 
-context_length reflects the model card (40k). The launch defaults to
---max-model-len 8192 for A3 single-NPU headroom; raise toward 40960 only
-if VRAM allows.
+  context_length reflects the model card (40k). The launch defaults to
+  --max-model-len 8192 for A3 single-NPU headroom; raise toward 40960 only
+  if VRAM allows.
 
 
   Qwen3-Reranker-4B on Ascend Atlas 800 A3 with the pooling runner and
