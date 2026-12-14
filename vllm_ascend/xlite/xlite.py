@@ -754,6 +754,7 @@ class XliteWrapper:
         self.freq_cis = self.adapter_xlite_model.rope_cossin_cache
         xlite_config = self.adapter_xlite_model.xlite_config
         self.xlite_config = xlite_config
+        self.tensor_pool_size_mib = self.xlite_model.get_tensor_pool_size()
         self.xlite_rt: Runtime | None = None
         self._runtime_initialized: bool = False
         # The xlite token budget: batches with more tokens (max across DP ranks) are routed to the native runnable.
@@ -786,7 +787,7 @@ class XliteWrapper:
             moe_tp_size=xlite_config.moe_tp_size,
             moe_ep_size=xlite_config.moe_ep_size,
         )
-        rt_pool_size = self.xlite_model.get_tensor_pool_size()
+        rt_pool_size = self.tensor_pool_size_mib
         if torch.distributed.get_rank() == 0:
             logger.info("xlite runtime pool size: %s MB", rt_pool_size)
         if self.xlite_rt.init_tensor_pool(rt_pool_size) != 0:
