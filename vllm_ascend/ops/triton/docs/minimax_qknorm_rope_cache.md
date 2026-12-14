@@ -108,7 +108,10 @@ Performance coverage lives in e2e rather than a separate `benchmarks/` script.
 FP8-query tests compare the fused output byte-for-byte with the original BF16
 query followed by native clamp and cast. They also check unchanged index query,
 cache writes, saturation, empty/padded inputs, and graph replay with changed
-positions. Special-value cases preserve NaN locations, saturate positive and
+positions. The 8- and 16-head cases exercise prefill and mixed decode/prefill
+positions and cache slots directly on the Triton operator. They do not require
+the model indexer or CANN sparse attention extensions.
+Special-value cases preserve NaN locations, saturate positive and
 negative infinity to +/-448, and compare all non-NaN FP8 bits, including signed
 zero. The `QUERY_FP8` constexpr and query pointer dtype introduce two
 intentional output variants; request counts remain runtime bounds.
@@ -151,8 +154,4 @@ tests require A5. CPU mocks alone do not establish that contract or a speedup.
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
 ```
-
-The same FP8-query tests are exposed to A5 PR CI through
-`tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache_fp8_a5.py`.
