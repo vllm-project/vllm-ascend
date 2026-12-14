@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Experimental single-launch Q/K/V preparation for C8 MXFP8 QFA.
 
-This path deliberately requires opt-in until byte parity against the installed
-CANN DynamicMxQuant and AscendQuantV2 kernels has been checked on an Ascend 950.
+This path deliberately requires opt-in while model accuracy and production
+serving performance are being validated across supported Ascend 950 setups.
 """
 
 import torch
 from vllm.triton_utils import tl, triton
+
+from vllm_ascend.device.device_config import is_950
 
 
 @triton.jit
@@ -20,7 +22,9 @@ def _mx_fp8_row(values):
     scale = (exponent << 23).to(tl.float32, bitcast=True)
     normalized = groups / scale[:, None]
     quantized = tl.minimum(tl.maximum(normalized, -448.0), 448.0).to(tl.float8e4nv)
-    return tl.reshape(quantized.to(tl.uint8, bitcast=True), (256,)), exponent.to(tl.uint8)
+    # CANN encodes an all-zero MX group with scale byte 0.
+    stored_exponent = tl.where(amax == 0, 0, exponent)
+    return tl.reshape(quantized.to(tl.uint8, bitcast=True), (256,)), stored_exponent.to(tl.uint8)
 
 
 @triton.jit
@@ -76,14 +80,20 @@ def _fused_c8_mxfp_prep_kernel(
 
 def can_fuse_c8_mxfp_prep(query, key, value, v_recip, kv_cache, metadata) -> bool:
     """Limit the draft to the profiled Qwen3.6-35B C8 geometry."""
-    if len(kv_cache) < 4 or query.dtype != torch.bfloat16 or query.ndim != 3 or query.device.type != "npu":
+    if len(kv_cache) != 4 or query.dtype != torch.bfloat16 or query.ndim != 3 or query.device.type != "npu":
+        return False
+    if not is_950():
         return False
     if metadata.num_actual_tokens <= 0 or query.shape[0] != metadata.num_actual_tokens:
         return False
     if query.shape[1:] != (16, 256) or not query.is_contiguous():
         return False
+    if (key is None) != (value is None):
+        return False
     if key is not None:
-        if value is None or key.shape[1:] != (2, 256) or value.shape[1:] != (2, 256):
+        if key.shape[1:] != (2, 256) or value.shape[1:] != (2, 256):
+            return False
+        if key.shape[0] != metadata.num_actual_tokens or value.shape[0] != metadata.num_actual_tokens:
             return False
         if key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
             return False
