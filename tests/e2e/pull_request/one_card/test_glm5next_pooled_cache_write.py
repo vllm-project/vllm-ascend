@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -329,3 +330,38 @@ def test_business_shape_index_packing_in_place():
     expected[:3, 2048] = torch.tensor([65536, -1, 65540], dtype=torch.int32, device="npu")
     torch.testing.assert_close(indices, expected, rtol=0, atol=0)
     assert result.data_ptr() == indices.data_ptr()
+
+
+@pytest.mark.parametrize("use_output_buffer", [False, True], ids=["allocated", "shared"])
+@torch.inference_mode()
+def test_pack_pool_ids_with_short_history_and_padded_rows(use_output_buffer):
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "npu"
+    # Slice two columns out of four so each row has its own guard values.
+    source = torch.tensor(
+        [[71, 0, 1, 72], [73, 0, 1, 74], [75, 3, -2, 76], [77, -1, 0, 78], [79, 1, 0, 80]],
+        dtype=torch.int32,
+        device=device,
+    )
+    original = source.clone()
+    metadata = SimpleNamespace(
+        positions=torch.tensor([1, 6, 18, 19], device=device),
+        cum_query_lens=torch.tensor([2, 4], device=device),
+    )
+    # The fifth input row is padding. The sixth output row is spare capacity.
+    storage = torch.full((6, 15), 99, dtype=torch.int32, device=device) if use_output_buffer else None
+    output = storage[:, 1:-1] if storage is not None else None
+    result = adapters.pack_keypool_indices(source[:, 1:3], metadata, 8, 4, output, pooled_indices=True)
+
+    expected = torch.full((5, 11), -1, dtype=torch.int32)
+    expected[0, :2] = torch.tensor([0, 1])  # Only a tail, no completed pool.
+    expected[1, :7] = torch.arange(7)  # A four-token history followed immediately by its tail.
+    expected[2, :4] = torch.tensor([12, 13, 14, 15])
+    expected[2, 8:] = torch.tensor([16, 17, 18])
+    expected[3, 4:8] = torch.arange(4)  # Position 19 completes a pool and has no tail.
+    torch.testing.assert_close(result.cpu(), expected.unsqueeze(1))
+    torch.testing.assert_close(source, original)
+    if storage is not None:
+        expected_storage = torch.full((6, 15), 99, dtype=torch.int32)
+        expected_storage[:5, 1:12] = expected
+        expected_storage[:5, 12:14] = -1  # Alignment columns inside the output view.
+        torch.testing.assert_close(storage.cpu(), expected_storage)
