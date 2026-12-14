@@ -208,12 +208,8 @@ private:
         AscendC::LocalTensor<float> yLocal = outBufferY_.Get<float>();
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
 
-#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
         // outBufferY_ is filled by SetValue (scalar); order it before Muls.
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
-#else
-        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
-#endif
         Muls(yOutLocal, yLocal, scale_, maxLoRARank_);
         AscendC::PipeBarrier<PIPE_V>();
 
