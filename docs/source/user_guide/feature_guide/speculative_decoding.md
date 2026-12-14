@@ -1,5 +1,7 @@
 # Speculative Decoding Guide
 
+This guide shows how to use Speculative Decoding with vLLM Ascend, covering the speculator-verifier principle, supported methods, sampling and verification settings, configuration parameters, and feature verification; it applies to users deploying LLM inference on Ascend NPUs.
+
 ## Feature Introduction
 
 This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
@@ -177,7 +179,7 @@ vllm serve Qwen/Qwen3.5-4B \
 ```
 
 For a target that uses an assistant, such as Gemma 4, set `model` in the
-speculative config to the matching assistant checkpoint. See the
+`speculative_config` to the matching assistant checkpoint. See the
 [Gemma 4 tutorial](../../tutorials/models/Gemma4.md) for deployment.
 
 !!! note "Single-layer MTP"
@@ -387,7 +389,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Draft Sampling
 
-Draft sampling is greedy by default. For drafters that support probabilistic
+Draft sampling is greedy by default. For draft models that support probabilistic
 sampling, add this to `speculative_config` to sample at the request temperature.
 
 ```json
@@ -837,7 +839,7 @@ curl -fsS http://127.0.0.1:8000/metrics | grep '^vllm:spec_decode_num_draft_toke
 An increase in the counter confirms that speculative decoding generated draft tokens.
 See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/#relationship-to-prometheus-metrics).
 
-## Configuration Parameters
+## Configuration Parameters {: #configuration-parameters}
 
 | Parameter | Type | Default | Required | Allowed values and meaning |
 | --- | --- | --- | --- | --- |
