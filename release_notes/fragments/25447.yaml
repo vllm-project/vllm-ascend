@@ -1,0 +1,5 @@
+pr: 25447
+entries:
+  - category: feature
+    text: Added fused MoE LoRA serving support on Ascend A5 via `--enable-lora` (off by default).
+    hardware: [A5]
