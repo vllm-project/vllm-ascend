@@ -1,0 +1,5 @@
+pr: 26027
+entries:
+  - category: performance
+    text: >-
+      Set `pcp_stagger_gva_reads` to `true` in `kv_connector_extra_config` to stagger the starting block of leased Memcache layerwise GVA reads across PCP ranks. This option is disabled by default.
