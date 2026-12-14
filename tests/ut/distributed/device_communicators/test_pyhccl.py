@@ -118,6 +118,22 @@ class TestPyHcclCommunicator(TestBase):
                 npu.Stream.assert_called_with(stream_id=stream_id, device_index=device_index, device_type=20)
                 self.assertEqual(comm.hccl.hcclBroadcast.call_args.args[-1].value, 5678)
 
+    def test_all_reduce_rejects_fp8_before_calling_hccl(self):
+        comm = PyHcclCommunicator.__new__(PyHcclCommunicator)
+        comm.available = True
+        comm.disabled = False
+        comm.device = torch.device("cpu")
+        comm.hccl = MagicMock()
+        comm.comm = MagicMock()
+        stream = MagicMock(npu_stream=1234)
+
+        for dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e8m0fnu):
+            with self.subTest(dtype=dtype):
+                tensor = torch.empty(1, dtype=dtype, device=comm.device)
+                with self.assertRaisesRegex(ValueError, "HcclAllReduce does not support FP8"):
+                    comm.all_reduce(tensor, stream=stream)
+                comm.hccl.hcclAllReduce.assert_not_called()
+
     def test_close_disabled_communicator(self):
         comm = PyHcclCommunicator(group=StatelessProcessGroup(0, 1, None, None), device="npu:0")
         comm.close()

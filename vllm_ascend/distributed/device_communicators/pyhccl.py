@@ -149,6 +149,15 @@ class PyHcclCommunicator:
             f"this hccl communicator is created to work on {self.device}, but the input tensor is on {in_tensor.device}"
         )
 
+        dtype = hcclDataTypeEnum.from_torch(in_tensor.dtype)
+        # HcclBroadcast supports FP8 payloads, but HcclAllReduce cannot reduce them.
+        if dtype in (
+            hcclDataTypeEnum.hcclFloat8E4M3,
+            hcclDataTypeEnum.hcclFloat8E5M2,
+            hcclDataTypeEnum.hcclFloat8E8M0,
+        ):
+            raise ValueError(f"HcclAllReduce does not support FP8 dtype {in_tensor.dtype}")
+
         out_tensor = torch.empty_like(in_tensor)
 
         if stream is None:
@@ -157,7 +166,7 @@ class PyHcclCommunicator:
             buffer_type(in_tensor.data_ptr()),
             buffer_type(out_tensor.data_ptr()),
             in_tensor.numel(),
-            hcclDataTypeEnum.from_torch(in_tensor.dtype),
+            dtype,
             hcclRedOpTypeEnum.from_torch(op),
             self.comm,
             aclrtStream_t(stream.npu_stream),
