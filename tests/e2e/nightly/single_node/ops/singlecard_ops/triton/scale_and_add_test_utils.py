@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Shared correctness cases for the scale_and_add Triton op.
+"""Shared inputs and helpers for the scale_and_add Triton op tests.
 
 Both the PR two-card and the nightly single-card Triton entry points run the
-same basic correctness check; the cases below are the shared overlap. Each
-suite keeps its own CI entry point and its own suite-specific cases (the
-nightly job additionally covers FP32 / boundary / guard rows).
+same basic correctness check; the cases and the check helper live here so the
+two suites stay in sync. Each suite keeps its own ``def test_*`` (the coverage
+HTML generator walks ``ast.FunctionDef`` nodes, so the test functions must be
+defined locally in each file, not re-exported by import).
 """
 
 import pytest
@@ -14,7 +15,6 @@ import torch
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.scale_and_add import scale_and_add_triton
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 # These kernels require Ascend A2/A3 (910B/C). Skip on other hardware, aligned
 # with the upstream guard added in #18431.
@@ -44,16 +44,9 @@ def _ref(x: torch.Tensor, y: torch.Tensor, scale: float) -> torch.Tensor:
     return x * scale + y
 
 
-@pytest.fixture(scope="module", autouse=True)
-def init_triton_device_properties():
-    init_device_properties_triton()
-
-
-@REQUIRES_A2_A3
-@pytest.mark.parametrize(("shape", "dtype", "scale"), BASIC_CASES)
-@torch.inference_mode()
-def test_scale_and_add_triton_correctness(shape, dtype, scale):
-    """compare the correctness of scale_and_add_triton with the PyTorch baseline implementation."""
+def assert_scale_and_add_correct(shape, dtype, scale):
+    """Run scale_and_add_triton on a random input of ``shape``/``dtype`` and
+    assert it matches the PyTorch baseline ``x * scale + y``."""
     torch.manual_seed(0)
     x = torch.randn(*shape, dtype=dtype, device=DEVICE)
     y = torch.randn(*shape, dtype=dtype, device=DEVICE)

@@ -1,35 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-# ruff: noqa: E402
 """Nightly single-card entry point for the scale_and_add Triton op.
 
 The three basic correctness cases are shared with the PR two-card job via
-``scale_and_add_test_utils`` (imported below). This file adds the nightly-only
-FP32 case and the boundary / guard-row coverage.
+``scale_and_add_test_utils``; this file defines the local ``def test_*`` wrapper
+(the coverage HTML generator walks ``ast.FunctionDef`` nodes, so the test must
+be defined here, not re-exported). This file adds the nightly-only FP32 case
+and the boundary / guard-row coverage.
 """
 
 import pytest
 import torch
 
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.scale_and_add import scale_and_add_triton
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
 from .scale_and_add_test_utils import (
     ATOL,
+    BASIC_CASES,
     DEVICE,
+    REQUIRES_A2_A3,
     RTOL,
     _ref,
-    init_triton_device_properties,  # noqa: F401  (autouse fixture, must be imported to register)
-    test_scale_and_add_triton_correctness,  # noqa: F401  (shared 3 cases, re-exported)
+    assert_scale_and_add_correct,
 )
 
-# These kernels require Ascend A2/A3 (910B/C). Skip on other hardware, aligned
-# with the upstream guard added in #18431.
-_REQUIRES_A2_A3 = pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="Requires Ascend A2/A3",
-)
+_REQUIRES_A2_A3 = REQUIRES_A2_A3
+
+
+@pytest.fixture(scope="module", autouse=True)
+def init_triton_device_properties():
+    init_device_properties_triton()
+
+
+# ---------------------------------------------------------------------------
+# Shared basic correctness cases (also run in the PR two-card lane).
+# ---------------------------------------------------------------------------
+@_REQUIRES_A2_A3
+@pytest.mark.parametrize(("shape", "dtype", "scale"), BASIC_CASES)
+@torch.inference_mode()
+def test_scale_and_add_triton_correctness(shape, dtype, scale):
+    """compare the correctness of scale_and_add_triton with the PyTorch baseline."""
+    assert_scale_and_add_correct(shape, dtype, scale)
 
 
 # ---------------------------------------------------------------------------
