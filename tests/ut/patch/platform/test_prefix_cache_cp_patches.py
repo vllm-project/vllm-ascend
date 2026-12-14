@@ -19,7 +19,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec, 
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
-from tests.ut.kv_cache_config_utils import scheduler_kv_cache_config
+from tests.ut.kv_cache_config_utils import as_single_stage, scheduler_kv_cache_config
 from tests.ut.kvpp_utils import make_layer_cache_configs, release_pcp_kwargs
 from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import (
@@ -127,6 +127,7 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
+    as_single_stage(cfg)
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
         cfg,
@@ -970,6 +971,7 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         assert group_spec is not None
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
+    as_single_stage(config)
 
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
@@ -1036,6 +1038,7 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
         kv_cache_tensors=[],
         kv_cache_groups=groups,
     )
+    as_single_stage(worker_config)
 
     assert worker_config.has_mamba_layers
     assert worker_config.needs_kv_cache_zeroing

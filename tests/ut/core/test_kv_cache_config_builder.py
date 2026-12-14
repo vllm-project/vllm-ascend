@@ -672,11 +672,17 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
     config.cache_config = SimpleNamespace(
-        num_gpu_blocks_override=override, prefix_cache_retention_interval=None, enable_extensible_kv_cache=False
+        num_gpu_blocks_override=override,
+        prefix_cache_retention_interval=None,
+        enable_extensible_kv_cache=False,
+        kv_cache_layout=None,
     )
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
-    config.parallel_config = SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1)
+    # Planning sizes one stage at a time and reports the resolved layout on every config.
+    config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+    )
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )

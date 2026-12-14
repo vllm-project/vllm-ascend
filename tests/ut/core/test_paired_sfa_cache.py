@@ -11,6 +11,7 @@ from vllm.config import KVTransferConfig
 from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.kv_cache_config_utils import stage_groups
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
@@ -578,7 +579,7 @@ def test_pp_prefill_gqa_uses_window_budget_and_local_pool_cost(
 
         # The final stage holds the draft and must admit a full request within 7 GiB.
         local = {name: spec for name, spec in target.items() if extract_layer_index(name) >= 72} | drafts
-        projected = planning._project_kv_cache_groups_to_worker(groups, local)
+        projected = stage_groups(groups, local)
         required = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, projected)
         assert required <= 7 * (1 << 30)
 
