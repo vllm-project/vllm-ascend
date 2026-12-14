@@ -286,3 +286,54 @@ def test_worker_reuses_core_local_events(monkeypatch):
     state.initialize([NS(runtime=NS(host_pool=NS(vllm_config=NS(kv_transfer_config=None))))], [], 1, 1, "cpu", [])
     assert state.host_write_events is events
     assert state.host_write_event is events[1]
+
+
+def test_push_defers_only_requests_with_pending_restores(monkeypatch):
+    from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
+
+    connector = HiSparseConnector.__new__(HiSparseConnector)
+    coordinator = NS(pending_spills={})
+    connector.connector_scheduler = NS(coordinator=coordinator)
+    connector._restoring = set()
+    monkeypatch.setattr(CoreHiSparseConnector, "update_connector_output", lambda self, output: None)
+    coordinator.pending_spills.update(
+        {
+            1: NS(page=("a", 0), restore=True),
+            2: NS(page=("a", 1), restore=True),
+            3: NS(page=("b", 0), restore=True),
+            4: NS(page=("spill", 0), restore=False),
+        }
+    )
+    output = NS(finished_recving={"a", "b", "spill", "empty", "failed"}, failed_recving={"failed"})
+    connector.update_connector_output(output)
+    assert output.finished_recving == {"spill", "failed", "empty"}
+    del coordinator.pending_spills[1], coordinator.pending_spills[3]
+    output.finished_recving = None
+    connector.update_connector_output(output)
+    assert output.finished_recving == {"b"}
+    del coordinator.pending_spills[2]
+    output.finished_recving = None
+    connector.update_connector_output(output)
+    assert output.finished_recving == {"a"}
+    output.finished_recving = None
+    connector.update_connector_output(output)
+    assert not output.finished_recving
+
+
+def test_restore_event_waits_for_submission_and_device():
+    from concurrent.futures import Future
+
+    from vllm_ascend.hisparse.worker import _RestoreEvent
+
+    future = Future()
+    event = _RestoreEvent(future)
+    assert not event.query()
+    device_event = Mock()
+    device_event.query.side_effect = [False, True]
+    future.set_result(device_event)
+    assert not event.query()
+    assert event.query()
+    failed = Future()
+    failed.set_exception(RuntimeError("restore failed"))
+    with pytest.raises(RuntimeError, match="restore failed"):
+        _RestoreEvent(failed).query()

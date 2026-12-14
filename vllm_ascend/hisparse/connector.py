@@ -18,3 +18,26 @@ class HiSparseConnector(CoreHiSparseConnector):
             raise ValueError("HiSparseConnector requires a HiSparse host pool")
         self.connector_scheduler = None
         self.connector_worker = AscendHiSparseConnectorWorker(vllm_config, kv_cache_config)
+
+    _restoring: set[str] | None = None
+
+    def enable_async_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.async_restore = True
+        else:
+            self._restoring = set()
+
+    def update_connector_output(self, connector_output) -> None:
+        # Let Core plan the import (including prefix hits) and consume worker
+        # completions before deciding which requests may leave WAITING_FOR_REMOTE_KVS.
+        super().update_connector_output(connector_output)
+        waiting = self._restoring
+        if waiting is None or not (waiting or connector_output.finished_recving):
+            return
+        coordinator = self.connector_scheduler.coordinator
+        pending = {p.page[0] for p in coordinator.pending_spills.values() if p.restore}
+        received = connector_output.finished_recving or set()
+        ready = waiting - pending
+        waiting.intersection_update(pending)
+        waiting.update(received & pending)
+        connector_output.finished_recving = (received - waiting) | ready or None
