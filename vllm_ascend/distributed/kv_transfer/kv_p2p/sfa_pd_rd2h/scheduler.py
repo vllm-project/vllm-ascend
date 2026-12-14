@@ -316,7 +316,11 @@ class SFAPDRD2HScheduler:
             return ()
         group_ids = getattr(self.kv_cache_config, "dspark_context_group_ids", None)
         if group_ids is None:
-            group_ids = resident_mla_context_group_ids(self.kv_cache_config.kv_cache_groups)
+            groups = self.kv_cache_config.kv_cache_groups
+            if any(hasattr(group, "resident_context") for group in groups):
+                group_ids = tuple(i for i, group in enumerate(groups) if getattr(group, "resident_context", False))
+            else:
+                group_ids = resident_mla_context_group_ids(groups)
         if not group_ids:
             raise RuntimeError("DSpark sparse offload requires loader-created resident MLA cache groups")
         if len(set(group_ids)) != len(group_ids) or any(

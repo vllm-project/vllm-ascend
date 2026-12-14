@@ -3,6 +3,7 @@
 """Configuration tests for native KV offloading on Ascend."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -50,11 +51,21 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
         head_size=3,
         dtype=torch.bfloat16,
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["model.layers.0.self_attn"], kv_cache_spec=spec)],
-    )
+    kv_cache_config_kwargs: dict[str, Any] = {
+        "num_blocks": 4,
+        "kv_cache_tensors": [],
+        "kv_cache_groups": [KVCacheGroupSpec(layer_names=["model.layers.0.self_attn"], kv_cache_spec=spec)],
+    }
+    if hasattr(KVCacheConfig, "max_stage_bytes_per_block"):
+        from vllm.v1.kv_cache_interface import KVCacheStage
+
+        kv_cache_config_kwargs["pipeline_stages"] = (
+            KVCacheStage(
+                bytes_per_block=spec.page_size_bytes,
+                layers=frozenset(["model.layers.0.self_attn"]),
+            ),
+        )
+    kv_cache_config = KVCacheConfig(**kv_cache_config_kwargs)
     with pytest.raises(ValueError, match=rf"must be a multiple.*\({NPU_BLOCK_SIZE} tokens\)"):
         build_offloading_config(vllm_config, kv_cache_config)
 

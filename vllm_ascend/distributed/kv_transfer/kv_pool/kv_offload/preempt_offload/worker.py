@@ -97,14 +97,17 @@ class PreemptOffloadWorker:
         self.num_gpu_blocks = self.kv_cache_config.num_blocks
         self.block_size_scale = {}
 
-        scheduler_gpu_kv_cache_tensors = []
-        for t in self.kv_cache_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
-                scheduler_gpu_kv_cache_tensors.append(t)
-        scheduler_gpu_total_bytes = sum(t.size for t in scheduler_gpu_kv_cache_tensors)
+        pipeline_stages = getattr(self.kv_cache_config, "pipeline_stages", ())
         if self.cpu_capacity_bytes is None:
             scheduler_num_cpu_blocks = max(1, int(self.offload_host_memory_ratio * self.num_gpu_blocks))
+        elif pipeline_stages:
+            bytes_per_block = max(stage.bytes_per_block for stage in pipeline_stages)
+            scheduler_num_cpu_blocks = max(1, self.cpu_capacity_bytes // bytes_per_block)
         else:
+            scheduler_gpu_kv_cache_tensors = [
+                t for t in self.kv_cache_config.kv_cache_tensors if get_kv_cache_tensor_layers(t)
+            ]
+            scheduler_gpu_total_bytes = sum(t.size for t in scheduler_gpu_kv_cache_tensors)
             scheduler_num_cpu_blocks = max(
                 1,
                 self.num_gpu_blocks * self.cpu_capacity_bytes // scheduler_gpu_total_bytes,

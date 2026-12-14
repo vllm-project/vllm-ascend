@@ -63,7 +63,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.use_block_key_layerwise = use_layerwise and self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = use_layerwise and self.layerwise_data_plane == "gva"
         self.dspark_prefix_keys: DSparkPrefixKeys | None = None
-        self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
+        self.dspark_draft_only_group_ids = self._resolve_dspark_draft_only_group_ids(kv_cache_config)
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.kvpp_size = (
@@ -109,6 +109,17 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and len(cacheable_block_sizes) != len(self.original_block_size)
         ):
             raise ValueError("AscendStore private KV state requires Mooncake block-key or non-layerwise transfer")
+
+    @staticmethod
+    def _resolve_dspark_draft_only_group_ids(kv_cache_config: KVCacheConfig | None) -> frozenset[int]:
+        draft_only_group_ids = getattr(kv_cache_config, "dspark_draft_only_group_ids", None)
+        if draft_only_group_ids is None and kv_cache_config is not None:
+            draft_only_group_ids = tuple(
+                i
+                for i, group in enumerate(kv_cache_config.kv_cache_groups)
+                if getattr(group, "draft_prefix_only", False)
+            )
+        return frozenset(draft_only_group_ids or ())
 
     def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
         public_keys: set[str] = set()

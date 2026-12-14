@@ -7,7 +7,11 @@ from typing import Any, NamedTuple
 import numpy as np
 import torch
 from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata, KVConnectorWorkerMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
+    KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
+)
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 
@@ -75,6 +79,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.token_database imp
     ChunkedTokenDatabase as ChunkedTokenDatabase,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
+
+
+@dataclass
+class AscendStoreHandshakeMetadata(KVConnectorHandshakeMetadata):
+    """Worker-to-scheduler handshake facts resolved from physical cache placement."""
+
+    has_layer_reuse: bool = False
 
 
 class TailKeyBoundary(NamedTuple):

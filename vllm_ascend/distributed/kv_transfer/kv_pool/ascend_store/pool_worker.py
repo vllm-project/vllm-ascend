@@ -31,6 +31,7 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
+    get_global_kv_cache_groups,
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
@@ -248,7 +249,7 @@ class BaseKVPoolWorker(ABC):
         self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         self.backend = extra_config.get("backend", "mooncake")
         self.backend_name = self.backend.lower()
-        kv_cache_groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
+        kv_cache_groups = list(get_global_kv_cache_groups(kv_cache_config)) if kv_cache_config is not None else None
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
@@ -521,7 +522,7 @@ class BaseKVPoolWorker(ABC):
             return [False]
 
         group_uses_align_state: list[bool] = []
-        for group in self.kv_cache_config.kv_cache_groups:
+        for group in get_global_kv_cache_groups(self.kv_cache_config):
             kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 specs = [kv_cache_spec.kv_cache_specs[layer_name] for layer_name in group.layer_names]
@@ -538,7 +539,7 @@ class BaseKVPoolWorker(ABC):
     def _uses_mamba_kv_cache(use_hybrid: bool, kv_cache_config: KVCacheConfig | None):
         if not use_hybrid or kv_cache_config is None:
             return False
-        for group in kv_cache_config.kv_cache_groups:
+        for group in get_global_kv_cache_groups(kv_cache_config):
             kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 if any(isinstance(spec, MambaSpec) for spec in kv_cache_spec.kv_cache_specs.values()):

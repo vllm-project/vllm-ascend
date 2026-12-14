@@ -361,6 +361,31 @@ def test_preempt_offload_connector_cpu_config_uses_host_memory_ratio():
     assert cpu_config.kv_cache_tensors[0].size == 1536
 
 
+def test_preempt_offload_connector_cpu_config_uses_pipeline_stages_without_tensors():
+    gpu_config = SimpleNamespace(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=["group"],
+        pipeline_stages=(
+            SimpleNamespace(bytes_per_block=128),
+            SimpleNamespace(bytes_per_block=256),
+        ),
+    )
+
+    with patch(
+        "vllm.v1.kv_cache_interface.KVCacheConfig",
+        side_effect=lambda **kwargs: SimpleNamespace(**kwargs),
+    ):
+        cpu_config = PreemptOffloadScheduler._derive_cpu_config(
+            gpu_config,
+            cpu_capacity_bytes=1024,
+        )
+
+    assert cpu_config.num_blocks == 4
+    assert cpu_config.kv_cache_tensors == []
+    assert cpu_config.kv_cache_groups == ["group"]
+
+
 def test_preempt_offload_connector_scheduler_d2h_keeps_sliding_window_offsets():
     scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
     scheduler.dcp_world_size = 1

@@ -247,7 +247,9 @@ def test_hybrid_hisparse_preserves_recurrent_manager_policy():
     inputs["state.1"] = replace(inputs["state.1"], manager_config=second)
 
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_hisparse_runtime(), inputs)
-    assert [(group.layer_names, group.manager_config) for group in groups if state in group.distinct_specs] == [
+    assert [
+        (group.layer_names, group.manager_config) for group in groups if state in group.kv_cache_specs.values()
+    ] == [
         (["state.0"], first),
         (["state.1"], second),
     ]
@@ -670,11 +672,18 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
     config.cache_config = SimpleNamespace(
-        num_gpu_blocks_override=override, prefix_cache_retention_interval=None, enable_extensible_kv_cache=False
+        num_gpu_blocks_override=override,
+        prefix_cache_retention_interval=None,
+        enable_extensible_kv_cache=False,
+        kv_cache_layout=None,
     )
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
-    config.parallel_config = SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1,
+        decode_context_parallel_size=1,
+        pipeline_parallel_size=1,
+    )
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )
@@ -691,8 +700,14 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
-    results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
-    expected_n = override if override is not None else 80
+    if hasattr(kv_cache_planning, "plan_kv_cache"):
+        scheduler_config, results = kv_cache_planning.plan_kv_cache(config, [specs, specs], [100 * p, 80 * p], groups)
+        expected_n = override if override is not None else 80
+        assert scheduler_config.num_blocks == expected_n
+        assert scheduler_config.kv_cache_tensors == []
+    else:
+        results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
+        expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]
     assert all(result.kv_cache_tensors == expected.kv_cache_tensors for result in results)
@@ -701,3 +716,20 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     replanned = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     assert replanned.num_blocks == 3
     assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}
+
+
+def test_kv_cache_compat_reads_global_groups_without_distinct_specs():
+    from vllm_ascend.core.kv_cache_compat import get_global_kv_cache_groups, get_group_distinct_specs
+
+    spec = generic_specs()["layer.a"]
+    local_group = SimpleNamespace(kv_cache_specs={})
+    global_group = SimpleNamespace(kv_cache_specs={"layer.0": spec, "layer.1": spec})
+    config = SimpleNamespace(kv_cache_groups=[local_group], global_kv_cache_groups=(global_group,))
+
+    groups = get_global_kv_cache_groups(config)
+    assert groups == (global_group,)
+    assert get_group_distinct_specs(groups[0]) == (spec,)
+    assert get_group_distinct_specs(local_group) == ()
+
+    legacy_distinct_group = SimpleNamespace(distinct_specs=(spec,), kv_cache_specs={})
+    assert get_group_distinct_specs(legacy_distinct_group) == (spec,)
