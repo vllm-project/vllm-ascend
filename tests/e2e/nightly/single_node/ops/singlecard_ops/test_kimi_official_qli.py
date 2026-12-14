@@ -99,6 +99,9 @@ def test_official_kimi_qli_ragged_prefix_graph(rank, provider):
             if request is not None:
                 visible = int(local_length(torch.tensor(max(0, totals[request] - bounds[request + 1] + row + 1))))
                 expected = (value[pages_host[request]].flatten()[:visible] * heads).clamp_min(0)
+                if device_type == AscendDeviceType.A3:
+                    # Native INT8 QLI dequantizes the QK accumulator by 1/1024.
+                    expected = expected / 1024
             row_ids, row_scores = indices[row, 0], scores[row, 0]
             count = min(expected.numel(), topk)
             valid_ids = row_ids[:count].long()
