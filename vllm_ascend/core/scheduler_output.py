@@ -28,6 +28,8 @@ def clamp_spec_tokens_to_schedule(
     the drafted ones. Without this clamp a request at the boundary drafts
     past the end of its KV cache (see vllm-ascend issue #25958).
     """
+    if num_spec_tokens_to_schedule <= 0:
+        return 0
     for req in scheduled_reqs:
         remaining = (
             max_model_len
@@ -36,6 +38,8 @@ def clamp_spec_tokens_to_schedule(
             - num_sampled_tokens_per_step
         )
         num_spec_tokens_to_schedule = min(num_spec_tokens_to_schedule, max(0, remaining))
+        if num_spec_tokens_to_schedule == 0:
+            break
     return num_spec_tokens_to_schedule
 
 
