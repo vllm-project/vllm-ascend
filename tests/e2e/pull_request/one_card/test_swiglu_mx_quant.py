@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch_npu
 
-requires_mode_2 = pytest.mark.skip(
+pytestmark = pytest.mark.skip(
     reason="CI torch_npu 2.10.0.post4 does not support swiglu_mode=2; re-enable after the CI runtime is upgraded"
 )
 
@@ -34,7 +34,6 @@ def dequantize(q, scale):
 @pytest.mark.parametrize("rows", [0, 1, 16, 128])
 @pytest.mark.parametrize("width", [128, 2048])
 @pytest.mark.parametrize("limit,alpha,bias", [(7.0, 1.702, 1.0), (5.0, 1.5, 0.5)])
-@requires_mode_2
 @torch.inference_mode()
 def test_clipped_swiglu_mx_quant_numerics(rows, width, limit, alpha, bias):
     if not any(tag in torch.npu.get_device_name(0).lower() for tag in ("950", "910_95")):
@@ -52,7 +51,6 @@ def test_clipped_swiglu_mx_quant_numerics(rows, width, limit, alpha, bias):
     torch.testing.assert_close(dequantize(actual, scale), reference, rtol=0.07, atol=0.02)
 
 
-@requires_mode_2
 @torch.inference_mode()
 def test_clipped_swiglu_mx_quant_graph_replay():
     if not any(tag in torch.npu.get_device_name(0).lower() for tag in ("950", "910_95")):
