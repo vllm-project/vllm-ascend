@@ -35,8 +35,8 @@ from tools.profiling.capture import (
     ProfileController,
     ProfileSpec,
     ServeManifest,
-    _parse_bool,
     collect_raw_artifacts,
+    parse_bool,
     prepare_capture,
     profile_root,
 )
@@ -300,7 +300,7 @@ class AisbenchRunner:
                 content,
             )
         if self.thinking is not None:
-            field_thinking = f'chat_template_kwargs={{"thinking": {_parse_bool(self.thinking)}}}'
+            field_thinking = f'chat_template_kwargs={{"thinking": {parse_bool(self.thinking)}}}'
             content = re.sub(r"ignore_eos.*", f"ignore_eos=False,\n            {field_thinking},", content)
         if self.reasoning_effort is not None:
             content = re.sub(
