@@ -1579,7 +1579,7 @@ class TestSubconfigPydanticTypeValidation(TestBase):
                 DyntraLBConfig(bubble_threshold=value)  # type: ignore[call-arg]
         for value in (0.5, 1, "2.5", 5.0):
             with self.subTest(value=value):
-                self.assertEqual(DyntraLBConfig(bubble_threshold=value).bubble_threshold, float(value))
+                self.assertEqual(DyntraLBConfig(bubble_threshold=value).bubble_threshold, float(value))  # type: ignore[call-arg]
 
     def test_rejection_sampler_config_range_check_preserved(self):
         with self.assertRaises(ValueError):
