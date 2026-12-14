@@ -1,0 +1,10 @@
+pr: 26034
+entries:
+  - category: performance
+    text: >-
+      For disaggregated HiSparse inference with vLLM 0.34.0 on Ascend, set
+      `--additional-config '{"enable_hisparse_import_promotion":true}'` on the
+      decode instance to restore imported prefix pages into available device
+      memory. This may lower time per output token for long prompts while
+      increasing time to first token. The option defaults to off and has no
+      effect when vLLM already supports import promotion.
