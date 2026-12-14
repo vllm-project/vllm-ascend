@@ -8,14 +8,16 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from dataclasses import is_dataclass, replace
+from types import SimpleNamespace
 from typing import Any
 
 import torch
 from vllm.logger import logger
 
 from vllm_ascend.ops.triton.kda.kda import chunk_kda_with_fused_gate
-from vllm_ascend.ops.triton.kda.utils import FLA_CHUNK_SIZE
+from vllm_ascend.ops.triton.kda.utils import FLA_CHUNK_SIZE, prepare_chunk_indices, prepare_chunk_offsets
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
 
 KDA_PREFILL_CHECKPOINT_ALIGNMENT = FLA_CHUNK_SIZE
@@ -283,6 +285,50 @@ def _slice_checkpoint_metadata(
     return clone_with_updates(checkpoint, updates) if updates else checkpoint
 
 
+def build_cached_kda_prebuilt_meta(
+    cache_owner: Any,
+    cu_seqlens_cpu: torch.Tensor | Sequence[int] | None,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    cache_key: Any = None,
+) -> Any:
+    """Build and cache chunk64 indices/offsets from host cu_seqlens without D2H sync."""
+    if cu_seqlens_cpu is None:
+        return None
+    if isinstance(cu_seqlens_cpu, torch.Tensor):
+        if cu_seqlens_cpu.device.type != "cpu" or cu_seqlens_cpu.ndim != 1:
+            return None
+        cu_tuple = tuple(int(x) for x in cu_seqlens_cpu.tolist())
+        cu_cpu = cu_seqlens_cpu
+    else:
+        cu_tuple = tuple(int(x) for x in cu_seqlens_cpu)
+        cu_cpu = torch.tensor(cu_tuple, dtype=dtype)
+    if len(cu_tuple) < 2:
+        return None
+
+    key = (cache_key, cu_tuple, device, dtype)
+    cache = getattr(cache_owner, "_ascend_kda_prebuilt_meta_cache", None)
+    if isinstance(cache, dict) and key in cache:
+        return cache[key]
+
+    chunk_indices = prepare_chunk_indices(cu_cpu, FLA_CHUNK_SIZE).to(device=device, dtype=dtype, non_blocking=True)
+    chunk_offsets = prepare_chunk_offsets(cu_cpu, FLA_CHUNK_SIZE).to(device=device, dtype=dtype, non_blocking=True)
+    prebuilt = SimpleNamespace(
+        chunk_indices_chunk64=chunk_indices,
+        chunk_offsets_chunk64=chunk_offsets,
+    )
+    if cache_owner is not None:
+        try:
+            if not isinstance(cache, dict):
+                cache = {}
+                cache_owner._ascend_kda_prebuilt_meta_cache = cache
+            cache[key] = prebuilt
+        except (AttributeError, TypeError):
+            pass
+    return prebuilt
+
+
 def prepare_kda_checkpoint_prefill_inputs(
     *,
     state_indices: torch.Tensor,
@@ -320,13 +366,20 @@ def prepare_kda_checkpoint_prefill_inputs(
     checkpoint = _slice_checkpoint_metadata(checkpoint, keep_meta, expected_len, keep_meta_host=keep_meta_host)
     if cu_seqlens_kern is not None:
         cu_seqlens = _as_device_cu_seqlens(cu_seqlens_kern, device)
+        compacted_meta = build_cached_kda_prebuilt_meta(
+            chunk_meta,
+            cu_seqlens_kern,
+            device=device,
+            dtype=cu_seqlens.dtype,
+            cache_key="compacted",
+        )
     elif prefill_query_start_loc is not None:
         base_cu = _as_device_cu_seqlens(prefill_query_start_loc, device)
         cu_seqlens = torch.cat((base_cu[:1], base_cu[1:][keep_meta]))
+        compacted_meta = None
     else:
         raise ValueError("KDA prefill checkpoint requires cu_seqlens metadata")
-    # Prebuilt chunk_indices/offsets were computed on uncompacted cu_seqlens_cpu.
-    return state_indices[keep_meta], has_initial_state[keep_meta], cu_seqlens, checkpoint, None
+    return state_indices[keep_meta], has_initial_state[keep_meta], cu_seqlens, checkpoint, compacted_meta
 
 
 def run_kda_checkpoint_prefill(

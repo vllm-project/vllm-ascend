@@ -1365,6 +1365,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         attn_metadata.gdn_seq_lens = m.seq_lens
         attn_metadata.spec_sequence_indices = spec_sequence_indices
         attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
+        if num_prefills > 0 and self._ascend_gdn_checkpoints and non_spec_query_start_loc_cpu is not None:
+            attn_metadata.non_spec_query_start_loc_cpu = non_spec_query_start_loc_cpu
         if (
             layout_key is not None
             and num_spec_decodes == num_actual_reqs

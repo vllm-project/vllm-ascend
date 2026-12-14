@@ -131,27 +131,19 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda(
     for i_t in range(NT):
         if STORE_CHECKPOINT:
             if checkpoint_offset > 0 and i_t.to(tl.int64) * BT == checkpoint_offset:
-                # Round through the checkpoint buffer dtype so cold execution
-                # and warm prefix-cache resume share identical state values.
+                # Snapshot directly from the FP32 accumulator without overwriting
+                # b_h1..b_h4 so cold execution preserves full FP32 recurrence precision.
                 p_hc1 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0))
-                b_h1_ckpt = b_h1.to(p_hc1.dtype.element_ty)
-                tl.store(p_hc1, b_h1_ckpt, boundary_check=(0, 1))
-                b_h1 = b_h1_ckpt.to(tl.float32)
+                tl.store(p_hc1, b_h1.to(p_hc1.dtype.element_ty), boundary_check=(0, 1))
                 if K > 64:
                     p_hc2 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0))
-                    b_h2_ckpt = b_h2.to(p_hc2.dtype.element_ty)
-                    tl.store(p_hc2, b_h2_ckpt, boundary_check=(0, 1))
-                    b_h2 = b_h2_ckpt.to(tl.float32)
+                    tl.store(p_hc2, b_h2.to(p_hc2.dtype.element_ty), boundary_check=(0, 1))
                 if K > 128:
                     p_hc3 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0))
-                    b_h3_ckpt = b_h3.to(p_hc3.dtype.element_ty)
-                    tl.store(p_hc3, b_h3_ckpt, boundary_check=(0, 1))
-                    b_h3 = b_h3_ckpt.to(tl.float32)
+                    tl.store(p_hc3, b_h3.to(p_hc3.dtype.element_ty), boundary_check=(0, 1))
                 if K > 192:
                     p_hc4 = tl.make_block_ptr(hc, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0))
-                    b_h4_ckpt = b_h4.to(p_hc4.dtype.element_ty)
-                    tl.store(p_hc4, b_h4_ckpt, boundary_check=(0, 1))
-                    b_h4 = b_h4_ckpt.to(tl.float32)
+                    tl.store(p_hc4, b_h4.to(p_hc4.dtype.element_ty), boundary_check=(0, 1))
 
         p_h1 = tl.make_block_ptr(
             h + i_t.to(tl.int64) * stride_h,

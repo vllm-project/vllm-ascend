@@ -84,6 +84,27 @@ def assert_close(
     assert rel_err < ratio, f"{name}: max abs err {abs_err:.6f}, rmse ratio {rel_err:.6f} >= {ratio}"
 
 
+_TRITON_TOLERANCES: dict[torch.dtype, tuple[float, float, float]] = {
+    torch.float16: (2**-9, 2**-9, 0.1),
+    torch.bfloat16: (2**-6, 2**-6, 1.0),
+    torch.float32: (2**-10, 2**-16, 0.01),
+}
+
+
+def assert_triton_accuracy(name: str, ref: torch.Tensor, actual: torch.Tensor) -> None:
+    """Validate Ascend Triton mixed-tolerance standard (>=99% within atol+rtol*|ref|, max_abs<=cap)."""
+    rtol, atol, max_abs_cap = _TRITON_TOLERANCES[actual.dtype]
+    ref_f = ref.detach().float()
+    act_f = actual.detach().float()
+    assert not torch.isnan(ref_f).any(), f"{name}: NaN in reference"
+    assert not torch.isnan(act_f).any(), f"{name}: NaN in actual"
+    diff = (act_f - ref_f).abs()
+    pass_ratio = (diff <= (atol + rtol * ref_f.abs())).float().mean().item()
+    max_abs = diff.max().item()
+    assert pass_ratio >= 0.99, f"{name}: pass_ratio={pass_ratio:.6f} < 0.99 (rtol={rtol}, atol={atol})"
+    assert max_abs <= max_abs_cap, f"{name}: max_abs={max_abs:.6f} > {max_abs_cap}"
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
 )
@@ -197,8 +218,8 @@ def test_chunk_kda_checkpoint_resume_equivalence(
     beta = torch.rand(B, T, H, dtype=dtype, device=DEVICE).sigmoid()
     h0 = torch.randn(N, H, D, D, dtype=torch.float32, device=DEVICE)
 
-    ckpt_state = torch.zeros((N, H, D, D), dtype=ckpt_dtype, device=DEVICE)
-    cold_o, _ = chunk_kda(
+    cu_t = torch.tensor(cu_seqlens, dtype=torch.int32, device=DEVICE)
+    ref_o, ref_ht = chunk_kda(
         q=q.clone(),
         k=k.clone(),
         v=v.clone(),
@@ -206,16 +227,32 @@ def test_chunk_kda_checkpoint_resume_equivalence(
         beta=beta.clone(),
         initial_state=h0.transpose(-1, -2).contiguous().clone(),
         output_final_state=True,
-        cu_seqlens=torch.tensor(cu_seqlens, dtype=torch.int32, device=DEVICE),
+        cu_seqlens=cu_t,
+        use_qk_l2norm_in_kernel=True,
+    )
+
+    ckpt_state = torch.zeros((N, H, D, D), dtype=ckpt_dtype, device=DEVICE)
+    cold_o, cold_ht = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0.transpose(-1, -2).contiguous().clone(),
+        output_final_state=True,
+        cu_seqlens=cu_t,
         use_qk_l2norm_in_kernel=True,
         checkpoint_state=ckpt_state,
         checkpoint_offsets=torch.tensor(ckpt_offsets_host, dtype=torch.int32, device=DEVICE),
     )
     assert not torch.isnan(ckpt_state).any() and float(ckpt_state.abs().max().item()) > 0.0
+    # Preserving the FP32 accumulator keeps cold execution bit-exact with checkpoint-disabled.
+    assert torch.equal(cold_o, ref_o)
+    assert torch.equal(cold_ht, ref_ht)
 
     for idx in range(N):
         s, e = cu_seqlens[idx] + ckpt_offsets_host[idx], cu_seqlens[idx + 1]
-        resume_o, _ = chunk_kda(
+        resume_o, resume_ht = chunk_kda(
             q=q[:, s:e].contiguous().clone(),
             k=k[:, s:e].contiguous().clone(),
             v=v[:, s:e].contiguous().clone(),
@@ -226,7 +263,14 @@ def test_chunk_kda_checkpoint_resume_equivalence(
             cu_seqlens=torch.tensor([0, e - s], dtype=torch.int32, device=DEVICE),
             use_qk_l2norm_in_kernel=True,
         )
-        assert torch.equal(resume_o, cold_o[:, s:e])
+        if ckpt_dtype == torch.float32:
+            assert torch.equal(resume_o, ref_o[:, s:e])
+            assert torch.equal(resume_ht, ref_ht[idx : idx + 1])
+        else:
+            assert_triton_accuracy("resume_o", ref_o[:, s:e], resume_o)
+            assert_triton_accuracy("resume_ht", ref_ht[idx : idx + 1], resume_ht)
+            assert_close("resume_o", ref_o[:, s:e], resume_o, NPU_RMSE_RATIO_O)
+            assert_close("resume_ht", ref_ht[idx : idx + 1], resume_ht, NPU_RMSE_RATIO_HT)
 
 
 @pytest.mark.skipif(
@@ -286,6 +330,20 @@ def test_chunk_kda_checkpoint_zero_offset_guard(dtype: torch.dtype):
         else:
             assert not torch.isnan(ckpt_state[idx]).any()
             assert not torch.equal(ckpt_state[idx], torch.full_like(ckpt_state[idx], sentinel))
+            assert torch.equal(cold_o[:, s:e], ref_o[:, s:e])
+            assert torch.equal(cold_ht[idx], ref_ht[idx])
+            naive_o, naive_ht = naive_recurrent_kda(
+                reference_l2norm(q[:, s:e].contiguous()),
+                reference_l2norm(k[:, s:e].contiguous()),
+                v[:, s:e],
+                g[:, s:e],
+                beta[:, s:e],
+                initial_state=h0[idx],
+                output_final_state=True,
+            )
+            assert_triton_accuracy("cold_o_vs_naive", naive_o, cold_o[:, s:e])
+            assert_close("cold_o_vs_naive", naive_o, cold_o[:, s:e], NPU_RMSE_RATIO_O)
+            assert_close("cold_ht_vs_naive", naive_ht, cold_ht[idx : idx + 1].transpose(-1, -2), NPU_RMSE_RATIO_HT)
             resume_o, resume_ht = chunk_kda(
                 q=q[:, s + offset : e].contiguous().clone(),
                 k=k[:, s + offset : e].contiguous().clone(),
@@ -297,8 +355,10 @@ def test_chunk_kda_checkpoint_zero_offset_guard(dtype: torch.dtype):
                 cu_seqlens=torch.tensor([0, e - (s + offset)], dtype=torch.int32, device=DEVICE),
                 use_qk_l2norm_in_kernel=True,
             )
-            assert torch.equal(resume_o, cold_o[:, s + offset : e])
-            assert torch.equal(resume_ht, cold_ht[idx : idx + 1])
+            assert_triton_accuracy("resume_o_vs_ref", ref_o[:, s + offset : e], resume_o)
+            assert_triton_accuracy("resume_ht_vs_ref", ref_ht[idx : idx + 1], resume_ht)
+            assert_close("resume_o_vs_naive", naive_o[:, offset:], resume_o, NPU_RMSE_RATIO_O)
+            assert_close("resume_ht_vs_naive", naive_ht, resume_ht.transpose(-1, -2), NPU_RMSE_RATIO_HT)
 
 
 @pytest.mark.skipif(
@@ -320,6 +380,18 @@ def test_chunk_kda_checkpoint_wide_head_dim(D: int):
     h0 = torch.randn(1, H, D, D, dtype=torch.float32, device=DEVICE)
     h0_vk = h0.transpose(-1, -2).contiguous()
 
+    cu_full = torch.tensor([0, T], dtype=torch.int32, device=DEVICE)
+    ref_o, ref_ht = chunk_kda(
+        q=q.clone(),
+        k=k.clone(),
+        v=v.clone(),
+        g=g.clone(),
+        beta=beta.clone(),
+        initial_state=h0_vk.clone(),
+        output_final_state=True,
+        cu_seqlens=cu_full,
+        use_qk_l2norm_in_kernel=True,
+    )
     ckpt_state = torch.full((1, H, D, D), -7.5, dtype=dtype, device=DEVICE)
     cold_o, cold_ht = chunk_kda(
         q=q.clone(),
@@ -329,11 +401,13 @@ def test_chunk_kda_checkpoint_wide_head_dim(D: int):
         beta=beta.clone(),
         initial_state=h0_vk.clone(),
         output_final_state=True,
-        cu_seqlens=torch.tensor([0, T], dtype=torch.int32, device=DEVICE),
+        cu_seqlens=cu_full,
         use_qk_l2norm_in_kernel=True,
         checkpoint_state=ckpt_state,
         checkpoint_offsets=torch.tensor([ckpt_offset], dtype=torch.int32, device=DEVICE),
     )
+    assert torch.equal(cold_o, ref_o)
+    assert torch.equal(cold_ht, ref_ht)
     _, prefix_ht = chunk_kda(
         q=q[:, :ckpt_offset].contiguous().clone(),
         k=k[:, :ckpt_offset].contiguous().clone(),
@@ -358,5 +432,7 @@ def test_chunk_kda_checkpoint_wide_head_dim(D: int):
         cu_seqlens=torch.tensor([0, T - ckpt_offset], dtype=torch.int32, device=DEVICE),
         use_qk_l2norm_in_kernel=True,
     )
-    assert torch.equal(resume_o, cold_o[:, ckpt_offset:])
-    assert torch.equal(resume_ht, cold_ht)
+    assert_triton_accuracy("wide_resume_o", ref_o[:, ckpt_offset:], resume_o)
+    assert_triton_accuracy("wide_resume_ht", ref_ht, resume_ht)
+    assert_close("wide_resume_o", ref_o[:, ckpt_offset:], resume_o, NPU_RMSE_RATIO_O)
+    assert_close("wide_resume_ht", ref_ht, resume_ht, NPU_RMSE_RATIO_HT)

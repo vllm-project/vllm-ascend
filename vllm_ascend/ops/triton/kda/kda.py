@@ -1318,6 +1318,7 @@ def chunk_kda_fwd(
     prebuilt_meta=None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ):
     chunk_size = FLA_CHUNK_SIZE
     chunk_indices_chunk64 = None if prebuilt_meta is None else prebuilt_meta.chunk_indices_chunk64
@@ -1380,7 +1381,7 @@ def chunk_kda_fwd(
         g=g,
         A=Aqk,
         h=h,
-        o=v,
+        o=v if out is None else out,
         scale=scale,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices_chunk64,
@@ -1404,6 +1405,7 @@ def chunk_kda(
     prebuilt_meta=None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
     **kwargs,
 ):
     if scale is None:
@@ -1441,6 +1443,7 @@ def chunk_kda(
         prebuilt_meta=prebuilt_meta,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        out=out,
     )
     return o, final_state
 
@@ -1596,6 +1599,7 @@ def chunk_kda_with_fused_gate(
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
     raw_beta: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
     **kwargs,
 ):
     """Prefill KDA from a raw gate projection, matching upstream FLA's API.
@@ -1637,4 +1641,5 @@ def chunk_kda_with_fused_gate(
         prebuilt_meta=prebuilt_meta,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        out=out,
     )

@@ -428,3 +428,152 @@ def test_align_checkpoint_rows_device_only_zero_pad() -> None:
     assert aligned.checkpoint_offsets.tolist() == [0, 0, 64, 0, 128]
     assert aligned.state_indices.tolist() == [NULL_BLOCK_ID, NULL_BLOCK_ID, 5, NULL_BLOCK_ID, 9]
     assert aligned.offsets is None and aligned.query_lens is None
+
+    # Missing compact rows (base_len=1 vs live mask [True, True, False]) must NOT map both
+    # live requests to the same slot on either CPU or device-only paths.
+    cu_two_live_cpu = torch.tensor([0, 64, 128, 128], dtype=torch.int32)
+    cu_two_live_dev = cu_two_live_cpu.clone().as_subclass(_FakeDevTensor)
+    cu_two_live_dev._fake_dev = SimpleNamespace(type="npu", index=0)
+    cu_two_live_dev._forbid_tolist = True
+    one_row_ckpt = SimpleNamespace(
+        checkpoint_offsets=torch.tensor([64], dtype=torch.int32),
+        state_indices=torch.tensor([7], dtype=torch.int64),
+        offsets=[64],
+        query_lens=[64],
+    )
+    assert mod._align_checkpoint_rows(one_row_ckpt, 3, 0, False, cu_seqlens=cu_two_live_cpu) is None
+    suppressed_missing = mod._align_checkpoint_rows(
+        one_row_ckpt, 3, 0, False, cu_seqlens=cu_two_live_dev, cu_seqlens_cpu=None
+    )
+    assert suppressed_missing.checkpoint_offsets.tolist() == [0, 0, 0]
+    assert suppressed_missing.state_indices.tolist() == [NULL_BLOCK_ID, NULL_BLOCK_ID, NULL_BLOCK_ID]
+    assert suppressed_missing.offsets is None and suppressed_missing.query_lens is None
+
+    # Excess compact rows (base_len=2 vs live mask [True, False, False], and base_len > num_seqs)
+    # must also be suppressed without D2H sync or partial exports.
+    cu_one_live_cpu = torch.tensor([0, 64, 64, 64], dtype=torch.int32)
+    cu_one_live_dev = cu_one_live_cpu.clone().as_subclass(_FakeDevTensor)
+    cu_one_live_dev._fake_dev = SimpleNamespace(type="npu", index=0)
+    cu_one_live_dev._forbid_tolist = True
+    assert mod._align_checkpoint_rows(ckpt, 3, 0, False, cu_seqlens=cu_one_live_cpu) is None
+    assert mod._align_checkpoint_rows(ckpt, 1, 0, False, cu_seqlens=torch.tensor([0, 64], dtype=torch.int32)) is None
+    suppressed_excess = mod._align_checkpoint_rows(ckpt, 3, 0, False, cu_seqlens=cu_one_live_dev, cu_seqlens_cpu=None)
+    assert suppressed_excess.checkpoint_offsets.tolist() == [0, 0, 0]
+    assert suppressed_excess.state_indices.tolist() == [NULL_BLOCK_ID, NULL_BLOCK_ID, NULL_BLOCK_ID]
+
+
+def test_patch_kda_dispatch_compat_positional_raw_beta_out_opt_out_and_cached_meta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mod, "vllm_version_is", lambda _: False)
+    orig_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    out_buf = torch.zeros((1, 64, 2, 16), dtype=torch.bfloat16)
+
+    def _orig_nvidia_kda(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        orig_calls.append((args, kwargs))
+        return args[0], torch.zeros((1, 2, 16, 16))
+
+    def _positional_fwd(self: Any, mixed_qkv: Any, g1: Any, g2: Any, beta: Any, core_attn_out: Any):
+        q = core_attn_out
+        return mods["vllm.models.kimi_k3.nvidia.ops.third_party.kda"].chunk_kda_with_fused_gate(
+            q,
+            q,
+            q,
+            q,
+            torch.zeros((1, q.shape[1], 2), dtype=torch.bfloat16),  # 5th positional = raw_beta
+            torch.zeros((2,)),
+            None,
+            None,
+            torch.zeros((g1.numel() - 1, 2, 16, 16)),
+            True,
+            None,
+            True,
+            g1,
+            out_buf,
+        )
+
+    mods = _legacy_modules(_positional_fwd)
+    nv_mod = mods["vllm.models.kimi_k3.nvidia.ops.third_party.kda"]
+    nv_mod.chunk_kda_with_fused_gate = _orig_nvidia_kda  # type: ignore[attr-defined]
+    mods["vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn"].chunk_kda_with_fused_gate = _orig_nvidia_kda  # type: ignore[attr-defined]
+
+    def _import_mod(name: str) -> Any:
+        if name not in mods:
+            raise ImportError(name)
+        return mods[name]
+
+    with patch("importlib.import_module", side_effect=_import_mod):
+        mod.apply_patch()
+
+    # Opt-out / direct call delegates untouched to the original upstream implementation.
+    q_t = torch.ones((1, 64, 2, 16), dtype=torch.bfloat16)
+    cu_cpu = torch.tensor([0, 64], dtype=torch.int32)
+    res_o, _ = nv_mod.chunk_kda_with_fused_gate(q_t, q_t, q_t, q_t, torch.zeros((1, 64, 2)), torch.zeros((2,)), None)
+    assert res_o is q_t and len(orig_calls) == 1
+
+    with patch("vllm.v1.worker.workspace.is_workspace_manager_initialized", return_value=False):
+        layer_cls = mods["vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn"].KimiGatedDeltaNetAttention
+        opt_out_cfg = _align_cfg()
+        opt_out_cfg.additional_config = {}
+        opt_out_layer = layer_cls("l_off", opt_out_cfg)
+        opt_in_layer = layer_cls("l_on", _align_cfg())
+
+    # Opt-out layer delegates to original implementation.
+    opt_out_layer._forward(torch.zeros((64, 32), dtype=torch.bfloat16), cu_cpu, None, None, q_t)
+    assert len(orig_calls) == 2
+
+    # Active checkpoint layer translates 5th positional arg as raw_beta -> sigmoid(0)=0.5,
+    # honors out buffer identity, and caches prebuilt_meta across layers with zero device .tolist().
+    cu_dev = cu_cpu.clone().as_subclass(_FakeDevTensor)
+    cu_dev._forbid_tolist = True
+    meta = SimpleNamespace(
+        num_prefills=1,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_actual_tokens=64,
+        spec_sequence_masks=None,
+        non_spec_token_indx=None,
+        non_spec_query_start_loc_cpu=cu_cpu,
+        checkpoint=SimpleNamespace(
+            checkpoint_offsets=torch.tensor([64], dtype=torch.int32),
+            state_indices=torch.tensor([3], dtype=torch.int64),
+            offsets=[64],
+            query_lens=[64],
+        ),
+    )
+    # Also verify _resolve_cu_seqlens_cpu falls back to non_spec_prefill_metadata.chunk.cu_seqlens_host
+    # when non_spec_query_start_loc_cpu is absent (without calling cu_dev.tolist()).
+    host_only_meta = SimpleNamespace(
+        non_spec_prefill_metadata=SimpleNamespace(chunk=SimpleNamespace(cu_seqlens_host=(0, 64)))
+    )
+    resolved_host = mod._resolve_cu_seqlens_cpu(host_only_meta, cu_dev, 1, 0, False)
+    assert resolved_host is not None and resolved_host.tolist() == [0, 64]
+    captured_chunk_calls: list[dict[str, Any]] = []
+
+    def _fake_chunk_kda(**kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        captured_chunk_calls.append(kw)
+        out = kw["out"]
+        assert out is out_buf
+        out.fill_(1.0)
+        return out, torch.ones((1, 2, 16, 16))
+
+    import vllm_ascend.ops.triton.kda.kda as kda_triton
+
+    mixed_qkv = torch.zeros((64, 32), dtype=torch.bfloat16)
+    with (
+        patch("vllm.forward_context.get_forward_context", return_value=SimpleNamespace(attn_metadata={"l_on": meta})),
+        patch("vllm.model_executor.layers.mamba.mamba_utils.is_conv_state_dim_first", return_value=False),
+        patch.object(kda_triton, "apply_kda_gate", return_value=q_t),
+        patch.object(kda_triton, "chunk_kda", side_effect=_fake_chunk_kda),
+        patch.object(mod, "export_kda_prefill_checkpoint"),
+    ):
+        o1, _ = opt_in_layer._forward(mixed_qkv, cu_dev, None, None, q_t)
+        o2, _ = opt_in_layer._forward(mixed_qkv, cu_dev, None, None, q_t)
+
+    assert len(orig_calls) == 2 and len(captured_chunk_calls) == 2
+    assert o1 is out_buf and o2 is out_buf
+    # Positional raw_beta=0 must become sigmoid(0)=0.5, NOT raw 0.0.
+    assert torch.allclose(captured_chunk_calls[0]["beta"], torch.full((1, 64, 2), 0.5))
+    pre0, pre1 = captured_chunk_calls[0]["prebuilt_meta"], captured_chunk_calls[1]["prebuilt_meta"]
+    assert pre0 is not None and pre0 is pre1
+    assert pre0.chunk_indices_chunk64.tolist() == [[0, 0]] and pre0.chunk_offsets_chunk64.tolist() == [0, 1]

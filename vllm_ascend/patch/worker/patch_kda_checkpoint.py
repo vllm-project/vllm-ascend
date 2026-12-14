@@ -20,6 +20,7 @@ from vllm_ascend.ops.kda_checkpoint import (
     CHECKPOINT_LIST_FIELDS,
     CHECKPOINT_TENSOR_FIELDS,
     KDA_PREFILL_CHECKPOINT_ALIGNMENT,
+    build_cached_kda_prebuilt_meta,
     build_kda_kv_cache_spec,
     clone_with_updates,
     export_kda_prefill_checkpoint,
@@ -31,6 +32,7 @@ from vllm_ascend.utils import vllm_version_is
 
 _KDA_CKPT_PATCH_ATTR = "_ascend_kda_checkpoint_patched"
 _KDA_CKPT_HOOK_VAR_ATTR = "_ascend_kda_checkpoint_hook_var"
+_KDA_CKPT_ORIG_FN_ATTR = "_ascend_kda_checkpoint_orig_fn"
 
 
 def _non_bool_int(value: Any, default: int = 0) -> int:
@@ -51,10 +53,16 @@ def _select_checkpoint_raw_qkv(raw_qkv_ns: Any, attn_metadata: Any, q: Any) -> t
 def _scatter_masked_tensor(value: torch.Tensor, full_mask: torch.Tensor, pad_val: int) -> torch.Tensor:
     if value.shape[0] == 0:
         return value.new_full((full_mask.shape[0], *value.shape[1:]), pad_val)
-    # Clamp to [0, base_len - 1] so False rows safely gather before torch.where overwrites.
-    src_indices = (full_mask.to(dtype=torch.int64).cumsum(dim=0) - 1).clamp(min=0, max=value.shape[0] - 1)
+    if full_mask.shape[0] == 0:
+        return value.new_empty((0, *value.shape[1:]))
+    counts = full_mask.to(dtype=torch.int64).cumsum(dim=0)
+    # Device-side cardinality guard without D2H sync: suppress all rows to pad_val
+    # if live_count != base_len so two live requests can never share a destination.
+    cardinality_ok = counts[-1].eq(value.shape[0])
+    effective_mask = full_mask & cardinality_ok
+    src_indices = (counts - 1).clamp(min=0, max=value.shape[0] - 1)
     gathered = value.index_select(0, src_indices)
-    mask_view = full_mask.view(full_mask.shape[0], *([1] * (value.ndim - 1)))
+    mask_view = effective_mask.view(full_mask.shape[0], *([1] * (value.ndim - 1)))
     return torch.where(mask_view, gathered, torch.full_like(gathered, pad_val))
 
 
@@ -122,8 +130,10 @@ def _align_checkpoint_rows(
         return clone_with_updates(checkpoint, updates) if updates else checkpoint
 
     prefix_rows = 0 if peeled_decodes else max(num_decodes, 0)
-    if base_len >= num_seqs or prefix_rows > num_seqs:
+    if base_len == num_seqs:
         return checkpoint
+    if base_len > num_seqs or prefix_rows > num_seqs:
+        return None
 
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -152,7 +162,7 @@ def _align_checkpoint_rows(
     if cu_cpu is not None:
         live_cpu = (cu_cpu[prefix_rows + 1 : num_seqs + 1] - cu_cpu[prefix_rows:num_seqs]) > 0
         if int(live_cpu.sum().item()) != base_len:
-            return checkpoint
+            return None
         full_mask_cpu = torch.zeros((num_seqs,), dtype=torch.bool)
         full_mask_cpu[prefix_rows:] = live_cpu
         return _scatter_checkpoint_with_mask(
@@ -160,7 +170,7 @@ def _align_checkpoint_rows(
         )
 
     if not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] != num_seqs + 1:
-        return checkpoint
+        return None
     live_dev = (cu_seqlens[prefix_rows + 1 : num_seqs + 1] - cu_seqlens[prefix_rows:num_seqs]) > 0
     full_mask_dev = (
         torch.cat((cu_seqlens.new_zeros((prefix_rows,), dtype=torch.bool), live_dev), dim=0)
@@ -170,20 +180,130 @@ def _align_checkpoint_rows(
     return _scatter_checkpoint_with_mask(checkpoint, base_len, full_mask_dev, pad_values, full_mask_list=None)
 
 
+def _resolve_cu_seqlens_cpu(
+    attn_meta: Any,
+    cu_seqlens: torch.Tensor | None,
+    num_seqs: int,
+    num_decodes: int,
+    peeled_decodes: bool,
+) -> torch.Tensor | None:
+    direct_cpu = getattr(attn_meta, "non_spec_query_start_loc_cpu", None)
+    if isinstance(direct_cpu, torch.Tensor) and direct_cpu.device.type == "cpu" and direct_cpu.ndim == 1:
+        if direct_cpu.shape[0] == num_seqs + 1:
+            return direct_cpu
+        if peeled_decodes and num_decodes > 0 and direct_cpu.shape[0] == num_decodes + num_seqs + 1:
+            return direct_cpu[num_decodes:] - direct_cpu[num_decodes]
+    if peeled_decodes or num_decodes == 0:
+        prefill_meta = getattr(attn_meta, "non_spec_prefill_metadata", None)
+        chunk_meta = getattr(prefill_meta, "chunk", None)
+        cu_host = getattr(chunk_meta, "cu_seqlens_host", None)
+        if isinstance(cu_host, (tuple, list)) and len(cu_host) == num_seqs + 1:
+            return torch.tensor(cu_host, dtype=torch.int64)
+    if (
+        isinstance(cu_seqlens, torch.Tensor)
+        and cu_seqlens.device.type == "cpu"
+        and cu_seqlens.ndim == 1
+        and cu_seqlens.shape[0] == num_seqs + 1
+    ):
+        return cu_seqlens
+    return None
+
+
+def _resolve_prebuilt_meta(
+    attn_meta: Any,
+    cu_seqlens: torch.Tensor | None,
+    cu_seqlens_cpu: torch.Tensor | None,
+    num_seqs: int,
+    num_decodes: int,
+    peeled_decodes: bool,
+) -> Any:
+    if cu_seqlens is None or num_seqs <= 0:
+        return None
+    if peeled_decodes or num_decodes == 0:
+        chunk_indices = getattr(attn_meta, "chunk_indices", None)
+        chunk_offsets = getattr(attn_meta, "chunk_offsets", None)
+        if (
+            isinstance(chunk_indices, torch.Tensor)
+            and isinstance(chunk_offsets, torch.Tensor)
+            and chunk_offsets.numel() == num_seqs + 1
+            and chunk_indices.device == cu_seqlens.device
+            and chunk_offsets.device == cu_seqlens.device
+        ):
+            return types.SimpleNamespace(
+                chunk_indices_chunk64=chunk_indices,
+                chunk_offsets_chunk64=chunk_offsets,
+            )
+    if cu_seqlens_cpu is not None and cu_seqlens_cpu.ndim == 1 and cu_seqlens_cpu.shape[0] == num_seqs + 1:
+        return build_cached_kda_prebuilt_meta(
+            attn_meta,
+            cu_seqlens_cpu,
+            device=cu_seqlens.device,
+            dtype=cu_seqlens.dtype,
+            cache_key="non_spec",
+        )
+    return None
+
+
+def _ascend_nvidia_kda_compat(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    use_qk_l2norm_in_kernel: bool = False,
+    cu_seqlens: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    *,
+    prebuilt_meta: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Adapt upstream nvidia KDA signature (positional raw_beta, out) to Ascend Triton KDA."""
+    return ascend_chunk_kda_with_fused_gate(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=raw_g,
+        raw_beta=raw_beta,
+        A_log=A_log,
+        g_bias=g_bias,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        lower_bound=lower_bound,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        cu_seqlens=cu_seqlens,
+        out=out,
+        prebuilt_meta=prebuilt_meta,
+        checkpoint_state=checkpoint_state,
+        checkpoint_offsets=checkpoint_offsets,
+        **kwargs,
+    )
+
+
 def _make_kda_dispatch_wrapper(
+    orig_fn: Callable[..., Any],
     hook_var: contextvars.ContextVar[Callable[..., Any] | None] | None = None,
 ) -> tuple[Callable[..., Any], contextvars.ContextVar[Callable[..., Any] | None]]:
     active_hook = hook_var or contextvars.ContextVar("ascend_kda_checkpoint_hook", default=None)
 
-    @functools.wraps(ascend_chunk_kda_with_fused_gate)
+    @functools.wraps(orig_fn)
     def _dispatch(*args: Any, **kwargs: Any) -> Any:
         hook = active_hook.get()
         if hook is not None:
-            return hook(ascend_chunk_kda_with_fused_gate, *args, **kwargs)
-        return ascend_chunk_kda_with_fused_gate(*args, **kwargs)
+            return hook(_ascend_nvidia_kda_compat, *args, **kwargs)
+        return orig_fn(*args, **kwargs)
 
     setattr(_dispatch, _KDA_CKPT_PATCH_ATTR, True)
     setattr(_dispatch, _KDA_CKPT_HOOK_VAR_ATTR, active_hook)
+    setattr(_dispatch, _KDA_CKPT_ORIG_FN_ATTR, orig_fn)
     return _dispatch, active_hook
 
 
@@ -200,13 +320,14 @@ def _install_kda_dispatch_binding(
 
     if not callable(current):
         return dispatch_fn, hook_var
-    if dispatch_fn is None:
-        dispatch_fn, hook_var = _make_kda_dispatch_wrapper(hook_var)
-    elif hook_var is None:
-        hook_var = getattr(dispatch_fn, _KDA_CKPT_HOOK_VAR_ATTR, None)
+    if dispatch_fn is not None and getattr(dispatch_fn, _KDA_CKPT_ORIG_FN_ATTR, None) is current:
+        hook_var = getattr(dispatch_fn, _KDA_CKPT_HOOK_VAR_ATTR, hook_var)
+        target_mod.chunk_kda_with_fused_gate = dispatch_fn  # type: ignore[attr-defined]
+        return dispatch_fn, hook_var
 
-    target_mod.chunk_kda_with_fused_gate = dispatch_fn  # type: ignore[attr-defined]
-    return dispatch_fn, hook_var
+    wrapped, hook_var = _make_kda_dispatch_wrapper(current, hook_var)
+    target_mod.chunk_kda_with_fused_gate = wrapped  # type: ignore[attr-defined]
+    return wrapped, hook_var
 
 
 def _extract_eager_break_decorator(fn: Any) -> tuple[Any, Callable[[Any], Any] | None]:
@@ -259,40 +380,80 @@ def _wrap_kimi_gdn_forward(
         num_decodes = _non_bool_int(getattr(attn_meta, "num_decodes", 0))
         dim_first = mamba_utils_mod.is_conv_state_dim_first()
 
-        def _chunk_kda_and_export(base_chunk_fn: Callable[..., Any], *call_args: Any, **call_kwargs: Any) -> Any:
-            cu_seqlens = call_kwargs.get("cu_seqlens")
-            initial_state = call_kwargs.get("initial_state")
-            q_arg = call_kwargs.get("q") if "q" in call_kwargs else (call_args[0] if call_args else None)
+        def _chunk_kda_and_export(
+            base_chunk_fn: Callable[..., Any],
+            q: torch.Tensor,
+            k: torch.Tensor,
+            v: torch.Tensor,
+            raw_g: torch.Tensor,
+            raw_beta: torch.Tensor,
+            A_log: torch.Tensor,
+            g_bias: torch.Tensor | None = None,
+            scale: float | None = None,
+            initial_state: torch.Tensor | None = None,
+            output_final_state: bool = False,
+            lower_bound: float | None = None,
+            use_qk_l2norm_in_kernel: bool = False,
+            cu_seqlens: torch.Tensor | None = None,
+            out: torch.Tensor | None = None,
+            checkpoint_state: torch.Tensor | None = None,
+            checkpoint_offsets: torch.Tensor | None = None,
+            **extra_kwargs: Any,
+        ) -> Any:
             num_seqs = (
                 initial_state.shape[0]
                 if initial_state is not None
                 else (cu_seqlens.numel() - 1 if cu_seqlens is not None else 0)
             )
-            raw_qkv_for_export, peeled = _select_checkpoint_raw_qkv(raw_qkv_ns, attn_meta, q_arg)
+            raw_qkv_for_export, peeled = _select_checkpoint_raw_qkv(raw_qkv_ns, attn_meta, q)
+            cu_seqlens_cpu = _resolve_cu_seqlens_cpu(attn_meta, cu_seqlens, num_seqs, num_decodes, peeled)
             active_ckpt = _align_checkpoint_rows(
                 checkpoint,
                 num_seqs,
                 num_decodes,
                 peeled,
                 cu_seqlens=cu_seqlens,
-                cu_seqlens_cpu=getattr(attn_meta, "non_spec_query_start_loc_cpu", None),
+                cu_seqlens_cpu=cu_seqlens_cpu,
             )
             ckpt_state, ckpt_offsets = get_triton_kda_checkpoint_buffer(
                 active_ckpt, self._triton_checkpoint_spec, num_seqs, reference_tensor=self.kv_cache[1]
             )
-            call_kwargs["checkpoint_state"] = ckpt_state
-            call_kwargs["checkpoint_offsets"] = ckpt_offsets
-            output, last_state = base_chunk_fn(*call_args, **call_kwargs)
-            export_kda_prefill_checkpoint(
-                self._checkpoint_exporter,
-                active_ckpt,
-                raw_qkv=raw_qkv_for_export,
-                conv_state=self.kv_cache[0],
-                conv_state_is_dim_first=dim_first,
-                recurrent_checkpoint=ckpt_state,
-                recurrent_state=self.kv_cache[1],
+            prebuilt_meta = extra_kwargs.pop("prebuilt_meta", None)
+            if prebuilt_meta is None:
+                prebuilt_meta = _resolve_prebuilt_meta(
+                    attn_meta, cu_seqlens, cu_seqlens_cpu, num_seqs, num_decodes, peeled
+                )
+            output, last_state = base_chunk_fn(
+                q=q,
+                k=k,
+                v=v,
+                raw_g=raw_g,
+                raw_beta=raw_beta,
+                A_log=A_log,
+                g_bias=g_bias,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                lower_bound=lower_bound,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
                 cu_seqlens=cu_seqlens,
+                out=out,
+                prebuilt_meta=prebuilt_meta,
+                checkpoint_state=ckpt_state,
+                checkpoint_offsets=ckpt_offsets,
+                **extra_kwargs,
             )
+            if active_ckpt is not None:
+                export_kda_prefill_checkpoint(
+                    self._checkpoint_exporter,
+                    active_ckpt,
+                    raw_qkv=raw_qkv_for_export,
+                    conv_state=self.kv_cache[0],
+                    conv_state_is_dim_first=dim_first,
+                    recurrent_checkpoint=ckpt_state,
+                    recurrent_state=self.kv_cache[1],
+                    cu_seqlens=cu_seqlens,
+                )
             return output, last_state
 
         token = hook_var.set(_chunk_kda_and_export)

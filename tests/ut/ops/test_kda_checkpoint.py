@@ -244,8 +244,16 @@ def test_kda_checkpoint_compaction_no_sync_and_export() -> None:
     c_si, c_hi, c_cu, c_ckpt, c_pre = kda_checkpoint.prepare_kda_checkpoint_prefill_inputs(
         state_indices=si, has_initial_state=hi, prefill_query_start_loc=cu, chunk_meta=meta, checkpoint=ckpt
     )
-    assert c_pre is None and c_si.tolist() == [1, 3] and c_hi.tolist() == [True, True] and c_cu.tolist() == [0, 64, 192]
+    assert c_pre is not None and c_si.tolist() == [1, 3] and c_hi.tolist() == [True, True]
+    assert c_cu.tolist() == [0, 64, 192]
+    assert c_pre.chunk_indices_chunk64.tolist() == [[0, 0], [1, 0], [1, 1]]
+    assert c_pre.chunk_offsets_chunk64.tolist() == [0, 1, 3]
     assert c_ckpt is not ckpt and c_ckpt.offsets == [64, 128] and ckpt.offsets == [64, 0, 128]
+    # Repeated layer calls reuse the cached compacted prebuilt_meta without recomputation.
+    _, _, _, _, c_pre_2 = kda_checkpoint.prepare_kda_checkpoint_prefill_inputs(
+        state_indices=si, has_initial_state=hi, prefill_query_start_loc=cu, chunk_meta=meta, checkpoint=ckpt
+    )
+    assert c_pre_2 is c_pre
 
     exporter = MagicMock()
     q = torch.ones((1, 128, 2, 16), dtype=torch.bfloat16)
@@ -371,9 +379,10 @@ def test_kda_checkpoint_layer_prefill_paths() -> None:
         layer._forward_core(
             torch.ones((64, 96)), torch.zeros((1, 64, 2, 16)), torch.zeros((1, 64, 2)), torch.zeros((1, 64, 2, 16))
         )
-    assert (
-        mk_run.call_args.kwargs["cu_seqlens"].tolist() == [0, 64] and mk_run.call_args.kwargs["prebuilt_meta"] is None
-    )
+    assert mk_run.call_args.kwargs["cu_seqlens"].tolist() == [0, 64]
+    pre_glm = mk_run.call_args.kwargs["prebuilt_meta"]
+    assert pre_glm is not None and pre_glm.chunk_indices_chunk64.tolist() == [[0, 0]]
+    assert pre_glm.chunk_offsets_chunk64.tolist() == [0, 1]
 
     kimi_layer: Any = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     torch.nn.Module.__init__(kimi_layer)
@@ -515,3 +524,116 @@ def test_npu_worker_propagates_cache_alignment_to_checkpoint_builder() -> None:
         common_meta.mamba_prefill_checkpoints = {0: (640, 7)}
     ckpt = builder.build(common_meta, [0])
     assert ckpt is not None and ckpt.offsets == [640] and ckpt.state_indices.tolist() == [7]
+
+
+def test_kda_checkpoint_out_buffer_and_fp32_accumulator_offset_accuracy() -> None:
+    # Verify chunk_kda_with_fused_gate forwards out buffer identity into chunk_gla_fwd_o_gk.
+    q = torch.zeros((1, 8, 2, 16), dtype=torch.bfloat16)
+    out_buf = torch.empty_like(q)
+    captured_o: list[torch.Tensor] = []
+
+    def _fake_o(**kw: Any) -> torch.Tensor:
+        captured_o.append(kw["o"])
+        return kw["o"]
+
+    with (
+        patch.object(kda_triton, "apply_kda_gate", return_value=q),
+        patch.object(kda_triton, "chunk_local_cumsum", return_value=q),
+        patch.object(kda_triton, "chunk_kda_scaled_dot_kkt_fwd", return_value=(q, q)),
+        patch.object(kda_triton, "solve_tril_kda", return_value=q),
+        patch.object(kda_triton, "recompute_w_u_fwd", return_value=(q, q, q, q)),
+        patch.object(kda_triton, "chunk_gated_delta_rule_fwd_h_kda", return_value=(q, q, q)),
+        patch.object(kda_triton, "chunk_gla_fwd_o_gk", side_effect=_fake_o),
+    ):
+        o, _ = kda_triton.chunk_kda_with_fused_gate(
+            q=q,
+            k=q,
+            v=q,
+            raw_g=q,
+            raw_beta=torch.zeros((1, 8, 2)),
+            A_log=torch.zeros((2,)),
+            out=out_buf,
+        )
+    assert o is out_buf and captured_o == [out_buf]
+
+    # Verify offset > 0 checkpoint recurrence preserves FP32 accumulator precision vs
+    # checkpoint-disabled baseline and keeps FP16/BF16/FP32 warm resume within tolerance.
+    import ast
+    import inspect
+    import textwrap
+
+    kernel_fn: Any = chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda
+    while hasattr(kernel_fn, "fn"):
+        kernel_fn = kernel_fn.fn
+    tree = ast.parse(textwrap.dedent(inspect.getsource(kernel_fn)))
+    store_ckpt_ifs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "STORE_CHECKPOINT"
+    ]
+    assert store_ckpt_ifs
+    for if_node in store_ckpt_ifs:
+        assigned = {
+            target.id
+            for sub in ast.walk(if_node)
+            if isinstance(sub, ast.Assign)
+            for target in sub.targets
+            if isinstance(target, ast.Name)
+        }
+        # Accumulator registers must never be overwritten with rounded checkpoint values.
+        assert not (assigned & {"b_h1", "b_h2", "b_h3", "b_h4"})
+
+    # Numerical offset > 0 recurrence accuracy check across fp16/bf16/fp32 checkpoint dtypes.
+    torch.manual_seed(7)
+    T, H, D, offset = 128, 2, 16, 64
+    q_r = torch.nn.functional.normalize(torch.randn(1, T, H, D, dtype=torch.float32), dim=-1)
+    k_r = torch.nn.functional.normalize(torch.randn(1, T, H, D, dtype=torch.float32), dim=-1)
+    v_r = torch.randn(1, T, H, D, dtype=torch.float32) * 0.5
+    g_r = torch.nn.functional.logsigmoid(torch.randn(1, T, H, D, dtype=torch.float32))
+    beta_r = torch.rand(1, T, H, dtype=torch.float32) * 0.5
+    h0 = torch.randn(1, H, D, D, dtype=torch.float32) * 0.25
+
+    def _recurrence(
+        q_in: torch.Tensor,
+        k_in: torch.Tensor,
+        v_in: torch.Tensor,
+        g_in: torch.Tensor,
+        b_in: torch.Tensor,
+        s0: torch.Tensor,
+        *,
+        ckpt_offset: int = 0,
+        ckpt_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        scale = D**-0.5
+        S = s0.clone().float()
+        out = torch.zeros_like(v_in)
+        ckpt = None
+        for t in range(q_in.shape[1]):
+            if ckpt_dtype is not None and ckpt_offset > 0 and t == ckpt_offset:
+                ckpt = S.to(ckpt_dtype)
+            S = S * g_in[:, t, ..., None].exp()
+            delta = v_in[:, t] - (k_in[:, t, ..., None] * S).sum(-2)
+            S = S + torch.einsum("bhk,bhv->bhkv", b_in[:, t, ..., None] * k_in[:, t], delta)
+            out[:, t] = torch.einsum("bhk,bhkv->bhv", q_in[:, t] * scale, S)
+        return out, S, ckpt
+
+    ref_o, ref_ht, _ = _recurrence(q_r, k_r, v_r, g_r, beta_r, h0)
+    tols = {
+        torch.float16: (2**-9, 2**-9, 0.1),
+        torch.bfloat16: (2**-6, 2**-6, 1.0),
+        torch.float32: (2**-10, 2**-16, 0.01),
+    }
+    for ckpt_dtype, (rtol, atol, max_cap) in tols.items():
+        cold_o, cold_ht, ckpt = _recurrence(q_r, k_r, v_r, g_r, beta_r, h0, ckpt_offset=offset, ckpt_dtype=ckpt_dtype)
+        assert ckpt is not None
+        assert torch.equal(cold_o, ref_o) and torch.equal(cold_ht, ref_ht)
+        res_o, res_ht, _ = _recurrence(
+            q_r[:, offset:], k_r[:, offset:], v_r[:, offset:], g_r[:, offset:], beta_r[:, offset:], ckpt.float()
+        )
+        if ckpt_dtype == torch.float32:
+            assert torch.equal(res_o, ref_o[:, offset:]) and torch.equal(res_ht, ref_ht)
+        else:
+            for actual, golden in ((res_o, ref_o[:, offset:]), (res_ht, ref_ht)):
+                diff = (actual - golden).abs()
+                assert (diff <= (atol + rtol * golden.abs())).float().mean().item() >= 0.99
+                assert diff.max().item() <= max_cap
