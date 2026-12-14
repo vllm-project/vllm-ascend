@@ -1,6 +1,6 @@
 # Model-Aware PD Heterogeneous KV Transfer
 
-MooncakeHybridConnector can transfer a Prefill (P) KV cache to a Decode (D)
+MooncakePDHeterogeneousConnector can transfer a Prefill (P) KV cache to a Decode (D)
 worker that uses a different physical KV representation. Each worker advertises
 its model-aware `layout_kind` during the metadata handshake. The consumer
 selects either the existing homogeneous direct-DMA path or a registered
@@ -8,7 +8,10 @@ heterogeneous converter from the source/target layout pair.
 
 The heterogeneous path is opt-in. The default keeps conversion disabled and
 uses direct DMA only when both peers advertise a matching layout and pass the
-physical-layout checks.
+physical-layout checks. Select this connector on both services. With the switch
+disabled, only physically compatible same-layout peers can transfer directly.
+Different layouts are rejected because their buffers cannot safely use direct
+DMA.
 
 ## Enable Heterogeneous Transfer
 
@@ -20,7 +23,7 @@ P producer configuration:
 
 ```json
 {
-  "kv_connector": "MooncakeHybridConnector",
+  "kv_connector": "MooncakePDHeterogeneousConnector",
   "kv_role": "kv_producer",
   "kv_connector_extra_config": {
     "enable_heterogeneous_kv_transfer": true,
@@ -34,7 +37,7 @@ D consumer configuration:
 
 ```json
 {
-  "kv_connector": "MooncakeHybridConnector",
+  "kv_connector": "MooncakePDHeterogeneousConnector",
   "kv_role": "kv_consumer",
   "kv_connector_extra_config": {
     "enable_heterogeneous_kv_transfer": true,
@@ -57,7 +60,7 @@ The consumer resolves the route using the P `layout_kind`, its local D
 | --- | --- | --- | --- |
 | Same model, schema, and physical encoding | Same layout | Either setting | Homogeneous direct DMA, after physical-layout validation |
 | `deepseek_v4_flash.dsa.int8_bf16.v1` | `deepseek_v4_flash.dsa.fp8_packed.v1` | Yes | Registered DeepSeek V4-Flash DSA converter |
-| Different layouts | Different layouts | No | Rejected before DMA |
+| Different layouts | Different layouts | At least one side disabled | Rejected before DMA |
 | Pair with no registered converter | Any different layout | Yes | Rejected before DMA |
 
 The switch does not force conversion. Matching layouts continue to use the
@@ -96,10 +99,11 @@ conversion also requires versioned per-group metadata from both sides. A
 disagreement, missing metadata, disabled switch, or unsupported pair stops the
 request before any KV DMA is submitted.
 
-Older metadata without a layout kind can continue through direct DMA only when
-both services leave heterogeneous transfer disabled. The legacy DSA labels are
-scoped to the DeepSeek V4 profile during migration and are never used to route
-another model by dtype alone.
+This connector requires both services to negotiate their layout metadata before
+the transfer. Use the existing `MooncakeHybridConnector` for deployments that
+need its legacy handshake. Legacy DSA layout labels are scoped to the DeepSeek
+V4 profile during migration and are never used to route another model by dtype
+alone.
 
 ## Isolated Transfer Paths
 

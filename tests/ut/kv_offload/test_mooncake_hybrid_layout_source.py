@@ -4,7 +4,11 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-CONVERTER = ROOT / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_p2p" / "mooncake_heterogeneous.py"
+KV_P2P = ROOT / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_p2p"
+PD_HETEROGENEOUS = KV_P2P / "mooncake_pd_heterogeneous"
+CONVERTER = PD_HETEROGENEOUS / "mooncake_heterogeneous.py"
+PD_CONNECTOR = KV_P2P / "mooncake_pd_heterogeneous_connector.py"
+HYBRID_CONNECTOR = KV_P2P / "mooncake_hybrid_connector.py"
 
 
 def test_heterogeneous_conversion_waits_before_acknowledging_receive() -> None:
@@ -38,7 +42,8 @@ def test_heterogeneous_conversion_preserves_remote_physical_page_ids() -> None:
 def test_temporary_pd_diagnostics_are_removed() -> None:
     sources = (
         CONVERTER,
-        CONVERTER.with_name("mooncake_hybrid_connector.py"),
+        PD_CONNECTOR,
+        HYBRID_CONNECTOR,
         ROOT / "vllm_ascend" / "worker" / "v2" / "model_runner.py",
     )
     for path in sources:
@@ -53,12 +58,12 @@ def test_heterogeneous_diagnostics_and_file_gated_clamp_are_removed() -> None:
     assert "/tmp/kv_clamp_en" not in source
     assert "canonical.clamp_" not in source
 
-    connector = CONVERTER.with_name("mooncake_hybrid_connector.py").read_text(encoding="utf-8")
+    connector = PD_CONNECTOR.read_text(encoding="utf-8")
     assert "Registered heterogeneous KV staging buffer" not in connector
 
 
 def test_generic_transfer_logs_are_preserved() -> None:
-    connector = CONVERTER.with_name("mooncake_hybrid_connector.py").read_text(encoding="utf-8")
+    connector = PD_CONNECTOR.read_text(encoding="utf-8")
     # These messages predate the heterogeneous conversion feature. Removing
     # temporary feature probes must not remove normal connector observability.
     for marker in (
@@ -72,11 +77,25 @@ def test_generic_transfer_logs_are_preserved() -> None:
         "Sending done recving signal for request",
         "Received response for request",
         "Returned socket to pool for",
-        "MooncakeConnector get_num_new_matched_tokens:",
-        "MooncakeConnector update_state_after_alloc:",
-        "MooncakeConnector request_finished,",
+        "MooncakePDHeterogeneousConnector get_num_new_matched_tokens:",
+        "MooncakePDHeterogeneousConnector update_state_after_alloc:",
+        "MooncakePDHeterogeneousConnector request_finished,",
         "Delaying free of %d blocks for request",
         "Number of completed KV cache send requests:",
         "start_load_kv for request",
     ):
         assert marker in connector, marker
+
+
+def test_hybrid_connector_contains_no_pd_heterogeneous_logic() -> None:
+    source = HYBRID_CONNECTOR.read_text(encoding="utf-8")
+    for marker in (
+        "heterogeneous",
+        "layout_kind",
+        "KVCacheTensorLayout",
+        "resolve_metadata_route",
+        "build_layout_kind",
+        "GET_META_REPLY_MSG",
+        "Heterogeneous",
+    ):
+        assert marker not in source, marker

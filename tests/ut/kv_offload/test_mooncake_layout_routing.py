@@ -8,7 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 LAYOUT_MODULE_PATH = (
-    Path(__file__).resolve().parents[3] / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_layout.py"
+    Path(__file__).resolve().parents[3]
+    / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_pd_heterogeneous/mooncake_layout.py"
 )
 LAYOUT_SPEC = importlib.util.spec_from_file_location("test_mooncake_layout", LAYOUT_MODULE_PATH)
 assert LAYOUT_SPEC is not None and LAYOUT_SPEC.loader is not None

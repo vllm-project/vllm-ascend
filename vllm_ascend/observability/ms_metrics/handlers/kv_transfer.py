@@ -73,6 +73,7 @@ _recorders: dict[str, Any] = {}
 # the disambiguating information.
 _MODULE_LABELS = (
     ("mooncake_hybrid_connector", "mooncake_hybrid"),
+    ("mooncake_pd_heterogeneous_connector", "mooncake_pd_heterogeneous"),
     ("mooncake_layerwise_connector", "mooncake_layerwise"),
 )
 _CLASS_LABELS = {
@@ -82,6 +83,9 @@ _CLASS_LABELS = {
     "MooncakeLayerwiseConnector": "mooncake_layerwise",
     "MooncakeLayerwiseConnectorScheduler": "mooncake_layerwise",
     "MooncakeHybridConnector": "mooncake_hybrid",
+    "MooncakePDHeterogeneousConnector": "mooncake_pd_heterogeneous",
+    "MooncakePDHeterogeneousConnectorScheduler": "mooncake_pd_heterogeneous",
+    "MooncakePDHeterogeneousConnectorWorker": "mooncake_pd_heterogeneous",
     "MooncakePullConnector": "mooncake_pull",
     "MooncakePushConnector": "mooncake_push",
     "MooncakeConnectorV2": "mooncake_v2",
