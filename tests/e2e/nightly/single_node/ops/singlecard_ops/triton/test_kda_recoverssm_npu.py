@@ -1463,3 +1463,66 @@ def test_commit_window_uses_device_path(
         )
     record_property("commit_kernel", kernel_name)
     record_property("spec_query_len", span)
+
+
+@pytest.mark.parametrize("graph_mode", [False, True])
+@torch.inference_mode()
+def test_hisparse_distinct_pages_match_independent_commits(graph_mode):
+    from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
+    if not get_current_hardware_profile().supports(HardwareCapability.KDA_PER_LAYER_COMMIT):
+        pytest.skip("requires per-layer commit support")
+    batch, span, dim, heads = 3, 4, 128, 6
+
+    def make_layer():
+        conv = torch.randn(8, 3 * heads * dim, span + 2, dtype=torch.bfloat16, device="npu")
+        if not is_conv_state_dim_first():
+            conv = conv.transpose(-1, -2).contiguous()
+        return SimpleNamespace(
+            kv_cache=(conv, torch.randn(8, heads, dim, dim, device="npu")),
+            recoverssm_records=SimpleNamespace(
+                correction=torch.randn(batch, heads, span, dim, device="npu"),
+                key_gate=torch.randn(batch, heads, span, dim * 2, device="npu", dtype=torch.bfloat16),
+                decay_cache=torch.rand(batch, heads, span, dim, device="npu", dtype=torch.bfloat16),
+                normalized_key_cache=torch.randn(batch, heads, span, dim, device="npu", dtype=torch.bfloat16),
+            ),
+            A_log=torch.zeros(heads, device="npu"),
+            dt_bias=torch.zeros(heads * dim, device="npu"),
+            gate_lower_bound=-5.0,
+            local_num_heads=heads,
+            head_dim=dim,
+        )
+
+    layers = [make_layer() for _ in range(3)]
+    single = [KDARecoverSSMCommitContext.create([layer], spec_query_len=span, max_num_reqs=batch) for layer in layers]
+    grouped = KDARecoverSSMCommitContext.create(layers, spec_query_len=span, max_num_reqs=batch, per_layer_indices=True)
+    pages = torch.tensor([[1, 3, 0], [2, 0, 7], [0, 4, 5]], device="npu", dtype=torch.int32)
+    starts = torch.arange(batch + 1, dtype=torch.int32, device="npu") * span
+    accepted = torch.tensor([1, 4, 0], dtype=torch.int32, device="npu")
+    caches = [tensor for layer in layers for tensor in layer.kv_cache]
+    seed = [tensor.clone() for tensor in caches]
+
+    def restore():
+        for tensor, initial in zip(caches, seed):
+            tensor.copy_(initial)
+
+    grouped.commit(accepted, pages, starts)
+    if graph_mode:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            grouped.commit(accepted, pages, starts)
+    for iteration in range(2):
+        if iteration:
+            pages.copy_(torch.tensor([[6, 1, 2], [4, 5, 1], [3, 0, 7]], device="npu", dtype=torch.int32))
+            accepted.copy_(torch.tensor([0, 2, 3], device="npu", dtype=torch.int32))
+        restore()
+        for i, context in enumerate(single):
+            context.commit(accepted, pages[:, i], starts)
+        expected = [tensor.clone() for tensor in caches]
+        restore()
+        if graph_mode:
+            graph.replay()
+        else:
+            grouped.commit(accepted, pages, starts)
+        for tensor, reference in zip(caches, expected):
+            torch.testing.assert_close(tensor, reference, atol=0, rtol=0)

@@ -3586,7 +3586,7 @@ public:
                 if (g == myGroup) myGroupCold = gCold;
             }
             if (totalWaveCold == 0) {
-                if (groupActive) {
+                if (groupActive && sub < end - first) {
                     auto dummyEv = order.ReinterpretCast<int16_t>();
                     CoopEmitRows(first + sub, k, first, end, 0, 0, true, dummyEv);
                 }
@@ -3654,7 +3654,7 @@ public:
                 DataCopyPad(ws.metaG[0], mBuf, DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0});
                 Sync<HardEvent::MTE3_S>();
             }
-        } else if (groupActive && sub > 0 && numMyChunks > 0) {
+        } else if (groupActive && sub > 0 && numMyChunks > 0 && (!canWaveCold || myGroupCold > 0)) {
             Sync<HardEvent::S_MTE2>();
             DataCopyPad(order[0], globalTags[tagRowBase + int64_t(myChunkOffset) * 512],
                         DataCopyExtParams{1, uint32_t(512 * sizeof(int32_t)), 0, 0, 0},
@@ -3667,8 +3667,14 @@ public:
         SyncAll<true>();
 
         // STEP 2: Parallel contiguous-chunk hot-tag scan.
+        // A single 4-row decode can own 48 cores but use only 14 tag
+        // workers, 7 LRU workers and 4 output lanes. Keep idle cores in
+        // both remaining barriers without loading the same GM metadata.
+        const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
+        const int32_t emitLimit = 1 + p3W + (myEnd - myFirst);
+        const bool finalWorker = groupActive && sub < emitLimit;
         int32_t groupState = 1;
-        if (groupActive) {
+        if (finalWorker || (groupActive && sub < s2K)) {
             DataCopyPad(io, ws.metaG[0], DataCopyExtParams{1, uint32_t(8 * sizeof(int32_t)), 0, 0, 0},
                         DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
             Sync<HardEvent::MTE2_S>();
@@ -3686,7 +3692,6 @@ public:
 
         // STEP 3: Leader merges tag hits & extracts misses; workers (1..p3W) partition LRU in parallel.
         const int32_t totalLruChunks = hot / 512;
-        const int32_t p3W = (k >= 2) ? ((k - 1 < 7) ? (k - 1) : 7) : 0;
         bool lruInUb = false;
         int32_t lruSubHits = 0, lruSubEvict = 0;
         if (groupActive && groupState == 0) {
@@ -3701,7 +3706,9 @@ public:
         SyncAll<true>();
 
         // STEP 4: Parallel direct globalLru write + CoopEmitRows + swapLists + globalTags update.
-        if (!groupActive || groupState == 1) return;
+        // emitLimit covers every assignment below, including the two
+        // reserved swap/tag lanes. No core returns before the final SyncAll.
+        if (!finalWorker || groupState == 1) return;
         if (groupState == -1) {
             if (sub == 0) {
                 if (!error) error = -1;
@@ -3710,6 +3717,7 @@ public:
             return;
         }
         if (groupState == 2) {
+            if (sub >= end - first) return;
             auto dummyEv = order.ReinterpretCast<int16_t>();
             CoopEmitRows(first + sub, k, first, end, 0, 0, true, dummyEv);
             return;

@@ -75,6 +75,9 @@ class PreemptOffloadScheduler:
     ):
         assert kv_cache_config is not None
         self.vllm_config = vllm_config
+        self._has_separate_host_pool = any(
+            getattr(group, "host_resident", False) for group in kv_cache_config.kv_cache_groups
+        )
         self.enable_offload_prefix_caching = enable_offload_prefix_caching
         self.num_spec_tokens = (
             vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
@@ -188,7 +191,7 @@ class PreemptOffloadScheduler:
         assert gpu_config.kv_cache_tensors
         gpu_kv_cache_tensors = []
         for t in gpu_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
+            if not getattr(t, "host_resident", False) and get_kv_cache_tensor_layers(t):
                 gpu_kv_cache_tensors.append(t)
         gpu_total_bytes = sum(t.size for t in gpu_kv_cache_tensors)
         num_gpu_blocks = gpu_config.num_blocks
@@ -282,6 +285,12 @@ class PreemptOffloadScheduler:
         block_ids: tuple[list[int], ...],
         num_computed_tokens: int,
     ) -> bool:
+        if self._has_separate_host_pool:
+            # Snapshots currently contain device block IDs only. Let the
+            # scheduler's existing failure path handle preemption until a
+            # snapshot can also preserve the HiSparse source and residency.
+            logger.warning_once("PreemptOffload cannot snapshot a request with a separate HiSparse host block pool.")
+            return False
         if request.request_id in self._preempted_req_states:
             return True
         return self._create_preempt_state(

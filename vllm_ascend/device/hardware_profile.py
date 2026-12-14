@@ -155,6 +155,10 @@ class HardwareCapability(Enum):
     KDA_INT8_QUANT_OVERLAP = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
+    # Request-indexed KDA commit with distinct physical pages per layer.
+    KDA_PER_LAYER_COMMIT = auto()
+    # arch22 resolver writes per-row counters for a stream-local reduction.
+    HISPARSE_DECODE_STATS = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -427,6 +431,8 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
+    HardwareCapability.KDA_PER_LAYER_COMMIT,
+    HardwareCapability.HISPARSE_DECODE_STATS,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,

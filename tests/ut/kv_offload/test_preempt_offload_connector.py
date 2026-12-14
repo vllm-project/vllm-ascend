@@ -1151,6 +1151,72 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
         torch.testing.assert_close(ssm[0], ssm_before)
 
 
+def test_worker_registers_raw_kda_views_and_skips_hisparse_host_blocks():
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    backing = torch.arange(3 * 64, dtype=torch.uint8).view(torch.int8).view(3, 64)
+    raw = backing[:, :48].view(3, 1, 1, 48)
+    conv = backing[:, :24].view(torch.int16).view(3, 6, 2)
+    recurrent = backing[:, 32:48].view(torch.float32).view(3, 2, 2)
+    spec = MambaSpec(
+        block_size=16,
+        shapes=((6, 2), (2, 2)),
+        dtypes=(torch.int16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    config = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_tensors=[
+            SimpleNamespace(size=5 * 64, layers=["host"], host_resident=True),
+            SimpleNamespace(size=3 * 64, layers=["kda"], host_resident=False),
+        ],
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["host"], host_resident=True),
+            SimpleNamespace(layer_names=["kda"], kv_cache_spec=spec, host_resident=False),
+        ],
+    )
+    layer = SimpleNamespace(kv_cache=(conv, recurrent))
+    vllm_config = SimpleNamespace(
+        speculative_config=None,
+        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
+    )
+    worker = PreemptOffloadWorker(vllm_config, config, 128)
+    caches = {"host": torch.zeros(5, 64), "kda": raw}
+    zeros = torch.zeros
+
+    def unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return zeros(*args, **kwargs)
+
+    with (
+        patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.torch.npu.synchronize"),
+        patch(f"{module}.torch.npu.stream", side_effect=lambda stream: nullcontext()),
+        patch(f"{module}.torch.npu.Event"),
+    ):
+        worker.register_kv_caches(caches)
+        assert worker.num_cpu_blocks == 2
+        assert set(worker.gpu_kv_caches) == {"kda.0", "kda.1"}
+        assert set(worker.mamba_conv_cache_bindings) == {"kda.0"}
+        assert worker.gpu_kv_caches["kda.0"].stride(0) == 32
+        assert worker.gpu_kv_caches["kda.1"].data_ptr() == recurrent.data_ptr()
+        worker._submit_transfer([2], [1], 0, is_store=True, sync=True)
+        worker._submit_transfer([1], [0], 1, is_store=False, sync=True)
+        torch.testing.assert_close(conv[0], conv[2])
+        torch.testing.assert_close(recurrent[0], recurrent[2])
+        layer.kv_cache = (conv.clone(), recurrent)
+        with pytest.raises(RuntimeError, match="invalid bound Ascend Mamba state views"):
+            worker.register_kv_caches(caches)
+
+
+def test_scheduler_rejects_preempt_snapshot_with_separate_host_block_pool():
+    scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
+    scheduler._has_separate_host_pool = True
+    with patch.object(scheduler, "_create_preempt_state") as create:
+        assert not scheduler.update_state_before_preempt(SimpleNamespace(request_id="request"), ([9], [1]), 16)
+        create.assert_not_called()
+
+
 @pytest.mark.parametrize("glm_tail", [False, True])
 @pytest.mark.parametrize("uniform", [False, True])
 @pytest.mark.parametrize("load_start", [0, 48])

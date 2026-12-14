@@ -1,0 +1,10 @@
+pr: 25733
+entries:
+  - category: feature
+    text: >-
+      Kimi K3.1 on Ascend A3 can use HiSparse with INT8 main and Indexer KV
+      and optional BF16 DSpark drafts. Compatible local decode configurations
+      pack Indexer pages to reduce device KV occupancy. Rebuild the arch22
+      custom operators and restart all ranks together when upgrading.
+    model: Kimi K3.1
+    hardware: [A3]

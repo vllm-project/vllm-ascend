@@ -45,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
 from vllm_ascend.models.deepseek_v41.cache_config import (
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
@@ -81,6 +82,32 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACH
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
 
+def _hisparse_enabled(vllm_config: VllmConfig) -> bool:
+    return getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+
+
+def _apply_hisparse_ascendstore_admission(
+    vllm_config: VllmConfig, groups: list[KVCacheGroupSpec]
+) -> list[KVCacheGroupSpec]:
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None or not transfer.has_connector("AscendStoreConnector"):
+        return groups
+    from vllm.v1.kv_cache_interface import HiSparseResidentSpec
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+        AscendStoreHiSparseResidentSpec,
+    )
+
+    for i, group in enumerate(groups):
+        spec = group.kv_cache_spec
+        if isinstance(spec, HiSparseResidentSpec):
+            resident = AscendStoreHiSparseResidentSpec(
+                **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+            )
+            groups[i] = replace(group, kv_cache_spec=resident)
+    return groups
+
+
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
@@ -97,6 +124,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
+        if _hisparse_enabled(vllm_config):
+            groups = get_hybrid_sfa_hisparse_groups(vllm_config, kv_cache_spec)
+            if groups is None:
+                groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            if resolve_dcp_interleave:
+                adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
+            return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+
         groups: list[KVCacheGroupSpec] | None
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, kv_cache_spec)
@@ -129,23 +164,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None:
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-            transfer_config = (
-                vllm_config.kv_transfer_config if vllm_config.attention_config.hisparse_config is not None else None
-            )
-            if transfer_config is not None and transfer_config.has_connector("AscendStoreConnector"):
-                from vllm.v1.kv_cache_interface import HiSparseResidentSpec
-
-                from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
-                    AscendStoreHiSparseResidentSpec,
-                )
-
-                for i, group in enumerate(groups):
-                    spec = group.kv_cache_spec
-                    if isinstance(spec, HiSparseResidentSpec):
-                        resident_spec = AscendStoreHiSparseResidentSpec(
-                            **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
-                        )
-                        groups[i] = replace(group, kv_cache_spec=resident_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -159,7 +177,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> KVCacheConfig:
         """Materialize Core's block count before planning layerwise reuse."""
         host_pool_plan: AbstractContextManager[None] = nullcontext()
-        if vllm_config.attention_config.hisparse_config is not None:
+        if _hisparse_enabled(vllm_config):
             from vllm_ascend.hisparse.host_pool import plan_shared_host_pool
 
             # TODO: Support a shared HiSparse Host pool across TP ranks with AscendStore.
@@ -192,6 +210,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups: list[KVCacheGroupSpec],
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        if _hisparse_enabled(vllm_config):
+            return None
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
         pools = _get_replicated_draft_pools(kv_cache_groups)

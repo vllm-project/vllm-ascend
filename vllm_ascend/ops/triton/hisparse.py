@@ -106,6 +106,36 @@ def scatter_min_representatives(
     return representatives
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _accumulate_resolver_stats_kernel(errors, stats, rows, BLOCK: tl.constexpr):
+    row = tl.arange(0, BLOCK)
+    # One writer on the index group's ordered copy stream. Each row has
+    # eight INT32 fields. Only columns 1 and 2 contribute to the counters.
+    for column in tl.static_range(2):
+        counts = tl.load(errors + row * 8 + column + 1, mask=row < rows, other=0)
+        delta = tl.sum(counts, axis=0).to(tl.int64)
+        tl.store(stats + column, tl.load(stats + column) + delta)
+
+
+def accumulate_resolver_stats(errors: torch.Tensor, stats: torch.Tensor) -> None:
+    """Accumulate up to 256 validated decode rows into two resident INT64 counters."""
+    rows = errors.shape[0] if errors.ndim else 0
+    if (
+        errors.shape != (rows, 8)
+        or rows > 256
+        or errors.dtype != torch.int32
+        or not errors.is_contiguous()
+        or stats.shape != (2,)
+        or stats.dtype != torch.int64
+        or not stats.is_contiguous()
+        or stats.device != errors.device
+    ):
+        raise ValueError("Expected up to 256 contiguous INT32 resolver rows and two INT64 counters")
+    if not rows:
+        return
+    _accumulate_resolver_stats_kernel[(1,)](errors, stats, rows, BLOCK=256)
+
+
 # Suppress size and alignment specialization so prefill staging sizes share one variant.
 @triton.jit(do_not_specialize=["prefill_hot_rows", "prefill_plan_width"])
 def gather_rows_kernel(
