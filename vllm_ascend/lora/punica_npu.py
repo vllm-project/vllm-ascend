@@ -29,11 +29,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        profile = get_current_hardware_profile()
-        use_torch_ops = not profile.supports(HardwareCapability.LORA_CUSTOM_OPS) or (
+        use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
         )
-        self._supports_narrow_expand = not use_torch_ops and profile.supports(HardwareCapability.LORA_NARROW_EXPAND)
+        # TODO(310P): Remove the device check once BGMV/SGMV expand handle
+        # unaligned addresses and partial 32-byte blocks correctly.
+        self._supports_narrow_expand = not use_torch_ops and ascend_device_type != AscendDeviceType._310P
         if use_torch_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,

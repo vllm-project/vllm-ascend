@@ -170,8 +170,6 @@ class HardwareCapability(Enum):
     LOCAL_KV_COMM_RESOURCE = auto()
     # Use vLLM-Ascend's custom BGMV/SGMV LoRA kernels when rank constraints also pass.
     LORA_CUSTOM_OPS = auto()
-    # Native BGMV/SGMV expand can write output slices narrower than the LoRA rank.
-    LORA_NARROW_EXPAND = auto()
     # Use the token-fused MLA cache protocol for eligible FlashMLA models.
     MLA_FLASH = auto()
     # NoPE Prolog V3 with W8A8 projections and per-group INT8 KV.
@@ -416,7 +414,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN,
         HardwareCapability.IRQ_CPU_RESERVATION,
         HardwareCapability.LORA_CUSTOM_OPS,
-        HardwareCapability.LORA_NARROW_EXPAND,
         HardwareCapability.MC2_HIERARCHY_COMM,
         HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
         HardwareCapability.NPUGRAPH_EX,
@@ -587,7 +584,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
                     HardwareCapability.LOCAL_KV_COMM_RESOURCE,
                     HardwareCapability.LORA_CUSTOM_OPS,
-                    HardwareCapability.LORA_NARROW_EXPAND,
                     HardwareCapability.MC2_HIERARCHY_COMM,
                     HardwareCapability.MLA_FLASH,
                     HardwareCapability.MLAPO_NATIVE_WEIGHTS,
