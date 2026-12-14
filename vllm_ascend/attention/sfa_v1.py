@@ -69,7 +69,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
-from vllm_ascend.ops.linear_op import OProjRowParallelOp
+from vllm_ascend.ops.linear_op import KimiOProjMMReduceScatterOp, OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -2176,6 +2176,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             dp_tokens = _EXTRA_CTX.max_tokens_across_dp
             if dp_tokens is not None:
                 o_capacity = max(o_capacity, dp_tokens)
+        # Kimi's fused O-projection reduce-scatters over tokens, so the
+        # preallocated output is the TP shard of the full padded bucket.
+        # The NoPE trim below must not shrink the projection input or the
+        # destination, or short prefills misalign the shard (see #26094).
+        token_sharded_o_capacity = None
+        if isinstance(getattr(self.o_proj, "custom_op", None), KimiOProjMMReduceScatterOp) and not self.pcp_enabled:
+            token_sharded_o_capacity = hidden_states.shape[0]
         begin_gate = getattr(self, "begin_gate", None)
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
         project_gate = begin_gate(hidden_states) if begin_gate is not None else None
@@ -2375,7 +2382,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
-        dst = output[:num_input_tokens]
+        dst = output if token_sharded_o_capacity is not None else output[:num_input_tokens]
         if gate_hidden_states is not None:
             if finish_gate is not None:
                 if o_capacity is not None and self._try_fused_post_sfa_gate(attn_output, dst, o_capacity, finish_gate):
@@ -2389,6 +2396,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                 flash_attention_gate(attn_output, gate)
         if o_capacity is not None:
             self._project_finegrained_o(attn_output, dst, o_capacity)
+        elif token_sharded_o_capacity is not None:
+            # Pad the trimmed (and already gated) rows back to the full
+            # bucket so the reduce-scatter shard matches the output buffer.
+            self._project_finegrained_o(attn_output, dst, token_sharded_o_capacity)
         elif not (
             self._decode_o_proj_out
             and attn_metadata.attn_state == AscendAttentionState.DecodeOnly
