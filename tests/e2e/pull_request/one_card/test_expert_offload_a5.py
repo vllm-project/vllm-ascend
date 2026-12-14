@@ -22,6 +22,7 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     MXFPExpertAdapter,
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import ExpertMapBuffer, get_manager
+from vllm_ascend.distributed.expert_transfer.lrc_policy import LRCExpertCachePolicy
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
@@ -111,11 +112,18 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         slot_to_expert=(0, 1),
         num_experts=NUM_EXPERTS,
         num_slots=2,
+        top_k=1,
+        layer_name="test",
+        lrc=LRCExpertCachePolicy(num_layers=1, num_experts=NUM_EXPERTS, cache_size=2, topk=1),
+        topk_weights_cpu=torch.empty(2, dtype=torch.float32, device="cpu", pin_memory=True),
+        observation_tokens_cpu=torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True),
+        cache_stats_log_interval=0,
         device=device,
         topk_ids_cpu=torch.empty(2, dtype=torch.int32, device="cpu", pin_memory=True),
         mapping=ExpertMapBuffer(NUM_EXPERTS, device),
     )
     manager.bindings["test"] = binding
+    manager.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
     ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
     x = torch.randn(1, HIDDEN_SIZE, generator=torch.Generator().manual_seed(7)).to(device, dtype=torch.bfloat16)
     full = adapter.load_experts(store, range(NUM_EXPERTS), device)
@@ -154,12 +162,13 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=capture_stream):
-            physical = binding.prepare_graph(ids)
+            physical = binding.prepare_graph(ids, torch.ones_like(ids, dtype=torch.float32))
             counts = (torch.arange(2, device=device) >= physical.reshape(-1)[0]).to(torch.int64)
             gate, up = forward(resident["w13_weight"], resident["w13_weight_scale"], x, counts).chunk(2, -1)
             hidden = torch.nn.functional.silu(gate) * up
             output = forward(resident["w2_weight"], resident["w2_weight_scale"], hidden, counts)
         for expert_id in (5, 3, 1, 4, 5):
+            manager.prepare_cache_observation(1, has_prefill=False)
             ids.fill_(expert_id)
             graph.replay()  # Replay on the default stream, not capture_stream.
             torch.npu.current_stream().synchronize()
@@ -170,6 +179,7 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
             )
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
             assert {name: tensor.data_ptr() for name, tensor in resident.items()} == pointers
+        assert binding.lrc.layer_step(0) == 5
     finally:
         manager.unsubscribe_graph_streams()
 
@@ -239,6 +249,7 @@ class ExpertOffloadAuditWorker:
             "capture_sizes": list(runner.cudagraph_manager.capture_sizes),
             "layer_names": [binding.layer_name for binding in bindings],
             "loaded": all(binding.host_store.prepared for binding in bindings),
+            "policy_steps": {binding.layer_name: binding.lrc.layer_step(0) for binding in bindings},
             "addresses": {
                 binding.layer_name: {name: tensor.data_ptr() for name, tensor in binding.resident.items()}
                 for binding in bindings
@@ -380,6 +391,9 @@ def test_checkpoint_prefill_graph_decode_capacity_fallback_and_cleanup(tiny_chec
         assert after["prefetches"] > 0
         assert after["prefetch_after_replay"] > replayed["prefetch_after_replay"]
         assert after["replays"] > 0
+        assert all(step == 0 for step in before["policy_steps"].values())
+        assert len(after["policy_steps"]) == len(before["layer_names"])
+        assert all(step > 0 for step in after["policy_steps"].values())
         assert any(step["prefill"] for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "FULL" for step in after["steps"])
         assert any(not step["prefill"] and step["mode"] == "NONE" and step["tokens"] > 2 for step in after["steps"])

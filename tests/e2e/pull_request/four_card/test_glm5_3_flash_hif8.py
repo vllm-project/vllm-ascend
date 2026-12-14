@@ -33,6 +33,7 @@ from tests.e2e.pull_request.four_card.test_glm5_3_flash import (
     FlashWorker,
     _write_model,
 )
+from vllm_ascend.utils import vllm_version_is
 
 # Sparse-attention layer slots carrying the HIF8 C8 recipe: the two main
 # sparse layers plus the MTP draft layer (the layer-9 slot).
@@ -148,7 +149,7 @@ def test_glm53flash_hif8_tp4(tmp_path, monkeypatch, prefix_caching):
         block_size=128,
         enable_chunked_prefill=True,
         enable_prefix_caching=prefix_caching,
-        mamba_cache_mode="align" if prefix_caching else "none",
+        **({"mamba_cache_mode": "align" if prefix_caching else "none"} if vllm_version_is("0.34.0") else {}),
         kv_cache_dtype="hif8",
         gpu_memory_utilization=0.8,
         seed=1024,

@@ -1,0 +1,21 @@
+# Async scheduling. _update_seq_lens_cpu reports two histograms: the whole call
+# (seq_lens_update_ms) and the blocking D2H wait inside it (d2h_sync_ms), which
+# is split out into _sync_num_computed_tokens so both rows are plain symbol
+# hooks and the framework's on/off switch gates them. output_placeholders is
+# not mounted: counting them needs the running queue from the upstream
+# scheduler.
+#
+# Both rows are detail level: they take a wall-clock reading on a path that
+# runs every step, so sampling only happens at detail; basic keeps the
+# per-step path free of clock reads.
+#
+# d2h_sync_ms only emits samples when that call really waits on the D2H copy:
+# a speculator is active, or speculative PP keeps the CPU token counts in sync
+# and the skip fast path does not apply. Plain async scheduling without
+# speculative decoding never blocks there, so only seq_lens_update_ms is
+# reported for that configuration.
+
+- symbol: vllm_ascend.worker.v2.model_runner:NPUModelRunner._update_seq_lens_cpu
+  handler: vllm_ascend.observability.ms_metrics.handlers:async_scheduling_seq_lens_update_handler
+- symbol: vllm_ascend.worker.v2.model_runner:NPUModelRunner._sync_num_computed_tokens
+  handler: vllm_ascend.observability.ms_metrics.handlers:async_scheduling_d2h_sync_handler

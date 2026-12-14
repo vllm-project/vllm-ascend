@@ -99,8 +99,9 @@ def test_history_preparation_defers_lookup_and_excludes_padding(state, monkeypat
     torch.testing.assert_close(call.kwargs["query_start_loc"], torch.tensor([0, 1, 3], dtype=torch.int32))
     assert call.kwargs["lookback_token_ids"] is state.lookback_token_ids
     assert "block_table" not in call.kwargs
-    # A FULL replay hook consumes the same pending preparation exactly once.
-    state.prepare_engram()
+    # The eager hook consumes the pending preparation before any subsequent forward.
+    assert not state.has_pending_engram
+    state.model(**inputs)
     state.model.prepare_engram_inputs.assert_called_once()
 
 
@@ -143,7 +144,8 @@ def test_eager_hook_forwards_lookup_events(state):
     inputs = state.prepare_inputs(batch(), None)
     result = state.model(**inputs)
     assert result["engram_pending"] is events
-    state.prepare_engram()
+    assert not state.has_pending_engram
+    assert "engram_pending" not in state.model(**inputs)
     state.model.prepare_engram_inputs.assert_called_once()
 
 
