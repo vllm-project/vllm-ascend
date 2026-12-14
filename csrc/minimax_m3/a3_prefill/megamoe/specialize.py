@@ -1,24 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate the two A3 MegaMoE include overlays. The installed headers stay read-only."""
 
-from hashlib import sha256
 from pathlib import Path
 
+FILES = ("mega_moe_arch22.h", "mega_moe_kernel_a3.hpp")
 
-def change(s, old, new):
-    if s.count(old) != 1:
-        raise ValueError(f"Unexpected P253 layout at {old!r}")
-    return s.replace(old, new)
+
+def locate(text, anchor, start=0, end=None):
+    pos = text.find(anchor, start, end)
+    if pos < 0:
+        raise ValueError(f"Missing MegaMoE anchor {anchor!r}")
+    return pos
+
+
+def change(text, old, new, count=1):
+    found = text.count(old)
+    if found != count:
+        raise ValueError(f"MegaMoE anchor {old!r} matched {found} times, expected {count}")
+    return text.replace(old, new)
 
 
 def generate(src, w8):
-    arch = (src / "mega_moe_arch22.h").read_text()
-    kernel = (src / "mega_moe_kernel_a3.hpp").read_text()
+    arch, kernel = ((src / name).read_text() for name in FILES)
     # Keep A3 non-batched epilogues and regular rank sync. Do not select the
     # unrelated short-hidden-size folded activation and BF16 data-copy kernels.
-    begin = arch.index("    if constexpr (kRoutingIsQuant)", arch.index("::Init("))
-    end = arch.index("\n}", begin)
-    assert arch[begin:end].count("GET_TILING_DATA_WITH_STRUCT") == 2
+    init = locate(arch, "::Init(")
+    end = locate(arch, "\n}", init)
+    begin = locate(arch, "    if constexpr (kRoutingIsQuant)", init, end)
+    if arch[begin:end].count("GET_TILING_DATA_WITH_STRUCT") != 2:
+        raise ValueError("Expected two GET_TILING_DATA_WITH_STRUCT calls in MegaMoE Init")
     arch = (
         arch[:begin]
         + """
@@ -50,8 +60,8 @@ def generate(src, w8):
         params.dispatchExpertBatch = m31Group_;""",
     )
     # Only instantiate the original non-batched policy in the standalone wrapper.
-    start = arch.index("    if constexpr (!DedupOn_ && !MASK_ROUTING_)")
-    stop = arch.index("    ProcessDispatch<false>();", start)
+    start = locate(arch, "    if constexpr (!DedupOn_ && !MASK_ROUTING_)")
+    stop = locate(arch, "    ProcessDispatch<false>();", start, locate(arch, "\n}", start))
     arch = arch[:start] + arch[stop:]
     kernel = change(
         kernel,
@@ -76,8 +86,8 @@ def generate(src, w8):
         "Detail::DispatchWorkerCount(params.decodeFastPath, coreNum, tasks, 4U)",
         "Detail::DispatchWorkerCount(params.decodeFastPath, coreNum, tasks, 10U)",
     )
-    p = kernel.index("    void DispatchRecvRoundExperts(")
-    at = kernel.index("        if constexpr (DedupOn_)", p)
+    p = locate(kernel, "    void DispatchRecvRoundExperts(")
+    at = locate(kernel, "        if constexpr (DedupOn_)", p, locate(kernel, "\n    }", p))
     kernel = (
         kernel[:at]
         + """        if (params.dispatchExpertBatch != 0U) {
@@ -104,11 +114,11 @@ def generate(src, w8):
 
 def w4_nz(arch, kernel):
     arch = change(arch, "cfg.M=4096;", "cfg.M=control[2];")
-    pos = arch.index("Gemm::MmadDispatchPolicyFor_t<BElement, IS_A2_,")
-    stop = arch.index(">;", pos)
+    pos = locate(arch, "Gemm::MmadDispatchPolicyFor_t<BElement, IS_A2_,")
+    stop = locate(arch, ">;", pos)
     arch = arch[:pos] + "Gemm::MmadDispatchPolicyFor_t<BElement, IS_A2_, 1, 2, 2, 2, 1, true, true" + arch[stop:]
-    pos = arch.index("using SharedW8Dispatch =")
-    stop = arch.index(">;", pos)
+    pos = locate(arch, "using SharedW8Dispatch =")
+    stop = locate(arch, ">;", pos)
     arch = arch[:pos] + change(arch[pos:stop], "enableUnitFlag", "true") + arch[stop:]
     arch = change(
         arch,
@@ -141,50 +151,30 @@ struct LayoutBInitializer<Catlass::layout::nZ, E, void> {
 """
         + anchor,
     )
-    kernel = kernel.replace("IsActivationBoundary<BatchedDispatch>(params,", "M31Boundary(params,")
+    kernel = change(kernel, "IsActivationBoundary<BatchedDispatch>(params,", "M31Boundary(params,", count=3)
     anchor = "                    UnpermuteDedupChunk(params, chunkTokens, n2, topK, tokenBase, hidden);"
     routed = "                    UnpermuteRoutedChunk(params, chunkTokens, n2, topK, tokenBase, hidden, bs, "
     both = routed + "coreNum, true);"
-    kernel = kernel.replace(anchor, anchor + "\n                } else {\n" + both, 1)
-    pos = kernel.index(routed + "coreNum / AIV_PER_AIC,")
-    stop = kernel.index(";", pos) + 1
-    return arch, kernel[:pos] + both + kernel[stop:]
+    start = locate(kernel, "    void FinishChunkUnpermute(")
+    split = locate(kernel, "WaitRoutedChunkOutput(params);", start)
+    first = change(kernel[start:split], anchor, anchor + "\n                } else {\n" + both)
+    pos = locate(kernel, routed + "coreNum / AIV_PER_AIC,", split)
+    stop = locate(kernel, ";", pos) + 1
+    return arch, kernel[:start] + first + kernel[split:pos] + both + kernel[stop:]
 
 
 def wrapper(w8):
     code = Path(__file__).with_name("fc3.asc").read_text()
     if w8:
         code = change(code, "AscendC::int4b_t", "int8_t")
-        code = code.replace("fc3_probe", "fc8_probe").replace("fc3_context", "fc8_context")
+        code = change(code, "fc3_probe", "fc8_probe", count=2)
+        code = change(code, "fc3_context", "fc8_context", count=2)
     return code
 
 
-# Digests for the two validated source sets.
-FILES = ("mega_moe_arch22.h", "mega_moe_kernel_a3.hpp")
-P253 = (
-    "482920c646e0a9e756c1a2bbd44f6af830f071f42bda99c2fbeeca9cc75a2c4a",
-    "e1471deeb1f77e8ef4601066ae759dc1595ab1027a7d2c18b2ed53bdc725274a",
-)
-REFERENCE = {
-    "fc3": (
-        "60a1c0f06f203484bda995ca00ef141c2b6c63384769aa4be31ac750cf59124c",
-        "59be545985b50e81d976adb3b8242db52f80e2073271ae38bc173619c5e3d393",
-        "df70a8f1c871ad6a09aa71a38a894127d62ef660d30f8460147da83e05e91730",
-    ),
-    "fc8": (
-        "02ac63f3041c25d098f53c40fa257097502c6d6a09379baa2e98379047f906a0",
-        "f8c4eeba36b7826494df71427ddcd1e8ed0ce5e97c3ac89b0ae3e5dc34121c39",
-        "94fced983c72450d617ede25e1fa31c7c2a4b497faf59be7ef8320b4149287f1",
-    ),
-}
-
-
 def specialize(src, output):
-    for name, digests in REFERENCE.items():
-        w8 = name == "fc8"
+    for name, w8 in (("fc3", False), ("fc8", True)):
         contents = (*generate(src, w8), wrapper(w8))
-        if tuple(sha256(v.encode()).hexdigest() for v in contents) != digests:
-            raise ValueError(f"{name} differs from the tested headers or wrapper")
         directory = output / name
         directory.mkdir(parents=True, exist_ok=True)
         for file, value in zip((*FILES, "fc3.asc"), contents):

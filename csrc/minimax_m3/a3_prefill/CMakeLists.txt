@@ -1,27 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
-# The header specializations are pinned to the P253 operator sources.
-set(ops "${ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc")
-set(prepare "${CMAKE_CURRENT_SOURCE_DIR}/specialize.py")
-execute_process(
-  COMMAND "${PYTHON_EXECUTABLE}" -B "${prepare}" "${ops}" --check
-  RESULT_VARIABLE result
-)
-if(result STREQUAL "77")
-  message(STATUS "Skipping MiniMax M3 A3 prefill: requires CANN 9.3.0.P253 operator headers")
-  return()
-elseif(NOT result STREQUAL "0")
-  message(FATAL_ERROR "Failed to check MiniMax M3 A3 prefill headers")
-endif()
+set(ops_root "${ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc")
+get_filename_component(ops "${ops_root}" REALPATH)
+set(msa_dir "${ops}/msa_index_score/op_kernel")
+set(gbsa_dir "${ops}/generic_block_sparse_attention/op_kernel")
+set(mega "${ops}/mega_moe/op_kernel/arch22")
+foreach(header IN ITEMS "${msa_dir}/arch22/msa_index_score_kernel_arch22.h"
+                        "${gbsa_dir}/arch22/generic_block_sparse_attention_kernel_arch22_full_quant.h"
+                        "${mega}/mega_moe_arch22.h" "${mega}/mega_moe_kernel_a3.hpp")
+  if(NOT EXISTS "${header}")
+    message(STATUS "Skipping MiniMax M3 A3 prefill: missing ${header}")
+    return()
+  endif()
+endforeach()
 
 message(STATUS "Building MiniMax M3 A3 prefill kernels")
 set(stage "${CMAKE_CURRENT_BINARY_DIR}/headers")
-set(mega "${ops}/mega_moe/op_kernel/arch22")
+set(prepare "${CMAKE_CURRENT_SOURCE_DIR}/specialize.py")
 set(tik "${ASCEND_HOME_PATH}/compiler/tikcpp/tikcfw")
+
+# Regenerate the private copies when the SDK changes, including a switch
+# to an installation with older file timestamps.
+file(GLOB_RECURSE sdk_headers CONFIGURE_DEPENDS
+     "${msa_dir}/*" "${gbsa_dir}/*" "${mega}/*" "${ops}/common/op_kernel/*" "${ops}/common/catlass/include/*")
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sdk-inputs" CONTENT "${sdk_headers}")
 add_custom_command(
   OUTPUT "${stage}/ready" "${stage}/fc3/fc3.asc" "${stage}/fc8/fc3.asc"
+  COMMAND "${CMAKE_COMMAND}" -E remove_directory "${stage}"
   COMMAND "${PYTHON_EXECUTABLE}" -B "${prepare}" "${ops}" "${stage}"
   COMMAND "${CMAKE_COMMAND}" -E touch "${stage}/ready"
   DEPENDS specialize.py megamoe/specialize.py megamoe/fc3.asc msa/page16.inc
+          "${CMAKE_CURRENT_BINARY_DIR}/sdk-inputs" ${sdk_headers}
   VERBATIM
 )
 

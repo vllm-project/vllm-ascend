@@ -1,23 +1,77 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Specialize local P253 MSA and GBSA headers in the temporary build tree.
-
-Read the SDK headers from the caller's installation. Every slice uses the
-unmodified P253 line offsets, checked by SHA-256 before editing. Apply edits
-from the end so that earlier offsets stay valid. Validate each result against
-the corresponding A3-tested header before compiling it.
-"""
+"""Specialize private copies of the installed MSA, GBSA and MegaMoE headers."""
 
 import argparse
 import shutil
-from hashlib import sha256
 from pathlib import Path
 
 from megamoe import specialize as megamoe
 
 
-def quantized_epilogue(lines):
-    lines[234:234] = ["    PrefetchNativeScales(task, blkBase);\n"]
-    lines[199:199] = [
+class Header:
+    """Locate edits in the original C++ statements, independent of SDK line numbers."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lines = path.read_text().splitlines(keepends=True)
+        self.code = []
+        for i, line in enumerate(self.lines):
+            statement = "".join(line.partition("//")[0].split())
+            if statement:
+                self.code.append((i, statement))
+        self.edits = []
+
+    def locate(self, anchor):
+        # Additional lines disambiguate repeated statements, e.g. cross-core waits.
+        parts = anchor if isinstance(anchor, tuple) else (anchor,)
+        keys = ["".join(part.split()) for part in parts]
+        matches = [
+            (self.code[i][0], self.code[i + len(keys) - 1][0])
+            for i in range(len(self.code) - len(keys) + 1)
+            if all(self.code[i + j][1].startswith(key) for j, key in enumerate(keys))
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"{self.path.name}: expected one match for {anchor!r}, found {len(matches)}")
+        return matches[0]
+
+    def before(self, anchor, text):
+        i, _ = self.locate(anchor)
+        self.edits.append((i, i, text))
+
+    def after(self, anchor, text):
+        _, i = self.locate(anchor)
+        self.edits.append((i + 1, i + 1, text))
+
+    def replace(self, anchor, text, *, through=None):
+        i, _ = self.locate(anchor)
+        j = self.locate(through)[0] if through else i
+        self.edits.append((i, j + 1, text))
+
+    def remove_after(self, context, statement):
+        _, i = self.locate((context, statement))
+        self.edits.append((i, i + 1, ""))
+
+    def between(self, left, right, text, *, wrap=False):
+        _, i = self.locate(left)
+        j, _ = self.locate(right)
+        if wrap:
+            text += "".join("    " + line for line in self.lines[i + 1 : j]) + "        }\n"
+        self.edits.append((i + 1, j, text))
+
+    def write(self):
+        end = len(self.lines)
+        for i, j, text in sorted(self.edits, reverse=True):
+            if not i <= j <= end:
+                raise ValueError(f"Overlapping or reversed edits in {self.path.name}")
+            self.lines[i:j] = [text]
+            end = i
+        self.path.write_text("".join(self.lines))
+
+
+def quantized_epilogue(header):
+    header.before("while (done < rows)", "    PrefetchNativeScales(task, blkBase);\n")
+    header.before(
+        "ApplyQueryScaleBeforeReduce(rowOff, rows, columns, columns)",
         """\
     // A complete historical window has no local or causal mask. Defer the
     // unchanged per-row FP32 scale and store until the final 8-page pass.
@@ -49,21 +103,32 @@ def quantized_epilogue(lines):
             return;
         }
     }
-"""
-    ]
+""",
+    )
 
 
-def c8_score_pipeline(lines):
-    lines[886:886] = [
+def c8_score_pipeline(header):
+    header.after(
+        (
+            "epilogue.ProcessSTile(gWorkspace_[sBase], task, st * MSA_BLOCKS_PER_STILE, useUnifiedConsumer)",
+            "++tileSeq;",
+        ),
         """\
                     if (tileSeq % 4U == 0U) {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(MSA_FLAG_S_READY_REVERSE);
                     }
-"""
-    ]
-    lines[876:877] = ["                    AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY);\n"]
-    lines[631:632] = ["        if constexpr (NATIVE_A8C8 && (ENABLE_PAIRED_NATIVE || WIDE_FIXED_SCORE)) {\n"]
-    lines[264:264] = [
+""",
+    )
+    header.replace(
+        ("Catlass::Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>", "const uint32_t stPref"),
+        "                    AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY);\n",
+    )
+    header.replace(
+        "if constexpr (NATIVE_A8C8 && ENABLE_PAIRED_NATIVE)",
+        "        if constexpr (NATIVE_A8C8 && (ENABLE_PAIRED_NATIVE || WIDE_FIXED_SCORE)) {\n",
+    )
+    header.after(
+        ("Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>", "++tileSeq;", "}"),
         """\
         }
         // Drain all reverse events, including at the end of short schedules.
@@ -71,10 +136,14 @@ def c8_score_pipeline(lines):
             (tileSeq - MSA_WORKSPACE_STAGES + 4U - 1U) / 4U : 0U;
         for (uint32_t i = used; i < tileSeq / 4U; ++i) {
             AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY_REVERSE);
-"""
-    ]
-    lines[261:262] = ["                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(MSA_FLAG_S_READY);\n"]
-    lines[250:250] = [
+""",
+    )
+    header.replace(
+        "Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>",
+        "                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(MSA_FLAG_S_READY);\n",
+    )
+    header.before(
+        "const bool needKScratch = StileNeedsKScratch(task, st *",
         """\
                 static_assert(MSA_WORKSPACE_STAGES == 8U);
                 // A new group can reuse the eight-slot ring only when both
@@ -82,30 +151,44 @@ def c8_score_pipeline(lines):
                 if (tileSeq >= MSA_WORKSPACE_STAGES && tileSeq % 4U == 0U) {
                     AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY_REVERSE);
                 }
-"""
-    ]
-    del lines[220:221]
-    lines[218:218] = ['        static_assert(IS_QUANT_V && NATIVE_A8C8 && WIDE_FIXED_SCORE, "key 33 probe only");\n']
+""",
+    )
+    header.remove_after(
+        "BlockMmad blockMmad(resource);", "Catlass::Arch::CrossCoreFlagWithReverse<REVERSE_DEPTH> flagSReady"
+    )
+    header.before(
+        ("Catlass::Arch::Resource<ArchTag> resource;", "BlockMmad blockMmad(resource);"),
+        '        static_assert(IS_QUANT_V && NATIVE_A8C8 && WIDE_FIXED_SCORE, "key 33 probe only");\n',
+    )
 
 
-def page_topk(lines):
-    lines[894:894] = ["    uint32_t requestCursor_ = 0;\n"]
-    lines[244:244] = [
+def page_topk(header):
+    header.before("bool rowMetaReady_", "    uint32_t requestCursor_ = 0;\n")
+    header.after(
+        ("if (static_cast<int32_t>(token) < qStart", "continue;"),
         """\
             }
             if constexpr (NATIVE_A8C8) {
                 requestCursor_ = b;
-"""
-    ]
-    lines[232:233] = ["        for (uint32_t b = NATIVE_A8C8 ? requestCursor_ : 0U; b < tiling->batch; ++b) {\n"]
-    lines[227:228] = ["                                       int32_t& kvLen, int32_t& tOff)\n"]
-    lines[69:69] = [
+""",
+    )
+    header.replace(
+        "for (uint32_t b = 0; b < tiling->batch;",
+        "        for (uint32_t b = NATIVE_A8C8 ? requestCursor_ : 0U; b < tiling->batch; ++b) {\n",
+    )
+    header.replace(
+        "int32_t& kvLen, int32_t& tOff) const",
+        "                                       int32_t& kvLen, int32_t& tOff)\n",
+    )
+    header.before(
+        "__aicore__ inline bool Better(",
         """\
 #include "page16.inc"
 
-"""
-    ]
-    lines[64:64] = [
+""",
+    )
+    header.after(
+        ("for (uint32_t row = vid;", "const uint32_t head = row /", "const uint32_t token = row -"),
         """\
             if constexpr (NATIVE_A8C8) {
                 // Each AIV advances by aivNum tokens. Reset on the first row of a new head.
@@ -113,9 +196,10 @@ def page_topk(lines):
                     requestCursor_ = 0;
                 }
             }
-"""
-    ]
-    lines[55:55] = [
+""",
+    )
+    header.before(
+        "BuildRowMeta(tiling, qlen, klen)",
         """\
         if constexpr (NATIVE_A8C8) {
             if (lensReady_ && hasCount_ && !writeValues && tiling->batch == 128U && tiling->totalQ == 16384U &&
@@ -126,90 +210,113 @@ def page_topk(lines):
                 return;
             }
         }
-"""
-    ]
+""",
+    )
 
 
-def c8_row_max(lines):
-    lines[306:307] = ["                static_assert(WIDE_FIXED_SCORE);\n"]
-    lines[64:65] = [
-        "    static constexpr uint32_t UB_OFF_DEQ = UB_OFF_ROWMAX + UB_SIZE_ROWMAX + (WIDE_FIXED_SCORE ? 128U : 0U);\n"
-    ]
-    lines[55:56] = [
+def c8_row_max(header):
+    header.replace("PrefetchNativeScales(task, blkBase);", "                static_assert(WIDE_FIXED_SCORE);\n")
+    header.replace(
+        "static constexpr uint32_t UB_OFF_DEQ =",
+        "    static constexpr uint32_t UB_OFF_DEQ = UB_OFF_ROWMAX + UB_SIZE_ROWMAX + (WIDE_FIXED_SCORE ? 128U : 0U);\n",
+    )
+    header.replace(
+        "static constexpr uint32_t UB_OFF_T64 =",
         """\
     // Skew the native FP32 key scales by 256 B relative to S.
     // The next aligned stage absorbs the padding; the total UB size is unchanged.
     static constexpr uint32_t UB_OFF_T64 = UB_OFF_S + UB_SIZE_S + (WIDE_FIXED_SCORE ? 128U : 0U);
-"""
-    ]
+""",
+    )
 
 
-def bf16_fixpipe(lines):
-    lines[333:338] = [
+def bf16_fixpipe(header):
+    header.replace(
+        "static_assert(std::is_same_v<ElementA, int8_t> &&",
         """\
         static_assert(std::is_same_v<ElementA, bfloat16_t> && std::is_same_v<ElementB, bfloat16_t> &&
                       std::is_same_v<ElementC, half> && std::is_same_v<ElementAccumulator, float> && !FIXED_SCALE_,
                       "only BF16 K/Q, FP32 L0C, F322F16 Fixpipe");
-"""
-    ]
+""",
+        through='"paired Fixpipe writes raw INT32"',
+    )
 
 
-def bf16_score_pipeline(lines):
-    lines[903:904] = [
-        "                if constexpr (!IS_QUANT_V || (NATIVE_A8C8 &&"
-        " ENABLE_PAIRED_NATIVE) || WIDE_FIXED_SCORE || Epilogue::WIDE_GROUP_SCORE) {\n"
-    ]
-    lines[898:898] = [
+def bf16_score_pipeline(header):
+    header.replace(
+        "if constexpr ((NATIVE_A8C8 && ENABLE_PAIRED_NATIVE) || WIDE_FIXED_SCORE",
+        "                if constexpr (!IS_QUANT_V || (NATIVE_A8C8"
+        " && ENABLE_PAIRED_NATIVE) || WIDE_FIXED_SCORE || Epilogue::WIDE_GROUP_SCORE) {\n",
+    )
+    header.after(
+        ("epilogue.ProcessSTile(gWorkspace_[sBase], task, st * MSA_BLOCKS_PER_STILE);", "++tileSeq;"),
         """\
                     if (tileSeq % 4U == 0U) {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(MSA_FLAG_S_READY_REVERSE);
                     }
-"""
-    ]
-    lines[893:894] = ["                    AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY);\n"]
-    lines[631:632] = ["        if constexpr (!IS_QUANT_V || (NATIVE_A8C8 && ENABLE_PAIRED_NATIVE)) {\n"]
-    lines[264:264] = [
+""",
+    )
+    header.replace(
+        ("Catlass::Arch::CrossCoreWaitFlagWithReverse<0x2, PIPE_MTE3>", "const uint64_t sBase"),
+        "                    AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY);\n",
+    )
+    header.replace(
+        "if constexpr (NATIVE_A8C8 && ENABLE_PAIRED_NATIVE)",
+        "        if constexpr (!IS_QUANT_V || (NATIVE_A8C8 && ENABLE_PAIRED_NATIVE)) {\n",
+    )
+    header.after(
+        ("Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>", "++tileSeq;", "}"),
         """\
         }
         const uint32_t used = tileSeq > 8U ? (tileSeq - 8U + 3U) / 4U : 0U;
         for (uint32_t i = used; i < tileSeq / 4U; ++i) {
             AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY_REVERSE);
-"""
-    ]
-    lines[261:262] = ["                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(MSA_FLAG_S_READY);\n"]
-    lines[250:250] = [
+""",
+    )
+    header.replace(
+        "Catlass::Arch::CrossCoreSetFlagWithReverse<0x2, PIPE_FIX>",
+        "                AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(MSA_FLAG_S_READY);\n",
+    )
+    header.before(
+        "const bool needKScratch = StileNeedsKScratch(task, st *",
         """\
                 static_assert(!IS_QUANT_V && MSA_WORKSPACE_STAGES == 8U);
                 if (tileSeq >= 8U && tileSeq % 4U == 0U) {
                     AscendC::CrossCoreWaitFlag(MSA_FLAG_S_READY_REVERSE);
                 }
-"""
-    ]
+""",
+    )
 
 
-def bf16_row_max(lines):
-    lines[745:746] = [
-        "        if constexpr (!IS_QUANT || (FIXED_SCALE && PREFILL_OPT) || WIDE_FIXED_SCORE || WIDE_GROUP_SCORE) {\n"
-    ]
-    lines[683:684] = [
-        "        if constexpr (!IS_QUANT || (FIXED_SCALE && PREFILL_OPT) || WIDE_FIXED_SCORE || WIDE_GROUP_SCORE) {\n"
-    ]
-    lines[392:393] = [
-        "        if constexpr (!IS_QUANT || (FIXED_SCALE && PREFILL_OPT) || WIDE_FIXED_SCORE || WIDE_GROUP_SCORE) {\n"
-    ]
-    lines[224:225] = [
-        "            uint32_t firstWindow = (FIXED_SCALE || !IS_QUANT) ? task.sBlkBegin /"
-        " MSA_STAGE_BLOCKS * MSA_STAGE_BLOCKS : 0U;\n"
-    ]
-    lines[196:197] = [
-        "            stageOn_ = (mSub_ > 0U) && (mSub_ <= MSA_STAGE_ROWS) && (!IS_QUANT"
-        " || strideOutToken_ <= MSA_STAGE_BLOCKS);\n"
-    ]
+def bf16_row_max(header):
+    header.replace(
+        ("if constexpr ((FIXED_SCALE && PREFILL_OPT)", "if (TryStoreScoreByHead(ubStage_"),
+        "        if constexpr (!IS_QUANT || (FIXED_SCALE && PREFILL_OPT) || WIDE_FIXED_SCORE || WIDE_GROUP_SCORE) {\n",
+    )
+    header.replace(
+        ("if constexpr ((FIXED_SCALE && PREFILL_OPT)", "constexpr uint32_t floatsPerBlock"),
+        "        if constexpr (!IS_QUANT || (FIXED_SCALE && PREFILL_OPT) || WIDE_FIXED_SCORE || WIDE_GROUP_SCORE) {\n",
+    )
+    header.replace(
+        ("if constexpr ((FIXED_SCALE && PREFILL_OPT)", "const uint32_t tailBegin"),
+        "        if constexpr (!IS_QUANT || (FIXED_SCALE && PREFILL_OPT) || WIDE_FIXED_SCORE || WIDE_GROUP_SCORE) {\n",
+    )
+    header.replace(
+        "uint32_t firstWindow = FIXED_SCALE",
+        "            uint32_t firstWindow = (FIXED_SCALE || !IS_QUANT)"
+        " ? task.sBlkBegin / MSA_STAGE_BLOCKS * MSA_STAGE_BLOCKS : 0U;\n",
+    )
+    header.replace(
+        ("stageOn_ = (mSub_ > 0U)", "}"),
+        "            stageOn_ = (mSub_ > 0U) && (mSub_ <= MSA_STAGE_ROWS)"
+        " && (!IS_QUANT || strideOutToken_ <= MSA_STAGE_BLOCKS);\n",
+    )
 
 
-def page_tile(lines):
-    lines[603:603] = ["    bool fixedRows_;\n"]
-    lines[271:271] = [
+def page_tile(header):
+    header.before("uint32_t residualBlockId_", "    bool fixedRows_;\n")
+    header.before(
+        ("for (auto& part : tile.pages)", "if (nextBlockListIndex >= selectedBlockEndPos)"),
         """\
         if constexpr (isPaged && !hasResidualBlock) {
             if (fixedRows_ && nextBlockListIndex + 4U <= selectedBlockEndPos) {
@@ -232,31 +339,37 @@ def page_tile(lines):
                 }
             }
         }
-"""
-    ]
-    lines[194:195] = ["          headStride_(headStride == 0U ? headDim : headStride), fixedRows_(fixedRows)\n"]
-    lines[185:186] = [
-        "                                   uint64_t headStride = 0, bool includeResidual"
-        " = true, bool fixedRows = false)\n"
-    ]
+""",
+    )
+    header.replace(
+        "headStride_(headStride ==",
+        "          headStride_(headStride == 0U ? headDim : headStride), fixedRows_(fixedRows)\n",
+    )
+    header.replace(
+        "uint64_t headStride = 0, bool includeResidual",
+        "                                   uint64_t headStride ="
+        " 0, bool includeResidual = true, bool fixedRows = false)\n",
+    )
 
 
-def attention_pipeline(lines):
+def attention_pipeline(header):
     """Pipeline four fixed-row rounds using four GM slots and three L1 slots.
 
     The last probability tile reuses L1 slot zero after the first PV read.
     Keep the SDK's normal schedule for other shapes and workspace layouts.
     """
-    lines[478:479] = [
+    header.replace(
+        "AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(PV_READY)",
         """\
                     if (stage == 3U) {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(PV_LAST);
                     } else {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(PV_READY);
                     }
-"""
-    ]
-    lines[474:477] = [
+""",
+    )
+    header.replace(
+        "AscendC::CrossCoreWaitFlag(P_READY)",
         """\
                     if (stage == 3U) {
                         AscendC::CrossCoreWaitFlag(P_LAST);
@@ -267,30 +380,35 @@ def attention_pipeline(lines):
                     const uint32_t l1Stage = stage == 3U ? 0U : stage;
                     pv.PrefetchP(gP[stage * pBytes], l1Stage, tiles[stage]);
                     pv.Pv(value_, gOTmp[stage * oBytes / sizeof(int32_t)], tiles[stage], tiling.kvHeads, l1Stage,
-"""
-    ]
-    lines[463:464] = [
+""",
+        through="pv.Pv(value_, gOTmp[stage",
+    )
+    header.replace(
+        "AscendC::CrossCoreWaitFlag(PV_READY)",
         """\
                     if (stage == 3U) {
                         AscendC::CrossCoreWaitFlag(PV_LAST);
                     } else {
                         AscendC::CrossCoreWaitFlag(PV_READY);
                     }
-"""
-    ]
-    lines[461:462] = [
-        "                    const uint32_t stage = fourSlots ? round : round % FullQuantLayout::STAGES;\n"
-    ]
-    lines[456:457] = [
+""",
+    )
+    header.replace(
+        "const uint32_t stage = round %",
+        "                    const uint32_t stage = fourSlots ? round : round % FullQuantLayout::STAGES;\n",
+    )
+    header.replace(
+        "AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(QK_READY)",
         """\
                     if (stage == 3U) {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(QK_LAST);
                     } else {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(QK_READY);
                     }
-"""
-    ]
-    lines[450:451] = [
+""",
+    )
+    header.replace(
+        "AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(P_READY)",
         """\
                     if (stage == 3U) {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(P_LAST);
@@ -298,39 +416,49 @@ def attention_pipeline(lines):
                     } else {
                         AscendC::CrossCoreSetFlag<0x2, PIPE_MTE3>(P_READY);
                     }
-"""
-    ]
-    lines[447:448] = [
+""",
+    )
+    header.replace(
+        "AscendC::CrossCoreWaitFlag(QK_READY)",
         """\
                     if (stage == 3U) {
                         AscendC::CrossCoreWaitFlag(QK_LAST);
                     } else {
                         AscendC::CrossCoreWaitFlag(QK_READY);
                     }
-"""
-    ]
-    lines[417:418] = ["                    const uint32_t stage = fourSlots ? step : step % FullQuantLayout::STAGES;\n"]
-    lines[413:415] = [
+""",
+    )
+    header.replace(
+        "const uint32_t stage = step %",
+        "                    const uint32_t stage = fourSlots ? step : step % FullQuantLayout::STAGES;\n",
+    )
+    header.between(
+        "uint32_t selectionCursor = 0;",
+        "for (uint32_t step = 0; step < rounds + lead;",
         """\
             const uint32_t lookahead = fourSlots ? 3U : FullQuantLayout::PRE_LAUNCH;
             const uint32_t lead = rounds < lookahead ? rounds : lookahead;
-"""
-    ]
-    lines[405:406] = ["            CubePlan kvPlans[fullPage ? 4U : FullQuantLayout::STAGES];\n"]
-    lines[398:399] = ["            Tile tiles[fullPage ? 4U : FullQuantLayout::STAGES];\n"]
-    lines[376:377] = [
-        "                        tiling.embeddingSize, scaleHeadStride, head, rounds, fourSlots && !outputLse);\n"
-    ]
-    lines[371:374] = [
+""",
+    )
+    header.replace("CubePlan kvPlans[", "            CubePlan kvPlans[fullPage ? 4U : FullQuantLayout::STAGES];\n")
+    header.replace("Tile tiles[", "            Tile tiles[fullPage ? 4U : FullQuantLayout::STAGES];\n")
+    header.replace(
+        "tiling.embeddingSize, scaleHeadStride, head);",
+        "                        tiling.embeddingSize, scaleHeadStride, head, rounds, fourSlots && !outputLse);\n",
+    )
+    header.replace(
+        "auto gS = scores_[",
         """\
             auto gS = scores_[static_cast<uint64_t>(core) * gmSlots * sBytes / sizeof(int32_t)];
             auto gP = probability_[(fourSlots ? 1048576U : 0U) + static_cast<uint64_t>(core) * gmSlots * pBytes];
             auto gOTmp = temporary_[static_cast<uint64_t>(core) * gmSlots * oBytes / sizeof(int32_t)];
-"""
-    ]
-    lines[367:368] = ["                includeResidualBlock, fixedRows);\n"]
-    lines[233:234] = ["            vector.InitPageBufferEvents(fixedRows);\n"]
-    lines[227:227] = [
+""",
+        through="auto gOTmp = temporary_[",
+    )
+    header.replace("includeResidualBlock);", "                includeResidualBlock, fixedRows);\n")
+    header.replace("vector.InitPageBufferEvents();", "            vector.InitPageBufferEvents(fixedRows);\n")
+    header.before(
+        "uint32_t core = AscendC::GetBlockIdx();",
         """\
         // At most four rounds. AIV has eight complete rows and no FD partials.
         const bool fixedRows = fullPage && compactUb && singleRowTile && isPaged && !hasResidualBlock &&
@@ -343,73 +471,85 @@ def attention_pipeline(lines):
             tiling.smOnlineOutSize == 2097152U && tiling.mm2OutSize == 2097152U &&
             AscendC::GetBlockNum() == 20U;
         const uint32_t gmSlots = fourSlots ? 4U : FullQuantLayout::STAGES;
-"""
-    ]
-    lines[148:148] = [
+""",
+    )
+    header.after(
+        "static constexpr uint16_t TASK_DONE =",
         """\
     // Keep no more than three credits pending on any cross-core event.
     static constexpr uint16_t QK_LAST = 5;
     static constexpr uint16_t P_LAST = 6;
     static constexpr uint16_t PV_LAST = 7;
-"""
-    ]
+""",
+    )
 
 
-def epilogue(lines):
-    lines[310:310] = [
+def epilogue(header):
+    header.before(
+        "bool pageScaleEvents_",
         """\
     uint32_t normRounds_ = 0U;
     bool finishFactors_ = false;
     bool fixedRows_ = false;
-"""
-    ]
-    lines[231:232] = ["            if (!fixedRows_ && totalRows_ != 0U) {\n"]
-    lines[216:216] = [
+""",
+    )
+    header.replace(
+        ("if (totalRows_ != 0U)", "AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0U)"),
+        "            if (!fixedRows_ && totalRows_ != 0U) {\n",
+    )
+    header.before(
+        "AscendC::Duplicate(Ub<float>(BufferLayout::O_ACC)",
         """\
         // The first nonempty round writes every lane of acc, sum and maximum.
         if (fixedRows_ && rounds != 0U) {
             AscendC::PipeBarrier<PIPE_V>();
             return;
         }
-"""
-    ]
-    lines[173:174] = [
+""",
+    )
+    header.replace(
+        ("if constexpr (fullPage)", "AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0U)"),
         """\
         if (fixedRows_) {
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0U);
         } else if constexpr (fullPage) {
-"""
-    ]
-    lines[162:162] = [
+""",
+    )
+    header.before(
+        "qScaleReady_ = false;",
         """\
         normRounds_ = fixedRows_ ? rounds : 0U;
         finishFactors_ = allBeforePv && normRounds_ == 4U;
-"""
-    ]
-    lines[160:161] = [
+""",
+    )
+    header.replace(
+        "uint32_t scaleHeadStride = 1U, uint32_t head =",
         """\
                                 uint32_t scaleHeadStride = 1U, uint32_t head = UINT32_MAX, uint32_t rounds = 0U,
                                 bool allBeforePv = false)
-"""
-    ]
-    lines[151:151] = [
+""",
+    )
+    header.before(
+        "pageScaleEvents_ = false;",
         """\
         if (fixedRows_) {
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0U);
             return;
         }
-"""
-    ]
-    lines[142:142] = [
+""",
+    )
+    header.before(
+        "pageScaleEvents_ = true;",
         """\
         fixedRows_ = fixedRows;
         if (fixedRows_) {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0U);
             return;
         }
-"""
-    ]
-    lines[140:141] = [
+""",
+    )
+    header.replace(
+        "__aicore__ inline void InitPageBufferEvents(",
         """\
     // Non-overlapping 4-round slots for a single query, above the compact UB scratch.
     static constexpr uint32_t FIX_K = 64U * 1024U;
@@ -419,17 +559,18 @@ def epilogue(lines):
     static_assert(FIX_O + 4U * 8U * 128U * 4U <= 192U * 1024U);
 
     __aicore__ inline void InitPageBufferEvents(bool fixedRows = false)
-"""
-    ]
+""",
+    )
 
 
-def online_softmax(lines):
+def online_softmax(header):
     """Defer row corrections across four rounds without reassociating FP32 sums.
 
     Preserve the causal tail reduction order and the original fallback blocks.
     Each scale and correction must stay live until the corresponding PV update.
     """
-    lines[699:699] = [
+    header.before(
+        ("}", "__aicore__ inline void Quantize("),
         """\
     }
 
@@ -471,16 +612,24 @@ def online_softmax(lines):
         }
         state.FullMask();
         AscendC::SetFlag<AscendC::HardEvent::V_S>(6U);
-"""
-    ]
-    lines[686:686] = [
+""",
+    )
+    header.after(
+        "ReduceRows<false, full>(reduceSum, scores);",
         """\
         if (deferred) {
             return;
         }
-"""
-    ]
-    lines[650:667] = [
+""",
+    )
+    header.between(
+        (
+            "AscendC::Max<float, false>(reduceMax, maximum, reduceMax",
+            "AscendC::BinaryRepeatParams",
+            "AscendC::PipeBarrier<PIPE_V>();",
+            "}",
+        ),
+        ("AscendC::PipeBarrier<PIPE_V>();", "state.FullMask();", "for (uint32_t column = 0;"),
         """\
         if (deferred) {
             state.FullMask();
@@ -488,10 +637,17 @@ def online_softmax(lines):
                           reduceMax.template ReinterpretCast<uint32_t>(), 1U, AscendC::BrcbRepeatParams(1, 8));
         } else {
 """,
-        *("    " + line for line in lines[650:667]),
-        "        }\n",
-    ]
-    lines[622:643] = [
+        wrap=True,
+    )
+    header.between(
+        (
+            "scores[column], scores[column], broadcastQ,",
+            "AscendC::BinaryRepeatParams",
+            "(full ? FullQuantLayout::KV_TILE",
+            "}",
+            "AscendC::PipeBarrier<PIPE_V>();",
+        ),
+        "ReduceRows<true, full>(reduceMax, scores);",
         """\
         // A full first three pages leave at most one 32-aligned causal tail.
         if (state.fixedRows_ && tile.pages[0].validTokens == 128U && tile.pages[1].validTokens == 128U &&
@@ -507,49 +663,60 @@ def online_softmax(lines):
             }
         } else {
 """,
-        *("    " + line for line in lines[622:643]),
-        "        }\n",
-    ]
-    lines[601:602] = ["                state.template Ub<float>((state.fixedRows_ ? FIX_K : BufferLayout::K_SCALE) +\n"]
-    lines[588:591] = [
+        wrap=True,
+    )
+    header.replace(
+        ("state.template Ub<float>(BufferLayout::K_SCALE +", "slot * FullQuantLayout::KV_TILE"),
+        "                state.template Ub<float>((state.fixedRows_ ? FIX_K : BufferLayout::K_SCALE) +\n",
+    )
+    header.replace(
+        "AscendC::Duplicate(packedAlpha, 0.0f, BATCH_ROWS * 2U)",
         """\
         if (!state.fixedRows_) {
             AscendC::Duplicate(packedAlpha, 0.0f, BATCH_ROWS * 2U);
             AscendC::Duplicate(reduceMax, 0.0f, BATCH_ROWS);
             AscendC::PipeBarrier<PIPE_V>();
         }
-"""
-    ]
-    lines[582:584] = [
+""",
+        through=("AscendC::PipeBarrier<PIPE_V>();", "auto broadcastQ ="),
+    )
+    header.replace(
+        "auto alpha = state.template Ub<float>(BufferLayout::ALPHA +",
         """\
         // The fourth alpha must outlive Softmax(3), ahead of Update(0).
         const uint32_t alphaBase = state.fixedRows_ ? 168U * 1024U : BufferLayout::ALPHA;
         const uint32_t alphaSlot = state.fixedRows_ ? round : round % FullQuantLayout::STAGES;
         auto alpha = state.template Ub<float>(alphaBase + alphaSlot * BufferLayout::ALPHA_SLOT_BYTES +
-"""
-    ]
-    lines[580:581] = [
+""",
+        through="(round % FullQuantLayout::STAGES) * BufferLayout::ALPHA_SLOT_BYTES +",
+    )
+    header.replace(
+        "auto maximum = state.template Ub<float>(BufferLayout::RUNNING_MAX",
         """\
         auto maximum = state.template Ub<float>(deferred && round != 0U ? MAXIMA + (round - 1U) * 32U :
                               BufferLayout::RUNNING_MAX + state.rowOffset_ * sizeof(float));
-"""
-    ]
-    lines[577:579] = [
+""",
+    )
+    header.replace(
+        "auto reduceMax = state.template Ub<float>(BufferLayout::REDUCE_MAX",
         """\
         const bool deferred = state.finishFactors_;
         auto reduceMax = state.template Ub<float>(deferred ? MAXIMA + round * 32U : BufferLayout::REDUCE_MAX);
         auto reduceSum = state.template Ub<float>(deferred ? SUMS + round * 32U : BufferLayout::REDUCE_SUM);
-"""
-    ]
-    lines[485:485] = [
+""",
+        through="auto reduceSum = state.template Ub<float>(BufferLayout::REDUCE_SUM",
+    )
+    header.before(
+        "if (((full ? FullQuantLayout::KV_TILE : state.columns_) % 64U)",
         """\
         if (!full && state.fixedRows_ && (state.columns_ == 416U || state.columns_ == 480U)) {
             ReduceCausalTail<IS_MAX>(dst, scores, scratch);
             return;
         }
-"""
-    ]
-    lines[481:481] = [
+""",
+    )
+    header.before(
+        "template <bool IS_MAX, bool full>",
         """\
     // The 32-lane tail uses a different reduction tree from full 64-lane tiles.
     // Keep each segment's two reductions and the left-to-right accumulation.
@@ -600,49 +767,63 @@ def online_softmax(lines):
         state.FullMask();
     }
 
-"""
-    ]
-    lines[375:375] = [
+""",
+    )
+    header.after(
+        ("AscendC::DataCopy(probability[", "state.rows_ * state.columns_);"),
         """\
         if (state.fixedRows_) {
             return;
         }
-"""
-    ]
-    lines[363:364] = ["            if (fullPage && !state.fixedRows_)\n"]
-    lines[360:360] = [
+""",
+    )
+    header.replace(
+        ("if constexpr (fullPage)", "AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(scaleSlot)"),
+        "            if (fullPage && !state.fixedRows_)\n",
+    )
+    header.before(
+        ("if constexpr (!singleRowTile)", "AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(slot)"),
         """\
             // PV updates never touch the finalized sum. The scalar side can
             // read it as soon as this vector command reaches the queue head.
             if (!state.finishFactors_ && round + 1U == state.normRounds_) {
                 AscendC::SetFlag<AscendC::HardEvent::V_S>(6U);
             }
-"""
-    ]
-    lines[336:337] = [
+""",
+    )
+    header.replace(
+        "auto p = state.template Ub<int8_t>(fullPage && scaleSlot",
         """\
         auto p = state.template Ub<int8_t>(state.fixedRows_ ? FIX_P + round * 4096U :
                                               fullPage && scaleSlot ? K_CACHE_BASE :
-"""
-    ]
-    lines[330:331] = [
+""",
+    )
+    header.replace(
+        "auto input = state.template Ub<int32_t>(state.pageScaleEvents_",
         """\
         auto input = state.template Ub<int32_t>(state.fixedRows_ ? FIX_S + round * 16384U :
                                                     state.pageScaleEvents_ && scaleSlot ?
-"""
-    ]
-    lines[323:324] = [
-        "        const uint32_t scaleSlot = state.fixedRows_ ? round : round % FullQuantLayout::DOUBLE_BUFFER;\n"
-    ]
-    lines[170:170] = [
+""",
+    )
+    header.replace(
+        "const uint32_t scaleSlot = round %",
+        "        const uint32_t scaleSlot = state.fixedRows_ ? round : round % FullQuantLayout::DOUBLE_BUFFER;\n",
+    )
+    header.before(
+        "CopyScaleSpan(dst[page * FullQuantLayout::PAGE_TOKENS]",
         """\
                 if (state.fixedRows_ && part.validTokens == 128U) {
                     AscendC::DataCopy(dst[page * 128U], scales[offset], 128U);
                     continue;
                 }
-"""
-    ]
-    lines[163:166] = [
+""",
+    )
+    header.replace(
+        (
+            "auto dst = state.template Ub<float>(BufferLayout::K_SCALE",
+            "FullQuantLayout::KV_TILE * sizeof(float));",
+            "AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>",
+        ),
         """\
         const uint32_t slot = state.fixedRows_ ? round : round % FullQuantLayout::DOUBLE_BUFFER;
         const uint32_t base = state.fixedRows_ ? FIX_K : BufferLayout::K_SCALE;
@@ -650,12 +831,14 @@ def online_softmax(lines):
         if (!state.fixedRows_) {
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(slot);
         }
-"""
-    ]
+""",
+        through="AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(round %",
+    )
 
 
-def rescale_output(lines):
-    lines[251:251] = [
+def rescale_output(header):
+    header.before(
+        ("state.template Sync<AscendC::HardEvent::V_S>();", "for (uint32_t row = 0U;", "const float sum ="),
         """\
             if (state.normRounds_ != 0U) {
                 AscendC::WaitFlag<AscendC::HardEvent::V_S>(6U);
@@ -668,160 +851,83 @@ def rescale_output(lines):
                 AscendC::PipeBarrier<PIPE_V>();
                 return;
             }
-"""
-    ]
-    lines[124:126] = [
+""",
+    )
+    header.replace(
+        "auto alpha = state.template Ub<float>(BufferLayout::ALPHA +",
         """\
         // The fourth alpha must outlive Softmax(3), ahead of Update(0).
         const uint32_t alphaBase = state.fixedRows_ ? 168U * 1024U : BufferLayout::ALPHA;
         const uint32_t alphaSlot = state.fixedRows_ ? round : round % FullQuantLayout::STAGES;
         auto alpha = state.template Ub<float>(alphaBase + alphaSlot * BufferLayout::ALPHA_SLOT_BYTES +
-"""
-    ]
-    lines[114:115] = [
-        "        if (!state.fixedRows_ && (!singleRowTile || state.rowOffset_ != 0U ||"
-        " round >= (compactUb ? 1U : 2U))) {\n"
-    ]
-    lines[110:111] = [
+""",
+        through="(round % FullQuantLayout::STAGES) * BufferLayout::ALPHA_SLOT_BYTES +",
+    )
+    header.replace(
+        "if (!singleRowTile || state.rowOffset_",
+        "        if (!state.fixedRows_ && (!singleRowTile || state.rowOffset_"
+        " != 0U || round >= (compactUb ? 1U : 2U))) {\n",
+    )
+    header.replace(
+        "auto input = state.template Ub<int32_t>(BufferLayout::O_INPUT",
         """\
         auto input = state.template Ub<int32_t>(state.fixedRows_ ? FIX_O + round * 4096U :
                                                                       BufferLayout::O_INPUT + inputOffset);
-"""
-    ]
-    lines[53:53] = [
+""",
+    )
+    header.before(
+        ("StoreBatch(output, headStride);", "return;"),
         """\
             if (state.fixedRows_) {
                 // Last update consumed all Kscale/S/O slots. StoreBatch's MTE3_V
                 // already protects all preceding writes from P before next query.
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0U);
             }
-"""
-    ]
+""",
+    )
 
 
 HEADERS = {
     "c8": [
-        (
-            "arch22/msa_index_score_a8c8_epilogue_arch22.h",
-            quantized_epilogue,
-            "784fd7b6672ea19ff60d5ece29646d2699c15ba3ae5d6d377a60ea83a09b7a49",
-            "b5436b786b16f0d8207a6b57522341b53957350205bcf41daf0997eaf61d39b2",
-        ),
-        (
-            "arch22/msa_index_score_kernel_arch22.h",
-            c8_score_pipeline,
-            "5804d8a8a4734e6b3d1b9564bf6275e1f4ab05f42de869217a8941eadab39846",
-            "bf872fa523e224dc20beadd2414e30bdc6db3bf146d89ad6d4131865f3b29e44",
-        ),
-        (
-            "arch22/msa_index_score_topk_arch22.h",
-            page_topk,
-            "99b8842a87acb2ff4019ae2b0ac6665cfe51b5813dbfced62bd79cf8816ddc73",
-            "834604830b563d45f64c194153063cd11ebf1c298986d4b0c8467076344d83ca",
-        ),
-        (
-            "arch22/msa_seg_row_max_epilogue_arch22.h",
-            c8_row_max,
-            "49d0ea7c3d26919d0fde6d24898bff3e70216338716ee88405ac233e849e0b2e",
-            "6a5d45538ac45435f28b7e65dab9cbad6b3a6ca64f91884f3a101e40a9bd384f",
-        ),
+        ("arch22/msa_index_score_a8c8_epilogue_arch22.h", quantized_epilogue),
+        ("arch22/msa_index_score_kernel_arch22.h", c8_score_pipeline),
+        ("arch22/msa_index_score_topk_arch22.h", page_topk),
+        ("arch22/msa_seg_row_max_epilogue_arch22.h", c8_row_max),
     ],
     "bf16": [
-        (
-            "arch22/msa_block_mmad_arch22.h",
-            bf16_fixpipe,
-            "ce4eb6fc6274d26007a1052be9c8944e0d3ec8d2ece9b5f752a02753f9559625",
-            "39053415b9a13ed5de0a073ba320d636e565c8ec9a0e69df37e48aac96336c06",
-        ),
-        (
-            "arch22/msa_index_score_kernel_arch22.h",
-            bf16_score_pipeline,
-            "5804d8a8a4734e6b3d1b9564bf6275e1f4ab05f42de869217a8941eadab39846",
-            "565361e774ab861cc663ad1b27b0a6f7558644eee3d93bc671ab3ad0afc567a5",
-        ),
-        (
-            "arch22/msa_index_score_topk_arch22.h",
-            page_topk,
-            "99b8842a87acb2ff4019ae2b0ac6665cfe51b5813dbfced62bd79cf8816ddc73",
-            "834604830b563d45f64c194153063cd11ebf1c298986d4b0c8467076344d83ca",
-        ),
-        (
-            "arch22/msa_seg_row_max_epilogue_arch22.h",
-            bf16_row_max,
-            "49d0ea7c3d26919d0fde6d24898bff3e70216338716ee88405ac233e849e0b2e",
-            "1d78e40c10eb06c07f18ce868afdf34448c18895be0489994eee83f1f070fb4a",
-        ),
+        ("arch22/msa_block_mmad_arch22.h", bf16_fixpipe),
+        ("arch22/msa_index_score_kernel_arch22.h", bf16_score_pipeline),
+        ("arch22/msa_index_score_topk_arch22.h", page_topk),
+        ("arch22/msa_seg_row_max_epilogue_arch22.h", bf16_row_max),
     ],
     "gbsa": [
-        (
-            "arch22/gbsa_full_quant_utils.hpp",
-            page_tile,
-            "fb6109923894097b4c942adc94542b2983b99320277496b5ecf1e219982d0f3f",
-            "eb9a29d643243343b9307838ab332604ba9f621da21e63c14510ad29f6111c82",
-        ),
-        (
-            "arch22/generic_block_sparse_attention_kernel_arch22_full_quant.h",
-            attention_pipeline,
-            "8efd8b1f31e010b6a0691437a0eefb18c69721effbdfd86b40c6dbce8974d6b4",
-            "59ee47b39734cb8bfb2a01ef98a77bdb80070a92f426b37b218e8f0f9b40d6ca",
-        ),
-        (
-            "attn_infra/epilogue/block/block_epilogue_full_quant.hpp",
-            epilogue,
-            "7af77138d35c144a9be270c9dcaae0185db6024659a2d8b577e8934b9f66ff15",
-            "6cebcf9f4d909860a3688479f622865ab641fb78c63e0fbb74c123ab110bfa19",
-        ),
-        (
-            "attn_infra/epilogue/block/block_epilogue_online_softmax_full_quant.hpp",
-            online_softmax,
-            "90a2675138da05191a9ad4aa6a6b361748f011e7302c46d5f36e908a0ac0e0b2",
-            "171478884113b2f720bca3a012359ccbf371633591842983dfe6ebe105845832",
-        ),
-        (
-            "attn_infra/epilogue/block/block_epilogue_rescale_o_full_quant.hpp",
-            rescale_output,
-            "007aec011d0b1c129994f7a39f4dea9ca36619c623ce59a1a85e13a06d1c48f3",
-            "9a7a72814723c4df77a51ffa667a2073fe27b08e5c5e76245536eaa26572f447",
-        ),
+        ("arch22/gbsa_full_quant_utils.hpp", page_tile),
+        ("arch22/generic_block_sparse_attention_kernel_arch22_full_quant.h", attention_pipeline),
+        ("attn_infra/epilogue/block/block_epilogue_full_quant.hpp", epilogue),
+        ("attn_infra/epilogue/block/block_epilogue_online_softmax_full_quant.hpp", online_softmax),
+        ("attn_infra/epilogue/block/block_epilogue_rescale_o_full_quant.hpp", rescale_output),
     ],
 }
 
 
 def specialize(root, mode):
-    for relative, edit, original, expected in HEADERS[mode]:
-        path = root / relative
-        data = path.read_bytes()
-        if sha256(data).hexdigest() != original:
-            raise ValueError(f"{relative} differs from CANN 9.3.0.P253")
-        lines = data.decode().splitlines(keepends=True)
-        edit(lines)
-        output = "".join(lines).encode()
-        if sha256(output).hexdigest() != expected:
-            raise ValueError(f"{mode} generated an unexpected {relative}")
-        path.write_bytes(output)
+    for relative, edit in HEADERS[mode]:
+        header = Header(root / relative)
+        edit(header)
+        header.write()
 
 
 def prepare(ops, output):
     msa = ops / "msa_index_score/op_kernel"
     gbsa = ops / "generic_block_sparse_attention/op_kernel"
     mega = ops / "mega_moe/op_kernel/arch22"
-    inputs = {mega / name: digest for name, digest in zip(megamoe.FILES, megamoe.P253)}
-    for mode, headers in HEADERS.items():
-        root = gbsa if mode == "gbsa" else msa
-        inputs.update({root / name: digest for name, _, digest, _ in headers})
-    for path, digest in inputs.items():
-        if not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
-            raise SystemExit(77)
-    if output is None:
-        return
-
     for dtype in ("c8", "bf16"):
-        shutil.copytree(msa, output / dtype, dirs_exist_ok=True)
+        shutil.copytree(msa, output / dtype)
         shutil.copyfile(Path(__file__).parent / "msa/page16.inc", output / dtype / "arch22/page16.inc")
         specialize(output / dtype, dtype)
-    shutil.copytree(gbsa, output / "gbsa/op_kernel", dirs_exist_ok=True)
+    shutil.copytree(gbsa, output / "gbsa/op_kernel")
     tiling = output / "gbsa/kernel_tiling"
-    tiling.mkdir(exist_ok=True)
+    tiling.mkdir()
     (tiling / "kernel_tiling.h").write_text("#pragma once\n")
     specialize(output / "gbsa/op_kernel", "gbsa")
     megamoe.specialize(mega, output)
@@ -830,8 +936,6 @@ def prepare(ops, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("ops", type=Path)
-    action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--check", action="store_true")
-    action.add_argument("output", nargs="?", type=Path)
+    parser.add_argument("output", type=Path)
     args = parser.parse_args()
     prepare(args.ops, args.output)

@@ -1,9 +1,8 @@
 # MiniMax M3 Flash prefill kernels on A3
 
-The regular vLLM Ascend build includes these six libraries on A3 with the
-matching CANN 9.3.0.P253 operator headers. A wheel built in this environment
-contains the kernels. Install the wheel as usual on a compatible A3 host.
-No separate kernel package or manual library installation is needed.
+The standard A3 build compiles all six libraries from the installed CANN
+operator sources. Both editable installs and wheels include them in the
+`vllm_ascend` package. There is no separate kernel package to install.
 
 ## Build and verify
 
@@ -15,17 +14,19 @@ source /usr/local/Ascend/cann/set_env.sh
 SOC_VERSION=ascend910_9391 python3 -m pip install -v --no-build-isolation -e .
 ```
 
-The `vllm_ascend_C` target builds `minimax_m3_a3_prefill` when custom kernel
-compilation is enabled (the default). CMake checks the operator headers under
-`ASCEND_HOME_PATH` against the P253 digests. Other SoCs bypass this target.
-Missing or mismatched inputs produce a `Skipping MiniMax M3 A3 prefill`
-message. Leave `enable_a3_fused_prefill` off for these builds and for wheels
-built without these libraries.
+With custom kernel compilation enabled (the default), `vllm_ascend_C` builds
+`minimax_m3_a3_prefill` on A3. CMake uses the active toolkit under
+`ASCEND_HOME_PATH`. It does not require a particular CANN version or file
+digest. If required MSA, GBSA or MegaMoE sources are absent, the build
+prints `Skipping MiniMax M3 A3 prefill` and the missing path. Leave
+`enable_a3_fused_prefill` off when using a wheel without these libraries.
 
-[MSA and GBSA](specialize.py) and [MegaMoE](megamoe/specialize.py) use private
-copies in the build tree. The SDK stays unchanged. A generated digest mismatch
-or compiler error fails the build. CMake installs the following libraries in
-the `vllm_ascend` package alongside the main extension.
+[MSA and GBSA](specialize.py) and [MegaMoE](megamoe/specialize.py) locate
+C++ statements in private copies of the headers. The SDK stays unchanged.
+If a new SDK changes a required code pattern, specialization reports the
+unmatched pattern and stops the build. After an SDK upgrade, rebuild the
+plugin and run the device checks below before enabling the fast path.
+CMake installs these libraries alongside the main extension.
 
 | Library | Entry point | Role |
 | --- | --- | --- |
