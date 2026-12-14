@@ -81,8 +81,8 @@ An optional argument's default is part of its description.
 | `state_indices` | Input | Source page per speculative row `[B]`; values at or below `NULL_BLOCK_ID` select null rows | INT32 | Strided 1D |
 | `spec_query_len` | Attribute | `Q`, normally `num_speculative_tokens + 1` | Python int | Positive scalar |
 | `out` | Output | Output `[1, T, H, V]`; default `None` allocates an output with `v`'s shape and dtype; returns the supplied buffer when present | Same dtype as `v` in validated callers | ND |
-| `decay_cache` | Output | Required per-token decay records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 | Contiguous ND |
-| `normalized_key_cache` | Output | Required per-token normalized-key records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 | Contiguous ND |
+| `decay_cache` | Output | Required per-token decay records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 / FP32 | Contiguous ND |
+| `normalized_key_cache` | Output | Required per-token normalized-key records `[R, H, Q, K]`, written by verify and consumed by commit | BF16 / FP32 | Contiguous ND |
 
 ### `KDARecoverSSMCommitContext.create`
 
@@ -99,7 +99,7 @@ Required layer fields:
 | --- | --- | --- | --- | --- |
 | `kv_cache[0]` | Input/Output | Convolution state; normalized view `[P, C, Q + W - 1]` | BF16 in validated callers | Paged ND; channel-first or token-first physical layout |
 | `kv_cache[1]` | Input/Output | Recurrent checkpoint `[P, H, V, K]` | FP32 / BF16 | Paged ND |
-| `recoverssm_records` | Input | Correction, key/gate, and decay/normalized-key record buffers with `R >= max_num_reqs`; the decay and normalized-key buffers must be contiguous BF16 `[R, H, Q, K]` | FP32, BF16 and activation dtype | Request-indexed ND |
+| `recoverssm_records` | Input | Correction, key/gate, and decay/normalized-key record buffers with `R >= max_num_reqs`; the decay and normalized-key buffers must have the same dtype and be contiguous `[R, H, Q, K]` | FP32 and activation dtype, with BF16 or FP32 verify records | Request-indexed ND |
 
 `create` reads only `kv_cache` and `recoverssm_records`. `A_log`, `dt_bias` and
 `gate_lower_bound` remain inputs to `kda_recoverssm_verify` and are not required
@@ -160,10 +160,14 @@ for single-layer calls; it does not introduce a layer-count constexpr.
 - The caller prepares convolution state before commit. Commit writes only the
   accepted checkpoint destinations and the first `W` convolution positions;
   verification writes `out` and the valid correction/key/decay/normalized-key
-  record spans. The caller supplies two contiguous BF16 buffers of shape
+  record spans. The caller supplies two contiguous buffers of shape
   `[capacity, H, Q, K]` per layer; verify requires both and stores the decay
   and normalized key once per valid record. Commit loads both into FP32 for
-  state updates. Together the buffers require `4 * capacity * H * Q * K`
+  state updates. GLM-5.3-Flash uses FP32 records in both Chunked and Recurrent
+  Verify on every device that supports the corresponding path. Other model
+  callers use BF16 records.
+  The two buffers together require `8 * capacity * H * Q * K` (FP32) or
+  `4 * capacity * H * Q * K` (BF16)
   bytes per layer. The model commit context always carries a complete decay
   address table. Verify writes only the key half of the key/gate record: the
   gate half retains its prior contents, and its allocation and strides are
