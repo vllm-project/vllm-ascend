@@ -623,7 +623,20 @@ def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_conf
     speculator = object.__new__(AscendEagleSpeculator)
     speculator.vllm_config = eplb_worker_config
     speculator.draft_model_config = eplb_worker_config.speculative_config.draft_model_config
-    speculator.draft_vllm_config = speculator._create_draft_vllm_config()
+
+    target_eplb = eplb_worker_config.parallel_config.eplb_config
+    marker = "_vllm_ascend_eplb_auto_selected"
+    # Restore the fixture's count before the loader applies its own draft overrides.
+    with patch.object(target_eplb, "num_redundant_experts", 16):
+        speculator.draft_vllm_config = speculator._create_draft_vllm_config()
+        draft = speculator.draft_vllm_config.parallel_config
+        assert draft.enable_expert_parallel is False
+        assert draft.enable_eplb is False
+        assert draft.eplb_config.num_redundant_experts == 0
+        assert marker not in vars(draft.eplb_config)
+        assert target_eplb.num_redundant_experts == 16
+        assert vars(target_eplb)[marker] is True
+
     original_tag = backends.model_tag
     seen = []
 
