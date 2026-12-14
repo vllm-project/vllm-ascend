@@ -15,9 +15,9 @@
 # 示例仅演示写法，未提供硬件实测结论。
 
 # A01–A11  硬件、镜像与安装
-# B01–B17  权重、量化、特性与前端
-# C01–C18  单机与多机并行
-# D01–D25  PD 分离与 KV 缓存
+# B01–B18  权重、量化、特性与前端
+# C01–C19  单机与多机并行
+# D01–D31  PD 分离与 KV 缓存
 # E01–E09  仅用于完整配方的片段
 # F  主线渲染限制与相关开放 PR
 
@@ -316,7 +316,7 @@ guide_sections:
 # END A11
 
 # ---------------------------------------------------------------------------
-# B01–B17  权重、量化、特性与前端
+# B01–B18  权重、量化、特性与前端
 
 # 新增变体必须显式限定到适用的 Ascend 硬件。
 # vram_minimum_gb 按 ceil(常驻权重字节数 / 1e9 × 1.2) 估算，包含 MoE 的全部常驻专家。
@@ -564,13 +564,16 @@ guide_sections:
 # 使用 B03 的变体。
 # 省略 strategy 时，该预设可匹配多个兼容策略。
 # 选择 rust 前请检查镜像是否包含 vllm-rs。
+# 多个变体可共用一个预设。
+# 省略 variants 时覆盖全部兼容变体。
+# 设置默认前端无法解决权重超出硬件显存的问题。
 # BEGIN B11
 # presets:
 #   ascend_python:
 #     label: Python frontend
 #     hardware: ascend_910c
 #     default: true
-#     variants: [ascend_w8a8]
+#     variants: [default, ascend_w8a8]
 #     select: {frontend: python}
 # END B11
 
@@ -745,8 +748,42 @@ guide_sections:
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 # END B17
 
+# B18  W4A4C8 权重配合 FP8 KV 与索引器缓存
+# 缓存精度按权重要求设置。
+# 这里的 MXFP4 指权重精度。
+# B16 展示不带 C8 的 W4A4。
+# 发布前须验证精度，并单独固定运行镜像。
+# BEGIN B18
+# variants:
+#   ascend_w4a4c8_mxfp4:
+#     model_id: example-org/example-w4a4c8-mxfp4
+#     hub: modelscope
+#     min_vllm_version: "0.34.0"
+#     precision: mxfp4
+#     label: W4A4C8 MXFP4
+#     description: Check accuracy with both caches in FP8.
+#     vram_minimum_gb: 480
+#     supported_hardware: [ascend_950dt]
+#     supported_frontends: [python]
+#     tp: 8
+#     extra_env: {OMP_NUM_THREADS: "1"}
+#     extra_args:
+#       - "--quantization"
+#       - "ascend"
+#       - "--kv-cache-dtype"
+#       - "fp8"
+#       - "--attention-config"
+#       - '{"indexer_kv_dtype":"fp8"}'
+#     hardware_overrides:
+#       ascend_950dt:
+#         extra_env: {HCCL_BUFFSIZE: "256"}
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# END B18
+
 # ---------------------------------------------------------------------------
-# C01–C18  单机与多机并行
+# C01–C19  单机与多机并行
 
 # 下列预设假设 default 变体兼容。
 # 替换为实际的变体 ID，为每个预设选择唯一的键，并确认目标硬件可选该策略。
@@ -852,6 +889,8 @@ guide_sections:
 # C05  多机 TEP 与流水线并行
 # 两台 8 卡节点上，TEP 跨全部 16 卡，TP+PP 每机运行一个 TP8 流水段。
 # 只有 multi_node_* 预设及其配置点可用 select.nodes。
+# 流水线示例假定模型共有 78 层。
+# 请按模型填写各阶段层数，自动分层时省略 VLLM_PP_LAYER_PARTITION。
 # BEGIN C05
 # presets:
 #   distributed_tep:
@@ -866,6 +905,7 @@ guide_sections:
 #     strategy: multi_node_tp_pp
 #     variants: [default]
 #     select: {nodes: 2}
+#     env: {VLLM_PP_LAYER_PARTITION: "42,36"}
 # END C05
 
 # C06  多机 TP + DP 的内部负载均衡
@@ -1198,18 +1238,46 @@ guide_sections:
 #       - '{"vision_chunk":2}'
 # END C18
 
+# C19  多机内部 DP 指定 MTP 模式
+# 基础配方需定义 spec_decoding 下的 mtp 模式和 tool_calling 特性。
+# 保留原方法，仅覆盖草稿执行模式。
+# 开启前缀缓存前删除继承的冲突参数。
+# 只有首节点暴露 HTTP 入口。
+# BEGIN C19
+# presets:
+#   internal_mtp:
+#     label: TP8 x DP2 with internal balancing
+#     hardware: ascend_910b
+#     strategy: multi_node_dep
+#     variants: [default]
+#     select:
+#       nodes: 2
+#       frontend: python
+#       features: {spec_decoding: mtp, tool_calling: false}
+#     data_parallel_lb: internal
+#     remove_args: ["--no-enable-prefix-caching"]
+#     args:
+#       - "--tensor-parallel-size"
+#       - "8"
+#       - "--data-parallel-size-local"
+#       - "1"
+#       - "--enable-prefix-caching"
+#     json_args:
+#       --speculative-config: {enforce_eager: true}
+# END C19
+
 # ---------------------------------------------------------------------------
-# D01–D25  PD 分离与 KV 缓存
+# D01–D31  PD 分离与 KV 缓存
 
 # 使用 Ascend 的 pd_cluster 时，在生效的预设中将 pd_router 设为 ascend，将 pd_connector 设为 mooncake_ascend。
 # 这个连接器负责 Prefill 向 Decode 实时传输 KV。
 # 存储后端由 KV Offload 单独选择。
-# D01–D07 和 D10–D13 展示进程布局。
+# D01–D07 和 D10–D13 展示进程布局。D26–D28 将多个逻辑节点手动部署到同一台主机。
 # 普通 PD 的 nodes 表示每个实例的主机数。
 # 每个角色默认启动一个服务，多个服务用 instances 声明。
 # 多机 DEP 推导 DP 时用外部负载均衡，D13 演示显式 dp 配合内部负载均衡。
 # D08–D09 展示本地缓存。
-# D14–D18 使用 Ascend Store，需指定精确硬件、变体和 Python 前端，预设由用户主动选择。
+# D14–D18、D20–D22、D24、D29–D31 使用 Ascend Store，需指定精确硬件、变体和 Python 前端，预设由用户主动选择。
 # 池化 PD 在 pd_launch 中描述主机，通过各角色的 processes 定义一个服务。
 # 单机 TP、TEP 或 DEP 使用 single_engine_pool。
 # 使用 pd_launch 时，按进程分配设备，省略 instances 和 shared_node。
@@ -1689,6 +1757,10 @@ guide_sections:
 # 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项。
 # 提供完整 INI 时将 memcache_template 设为 false。
 # 本例使用 DRAM，保持 SSD 存储关闭。
+# 本地权重场景中，将 WEIGHTS_DIR 设为 example-checkpoint 目录的父目录。
+# 变体中保留规范 ID。
+# 从模型仓下载时删掉 model_path 和权重挂载。
+# 只在部署需要时清除代理变量。
 # BEGIN D15
 # presets:
 #   pd_memcache:
@@ -1710,9 +1782,14 @@ guide_sections:
 #       hosts: [pd]
 #       proxy: {host: pd, bind: "$HOST_PD"}
 #       memcache_storage: dram
+#       model_path: /mnt/weights/example-checkpoint
+#       unset_env: [HTTP_PROXY, HTTPS_PROXY]
 #       container:
-#         volumes: ["$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR"]
+#         volumes:
+#           - "$MEMCACHE_CONFIG_DIR:$MEMCACHE_CONFIG_DIR"
+#           - "$WEIGHTS_DIR:/mnt/weights:ro"
 #         passthrough_env: [MEMCACHE_CONFIG_DIR]
+#         host_prep: 'mkdir -p "$MEMCACHE_CONFIG_DIR"'
 #         reuse_host_prep: 'test -d "$MEMCACHE_CONFIG_DIR"'
 #       pool_config:
 #         - id: meta
@@ -1948,6 +2025,8 @@ guide_sections:
 # Store 的逐层预取需单独设置。
 # 仅 Prefill 提供关闭 SSD 的 DRAM LocalService 配置。
 # Decode 显式声明单子连接器，无需 Store 和配置文件。
+# 实时 V2 传输、Store 预取和代理模式分别配置。
+# 代理模式以对应模型的教程为准。
 # BEGIN D20
 # presets:
 #   pd_layerwise:
@@ -2313,6 +2392,421 @@ guide_sections:
 #           --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
 # END D25
 
+# D26  单机 1P1D 只使用指定设备
+# 使用 shared_node: false 才能明确列出设备。
+# 页面显示两个逻辑节点，实际绑定到同一台主机。
+# 与 D02 的均分方式不同，剩余设备可留给其他服务。
+# TP 取各自设备列表的长度。
+# 手动检查 HTTP、KV、代理和分布式通信端口是否冲突。
+# 950DT 启动前需挂载端点目录。
+# 两个预设二选一。
+# D26–D28 中渲染器按独立节点处理各个后端。
+# 请在代理和服务端统一替换节点地址占位符。
+# 容器内运行时需确保各容器都能访问同一服务 IP。
+# BEGIN D26
+# presets:
+#   pd_pair_a3:
+#     label: One host with two TP2 services
+#     description: Set both node addresses to the same host and use disjoint devices.
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: false
+#     router_port: 8000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     runbook: |
+#       Set PREFILL_NODE_1 and DECODE_NODE_1 to the same reachable service IP.
+#       Run both commands on that host. Check all ports and device IDs first.
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [4, 5]
+#         args: ["--host", "$PREFILL_NODE_1", "--port", "30060"]
+#         env: {HCCL_IF_IP: "$PREFILL_NODE_1", VLLM_HOST_IP: "$PREFILL_NODE_1"}
+#         json_args:
+#           --kv-transfer-config:
+#             kv_buffer_device: npu
+#             kv_port: "55440"
+#             engine_id: "4"
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [6, 7]
+#         args: ["--host", "$DECODE_NODE_1", "--port", "30050"]
+#         env: {HCCL_IF_IP: "$DECODE_NODE_1", VLLM_HOST_IP: "$DECODE_NODE_1"}
+#         json_args:
+#           --kv-transfer-config:
+#             kv_buffer_device: npu
+#             kv_port: "56460"
+#             engine_id: "6"
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+#   pd_pair_950dt:
+#     label: One host with two TP1 services
+#     description: Set both node addresses to the same host and use disjoint devices.
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: false
+#     router_port: 8000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     runbook: |
+#       Set PREFILL_NODE_1 and DECODE_NODE_1 to the same reachable service IP.
+#       Run both commands on that host. Check all ports and device IDs first.
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [0]
+#         args: ["--host", "$PREFILL_NODE_1", "--port", "30060"]
+#         env: {HCCL_IF_IP: "$PREFILL_NODE_1", VLLM_HOST_IP: "$PREFILL_NODE_1"}
+#         json_args:
+#           --kv-transfer-config:
+#             kv_buffer_device: npu
+#             kv_port: "55440"
+#             engine_id: "4"
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+#               ascend_local_comm_res_path: /etc/hixlep
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [1]
+#         args: ["--host", "$DECODE_NODE_1", "--port", "30050"]
+#         env: {HCCL_IF_IP: "$DECODE_NODE_1", VLLM_HOST_IP: "$DECODE_NODE_1"}
+#         json_args:
+#           --kv-transfer-config:
+#             kv_buffer_device: npu
+#             kv_port: "56460"
+#             engine_id: "6"
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+#               ascend_local_comm_res_path: /etc/hixlep
+# END D26
+
+# D27  A3 单机 3P1D，每个实例使用 TP2
+# 页面统计四个逻辑节点，四个后端使用同一地址。
+# 各实例的 engine_id、HTTP 端口与 KV 端口分别唯一。
+# Prefill 命令从各自终端透传设备掩码。
+# instances 列表内不能逐项指定 devices 或设备掩码。
+# Prefill 容器仍会挂载整机 NPU。
+# 启动前核对继承的通信设置。
+# 例如，先在 8081 对应的终端执行 export ASCEND_RT_VISIBLE_DEVICES=8,9，再运行生成的 Prefill 命令。
+# 各实例需逐一选取。
+# BEGIN D27
+# presets:
+#   pd_manual_3p1d:
+#     label: One host with 3P1D and manual Prefill placement
+#     description: All workers share one host. Set a different Prefill mask in each shell.
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: false
+#     router_port: 8199
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     runbook: |
+#       Run the proxy and all workers on one host. Give every backend the same IP.
+#       Before starting each Prefill worker in its own shell, export
+#       ASCEND_RT_VISIBLE_DEVICES with the mask for its HTTP port.
+#       Port 8081 uses 8,9. Port 8082 uses 10,11. Port 8083 uses 12,13.
+#       Check device visibility and all HTTP, KV and proxy ports before launch.
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         tp: 2
+#         env: {ASCEND_RT_VISIBLE_DEVICES: "$ASCEND_RT_VISIBLE_DEVICES"}
+#         json_args:
+#           --kv-transfer-config:
+#             kv_connector: MooncakeConnectorV1
+#             kv_buffer_device: npu
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+#         instances:
+#           - engine_id: "0"
+#             args: ["--port", "8081"]
+#             json_args: {--kv-transfer-config: {kv_port: "58010"}}
+#           - engine_id: "1"
+#             args: ["--port", "8082"]
+#             json_args: {--kv-transfer-config: {kv_port: "58020"}}
+#           - engine_id: "2"
+#             args: ["--port", "8083"]
+#             json_args: {--kv-transfer-config: {kv_port: "58030"}}
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [14, 15]
+#         args: ["--port", "8088"]
+#         json_args:
+#           --kv-transfer-config:
+#             kv_connector: MooncakeConnectorV1
+#             kv_buffer_device: npu
+#             kv_port: "58080"
+#             engine_id: "7"
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+# END D27
+
+# D28  950DT 单机 4P1D，每个实例使用 TP1
+# 请按 D27 手动分卡并检查端口。
+# 五个逻辑节点共用一台主机。
+# 仅 Decode 固定设备列表。
+# 使用匹配硬件的镜像和通信挂载，UB 挂载见 A08。
+# BEGIN D28
+# presets:
+#   pd_manual_4p1d:
+#     label: One host with 4P1D and manual Prefill placement
+#     description: All workers share one host. Set a different Prefill mask in each shell.
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: false
+#     router_port: 8090
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     runbook: |
+#       Run the proxy and all workers on one host. Give every backend the same IP.
+#       Before starting each Prefill worker in its own shell, export
+#       ASCEND_RT_VISIBLE_DEVICES with the mask for its HTTP port.
+#       Port 9090 uses 0. Port 9092 uses 1. Port 9094 uses 2. Port 9096 uses 3.
+#       Check device visibility and all HTTP, KV and proxy ports before launch.
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         tp: 1
+#         env: {ASCEND_RT_VISIBLE_DEVICES: "$ASCEND_RT_VISIBLE_DEVICES"}
+#         json_args:
+#           --kv-transfer-config:
+#             kv_connector: MooncakeConnectorV1
+#             kv_buffer_device: npu
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+#         instances:
+#           - engine_id: "3"
+#             args: ["--port", "9090"]
+#             json_args: {--kv-transfer-config: {kv_port: "58010"}}
+#           - engine_id: "4"
+#             args: ["--port", "9092"]
+#             json_args: {--kv-transfer-config: {kv_port: "58020"}}
+#           - engine_id: "5"
+#             args: ["--port", "9094"]
+#             json_args: {--kv-transfer-config: {kv_port: "58030"}}
+#           - engine_id: "6"
+#             args: ["--port", "9096"]
+#             json_args: {--kv-transfer-config: {kv_port: "58040"}}
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [4]
+#         args: ["--port", "10000"]
+#         json_args:
+#           --kv-transfer-config:
+#             kv_connector: MooncakeConnectorV1
+#             kv_buffer_device: npu
+#             kv_port: "58080"
+#             engine_id: "2"
+#             kv_connector_extra_config:
+#               prefill: {pp_size: null}
+#               decode: {pp_size: null}
+# END D28
+
+# D29  两端均使用多端口，切换 Memcache 存储类型
+# 每台主机启动一个进程，每个本地 DP rank 对应一个 HTTP 入口。
+# Prefill 为 PCP4 × DP2，Decode 为 DP8。
+# 配置点要与现有池及两台主机的 LocalService 文件一致。
+# 复用 SSD 前检查 D18，新建池见 D15。
+# BEGIN D29
+# presets:
+#   pd_all_ports:
+#     label: Multi-port workers with an existing Memcache pool
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       frontend: python
+#       kv_offload: ascend_store_memcache
+#     env: {PYTHONHASHSEED: "0", MMC_LOCAL_CONFIG_PATH: "$MMC_LOCAL_CONFIG_PATH"}
+#     pd_launch:
+#       setup_url: https://example.org/memcache-reuse
+#       hosts: [p, d]
+#       proxy: {host: p, bind: "$HOST_P"}
+#       memcache_storage: dram
+#     roles:
+#       prefill:
+#         parallelism: dep
+#         tp: 1
+#         pcp: 4
+#         dp: 2
+#         rank_arg: start_rank
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 2
+#             http_port: 7100
+#             http_ports: [7100, 7101]
+#             kv_port: 30000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: dep
+#         tp: 1
+#         dp: 8
+#         rank_arg: start_rank
+#         processes:
+#           - id: decode
+#             host: d
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 8
+#             http_port: 7200
+#             http_ports: [7200, 7201, 7202, 7203, 7204, 7205, 7206, 7207]
+#             kv_port: 31000
+#             lookup_id: "1"
+#     points:
+#       dram: {label: DRAM, default: true}
+#       ssd: {label: DRAM and SSD, pd_launch: {memcache_storage: ssd}}
+# END D29
+
+# D30  池化跨机 DP 仅在 Decode 首节点提供入口
+# 已有 Memcache 池中每个角色运行一组服务。
+# 在各台主机上分别设置 MEMCACHE_CONFIG_DIR，为每个进程提供可读的 INI 文件。
+# Decode 从节点加入同一个 DP4 组，不向代理注册 HTTP 入口。
+# D24 则注册两台主机。
+# 扩容时为新增从节点划分互不重叠的 DP 范围。
+# BEGIN D30
+# presets:
+#   pd_internal_pool:
+#     label: Pooled TP4 x DP4 Decode with one API
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       frontend: python
+#       kv_offload: ascend_store_memcache
+#     env: {PYTHONHASHSEED: "0"}
+#     pd_launch:
+#       setup_url: https://example.org/memcache-reuse
+#       hosts: [p, d0, d1]
+#       proxy: {host: p, bind: "$HOST_P", args: ["--workers", "1", "--max-retries", "1"]}
+#       memcache_storage: dram
+#       stages:
+#         - {start: [prefill, head, follower], wait: {http_ready: [prefill, head]}}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             lookup_id: "0"
+#             env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/p.conf"}
+#       decode:
+#         parallelism: dep
+#         tp: 4
+#         dp: 4
+#         data_parallel_lb: internal
+#         rank_arg: start_rank
+#         processes:
+#           - id: head
+#             host: d0
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 2
+#             http_port: 8200
+#             lookup_id: "1"
+#             env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/d0.conf"}
+#           - id: follower
+#             host: d1
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 2
+#             local_dp: 2
+#             headless: true
+#             http_port: 8200
+#             lookup_id: "3"
+#             env: {MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/d1.conf"}
+# END D30
+
+# D31  独立代理主机，Decode 同时启用实时传输、存储池与抢占卸载
+# 第三台主机运行代理。
+# 两端引擎分别使用已部署 DRAM 池的 INI 文件。
+# Decode 显式配置连接器树，第一项为实时 V2，第二项接入 Memcache，第三项为每个 rank 的抢占块预留 4 GiB 主机内存。
+# 该预算与池容量分开计算。
+# 检查 serve_argv 中的子连接器顺序和查询 ID。
+# BEGIN D31
+# presets:
+#   pd_three_connectors:
+#     label: V2 with Memcache and preemption offload
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       frontend: python
+#       kv_offload: ascend_store_memcache
+#     env: {PYTHONHASHSEED: "0", MMC_LOCAL_CONFIG_PATH: "$MMC_LOCAL_CONFIG_PATH"}
+#     pd_launch:
+#       setup_url: https://example.org/memcache-reuse
+#       hosts: [p, d, proxy]
+#       proxy: {host: proxy}
+#       memcache_storage: dram
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 8
+#         processes:
+#           - id: decode
+#             host: d
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             args:
+#               - "--kv-transfer-config"
+#               - >-
+#                 {"kv_connector":"MultiConnector","kv_role":"kv_consumer",
+#                  "kv_connector_extra_config":{"connectors":[
+#                    {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"36100"},
+#                    {"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer",
+#                     "kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","use_layerwise":false}},
+#                    {"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer",
+#                     "kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}]}}
+# END D31
+
 # ---------------------------------------------------------------------------
 # E01–E09  仅用于完整配方的片段
 
@@ -2633,7 +3127,8 @@ guide_sections:
 
 # 核对 A10 生成的 Docker 设备列表。
 # #1215 按单机 TP 和 DP 计算挂载数量。
-# 自选物理卡号、额外挂载和本地权重子目录仍需在 runbook 或 guide_sections.ascend 中说明。
+# 普通部署的额外挂载和本地权重子目录需在 runbook 或 guide_sections.ascend 中说明。
+# 对于存储池，D15 用 pd_launch.model_path 和 container.volumes 指定本地路径和挂载。
 # https://github.com/vllm-project/recipes/pull/1215
 
 # F2  环境变量与命令导出
@@ -2665,10 +3160,12 @@ guide_sections:
 
 # F4  需要单独提供启动指南的 PD 布局
 
-# D02 把一台主机的设备平分给两个角色。
-# D12 的独立实例需要独占节点。
-# 非池化同机不均分卡、单机 3P1D 或 4P1D 独立服务需另写启动指南。
-# 一个 DP 组的多个 rank 仍属于同一实例。
+# D02 用 shared_node: true 平分一台主机，不能再指定 devices 或 instances。
+# D26–D28 用 shared_node: false 生成独立命令，再把所有逻辑节点绑定到同一台主机。
+# D26 用角色级 devices 选卡。
+# D27、D28 的 3P1D、4P1D 需要为各 Prefill 进程手动设置不同掩码。
+# 渲染器无法自动分卡，也不会检查这些逻辑节点共用主机时的端口冲突。
+# 多个独立服务与一个 DP 组的多个 rank 不同。
 
 # 使用 Ascend Store 时，pd_launch 可在角色内按进程分卡、分端口，无法与独立 instances 组合。
 # 多个独立组及其代理注册步骤需另写。
