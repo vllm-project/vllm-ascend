@@ -613,19 +613,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]):Default to None.
         """
-        y_org = y
         y = y.view(-1, y.shape[-1])
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
+        # The gathered logits can still include vocabulary padding. B stores
+        # only the real vocabulary, so its slot stride must use this width.
+        width = lora_b_stacked.size(-2)
+        if width > y.size(1):
+            raise ValueError("LoRA B is wider than the logits buffer")
 
         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
 
-        if y.size(1) < r:
-            # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).
-            # The sequence-classification LoRA head (#53555) can have
-            # num_labels < rank, so use the matmul fallback.
-            self._add_lora_logits_matmul(y, x, lora_a_stacked, lora_b_stacked, scale, indices)
-            y = y.view_as(y_org)
+        # Keep the classifier fallback and avoid partial FP16 DMA blocks on 310P.
+        if width < r or (self.ascend_device_type == AscendDeviceType._310P and (width % 16 or y.size(1) % 16)):
+            self._add_lora_logits_matmul(y[:, :width], x, lora_a_stacked, lora_b_stacked, scale, indices)
             return
 
         if buffer is None:
@@ -633,7 +634,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
         if y.dtype in (torch.half, torch.bfloat16):
-            self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
+            if width == y.size(1):
+                self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
+            else:
+                # Pass the contiguous output, not a strided view of its prefix.
+                self.bgmv_expand_slice(buffer, lora_b_stacked, y, indices, 0, width, add_inputs=True)
         else:
             # Ascend bgmv_expand only writes half/bf16 outputs. Compute
             # the LoRA delta into a workspace of the weight dtype (matching
@@ -641,11 +646,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             # classification outputs (classifier LoRA, #53555) work on
             # vLLM main without quantizing the base logits.
             op_dtype = lora_b_stacked.dtype
-            delta = torch.zeros(y.shape, dtype=op_dtype, device=y.device)
+            delta = torch.zeros((y.size(0), width), dtype=op_dtype, device=y.device)
             self.bgmv_expand(buffer, lora_b_stacked, delta, indices, add_inputs=True)
-            y.add_(delta.to(y.dtype))
-
-        y = y.view_as(y_org)
+            y[:, :width].add_(delta.to(y.dtype))
 
     def _add_lora_logits_matmul(
         self,

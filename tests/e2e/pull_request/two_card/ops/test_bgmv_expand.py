@@ -81,6 +81,39 @@ def test_lora_strided_shrink_and_unaligned_expand(segmented, width, dtype):
     torch.testing.assert_close(y.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("fp32_logits", [False, True])
+@torch.inference_mode()
+def test_lora_padded_logits(dtype, fp32_logits):
+    import vllm_ascend.ops  # noqa: F401 - initialize operators before the device adaptor
+    from vllm_ascend.lora import lora_ops
+    from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+
+    wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper.ascend_device_type = get_ascend_device_type()
+    wrapper._sampler_indices = torch.tensor([0, 1, -1], device="npu")
+    wrapper.bgmv_shrink = lora_ops.bgmv_shrink
+    wrapper.bgmv_expand = lora_ops.bgmv_expand
+    wrapper.bgmv_expand_slice = lora_ops.bgmv_expand_slice
+
+    # Two slots catch a wrong B stride even if the first slot looks correct.
+    x = torch.ones((3, 128), dtype=dtype, device="npu")
+    a = torch.zeros((2, 1, 8, 128), dtype=dtype)
+    a[:, 0, 0, 0] = 1
+    b = torch.ones((2, 1, 65, 8), dtype=dtype)
+    b[1] *= 2
+    b[:, 0, -1, 0] += 1
+    logits = torch.full((3, 128), 7, dtype=torch.float32 if fp32_logits else dtype)
+    logits[:, 65:] = -9
+    y = logits.npu()
+    wrapper.add_lora_logits(y, x, a.npu(), b.npu(), 1.0)
+
+    logits[0, :65] += 1
+    logits[1, :65] += 2
+    logits[:2, 64] += 1
+    torch.testing.assert_close(y.cpu(), logits, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("segmented", [False, True], ids=["bgmv", "sgmv"])
 @torch.inference_mode()
 def test_expand_rejects_local_rank(segmented):

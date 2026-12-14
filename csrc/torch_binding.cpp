@@ -586,6 +586,24 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
                 width <= y.size(1) - offset), "LoRA slice bounds or H<=R");
     TORCH_CHECK(w.size(0) > 0 && w.size(-2) == (shrink ? r : width) &&
                 w.size(-1) == x.size(1), "LoRA weight dimensions");
+#ifdef ASCEND_PLATFORM_310P
+    if (x.size(0) == 0 || (!shrink && width == 0)) return;
+    TORCH_CHECK(w.scalar_type() == at::kHalf, "LoRA on 310P requires FP16 weights");
+    // Plain DataCopy truncates partial 32-byte blocks on 310P. The full
+    // rank already covers the FP32 rows. Check the FP16 transfer length
+    // and each row start, including storage offsets of contiguous views.
+    constexpr int64_t block = 32;
+    const auto aligned = [](const at::Tensor& t, int64_t start) {
+        return (reinterpret_cast<uintptr_t>(t.data_ptr()) + start * t.element_size()) % block == 0;
+    };
+    const int64_t count = shrink ? x.size(1) : width;
+    const int64_t stride = shrink ? x.stride(0) : y.stride(0);
+    TORCH_CHECK(count % (block / sizeof(at::Half)) == 0 &&
+                (x.size(0) == 1 || stride % (block / sizeof(at::Half)) == 0) &&
+                aligned(x, 0) && aligned(w, 0) && aligned(y, offset),
+                "LoRA on 310P requires 32-byte aligned transfers: length=", count,
+                ", row stride=", stride, ", offset=", offset);
+#endif
 }
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {

@@ -5,4 +5,6 @@ entries:
       Native LoRA calls on Ascend A5 no longer fail because BGMV or SGMV operators
       are missing. On A2, A3 and A5, native LoRA projections now handle narrow
       or unaligned output slices and split inputs that previously caused errors
-      or incorrect updates.
+      or incorrect updates. LoRA also updates the correct adapter rows when
+      logits include vocabulary padding. On 310P, unsupported unaligned native
+      transfers now raise an error before launch.

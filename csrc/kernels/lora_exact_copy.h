@@ -1,4 +1,5 @@
-// Experiment: exact DMA length; retain aligned fast path.
+// 310P only supports whole blocks here. check_lora validates lengths and
+// addresses before launch. Other platforms can use DataCopyPad for tails.
 #pragma once
 namespace vllm_ascend {
 template<class T> __aicore__ inline void LoraCopyIn(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t count) {

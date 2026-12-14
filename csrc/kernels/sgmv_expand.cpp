@@ -283,7 +283,8 @@ private:
         // Convert the whole weight tile on the vector unit once, then reduce
         // each rank-length row with an unrolled scalar dot product whose
         // summation order matches the naive definition.
-        int32_t tileElements = blockReduceRepeatCount * NUM_ELEMENTS_PER_REPEAT;
+        // The scalar reduction only consumes columns actually copied from GM.
+        int32_t tileElements = validElements >= 0 ? validElements : blockReduceRepeatCount * NUM_ELEMENTS_PER_REPEAT;
         int32_t rank = static_cast<int32_t>(maxLoRARank_);
         int32_t groups = tileElements / rank;
         Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, tileElements);
