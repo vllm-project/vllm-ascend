@@ -311,9 +311,11 @@ virtual prefill settings, even if the caller supplied real producer metadata.
 Do not route production traffic or requests from a PD proxy to this instance.
 
 The option defaults to `false` and accepts a JSON boolean. Enabling it requires
-`kv_consumer`. Normal Mooncake startup still applies. This reuses `do_virtual`
-and does not initialize the skipped KV blocks. Cache contents can affect
-performance and numerical stability. Do not use the outputs for accuracy tests.
+`kv_consumer`. Normal Mooncake startup still applies. Virtual prefill restores
+no cache groups. When KV cache zeroing is enabled, the scheduler keeps newly
+allocated external attention blocks eligible for zeroing, including recycled
+Indexer pages. Local prefix hits are preserved. The skipped prompt KV is
+never transferred, so do not use the outputs for accuracy tests.
 
 ### 8.2 Normal PD inference
 

@@ -18,7 +18,7 @@ push_scheduler = test_push_scheduler.scheduler
 def make_connector(extra, role="kv_consumer", scheduler=None):
     transfer = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role, kv_connector_extra_config=extra)
     config = SimpleNamespace(kv_transfer_config=transfer)
-    cache = SimpleNamespace(kv_cache_groups=[object(), object()])
+    cache = SimpleNamespace(kv_cache_groups=[object(), object()], transfer_group_ids=(0, 1))
     with (
         patch.object(connector, "MooncakePullConnectorScheduler", return_value=scheduler),
         patch.object(connector, "MooncakePushConnectorScheduler", return_value=scheduler),
@@ -66,6 +66,8 @@ def test_all_requests_use_virtual_prefill(push_scheduler, layerwise):
         assert req.kv_transfer_params["do_virtual"] is True
         external = length - 1 - 16
         assert c.get_num_new_matched_tokens(req, 16) == (external, external > 0)
+        if external:
+            assert c.get_loaded_kv_cache_group_ids(req) == ()
         c.update_state_after_alloc(req, blocks, external)
         assert c.get_num_new_matched_tokens(req, 16) == (0, False)
 

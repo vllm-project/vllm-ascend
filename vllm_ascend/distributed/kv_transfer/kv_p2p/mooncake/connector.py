@@ -126,9 +126,12 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return "HND"
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        # vLLM main's scheduler uses this for skip_zeroing_group_ids and for
-        # the DSV4.1 SWA replay-window check; a P/D transfer restores the
-        # request's own blocks, i.e. every transfer group.
+        # A virtual receive writes no KV. Reporting a restored group would
+        # skip zeroing recycled blocks and incorrectly mark its SWA window as loaded.
+        params = request.kv_transfer_params
+        if params is not None and params.get("do_virtual", False):
+            return ()
+        # Real P/D transfers restore every transfer group.
         return self._kv_cache_config.transfer_group_ids
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:

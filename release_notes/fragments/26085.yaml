@@ -4,5 +4,6 @@ entries:
     text: >-
       Set `kv_connector_extra_config.local_decode_benchmark` to `true` on a dedicated
       MooncakeConnectorV2 consumer to run every request with virtual prefill without
-      sending per-request transfer parameters. This skips prompt KV transfer and
-      does not fill the skipped blocks, so use it only for decode benchmarks.
+      sending per-request transfer parameters. Virtual prefill skips prompt KV transfer
+      and allows normal cache zeroing to clear recycled attention blocks.
+      Use this mode only for decode benchmarks.
