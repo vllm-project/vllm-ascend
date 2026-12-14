@@ -1001,7 +1001,7 @@ For DP>1, the launcher executes the role script without filtering.
         "enable_shared_expert_dp": true,
         "enable_flashcomm1": false,
         "enable_fused_mc2": 2,
-        "finegrained_tp_config": {"qkv_iproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":1},
+        "finegrained_tp_config": {"qkv_iproj_tensor_parallel_size":8,"lmhead_tensor_parallel_size":4,"oproj_tensor_parallel_size":1},
         "ascend_compilation_config": {"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}
       }' \
       --kv-transfer-config \
