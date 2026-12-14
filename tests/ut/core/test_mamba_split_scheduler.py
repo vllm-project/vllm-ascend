@@ -302,6 +302,7 @@ def test_copy_scheduler_requires_ready_decode(monkeypatch):
     scheduler = object.__new__(AscendCopyScheduler)
     scheduler._give_decode_turn = True
     scheduler._ready_decodes = 0
+    scheduler._hold_continuations = False
     scheduler.num_spec_tokens = 3
     scheduler.mamba_has_prefill_checkpoint_blocks = False
     prompt = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=2048)
@@ -312,3 +313,49 @@ def test_copy_scheduler_requires_ready_decode(monkeypatch):
     assert split(prompt, 768, 1280) == 0
     assert scheduler._deferred_admission
     assert split(prompt, 768, 1280, 1) == 768
+
+
+@pytest.mark.parametrize("pending, expected", [(True, [0, 896]), (False, [896, 896])])
+def test_copy_scheduler_short_tail_waits_at_most_one_verification(monkeypatch, pending, expected):
+    from types import SimpleNamespace as NS
+
+    from vllm_ascend.core.copy_scheduler import AscendCopyScheduler, AsyncScheduler
+
+    scheduler = object.__new__(AscendCopyScheduler)
+    scheduler.kv_cache_manager = NS(coordinator=NS(single_type_managers=[]))
+    scheduler.connector = None
+    scheduler.num_spec_tokens = 3
+    scheduler.mamba_has_prefill_checkpoint_blocks = True
+    scheduler.mamba_partial_cache_hit = True
+    scheduler.cache_config = NS(block_size=1152)
+    scheduler.current_step = 5
+    scheduler.waiting = [object()]
+    decode = NS(
+        num_computed_tokens=8192,
+        num_prompt_tokens=8192,
+        num_output_placeholders=0,
+        num_tokens_with_spec=8196 if pending else 8192,
+        next_decode_eligible_step=6,
+        max_tokens=3,
+        num_output_tokens=1,
+    )
+    scheduler.running = [decode] * 4
+    tail = NS(num_computed_tokens=7296, num_prompt_tokens=8192, has_encoder_inputs=False)
+    counts = []
+
+    def run_step(self):
+        split = self._mamba_block_aligned_split
+        assert split(tail, 896) == 896  # no decode seen yet
+        assert split(decode, 4) == 4
+        assert split(tail, 896, 0, 128) == 896
+        tail.has_encoder_inputs = True
+        assert split(tail, 896) == 896
+        tail.has_encoder_inputs = False
+        counts.append(split(tail, 896))
+        return NS(num_scheduled_tokens={"decode": 4})
+
+    monkeypatch.setattr(AsyncScheduler, "schedule", run_step)
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda self, req, count, *args: count)
+    scheduler.schedule()
+    scheduler.schedule()
+    assert counts == expected

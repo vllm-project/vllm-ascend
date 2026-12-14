@@ -34,6 +34,7 @@ class AscendCopyScheduler(AsyncScheduler):
         manager = self.kv_cache_manager
         self._give_decode_turn = False
         self._ready_decodes = 0
+        self._hold_continuations = False
         if (
             self.connector is None
             and self.num_spec_tokens > 0
@@ -56,15 +57,16 @@ class AscendCopyScheduler(AsyncScheduler):
                     continue
                 if r.next_decode_eligible_step > self.current_step + 1:
                     continue
+                if r.num_tokens_with_spec + r.num_output_placeholders <= r.num_computed_tokens:
+                    continue
                 remaining = r.max_tokens - r.num_output_tokens
                 if remaining > 0:
                     active += 1
                     finishing += remaining <= width
             # One standalone verification can retire a cohort together.
             # Also cap consecutive mixed steps as the live decode set grows.
-            self._give_decode_turn = (active >= width and finishing == active) or (
-                active >= 24 and getattr(self, "_last_mixed", False)
-            )
+            self._hold_continuations = active >= width and finishing == active
+            self._give_decode_turn = self._hold_continuations or (active >= 24 and getattr(self, "_last_mixed", False))
         self._deferred_admission = False
         probe = _CopyOwnership(manager)
         self.kv_cache_manager = probe
@@ -103,6 +105,20 @@ class AscendCopyScheduler(AsyncScheduler):
             and 0 < num_new_tokens <= self.num_spec_tokens + 1
         ):
             self._ready_decodes += 1
+        # Let a final MTP verification drain a cohort without a short prefill
+        # tail in the same batch. No block allocation has happened for the
+        # tail yet. Charge the turn so the next step must admit it.
+        if (
+            self._ready_decodes
+            and self._hold_continuations
+            and not num_new_local_computed_tokens
+            and not num_external_computed_tokens
+            and 0 < request.num_computed_tokens < request.num_prompt_tokens
+            and not request.has_encoder_inputs
+            and request.num_prompt_tokens - request.num_computed_tokens <= self.cache_config.block_size
+        ):
+            self._deferred_admission = True
+            return 0
         if (
             self._give_decode_turn
             and self._ready_decodes
