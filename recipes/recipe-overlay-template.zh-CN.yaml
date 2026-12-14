@@ -14,17 +14,22 @@
 # 核实镜像、版本、显存和拓扑。
 # 示例仅演示写法，未提供硬件实测结论。
 
-# A01–A09  硬件、镜像与安装
-# B01–B12  权重、量化、特性与前端
-# C01–C12  单机与多机并行
-# D01–D18  PD 分离与 KV 缓存
-# E01–E04  仅用于完整配方的片段
+# A01–A11  硬件、镜像与安装
+# B01–B17  权重、量化、特性与前端
+# C01–C18  单机与多机并行
+# D01–D25  PD 分离与 KV 缓存
+# E01–E09  仅用于完整配方的片段
+# F  主线渲染限制与相关开放 PR
+
+# 对照 vLLM-Ascend releases/v0.34.0 的 27 篇部署教程，按可复用的配置场景组织。
+# 另有 30 篇仅保留历史链接。
+# 保留的其他示例不代表该版本的支持范围。
 
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
 # ---------------------------------------------------------------------------
-# A01–A09  硬件、镜像与安装
+# A01–A11  硬件、镜像与安装
 
 # 在 meta.hardware 中按精确 ID 声明受限硬件。
 # supported 表示声明支持，verified 需要端到端验证，unsupported 表示存在已确认的阻塞。
@@ -263,8 +268,55 @@ guide_sections:
 #         install: {pip: false}
 # END A09
 
+# A10  指定两张可见的 NPU 并准备本地权重
+# 请使用容器内的设备编号。
+# TP 指定并行度，可见设备变量限制进程能看到的卡，容器挂载的设备保持不变。
+# 多服务共用主机前请分别核对，见 F1。
+# BEGIN A10
+# presets:
+#   local_pair:
+#     label: TP2 on two visible devices
+#     hardware: ascend_910b
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 2
+#     env:
+#       ASCEND_RT_VISIBLE_DEVICES: "0,1"
+#       OMP_NUM_THREADS: "1"
+#     runbook: |
+#       For local weights, mount the checkpoint directory read-only on each server.
+#       Replace the checkpoint ID in the serve command with the mounted path.
+#       Check the tokenizer path and use the API alias for requests.
+#       Verify the device IDs and free memory inside the container.
+# END A10
+
+# A11  传递 JSON 环境变量并采集诊断信息
+# 仅在通信库版本匹配时使用这个诊断预设。
+# 按 F2 检查最终命令的引号。
+# 性能测量时关闭采集。
+# 将输出目录替换为可写挂载点。
+# BEGIN A11
+# presets:
+#   trace:
+#     label: TP8 with a Torch profiler
+#     hardware: ascend_950dt
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 8
+#     env:
+#       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+#     json_args:
+#       --profiler-config:
+#         profiler: torch
+#         torch_profiler_dir: /srv/example-traces
+#         torch_profiler_with_stack: false
+#     runbook: |
+#       Verify the JSON value inside the container before starting the server.
+#       Start and stop profiling around a short workload in an isolated environment.
+# END A11
+
 # ---------------------------------------------------------------------------
-# B01–B12  权重、量化、特性与前端
+# B01–B17  权重、量化、特性与前端
 
 # 新增变体必须显式限定到适用的 Ascend 硬件。
 # vram_minimum_gb 按 ceil(常驻权重字节数 / 1e9 × 1.2) 估算，包含 MoE 的全部常驻专家。
@@ -413,6 +465,7 @@ guide_sections:
 # 权重须支持 1M 上下文。
 # 同步核对 TP、PP、KV 缓存配置和批处理预算。
 # 此处显式指定的 PP 值适用于八卡 single_node_tp，切换策略后仍会保留。
+# 示例中前三层保留原缓存精度，请根据模型确认跳过的层号。
 # BEGIN B07
 # variants:
 #   ascend_mxfp8:
@@ -447,6 +500,10 @@ guide_sections:
 #       - "--max-num-batched-tokens"
 #       - "4096"
 #       - "--enable-chunked-prefill"
+#       - "--kv-cache-dtype-skip-layers"
+#       - "0"
+#       - "1"
+#       - "2"
 # END B07
 
 # B08  工具调用与单一 MTP 方法
@@ -549,8 +606,147 @@ guide_sections:
 #       decode: {nodes: 1, parallelism: dep, tp: 4}
 # END B12
 
+# B13  W8A8C8 权重、MXFP8 KV 缓存与混合前缀匹配
+# 此示例的权重要求块大小为 512 的倍数，匹配粒度要能整除每个 KV 缓存组的块大小。
+# 换成普通 W8A8 权重时，参照 B03 去掉 C8 缓存设置。
+# BEGIN B13
+# variants:
+#   ascend_w8a8c8_mxfp8:
+#     model_id: example-org/example-w8a8c8-mxfp8
+#     hub: modelscope
+#     precision: mxfp8
+#     label: W8A8C8 MXFP8
+#     vram_minimum_gb: 40
+#     supported_hardware: [ascend_950dt]
+#     tp: 1
+#     extra_args:
+#       - "--quantization"
+#       - "ascend"
+#       - "--kv-cache-dtype"
+#       - "mxfp8"
+#       - "--block-size"
+#       - "512"
+#       - "--enable-prefix-caching"
+#       - "--prefix-match-unit"
+#       - "16"
+# END B13
+
+# B14  压缩 FP8 权重与分组 CPU 卸载
+# 此单机示例在加载时预取 safetensors 文件，推理时每四层卸载一层到 CPU。
+# 请核对运行环境是否支持这些选项，并单独估算每卡 KV 缓存预算。
+# BEGIN B14
+# variants:
+#   ascend_compressed_fp8:
+#     model_id: example-org/example-compressed-fp8
+#     precision: fp8
+#     label: Compressed FP8
+#     vram_minimum_gb: 480
+#     supported_hardware: [ascend_950dt]
+#     tp: 8
+#     extra_args:
+#       - "--quantization"
+#       - "compressed-tensors"
+#       - "--enable-expert-parallel"
+#       - "--safetensors-load-strategy"
+#       - "prefetch"
+#       - "--kv-cache-memory-bytes"
+#       - "536870912"
+#       - "--offload-backend"
+#       - "prefetch"
+#       - "--offload-group-size"
+#       - "4"
+#       - "--offload-num-in-group"
+#       - "1"
+#       - "--offload-prefetch-step"
+#       - "1"
+#       - "--no-async-scheduling"
+# END B14
+
+# B15  310P3 单卡 TP1 预分片 W8A8SC 权重
+# 请选择根目录含 TP1 分片的权重仓。
+# model_id 仅接受 owner/repo 格式。
+# 若分片位于子目录，请在操作说明中注明本地模型路径。
+# 单卡规格无法表示 TP2 或 TP4。
+# BEGIN B15
+# variants:
+#   ascend_w8a8sc:
+#     model_id: example-org/example-w8a8sc-tp1
+#     hub: modelscope
+#     precision: int8
+#     label: W8A8SC TP1
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_310p3]
+#     tp: 1
+#     extra_args:
+#       - "--dtype"
+#       - "float16"
+#       - "--quantization"
+#       - "ascend"
+#       - "--load-format"
+#       - "sharded_state"
+#       - "--no-enable-prefix-caching"
+#       - "--additional-config"
+#       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+#       - "--compilation-config"
+#       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}'
+# END B15
+
+# B16  W4A4 MXFP4 权重与两个 TP4 稠密模型副本
+# 每个 TP4 副本使用四张卡。
+# 换用支持专家并行的 MoE 权重时，可在预设的 args 中加入 --enable-expert-parallel。
+# 使用 Ascend 加载器前，请确认权重和激活值的量化格式。
+# BEGIN B16
+# variants:
+#   ascend_w4a4_mxfp4:
+#     model_id: example-org/example-w4a4-mxfp4
+#     hub: modelscope
+#     precision: mxfp4
+#     label: W4A4 MXFP4
+#     vram_minimum_gb: 24
+#     supported_hardware: [ascend_950dt]
+#     tp: 4
+#     extra_args: ["--quantization", "ascend"]
+# presets:
+#   dense_replicas:
+#     label: TP4 x DP2
+#     hardware: ascend_950dt
+#     strategy: single_node_tp
+#     variants: [ascend_w4a4_mxfp4]
+#     dp: 2
+#     tp: 4
+#     args: ["--max-model-len", "32768"]
+#     json_args:
+#       --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+# END B16
+
+# B17  FP16 权重与 SSM 状态，使用模型专用 MTP 方法
+# 选择单卡可容纳的权重，将方法名换成模型支持的具体值。
+# 参考 A02 的运行环境，去掉音频依赖。
+# 其他 310P 规格见 F1。
+# BEGIN B17
+# variants:
+#   ascend_ssm_fp16:
+#     model_id: example-org/example-hybrid-fp16
+#     hub: modelscope
+#     precision: fp16
+#     vram_minimum_gb: 8
+#     supported_hardware: [ascend_310p3]
+#     tp: 1
+#     extra_args:
+#       - "--dtype"
+#       - "float16"
+#       - "--mamba-ssm-cache-dtype"
+#       - "float16"
+#       - "--speculative-config"
+#       - '{"method":"<mtp-method>","num_speculative_tokens":1}'
+#       - "--compilation-config"
+#       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,16]}'
+#       - "--additional-config"
+#       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+# END B17
+
 # ---------------------------------------------------------------------------
-# C01–C12  单机与多机并行
+# C01–C18  单机与多机并行
 
 # 下列预设假设 default 变体兼容。
 # 替换为实际的变体 ID，为每个预设选择唯一的键，并确认目标硬件可选该策略。
@@ -784,12 +980,17 @@ guide_sections:
 # 基础配方须提供不带 modes 的 spec_decoding。
 # 特性覆盖对该硬件上的全部兼容变体生效。
 # 预设通过 dp 和 tp 指定共使用 16 张 NPU。
+# 外部草稿权重使用独立的 model。
+# 草稿权重内置时省略 model。
+# 需要时在草稿配置中单独指定 kv_cache_dtype，与主模型的 --kv-cache-dtype 区分。
 # BEGIN C11
 # features:
 #   spec_decoding:
 #     hardware_overrides:
 #       ascend_910c:
-#         args: ["--speculative-config", '{"method":"dspark","num_speculative_tokens":3}']
+#         args:
+#           - "--speculative-config"
+#           - '{"model":"example-org/example-draft","method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
 # presets:
 #   vision_dp:
 #     label: TP4 x DP4 + EP with image input
@@ -804,6 +1005,11 @@ guide_sections:
 #       - "--enable-expert-parallel"
 #       - "--limit-mm-per-prompt"
 #       - '{"image":1,"video":0}'
+#       - "--disable-hybrid-kv-cache-manager"
+#       - "--enable-prefix-caching"
+#       - "--enable-chunked-prefill"
+#       - "--long-prefill-token-threshold"
+#       - "4096"
 # END C11
 
 # C12  两台主机显式配置 DP、PP、PCP 和 TP
@@ -831,8 +1037,169 @@ guide_sections:
 #       pipeline: {label: DP4 x PP2 x PCP4, dp: 4, pp: 2}
 # END C12
 
+# C13  单机 DP4 × PCP4，Decode 图执行与草稿模型 Eager 执行
+# 选择支持 INT8 索引器缓存和 DSpark 的变体。
+# Decode 时仅草稿模型使用 Eager 模式。
+# 此预设固定开启投机解码。
+# 若基础配方已有开关，参照 C11 将草稿配置放到对应特性中。
+# BEGIN C13
+# presets:
+#   graph_decode:
+#     label: DP4 x PCP4 with DSpark
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     dp: 4
+#     pcp: 4
+#     tp: 1
+#     args:
+#       - "--enable-expert-parallel"
+#       - "--served-model-name"
+#       - "example-service"
+#       - "--block-size"
+#       - "32"
+#       - "--attention_config.indexer_kv_dtype"
+#       - "int8"
+#       - "--speculative-config"
+#       - '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}'
+#     json_args:
+#       --model-loader-extra-config: {enable_multithread_load: true, num_threads: 128}
+#       --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+#       --additional-config:
+#         ascend_compilation_config: {enable_npugraph_ex: true, enable_static_kernel: false}
+#         enable_cpu_binding: true
+#         multistream_overlap_shared_expert: true
+# END C13
+
+# C14  本机 DP 进程共享卸载到 CPU 的 Engram 表
+# 先确认权重、量化后端和运行环境兼容。
+# 为 Engram 表预留主机内存，让本机 DP 进程能访问同一块共享内存，并核对模型对滑动窗口回放的支持。
+# 只有一个 DP 副本时可将 dp_shared_memory 设为 false。
+# BEGIN C14
+# presets:
+#   shared_engram:
+#     label: DP8 with shared Engram
+#     hardware: ascend_950dt
+#     strategy: single_node_tp
+#     variants: [default]
+#     dp: 8
+#     tp: 1
+#     args: ["--enable-expert-parallel", "--no-swa-bounded-replay"]
+#     json_args:
+#       --engram-config: {cpu_offload: true, dp_shared_memory: true}
+#       --additional-config: {multistream_overlap_shared_expert: true, combine_quant_mode: 4}
+# END C14
+
+# C15  使用 YaRN 扩展稠密模型的上下文窗口
+# 原始长度和 RoPE 参数要匹配权重。
+# 迁移到 PD 时，将两端相同的长度放入预设的 args，将完整覆盖参数放入 json_args。
+# 部分模型要求使用 text_config.rope_parameters，并在预设 env 中为两端设置 VLLM_ALLOW_LONG_MAX_MODEL_LEN 为 "1"。
+# BEGIN C15
+# presets:
+#   yarn_context:
+#     label: TP4 with YaRN
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 4
+#     args: ["--max-model-len", "135000", "--max-num-batched-tokens", "40960"]
+#     json_args:
+#       --hf-overrides:
+#         rope_parameters:
+#           rope_type: yarn
+#           rope_theta: 1000000
+#           factor: 4
+#           original_max_position_embeddings: 131072
+# END C15
+
+# C16  多模态权重仅提供文本服务并设置对话默认值
+# 选择对话模板支持 enable_thinking 的权重。
+# 普通补全可用 E07，要验证对话模板则向聊天端点发送纯文本消息。
+# 此预设不接收图片和视频。
+# BEGIN C16
+# presets:
+#   text_only:
+#     label: Text only with thinking disabled
+#     hardware: ascend_910c
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 16
+#     args:
+#       - "--enable-expert-parallel"
+#       - "--language-model-only"
+#       - "--generation-config"
+#       - "vllm"
+#       - "--safetensors-load-strategy"
+#       - "lazy"
+#     json_args:
+#       --default-chat-template-kwargs: {enable_thinking: false}
+#       --compilation-config:
+#         mode: VLLM_COMPILE
+#         cudagraph_mode: FULL_DECODE_ONLY
+#         cudagraph_capture_sizes: [16]
+#         max_cudagraph_capture_size: 16
+# END C16
+
+# C17  长文本场景按参数名选择卸载与预取范围
+# 按权重核对参数名，每个名称单独占一个参数。
+# 与 B14 二选一，此处在每层内筛选张量。
+# 为卸载的权重预留主机内存，单独计算 KV 缓存预算。
+# BEGIN C17
+# presets:
+#   selective_offload:
+#     label: Selective weight prefetch
+#     hardware: ascend_950dt
+#     strategy: single_node_tp
+#     variants: [default]
+#     tp: 8
+#     args:
+#       - "--language-model-only"
+#       - "--enable-chunked-prefill"
+#       - "--long-prefill-token-threshold"
+#       - "1"
+#       - "--no-enable-prefix-caching"
+#       - "--no-async-scheduling"
+#       - "--offload-backend"
+#       - "prefetch"
+#       - "--offload-group-size"
+#       - "1"
+#       - "--offload-num-in-group"
+#       - "1"
+#       - "--offload-prefetch-step"
+#       - "1"
+#       - "--offload-params"
+#       - "gate.weight"
+#       - "qkv_proj.weight"
+#       - "o_proj.weight"
+# END C17
+
+# C18  四机 MoE 部署，每个副本内并行处理视觉输入
+# 选择识别 vision_chunk 的处理器。
+# 每个 TP8 副本内的编码器采用数据并行，本例关闭处理器缓存。
+# 若基础配方提供编码器开关，请参考 B10。
+# 各节点的 Docker 命令见 F2。
+# BEGIN C18
+# presets:
+#   distributed_vision:
+#     label: Four TP8 replicas with vision encoding
+#     hardware: ascend_950dt
+#     strategy: multi_node_dep
+#     variants: [default]
+#     select: {nodes: 4, frontend: python}
+#     data_parallel_lb: internal
+#     dp: 4
+#     tp: 8
+#     args:
+#       - "--mm-processor-cache-gb"
+#       - "0"
+#       - "--mm-encoder-tp-mode"
+#       - "data"
+#       - "--limit-mm-per-prompt"
+#       - '{"vision_chunk":2}'
+# END C18
+
 # ---------------------------------------------------------------------------
-# D01–D18  PD 分离与 KV 缓存
+# D01–D25  PD 分离与 KV 缓存
 
 # 使用 Ascend 的 pd_cluster 时，在生效的预设中将 pd_router 设为 ascend，将 pd_connector 设为 mooncake_ascend。
 # 这个连接器负责 Prefill 向 Decode 实时传输 KV。
@@ -1540,11 +1907,418 @@ guide_sections:
 #             lookup_id: "1"
 # END D18
 
+# D19  Prefill 组合 PP 与 PCP，Decode 在抢占时卸载缓存
+# Prefill 用四台八卡主机运行 PP4 × PCP8，DCP 设为 8。
+# Decode 用八台主机组成一个 DP64 组。
+# Decode 的第一个子连接器必须是 V2，第二个可选子连接器用于抢占时卸载缓存。
+# 保持独立的 KV Offload 选项关闭。
+# BEGIN D19
+# presets:
+#   pd_preempt:
+#     label: PP4 and PCP8 with Decode preemption offload
+#     hardware: ascend_950dt_8x
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     roles:
+#       prefill:
+#         nodes: 4
+#         parallelism: tp
+#         tp: 1
+#         pp: 4
+#         pcp: 8
+#         args: ["--decode-context-parallel-size", "8"]
+#       decode:
+#         nodes: 8
+#         parallelism: dep
+#         tp: 1
+#         data_parallel_lb: external
+#         args:
+#           - "--kv-transfer-config"
+#           - >-
+#             {"kv_connector":"MultiConnector","kv_role":"kv_consumer",
+#              "kv_connector_extra_config":{"connectors":[
+#                {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"31000"},
+#                {"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer"}]}}
+# END D19
+
+# D20  逐层实时传输，仅 Prefill 使用 Memcache 池
+# 两侧 V2 子连接器都开启逐层推送。
+# 逐层代理只运行一个 worker，绑定 Decode 可回连的地址。
+# Store 的逐层预取需单独设置。
+# 仅 Prefill 提供关闭 SSD 的 DRAM LocalService 配置。
+# Decode 显式声明单子连接器，无需 Store 和配置文件。
+# BEGIN D20
+# presets:
+#   pd_layerwise:
+#     label: Layerwise transfer with Prefill-only Memcache
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_memcache
+#       frontend: python
+#     env: {PYTHONHASHSEED: "0"}
+#     pd_launch:
+#       setup_url: https://example.org/memcache-reuse
+#       hosts: [p, d]
+#       proxy: {host: p, bind: "$HOST_P", mode: layerwise}
+#       memcache_storage: dram
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 4
+#         env: {MMC_LOCAL_CONFIG_PATH: "$MMC_LOCAL_CONFIG_PATH"}
+#         args:
+#           - "--kv-transfer-config"
+#           - >-
+#             {"kv_connector":"MultiConnector","kv_role":"kv_producer",
+#              "kv_connector_extra_config":{"connectors":[
+#                {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"30000",
+#                 "kv_connector_extra_config":{"use_ascend_direct":true,"use_layerwise":true}},
+#                {"kv_connector":"AscendStoreConnector","kv_role":"kv_producer",
+#                 "kv_connector_extra_config":{"backend":"memcache","use_layerwise":true,
+#                 "layerwise_prefetch_layers":3}}]}}
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 4
+#         args:
+#           - "--kv-transfer-config"
+#           - >-
+#             {"kv_connector":"MultiConnector","kv_role":"kv_consumer",
+#              "kv_connector_extra_config":{"connectors":[
+#                {"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"31000",
+#                 "kv_connector_extra_config":{"use_ascend_direct":true,"use_layerwise":true}}]}}
+#         processes:
+#           - id: decode
+#             host: d
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+# END D20
+
+# D21  Mooncake V1 配合 Decode 每个 rank 单独启动
+# 使用已有的 Mooncake 池，每台主机准备配置文件。
+# 复用三级缓存时检查 Master 和客户端的 SSD 卸载设置，并挂载 SSD 目录。
+# 渲染器会将 V1 实时连接器与 Store 组合。
+# 两个 Decode 进程共用一个 DP2 组，分别指定 HTTP 端口和查询 ID。
+# 所有服务就绪后启动标准代理。
+# BEGIN D21
+# presets:
+#   pd_rank_workers:
+#     label: One Decode process per rank with Mooncake V1
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_mooncake
+#       frontend: python
+#     env: {PYTHONHASHSEED: "0", MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH"}
+#     pd_launch:
+#       setup_url: https://example.org/mooncake-reuse
+#       hosts: [p, d0, d1]
+#       proxy:
+#         host: p
+#         bind: "$HOST_P"
+#         args: ["--workers", "2", "--max-retries", "1"]
+#       stages:
+#         - {start: [prefill, rank0, rank1], wait: http_ready}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 4
+#         args:
+#           - "--kv-transfer-config"
+#           - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":"30000"}'
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             lookup_id: "0"
+#       decode:
+#         parallelism: dep
+#         tp: 4
+#         dp: 2
+#         rank_arg: rank
+#         args:
+#           - "--kv-transfer-config"
+#           - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":"31000"}'
+#         processes:
+#           - id: rank0
+#             host: d0
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             lookup_id: "1"
+#           - id: rank1
+#             host: d1
+#             devices: [0, 1, 2, 3]
+#             dp_start: 1
+#             local_dp: 1
+#             http_port: 8201
+#             lookup_id: "2"
+# END D21
+
+# D22  独立 Memcache 服务与零容量客户端
+# 先按 D15 在同机启动 MetaService，准备好配置目录下的独立服务脚本并加载运行环境。
+# 新建 DRAM 池时只启动一次独立服务，确认容量注册成功后再启动两个引擎。
+# 两个引擎共用零容量客户端文件。
+# 复用已有池时核对已注册容量并沿用原文件。
+# BEGIN D22
+# presets:
+#   pd_standalone:
+#     label: One DRAM provider and two Memcache clients
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_memcache
+#       frontend: python
+#     env:
+#       PYTHONHASHSEED: "0"
+#       MMC_LOCAL_CONFIG_PATH: "$MEMCACHE_CONFIG_DIR/client.conf"
+#     pd_launch:
+#       hosts: [pd]
+#       proxy: {host: pd, bind: "$HOST_PD"}
+#       memcache_storage: dram
+#       memcache_client_only: true
+#       pool_config:
+#         - id: client
+#           path: "$MEMCACHE_CONFIG_DIR/client.conf"
+#           memcache_template: mmc-local.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.local_service.protocol = device_sdma
+#             ock.mmc.local_service.dram.size = 0GB
+#             ock.mmc.local_service.hbm.size = 0GB
+#             ock.mmc.local_service.storage.enabled = false
+#         - id: provider
+#           path: "$MEMCACHE_CONFIG_DIR/provider.conf"
+#           memcache_template: mmc-local.conf
+#           text: |
+#             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
+#             ock.mmc.local_service.config_store_url = tcp://$HOST_PD:6000
+#             ock.mmc.local_service.protocol = device_sdma
+#             ock.mmc.local_service.dram.size = 1GB
+#             ock.mmc.local_service.storage.enabled = false
+#       pool_service:
+#         - id: standalone
+#           host: pd
+#           memcache_config: provider
+#           memcache_storage: dram
+#           command: python -u "$MEMCACHE_CONFIG_DIR/memcache_standalone.py"
+#           ready_when: MetaService reports the configured DRAM capacity.
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 4
+#         processes:
+#           - id: p
+#             host: pd
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             kv_port: 36000
+#             lookup_id: "0"
+#       decode:
+#         parallelism: tp
+#         tp: 4
+#         processes:
+#           - id: d
+#             host: pd
+#             devices: [4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8200
+#             kv_port: 36100
+#             lookup_id: "1"
+# END D22
+
+# D23  Prefill 开启专家负载均衡，两端启用 SSM 状态回放
+# 选择支持 ReplaySSM 的混合架构 MoE 权重，核对镜像是否支持该 EPLB 策略和通信方式。
+# 两端各占一台 16 卡主机。
+# vLLM 0.34 为兼容旧命令仍接收 --mamba-cache-mode，但该参数不生效。
+# Mamba 前缀缓存由 --enable-prefix-caching 控制。
+# BEGIN D23
+# presets:
+#   pd_expert_balance:
+#     label: Prefill PCP16 with EPLB and Decode DP16
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     args:
+#       - "--use-replayssm"
+#       - "--enable-prefix-caching"
+#       - "--mamba-ssm-cache-dtype"
+#       - "bfloat16"
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 1
+#         pcp: 16
+#         data_parallel_lb: external
+#         args: ["--enable-eplb"]
+#         json_args:
+#           --eplb-config:
+#             window_size: 300
+#             step_interval: 300
+#             num_redundant_experts: 0
+#             use_async: true
+#             policy: stair
+#             communicator: hixl
+#       decode: {nodes: 1, parallelism: dep, tp: 1, data_parallel_lb: external}
+# END D23
+
+# D24  共用 Mooncake 池，每台 Decode 主机只暴露一个 HTTP 入口
+# 逐 rank 启动见 D21。
+# 这里两台主机组成一个 DP4 组。
+# 每个进程启动两个本地 rank，只填一个 http_port，省略 http_ports。
+# 协调进程启动后再拉起第二台主机上的进程。
+# 请按实际版本核对日志标记。
+# BEGIN D24
+# presets:
+#   pd_host_workers:
+#     label: One HTTP endpoint per Decode host
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select:
+#       pd_router: ascend
+#       pd_connector: mooncake_ascend
+#       kv_offload: ascend_store_mooncake
+#       frontend: python
+#     env: {PYTHONHASHSEED: "0", MOONCAKE_CONFIG_PATH: "$MOONCAKE_CONFIG_PATH"}
+#     pd_launch:
+#       setup_url: https://example.org/mooncake-reuse
+#       hosts: [p, d0, d1]
+#       proxy:
+#         host: p
+#         bind: "$HOST_P"
+#         args: ["--workers", "2", "--max-retries", "1"]
+#       stages:
+#         - {start: [prefill, worker0], wait: {process: worker0, log_contains: "Started DP Coordinator process"}}
+#         - {start: [worker1], wait: {http_ready: [prefill, worker0, worker1]}}
+#         - {start: [proxy]}
+#     roles:
+#       prefill:
+#         parallelism: tp
+#         tp: 4
+#         args:
+#           - "--kv-transfer-config"
+#           - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_producer","kv_port":"30000"}'
+#         processes:
+#           - id: prefill
+#             host: p
+#             devices: [0, 1, 2, 3]
+#             dp_start: 0
+#             local_dp: 1
+#             http_port: 8100
+#             lookup_id: "0"
+#       decode:
+#         parallelism: dep
+#         tp: 4
+#         dp: 4
+#         rank_arg: start_rank
+#         args:
+#           - "--kv-transfer-config"
+#           - '{"kv_connector":"MooncakeConnectorV1","kv_role":"kv_consumer","kv_port":"31000"}'
+#         processes:
+#           - id: worker0
+#             host: d0
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 0
+#             local_dp: 2
+#             http_port: 8200
+#             lookup_id: "1"
+#           - id: worker1
+#             host: d1
+#             devices: [0, 1, 2, 3, 4, 5, 6, 7]
+#             dp_start: 2
+#             local_dp: 2
+#             http_port: 8200
+#             lookup_id: "3"
+# END D24
+
+# D25  同机部署，两端分别设置 Engram、图模式和草稿解码
+# 选择内置 DFly 权重的 FP8 MoE 模型。
+# 按 A08 挂载 UB 设备，两端都需提供端点配置目录。
+# Prefill 采用 Eager 模式。
+# Decode 的四个本地 rank 共享卸载到主机的表，每次预测五个 token。
+# 请核对运行时支持情况。
+# BEGIN D25
+# presets:
+#   pd_draft:
+#     label: Shared TP4 Prefill and DP4 Decode with DFly
+#     hardware: ascend_950dt
+#     strategy: pd_cluster
+#     variants: [default]
+#     shared_node: true
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     args: ["--kv-cache-dtype", "fp8"]
+#     json_args:
+#       --kv-transfer-config:
+#         MooncakeConnectorV2:
+#           kv_connector_extra_config: {ascend_local_comm_res_path: /srv/example-ub}
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tep
+#         tp: 4
+#         args: ["--port", "8100", "--enforce-eager", "--enable-prefix-caching"]
+#         json_args:
+#           --engram-config: {cpu_offload: true, dp_shared_memory: false}
+#       decode:
+#         nodes: 1
+#         parallelism: dep
+#         tp: 1
+#         data_parallel_lb: internal
+#         args:
+#           - "--port"
+#           - "8200"
+#           - "--data-parallel-rpc-port"
+#           - "13445"
+#           - "--no-enable-prefix-caching"
+#           - "--speculative-config"
+#           - '{"method":"dfly","num_speculative_tokens":5}'
+#         json_args:
+#           --engram-config: {cpu_offload: true, dp_shared_memory: true}
+#           --compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+# END D25
+
 # ---------------------------------------------------------------------------
-# E01–E04  仅用于完整配方的片段
+# E01–E09  仅用于完整配方的片段
 
 # 这些片段需补齐完整配方的其他字段，包括元数据与 guide。
-# E01、E02、E04 仅在没有其他来源维护该 ID 且硬件全部为 Huawei 时放入 vllm-ascend 的 recipes/models/<org>/<repo>.yaml。
+# 除 E03 外，请在模型所属仓库的完整配方中使用这些片段，client 也由该仓库维护。
+# 仅在没有其他来源维护该 ID 且硬件全部为 Huawei 时，使用 vllm-ascend 的 recipes/models/<org>/<repo>.yaml。
 # E03 用于 vllm-omni。
 
 # E01  池化模型的文本和多模态嵌入请求
@@ -1575,7 +2349,7 @@ guide_sections:
 #   benchmark:
 #     backend: openai-embeddings
 #     dataset_name: random
-#     args: ["--random-input", "200", "--num-prompts", "100"]
+#     args: ["--random-input-len", "200", "--num-prompts", "100"]
 # END E01
 
 # E02  使用分类头与 JSON 客户端进行重排
@@ -1602,7 +2376,7 @@ guide_sections:
 #   benchmark:
 #     backend: vllm-rerank
 #     dataset_name: random-rerank
-#     args: ["--random-input", "200", "--num-prompts", "100"]
+#     args: ["--random-input-len", "200", "--num-prompts", "100"]
 # END E02
 
 # E03  在 vllm-omni 仓库维护 Omni 任务
@@ -1656,6 +2430,261 @@ guide_sections:
 #         install: {pip: false}
 # compatible_strategies: [single_node_tp]
 # END E04
+
+# E05  单张 310P3 上的纯图像向量请求
+# 选择 image_only 预设以省略 TP 参数。
+# 在服务端准备好池化模型的对话模板，用实际 JPEG 的 Base64 内容替换占位符。
+# 整体替换 E01 的 client。
+# 在压测工作目录创建 images.jsonl，每行填写一张压测客户端可读的图片绝对路径，例如 {"prompt":"","image_files":["/srv/example-media/sample.jpg"]}。
+# BEGIN E05
+# meta:
+#   tasks: [embedding, multimodal]
+#   default_hardware: ascend_310p3
+#   hardware: {ascend_310p3: supported}
+# model:
+#   model_id: example-org/example-image-encoder
+#   architecture: dense
+#   parameter_count: 1B
+#   base_args:
+#     - "--runner"
+#     - "pooling"
+#     - "--chat-template"
+#     - "template_basic.jinja"
+#     - "--limit-mm-per-prompt"
+#     - '{"image":1}'
+#     - "--compilation-config"
+#     - '{"cudagraph_capture_sizes":[64,32]}'
+#     - "--additional-config"
+#     - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+#     - "--dtype"
+#     - "float16"
+#     - "--max-model-len"
+#     - "64"
+# variants:
+#   default:
+#     precision: fp16
+#     vram_minimum_gb: 4
+#     supported_hardware: [ascend_310p3]
+#     tp: 1
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+# compatible_strategies: [single_node_tp]
+# presets:
+#   image_only:
+#     label: Image only
+#     hardware: ascend_310p3
+#     strategy: single_node_tp
+#     variants: [default]
+#     default: true
+#     remove_args: ["--tensor-parallel-size"]
+# client:
+#   endpoint: /v1/embeddings
+#   request_body:
+#     encoding_format: float
+#     messages:
+#       - role: user
+#         content:
+#           - type: image_url
+#             image_url: {url: "data:image/jpeg;base64,<jpeg-base64>"}
+#   benchmark:
+#     backend: openai-embeddings-clip
+#     dataset_name: custom_image
+#     args: ["--dataset-path", "images.jsonl", "--custom-ensure-client-side-data", "--num-prompts", "32"]
+# END E05
+
+# E06  单张 A2 上的 BF16 对话式音频转写
+# 先审核模型代码再启用 --trust-remote-code。
+# 为 audio_url 填入服务端可访问的地址。
+# 压测通过 input_audio 发送音频，需加载分词器并安装 soundfile。
+# 在压测工作目录创建 audio.jsonl，每行使用客户端可读的 WAV 路径，例如 {"prompt":"","audio":"/srv/example-media/sample.wav"}。
+# 表单上传、词错率和字错率评估写入指南。
+# BEGIN E06
+# meta:
+#   tasks: [multimodal]
+#   default_hardware: ascend_910b
+#   hardware: {ascend_910b: supported}
+# model:
+#   model_id: example-org/example-transcriber
+#   architecture: dense
+#   parameter_count: 2B
+#   base_args: ["--trust-remote-code", "--dtype", "bfloat16", "--enforce-eager", "--block-size", "128"]
+# variants:
+#   default:
+#     precision: bf16
+#     vram_minimum_gb: 8
+#     supported_hardware: [ascend_910b]
+#     tp: 1
+# compatible_strategies: [single_node_tp]
+# client:
+#   endpoint: /v1/chat/completions
+#   request_body:
+#     messages:
+#       - role: user
+#         content:
+#           - type: audio_url
+#             audio_url: {url: "https://example.org/sample.wav"}
+#   benchmark:
+#     backend: openai-chat
+#     dataset_name: custom_audio
+#     args: ["--dataset-path", "audio.jsonl", "--enable-multimodal-chat", "--num-prompts", "32"]
+# END E06
+
+# E07  文本补全请求与固定长度的合成压测
+# 用于文本生成模型。
+# 每份完整配方只保留一个 client，其他端点写入指南。
+# 设置 --served-model-name 或 --port 时，核对渲染出的客户端模型名和端口是否与服务一致。
+# BEGIN E07
+# client:
+#   endpoint: /v1/completions
+#   request_body:
+#     prompt: Explain how solar cells work.
+#     max_tokens: 128
+#     temperature: 0
+#   benchmark:
+#     backend: openai
+#     dataset_name: random
+#     args: ["--random-input-len", "1024", "--random-output-len", "128", "--num-prompts", "100"]
+# END E07
+
+# E08  对话同时输入图片和本地视频
+# 替换 E04 的媒体数量限制。
+# 在需要访问视频的各台服务端按相同路径只读挂载专用媒体目录。
+# 请求体按字面值发送，渲染前填入实际的 JPEG 数据。
+# 此处的随机压测只覆盖文本。
+# BEGIN E08
+# model:
+#   base_args:
+#     - "--limit-mm-per-prompt"
+#     - '{"image":1,"video":1}'
+#     - "--allowed-local-media-path"
+#     - "/srv/example-media"
+# client:
+#   endpoint: /v1/chat/completions
+#   request_body:
+#     messages:
+#       - role: user
+#         content:
+#           - type: image_url
+#             image_url: {url: "data:image/jpeg;base64,<jpeg-base64>"}
+#           - type: video_url
+#             video_url: {url: "file:///srv/example-media/sample.mp4"}
+#           - {type: text, text: "Compare the image and the video."}
+#     max_tokens: 512
+#     temperature: 0
+#   benchmark:
+#     backend: openai-chat
+#     dataset_name: random
+#     args: ["--num-prompts", "32"]
+# END E08
+
+# E09  自动工具选择与模型专用的思考模式
+# 按模型选择两种解析器和 chat_template_kwargs，单独核查 tool_calls 及参数。
+# 生成的请求只覆盖一轮，工具执行与结果回传写入指南。
+# 随机压测只衡量文本生成。
+# BEGIN E09
+# model:
+#   base_args:
+#     - "--reasoning-parser"
+#     - "<reasoning-parser>"
+#     - "--enable-auto-tool-choice"
+#     - "--tool-call-parser"
+#     - "<tool-parser>"
+# client:
+#   endpoint: /v1/chat/completions
+#   request_body:
+#     messages:
+#       - {role: user, content: "Find the title of book 42."}
+#     stream: false
+#     max_tokens: 300
+#     chat_template_kwargs: {thinking_mode: disabled}
+#     tool_choice: auto
+#     tools:
+#       - type: function
+#         function:
+#           name: get_book
+#           description: Look up a book by ID.
+#           parameters:
+#             type: object
+#             properties:
+#               id: {type: integer}
+#             required: [id]
+#             additionalProperties: false
+#   benchmark:
+#     backend: openai-chat
+#     dataset_name: random
+#     args: ["--num-prompts", "32"]
+# END E09
+
+# ---------------------------------------------------------------------------
+# F  主线渲染限制与相关开放 PR
+
+# 以下 PR 在 2026-12-14 核对时仍开放。
+# 使用前请复查合入状态，未合入的字段不能直接写入配方。
+
+# F1  硬件规格与容器挂载
+
+# B15 使用单卡 48 GB 的 ascend_310p3。
+# 更小显存的芯片和双卡、四卡部署都需要匹配的规格。
+# #1207 只提议补充单卡和双卡。
+# https://github.com/vllm-project/recipes/pull/1207
+
+# 核对 A10 生成的 Docker 设备列表。
+# #1215 按单机 TP 和 DP 计算挂载数量。
+# 自选物理卡号、额外挂载和本地权重子目录仍需在 runbook 或 guide_sections.ascend 中说明。
+# https://github.com/vllm-project/recipes/pull/1215
+
+# F2  环境变量与命令导出
+
+# A11 需要核对 Bash 执行后 JSON 内的双引号是否保留。
+# 受影响的命令需在 shell 中用单引号包住整个值，YAML 中仍填 JSON 字符串。
+# #1309 处理引号问题。
+# https://github.com/vllm-project/recipes/pull/1309
+
+# 要去掉继承的环境变量，需调整定义它的配置层。
+# 填空字符串仍会设置该变量。
+# #1298 提议增加 remove_env。
+# 池化启动步骤另有 unset_env。
+# https://github.com/vllm-project/recipes/pull/1298
+
+# C12 等普通多机部署请从 JSON 的 worker_docker_commands 读取工作节点 Docker 命令。
+# #1294 将这些命令补到 Markdown。
+# https://github.com/vllm-project/recipes/pull/1294
+
+# F3  预设选择与客户端请求
+
+# 首选预设绑定的变体与硬件默认变体不同时，链接中同时传入 variant 和 preset，并检查 selection.adjusted。
+# #1299 处理只指定硬件的链接。
+# https://github.com/vllm-project/recipes/pull/1299
+
+# C13 或 E07 中请将请求模型名与 --served-model-name、地址与 --port 逐项核对，必要时手动修改客户端。
+# #1295 处理 curl 和压测中的模型别名，端口仍需单独核实。
+# https://github.com/vllm-project/recipes/pull/1295
+
+# F4  需要单独提供启动指南的 PD 布局
+
+# D02 把一台主机的设备平分给两个角色。
+# D12 的独立实例需要独占节点。
+# 非池化同机不均分卡、单机 3P1D 或 4P1D 独立服务需另写启动指南。
+# 一个 DP 组的多个 rank 仍属于同一实例。
+
+# 使用 Ascend Store 时，pd_launch 可在角色内按进程分卡、分端口，无法与独立 instances 组合。
+# 多个独立组及其代理注册步骤需另写。
+# 普通 Ascend PD 的一个 DP 组可共用一个入口或每个 rank 一个入口。
+# 额外的代理参数、每台主机多个本地 rank 共用一个入口，以及同一实例按主机指定不同起始端口，都需手动处理。
+# 池化写法见 D21、D24。
+
+# F5  生成命令以外的步骤
+
+# E05–E09 每例只描述一套 JSON 客户端。
+# 额外端点、multipart 文件上传、SDK 与离线推理、多轮工具执行、预处理、自定义启动脚本和精度评测请写入指南。
+# F4、F5 的缺口暂未找到完整解决方案。
+
+# 固定启动脚本可关注 #1163 提议的命名工作流。
+# 该方案没有为同机独立实例或 pd_launch 多独立组提供原生配置。
+# https://github.com/vllm-project/recipes/pull/1163
 
 # ---------------------------------------------------------------------------
 # 校验与预览
