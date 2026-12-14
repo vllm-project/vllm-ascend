@@ -1,0 +1,6 @@
+pr: 26001
+entries:
+  - category: performance
+    text: Reduced per-step kernel overhead in the EPLB expert-id mapping path on Ascend. The mapped-ids buffer is now reused across MoE layers instead of allocated per layer per step, and the separate int64-to-int32 indices cast is fused into the mapping kernel. The reused buffer also keeps a graph-stable address for cudagraph capture. Relevant when EPLB is enabled (`--enable-eplb`) on DeepSeek V4 and similar MoE models.
+    model: deepseek-v4
+    hardware: [A2, A3]
