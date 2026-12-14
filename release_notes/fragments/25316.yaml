@@ -10,4 +10,6 @@ entries:
       block size so scheduler lookups and worker writes agree. The new
       namespace invalidates entries stored by older PP layerwise deployments,
       so existing pools warm up again after upgrading; start with an empty pool
-      when first enabling PP layerwise pooling.
+      when first enabling PP layerwise pooling. Pinned vLLM main requires
+      `--enable-prefix-caching` for AscendStore with hybrid/Mamba cache groups;
+      vLLM 0.34.0 keeps the existing no-APC behavior.
