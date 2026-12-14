@@ -1644,6 +1644,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             checkpoint_layer_id=layer_id,
                             storage_dtype=storage_dtype,
                             cpu_offload=cpu_offload,
+                            deep_ep_offload=get_ascend_config().engram_cpu_offload_backend == "deep_ep",
                             dp_shared_memory=self.engram_dp_shared_memory,
                             # Mapped storage requires an explicit pool backend.
                             local_vmm=False,
@@ -1724,7 +1725,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             )
 
     def process_weights_after_loading(self) -> None:
-        """Publish row-sharded Engram tables into the EDP HBM buffer."""
+        """Publish row-sharded Engram tables into the DeepEP buffer."""
         if self._engram_edp_buffer is not None or not self.has_engram:
             return
         tables = tuple(self.layers[layer_id].engram.embed_tokens for layer_id in self.local_engram_layer_ids)

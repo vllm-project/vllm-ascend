@@ -32,6 +32,7 @@ def test_remote_engram_rejects_invalid_endpoint(endpoint):
 def test_remote_engram_is_opt_in():
     config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     assert config.shared_engram is None
+    assert config.engram_cpu_offload_backend == "native"
     assert SharedEngramConfig(backend="a2", endpoints=["127.0.0.1:29500"]).capacity == 65536
 
 
@@ -81,6 +82,35 @@ def test_remote_engram_rejects_invalid_listen_port(port):
 def test_remote_engram_rejects_conflicting_hixl_options():
     with pytest.raises(ValueError, match="mutually exclusive"):
         SharedEngramConfig(backend="a2", endpoints=["host:29500"], listen_port=26666, local_comm_res="ub.json")
+
+
+@pytest.mark.parametrize(
+    ("shared", "dp", "tp", "pcp", "sleep", "message"),
+    [
+        (False, 8, 1, 1, False, "dp_shared_memory"),
+        (True, 1, 1, 1, False, "DP > 1"),
+        (True, 8, 2, 1, False, "TP=PCP=1"),
+        (True, 8, 1, 2, False, "TP=PCP=1"),
+        (True, 8, 1, 1, True, "sleep mode"),
+    ],
+)
+def test_deep_ep_engram_offload_constraints(monkeypatch, shared, dp, tp, pcp, sleep, message):
+    monkeypatch.setattr("vllm_ascend.ascend_config.is_950", lambda: True)
+    config = AscendConfig(engram_cpu_offload_backend="deep_ep", sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    vc = SimpleNamespace(
+        speculative_config=None,
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_text_config=SimpleNamespace(engram_layer_ids=[1, 14]),
+            enable_sleep_mode=sleep,
+        ),
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=shared),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, prefill_context_parallel_size=pcp, data_parallel_size=dp
+        ),
+    )
+    with pytest.raises(ValueError, match=message):
+        config.derive_and_validate(vc)
 
 
 def test_shared_reader_rejects_immediate_shutdown(monkeypatch):

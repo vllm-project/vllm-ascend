@@ -807,6 +807,7 @@ class AscendConfig:
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
+    engram_cpu_offload_backend: Literal["native", "deep_ep"] = "native"
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -959,6 +960,22 @@ class AscendConfig:
                 raise ValueError("shared_engram requires --shutdown-timeout > 0 to retire reader leases")
             os.environ.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
         engram_config = getattr(vc, "engram_config", None)
+        if self.engram_cpu_offload_backend == "deep_ep":
+            if not (
+                has_deepseek_v41_engram(vc)
+                and is_950()
+                and engram_config
+                and engram_config.cpu_offload
+                and engram_config.dp_shared_memory
+            ):
+                raise ValueError(
+                    "DeepEP Engram offload requires DeepSeek V4.1 on A5 with cpu_offload and dp_shared_memory"
+                )
+            pc = vc.parallel_config
+            if pc.tensor_parallel_size != 1 or pc.prefill_context_parallel_size != 1 or pc.data_parallel_size <= 1:
+                raise ValueError("DeepEP Engram offload requires TP=PCP=1 and DP > 1")
+            if shared_config is not None or vc.model_config.enable_sleep_mode:
+                raise ValueError("DeepEP Engram offload cannot use shared_engram or sleep mode")
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend == "a3":
             if not engram_config or not engram_config.cpu_offload:
                 raise ValueError("shared_engram requires Engram cpu_offload")

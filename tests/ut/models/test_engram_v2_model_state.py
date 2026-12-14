@@ -88,6 +88,56 @@ def make_model():
     return model
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_engram_deep_ep_host_storage(monkeypatch, supported):
+    from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
+
+    group = SimpleNamespace(world_size=8, device_group=object())
+    tables = [
+        SimpleNamespace(
+            _engram_dp_group=group,
+            n_hash_cols=24,
+            dim=256,
+            storage_dtype=torch.float8_e4m3fn,
+            cpu_offload=True,
+            part_num_embeddings=32,
+            weight=torch.zeros(32, 256, dtype=torch.float8_e4m3fn),
+            _release_edp_source_storage=Mock(),
+        )
+        for _ in range(2)
+    ]
+    allocator = Mock()
+    allocator.get_storage_size_hint.return_value = (4096, 16384)
+    allocator.get_theoretical_config.return_value = (1, 2, False)
+    monkeypatch.setitem(
+        sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=allocator, get_physical_domain_size=lambda _: (1, 8))
+    )
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0, synchronize=Mock()), raising=False)
+    device = torch.device
+    monkeypatch.setattr(torch, "device", lambda kind, *_: device("meta" if kind == "npu" else kind))
+    gather = Mock(return_value=[object(), object()])
+    monkeypatch.setattr(EngramEpdBuffer, "_gather_scales", gather)
+    if not supported:
+        allocator.side_effect = NotImplementedError
+        with pytest.raises(RuntimeError, match="use_cpu_rdma_storage=True"):
+            EngramEpdBuffer(tables, max_tokens=16)
+        gather.assert_not_called()
+        for table in tables:
+            table._release_edp_source_storage.assert_not_called()
+        return
+
+    buf = EngramEpdBuffer(tables, max_tokens=16)
+    assert allocator.call_args.kwargs["use_cpu_rdma_storage"] is True
+    gather.assert_called_once_with(device("meta"))
+    write = allocator.return_value.write.call_args
+    assert write.kwargs["sfs"] is gather.return_value
+    for shard, table in zip(write.args[0], tables, strict=True):
+        assert shard.data_ptr() == table.weight.data_ptr()
+        table._release_edp_source_storage.assert_called_once_with()
+    buf.close()
+    allocator.return_value.destroy.assert_called_once_with()
+
+
 def test_engram_rejects_multiple_scaleup_domains_before_buffer_allocation(monkeypatch):
     from vllm_ascend.models.deepseek_v41.engram.edp_buffer import EngramEpdBuffer
 

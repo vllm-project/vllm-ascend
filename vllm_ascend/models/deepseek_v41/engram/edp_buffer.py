@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""EDP-row-sharded Engram storage and remote HBM lookup."""
+"""EDP-row-sharded Engram storage and lookup."""
 
 from collections.abc import Sequence
 
@@ -42,7 +42,7 @@ def stage_mxfp8_lookup(values, scales, hashes, out, output_tokens):
 
 
 class EngramEpdBuffer:
-    """Keep each EDP rank's Engram rows in HBM and fetch local token rows."""
+    """Fetch local token rows from DeepEP-managed HBM or shared host storage."""
 
     def __init__(self, tables: Sequence, max_tokens: int) -> None:
         if not tables or max_tokens <= 0:
@@ -53,12 +53,15 @@ class EngramEpdBuffer:
             raise ValueError("EDP-row-sharded Engram requires a multi-rank Engram DP group")
         if any(table._engram_dp_group is not self.group for table in tables):
             raise ValueError("all EDP-sharded Engram tables must use the same EDP group")
+        host_storage = getattr(tables[0], "cpu_offload", False)
+        if any(getattr(table, "cpu_offload", False) != host_storage for table in tables):
+            raise ValueError("EDP Engram tables must use the same storage backend")
         self.max_tokens = max_tokens
         self.num_heads = tables[0].n_hash_cols
         self.hidden = tables[0].dim
         self.dtype = tables[0].storage_dtype
         if self.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
-            raise ValueError("EDP Engram HBM fetch supports BF16 or native MXFP8 tables")
+            raise ValueError("EDP Engram fetch supports BF16 or native MXFP8 tables")
         if any(
             table.n_hash_cols != self.num_heads or table.dim != self.hidden or table.storage_dtype != self.dtype
             for table in tables
@@ -69,7 +72,7 @@ class EngramEpdBuffer:
             from deep_ep import EngramBuffer, get_physical_domain_size  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
-                "Cross-DP HBM Engram requires an external DeepEP-Ascend wheel "
+                "Cross-DP Engram requires an external DeepEP-Ascend wheel "
                 "with EngramBuffer support for this image's Torch and CANN."
             ) from exc
 
@@ -77,7 +80,7 @@ class EngramEpdBuffer:
         scaleout, scaleup = get_physical_domain_size(self.group.device_group)
         if scaleout != 1 or scaleup != self.group.world_size:
             raise ValueError(
-                "Cross-DP HBM Engram requires one DeepEP scale-up domain "
+                "Cross-DP Engram requires one DeepEP scale-up domain "
                 f"for the whole group ({self.group.world_size} ranks, {scaleout} x {scaleup} topology)"
             )
 
@@ -101,20 +104,31 @@ class EngramEpdBuffer:
             max_tokens,
             self.num_heads,
         )
-        runtime = EngramBuffer(
-            group=self.group.device_group,
-            num_gpu_bytes=num_gpu_bytes,
-            num_rdma_storage_bytes=num_storage_bytes,
-            use_cpu_rdma_storage=False,
-            num_allocated_qps=num_qps,
-            qp_depth=qp_depth,
-            restrict_rd_atomic=restrict_rd_atomic,
-            explicitly_destroy=True,
-        )
+        try:
+            runtime = EngramBuffer(
+                group=self.group.device_group,
+                num_gpu_bytes=num_gpu_bytes,
+                num_rdma_storage_bytes=num_storage_bytes,
+                use_cpu_rdma_storage=host_storage,
+                num_allocated_qps=num_qps,
+                qp_depth=qp_depth,
+                restrict_rd_atomic=restrict_rd_atomic,
+                explicitly_destroy=True,
+            )
+        except NotImplementedError as exc:
+            if not host_storage:
+                raise
+            raise RuntimeError(
+                "DeepEP Engram offload requires an Ascend EngramBuffer with use_cpu_rdma_storage=True. "
+                "Install a compatible wheel or set engram_cpu_offload_backend to native."
+            ) from exc
         self.runtime = runtime
         try:
             runtime.set_config(entries_per_layer, self.hidden, max_tokens, self.num_heads, self.dtype, num_sf_packs)
-            weights = [table.weight.detach().to(device=device, non_blocking=True).contiguous() for table in tables]
+            storage_device = torch.device("cpu") if host_storage else device
+            weights = [
+                table.weight.detach().to(device=storage_device, non_blocking=True).contiguous() for table in tables
+            ]
             scales = self._gather_scales(device) if num_sf_packs else None
             runtime.write(weights, sfs=scales)
             # The source tensors may be host-UVA aliases.  Fence the HBM copy
@@ -127,7 +141,8 @@ class EngramEpdBuffer:
             self.close()
             raise
         logger.info(
-            "Initialized EDP-row-sharded Engram HBM storage: %d layers, EDP=%d, rows/layer/rank=%d",
+            "Initialized EDP-row-sharded Engram %s storage: %d layers, EDP=%d, rows/layer/rank=%d",
+            "host" if host_storage else "HBM",
             len(tables),
             self.group.world_size,
             entries_per_layer[0],

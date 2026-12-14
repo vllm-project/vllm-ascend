@@ -159,6 +159,25 @@ Engram validation. Only one shared pool may be configured per instance; model
 and backend requirements continue to use their existing validation. Other
 additional configuration keys are preserved.
 
+**engram_cpu_offload_backend**
+
+The default `native` keeps the existing CPU offload path. For DeepSeek V4.1
+with native MXFP8 tables on A5, select `deep_ep` to load disjoint row shards
+and fetch both layers together. DeepEP keeps the codes in shared host memory
+and shards the scales across NPUs. Loading also needs temporary space for the
+checkpoint shards and gathered scales.
+
+```bash
+--engram-config '{"cpu_offload":true,"dp_shared_memory":true,"embedding_across_dp":false}' \
+--additional-config '{"engram_cpu_offload_backend":"deep_ep"}'
+```
+
+This requires a DeepEP-Ascend build implementing
+`EngramBuffer(use_cpu_rdma_storage=True)`. Builds with HBM-only support
+cannot run this backend. Use TP=1, PCP=1 and DP greater than one within a
+single node, shared-memory namespace and scale-up domain. Do not combine
+this backend with a shared pool or sleep mode.
+
 **embedded_pool: MemFabric worker pools**
 
 Set `cpu_offload=true` and configure `embedded_pool` inside
@@ -167,7 +186,7 @@ No separate owner process is required. The hardware selects A2 AI CPU RDMA,
 A5 AI CPU URMA, or A3 mapped lookup with fused dequantization. The existing
 [independent-owner configuration](../feature_guide/shared_engram.md) remains
 available through `standalone_pool`; do not mix standalone-pool fields with
-worker-pool fields. With neither pool selected, CPU offload continues to use
+worker-pool fields. With neither pool selected, native CPU offload continues to use
 HostRegister UVA.
 
 | Name | Type | Default | Description |
