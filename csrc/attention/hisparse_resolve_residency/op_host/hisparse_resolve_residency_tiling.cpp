@@ -160,8 +160,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
     // The overlap compaction reuses the union scratch for two TopK rows.
-    OP_CHECK_IF(*emitOverlapPlan && (arch22 || *attentionCapacity <= 0 || topk > *unionRows),
-                OP_LOGE(context->GetNodeName(), "overlap requires A5 compact attention and union capacity >= TopK."),
+    OP_CHECK_IF(*emitOverlapPlan && (*attentionCapacity <= 0 || topk > *unionRows),
+                OP_LOGE(context->GetNodeName(), "overlap requires A3/A5 compact attention and union capacity >= TopK."),
                 return ge::GRAPH_FAILED);
     int64_t overlapPlanMode = 0;
     if (*emitOverlapPlan) {
@@ -255,6 +255,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
+    if (arch22) {
+        context->SetTilingKey(overlapPlanMode && !hasSwapHost && rows >= 4 && *unionRows >= 4 * topk ? 1 : 0);
+    }
     context->SetBlockDim(static_cast<uint32_t>(rows));
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;

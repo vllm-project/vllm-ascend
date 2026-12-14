@@ -21,17 +21,20 @@ from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
 from vllm_ascend.utils import bootstrap_custom_op_env
 
+IS_A3 = get_ascend_device_type() == AscendDeviceType.A3
+a5_only = pytest.mark.skipif(IS_A3, reason="A5 resolver coverage")
+
 pytestmark = [
     pytest.mark.skipif(
-        get_ascend_device_type() != AscendDeviceType.A5,
-        reason="The HiSparse resolver is a SIMT-only op targeting Ascend A5",
+        get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5),
+        reason="Requires Ascend A3 or A5",
     ),
     pytest.mark.e2e_coverage(
         arch="",
         feature="",
         parallel="",
         deploy="",
-        hardware="A5",
+        hardware="A3" if IS_A3 else "A5",
         quantization="",
         graph_mode="eager",
     ),
@@ -186,6 +189,32 @@ def assert_matches_reference(actual, expected, msg=""):
         torch.testing.assert_close(a.cpu(), e, msg=f"{msg}{name}")
 
 
+@pytest.mark.skipif(not IS_A3, reason="Arch22 LRU DMA alignment")
+@pytest.mark.parametrize("misses", [0, 1, 7, 15, 16, 17, 31, 32])
+def test_arch22_lru_segments(misses):
+    # A 68-slot cache starts the hit list on an unaligned UB offset.
+    # Vary the survivor offset independently on both sides of 32 bytes.
+    hot, block, topk = 68, 4, 32
+    generator = torch.Generator().manual_seed(SEED)
+    tags = torch.full((1, hot), -1, dtype=torch.int32)
+    tags[0, : topk - misses] = torch.arange(block, block + topk - misses)
+    args = (
+        torch.arange(topk, dtype=torch.int32)[None, :],
+        torch.arange(1, hot // block + 1, dtype=torch.int32)[None, :],
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        torch.arange(1, topk // block + 1, dtype=torch.int32)[None, :],
+        torch.zeros((1, topk // block), dtype=torch.int32),
+        tags,
+        torch.randperm(hot, generator=generator, dtype=torch.int16)[None, :],
+    )
+    actual, _ = run_resolver(*args, block=block, union_rows=topk)
+    logical, table, requests, states, source, resident, tags, lru = args
+    expected = reference(logical, requests, states, source, resident, table, tags, lru, block)
+    assert_matches_reference(actual, expected)
+
+
+@a5_only
 def test_resolver_matches_torch_reference_mixed():
     """Two requests, two states, resident hits, LRU hits, misses, padding."""
     block = 4
@@ -306,7 +335,10 @@ def test_overlap_plan_keeps_duplicates_and_compacts_with_attention(bitmap):
         expected_plan[0, :5] = torch.tensor([-1, -1, 9, -11, 12], dtype=torch.int32)
     torch.testing.assert_close(attention.cpu(), expected_attention)
     torch.testing.assert_close(plan[:, :topk].cpu(), expected_plan)
-    torch.testing.assert_close(errors.cpu(), torch.zeros_like(errors, device="cpu"))
+    expected_errors = torch.zeros_like(errors, device="cpu")
+    if IS_A3:
+        expected_errors[0, 1:3] = torch.tensor([6 if bitmap else 4, 2])
+    torch.testing.assert_close(errors.cpu(), expected_errors)
 
     resolve_plan()
     torch.testing.assert_close(attention.cpu(), expected_attention)
@@ -320,7 +352,7 @@ def assert_dual_plan_consumers(geometry, attention, plan, compact, refills, expe
     capacity = (pages - 1) * stride + block
     latent_width, rope_width = 512, 64
     scale = 0.125
-    dtype = torch.float8_e4m3fn
+    dtype = torch.int8 if IS_A3 else torch.float8_e4m3fn
     host_values = torch.arange(host_rows, dtype=torch.float32) % 16
     packed = torch.empty((host_rows, C8_ROW_BYTES), dtype=torch.uint8)
     packed[:, :latent_width] = host_values.to(dtype).view(torch.uint8)[:, None]
@@ -344,7 +376,8 @@ def assert_dual_plan_consumers(geometry, attention, plan, compact, refills, expe
         kv_end = torch.tensor([capacity], dtype=torch.int32, device="npu")
         overlap = torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8
         device_plan = torch.full_like(plan, -1)
-        device_plan[:, attention.size(1) :] = 0
+        if plan.size(1) > attention.size(1):
+            device_plan[:, attention.size(1) :] = 0
         results = [
             overlap(query, key, attention.unsqueeze(1), mapped, load_plan.unsqueeze(1), q_end, kv_end, scale)[0].cpu()
             for key, load_plan in ((gathered, device_plan), (fused, plan))
@@ -371,14 +404,15 @@ def assert_dual_plan_consumers(geometry, attention, plan, compact, refills, expe
 
 
 @pytest.mark.parametrize(
-    ("bitmap", "block"), [(False, 4), (True, 4), (True, 128)], ids=["raw", "bitmap", "production-bitmap"]
+    ("bitmap", "block"),
+    [(False, 4), (False, 128), (True, 128)] if IS_A3 else [(False, 4), (True, 4), (True, 128)],
 )
 def test_overlap_plan_co_emits_compact_refills_for_four_queries(bitmap, block):
     device = torch.device("npu:0")
     production = block == 128
     fixture_block = 4
     attention_stride = block if production else 2 * block
-    topk = 2048 if bitmap else 8
+    topk = 2048 if bitmap or production else 8
     hot_slots = 10240 if production else max(16, topk)
     resident_page = hot_slots // block + 1 if production else 700
     resident_attention = resident_page * attention_stride
@@ -468,13 +502,41 @@ def test_overlap_plan_co_emits_compact_refills_for_four_queries(bitmap, block):
             errors = torch.zeros((rows, 8), dtype=torch.int32, device=device)
 
             resolve(
-                logical, hot_table, requests, states, source, resident, valid, tags, lru,
-                output, plan, errors, attention, counts, swap_host, swap_device, swap_counts,
-                None, stats, host_rows, block, block, block, 0, attention_stride, union_rows,
-                resident_attention + block, emit_overlap_plan=emit_signed,
+                logical,
+                hot_table,
+                requests,
+                states,
+                source,
+                resident,
+                valid,
+                tags,
+                lru,
+                output,
+                plan,
+                errors,
+                attention,
+                counts,
+                swap_host,
+                swap_device,
+                swap_counts,
+                None,
+                stats,
+                host_rows,
+                block,
+                block,
+                block,
+                0,
+                attention_stride,
+                union_rows,
+                resident_attention + block,
+                emit_overlap_plan=emit_signed,
             )
 
-            torch.testing.assert_close(errors.cpu(), torch.zeros_like(errors, device="cpu"))
+            expected_errors = torch.zeros_like(errors, device="cpu")
+            if IS_A3:
+                # Arch22 uses two scratch columns for reduction into the INT64 stats.
+                expected_errors[0, 1:3] = torch.tensor([19, 0] if warm else [8, 11])
+            torch.testing.assert_close(errors.cpu(), expected_errors)
             torch.testing.assert_close(output.cpu(), expected_output)
             torch.testing.assert_close(attention.cpu(), expected_attention)
             torch.testing.assert_close(counts.cpu(), torch.tensor([5, 6, 6, 6, 0], dtype=torch.int32))
@@ -492,7 +554,7 @@ def test_overlap_plan_co_emits_compact_refills_for_four_queries(bitmap, block):
                 if not warm:
                     torch.testing.assert_close(swap_host.cpu().flatten()[: len(refill_host)], refill_host)
                     torch.testing.assert_close(swap_device.cpu().flatten()[: len(refill_hot)], refill_hot)
-            if mode == "dual" and bitmap and not warm:
+            if mode == "dual" and (bitmap or production) and not warm:
                 assert_dual_plan_consumers(
                     (block, attention_stride, resident_page + 1, host_rows),
                     attention,
@@ -504,6 +566,7 @@ def test_overlap_plan_co_emits_compact_refills_for_four_queries(bitmap, block):
 
 
 @pytest.mark.parametrize("attention_capacity", [0, 32])
+@a5_only
 def test_resolver_matches_torch_reference_all_resident(attention_capacity):
     """Every token is resident, so no union forms and no slot moves."""
     block = 4
@@ -550,6 +613,7 @@ def test_resolver_matches_torch_reference_all_resident(attention_capacity):
         assert_matches_reference(actual, expected)
 
 
+@a5_only
 def test_resolver_matches_torch_reference_single_warp_scan():
     """One state, a full LRU turn and duplicates; tiles<=32 register scan."""
     block = 16
@@ -588,6 +652,7 @@ def test_resolver_matches_torch_reference_single_warp_scan():
     assert_matches_reference(actual, expected)
 
 
+@a5_only
 def test_resolver_matches_torch_reference_iterative_scan():
     """A union spanning 64 tiles exercises the multi-batch prefix path."""
     block = 128
@@ -617,3 +682,121 @@ def test_resolver_matches_torch_reference_iterative_scan():
         host_rows=hot_size * 4,
     )
     assert_matches_reference(actual, expected)
+
+
+@pytest.mark.skipif(not IS_A3, reason="Arch22 MTP3 union reuse")
+@pytest.mark.parametrize("delta", [0, 1, 65536, None], ids=["equal", "low", "high", "replay"])
+def test_arch22_repeated_selection(delta):
+    topk, hot = 2048, 10240
+    kw = {"device": "npu:0", "dtype": torch.int32}
+    logical = torch.arange(topk, **kw).repeat(4, 1)
+    # Keep both endpoints equal. A late difference in either half of a
+    # token must disable sharing even when the first three rows match.
+    if delta is not None:
+        logical[3, -3] += delta
+    table = torch.arange(hot // 128, **kw).view(1, -1)
+    source = torch.arange(1, 529, **kw).view(1, -1)
+    requests = torch.zeros(4, **kw)
+    states = torch.zeros(1, **kw)
+    valid = torch.tensor([4], **kw)
+
+    initial_lru = torch.arange(hot, dtype=torch.int16).to("npu:0").view(1, -1)
+
+    def run(capacity):
+        tags = torch.full((1, hot), -1, **kw)
+        lru = initial_lru.clone()
+        physical = torch.empty_like(logical)
+        attention = torch.empty_like(logical)
+        plan = torch.zeros((4, topk + 8), **kw)
+        errors = torch.zeros((4, 8), **kw)
+        counts = torch.zeros(4, **kw)
+        resolve(
+            logical,
+            table,
+            requests,
+            states,
+            source,
+            torch.zeros_like(source),
+            valid,
+            tags,
+            lru,
+            physical,
+            plan,
+            errors,
+            attention,
+            counts,
+            None,
+            None,
+            None,
+            None,
+            None,
+            529 * 128,
+            128,
+            128,
+            128,
+            0,
+            128,
+            capacity,
+            hot,
+            emit_overlap_plan=True,
+        )
+        return physical, attention, plan, errors, counts, tags, lru
+
+    # Both capacities fit the actual union. Only the larger one selects the
+    # four-row specialization.
+    def check(actual, new_token):
+        expected = run(2 * topk)
+        assert not expected[3][:, 0].any()
+        assert expected[4].min().item() == topk
+        assert expected[3][0, 2].item() == topk + int(new_token >= topk)
+        torch.testing.assert_close(actual, expected)
+
+    if delta is not None:
+        check(run(4 * topk), topk - 3 + delta)
+        return
+
+    # Replay a single graph across transitions into and out of the shared path.
+    stream = torch.npu.Stream(device=0)
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        original = logical.clone()
+        run(4 * topk)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            actual = run(4 * topk)
+        for row, pos, change in [
+            (3, 2045, 65536),
+            (1, 32, 1),
+            (2, 256, 65536),
+            (3, 0, 1),
+            (2, 2047, 1),
+            (1, 1537, 65536),
+            (3, 33, 0),
+        ]:
+            logical.copy_(original)
+            logical[row, pos] += change
+            graph.replay()
+            check(actual, pos + change)
+
+        # Alternate shared and distinct tiles, then force the generic path.
+        for step in (512, 256):
+            logical.copy_(original)
+            logical[3, 17::step] += 65536
+            graph.replay()
+            expected = run(2 * topk)
+            assert not expected[3][:, 0].any()
+            assert expected[3][0, 2].item() == topk + topk // step
+            torch.testing.assert_close(actual, expected)
+
+        # Exercise overlapping windows, then change one interior token without
+        # changing the start of any window. The graph must recheck the overlap.
+        offsets = torch.arange(4, **kw).view(4, 1)
+        for shift in (128, 512, 640):
+            logical.copy_(original + offsets * shift)
+            for change in (0, 65536):
+                logical[3, 97] += change
+                graph.replay()
+                expected = run(2 * topk)
+                assert not expected[3][:, 0].any()
+                assert expected[3][0, 2].item() == topk + 3 * shift + int(change != 0)
+                torch.testing.assert_close(actual, expected)

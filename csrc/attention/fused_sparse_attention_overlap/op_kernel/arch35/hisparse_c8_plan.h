@@ -35,6 +35,23 @@ public:
 
     __aicore__ inline bool Enabled() const { return stride_ != 0; }
 
+    // Arch22 can use its normal device gather for an entire all-hit row.
+    __aicore__ inline bool NeedsHost(int64_t query, int64_t topK, int64_t &planBase, int64_t first, int64_t last)
+    {
+        if (!Enabled()) return false;
+        planBase = query * stride_;
+        if (stride_ == topK) return true;
+        const uint32_t lo = plan_.GetValue(planBase + topK);
+        const uint32_t hi = plan_.GetValue(planBase + topK + 1);
+        if ((lo | hi) == 0) return false;
+        // Each bitmap byte covers eight 32-row groups. Fall back to the full query across byte boundaries.
+        if (static_cast<uint64_t>(first) >= 2048 || ((first ^ last) >> 8) != 0) return true;
+        const uint64_t groups = (static_cast<uint64_t>(hi) << 32) | lo;
+        return ((groups >> ((first >> 5) & 56)) & 255u) != 0;
+    }
+
+    __aicore__ inline int32_t Source(int64_t offset) { return plan_.GetValue(offset); }
+
     __aicore__ inline bool LoadTile(int64_t query, int32_t topK, int32_t start, uint32_t count,
         AscendC::GlobalTensor<int32_t> indices, AscendC::LocalTensor<int32_t> indicesUb,
         AscendC::LocalTensor<int32_t> planUb)

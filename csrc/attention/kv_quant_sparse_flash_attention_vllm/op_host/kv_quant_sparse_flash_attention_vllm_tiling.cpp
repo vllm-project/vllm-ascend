@@ -645,10 +645,12 @@ ge::graphStatus QSFAMlaTiling::DoOpTiling(QSFATilingInfo *qsfaInfo)
     if (hostCache != nullptr || plan != nullptr) {
         const auto cacheType = context_->GetInputDesc(KEY_INPUT_INDEX)->GetDataType();
         const auto *hostDesc = context_->GetOptionalInputDesc(HISPARSE_HOST_CACHE_INPUT_INDEX);
+        // A3 can report ASCEND910B in tiling. Check the exact SoC at the Torch entry.
+        const bool arch22 = qsfaInfo_->npuArch == NpuArch::DAV_2201;
         if (hostCache == nullptr || plan == nullptr ||
             hostDesc == nullptr || cacheType != hostDesc->GetDataType() ||
             (cacheType != ge::DT_FLOAT8_E4M3FN && cacheType != ge::DT_INT8) ||
-            qsfaInfo_->npuArch != NpuArch::DAV_3510 ||
+            (qsfaInfo_->npuArch != NpuArch::DAV_3510 && !(arch22 && cacheType == ge::DT_INT8)) ||
             qsfaInfo_->qLayout != QSFALayout::TND || qsfaInfo_->kvLayout != QSFALayout::TND ||
             qsfaInfo_->sparseBlockSize != 1 || qsfaInfo_->sparseMode != 0 ||
             qsfaInfo_->dSizeVInput != 656 || qsfaInfo_->bSize != 1 || qsfaInfo_->n2Size != 1 ||

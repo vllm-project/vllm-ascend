@@ -1,6 +1,7 @@
 #ifndef FUSED_SPARSE_ATTENTION_OVERLAP_TORCH_ADPT_H
 #define FUSED_SPARSE_ATTENTION_OVERLAP_TORCH_ADPT_H
 
+#include <acl/acl_base_rt.h>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -16,6 +17,9 @@ npu_fused_sparse_attention_overlap_c8(
     const at::Tensor &actual_seq_lengths_query, const at::Tensor &actual_seq_lengths_kv,
     double scale_value)
 {
+    const char* soc = aclrtGetSocName();
+    TORCH_CHECK(soc && (std::string(soc).find("Ascend910_93") == 0 || std::string(soc).find("Ascend950") == 0),
+                "HiSparse C8 overlap requires Ascend A3 or A5");
     constexpr int64_t query_width = 576;
     constexpr int64_t packed_width = 656;
     constexpr int64_t rope_width = 64;

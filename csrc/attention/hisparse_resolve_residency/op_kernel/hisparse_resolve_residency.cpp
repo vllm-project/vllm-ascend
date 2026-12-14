@@ -80,9 +80,14 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor.geometry[22] = tilingData.hashSize;
     descriptor.geometry[23] = tilingData.attentionCapacity;
     descriptor.geometry[24] = tilingData.byteMissMask;
+    descriptor.geometry[25] = tilingData.emitOverlapPlan;
     AscendC::TPipe pipe;
     Resolver resolver(descriptor, pipe);
-    resolver.Process();
+    if (TILING_KEY_IS(0)) {
+        resolver.Process<false>();
+    } else if (TILING_KEY_IS(1)) {
+        resolver.Process<true>();
+    }
 }
 
 #else

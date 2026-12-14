@@ -26,6 +26,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
@@ -253,7 +254,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         if self.index_group_index == 0:
             self.index_group._ascend_tail_after_f1_pack = (
-                not self._is_mtp_layer and parse_layer_idx(self.layer_name or "") in _POST_PACK_PREFETCH_OWNER_LAYERS
+                is_950()
+                and not self._is_mtp_layer
+                and parse_layer_idx(self.layer_name or "") in _POST_PACK_PREFETCH_OWNER_LAYERS
             )
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
@@ -264,11 +267,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if ascend_config.enable_hisparse_c8_overlap:
             if (
                 not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
+                or (not is_950() and self.c8_cache_dtype != torch.int8)
                 or not self.enable_sparse_sfa_c8
                 or parallel.prefill_context_parallel_size != 1
                 or not 0 < self.topk <= 2048
             ):
-                raise ValueError("HiSparse C8 overlap requires A5 packed C8, TopK <= 2048 and PCP size 1")
+                raise ValueError("HiSparse C8 overlap requires A3 INT8 or A5 packed C8, TopK <= 2048 and PCP size 1")
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(
                 self.hisparse_cache,
                 leader_only=ascend_config.enable_hisparse_c8_overlap_leader_only,

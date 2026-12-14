@@ -22,11 +22,25 @@
 #include "lib/matrix/matmul/tiling.h"
 #include "kv_quant_sparse_flash_attention_vllm_common.h"
 
+#if __has_include("../fused_sparse_attention_overlap/arch35/hisparse_c8_plan.h")
+#include "../fused_sparse_attention_overlap/arch35/hisparse_c8_plan.h"
+#elif __has_include("../fused_sparse_attention_overlap/op_kernel/arch35/hisparse_c8_plan.h")
+#include "../fused_sparse_attention_overlap/op_kernel/arch35/hisparse_c8_plan.h"
+#else
+#include "../../fused_sparse_attention_overlap/op_kernel/arch35/hisparse_c8_plan.h"
+#endif
+
 using AscendC::CrossCoreSetFlag;
 using AscendC::CrossCoreWaitFlag;
 
 template <typename QSFAT> class QSFAVectorService {
 public:
+    __aicore__ inline void InitHiSparse(GM_ADDR host, GM_ADDR plan, uint32_t hostRows, uint32_t deviceRows,
+                                       uint32_t stride)
+    {
+        hisparsePlan_.Init(host, plan, hostRows, deviceRows, stride);
+    }
+
     // 中间计算数据类型为float，高精度模式
     using T = float;
     using KV_T = typename QSFAT::kvType;
@@ -179,6 +193,10 @@ private:
     GlobalTensor<K_ROPE_T> kvMergeGm_;
     GlobalTensor<K_ROPE_T> keyRopeGm_;
     GlobalTensor<KV_T> keyGm_;
+    BaseApi::HiSparseC8Plan hisparsePlan_;
+    // Each MTE2 slot holds at most 32 packed rows. Flush before rotating slots.
+    BaseApi::HiSparseC8Plan::HotWrite hotWrites_[32];
+    uint32_t hotWriteCount_ = 0;
     GlobalTensor<int32_t> topkGm_;
     GlobalTensor<int32_t> kvValidSizeGm_;
 
@@ -1656,6 +1674,9 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
     }
     bool useI64All = (qsfaS2GmStartOffset < qsfaS2GmLimit) && ((topkGmBaseOffset + topkIdx) & 1) == 0 &&
                      (lastTopkIdx + 1 < sparseBlockCount_);
+    int64_t planBase = topkGmBaseOffset;
+    const bool needsHost = hisparsePlan_.Enabled() &&
+        hisparsePlan_.NeedsHost(topkGmBaseOffset / sparseBlockCount_, sparseBlockCount_, planBase, topkIdx, lastTopkIdx + 1);
     bool useQueryAddresses = false;
     bool useAddressSegments = false;
     if constexpr (PAGE_ATTENTION && TEMPLATE_MODE == V_TEMPLATE) {
@@ -1755,8 +1776,23 @@ __aicore__ inline void QSFAVectorService<QSFAT>::MergeKvOptimized(const RunInfo&
                 qsfaMergeMte3Idx++;
                 break;
             }
-            CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0, qsfaS2IdxArray1, s2IdLimit,
-                              blkTableBase, kvVecRunInfo);
+            if (needsHost) {
+                auto packed = kvMergUb_[(qsfaMergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_]
+                                  .template ReinterpretCast<int8_t>();
+                bool writesZero = false;
+                for (int32_t j = 0; j < 2; ++j) {
+                    int64_t row = j == 0 ? qsfaS2IdxArray0 : qsfaS2IdxArray1;
+                    if (row < 0 || topkIdx - 2 + j >= sparseBlockCount_) break;
+                    int32_t source = hisparsePlan_.Source(planBase + topkIdx - 2 + j);
+                    hisparsePlan_.CheckDeviceRow(row, source);
+                    hisparsePlan_.CopyRow(packed, qsfaMte2Size - qsfaMte3Size, keyGm_, row, source,
+                                          hotWrites_, hotWriteCount_, writesZero);
+                    ++qsfaMte2Size;
+                }
+            } else {
+                CopyInKvOptimized(qsfaMte2Size, qsfaMte3Size, qsfaMergeMte3Idx, qsfaS2IdxArray0, qsfaS2IdxArray1,
+                                  s2IdLimit, blkTableBase, kvVecRunInfo);
+            }
             if ((qsfaMte2Size - qsfaMte3Size + s2Step > 32) || s2GmOffsetArray + s2Step >= qsfaS2GmLimit) {
                 CopyOutMrgeResultOptimized(qsfaMte2Size, qsfaMte3Size, qsfaS2GmStartOffset, qsfaMergeMte3Idx,
                                            kvVecRunInfo);
@@ -1842,6 +1878,11 @@ __aicore__ inline void QSFAVectorService<QSFAT>::CopyOutMrgeResultOptimized(int6
     LocalTensor<half> kvTensorAsFp16 = tmpBuff1.template Get<half>();
     uint64_t mask = ConstInfo::BUFFER_SIZE_BYTE_256B / sizeof(half);
     LocalTensor<KV_T> srcTensor = kvMergUb_[(mergeMte3Idx % MTE2_SLOT_NUM) * mte2SlotElems_];
+    if (hotWriteCount_ != 0) {
+        hisparsePlan_.WriteBack(keyGm_, srcTensor.template ReinterpretCast<int8_t>(),
+                                hotWrites_, hotWriteCount_);
+        hotWriteCount_ = 0;
+    }
     // packed row is a compile-time constant: rope 64 -> 21 blocks, rope 0 -> 17 blocks
     static constexpr uint32_t ropeDim = (QSFAT::noRope ? 0U : 64U);
     static constexpr uint32_t packedBytes = 512 + ropeDim * sizeof(K_ROPE_T) + 16;

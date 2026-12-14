@@ -15,12 +15,13 @@
 
 struct HiSparseArch22Descriptor {
     uint64_t pointers[19];
-    uint64_t geometry[25];
+    uint64_t geometry[26];
 };
 
 namespace {
 using namespace AscendC;
 constexpr int32_t kHit = int32_t(0x80000000U);
+constexpr int32_t kPublished = 0x20000000;
 constexpr int32_t kMiss = 0x40000000;
 constexpr int32_t kSlotMask = 0xFFFF;
 constexpr int32_t kTile = 256;
@@ -88,6 +89,20 @@ public:
     // stable between resets at construction time.
     __aicore__ inline void Translate(int32_t token, int32_t &host, int32_t &device)
     {
+        // Both tables use the same page and offset in packed C8 decode.
+        // The general path below also handles independent table geometries.
+        if (sharedPages) {
+            const uint32_t col = uint32_t(token) >> 7;
+            host = -1;
+            device = -1;
+            if (token < 0 || col >= d.geometry[8]) return;
+            const int32_t offset = token & 127;
+            const int32_t page = Read<int32_t>(d.pointers[3], int64_t(request) * d.geometry[9] + col);
+            const int32_t resident = Read<int32_t>(d.pointers[4], int64_t(state) * d.geometry[13] + col);
+            if (page > 0 && int64_t(page) * 128 + offset < d.geometry[3]) host = page * 128 + offset;
+            if (resident >= 0 && resident != d.geometry[15]) device = resident * 128 + offset;
+            return;
+        }
         host = token;
         device = -1;
         if (d.pointers[3]) {
@@ -137,18 +152,19 @@ public:
         const int32_t size = hashSize;
         uint32_t mixed = uint32_t(host) * 2654435761U;
         int32_t h = uint64_t(mixed) * uint32_t(size) >> 32;
-        for (int32_t probe = 0; probe < size; ++probe) {
-            int32_t key = keys.GetValue(h);
-            if (key == host) return h;
-            if (key == -1) {
-                if (!insert) return -1;
-                keys.SetValue(h, host);
-                values.SetValue(h, position);
-                return h;
-            }
+        const int32_t firstBucket = h;
+        int32_t key = keys.GetValue(h);
+        while (key != host && key != -1) {
             if (++h == size) h = 0;
+            if (h == firstBucket) return -1;
+            key = keys.GetValue(h);
         }
-        return -1;
+        if (key == host) return h;
+        if (!insert) return -1;
+        keys.SetValue(h, host);
+        values.SetValue(h, position);
+        ++misses;
+        return h;
     }
 
     __aicore__ inline int32_t Physical(int32_t slot)
@@ -170,6 +186,11 @@ public:
     {
         io.SetValue(0, value);
         Store(address, index, io, 1);
+    }
+
+    __aicore__ inline int64_t PlanBase(int32_t row) const
+    {
+        return int64_t(row) * (topk + (d.geometry[25] == 2 ? 8 : 0));
     }
 
     __aicore__ inline bool PublishResident(bool allowMixed = false)
@@ -194,6 +215,7 @@ public:
                     DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
         bool hasCold = false;
+        bool sameMapping = true;
         auto coldPages = tags[kMaxResidentColumns].ReinterpretCast<float>();
         for (int32_t col = 0; col < cols; ++col) {
             int32_t hostPage = keys.GetValue(col), devicePage = values.GetValue(col);
@@ -214,6 +236,7 @@ public:
             }
             keys.SetValue(col, int32_t(host));
             values.SetValue(col, int32_t(device));
+            sameMapping &= mapped == device;
             tags.SetValue(col, int32_t(mapped));
         }
         auto token = order;
@@ -309,7 +332,15 @@ public:
                 And(tokenMask.ReinterpretCast<uint16_t>(), tokenMask.ReinterpretCast<uint16_t>(),
                     mask.ReinterpretCast<uint16_t>(), n / 16);
                 PipeBarrier<PIPE_V>();
-                for (int32_t kind = 0; kind < 3; ++kind) {
+                const bool shareResult = compact && sameMapping && d.pointers[9];
+                for (int32_t kind = 0; kind < (shareResult ? 2 : 3); ++kind) {
+                    if (kind == 0 && d.geometry[25]) {
+                        // Resident rows have no host transfers in the signed plan.
+                        Sync<HardEvent::V_S>();
+                        Store(d.pointers[10], PlanBase(row) + base, lower, n);
+                        Sync<HardEvent::S_V>();
+                        continue;
+                    }
                     if (kind == 2 && !d.pointers[9]) continue;
                     auto table = kind == 0 ? keys : (kind == 1 ? values : tags);
                     Gather(result, table, column.ReinterpretCast<uint32_t>(), 0, uint32_t(n));
@@ -323,7 +354,7 @@ public:
                     PipeBarrier<PIPE_V>();
                     int32_t kept = n;
                     bool packed = false;
-                    if ((kind == 1 && !compact) || (kind == 2 && compact)) {
+                    if ((kind == 1 && (!compact || shareResult)) || (kind == 2 && compact)) {
                         // Only the sign is tested in fp32. GatherMask copies
                         // the original integer payload without rounding IDs.
                         Cast(floats, result, RoundMode::CAST_NONE, n);
@@ -352,10 +383,15 @@ public:
                     }
                     Sync<HardEvent::V_S>();
                     if (kind == 0) {
-                        Store(d.pointers[10], int64_t(row) * topk + base, result, n);
+                        Store(d.pointers[10], PlanBase(row) + base, result, n);
                     } else if (kind == 1) {
                         if (!compact) count += kept;
                         Store(d.pointers[8], int64_t(row) * topk + base, result, n);
+                        if (shareResult) {
+                            Store(d.pointers[9], int64_t(row) * d.geometry[18] + compactCount,
+                                  packed ? io : result, kept);
+                            compactCount += kept;
+                        }
                     } else if (compact) {
                         Store(d.pointers[9], int64_t(row) * d.geometry[18] + compactCount,
                               packed ? io : result, kept);
@@ -382,11 +418,237 @@ public:
             }
             Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
             Scalar(d.pointers[14], row, 0);
+            if (d.geometry[25] == 2) Store(d.pointers[10], PlanBase(row) + topk, zeros, 8);
             Store(d.pointers[17], int64_t(row) * 8, zeros, 8);
         }
         return true;
     }
 
+    // DataCopyPad needs a 32-byte aligned UB source. Stage only the
+    // unaligned prefix (at most 15 slots), then DMA the contiguous suffix.
+    __aicore__ inline void StoreSlots(int32_t start, int32_t destination, int32_t length)
+    {
+        if (length <= 0) return;
+        const int64_t offset = int64_t(state) * hot + destination;
+        auto slots = order.ReinterpretCast<int16_t>();
+        const int32_t gap = (16 - (start & 15)) & 15;
+        const int32_t head = gap < length ? gap : length;
+        if (head) {
+            auto scratch = io.ReinterpretCast<int16_t>();
+            for (int32_t i = 0; i < head; ++i) scratch.SetValue(i, slots.GetValue(start + i));
+            Store(d.pointers[7], offset, scratch, head);
+        }
+        if (head < length) Store(d.pointers[7], offset + head, slots[start + head], length - head);
+    }
+
+    __aicore__ __attribute__((noinline)) uint32_t SharedTiles(uint64_t address, int64_t stride)
+    {
+        if (end - first != 4 || hot < 4 * kTile || topk > 32 * kTile || topk % kTile || topk < kTile) return 0;
+        const int64_t start = int64_t(first) * stride;
+        uint32_t shared = 0;
+        GlobalTensor<int32_t> input;
+        input.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(address));
+        // The LRU scratch is idle until the cold union has been constructed.
+        // Compare both halves of each token: a nonzero difference in either
+        // half must fall back, including when only the last row differs.
+        auto bits = order.ReinterpretCast<int16_t>();
+        auto words = bits[2 * kTile].ReinterpretCast<uint64_t>();
+        for (int32_t i = 0; i < topk; i += kTile) {
+            const auto sample = Read<int32_t>(address, start + i);
+            if (sample != Read<int32_t>(address, start + stride + i) ||
+                sample != Read<int32_t>(address, start + 2 * stride + i) ||
+                sample != Read<int32_t>(address, start + 3 * stride + i)) continue;
+            for (int32_t j = 0; j < 4; ++j) {
+                DataCopyPad(order[j * kTile], input[start + j * stride + i],
+                            DataCopyExtParams{1, uint32_t(4 * kTile), 0, 0, 0},
+                            DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+            }
+            Sync<HardEvent::MTE2_V>();
+            for (int32_t j = 1; j < 4; ++j) {
+                Sub(bits[j * 2 * kTile], bits, bits[j * 2 * kTile], 2 * kTile);
+            }
+            PipeBarrier<PIPE_V>();
+            Or(bits[2 * kTile], bits[2 * kTile], bits[4 * kTile], 2 * kTile);
+            PipeBarrier<PIPE_V>();
+            Or(bits[2 * kTile], bits[2 * kTile], bits[6 * kTile], 2 * kTile);
+            // Reduce each aligned partition before the scalar zero test.
+            for (int32_t span = kTile; span >= 64; span >>= 1) {
+                PipeBarrier<PIPE_V>();
+                Or(bits[2 * kTile], bits[2 * kTile], bits[2 * kTile + span], span);
+            }
+            Sync<HardEvent::V_S>();
+            uint64_t diff = 0;
+            for (int32_t j = 0; j < 16; ++j) diff |= words.GetValue(j);
+            if (!diff) shared |= 1U << (i / kTile);
+            Sync<HardEvent::S_MTE2>();
+        }
+        // TopK 2048 uses only eight tile bits. With no shared tiles, the
+        // high bit distinguishes a verified sliding window from a tile mask.
+        if (!shared && topk == 2048) {
+            const int32_t shift = QueryShift(address, stride);
+            if (shift) return 0x80000000U | uint32_t(shift);
+        }
+        return shared;
+    }
+
+    __aicore__ __attribute__((noinline)) void TileUnion(uint64_t logicalBase, int64_t stride, uint32_t shared)
+    {
+        if (topk == 2048 && (shared & 0x80000000U)) {
+            ShiftUnion(logicalBase, stride, int32_t(shared & 0x7fffffffU));
+            return;
+        }
+        // Always scan the complete first row in order. A proven matching tile
+        // in another row only repeats references and cannot add a new writer.
+        for (int32_t row = first; row < end; ++row) {
+            for (int32_t base = 0; base < topk; base += kTile) {
+                const bool same = shared & (1U << (base / kTile));
+                if (same && row != first) continue;
+                const int32_t weight = same ? 4 : 1;
+                const int32_t offset = (row - first) * topk + base;
+                for (int32_t i = 0; i < kTile; ++i) {
+                    int32_t host, device;
+                    Translate(Read<int32_t>(logicalBase, int64_t(row) * stride + base + i), host, device);
+                    int32_t ref = device >= 0 ? ~device : INT32_MAX;
+                    if (device < 0 && host >= 0) {
+                        references += weight;
+                        ref = Lookup(host, true, offset + i);
+                        if (ref < 0) error = -1;
+                    }
+                    io.SetValue(i, ref);
+                }
+                for (int32_t target = row; target < row + weight; ++target) {
+                    Store(d.pointers[8], int64_t(target) * topk + base, io, kTile);
+                }
+            }
+        }
+    }
+
+    __aicore__ __attribute__((noinline)) int32_t QueryShift(uint64_t address, int64_t stride)
+    {
+        if (topk != 2048 || hot < 4 * topk) return 0;
+        const int64_t start = int64_t(first) * stride;
+        const int32_t sample = Read<int32_t>(address, start + stride);
+        if (sample < 0) return 0;
+        int32_t shift = 128;
+        while (shift < topk && Read<int32_t>(address, start + shift) != sample) shift += 128;
+        if (shift == topk) return 0;
+        for (int32_t j = 2; j < 4; ++j) {
+            const int64_t pos = start + stride * j;
+            if (Read<int32_t>(address, pos) != Read<int32_t>(address, pos - stride + shift)) return 0;
+        }
+        GlobalTensor<int32_t> input;
+        input.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(address));
+        for (int32_t row = 0; row < 4; ++row) {
+            DataCopyPad(order[row * topk], input[start + row * stride],
+                        DataCopyExtParams{1, uint32_t(topk * 4), 0, 0, 0},
+                        DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        }
+        Sync<HardEvent::MTE2_V>();
+        // Check every adjacent overlap from last to first, before reusing its input.
+        auto bits = order.ReinterpretCast<int16_t>();
+        const int32_t n = 2 * (topk - shift);
+        for (int32_t row = 3; row > 0; --row) {
+            const int32_t pos = 2 * row * topk;
+            Sub(bits[pos], bits[pos], bits[pos - n], n);
+            PipeBarrier<PIPE_V>();
+        }
+        auto diff = bits[2 * topk];
+        Or(diff, diff, bits[4 * topk], n);
+        PipeBarrier<PIPE_V>();
+        Or(diff, diff, bits[6 * topk], n);
+        // Fold whole 128-element blocks in pairs. Keep the odd middle block.
+        for (int32_t blocks = n / 128; blocks > 1; blocks = (blocks + 1) / 2) {
+            PipeBarrier<PIPE_V>();
+            Or(diff, diff, diff[((blocks + 1) / 2) * 128], (blocks / 2) * 128);
+        }
+        Sync<HardEvent::V_S>();
+        auto words = diff.ReinterpretCast<uint64_t>();
+        uint64_t mismatch = 0;
+        for (int32_t j = 0; j < 32; ++j) mismatch |= words.GetValue(j);
+        if (mismatch) return 0;
+        return shift;
+    }
+
+    __aicore__ __attribute__((noinline)) void ShiftUnion(uint64_t logicalBase, int64_t stride, int32_t shift)
+    {
+        // Resolve the first window and each new suffix. Propagate references
+        // only while the same tile is still present in subsequent windows.
+        for (int32_t row = first; row < end; ++row) {
+            for (int32_t base = row == first ? 0 : topk - shift; base < topk; base += 128) {
+                int32_t weight = 1;
+                while (row + weight < end && base >= weight * shift) ++weight;
+                const int32_t offset = (row - first) * topk + base;
+                for (int32_t i = 0; i < 128; ++i) {
+                    int32_t host, device;
+                    Translate(Read<int32_t>(logicalBase, int64_t(row) * stride + base + i), host, device);
+                    int32_t ref = device >= 0 ? ~device : INT32_MAX;
+                    if (device < 0 && host >= 0) {
+                        references += weight;
+                        ref = Lookup(host, true, offset + i);
+                        if (ref < 0) error = -1;
+                    }
+                    io.SetValue(i, ref);
+                }
+                for (int32_t target = row; target < row + weight; ++target) {
+                    Store(d.pointers[8], int64_t(target) * topk + base - (target - row) * shift, io, 128);
+                }
+            }
+        }
+    }
+
+    // Keep the union loop out of line for the repeated-query specialization.
+    __aicore__ __attribute__((noinline)) void GeneralUnion(uint64_t logicalBase, int64_t logicalStride)
+    {
+        BuildUnion(logicalBase, logicalStride);
+    }
+
+    __aicore__ inline void BuildUnion(uint64_t logicalBase, int64_t logicalStride)
+    {
+        const bool packed = sharedPages;
+        const int64_t columns = d.geometry[8];
+        const int64_t sourceBase = int64_t(request) * d.geometry[9];
+        const int64_t residentBase = int64_t(state) * d.geometry[13];
+        const uint64_t sourcePage = d.pointers[3];
+        const uint64_t residentPage = d.pointers[4];
+        const int64_t limit = d.geometry[3];
+        const int64_t absent = d.geometry[15];
+        int32_t position = 0;
+        for (int32_t row = first; row < end; ++row) {
+            for (int32_t base = 0; base < topk; base += kTile) {
+                const int32_t n = topk - base < kTile ? topk - base : kTile;
+                for (int32_t i = 0; i < n; ++i) {
+                    int32_t host, device;
+                    const int32_t token = Read<int32_t>(logicalBase, int64_t(row) * logicalStride + base + i);
+                    if (packed) {
+                        const uint32_t col = uint32_t(token) >> 7;
+                        host = device = -1;
+                        if (token >= 0 && col < columns) {
+                            const int32_t offset = token & 127;
+                            const int32_t page = Read<int32_t>(sourcePage, sourceBase + col);
+                            const int32_t resident = Read<int32_t>(residentPage, residentBase + col);
+                            if (page > 0 && int64_t(page) * 128 + offset < limit) host = page * 128 + offset;
+                            if (resident >= 0 && resident != absent) device = resident * 128 + offset;
+                        }
+                    } else {
+                        Translate(token, host, device);
+                    }
+                    int32_t ref = device >= 0 ? ~device : INT32_MAX;
+                    if (device < 0 && host >= 0) {
+                        ++references;
+                        ref = Lookup(host, true, position);
+                        if (ref < 0) error = -1;
+                    }
+                    io.SetValue(i, ref);
+                    ++position;
+                }
+                // The request owner temporarily stages hash indices in its
+                // output rows. Publication consumes them through DMA, not DCache.
+                Store(d.pointers[8], int64_t(row) * topk + base, io, n);
+            }
+        }
+    }
+
+    template <bool checkRepeated>
     __aicore__ inline void Process()
     {
         first = GetBlockIdx();
@@ -413,24 +675,27 @@ public:
             return;
         }
         if (PublishResident(true)) return;
-        for (int32_t h = 0; h < hashSize; ++h) keys.SetValue(h, -1);
+        sharedPages = d.pointers[3] && d.pointers[4] && request >= 0 && request < d.geometry[7] &&
+                      state < d.geometry[11] && d.geometry[8] == d.geometry[12] &&
+                      d.geometry[10] == 128 && d.geometry[14] == 128;
+        Sync<HardEvent::S_V>();
+        Duplicate(keys, int32_t(-1), hashSize);
+        Sync<HardEvent::V_S>();
         // Construct the entire cold union before inspecting or evicting Hot.
         // Descriptor fields are hoisted into locals: the compiler cannot
         // prove the opaque UB tensor ops do not alias the descriptor, so
         // every d.* access would otherwise re-load UB inside the hot loop.
         const uint64_t logicalBase = d.pointers[0];
         const int64_t logicalStride = d.geometry[4];
-        int32_t position = 0;
-        for (int32_t row = first; row < end; ++row) {
-            for (int32_t col = 0; col < topk; ++col) {
-                int32_t host, device;
-                Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + col), host, device);
-                if (device < 0 && host >= 0) {
-                    ++references;
-                    if (Lookup(host, true, position) < 0) error = -1;
-                }
-                ++position;
-            }
+        const bool reuse = d.geometry[25] && !d.pointers[12];
+        const uint32_t shared = checkRepeated && reuse && end - first == 4
+            ? SharedTiles(logicalBase, logicalStride) : 0;
+        if (shared) {
+            TileUnion(logicalBase, logicalStride, shared);
+        } else if (checkRepeated) {
+            GeneralUnion(logicalBase, logicalStride);
+        } else {
+            BuildUnion(logicalBase, logicalStride);
         }
         if (!references || error) {
             Publish(true);
@@ -445,8 +710,9 @@ public:
         // LRU is oldest-first and always a permutation of the hot slots (the
         // resolver itself rebuilds it every launch, and Core keeps the same
         // invariant). One pass over the LRU list therefore both marks the
-        // smallest hit slot per union entry and builds the reversed
-        // evictable/hit partition, halving the hash probes per slot.
+        // smallest hit slot per union entry and builds two stable lists.
+        // Each slot fits int16 (hot <= 32768), so both lists fit in order.
+        auto slots = order.ReinterpretCast<int16_t>();
         int32_t hits = 0, evictable = 0;
         const uint64_t lruBase = d.pointers[7];
         for (int32_t p = 0; p < hot; ++p) {
@@ -459,58 +725,163 @@ public:
                 if (h >= 0) {
                     hit = true;
                     int32_t value = kHit | slot;
-                    if (values.GetValue(h) > value) values.SetValue(h, value);
+                    // A duplicate tag can lower the chosen slot but only the
+                    // first hit cancels the miss counted on insertion.
+                    const int32_t previous = values.GetValue(h);
+                    if (previous >= 0) --misses;
+                    if (previous > value) values.SetValue(h, value);
                 }
             }
-            order.SetValue(hit ? hits++ : hot - 1 - evictable++, slot);
-        }
-        for (int32_t h = 0; h < hashSize; ++h) {
-            if (keys.GetValue(h) >= 0 && values.GetValue(h) >= 0) ++misses;
+            slots.SetValue(hit ? hot + hits++ : evictable++, int16_t(slot));
         }
         if (hits + misses > d.geometry[21] || hits + misses > hot) error = hits + misses;
         if (error) { Publish(true); return; }
 
-        int32_t rank = 0, buffered = 0;
-        const int64_t swapBase = int64_t(first) * topk;
-        position = 0;
-        for (int32_t row = first; row < end; ++row) {
-            for (int32_t col = 0; col < topk; ++col) {
-                int32_t host, device;
-                Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + col), host, device);
-                int32_t h = device < 0 && host >= 0 ? Lookup(host) : -1;
-                if (h >= 0 && values.GetValue(h) == position) {
-                    int32_t slot = order.GetValue(hot - 1 - rank);
-                    values.SetValue(h, kMiss | slot);
-                    tags.SetValue(slot, host);
-                    io.SetValue(buffered, host);
-                    io.SetValue(kTile + buffered, Physical(slot));
-                    ++rank;
-                    if (++buffered == kTile || rank == misses) {
-                        Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
-                        Store(d.pointers[13], swapBase + rank - buffered, io[kTile], buffered);
-                        buffered = 0;
+        // A signed-only plan needs no compact swap list. Assign slots during
+        // publication to avoid translating every MTP row a second time.
+        // Tiling key 1 is restricted to signed plans without swap outputs.
+        const bool inlineAssign = checkRepeated || reuse;
+        bool tagsStored = false;
+        if (inlineAssign) {
+            if (checkRepeated && misses > 0 && end - first > 1) {
+                tagsStored = PublishMixed(hits);
+            } else {
+                Publish(true, true);
+            }
+        } else if (misses) {
+            int32_t rank = 0, buffered = 0;
+            const int64_t swapBase = int64_t(first) * topk;
+            int32_t position = 0;
+            for (int32_t row = first; row < end; ++row) {
+                // The upper tile holds staged hash indices. The lower tile
+                // buffers equal-length host and device lists across DMA reads.
+                GlobalTensor<int32_t> refs;
+                refs.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(d.pointers[8]));
+                for (int32_t base = 0; base < topk && rank < misses; base += kTile) {
+                    const int32_t n = topk - base < kTile ? topk - base : kTile;
+                    Sync<HardEvent::S_MTE2>();
+                    DataCopyPad(io[kTile], refs[int64_t(row) * topk + base],
+                                DataCopyExtParams{1, uint32_t(n * 4), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    Sync<HardEvent::MTE2_S>();
+                    for (int32_t i = 0; i < n; ++i, ++position) {
+                        int32_t h = io.GetValue(kTile + i);
+                        if (h < 0 || h == INT32_MAX || values.GetValue(h) != position) continue;
+                        int32_t host = keys.GetValue(h);
+                        int32_t slot = slots.GetValue(rank);
+                        values.SetValue(h, kMiss | slot);
+                        tags.SetValue(slot, host);
+                        io.SetValue(buffered, host);
+                        io.SetValue(kTile / 2 + buffered, Physical(slot));
+                        ++rank;
+                        if (++buffered == kTile / 2 || rank == misses) {
+                            Store(d.pointers[12], swapBase + rank - buffered, io, buffered);
+                            Store(d.pointers[13], swapBase + rank - buffered, io[kTile / 2], buffered);
+                            buffered = 0;
+                        }
                     }
                 }
-                ++position;
             }
         }
-        Store(d.pointers[6], int64_t(state) * hot, tags, hot);
-        int32_t remaining = hot - hits - misses;
-        auto lruOut = io.ReinterpretCast<int16_t>();
-        for (int32_t base = 0; base < hot; base += kTile) {
-            int32_t count = hot - base < kTile ? hot - base : kTile;
-            for (int32_t i = 0; i < count; ++i) {
-                int32_t p = base + i;
-                int32_t source = p < remaining ? hot - 1 - misses - p :
-                    (p < remaining + misses ? hot - 1 - (p - remaining) : p - remaining - misses);
-                lruOut.SetValue(i, int16_t(order.GetValue(source)));
-            }
-            Store(d.pointers[7], int64_t(state) * hot + base, lruOut, count);
-        }
-        Publish(true);
+        // Hits still change LRU order, but cannot change the tag table.
+        if (misses && !tagsStored) Store(d.pointers[6], int64_t(state) * hot, tags, hot);
+        // Oldest evictable slots were assigned first. Rotate those behind
+        // the survivors, retaining the original order within each segment.
+        const int32_t remaining = evictable - misses;
+        StoreSlots(misses, 0, remaining);
+        StoreSlots(0, remaining, misses);
+        StoreSlots(hot, evictable, hits);
+        if (!inlineAssign) Publish<true>(true, true);
     }
 
-    __aicore__ inline void Publish(bool valid)
+    __aicore__ __attribute__((noinline)) bool PublishMixed(int32_t hits)
+    {
+        return Publish<false, true>(true, true, hits == 0, hot - hits);
+    }
+
+    __aicore__ __attribute__((noinline)) bool PreparePages(int32_t scratch, int32_t pages,
+        uint64_t blockTable, int64_t blockBase, int64_t attentionCapacity)
+    {
+        for (int32_t j = 0; j < pages; ++j) {
+            const int32_t page = Read<int32_t>(blockTable, blockBase + j);
+            if (page < 0 || int64_t(page) * 128 + 127 >= attentionCapacity) return false;
+            order.SetValue(scratch + j, page * 128);
+        }
+        return true;
+    }
+
+    __aicore__ __attribute__((noinline)) uint32_t PublishPending(int32_t scratch, int32_t assigned)
+    {
+        auto slots = order[scratch + 2 * kTile].ReinterpretCast<uint32_t>();
+        auto bases = order[scratch + 4 * kTile];
+        uint32_t mask = 0;
+        for (int32_t j = 0; j < kTile / 32; ++j) {
+            uint32_t pending = uint32_t(bases.GetValue(j));
+            if (pending) mask |= 1U << j;
+            // Visit misses in reference order. Reload the entry because an earlier
+            // reference in this tile may already have published the same host.
+            while (pending) {
+                const int32_t i = j * 32 + __builtin_ctz(pending);
+                pending &= pending - 1;
+                const int32_t h = io.GetValue(i);
+                const int32_t host = keys.GetValue(h);
+                int32_t entry = values.GetValue(h);
+                if (entry & kPublished) {
+                    io.SetValue(kTile + i, -2 - host);
+                } else {
+                    const int32_t slot = order.ReinterpretCast<int16_t>().GetValue(assigned++);
+                    tags.SetValue(slot, host);
+                    entry = kMiss | kPublished | slot;
+                    values.SetValue(h, entry);
+                    io.SetValue(kTile + i, host);
+                }
+                slots.SetValue(i, uint32_t(entry));
+            }
+        }
+        // The low eight bits flag the eight groups of 32 references in this tile.
+        return (uint32_t(assigned) << 8) | mask;
+    }
+
+    __aicore__ __attribute__((noinline)) uint32_t MapMixedTile(int32_t scratch, int32_t assigned)
+    {
+        auto lut = order[scratch];
+        auto indices = lut[kTile].ReinterpretCast<uint32_t>();
+        auto slots = lut[2 * kTile].ReinterpretCast<uint32_t>();
+        auto offset = lut[3 * kTile];
+        auto bases = lut[4 * kTile];
+        Sync<HardEvent::S_V>();
+        ShiftLeft(indices, io.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+        PipeBarrier<PIPE_V>();
+        Gather(slots, values.ReinterpretCast<uint32_t>(), indices, 0, uint32_t(kTile));
+        PipeBarrier<PIPE_V>();
+        ShiftRight(indices, slots, uint32_t(31), kTile);
+        PipeBarrier<PIPE_V>();
+        ShiftLeft(indices, indices, uint32_t(30), kTile);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(bases.ReinterpretCast<uint8_t>(), indices.ReinterpretCast<float>(), 0.0f, CMPMODE::EQ, kTile);
+        Duplicate(io[kTile], int32_t(-1), kTile);
+        Sync<HardEvent::V_S>();
+        const uint32_t result = PublishPending(scratch, assigned);
+        Sync<HardEvent::S_V>();
+        ShiftLeft(slots, slots, uint32_t(16), kTile);
+        PipeBarrier<PIPE_V>();
+        // Discard entry flags and split the low 16 slot bits into page and offset.
+        ShiftRight(indices, slots, uint32_t(23), kTile);
+        ShiftLeft(offset.ReinterpretCast<uint32_t>(), slots, uint32_t(9), kTile);
+        PipeBarrier<PIPE_V>();
+        ShiftRight(offset.ReinterpretCast<uint32_t>(), offset.ReinterpretCast<uint32_t>(), uint32_t(25), kTile);
+        ShiftLeft(indices, indices, uint32_t(2), kTile);
+        PipeBarrier<PIPE_V>();
+        Gather(bases, lut, indices, 0, uint32_t(kTile));
+        PipeBarrier<PIPE_V>();
+        Add(io, bases, offset, kTile);
+        PipeBarrier<PIPE_V>();
+        Sync<HardEvent::V_S>();
+        return result;
+    }
+
+    template <bool recoverHost = false, bool allowSwitch = false>
+    __aicore__ inline bool Publish(bool valid, bool inlineAssign = false, bool noHits = false, int32_t spare = 0)
     {
         // Recompute translations; never read another program's output or
         // scalar-cache data that has just been updated by MTE3. Descriptor
@@ -521,48 +892,299 @@ public:
         const uint64_t logicalBase = d.pointers[0];
         const int64_t logicalStride = d.geometry[4];
         const uint64_t deviceOut = d.pointers[8];
+        int32_t assigned = 0;
+        const bool overlap = d.geometry[25] != 0;
+        const bool bitmap = d.geometry[25] == 2;
         const uint64_t hostOut = d.pointers[10];
         const uint64_t attentionOut = d.pointers[9];
         const int64_t attentionStride = d.geometry[18];
         const int32_t blockSpan = d.geometry[16];
         const int64_t attentionGap = d.geometry[19];
         const int64_t attentionCapacity = d.geometry[23];
+        const uint64_t blockTable = d.pointers[5];
+        const int64_t blockBase = int64_t(request) * d.geometry[17];
         const uint64_t maskOut = d.pointers[15];
         const bool byteMask = d.geometry[24] != 0;
+        // With no swaps, the upper half of io holds an all-negative plan
+        // across tiles. Compaction only copies those same sentinel values.
+        const bool allHit = inlineAssign && overlap && !misses && blockSpan == 128;
+        const int32_t pages = hot / 128;
+        // Separate plans have assigned all slots and flushed changed tags before publication.
+        // Signed plans with misses still need first-reference assignment in the scalar loop.
+        const bool assignedSlots = !misses || (recoverHost && !overlap);
+        bool vectorHit = inlineAssign && assignedSlots && blockSpan == 128 && compact &&
+                         attentionGap == 128 && hot >= 5 * kTile &&
+                         hot % 128 == 0 && pages <= kTile && pages <= d.geometry[17] &&
+                         topk % kTile == 0 && int64_t(references) == int64_t(end - first) * topk;
+        bool tagsStored = false;
+        const bool canSwitch = allowSwitch && !recoverHost && inlineAssign && overlap && misses > 0 &&
+            compact && blockSpan == 128 && attentionGap == 128 && hot >= 5 * kTile &&
+            hot % 128 == 0 && pages <= kTile && pages <= d.geometry[17] &&
+            topk % kTile == 0 && int64_t(references) == int64_t(end - first) * topk;
+        // The unused LRU tail has spare int16 slots. Five int32 tiles hold
+        // page bases, indices, slots, offsets and mapped bases until tags are saved.
+        bool probe = canSwitch && bitmap && topk <= 2048 && spare >= 10 * kTile && misses <= 4096;
+        const int32_t scratch = probe ? hot - 5 * kTile : 0;
+        if constexpr (allowSwitch) {
+            if (probe) probe = PreparePages(scratch, pages, blockTable, blockBase, attentionCapacity);
+        }
+        if (vectorHit) {
+            // No pending tag updates. Reuse the tag buffer for physical bases and tile scratch.
+            for (int32_t j = 0; j < pages; ++j) {
+                const int32_t page = Read<int32_t>(blockTable, blockBase + j);
+                if (page < 0 || int64_t(page) * 128 + 127 >= attentionCapacity) {
+                    vectorHit = false;
+                    break;
+                }
+                tags.SetValue(j, page * 128);
+            }
+        }
+        if (allHit) {
+            Sync<HardEvent::S_V>();
+            Duplicate(io[kTile], int32_t(-1), kTile);
+            Sync<HardEvent::V_S>();
+        }
         for (int32_t row = first; row < end; ++row) {
             int32_t count = 0, compactCount = 0;
+            uint64_t groups = 0;
             for (int32_t base = 0; base < topk; base += kTile) {
-                int32_t extent = topk - base < kTile ? topk - base : kTile;
-                for (int32_t i = 0; i < extent; ++i) {
-                    int32_t host = -1, device = -1;
-                    if (valid) Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + base + i), host, device);
-                    io.SetValue(kTile + i, host);
-                    if (valid && !error && device < 0 && host >= 0) {
-                        int32_t h = Lookup(host);
-                        device = h >= 0 ? Physical(values.GetValue(h) & kSlotMask) : -1;
+                // Once all unique misses have been published, remaining references
+                // can only hit or repeat. Save tags before using their UB for vector mapping.
+                if (canSwitch && !tagsStored && assigned == misses) {
+                    Store(d.pointers[6], int64_t(state) * hot, tags, hot);
+                    tagsStored = true;
+                    vectorHit = true;
+                    for (int32_t j = 0; j < pages; ++j) {
+                        const int32_t page = Read<int32_t>(blockTable, blockBase + j);
+                        if (page < 0 || int64_t(page) * 128 + 127 >= attentionCapacity) {
+                            vectorHit = false;
+                            break;
+                        }
+                        tags.SetValue(j, page * 128);
                     }
-                    if (error) device = -1;
-                    io.SetValue(i, device);
-                    count += device >= 0;
+                }
+                int32_t extent = topk - base < kTile ? topk - base : kTile;
+                const int32_t start = compactCount;
+                bool hasMiss = false;
+                uint64_t tileGroups = 0;
+                // Vector tiles materialize signed plans without scalar tileGroups.
+                const bool vectorGroups = vectorHit && tagsStored && bitmap && !noHits && misses <= 1024 && hot >= 6 * kTile;
+                const bool sparseGroups = !vectorHit && bitmap && !recoverHost && inlineAssign && overlap &&
+                    misses > 0 && misses <= 32 && compact && blockSpan == 128 &&
+                    int64_t(references) == int64_t(end - first) * topk;
+                if (inlineAssign) {
+                    GlobalTensor<int32_t> refs;
+                    refs.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(deviceOut));
+                    Sync<HardEvent::S_MTE2>();
+                    DataCopyPad(io, refs[int64_t(row) * topk + base],
+                                DataCopyExtParams{1, uint32_t(extent * 4), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+                    Sync<HardEvent::MTE2_S>();
+                }
+                uint32_t maxRow = 0;
+                bool clean = false;
+                if constexpr (allowSwitch) {
+                    if (probe && !tagsStored) {
+                        const uint32_t result = MapMixedTile(scratch, assigned);
+                        assigned = result >> 8;
+                        groups |= uint64_t(result & 255) << (start / 32);
+                        clean = true;
+                    }
+                }
+                if (clean) {
+                    maxRow = 0;
+                } else if (vectorHit) {
+                    auto indices = tags[kTile].ReinterpretCast<uint32_t>();
+                    auto slots = tags[2 * kTile].ReinterpretCast<uint32_t>();
+                    auto offset = tags[3 * kTile];
+                    auto bases = tags[4 * kTile];
+                    Sync<HardEvent::S_V>();
+                    ShiftLeft(indices, io.ReinterpretCast<uint32_t>(), uint32_t(2), kTile);
+                    PipeBarrier<PIPE_V>();
+                    if (!overlap || tagsStored) {
+                        Gather(io[kTile], keys, indices, 0, uint32_t(kTile));
+                    }
+                    if (tagsStored) {
+                        // All remaining misses are duplicates. Encode them before masking hits.
+                        // bases is scratch until the physical page gather below.
+                        Duplicate(bases, int32_t(-2), kTile);
+                        PipeBarrier<PIPE_V>();
+                        Sub(io[kTile], bases, io[kTile], kTile);
+                        PipeBarrier<PIPE_V>();
+                        hasMiss = true;
+                    }
+                    Gather(slots, values.ReinterpretCast<uint32_t>(), indices, 0, uint32_t(kTile));
+                    PipeBarrier<PIPE_V>();
+                    if (tagsStored && !noHits) {
+                        // The high bit marks a hit. OR with -1 for hits and 0 for repeats.
+                        ShiftRight(indices, slots, uint32_t(31), kTile);
+                        Duplicate(offset, int32_t(0), kTile);
+                        PipeBarrier<PIPE_V>();
+                        Sub(bases, offset, indices.ReinterpretCast<int32_t>(), kTile);
+                        PipeBarrier<PIPE_V>();
+                        if (vectorGroups) {
+                            // Convert hit bits to 2.0f and misses to zero for packed comparison.
+                            ShiftLeft(indices, indices, uint32_t(30), kTile);
+                            PipeBarrier<PIPE_V>();
+                            CompareScalar(tags[5 * kTile].ReinterpretCast<uint8_t>(),
+                                          indices.ReinterpretCast<float>(), 0.0f, CMPMODE::EQ, kTile);
+                            PipeBarrier<PIPE_V>();
+                        }
+                        auto planBits = io[kTile].ReinterpretCast<uint16_t>();
+                        Or(planBits, planBits, bases.ReinterpretCast<uint16_t>(), 2 * kTile);
+                        PipeBarrier<PIPE_V>();
+                    }
+                    ShiftLeft(slots, slots, uint32_t(16), kTile);
+                    PipeBarrier<PIPE_V>();
+                    // Discard entry flags and split the low 16 slot bits into page and offset.
+                    ShiftRight(indices, slots, uint32_t(23), kTile);
+                    ShiftLeft(offset.ReinterpretCast<uint32_t>(), slots, uint32_t(9), kTile);
+                    PipeBarrier<PIPE_V>();
+                    ShiftRight(offset.ReinterpretCast<uint32_t>(), offset.ReinterpretCast<uint32_t>(), uint32_t(25), kTile);
+                    ShiftLeft(indices, indices, uint32_t(2), kTile);
+                    PipeBarrier<PIPE_V>();
+                    Gather(bases, tags, indices, 0, uint32_t(kTile));
+                    PipeBarrier<PIPE_V>();
+                    Add(io, bases, offset, kTile);
+                    PipeBarrier<PIPE_V>();
+                    Sync<HardEvent::V_S>();
+                } else if (allHit) {
+                    for (int32_t i = 0; i < extent; ++i) {
+                        const int32_t ref = io.GetValue(i);
+                        int32_t device = ref < 0 ? ~ref : -1;
+                        if (ref >= 0 && ref != INT32_MAX) {
+                            const int32_t slot = values.GetValue(ref) & kSlotMask;
+                            const int32_t page = Read<int32_t>(blockTable, blockBase + (slot >> 7));
+                            device = page * 128 + (slot & 127);
+                        }
+                        io.SetValue(i, device);
+                        if (uint32_t(device) > maxRow) maxRow = uint32_t(device);
+                        count += device >= 0;
+                    }
+                } else if (!recoverHost && inlineAssign && overlap && misses && compact &&
+                           blockSpan == 128 && int64_t(references) == int64_t(end - first) * topk) {
+                    // Valid hash references only. Preserve first-appearance order across tiles and rows.
+                    for (int32_t i = 0; i < extent; ++i) {
+                        const int32_t h = io.GetValue(i);
+                        int32_t entry = values.GetValue(h);
+                        int32_t plan = -1;
+                        if (entry >= 0) {
+                            const int32_t host = keys.GetValue(h);
+                            hasMiss = true;
+                            if (sparseGroups) tileGroups |= uint64_t(1) << ((start + i) / 32);
+                            if (entry & kPublished) {
+                                plan = -2 - host;
+                            } else {
+                                const int32_t slot = order.ReinterpretCast<int16_t>().GetValue(assigned++);
+                                tags.SetValue(slot, host);
+                                entry = kMiss | kPublished | slot;
+                                values.SetValue(h, entry);
+                                plan = host;
+                            }
+                        }
+                        const int32_t slot = entry & kSlotMask;
+                        const int32_t page = Read<int32_t>(blockTable, blockBase + (slot >> 7));
+                        const int32_t device = page * 128 + (slot & 127);
+                        io.SetValue(i, device);
+                        io.SetValue(kTile + i, plan);
+                        if (uint32_t(device) > maxRow) maxRow = uint32_t(device);
+                    }
+                } else {
+                    for (int32_t i = 0; i < extent; ++i) {
+                        int32_t host = -1, device = -1;
+                        int32_t ref = -1;
+                        if (inlineAssign) {
+                            ref = io.GetValue(i);
+                            if (ref < 0) {
+                                device = ~ref;
+                                if (recoverHost && !overlap) {
+                                    Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + base + i), host, device);
+                                }
+                            } else if (recoverHost && ref != INT32_MAX) {
+                                host = keys.GetValue(ref);
+                            }
+                        } else if (valid) {
+                            Translate(Read<int32_t>(logicalBase, int64_t(row) * logicalStride + base + i), host, device);
+                        }
+                        io.SetValue(kTile + i, overlap ? -1 : host);
+                        if (valid && !error && device < 0 && (inlineAssign ? ref != INT32_MAX : host >= 0)) {
+                            int32_t h = inlineAssign ? ref : Lookup(host);
+                            if (h >= 0) {
+                                int32_t entry = values.GetValue(h);
+                                // Signed hits need only the slot. Load the host key lazily for misses.
+                                if (!recoverHost && inlineAssign && entry >= 0) host = keys.GetValue(h);
+                                if (inlineAssign && entry >= 0 && !(entry & kMiss)) {
+                                    // First reference in request order. Hits carry kHit.
+                                    const int32_t slot = order.ReinterpretCast<int16_t>().GetValue(assigned++);
+                                    tags.SetValue(slot, host);
+                                    entry = kMiss | slot;
+                                }
+                                const int32_t slotIndex = entry & kSlotMask;
+                                if (blockSpan == 128) {
+                                    const int32_t page = Read<int32_t>(blockTable, blockBase + (slotIndex >> 7));
+                                    device = page * 128 + (slotIndex & 127);
+                                } else {
+                                    device = Physical(slotIndex);
+                                }
+                                if (overlap && entry >= 0 && (entry & kMiss)) {
+                                    hasMiss = true;
+                                    io.SetValue(kTile + i, (entry & kPublished) ? -2 - host : host);
+                                    values.SetValue(h, entry | kPublished);
+                                }
+                            }
+                        }
+                        if (error) device = -1;
+                        io.SetValue(i, device);
+                        // Casting -1 to unsigned also flags holes that need compaction.
+                        if (uint32_t(device) > maxRow) maxRow = uint32_t(device);
+                        count += device >= 0;
+                    }
                 }
                 Store(deviceOut, int64_t(row) * topk + base, io, extent);
-                Store(hostOut, int64_t(row) * topk + base, io[kTile], extent);
-                if (attentionOut) {
+                if (!overlap) Store(hostOut, PlanBase(row) + base, io[kTile], extent);
+                if (compact && attentionGap == blockSpan && maxRow < attentionCapacity) {
+                    // Contiguous pages and a full tile need neither remapping nor compaction.
+                    Store(attentionOut, int64_t(row) * attentionStride + compactCount, io, extent);
+                    if (overlap) Store(hostOut, PlanBase(row) + compactCount, io[kTile], extent);
+                    compactCount += extent;
+                } else if (attentionOut) {
                     int32_t kept = 0;
                     for (int32_t i = 0; i < extent; ++i) {
                         int32_t device = io.GetValue(i);
                         int64_t mapped = device < 0 ? -1 :
                             int64_t(device / blockSpan) * attentionGap + device % blockSpan;
                         if (!compact) io.SetValue(i, mapped);
-                        else if (mapped >= 0 && mapped < attentionCapacity) io.SetValue(kept++, mapped);
+                        else if (mapped >= 0 && mapped < attentionCapacity) {
+                            if (overlap) io.SetValue(kTile + kept, io.GetValue(kTile + i));
+                            io.SetValue(kept++, mapped);
+                        }
                     }
                     if (compact) {
-                        // Keep order and duplicates; only Attention is compacted.
-                        // Virtual indices and the refill plan retain their ABI.
+                        // Compact the signed plan in lockstep with attention indices.
+                        if (overlap) Store(hostOut, PlanBase(row) + compactCount, io[kTile], kept);
                         Store(attentionOut, int64_t(row) * attentionStride + compactCount, io, kept);
                         compactCount += kept;
                     } else {
                         Store(attentionOut, int64_t(row) * attentionStride + base, io, extent);
+                    }
+                }
+                // A clipped tile can change both membership and group boundaries.
+                if (vectorGroups) {
+                    for (int32_t j = 0; j < kTile / 32; ++j) {
+                        if (tags.GetValue(5 * kTile + j)) groups |= uint64_t(1) << (start / 32 + j);
+                    }
+                } else if (sparseGroups && compactCount == start + extent) {
+                    groups |= tileGroups;
+                } else if (bitmap && hasMiss) {
+                    // After the first Host reference in a 32-position group,
+                    // the rest of the group cannot change its bit.
+                    for (int32_t pos = start; pos < compactCount;) {
+                        if (io.GetValue(kTile + pos - start) == -1) {
+                            ++pos;
+                        } else {
+                            groups |= uint64_t(1) << (pos / 32);
+                            pos = (pos / 32 + 1) * 32;
+                        }
                     }
                 }
                 // The Core compact plan is the primary interface. Optional
@@ -591,14 +1213,23 @@ public:
                 }
             }
             if (compact) {
-                for (int32_t i = 0; i < kTile; ++i) io.SetValue(i, -1);
+                Sync<HardEvent::S_V>();
+                Duplicate(io, int32_t(-1), kTile);
+                Sync<HardEvent::V_S>();
                 for (int32_t base = compactCount; base < topk; base += kTile) {
                     int32_t extent = topk - base < kTile ? topk - base : kTile;
                     Store(attentionOut, int64_t(row) * attentionStride + base, io, extent);
+                    if (overlap) Store(hostOut, PlanBase(row) + base, io, extent);
                 }
                 count = compactCount;
             }
             Scalar(d.pointers[11], int64_t(row) * d.geometry[20], count);
+            if (bitmap) {
+                io.SetValue(0, int32_t(groups));
+                io.SetValue(1, int32_t(groups >> 32));
+                for (int32_t i = 2; i < 8; ++i) io.SetValue(i, 0);
+                Store(hostOut, PlanBase(row) + topk, io, 8);
+            }
             int32_t swaps = misses - (row - first) * topk;
             swaps = swaps < 0 ? 0 : (swaps > topk ? topk : swaps);
             Scalar(d.pointers[14], row, error ? 0 : swaps);
@@ -610,12 +1241,14 @@ public:
             }
             Store(d.pointers[17], int64_t(row) * 8, io, 8);
         }
+        return tagsStored;
     }
 
 private:
     const HiSparseArch22Descriptor &d;
     int32_t rows, topk, hot, hashSize;
     int32_t first = 0, end = 0, request = -1, state = -1;
+    bool sharedPages = false;
     int32_t references = 0, misses = 0, error = 0;
     // Last valid page/block-table entries cached by Translate/Physical.
     int32_t reqCol = -1, reqPage = 0, stCol = -1, stPage = 0, blkCol = -1, blkPage = 0;
