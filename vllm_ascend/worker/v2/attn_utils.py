@@ -59,7 +59,7 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, gdn_tree_recoverssm_enabled, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_cache_views_for_spec
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -116,7 +116,11 @@ from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
-from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import tree_state_slot_count, widen_mamba_spec_for_tree
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+    RECOVERSSM_STATE_RING_BLOCKS,
+    tree_state_slot_count,
+    widen_mamba_spec_for_tree,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -187,17 +191,21 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         if isinstance(spec, MambaSpec):
             tree_slots = tree_state_slot_count(vllm_config)
             if tree_slots is not None:
-                tree_blocks = tree_slots - 1
+                # The root uses the running-state page. Reserve the remaining
+                # pages for the RecoverSSM ring or for all non-root nodes.
+                tree_blocks = (
+                    RECOVERSSM_STATE_RING_BLOCKS if gdn_tree_recoverssm_enabled(vllm_config) else tree_slots
+                ) - 1
                 if vllm_version_is("0.34.0"):
                     assert isinstance(spec, LegacyMambaSpec)
-                    if spec.num_speculative_blocks < tree_blocks:
+                    if spec.num_speculative_blocks != tree_blocks:
                         spec = replace(spec, num_speculative_blocks=tree_blocks)
                 else:
                     layer_config = configs[layer_name]
                     manager = layer_config.manager_config
                     params = manager.params
                     assert isinstance(params, MambaManager.Params)
-                    if params.num_speculative_blocks < tree_blocks:
+                    if params.num_speculative_blocks != tree_blocks:
                         configs[layer_name] = replace(
                             layer_config,
                             manager_config=manager.replace_params(num_speculative_blocks=tree_blocks),

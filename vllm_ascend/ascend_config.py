@@ -719,7 +719,7 @@ class TreeSpecConfig:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
         if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
-        if gdn_recoverssm_enabled(vllm_config) and getattr(
+        if gdn_tree_recoverssm_enabled(vllm_config) and getattr(
             vllm_config.mamba_config, "enable_stochastic_rounding", False
         ):
             # Stochastic page rounding would randomize the committed
@@ -727,7 +727,7 @@ class TreeSpecConfig:
             raise ValueError(
                 "RecoverSSM tree verification does not support stochastic rounding"
             )
-        if gdn_recoverssm_enabled(vllm_config) and vllm_config.scheduler_config.async_scheduling:
+        if gdn_tree_recoverssm_enabled(vllm_config) and vllm_config.scheduler_config.async_scheduling:
             # The RecoverSSM commit reads the acceptance against this step's
             # attention metadata after the forward pass; async scheduling may
             # already have swapped in the next step's tables by then.
@@ -2532,13 +2532,13 @@ def get_ascend_config():
     return _ASCEND_CONFIG
 
 
-def gdn_recoverssm_enabled(vllm_config: VllmConfig) -> bool:
-    """Resolve the tree RecoverSSM switch: explicit ``gdn_ssm_enabled`` wins,
-    otherwise follow the upstream ``cache_config.use_replayssm`` switch."""
+def gdn_tree_recoverssm_enabled(vllm_config: VllmConfig) -> bool:
+    """Resolve RecoverSSM for an active tree, honoring its explicit override."""
     tree_cfg = get_tree_spec_config(vllm_config)
-    explicit = getattr(tree_cfg, "gdn_ssm_enabled", None) if tree_cfg else None
-    if explicit is not None:
-        return explicit
+    if tree_cfg is None:
+        return False
+    if tree_cfg.gdn_ssm_enabled is not None:
+        return tree_cfg.gdn_ssm_enabled
     cache = getattr(vllm_config, "cache_config", None)
     return bool(getattr(cache, "use_replayssm", False))
 

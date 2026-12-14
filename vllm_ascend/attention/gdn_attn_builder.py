@@ -634,10 +634,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._spec_verify_plan_views: TreeVerifyPlan | None = None
         # Opt-in tree RecoverSSM record-based verification path; the baseline
         # MegaTree verify path is untouched when the flag is off.
-        from vllm_ascend.ascend_config import gdn_recoverssm_enabled
+        from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled
 
         self.tree_recover_buffers: TreeRecoverBuffers | None = None
-        self.tree_recoverssm = gdn_recoverssm_enabled(vllm_config)
+        self.tree_recoverssm = gdn_tree_recoverssm_enabled(vllm_config)
         # Filled with per-layer committer callbacks by the GDN forward pass.
         self.tree_recover_committers: list | None = None
         # Upper bound (exclusive) of rows that may hold True in the row

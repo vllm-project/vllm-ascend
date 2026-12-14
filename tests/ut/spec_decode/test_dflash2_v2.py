@@ -428,7 +428,10 @@ def test_patch_swaps_upstream_selector_walk_kernel():
     assert upstream._selector_walk_kernel is _selector_walk_kernel_ascend
 
 
-def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
+    monkeypatch, tmp_path, use_replayssm
+):
     """Registered Ascend DFlash2 model resolves DFlash2SpeculatorConfig and routes to AscendDFlash2Speculator."""
     from vllm import ModelRegistry
     from vllm import envs as vllm_envs
@@ -485,7 +488,11 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
 
     speculative.draft_sample_method = "probabilistic"
     speculative.prefill_context_kv_only = False
-    cfg = SimpleNamespace(speculative_config=speculative, watermark_config=object())
+    cfg = SimpleNamespace(
+        speculative_config=speculative,
+        watermark_config=object(),
+        cache_config=SimpleNamespace(use_replayssm=use_replayssm),
+    )
     with pytest.raises(ValueError, match="Watermarking with probabilistic speculative decoding"):
         _validate_speculative_watermarking(cfg)
 

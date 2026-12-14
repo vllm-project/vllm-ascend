@@ -1,5 +1,13 @@
 pr: 23324
 entries:
   - category: feature
-    text: Added opt-in MegaTree speculative decoding for BF16 Qwen3.x hybrid targets with DFlash2 drafts and configurable budgets of 1 to 128 tree nodes per request.
-    hardware: [A2]
+    text: >-
+      Added opt-in MegaTree speculative decoding for BF16 Qwen3.x hybrid
+      targets with DFlash2 drafts and budgets of 1 to 128 tree nodes per
+      request via `tree_spec_config`.
+      On Ascend A3 and A5, MegaTree can use RecoverSSM to reduce
+      recurrent-state writes and per-request cache use.
+      With synchronous scheduling, enable RecoverSSM with `--use-replayssm`
+      or set `tree_spec_config.gdn_ssm_enabled` to `true` in
+      `--additional-config`.
+    hardware: [A3, A5]

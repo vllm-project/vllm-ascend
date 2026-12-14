@@ -111,9 +111,9 @@ def init_speculator(
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
 
     if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":
-        from vllm_ascend.ascend_config import gdn_recoverssm_enabled, get_tree_spec_config
+        from vllm_ascend.ascend_config import gdn_tree_recoverssm_enabled, get_tree_spec_config
 
-        if gdn_recoverssm_enabled(vllm_config):
+        if gdn_tree_recoverssm_enabled(vllm_config):
             from vllm_ascend.worker.v2.spec_decode.tree.gdn_ssm_speculator import (
                 AscendGdnSsmTreeSpeculator,
             )
