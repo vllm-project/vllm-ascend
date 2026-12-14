@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -102,7 +101,8 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
     hidden = torch.ones(1, 4)
     q = torch.ones(1, 1, 4)
     projected = (hidden, hidden) if path == "projected" else None
-    metadata = SimpleNamespace(swa=SimpleNamespace(num_actual_tokens=1), rope=lambda *_: (None, None))
+    swa = SimpleNamespace(num_actual_tokens=1, num_decodes=0, global_metadata=None, positions=None)
+    metadata = SimpleNamespace(swa=swa, rope=lambda *_: (None, None))
     effects = Mock()
     effects.indexer.return_value = None
     parent_qkv = Mock(return_value=(q, hidden, effects.finish if path == "parent_callback" else None))
@@ -120,7 +120,8 @@ def test_flashmla_multistream_finishes_swa_before_compressed_cache(monkeypatch, 
         monkeypatch.setattr(dsa_v41_flashmla, "dsv4_dsa_overlap_stream", Mock())
         monkeypatch.setattr(dsa_v41_flashmla, "npu_stream_switch", lambda _: nullcontext())
         monkeypatch.setattr(impl, "_write_swa_cache_on_main_stream", lambda *_: True)
-        monkeypatch.setattr(impl, "_apply_rotary", lambda *_: None)
+        impl.supports_fused_q_norm = False
+        monkeypatch.setattr(type(impl), "_apply_rotary", staticmethod(lambda *_: None))
         wq_b = SimpleNamespace(quantize=lambda qr: (qr, None), matmul=Mock(return_value=q.flatten(1)))
         attn.dsa_attn = SimpleNamespace(dsa_attn=SimpleNamespace(impl=SimpleNamespace(cv_wq_b=wq_b)))
         attn.wq_b = SimpleNamespace(bias=None)
@@ -506,12 +507,16 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
     positions = torch.tensor([5, 6, 8])
     swa_cache = torch.empty((4, 4, 1, 1))
     long_cache = torch.empty((4, 2, 1, 1))
+    starts = torch.tensor([0, 2, 2, 3])
+    lengths = torch.tensor([7, 3, 9])
     metadata = SimpleNamespace(
         swa=SimpleNamespace(
             num_actual_reqs=3,
             num_reqs=3,
-            query_start_loc_cpu=torch.tensor([0, 2, 2, 3]),
-            seq_lens_cpu=torch.tensor([7, 3, 9]),
+            query_start_loc_cpu=starts,
+            query_start_loc=starts,
+            seq_lens_cpu=lengths,
+            seq_lens=lengths,
             block_table=torch.tensor([[3, 1, 0], [0, 0, 0], [3, 2, 0]]),
         ),
         attention=SimpleNamespace(compress_ratio=2, block_table=torch.tensor([[2, 0], [0, 0], [1, 3]])),
@@ -534,9 +539,45 @@ def test_flashmla_prefill_batches_indices_and_reuses_long_kv(monkeypatch, budget
         launches.append((pos.tolist(), kwargs["kv"].flatten().tolist(), indices[:, :4].tolist()))
         return query, None
 
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.models.deepseek_v41.flashmla_kv.cache", SimpleNamespace(gather=gather)
-    )
+    # CPU stand-ins for the device ops. Keep grouping, workspace ownership and
+    # plan reuse in the real attention implementation.
+    def build_plan(starts, lengths, swa_pages, long_pages, group, window, ratio, swa_rows, long_rows):
+        swa_segments: list[list[int]] = []
+        long_segments: list[list[int]] = []
+        offset = 0
+        for req in group:
+            for segments, table, rows, first, end in (
+                (swa_segments, swa_pages, swa_rows, req.swa_start, req.swa_end),
+                (long_segments, long_pages, long_rows, 0, req.compressed_rows),
+            ):
+                while first < end:
+                    page, left = divmod(first, rows)
+                    count = min(rows - left, end - first)
+                    segments.append([int(table[req.request_id, page]), left, left + count, offset])
+                    first += count
+                    offset += count
+        return SimpleNamespace(
+            group=group, swa_segments=torch.tensor(swa_segments), long_segments=torch.tensor(long_segments)
+        )
+
+    def combine_indices(swa, swa_lens, long, long_lens, starts, plan, first_req, first_row, output):
+        output.fill_(-1)
+        offset = 0
+        for req in plan.group:
+            rows = slice(req.query_start - first_row, req.query_end - first_row)
+            for src, col, first, end in (
+                (swa, 0, req.swa_start, req.swa_end),
+                (long, swa.shape[1], 0, req.compressed_rows),
+            ):
+                indices = src[rows]
+                output[rows, col : col + src.shape[1]] = torch.where(
+                    (indices >= first) & (indices < end), indices - first + offset, -1
+                )
+                offset += end - first
+
+    impl.kv_ops = SimpleNamespace(gather=gather)
+    monkeypatch.setattr(dsa_v41_flashmla, "build_prefill_plan", build_plan)
+    monkeypatch.setattr(dsa_v41_flashmla, "combine_prefill_indices", combine_indices)
     impl._call_fused = fused
     monkeypatch.setattr(dsa_v41_flashmla, "project_wo_from_fp8", lambda _, values, scale: values.flatten(1))
     projector = SimpleNamespace()
