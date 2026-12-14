@@ -1510,7 +1510,7 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch, valid_state_slots=valid_state_slots and not v41_state
             )
         # PCP dummy batches keep null ring pages in both local and global tables.
-        if self.pcp_manager is None and getattr(self.block_tables, "v41_shared_ring_groups", ()):
+        if self.pcp_manager is None and bool(getattr(self.block_tables, "v41_shared_ring_groups", ())):
             # A normal dummy run after a writable warmup uses null pages again.
             self.block_tables.v41_dummy_read_limit = None
             if v41_state:
