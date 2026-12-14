@@ -25,7 +25,8 @@ fake_torch_npu.npu.current_device = MagicMock(return_value=0)  # type: ignore[at
 fake_torch_npu.npu.Stream = MagicMock  # type: ignore[attr-defined]
 fake_torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
 sys.modules.setdefault("torch_npu", fake_torch_npu)
-torch.npu = fake_torch_npu.npu  # type: ignore[attr-defined]
+if not hasattr(torch, "npu"):
+    torch.npu = fake_torch_npu.npu  # type: ignore[attr-defined]
 fake_uvloop = types.ModuleType("uvloop")
 fake_uvloop.__spec__ = importlib.util.spec_from_loader("uvloop", loader=None)
 sys.modules.setdefault("uvloop", fake_uvloop)
@@ -40,6 +41,9 @@ _vllm_kv_xfer = "vllm.distributed.kv_transfer"
 _saved_modules: dict[str, types.ModuleType] = {}
 _to_remove = []
 for k in list(sys.modules):
+    # Keep the real process-wide engine shared with other connectors during collection.
+    if k == f"{_kv_xfer}.utils.mooncake_transfer_engine" and isinstance(sys.modules[k], types.ModuleType):
+        continue
     if k.startswith(_kv_xfer):
         suffix = k[len(_kv_xfer) :]
         if suffix == "" or suffix.startswith(".utils") or suffix.startswith(".kv_p2p"):

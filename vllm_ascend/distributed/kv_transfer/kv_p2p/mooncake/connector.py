@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin
 
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
@@ -70,7 +71,7 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
     return transfer.kv_connector == "MooncakeConnectorV2" and extra_config.get("transfer_backend") == "memfabric"
 
 
-class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
 
     @property
