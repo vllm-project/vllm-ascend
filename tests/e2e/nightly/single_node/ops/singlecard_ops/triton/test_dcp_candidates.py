@@ -239,7 +239,7 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
                     interleave,
                     sort_candidates=True,
                     fuse_sort=True,
-                    max_local_tokens=topk if dtype == torch.bfloat16 else None,
+                    max_local_tokens=topk,
                 )
                 for rank in range(world)
             ],

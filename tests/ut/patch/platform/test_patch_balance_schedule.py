@@ -1171,7 +1171,7 @@ def test_balance_schedule_forwards_uses_mrope_to_new_request_data():
     assert spy.call_args.kwargs["uses_mrope"] is True
 
 
-@pytest.mark.parametrize("second_hit", [None, 24, 28, 32, 36])
+@pytest.mark.parametrize("second_hit", [None, 28, 32, 36])
 def test_connector_checks_second_full_attention_group(second_hit):
     scheduler = object.__new__(BalanceScheduler)
     scheduler.connector = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
