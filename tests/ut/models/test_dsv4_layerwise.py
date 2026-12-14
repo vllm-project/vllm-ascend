@@ -312,10 +312,23 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     budget = required + block_cost  # Block zero is reserved even for a single request.
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
     layer_configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
-    with pytest.raises(ValueError, match="KV cache"):
-        kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
     budgets = [budget + 2 * block_cost, budget]
-    plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    if vllm_version_is("0.34.0"):
+        with pytest.raises(ValueError, match="KV cache"):
+            kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
+        plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    else:
+        from vllm.v1.kv_cache_layout import KVCacheLayout
+
+        from vllm_ascend.patch.platform.patch_engine_core import _plan_kv_cache
+
+        runtime.cache_config.kv_cache_layout = KVCacheLayout.LBNHC
+        with pytest.raises(ValueError, match="KV cache"):
+            _plan_kv_cache(runtime, [layer_configs], [budget - 1], groups)
+        scheduler, plans = _plan_kv_cache(runtime, [layer_configs, layer_configs], budgets, groups)
+        assert scheduler.kv_cache_tensors == []
+        assert scheduler.kv_transfer_config.is_kv_producer
+        assert get_layerwise_reuse_backing_bytes(scheduler) == get_layerwise_reuse_backing_bytes(plans[0])
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors
