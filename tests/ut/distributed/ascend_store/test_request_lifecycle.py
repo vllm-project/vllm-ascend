@@ -191,7 +191,7 @@ def devices_and_store(monkeypatch, single_rank_pool_worker):
     # Unix-domain socket paths have a short platform-dependent size limit.
     with TemporaryDirectory(dir="/tmp") as rpc_dir:
         monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir)
-        yield
+        yield rpc_dir
 
 
 def cache_entries(plan, caches):
@@ -723,7 +723,9 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
             kv_connector_extra_config={"backend": backend},
         ),
     )
-    config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
+    config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True, endpoint=f"ipc://{devices_and_store}/kv_events"
+    )
     block_size = config.cache_config.block_size
     config.cache_config.num_gpu_blocks = 16
     spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
