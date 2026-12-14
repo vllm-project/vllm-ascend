@@ -351,7 +351,9 @@ def cumsum_group_list(
     if src_list_type == dst_list_type:
         return group_list
     if src_list_type == 1 and dst_list_type == 0:
-        return group_list.cumsum(dim=0)
+        from vllm_ascend.ops.triton.moe_cumsum import triton_cumsum_1d
+
+        return triton_cumsum_1d(group_list)
     if src_list_type == 0 and dst_list_type == 1:
         group_diff = torch.diff(group_list)
         new_group = torch.cat([group_list[0].unsqueeze(0), group_diff], dim=0)
