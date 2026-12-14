@@ -247,6 +247,12 @@ def _categorical_sample_kernel(
             block_ids,
             PADDED_NUM_BLOCKS,
         )
+        # The first strict crossing at each level has positive mass (a
+        # zero-mass prefix cannot cross before its predecessor), but FP32
+        # rounding of the residual threshold can erase the final crossing
+        # when uniform ~ 1. Fall back to the last positive-mass candidate rather
+        # than the last valid one, so the sampled id stays in-support and
+        # in-vocabulary even when no prefix strictly crosses.
         min_cand_block = tl.min(candidate_blocks, axis=0)
         fallback_block = tl.max(
             tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
@@ -280,10 +286,7 @@ def _categorical_sample_kernel(
             NUM_FINE_BLOCKS,
         )
         min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
-        fallback_fine = tl.max(
-            tl.where(fine_mass_values > 0.0, fine_block_ids, 0),
-            axis=0,
-        )
+        fallback_fine = tl.max(tl.where(fine_mass_values > 0.0, fine_block_ids, 0), axis=0)
         selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
         prefix_before_fine = tl.sum(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
@@ -312,18 +315,18 @@ def _categorical_sample_kernel(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
-        # Two-level crossing search; see _NUM_SUB_BLOCKS. token_mass is zero
-        # outside active_token_mask, so a flat prefix can never cross the
-        # threshold past the vocab bound or when there is no mass, and the
-        # first strict crossing always lands on a lane with positive mass.
+        # Two-level crossing search; see _NUM_SUB_BLOCKS. FP32 residual
+        # rounding can erase the final strict lane crossing when uniform ~ 1;
+        # the lane-level fallback below then returns the last positive-mass
+        # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
         mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
         sub_mass = tl.sum(mass_2d, axis=1)
         sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
         sub_prefix = tl.cumsum(sub_mass, axis=0)
         candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
-        selected_sub = tl.min(candidate_sub, axis=0)
+        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), _NUM_SUB_BLOCKS - 1)
         prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
-        sub_threshold = token_threshold - prefix_before_sub
+        sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
         sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
         sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
         lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
@@ -331,8 +334,11 @@ def _categorical_sample_kernel(
             tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
             axis=0,
         )
+        # The fallback test stays at lane level, as in the original flat
+        # scan: a sub-block-level test would miss the case where the winning
+        # sub-block has no strict lane crossing.
         selected_offset = tl.where(
-            selected_sub < _NUM_SUB_BLOCKS,
+            selected_lane < _SUB_BLOCK_SIZE,
             selected_sub * _SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
@@ -428,9 +434,7 @@ def _fused_sample_kernel(
 
             if logits_cache_ptr is not None:
                 tl.store(
-                    logits_cache_ptr
-                    + req_state_idx * logits_cache_stride_0
-                    + cache_col * logits_cache_stride_1
+                    logits_cache_ptr + req_state_idx * logits_cache_stride_0 + cache_col * logits_cache_stride_1
                     + offsets,
                     logits,
                     mask=mask & is_valid_req,
@@ -490,12 +494,19 @@ def _fused_sample_kernel(
             block_ids,
             NUM_BLOCKS,
         )
-        selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks_i64 - 1)
+        # Same last-positive-mass fallback as the two-kernel path: FP32 residual
+        # rounding can erase the final strict crossing when uniform ~ 1.
+        min_cand_block = tl.min(candidate_blocks, axis=0)
+        fallback_block = tl.max(
+            tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
+            axis=0,
+        )
+        selected_block = tl.where(min_cand_block < NUM_BLOCKS, min_cand_block, fallback_block)
         prefix_before_block = tl.sum(
             tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
             axis=0,
         )
-        block_threshold = threshold - prefix_before_block
+        block_threshold = tl.maximum(threshold - prefix_before_block, 0.0)
 
         stored_fine_mass = tl.sum(
             tl.where(block_ids[:, None] == selected_block, fine_mass_v, 0.0),
@@ -514,12 +525,14 @@ def _fused_sample_kernel(
             fine_block_ids,
             NUM_FINE_BLOCKS,
         )
-        selected_fine_block = tl.minimum(tl.min(candidate_fine_blocks, axis=0), NUM_FINE_BLOCKS - 1)
+        min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
+        fallback_fine = tl.max(tl.where(fine_mass_values > 0.0, fine_block_ids, 0), axis=0)
+        selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
         prefix_before_fine = tl.sum(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
             axis=0,
         )
-        token_threshold = block_threshold - prefix_before_fine
+        token_threshold = tl.maximum(block_threshold - prefix_before_fine, 0.0)
 
         fine_offsets = tl.arange(0, FINE_BLOCK_SIZE)
         fine_base = selected_block * COARSE_BLOCK_SIZE + selected_fine_block * FINE_BLOCK_SIZE
@@ -542,18 +555,18 @@ def _fused_sample_kernel(
             tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
             axis=0,
         )
-        # Two-level crossing search; see _NUM_SUB_BLOCKS. token_mass is zero
-        # outside active_token_mask, so a flat prefix can never cross the
-        # threshold past the vocab bound or when there is no mass, and the
-        # first strict crossing always lands on a lane with positive mass.
+        # Two-level crossing search; see _NUM_SUB_BLOCKS. FP32 residual
+        # rounding can erase the final strict lane crossing when uniform ~ 1;
+        # the lane-level fallback below then returns the last positive-mass
+        # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
         mass_2d = tl.reshape(token_mass, (_NUM_SUB_BLOCKS, _SUB_BLOCK_SIZE))
         sub_mass = tl.sum(mass_2d, axis=1)
         sub_ids = tl.arange(0, _NUM_SUB_BLOCKS)
         sub_prefix = tl.cumsum(sub_mass, axis=0)
         candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, _NUM_SUB_BLOCKS)
-        selected_sub = tl.min(candidate_sub, axis=0)
+        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), _NUM_SUB_BLOCKS - 1)
         prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
-        sub_threshold = token_threshold - prefix_before_sub
+        sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
         sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
         sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
         lane_ids = tl.arange(0, _SUB_BLOCK_SIZE)
@@ -561,13 +574,16 @@ def _fused_sample_kernel(
             tl.where(sub_lane_prefix > sub_threshold, lane_ids, _SUB_BLOCK_SIZE),
             axis=0,
         )
+        # The fallback test stays at lane level, as in the original flat
+        # scan: a sub-block-level test would miss the case where the winning
+        # sub-block has no strict lane crossing.
         selected_offset = tl.where(
-            selected_sub < _NUM_SUB_BLOCKS,
+            selected_lane < _SUB_BLOCK_SIZE,
             selected_sub * _SUB_BLOCK_SIZE + selected_lane,
             fallback_offset,
         )
-        categorical_token = fine_base + selected_offset
-        categorical_token = tl.where(has_total_mass, categorical_token, 0)
+        categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
+        categorical_token = tl.where(has_total_mass, categorical_token, greedy_token)
         sampled_token = tl.where(is_random, categorical_token, greedy_token)
         tl.store(sampled_ptr + token_idx, sampled_token)
 

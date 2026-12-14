@@ -1082,3 +1082,81 @@ def test_categorical_sample_padded_block_bound_dispatch(monkeypatch, vocab_size,
     assert fused_launches[0] == (1 if expect_fused else 0)
     assert pair_launches[0] == (0 if expect_fused else 2)
     torch.testing.assert_close(sampled, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("path", ["fused", "two-kernel"])
+def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path):
+    """Uniform draws near 1 must never emit out-of-support token ids.
+
+    With logits [-0.112, 0, 0, 0] at ids [0, 896, 897, 898], -inf elsewhere,
+    and u = 1 - 2**-24, FP32 rounding of the residual threshold erases the
+    last strict prefix crossing: the winning 128-lane sub-block has no lane
+    above the residual, which used to emit sub_block*128 + 128 = 1024, one
+    past the vocabulary. The assertion is against the support itself rather
+    than the other kernel path: both paths share the selection code and
+    would emit the same invalid id, so path-to-path comparison cannot catch
+    this case.
+    """
+    vocab_size = 1024
+    num_tokens = 4096
+    num_rounds = 64
+    logits = torch.full(
+        (num_tokens, vocab_size),
+        float("-inf"),
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    logits[:, 0] = -0.112
+    logits[:, 896:899] = 0.0
+    expanded_idx_mapping = torch.arange(
+        num_tokens,
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    temperature = torch.ones(
+        num_tokens,
+        dtype=torch.float32,
+        device=DEVICE,
+    )
+    seed = torch.full(
+        (num_tokens,),
+        14459342,
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    # Fused dispatch needs num_tokens <= vector cores: 4096 virtual cores run
+    # it grid-stride, while 4 forces the two-kernel path for the same rows.
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "_get_vectorcore_num",
+        lambda: 4096 if path == "fused" else 4,
+    )
+    support = {0, 896, 897, 898}
+    for round_idx in range(num_rounds):
+        pos = torch.arange(
+            num_tokens,
+            dtype=torch.int64,
+            device=DEVICE,
+        ) + round_idx * num_tokens
+        sampled = _sample(
+            logits,
+            expanded_idx_mapping,
+            temperature,
+            seed,
+            pos,
+            apply_temperature=False,
+        )
+        sampled_cpu = sampled.cpu()
+        out_of_vocab = ((sampled_cpu < 0) | (sampled_cpu >= vocab_size)).nonzero().flatten()
+        assert out_of_vocab.numel() == 0, (
+            f"out-of-vocabulary ids in {path} round {round_idx}: "
+            f"rows {out_of_vocab[:8].tolist()}, ids {sampled_cpu[out_of_vocab[:8]].tolist()}"
+        )
+        assert set(sampled_cpu.tolist()).issubset(support), (
+            f"out-of-support ids in {path} round {round_idx}: "
+            f"{set(sampled_cpu.tolist()) - support}"
+        )
