@@ -364,7 +364,7 @@ Before starting the service:
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
     - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
-    - `--kv-cache-dtype int8` enables the C8 INT8 KV cache on Atlas 800I A3 / Atlas 800I A2. It stores the full-attention layers' KV cache as INT8 instead of BF16, roughly doubling the KV cache capacity and halving decode attention read bandwidth. This option requires the `Qwen3.8-27B-w8a8c8` weight. Using it with a weight that does not declare the `QK_INT8_DYNAMIC_V_INT8` quant type raises a `ValueError` at startup naming the expected values. For short-sequence scenarios, the plain `Qwen3.8-27B-w8a8` weight without this option is recommended. After startup, verify the C8 path is active by checking the log for `A3 QFA INT8 KV cache attention enabled`.
+    - `--kv-cache-dtype int8` enables the C8 INT8 KV cache on Atlas 800I A3 / Atlas 800I A2. It stores the full-attention layers' KV cache as INT8 instead of BF16, roughly doubling the KV cache capacity and halving decode attention read bandwidth. This option requires the `Qwen3.8-27B-w8a8c8` weight. Using it with a weight that does not declare the `QK_INT8_DYNAMIC_V_INT8` quant type raises a `ValueError` at startup naming the expected values. The benefit grows with context length, prefix reuse, and decode concurrency; for short-sequence workloads the difference is marginal, and the plain `Qwen3.8-27B-w8a8` weight avoids the flashinfer environment setup. After startup, verify the C8 path is active by checking the log for `A3 QFA INT8 KV cache attention enabled`.
     - `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` configure the `flashinfer` operator package used by the INT8 KV cache path for its attention kernels. `FLASHINFER_NPU_JIT_DISABLE=1` selects the pre-compiled AOT kernels (the JIT path currently fails to register the main operator's tiling function); `ASCEND_CUSTOM_OPP_PATH` registers the QFA operator vendor directories. Both must be set **before** the service starts — CANN reads `ASCEND_CUSTOM_OPP_PATH` only once, at the first NPU call in the process. The vendor path contains a build hash that changes with every flashinfer wheel release; see the note below for a script that resolves it automatically. If these variables are missing or stale, the service fails with error 561002 or 107000/161001 — see the [FAQ](#flashinfer-env-faq).
 
     ???+ note "Flashinfer operator vendor path setup"
@@ -388,13 +388,17 @@ Before starting the service:
 
         ```bash
         export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
-        import json;from pathlib import Path
+        import json
         from flashinfer._resources import data_root
         prefixes=('ascendc/attention/quant_flash_attn/native/',
                   'ascendc/attention/quant_flash_attn_metadata/native/')
-        print(':'.join(str(m.parent/json.loads((m.parent/'op-package.json').read_text())['vendor_path'])
-                       for m in sorted((data_root()/'op_packages').glob('*/manifest.json'))
-                       if str(json.loads(m.read_text())['spec'].get('kernel_id','')).startswith(prefixes))")
+        vendors=[]
+        for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
+            kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
+            if kid.startswith(prefixes):
+                pkg=json.loads((m.parent/'op-package.json').read_text())
+                vendors.append(str(m.parent/pkg['vendor_path']))
+        print(':'.join(vendors))")
         ```
 
 === "Atlas 300I Duo"
@@ -983,7 +987,7 @@ The INT8 KV cache path (QFA, quant_mode=12) uses the `flashinfer` operator packa
 
 Two constraints follow:
 
-1. The vendor directories inside the wheel are addressed by a **content-addressed path** (a build hash that changes with every wheel release). The discovery one-liner in the [deployment section](#5-online-service-deployment) finds the correct path dynamically. After upgrading the flashinfer wheel, re-run the discovery — the old path points to a directory that no longer exists.
+1. The vendor directories inside the wheel are addressed by a **content-addressed path** (a build hash that changes with every wheel release). The discovery script in the [deployment section](#5-online-service-deployment) finds the correct path dynamically. After upgrading the flashinfer wheel, re-run the discovery — the old path points to a directory that no longer exists.
 
 2. The JIT compilation path (used when `FLASHINFER_NPU_JIT_DISABLE` is unset) currently fails to register the main operator's tiling function, so the pre-compiled AOT path is required until this is fixed upstream.
 
