@@ -1,0 +1,7 @@
+pr: 24068
+entries:
+  - category: feature
+    text: >-
+      Colocated HiSparse can now reuse prefixes through experimental Mooncake Store
+      staging with the AscendStore connector. Use an isolated DDR pool because a
+      timed-out PUT can corrupt another object if its destination is reused.

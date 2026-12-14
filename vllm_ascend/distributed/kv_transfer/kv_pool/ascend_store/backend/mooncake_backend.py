@@ -646,11 +646,9 @@ class MooncakeBackend(Backend):
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:
-        # Closing the client after the SDK reports a timeout cannot protect a
-        # pool allocation that the master has already made available for reuse.
-        raise ValueError(
-            "HiSparse with Mooncake is disabled because a timed-out PUT can overwrite another pool object "
-            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
+        logger.warning(
+            "HiSparse with Mooncake Store is experimental. A timed-out PUT can overwrite another "
+            "object after its destination is reused (kvcache-ai/Mooncake#4491). Use an isolated pool."
         )
 
     def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
