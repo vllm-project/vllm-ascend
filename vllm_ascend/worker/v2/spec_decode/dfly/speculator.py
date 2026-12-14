@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
 
@@ -135,7 +134,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     def init_cudagraph_manager(self, cudagraph_mode):
         if not cudagraph_mode.has_full_cudagraphs() or self.speculative_config.enforce_eager:
             return
-        if self.dp_size > 1 and not self._supports_dp_graph():
+        if self.dp_size > 1 and not DFlyAclGraphManager.supports_dp(self):
             logger.warning_once(
                 "HYV4 DFly DP ACLGraph requires a local TP1 draft; keeping eager drafting for this layout."
             )
@@ -162,29 +161,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 self.dp_size,
                 graph_batches,
             )
-
-    def _supports_dp_graph(self):
-        for parallel in (self.vllm_config.parallel_config, self.speculative_config.draft_parallel_config):
-            if any(
-                getattr(parallel, field) != 1
-                for field in (
-                    "tensor_parallel_size",
-                    "pipeline_parallel_size",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                )
-            ):
-                return False
-        embedding = self.target.model.embed_tokens
-        head = self.target.lm_head
-        if head.tp_size > 1 and getattr(head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
-            return False
-        if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
-            return False
-        reduce_group = getattr(embedding, "output_reduce_group", None)
-        if reduce_group is not None and reduce_group.world_size > 1:
-            return False
-        return all(getattr(module, "tp_size", 1) == 1 for module in self.model.modules())
 
     def _requires_dp_vocab_sync(self):
         """Inspect the shared target modules, rather than global TP settings."""
@@ -228,76 +204,6 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     def _query_attention_state(self, desc, seq_lens_cpu_upper_bound):
         return self.reuse.metadata, None
 
-    @contextmanager
-    def _proposal_context(
-        self, input_batch, attn_metadata, *, dp_sync_state, dummy_run, is_profile, num_speculative_tokens, **inputs
-    ):
-        result = self.draft_tokens[: input_batch.num_reqs]
-        participation = self._draft_participation(
-            input_batch.num_reqs,
-            self.query_capacity,
-            dp_sync_state,
-            num_speculative_tokens,
-            dummy_run=dummy_run,
-            is_profile=is_profile,
-        )
-        if participation.skip_drafts:
-            yield result.fill_(-1), None
-            return
-        if dummy_run and is_profile:
-            # Target KV is not allocated during memory profiling.
-            self._profile_query_model(participation.num_reqs)
-            yield result.fill_(-1), None
-            return
-
-        previous = self._real_num_reqs, self.cudagraph_manager
-        self._real_num_reqs = participation.local_num_reqs
-        try:
-            if self._requires_dp_vocab_sync():
-                if dp_sync_state is None or dp_sync_state is not self._coordinated_draft_dp_sync:
-                    # The fallback vote agreed on participation and rows, but
-                    # did not negotiate a graph mode.
-                    dp_sync_state = None
-                    self.cudagraph_manager = None
-                query_inputs = input_batch
-                if not participation.local_num_reqs:
-                    query_inputs = self._dummy_propose_inputs()
-                    inputs.update(
-                        num_sampled=query_inputs.num_sampled,
-                        num_rejected=query_inputs.num_rejected,
-                        last_sampled=query_inputs.last_sampled,
-                        last_hidden_states=query_inputs.last_hidden_states,
-                        temperature=query_inputs.temperature,
-                        seeds=query_inputs.seeds,
-                    )
-                input_batch = SimpleNamespace(
-                    num_reqs=participation.num_reqs,
-                    query_start_loc=query_inputs.query_start_loc,
-                    positions=query_inputs.positions,
-                    idx_mapping=query_inputs.idx_mapping,
-                    seq_lens_cpu_upper_bound=self._proposal_seq_lens[: participation.num_reqs],
-                )
-                dummy_run, num_speculative_tokens = False, None
-
-            with self.reuse.use_target_metadata(attn_metadata):
-                yield (
-                    result,
-                    dict(
-                        inputs,
-                        input_batch=input_batch,
-                        attn_metadata=attn_metadata,
-                        dp_sync_state=dp_sync_state,
-                        dummy_run=dummy_run,
-                        skip_attn_for_dummy_run=False,
-                        is_profile=is_profile,
-                        num_speculative_tokens=num_speculative_tokens,
-                    ),
-                )
-            if not participation.local_num_reqs:
-                result.fill_(-1)
-        finally:
-            self._real_num_reqs, self.cudagraph_manager = previous
-
     def _profile_query_model(self, batch):
         if batch == 0:
             return
@@ -307,22 +213,11 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         token_ids = positions[0] if positions.ndim == 2 else positions
         self.model(self.target.embed_input_ids(token_ids), positions)
 
-    @contextmanager
-    def _query_context(self, count, metadata):
-        previous_pad = getattr(self, "_lmhead_pad_size", None)
-        contexts = [(layer.self_attn, layer.self_attn.context) for layer in self.model.layers]
-        self._lmhead_pad_size = count // self.num_query_per_req
-        try:
-            for attention, _ in contexts:
-                attention.context = metadata[attention.layer_name]
-            yield
-        finally:
-            self._lmhead_pad_size = previous_pad
-            for attention, previous in contexts:
-                attention.context = previous
-
     def _run_query_model(self, count, metadata, slots, cg_mode):
-        with self._query_context(count, metadata):
+        with (
+            self._lmhead_pad_size_context(pad_size=count // self.num_query_per_req),
+            self.reuse.use_draft_metadata(self.model.layers, metadata),
+        ):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
@@ -346,24 +241,69 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         is_profile=False,
         num_speculative_tokens=None,
     ):
-        with self._proposal_context(
-            input_batch,
-            attn_metadata,
-            dp_sync_state=dp_sync_state,
+        result = self.draft_tokens[: input_batch.num_reqs]
+        participation = self._draft_participation(
+            input_batch.num_reqs,
+            self.query_capacity,
+            dp_sync_state,
+            num_speculative_tokens,
             dummy_run=dummy_run,
             is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
-            last_hidden_states=last_hidden_states,
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
-            last_sampled=last_sampled,
-            temperature=temperature,
-            seeds=seeds,
-            slot_mappings=slot_mappings,
-            aux_hidden_states=aux_hidden_states,
-            next_prefill_tokens=next_prefill_tokens,
-            mm_inputs=mm_inputs,
-        ) as (result, prepared):
-            if prepared is not None:
-                super().propose(**prepared)
+        )
+        if participation.skip_drafts:
+            return result.fill_(-1)
+        if dummy_run and is_profile:
+            # Target KV is not allocated during memory profiling.
+            self._profile_query_model(participation.num_reqs)
+            return result.fill_(-1)
+
+        if participation.requires_vocab_sync:
+            query_inputs = input_batch
+            if not participation.local_num_reqs:
+                query_inputs = self._dummy_propose_inputs()
+                num_sampled = query_inputs.num_sampled
+                num_rejected = query_inputs.num_rejected
+                last_sampled = query_inputs.last_sampled
+                last_hidden_states = query_inputs.last_hidden_states
+                temperature = query_inputs.temperature
+                seeds = query_inputs.seeds
+            input_batch = SimpleNamespace(
+                num_reqs=participation.num_reqs,
+                query_start_loc=query_inputs.query_start_loc,
+                positions=query_inputs.positions,
+                idx_mapping=query_inputs.idx_mapping,
+                seq_lens_cpu_upper_bound=self._proposal_seq_lens[: participation.num_reqs],
+            )
+            dummy_run, num_speculative_tokens = False, None
+
+        previous = self._real_num_reqs, self.cudagraph_manager
+        self._real_num_reqs = participation.local_num_reqs
+        if participation.use_eager:
+            dp_sync_state = None
+            self.cudagraph_manager = None
+        try:
+            with self.reuse.use_target_metadata(attn_metadata):
+                super().propose(
+                    input_batch,
+                    attn_metadata,
+                    slot_mappings,
+                    last_hidden_states,
+                    aux_hidden_states,
+                    num_sampled,
+                    num_rejected,
+                    last_sampled,
+                    next_prefill_tokens,
+                    temperature,
+                    seeds,
+                    dp_sync_state=dp_sync_state,
+                    dummy_run=dummy_run,
+                    skip_attn_for_dummy_run=False,
+                    mm_inputs=mm_inputs,
+                    is_profile=is_profile,
+                    num_speculative_tokens=num_speculative_tokens,
+                )
+        finally:
+            self._real_num_reqs, self.cudagraph_manager = previous
+        if not participation.local_num_reqs:
+            result.fill_(-1)
         return result

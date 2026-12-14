@@ -8,6 +8,7 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateForwardFn, CudaGraphManager
 
+from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.utils import communicator_switch
 
@@ -16,6 +17,30 @@ if TYPE_CHECKING:
 
 
 class DFlyAclGraphManager(CudaGraphManager):
+    @staticmethod
+    def supports_dp(speculator: "AscendFlashDFlySpeculator") -> bool:
+        for parallel in (speculator.vllm_config.parallel_config, speculator.speculative_config.draft_parallel_config):
+            if any(
+                getattr(parallel, field) != 1
+                for field in (
+                    "tensor_parallel_size",
+                    "pipeline_parallel_size",
+                    "prefill_context_parallel_size",
+                    "decode_context_parallel_size",
+                )
+            ):
+                return False
+        embedding = speculator.target.model.embed_tokens
+        head = speculator.target.lm_head
+        if head.tp_size > 1 and getattr(head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
+            return False
+        if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:
+            return False
+        reduce_group = getattr(embedding, "output_reduce_group", None)
+        if reduce_group is not None and reduce_group.world_size > 1:
+            return False
+        return all(getattr(module, "tp_size", 1) == 1 for module in speculator.model.modules())
+
     def __init__(
         self,
         vllm_config: VllmConfig,

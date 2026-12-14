@@ -400,7 +400,7 @@ def test_uncoordinated_state_cannot_skip_an_idle_draft_rank(monkeypatch):
     monkeypatch.setattr(lmhead_tp_utils, "get_dp_group", lambda: group)
     with torch.device("meta"):
         decision = spec._draft_participation(0, 8, uncoordinated, 0)
-    assert decision == lmhead_tp_utils.DraftParticipation(8, 0, False)
+    assert decision == lmhead_tp_utils.DraftParticipation(8, 0, False, requires_vocab_sync=True, use_eager=True)
     group.cpu_all_reduce_.assert_called_once()
 
 
@@ -412,5 +412,5 @@ def test_coordinated_global_skip_never_enters_draft_collectives(monkeypatch):
     group = MagicMock()
     monkeypatch.setattr(lmhead_tp_utils, "get_dp_group", group)
     decision = spec._draft_participation(4, 8, sync, 0)
-    assert decision == lmhead_tp_utils.DraftParticipation(8, 0, True)
+    assert decision == lmhead_tp_utils.DraftParticipation(8, 0, True, requires_vocab_sync=True, use_eager=False)
     group.assert_not_called()

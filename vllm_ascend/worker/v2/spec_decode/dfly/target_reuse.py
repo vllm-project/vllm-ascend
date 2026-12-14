@@ -52,6 +52,17 @@ class AscendDFlyTargetReuse:
         finally:
             self.target_metadata = previous
 
+    @contextmanager
+    def use_draft_metadata(self, layers, metadata):
+        contexts = [(layer.self_attn, layer.self_attn.context) for layer in layers]
+        try:
+            for attention, _ in contexts:
+                attention.context = metadata[attention.layer_name]
+            yield
+        finally:
+            for attention, previous in contexts:
+                attention.context = previous
+
     def prepare_query(self, num_reqs, positions):
         self.num_reqs = num_reqs
         self.positions = positions

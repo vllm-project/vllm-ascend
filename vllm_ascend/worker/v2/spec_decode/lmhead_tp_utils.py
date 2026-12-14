@@ -18,6 +18,8 @@ class DraftParticipation(NamedTuple):
     num_reqs: int
     local_num_reqs: int
     skip_drafts: bool
+    requires_vocab_sync: bool
+    use_eager: bool
 
 
 def get_dp_draft_participant(speculator) -> "LmheadTPDraftSamplingMixin | None":
@@ -62,10 +64,12 @@ class LmheadTPDraftSamplingMixin:
         Memory profiling has no real requests and uses a fixed shared capacity.
         """
         real = 0 if dummy_run or num_speculative_tokens == 0 else local_num_reqs
-        if not self._requires_dp_vocab_sync():
+        requires_vocab_sync = self._requires_dp_vocab_sync()
+        coordinated = dp_sync is not None and dp_sync is getattr(self, "_coordinated_draft_dp_sync", None)
+        if not requires_vocab_sync:
             skip = local_num_reqs == 0 or num_speculative_tokens == 0 or (dummy_run and not is_profile)
             batch = min(local_num_reqs, capacity) if is_profile else local_num_reqs
-        elif dp_sync is not None and dp_sync is getattr(self, "_coordinated_draft_dp_sync", None):
+        elif coordinated:
             batch, skip = dp_sync.num_reqs, dp_sync.skip_drafts
         elif is_profile:
             batch, skip = capacity, False
@@ -78,17 +82,23 @@ class LmheadTPDraftSamplingMixin:
             batch, skip = int(votes[0].max()), bool(torch.all(votes[1] == 1))
         if batch > capacity and not skip:
             raise ValueError("Draft query block exceeds max_num_batched_tokens")
-        return DraftParticipation(batch, real, skip)
+        # A fallback vote agrees on rows and participation only. Replay also
+        # needs a graph mode from the runner's DP coordination.
+        return DraftParticipation(batch, real, skip, requires_vocab_sync, requires_vocab_sync and not coordinated)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         return lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps + 1)
 
     @contextmanager
-    def _lmhead_pad_size_context(self, dp_sync=None, capture_num_reqs: int | None = None):
+    def _lmhead_pad_size_context(
+        self, dp_sync=None, capture_num_reqs: int | None = None, *, pad_size: int | None = None
+    ):
         # TODO: Integrate this padding logic into the main execution flow.
         # The context manager currently minimizes changes to that flow.
         previous = getattr(self, "_lmhead_pad_size", None)
-        if previous is None and lmhead_tp_enable() and self.method == "mtp":
+        if pad_size is not None:
+            self._lmhead_pad_size = pad_size
+        elif previous is None and lmhead_tp_enable() and self.method == "mtp":
             pad_size = self._lmhead_tp_max_num_logits()
             if self.vllm_config.parallel_config.decode_context_parallel_size == 1:
                 # Each draft step samples one hidden-state row per request,
