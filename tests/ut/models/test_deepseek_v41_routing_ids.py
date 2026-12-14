@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -330,26 +331,35 @@ def test_mc2_caches_prepared_input_ids_within_forward_context(monkeypatch):
             prepare_finalize=SimpleNamespace(replace_allreduce=False, num_tokens=4),
         ),
     )
-    fwd_ctx = SimpleNamespace(additional_kwargs={})
     ubatch = 0
     monkeypatch.setattr(router_module, "_EXTRA_CTX", context)
-    monkeypatch.setattr(router_module, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(router_module, "get_forward_context", lambda: fwd_ctx)
     monkeypatch.setattr(router_module, "dbo_current_ubatch_id", lambda: ubatch)
 
     input_ids = torch.tensor([10, 20, 30, 40], dtype=torch.int64)
-    out1 = first._prepare_routing_input_ids(input_ids, 2)
-    out2 = second._prepare_routing_input_ids(input_ids, 2)
-    assert out2 is out1
-    assert split.call_count == 1
 
-    # Different microbatch must miss the cache.
-    ubatch = 1
-    out3 = first._prepare_routing_input_ids(input_ids, 2)
-    assert out3 is not out1
-    assert split.call_count == 2
+    def check_reuse(expected, split_count):
+        out1 = first._prepare_routing_input_ids(input_ids, 2)
+        out2 = second._prepare_routing_input_ids(input_ids, 2)
+        torch.testing.assert_close(out1, expected)
+        torch.testing.assert_close(out2, expected)
+        assert out2 is out1
+        assert split.call_count == split_count
+        return out1
 
-    # Profile run bypasses cache.
-    context.in_profile_run = True
-    first._prepare_routing_input_ids(input_ids, 2)
-    assert split.call_count == 3
+    with override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})):
+        check_reuse(torch.tensor([10, 20]), 1)
+
+    # Reuse the runner's input buffer with new IDs but identical cache key fields.
+    input_ids.copy_(torch.tensor([50, 60, 70, 80]))
+    with override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})):
+        prepared = check_reuse(torch.tensor([50, 60]), 2)
+
+        # Different microbatch must miss the cache.
+        ubatch = 1
+        assert first._prepare_routing_input_ids(input_ids, 2) is not prepared
+        assert split.call_count == 3
+
+        # Profile run bypasses cache.
+        context.in_profile_run = True
+        first._prepare_routing_input_ids(input_ids, 2)
+        assert split.call_count == 4
