@@ -214,6 +214,50 @@ def prepare_kv_cache_copy_pages(
     return views
 
 
+def _batch_page_views(views, copies):
+    """Submit one asynchronous descriptor buffer for independent view spans."""
+    if not views or not copies or views[0].device.type != "npu":
+        return False
+    if not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY):
+        return False
+    # Disjoint logical page IDs were checked by the planner. Verify aliasing
+    # against the bytes touched here; allocation ranges can overlap for KV planes.
+    src, dst, sizes = [], [], []
+    for view in views:
+        width = view.element_size()
+        layout = _kv_page_byte_segments(tuple(view.shape[1:]), view.stride()[1:], view.stride(0), width)
+        if layout is None or view.device != views[0].device:
+            return False
+        offsets, size = layout
+        if len(src) + len(offsets) * len(copies) > 65535:
+            return False
+        ptr = view.data_ptr()
+        stride = view.stride(0) * width
+        for c in copies:
+            start = ptr + c.src_block_id * stride
+            end = ptr + c.dst_block_id * stride
+            for offset in offsets:
+                src.append(start + offset)
+                dst.append(end + offset)
+                sizes.append(size)
+    # Reads may overlap each other. Reject any other overlap, preserving
+    # the ordering of the original per-view path for aliased layouts.
+    ranges = [(x, x + n, False) for x, n in zip(src, sizes)]
+    ranges.extend((x, x + n, True) for x, n in zip(dst, sizes))
+    read_end = write_end = 0
+    for start, end, write in sorted(ranges):
+        if start < write_end or (write and start < read_end):
+            return False
+        if write:
+            write_end = end
+        else:
+            read_end = max(read_end, end)
+    desc = torch.tensor([src, dst, sizes], dtype=torch.int64, pin_memory=True, device="cpu")
+    x, y, lengths = desc.to(views[0].device, non_blocking=True).unbind(0)
+    batch_memcpy_kernel[(len(src),)](x, y, lengths, BLOCK_SIZE=8192)
+    return True
+
+
 @contextmanager
 def defer_grouped_kv_cache_copies(
     scheduler_output: SchedulerOutput,
@@ -243,6 +287,8 @@ def defer_grouped_kv_cache_copies(
     finally:
         scheduler_output.kv_cache_block_copies = copies
     for pages, group_copies in plan:
+        if _batch_page_views(pages, group_copies):
+            continue
         for view in pages:
             _copy_disjoint_kv_pages(view, group_copies)
 
