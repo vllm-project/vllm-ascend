@@ -10,6 +10,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 
+from tests.ut.kv_cache_config_utils import worker_kv_cache_configs
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -311,9 +312,9 @@ def test_core_converges_worker_budgets_using_the_reused_physical_cost(monkeypatc
     assert budget < required // block_cost * builder._get_native_pool_bytes_per_block(runtime, groups)
     layer_configs = specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
     with pytest.raises(ValueError, match="KV cache"):
-        kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
+        worker_kv_cache_configs(runtime, [layer_configs], [budget - 1], groups)
     budgets = [budget + 2 * block_cost, budget]
-    plans = kv_cache_planning.get_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
+    plans = worker_kv_cache_configs(runtime, [layer_configs, layer_configs], budgets, groups)
     expected = min(budgets) // builder._get_pool_bytes_per_block(runtime, groups)
     assert [plan.num_blocks for plan in plans] == [expected, expected]
     assert plans[0].kv_cache_tensors == plans[1].kv_cache_tensors

@@ -116,6 +116,18 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
 
+# ** File: platform/patch_kv_cache_planning.py **
+# Wraps `vllm.v1.core.kv_cache_planning.plan_kv_cache`.
+# `AscendKVCacheConfigBuilder` attaches `kv_transfer_config` and DSpark group ids
+# to the configs it materializes, and the scheduler's coordinator and connectors
+# read them from the scheduler's config. vLLM #71176 builds that config in
+# planning instead of copying worker 0's, so the wrapper copies the attributes
+# of the first worker's config onto it.
+# Upstream plan: propose builder-defined metadata on `KVCacheConfig` and remove
+# this patch once the supported vLLM versions provide it.
+
+import vllm_ascend.patch.platform.patch_kv_cache_planning  # noqa: F401,E402
+
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

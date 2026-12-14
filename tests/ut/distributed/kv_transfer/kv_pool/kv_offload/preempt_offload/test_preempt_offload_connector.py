@@ -16,6 +16,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.core.test_dyntra_lb_scheduler import make_dyntra_test_config
 from vllm_ascend.core.kv_cache_compat import (
+    KV_CACHE_PLANNED_ACROSS_STAGES,
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -236,6 +237,10 @@ def test_preempt_offload_connector_scheduler_aligns_sliding_window_blocks():
     assert scheduler._align_group_block_ids(0, [7, 8], 0) == []
 
 
+@pytest.mark.skipif(
+    KV_CACHE_PLANNED_ACROSS_STAGES,
+    reason="Since vLLM #71176 the CPU config derives from the stage geometry (test_preempt_offload_sizing.py).",
+)
 def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -280,6 +285,10 @@ def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     }
 
 
+@pytest.mark.skipif(
+    KV_CACHE_PLANNED_ACROSS_STAGES,
+    reason="Since vLLM #71176 the CPU config derives from the stage geometry (test_preempt_offload_sizing.py).",
+)
 def test_preempt_offload_connector_cpu_config_preserves_layer_stride():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -323,6 +332,10 @@ def test_preempt_offload_connector_cpu_config_preserves_layer_stride():
     }
 
 
+@pytest.mark.skipif(
+    KV_CACHE_PLANNED_ACROSS_STAGES,
+    reason="Since vLLM #71176 the CPU config derives from the stage geometry (test_preempt_offload_sizing.py).",
+)
 def test_preempt_offload_connector_cpu_config_uses_host_memory_ratio():
     gpu_tensor = SimpleNamespace(
         size=1024,

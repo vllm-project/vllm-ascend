@@ -10,7 +10,7 @@ from vllm_ascend.utils import vllm_version_is
 
 
 def test_packed_groups_leave_eagle_annotation_to_upstream():
-    """Ascend grouping never tags draft groups; get_kv_cache_configs does."""
+    """Ascend grouping never tags draft groups; KV cache planning does."""
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3")),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),

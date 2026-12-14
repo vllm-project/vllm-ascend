@@ -255,8 +255,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
 def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
     draft_first, non_causal, empty_pp_layers
 ):
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
+    from tests.ut.kv_cache_config_utils import scheduler_kv_cache_config
     from vllm_ascend.utils import vllm_version_is
 
     target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -276,7 +275,7 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     else:
         result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
-    scheduler_config = generate_scheduler_kv_cache_config([result])
+    scheduler_config = scheduler_kv_cache_config(result)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
     if vllm_version_is("0.34.0"):
