@@ -1415,7 +1415,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     def resolve(_, entries, __):
         # Core can rebuild the recurrent spec when fitting checkpoint blocks.
         resized = replace(state, block_size=64)
-        return {**entries, "state": resized if vllm_version_is("0.34.0") else replace(entries["state"], spec=resized)}
+        return {**entries, "state": replace(entries["state"], spec=resized)}
 
     align = MagicMock(wraps=ascend_binding.align_hisparse_indexer_specs)
     monkeypatch.setattr(ascend_binding, "align_hisparse_indexer_specs", align)
@@ -1437,8 +1437,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
         return
 
     specs, configs = attn_utils._collect_cache_layouts(config)
-    if not vllm_version_is("0.34.0"):
-        assert {name: lc.spec for name, lc in configs.items()} == specs
+    assert {name: lc.spec for name, lc in configs.items()} == specs
     assert specs["indexer"].block_size == block_size
     if hisparse_enabled:
         resolved.assert_called_once()

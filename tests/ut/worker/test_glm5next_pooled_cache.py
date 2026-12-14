@@ -25,7 +25,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_groups,
 )
 from vllm_ascend.models.glm5next.cache_views import view_kpool_tail_cache
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.utils import get_kv_cache_tensor_layers
 from vllm_ascend.worker.v2 import attn_utils
 
 MAIN = "model.layers.1.attn"
@@ -330,7 +330,6 @@ def test_speculative_tail_view_preserves_all_nine_physical_rows():
     assert not torch.count_nonzero(view[2])
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, SparseCacheRole
@@ -421,7 +420,6 @@ def test_padded_page_layout_rejected_for_packed_hybrid_pool():
     assert not requires_padded_page_layout(specs)
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.config.attention import HiSparseConfig
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
@@ -480,7 +478,6 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     assert draft_group.kv_cache_specs["draft"] == draft
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 @pytest.mark.parametrize(
     "indexer_dtype,scale_dtype,mla_head_size,draft_group_sizes,expected_stride",
     [
@@ -633,7 +630,6 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         assert off_groups[0].manager_cls is FullAttentionManager
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="uses main2main HiSparse cache groups")
 @pytest.mark.parametrize(
     "target_head_sizes,baseline_is_split,split_stride_kib",
     [

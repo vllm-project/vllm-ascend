@@ -191,26 +191,18 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     indexer = get_group_layer_layouts(pooled_indexer)["indexer"]
     assert indexer.block_size == 128
     assert (indexer.block_table_block_size or indexer.block_size) == 128
-    if vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        HiSparseHotManager,
+        HiSparseResidentManager,
+        HiSparseSourceManager,
+    )
 
-        assert host.role is KVCacheGroupRole.HISPARSE_SOURCE
-        assert isinstance(resident.kv_cache_spec, HiSparseResidentSpec)
-        assert isinstance(hot.kv_cache_spec, HiSparseHotSpec)
-        assert all(group.kv_cache_spec == state for group in states)
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import (
-            HiSparseDeviceManager,
-            HiSparseHostManager,
-            HiSparseHotManager,
-        )
-
-        assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
-            HiSparseHostManager,
-            HiSparseDeviceManager,
-            HiSparseHotManager,
-        )
-        assert all(group.kv_cache_specs == {group.layer_names[0]: state} for group in states)
+    assert (host.manager_cls, resident.manager_cls, hot.manager_cls) == (
+        HiSparseSourceManager,
+        HiSparseResidentManager,
+        HiSparseHotManager,
+    )
+    assert all(group.kv_cache_specs == {group.layer_names[0]: state} for group in states)
     hot_page = get_group_layout(hot)
     assert hot_page.get_block_stride_alignment() == hot_page.page_size_bytes == 128 * 656
     assert [group.layer_names for group in states] == [["state.0"], ["state.1"]]
@@ -234,7 +226,6 @@ def test_hybrid_hisparse_keeps_different_physical_page_sizes_separate():
     ]
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Core stores manager policy per layer on main")
 def test_hybrid_hisparse_preserves_recurrent_manager_policy():
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state.0": state, "state.1": state})
@@ -271,12 +262,8 @@ def test_hybrid_hisparse_reserves_verify_rows_with_ngram(method):
     host, indexer, resident, hot, *states = groups
     base_host, base_indexer, base_resident, base_hot, *base_states = target_groups
     assert (host, indexer, resident, states) == (base_host, base_indexer, base_resident, base_states)
-    if vllm_version_is("0.34.0"):
-        assert base_hot.kv_cache_spec.blocks_per_request == 32
-        assert hot == replace(base_hot, kv_cache_spec=replace(base_hot.kv_cache_spec, blocks_per_request=48))
-    else:
-        assert base_hot.manager_config.params.blocks_per_request == 32
-        assert hot == replace(base_hot, manager_config=base_hot.manager_config.replace_params(blocks_per_request=48))
+    assert base_hot.manager_config.params.blocks_per_request == 32
+    assert hot == replace(base_hot, manager_config=base_hot.manager_config.replace_params(blocks_per_request=48))
 
 
 @pytest.mark.parametrize("method", [None, "ngram", "ngram_gpu"])
@@ -429,20 +416,6 @@ def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type
     specs = sparse_attention_specs()
     expected = DefaultKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
     assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs)) == expected
-
-
-@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="v0.34 tries model-specific grouping before Core")
-def test_release_hisparse_keeps_step5_summary_with_parent(monkeypatch):
-    runtime = make_hisparse_runtime()
-    spec = generic_specs()["layer.a"]
-    summary = "layer.a.sparse_summary_cache"
-    upstream = Mock(return_value=[KVCacheGroupSpec(["layer.a"], spec)])
-    monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", upstream)
-
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, {"layer.a": spec, summary: spec})
-
-    upstream.assert_called_once_with(runtime, {"layer.a": spec})
-    assert [group.layer_names for group in groups] == [["layer.a", summary]]
 
 
 @pytest.mark.parametrize(

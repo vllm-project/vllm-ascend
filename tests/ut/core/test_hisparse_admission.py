@@ -160,9 +160,8 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
-    if not vllm_version_is("0.34.0"):
-        assert resident.manager_cls is HiSparseDeviceManager
-        assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
+    assert resident.manager_cls is HiSparseResidentManager
+    assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 
 
 @pytest.mark.parametrize(("window", "sizing_pages", "hot_units"), [(0, 1, 1), (2, 3, 2), (8, 8, 1), (12, 8, 1)])

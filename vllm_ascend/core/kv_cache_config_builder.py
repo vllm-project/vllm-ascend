@@ -49,6 +49,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
+from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
@@ -100,9 +102,6 @@ from vllm_ascend.models.step5.cache_config import (
 from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
-
-from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
-from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 
 @dataclass
 class _DSparkKVCacheGroup(KVCacheGroup):
