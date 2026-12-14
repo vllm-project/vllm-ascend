@@ -1,0 +1,6 @@
+pr: 25941
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where DeepSeek V4 inference with eager MTP could fail
+      with NPU error 507015 during batched decoding after wake-up.
