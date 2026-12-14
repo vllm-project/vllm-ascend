@@ -1,0 +1,6 @@
+pr: 25922
+entries:
+  - category: performance
+    text: HiSparse Decode now takes the cooperative multi-core path of the page resolver operator when top-k is a multiple of 8, for example the 2176 that GLM-5.3-Flash uses on Atlas A3. Before, only top-k values that were multiples of 512 took this path, so GLM-5.3-Flash ran the operator on a single core in every decode step. A new environment variable VLLM_ASCEND_HISPARSE_RESOLVER_LEGACY (default off) sends every shape down the previous single-core path when it is set to "1" before the engine starts.
+    model: glm-5.3-flash
+    hardware: [A3]
