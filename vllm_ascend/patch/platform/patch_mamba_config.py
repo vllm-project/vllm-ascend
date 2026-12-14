@@ -2,13 +2,18 @@
 
 import math
 
-import torch
 import vllm.model_executor.models.config
 from vllm.logger import logger
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
+
+from vllm_ascend.utils import vllm_version_is
+
+_native_hybrid_verify_and_update_config = (
+    vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config
+)
 
 
 def _get_sparse_index_kpool(model_config) -> int | None:
@@ -40,13 +45,14 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
     return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
 
 
-def _using_sparse_sfa_fp4(vllm_config, model_config) -> bool:
-    """Mirror AscendConfig.enable_sparse_sfa_fp4 gating at config time."""
-    if vllm_config.cache_config.cache_dtype != "fp4":
+def _packed_fp4_has_no_patch_geometry(vllm_config) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None or not getattr(model_config, "use_mla", False):
         return False
-    from vllm_ascend.utils import model_uses_kpool_indexer
-
-    return model_uses_kpool_indexer(model_config)
+    if _get_sparse_index_kpool(model_config) is None:
+        return False
+    cache_config = getattr(vllm_config, "cache_config", None)
+    return getattr(cache_config, "cache_dtype", None) == "fp4"
 
 
 def _using_kv_store(vllm_config) -> bool:
@@ -81,6 +87,13 @@ def verify_and_update_config(cls, vllm_config) -> None:
     )
     logger.debug("Using kv store: %s", using_kv_store_with_hybrid)
     explicit_mamba_block_size = vllm_config.cache_config.mamba_block_size
+
+    # Upstream #70960 sizes a backend's page through AttentionBackend.customize_spec,
+    # so the packed FP4 row is published there; nothing is derived in this patch.
+    if _packed_fp4_has_no_patch_geometry(vllm_config):
+        _native_hybrid_verify_and_update_config(vllm_config)
+        return
+
     MambaModelConfig.verify_and_update_config(vllm_config)
 
     cache_config = vllm_config.cache_config
@@ -90,8 +103,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
         parallel_config = vllm_config.parallel_config
         if cache_config.cache_dtype == "auto":
             kv_cache_dtype = model_config.dtype
-        elif cache_config.cache_dtype == "fp4":
-            kv_cache_dtype = torch.uint8
         else:
             kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
 
@@ -116,14 +127,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
         else:
             attn_head_size = model_config.get_head_size()
             attn_token_page_size = 2 * attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
-
-        sfa_fp4_packed = model_config.use_mla and _using_sparse_sfa_fp4(vllm_config, model_config)
-        if sfa_fp4_packed:
-            from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim
-
-            attn_token_page_size = get_sfa_fp4_packed_head_dim(
-                model_config.hf_text_config.kv_lora_rank,
-            )
 
         sfa_c8_packed = model_config.use_mla and _using_sparse_sfa_c8(vllm_config, model_config)
         if sfa_c8_packed:
@@ -155,11 +158,6 @@ def verify_and_update_config(cls, vllm_config) -> None:
             # coarsen scheduling granularity without adding coverage.
             c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
             attn_block_size = min(attn_block_size, c8_block_size)
-        if sfa_fp4_packed:
-            # Cover the mamba page with the smallest packed-FP4 block; larger
-            # requests would only coarsen scheduler granularity.
-            fp4_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
-            attn_block_size = min(attn_block_size, fp4_block_size)
         if cache_config.block_size != attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(

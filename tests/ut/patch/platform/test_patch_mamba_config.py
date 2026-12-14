@@ -28,6 +28,7 @@ from vllm.platforms.interface import Platform
 
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import get_sfa_fp4_packed_head_dim, get_sfa_qsfa_packed_head_dim
+from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
 from vllm_ascend.patch.platform.patch_mamba_config import (
     _get_sparse_index_kpool,
@@ -226,13 +227,7 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
 
 @pytest.mark.parametrize("prefix_caching", [False, True])
 def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
-    """A packed FP4 latent row must keep the runner's block size.
-
-    The phase-1 backend pass resets the block size to 128, and the generic
-    hybrid alignment then sizes one token from the logical 512-wide bf16
-    latent. That derives a block no packed 320-byte row can fill, so the FP4
-    dtype has to reuse the packed geometry the config phase settled.
-    """
+    """A packed FP4 latent row must keep the runner's block size."""
     config = _config(prefix_caching=prefix_caching, mamba_cache_mode="align" if prefix_caching else "none")
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     config.cache_config.cache_dtype = "fp4"
@@ -247,7 +242,7 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
         dtype=torch.bfloat16,
         max_model_len=133120,
         hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=4, kv_lora_rank=512, qk_rope_head_dim=0),
-        hf_config=SimpleNamespace(),
+        hf_config=SimpleNamespace(model_type="glm5_next"),
         get_num_kv_heads=lambda _parallel_config: 1,
         get_head_size=lambda: 512,
     )
@@ -263,7 +258,9 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     backend = SimpleNamespace(
         get_preferred_block_size=lambda _default: 128,
         get_supported_kernel_block_sizes=lambda: [128],
+        customize_spec=AscendSFABackend.customize_spec,
     )
+    config.compilation_config = SimpleNamespace(static_forward_context={})
 
     native_verify = None if vllm_version_is("0.34.0") else MambaModelConfig.verify_and_update_config
     with (
@@ -272,19 +269,17 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
         patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
-        runner_block_size = config.cache_config.block_size
-        # The packed row covers the mamba page exactly: 14336 * 320 == 4587520.
-        assert runner_block_size == 14336
+        assert config.cache_config.block_size == 128
+        assert config.cache_config.mamba_page_size_padded is None
 
-        # The backend pass resets the preferred block to 128. Sizing one token
-        # from the logical bf16 latent would derive 8960 instead, so the packed
-        # geometry has to survive both rounds unchanged.
+        # The packed row covers the mamba page exactly: 14336 * 320 == 4587520.
+        runner_block_size = 14336
         for _ in range(2):
             config.cache_config.block_size = backend.get_preferred_block_size(128)
             NPUPlatform._align_hybrid_block_size(config, backend)
             assert config.cache_config.block_size == runner_block_size
-            assert config.cache_config.mamba_page_size_padded == runner_block_size * fp4_row_bytes
-            assert config.cache_config.mamba_page_size_padded >= mamba_raw_page_size
+            assert runner_block_size * fp4_row_bytes == mamba_raw_page_size
+            assert config.cache_config.mamba_page_size_padded is None
             assert config.cache_config.block_size // 4 % 16 == 0
             expected_mamba_block_size = runner_block_size if prefix_caching else config.model_config.max_model_len
             assert config.cache_config.mamba_block_size == expected_mamba_block_size
