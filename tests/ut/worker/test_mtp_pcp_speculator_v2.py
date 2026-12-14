@@ -635,6 +635,9 @@ def test_eagle_inherited_loader_keeps_upstream_construction_tag(eplb_worker_conf
     assert marker not in vars(draft_parallel.eplb_config)
     assert target_eplb.num_redundant_experts == 8
     assert vars(target_eplb)[marker] is True
+    # load_draft_model() below rebuilds the draft config from this target config;
+    # give it back one that stays valid once the draft turns EPLB off.
+    target_eplb.num_redundant_experts = 0
 
     original_tag = backends.model_tag
     seen = []
