@@ -276,55 +276,54 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
         if (candidateHash < kResolverArch22CoopMinHashSize || candidateHash > kResolverArch22MaxHashSize) {
             return false;
         }
-        if (coopWinCap(candidateHash) == 0ULL) {
+        if (coopWinCap(candidateHash) == 0ULL ||
+            resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), candidateHash) > ubBudget) {
             return false;
         }
         const uint64_t coopExW = resolver_arch22_coop_extra_words(
             static_cast<uint64_t>(hot), static_cast<uint64_t>(*unionRows), candidateHash, ubBudget);
         const uint64_t minCoopExW = resolver_arch22_coop_min_extra_words(
-            static_cast<uint64_t>(*unionRows), candidateHash);
+            static_cast<uint64_t>(hot), static_cast<uint64_t>(*unionRows));
         return coopExW >= minCoopExW;
     };
-    // Negotiate hashSize for cooperative mode when legacy sizing either grew too large
-    // (squeezing cooperative extraWords, e.g. maxUnionRows >= 16384) or stayed below
-    // kResolverArch22CoopMinHashSize. TranslateTiles512Vec dynamically windows page tables
-    // wider than coopWinCap(hashSize), so 2M/3M+ contexts remain on TilingKey=1.
-    bool coopEligible = coopBaseEligible && coopHashEligible(hashSize);
-    if (coopBaseEligible && !coopEligible) {
-        const uint64_t lo = std::max<uint64_t>(
-            static_cast<uint64_t>(*unionRows) + 1ULL, kResolverArch22CoopMinHashSize);
-        if (lo > hashSize) {
-            uint64_t pow2Lo = 1ULL;
-            while (pow2Lo < lo && pow2Lo < kResolverArch22MaxHashSize) pow2Lo <<= 1;
-            uint64_t candidate = 0;
-            if (pow2Lo >= lo && coopHashEligible(pow2Lo) &&
-                resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), pow2Lo) <= ubBudget) {
-                candidate = pow2Lo;
-            } else if (coopHashEligible(lo) &&
-                       resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), lo) <= ubBudget) {
-                candidate = lo;
-            }
-            if (candidate != 0) {
-                hashSize = candidate;
-                tiling.set_hashSize(hashSize);
-                coopEligible = true;
-            }
+    // Use one load target for both decisions. When considering growth,
+    // round the union up to a full wide hash-build tile so that a partial
+    // tile cannot consume the remaining headroom. When shrinking to fit UB,
+    // use the exact bound to avoid unnecessarily losing the vector path.
+    constexpr uint64_t kTargetLoadPercent = 92;
+    const uint64_t maxKeys = static_cast<uint64_t>(*unionRows);
+    bool coopEligible = false;
+    if (coopBaseEligible) {
+        const uint64_t preferred = std::max(hashSize, kResolverArch22CoopMinHashSize);
+        constexpr uint64_t chunk = kResolverArch22HashBuildWideChunk;
+        const uint64_t roundedKeys = ((maxKeys + chunk - 1) / chunk) * chunk;
+        if (roundedKeys * 100 <= preferred * kTargetLoadPercent && coopHashEligible(preferred)) {
+            hashSize = preferred;
+            coopEligible = true;
         } else {
-            uint64_t loSearch = lo;
-            uint64_t hi = std::min<uint64_t>(hashSize, kResolverArch22MaxHashSize);
-            if (loSearch <= hi && coopHashEligible(loSearch)) {
-                while (loSearch < hi) {
-                    const uint64_t mid = (loSearch + hi + 1ULL) / 2ULL;
+            // Search the full feasible interval, including sizes above the
+            // initial power of two, to use the headroom available on this SoC.
+            uint64_t lo = std::max(maxKeys + 1, kResolverArch22CoopMinHashSize);
+            uint64_t hi = kResolverArch22MaxHashSize;
+            if (coopHashEligible(lo)) {
+                while (lo < hi) {
+                    const uint64_t mid = (lo + hi + 1) / 2;
                     if (coopHashEligible(mid)) {
-                        loSearch = mid;
+                        lo = mid;
                     } else {
-                        hi = mid - 1ULL;
+                        hi = mid - 1;
                     }
                 }
-                hashSize = loSearch;
-                tiling.set_hashSize(hashSize);
-                coopEligible = true;
+                // Only reject a smaller table for exceeding the load target.
+                // Falling back at equal capacity cannot reduce probing.
+                if (lo >= hashSize || maxKeys * 100 <= lo * kTargetLoadPercent) {
+                    hashSize = lo;
+                    coopEligible = true;
+                }
             }
+        }
+        if (coopEligible) {
+            tiling.set_hashSize(hashSize);
         }
     }
     // Prefer a single-window page table when a power-of-2 hashSize fits both UB budgets
@@ -337,8 +336,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
         }
         if (singleWinHash > hashSize &&
             static_cast<uint64_t>(p1ColsAligned) <= coopWinCap(singleWinHash) &&
-            coopHashEligible(singleWinHash) &&
-            resolver_arch22_scratch_bytes(static_cast<uint64_t>(hot), singleWinHash) <= ubBudget) {
+            coopHashEligible(singleWinHash)) {
             hashSize = singleWinHash;
             tiling.set_hashSize(hashSize);
         }

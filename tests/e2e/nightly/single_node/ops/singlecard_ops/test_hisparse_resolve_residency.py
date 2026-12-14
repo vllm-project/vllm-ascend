@@ -547,21 +547,24 @@ def test_hisparse_resolve_residency_arch22_matches_reference(compact, resident_n
 @requires_npu_graph
 @_arch22_only
 @pytest.mark.parametrize(
-    "query_rows,hot_size,cross_stream,compact",
+    "topk,query_rows,hot_size,cross_stream,compact",
     [
-        (4, 8192, False, True),
-        (4, 16384, True, True),
-        (4, 10240, False, False),
-        (6, 12288, False, False),
-        (8, 16384, False, False),
-        (8, 20480, False, True),
-        (3, 4096, True, False),
-        (2, 4096, False, True),
+        (2048, 4, 8192, False, True),
+        (2048, 4, 16384, True, True),
+        (2048, 4, 10240, False, False),
+        (2048, 6, 12288, False, False),
+        (2048, 8, 16384, False, False),
+        (2048, 8, 20480, False, True),
+        (2048, 3, 4096, True, False),
+        (2048, 2, 4096, False, True),
+        # A partial wide build tile at high load and a sparse union with large top-k.
+        (512, 29, 15360, False, True),
+        (3072, 2, 16384, False, True),
     ],
 )
-def test_hisparse_resolve_residency_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream, compact):
-    """Top-k 2048: eager, cross-stream and graph replay, with optional compact output."""
-    topk, block = 2048, 128
+def test_hisparse_resolve_residency_speculative_union_graph(topk, query_rows, hot_size, cross_stream, compact):
+    """Compare eager, cross-stream and graph replay across top-k sizes."""
+    block = 128
     positions = query_rows * topk
     union = min(positions, hot_size)
     torch.ops._C_ascend.hisparse_resolver_validate_scratch(hot_size, union)
@@ -1136,10 +1139,132 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
 
 @requires_npu_graph
 @_arch22_only
+@pytest.mark.parametrize("groups,hot", [(4, 18432), (32, 18432), (32, 19456)])
+def test_hisparse_resolve_residency_large_union_graph(groups, hot):
+    """Exercise the full MTP7 union, then exceed it on replay without changing the allocation."""
+    block, topk, cols = 128, 2048, 24576
+    limit = 8 * topk
+    offset = (cols - 1) * block - limit
+    states = torch.arange(groups, dtype=torch.int32)
+    requests = states.repeat_interleave(9).npu()
+    states = states.npu()
+    # Place every page in the last window. The ninth row initially repeats the first.
+    tokens = torch.arange(limit, dtype=torch.int32).view(8, topk) + offset
+    logical = torch.cat((tokens, tokens[:1])).repeat(groups, 1).npu()
+    source = torch.arange(1, cols + 1, dtype=torch.int32).repeat(groups, 1).npu()
+    resident = torch.zeros_like(source)
+    hot_table = torch.arange(1, hot // block + 1, dtype=torch.int32).repeat(groups, 1).npu()
+    tags = torch.full((groups, hot), -1, dtype=torch.int32, device="npu")
+    initial_lru = torch.arange(hot, dtype=torch.int16).repeat(groups, 1)
+    lru = initial_lru.npu()
+    out, resolved, sh, sd, attention = (torch.empty_like(logical) for _ in range(5))
+    counts, swaps = (torch.empty_like(requests) for _ in range(2))
+    errors = torch.zeros((groups * 9, 8), dtype=torch.int32, device="npu")
+    stats = torch.zeros(2, dtype=torch.int64, device="npu")
+
+    def forward():
+        _resolve_op()(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            None,
+            tags,
+            lru,
+            out,
+            resolved,
+            errors,
+            attention,
+            counts,
+            sh,
+            sd,
+            swaps,
+            None,
+            stats,
+            (cols + 64) * block,
+            block,
+            block,
+            block,
+            0,
+            block,
+            limit,
+            0,
+        )
+
+    with _replay_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        tags.fill_(-1)
+        lru.copy_(initial_lru)
+        stats.zero_()
+        errors.zero_()
+        graph.replay()
+        torch.npu.synchronize()
+        assert not errors[:, 0].any().item()
+        torch.testing.assert_close(out, logical - offset + block)
+        torch.testing.assert_close(attention, out)
+        assert (counts == topk).all().item()
+        expected_hosts = (tokens + block).reshape(1, limit).expand(groups, -1)
+        torch.testing.assert_close(tags[:, :limit].cpu(), expected_hosts)
+        assert (tags[:, limit:] == -1).all().item()
+        torch.testing.assert_close(lru.cpu(), initial_lru.roll(-limit, dims=1))
+        assert stats.tolist() == [groups * topk, groups * limit]
+        assert (swaps.view(groups, 9)[:, :8] == topk).all().item()
+        assert (swaps[8::9] == 0).all().item()
+        torch.testing.assert_close(sh.view(groups, 9, topk)[:, :8].cpu().reshape(groups, limit), expected_hosts)
+        torch.testing.assert_close(sd.view(groups, 9, topk)[:, :8], out.view(groups, 9, topk)[:, :8])
+
+        # One early hit shifts every subsequent miss, including a 511-slot tail.
+        # Check the packed order across tile boundaries with a nearly full union.
+        logical[7::9, -1] = offset
+        tags.fill_(-1)
+        tags[:, 0] = offset + block
+        lru.copy_(initial_lru)
+        stats.zero_()
+        errors.zero_()
+        graph.replay()
+        torch.npu.synchronize()
+        assert not errors[:, 0].any().item()
+        torch.testing.assert_close(out, logical - offset + block)
+        torch.testing.assert_close(attention, out)
+        assert (counts == topk).all().item()
+        end = limit - 1
+        torch.testing.assert_close(tags[:, :end].cpu(), expected_hosts[:, :end])
+        assert (tags[:, end:] == -1).all().item()
+        expected_lru = torch.cat((initial_lru[:, end:], initial_lru[:, 1:end], initial_lru[:, :1]), dim=1)
+        torch.testing.assert_close(lru.cpu(), expected_lru)
+        assert stats.tolist() == [groups * (topk + 2), groups * (limit - 2)]
+        assert (swaps.view(groups, 9)[:, :7] == topk).all().item()
+        assert (swaps[7::9] == topk - 2).all().item()
+        assert (swaps[8::9] == 0).all().item()
+        torch.testing.assert_close(sh.view(groups, -1)[:, : limit - 2].cpu(), expected_hosts[:, 1:end])
+        torch.testing.assert_close(sd.view(groups, -1)[:, : limit - 2], out.view(groups, -1)[:, 1:end])
+        logical[7::9, -1] = offset + limit - 1
+
+        # One additional distinct cold token would overrun a limit-sized saved union.
+        logical[8::9, 0] = offset + limit
+        before_tags, before_lru = tags.clone(), lru.clone()
+        stats.zero_()
+        graph.replay()
+        torch.npu.synchronize()
+        assert (errors[::9, 0] == limit + 1).all().item()
+        assert (out == -1).all().item()
+        assert (attention == -1).all().item()
+        assert not counts.any().item()
+        assert not swaps.any().item()
+        assert stats.tolist() == [0, 0]
+        torch.testing.assert_close(tags, before_tags)
+        torch.testing.assert_close(lru, before_lru)
+
+
+@requires_npu_graph
+@_arch22_only
 @pytest.mark.parametrize("compact,duplicate_tags", [(False, False), (True, False), (False, True)])
 def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state(compact, duplicate_tags):
     """TilingKey=1 cooperative and single-group paths enforce maxUnionRows < hot without mutating state."""
-    # Keep hot >= 8192 so adaptive hash sizing selects hashSize >= 8192 (TilingKey=1 cooperative & ProcessSingleGroupVec).
+    # Use a vector-compatible hot size larger than both the union limit and the invalid union.
     block, topk, hot, max_union_rows, cols = 128, 512, 8192, 1024, 32
     rows = 3
     source = torch.arange(1, cols + 1, dtype=torch.int32, device="npu")[None, :]
@@ -1161,7 +1286,7 @@ def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state
         tags[0, 1] = first_cold_host
         expected_err = 1025
     else:
-        # 128 resident tokens + 1408 distinct cold tokens: max_union_rows (1024) < 1408 < hot (2048).
+        # 128 resident tokens + 1408 distinct cold tokens: max_union_rows (1024) < 1408 < hot (8192).
         logical = torch.arange(rows * topk, dtype=torch.int32, device="npu").view(rows, topk)
         tags = torch.full((1, hot), -1, dtype=torch.int32, device="npu")
         first_cold_host = int(source[0, 1].item()) * block

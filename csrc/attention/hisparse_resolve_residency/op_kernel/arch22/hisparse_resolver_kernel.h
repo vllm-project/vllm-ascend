@@ -3134,14 +3134,12 @@ public:
 
         // Single PIPE_V pass over ordBuf[0..uniqueCold) extracts misses AND computes exact uniqueHits!
         auto ordBuf = order.ReinterpretCast<int16_t>();
-        auto missHashBuf = extra.ReinterpretCast<int16_t>();
         Sync<HardEvent::S_MTE2>();
         DataCopyPad(ordBuf, ws.orderedG[0],
                     DataCopyExtParams{1, uint32_t(uniqueCold * sizeof(int16_t)), 0, 0, 0},
                     DataCopyPadExtParams<int16_t>{false, 0, 0, 0});
         Sync<HardEvent::MTE2_S>();
-        auto *ordPtr = reinterpret_cast<const __ubuf__ int16_t *>(ordBuf.GetPhyAddr());
-        auto *mhPtr = reinterpret_cast<__ubuf__ int16_t *>(missHashBuf.GetPhyAddr());
+        auto *ordPtr = reinterpret_cast<__ubuf__ int16_t *>(ordBuf.GetPhyAddr());
         int32_t mFound = 0;
         const int32_t mScratchBase = orderWords - int32_t(kResolverArch22MergeScratchWords);
         if (totalHits == 0) {
@@ -3157,24 +3155,28 @@ public:
                 valuesPtr[int32_t(ordPtr[i])] = int16_t(-(i + 2));
             }
             mFound = uniqueCold;
-        } else if (uniqueCold <= extraWords * 2 && uniqueCold <= mScratchBase * 2) {
-            static_assert(5 * int32_t(kResolverArch22VecChunk) + int32_t(kResolverArch22VecMaskWords) <=
+        } else {
+            // Tiling reserves merge scratch above the bounded ordered union.
+            // Each tile is fully filtered before its misses overwrite the
+            // consumed prefix. Since mFound <= off, unread slots stay intact.
+            constexpr int32_t chunk = int32_t(kResolverArch22VecChunk);
+            static_assert(5 * chunk + int32_t(kResolverArch22VecMaskWords) <=
                               int32_t(kResolverArch22MergeScratchWords),
                           "CoopMergeAndExtractMisses scratch exceeds kResolverArch22MergeScratchWords");
-            auto h32 = order[mScratchBase + 0];
-            auto hOff = order[mScratchBase + 512];
-            auto vGathered = order[mScratchBase + 1024].ReinterpretCast<int16_t>();
-            auto vF = order[mScratchBase + 1536].ReinterpretCast<float>();
-            auto hFiltered = order[mScratchBase + 2048].ReinterpretCast<uint16_t>();
-            auto vNegMask = order[mScratchBase + 2560].ReinterpretCast<uint8_t>();
+            auto h32 = order[mScratchBase];
+            auto hOff = order[mScratchBase + chunk];
+            auto vGathered = order[mScratchBase + 2 * chunk].ReinterpretCast<int16_t>();
+            auto vF = order[mScratchBase + 3 * chunk].ReinterpretCast<float>();
+            auto hFiltered = order[mScratchBase + 4 * chunk].ReinterpretCast<uint16_t>();
+            auto vNegMask = order[mScratchBase + 5 * chunk].ReinterpretCast<uint8_t>();
             GatherMaskParams gm16;
             gm16.repeatTimes = 1;
             gm16.src0BlockStride = 1;
             gm16.src0RepeatStride = 8;
             gm16.src1RepeatStride = 8;
-            const int32_t vecU = (uniqueCold / 512) * 512;
+            const int32_t vecU = (uniqueCold / chunk) * chunk;
             Sync<HardEvent::S_V>();
-            for (int32_t off = 0; off < vecU; off += 512) {
+            for (int32_t off = 0; off < vecU; off += chunk) {
                 const uint64_t cnt16 = FilterMissSlots512Vec(
                     hFiltered, h32, vNegMask, ordBuf[off], hOff, vGathered, vF, gm16);
                 if (cnt16 > 0) {
@@ -3186,16 +3188,16 @@ public:
                     for (; i + 3 < n; i += 4) {
                         const int32_t h0 = int32_t(hfPtr[i]),     h1 = int32_t(hfPtr[i + 1]),
                                       h2 = int32_t(hfPtr[i + 2]), h3 = int32_t(hfPtr[i + 3]);
-                        valuesPtr[h0] = int16_t(-(mf + 2)); mhPtr[mf]     = int16_t(h0);
-                        valuesPtr[h1] = int16_t(-(mf + 3)); mhPtr[mf + 1] = int16_t(h1);
-                        valuesPtr[h2] = int16_t(-(mf + 4)); mhPtr[mf + 2] = int16_t(h2);
-                        valuesPtr[h3] = int16_t(-(mf + 5)); mhPtr[mf + 3] = int16_t(h3);
+                        valuesPtr[h0] = int16_t(-(mf + 2)); ordPtr[mf]     = int16_t(h0);
+                        valuesPtr[h1] = int16_t(-(mf + 3)); ordPtr[mf + 1] = int16_t(h1);
+                        valuesPtr[h2] = int16_t(-(mf + 4)); ordPtr[mf + 2] = int16_t(h2);
+                        valuesPtr[h3] = int16_t(-(mf + 5)); ordPtr[mf + 3] = int16_t(h3);
                         mf += 4;
                     }
                     for (; i < n; ++i) {
                         const int32_t h = int32_t(hfPtr[i]);
                         valuesPtr[h] = int16_t(-(mf + 2));
-                        mhPtr[mf++] = int16_t(h);
+                        ordPtr[mf++] = int16_t(h);
                     }
                     mFound = mf;
                     Sync<HardEvent::S_V>();
@@ -3207,38 +3209,14 @@ public:
                 const int32_t h = int32_t(ordPtr[i]);
                 if (valuesPtr[h] < 0) {
                     valuesPtr[h] = int16_t(-(mf + 2));
-                    mhPtr[mf++] = int16_t(h);
+                    ordPtr[mf++] = int16_t(h);
                 }
             }
             mFound = mf;
             if (mFound > 0) {
                 Sync<HardEvent::S_MTE3>();
-                DataCopyPad(ws.orderedG[0], missHashBuf,
+                DataCopyPad(ws.orderedG[0], ordBuf,
                             DataCopyExtParams{1, uint32_t(mFound * sizeof(int16_t)), 0, 0, 0});
-            }
-        } else {
-            int32_t chunkPos = 0, gmOff = 0;
-            constexpr int32_t kFlushCap = 4096;
-            for (int32_t i = 0; i < uniqueCold; ++i) {
-                const int32_t h = int32_t(ordPtr[i]);
-                if (valuesPtr[h] < 0) {
-                    valuesPtr[h] = int16_t(-(mFound + 2));
-                    mhPtr[chunkPos++] = int16_t(h);
-                    ++mFound;
-                    if (chunkPos == kFlushCap) {
-                        Sync<HardEvent::S_MTE3>();
-                        DataCopyPad(ws.orderedG[gmOff], missHashBuf,
-                                    DataCopyExtParams{1, uint32_t(kFlushCap * sizeof(int16_t)), 0, 0, 0});
-                        Sync<HardEvent::MTE3_S>();
-                        gmOff += kFlushCap;
-                        chunkPos = 0;
-                    }
-                }
-            }
-            if (chunkPos > 0) {
-                Sync<HardEvent::S_MTE3>();
-                DataCopyPad(ws.orderedG[gmOff], missHashBuf,
-                            DataCopyExtParams{1, uint32_t(chunkPos * sizeof(int16_t)), 0, 0, 0});
             }
         }
         misses = mFound;
@@ -3959,7 +3937,8 @@ public:
                 Sync<HardEvent::MTE3_S>();
             } else {
                 BuildColdHashTableVec();
-                if (!error && uniqueCold > hot) {
+                // The merge scratch is sized for maxUnionRows, which may be smaller than hot.
+                if (!error && uniqueCold > int32_t(d.geometry[21])) {
                     error = uniqueCold;
                 }
                 auto mBuf = io[0];
@@ -4174,7 +4153,8 @@ public:
         // PHASE 1B: Shared 1024/512-wide double-buffered cold-token union -> keys[] + ordered in values[]
         BuildColdHashTableVec();
         Sync<HardEvent::MTE3_MTE2>();
-        if (error || uniqueCold > hot) {
+        // Check the union before copying it to the bounded orderedSave16 buffer.
+        if (error || uniqueCold > int32_t(d.geometry[21])) {
             if (!error) error = uniqueCold;
             Publish(true);
             return;
@@ -4192,10 +4172,9 @@ public:
         constexpr int32_t p2MaskWords = (p2Chunk / 16) / 2;
         constexpr int32_t kP2MaskOff = 15 * p2Chunk;
         constexpr int32_t kP2MaskCount = 6;
-        // Align to 256 B (64 int32 words) above the Phase 2 scratch tiles and masks (7776 -> 7808).
-        constexpr int32_t kHitBmAlignWords = 256 / int32_t(sizeof(int32_t));
-        constexpr int32_t kHitBmOff =
-            ((kP2MaskOff + kP2MaskCount * p2MaskWords) + (kHitBmAlignWords - 1)) & ~(kHitBmAlignWords - 1);
+        constexpr int32_t kHitBmOff = int32_t(kResolverArch22HitBitmapOffset);
+        static_assert(kP2MaskOff + kP2MaskCount * p2MaskWords <= kHitBmOff,
+                      "Phase 2 masks overlap the hit bitmap");
         constexpr int32_t kMaxHitBmWords = ((int32_t(kResolverArch22CoopMaxHotSlots) + 255) / 256) * 8;
         static_assert(kHitBmOff + kMaxHitBmWords <= int32_t(kResolverArch22CoopMinOrderWords),
                       "ProcessSingleGroupVec hitBitmap exceeds kResolverArch22CoopMinOrderWords");
@@ -4512,42 +4491,41 @@ public:
 
         // =====================================================================
         // PHASE 3: 512-wide double-buffered PartitionLru512Vec -> direct globalLru
-        //   keys[] and extra[] are now 100% free! hitBitmap16 sits at order[kHitBmOff].
+        //   Reuse the phase 2 tiles below the live bitmap. This leaves all of
+        //   extra[] for hits when the two LRU lists cannot share keys[].
         // =====================================================================
         const bool lruSplitsInKeys = (hot <= hSize);
         auto evictFull16 = keys[0].ReinterpretCast<int16_t>();
         auto hitsFull16 = lruSplitsInKeys ? keys[hot / 2].ReinterpretCast<int16_t>()
-                                          : extra[kResolverArch22LruVecExtraWords].ReinterpretCast<int16_t>();
+                                          : extra.ReinterpretCast<int16_t>();
         const int32_t evCap = lruSplitsInKeys ? hot : (hSize * 2);
-        const int32_t htCap = lruSplitsInKeys
-            ? hot
-            : (extraWords - int32_t(kResolverArch22LruVecExtraWords)) * 2;
+        const int32_t htCap = lruSplitsInKeys ? hot : extraWords * 2;
         const int32_t maxAllowedHits = totalHits < htCap ? totalHits : htCap;
         bool lruOverflow = false;
         int32_t hits = 0, evictCnt = 0;
         {
             constexpr int32_t p3Chunk = int32_t(kResolverArch22VecChunk);
             static_assert(4128 + 32 <= int32_t(kResolverArch22LruVecExtraWords) &&
-                              int32_t(kResolverArch22LruVecExtraWords) <= int32_t(kResolverArch22CoopMinExtraWords),
-                          "PartitionLru512Vec extra[] scratch exceeds kResolverArch22CoopMinExtraWords");
+                              int32_t(kResolverArch22LruVecExtraWords) <= kHitBmOff,
+                          "PartitionLru512Vec scratch overlaps the hit bitmap");
             auto hitBitmap16 = order[kHitBmOff].ReinterpretCast<uint16_t>();
             LocalTensor<int16_t> lruBufs[2] = {
-                extra[0].ReinterpretCast<int16_t>(),
-                extra[256].ReinterpretCast<int16_t>()
+                order[0].ReinterpretCast<int16_t>(),
+                order[256].ReinterpretCast<int16_t>()
             };
-            auto slot32 = extra[512];
-            auto tmp32 = extra[1024];
-            auto byteOff = extra[1536];
-            auto slotF = extra[2048].ReinterpretCast<float>();
-            auto w16 = extra[2560].ReinterpretCast<uint16_t>();
-            auto b16 = extra[2816].ReinterpretCast<uint16_t>();
-            auto hitOut16 = extra[3072].ReinterpretCast<uint16_t>();
-            auto missOut16 = extra[3328].ReinterpretCast<uint16_t>();
-            auto minV = extra[3584].ReinterpretCast<int16_t>();
-            auto maxV = extra[3840].ReinterpretCast<int16_t>();
-            auto hitMask = extra[4096].ReinterpretCast<uint8_t>();
-            auto missMask = extra[4112].ReinterpretCast<uint8_t>();
-            auto bitLut16 = extra[4128].ReinterpretCast<uint16_t>();
+            auto slot32 = order[512];
+            auto tmp32 = order[1024];
+            auto byteOff = order[1536];
+            auto slotF = order[2048].ReinterpretCast<float>();
+            auto w16 = order[2560].ReinterpretCast<uint16_t>();
+            auto b16 = order[2816].ReinterpretCast<uint16_t>();
+            auto hitOut16 = order[3072].ReinterpretCast<uint16_t>();
+            auto missOut16 = order[3328].ReinterpretCast<uint16_t>();
+            auto minV = order[3584].ReinterpretCast<int16_t>();
+            auto maxV = order[3840].ReinterpretCast<int16_t>();
+            auto hitMask = order[4096].ReinterpretCast<uint8_t>();
+            auto missMask = order[4112].ReinterpretCast<uint8_t>();
+            auto bitLut16 = order[4128].ReinterpretCast<uint16_t>();
             for (int32_t bi = 0; bi < 16; ++bi) bitLut16.SetValue(bi, uint16_t(1U << bi));
             Sync<HardEvent::S_V>();
             Duplicate(minV, int16_t(hot), p3Chunk);
@@ -4883,16 +4861,17 @@ public:
             // 2. Process assigned request groups g = b, b + blockDim, ...
             const int32_t maxU = int32_t(d.geometry[21]) < hashSize ? int32_t(d.geometry[21]) : hashSize;
             const int32_t ordSaveW = ((maxU + 63) & ~63) / 2;
-            const int32_t vecOrdW = ordSaveW > int32_t(kResolverArch22CoopMinOrderWords)
-                ? ordSaveW : int32_t(kResolverArch22CoopMinOrderWords);
-            const int32_t vecExW = workWords > vecOrdW ? (workWords - vecOrdW) : 0;
             const int32_t minVecExW = ordSaveW > int32_t(kResolverArch22CoopMinExtraWords)
                 ? ordSaveW : int32_t(kResolverArch22CoopMinExtraWords);
+            // Keep the wide build when it fits. Otherwise use 512-wide tiles
+            // and start extra[] just after the last live order[] region.
+            const int32_t compactOrdW = int32_t(resolver_arch22_single_order_words(hot, maxU));
+            const int32_t wideOrdW = int32_t(kResolverArch22CoopMinOrderWords);
+            const int32_t vecOrdW = compactOrdW < wideOrdW && workWords >= wideOrdW + minVecExW
+                ? wideOrdW : compactOrdW;
+            const int32_t vecExW = workWords > vecOrdW ? (workWords - vecOrdW) : 0;
             const bool hasVecSingleUb =
-                (workWords >= vecOrdW) && (vecExW >= minVecExW) &&
-                ((hot <= hashSize) ||
-                 (hot / 2 <= hashSize &&
-                  vecExW >= int32_t(kResolverArch22LruVecExtraWords) + ordSaveW));
+                (workWords >= vecOrdW) && (vecExW >= minVecExW) && (hot <= 2 * hashSize);
             for (int32_t g = b; g < G; g += blockDim) {
                 int32_t gFirst = g;
                 int32_t gEnd = g + 1;

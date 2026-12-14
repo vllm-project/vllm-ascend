@@ -62,6 +62,9 @@ inline constexpr uint64_t kResolverArch22OrderScratchWords = 10 * kResolverArch2
 // 1024-wide BuildColdHashTableVec uses 9 * 1024 = 9216 words (also envelopes
 // TranslateTiles512Vec's 16 * 512 = 8192 and ProcessSingleGroupVec's 7808 + 1024 = 8832).
 inline constexpr uint64_t kResolverArch22CoopMinOrderWords = 9 * kResolverArch22HashBuildWideChunk;
+// Single-core phase 2 has 15 tiles and six masks followed by a 256-byte aligned bitmap.
+inline constexpr uint64_t kResolverArch22HitBitmapOffset =
+    (15 * kResolverArch22VecChunk + 6 * kResolverArch22VecMaskWords + 63) & ~63ULL;
 // Vector scratch words needed by CoopMergeAndExtractMisses above ordBuf[0..union_rows):
 // 5 x 512-wide tiles (h32, hOff, vGathered, vF, hFiltered) + 64-word aligned mask = 2624 words.
 inline constexpr uint64_t kResolverArch22MergeScratchWords =
@@ -162,10 +165,24 @@ HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_order_words(uint64_t union_
     return union_need > kResolverArch22CoopMinOrderWords ? union_need : kResolverArch22CoopMinOrderWords;
 }
 
-HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_min_extra_words(uint64_t union_rows, uint64_t hash_size) {
-    const uint64_t bound = union_rows < hash_size ? union_rows : hash_size;
-    const uint64_t half_union = (bound + 1ULL) / 2ULL;
-    return half_union > kResolverArch22CoopMinExtraWords ? half_union : kResolverArch22CoopMinExtraWords;
+// The 512-wide hash build needs only nine tiles. Translation, the phase 2
+// bitmap and the padded evict list determine the remaining order[] footprint.
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_single_order_words(uint64_t hot, uint64_t union_rows) {
+    const uint64_t bitmap_end = kResolverArch22HitBitmapOffset + (hot + 255) / 256 * 8;
+    const uint64_t translation = 16 * kResolverArch22VecChunk;
+    const uint64_t scratch = bitmap_end > translation ? bitmap_end : translation;
+    const uint64_t evict = ((union_rows + 63) & ~63ULL) / 2;
+    return scratch > evict ? scratch : evict;
+}
+
+HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_min_extra_words(uint64_t hot, uint64_t union_rows) {
+    // The two paths reuse work[] at different times. Only the single-core
+    // path needs a full ordered copy in extra[]. The cooperative merge
+    // compacts misses in order[]. Budget the larger of the two totals.
+    const uint64_t saved = ((union_rows + 63) & ~63ULL) / 2;
+    const uint64_t single = resolver_arch22_single_order_words(hot, union_rows) + saved;
+    const uint64_t coop = resolver_arch22_coop_order_words(union_rows);
+    return single > coop + kResolverArch22CoopMinExtraWords ? single - coop : kResolverArch22CoopMinExtraWords;
 }
 
 HISPARSE_ARCH22_LAYOUT uint64_t resolver_arch22_coop_extra_words(
