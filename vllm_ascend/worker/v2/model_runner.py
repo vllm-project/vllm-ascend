@@ -1149,7 +1149,16 @@ class NPUModelRunner(GPUModelRunner):
         Upstream warmup requests prompt_logprobs=1, which lmhead TP cannot
         serve, and fine-grained TP must dispatch through a captured graph, so a
         plain dummy forward would not exercise the same path.
+
+        LoRA is excluded for the same prompt-logprob reason: computing them runs
+        a second compute_logits over every scheduled token, and the punica
+        wrapper chooses the LoRA path from state cached by the previous step
+        instead of the current batch. With adapters loaded only for the dummy
+        runs, that second pass faults the device (ERR00100 on A2) inside the
+        prompt-logprob chunking and aborts engine startup.
         """
+        if getattr(self, "lora_config", None) is not None:
+            return False
         if lmhead_tp_enable():
             return False
         return not self._finegrained_tp_requires_graph
