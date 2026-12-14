@@ -164,7 +164,7 @@ def run_fused_shape(vllm_config, shape, dtype, eps, num_tokens):
 def test_qkvnorm_rope_fusion(dtype: torch.dtype, num_tokens: int, eps: float):
     """Both Gemma4 shapes fuse when both patterns are registered up front.
 
-    Registration order matches QKNormRopeFusionPass.__init__, which registers
+    Registration order matches QKVNormRopeFusionPass.__init__, which registers
     every shape before any graph is compiled.
     """
     vllm_config = VllmConfig(model_config=ModelConfig(dtype=dtype))
