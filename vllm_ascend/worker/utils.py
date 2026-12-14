@@ -1,7 +1,8 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from itertools import chain
+from functools import lru_cache
+from itertools import chain, product
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
@@ -16,6 +17,9 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
     select_common_block_size,
 )
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
 
 
 def copy_kv_cache_blocks_inplace(
@@ -53,7 +57,65 @@ def copy_kv_cache_blocks_inplace(
             blocks[copy.dst_block_id].copy_(source_blocks[index])
 
 
+@lru_cache(maxsize=32)
+def _kv_page_byte_segments(
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    page_stride: int,
+    element_size: int,
+) -> tuple[tuple[int, ...], int] | None:
+    # Source and destination have identical strides. A permutation of dense
+    # dimensions can be copied in physical order. For sparse layouts only
+    # copy the occupied contiguous spans, preserving padding and aliases.
+    if any(size == 0 for size in shape) or page_stride <= 0:
+        return None
+    axes = sorted((stride, size) for size, stride in zip(shape, strides, strict=True) if size > 1)
+    contiguous = span = segments = 1
+    sparse_axes = []
+    for stride, size in axes:
+        if stride < span:
+            return None
+        if stride == contiguous and segments == 1:
+            contiguous *= size
+        else:
+            segments *= size
+            if segments > 32:
+                return None
+            sparse_axes.append(range(0, size * stride, stride))
+        span += (size - 1) * stride
+    if span > page_stride:
+        return None
+    return tuple(sum(offsets) * element_size for offsets in product(*sparse_axes)), contiguous * element_size
+
+
 def _copy_disjoint_kv_pages(blocks: torch.Tensor, copies: Sequence[KVCacheBlockCopy]) -> None:
+    if (
+        len(copies) >= 2
+        and blocks.device.type == "npu"
+        and get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY)
+        and len({copy.dst_block_id for copy in copies}) == len(copies)
+    ):
+        element_size = blocks.element_size()
+        stride_bytes = blocks.stride(0) * element_size
+        layout = _kv_page_byte_segments(tuple(blocks.shape[1:]), blocks.stride()[1:], blocks.stride(0), element_size)
+        if layout is not None:
+            offsets, size = layout
+            count = len(copies) * len(offsets)
+            if count <= 65535:
+                base = blocks.data_ptr()
+                descriptors = torch.tensor(
+                    [
+                        [base + copy.src_block_id * stride_bytes + offset for copy in copies for offset in offsets],
+                        [base + copy.dst_block_id * stride_bytes + offset for copy in copies for offset in offsets],
+                        [size] * count,
+                    ],
+                    dtype=torch.int64,
+                    device="cpu",
+                    pin_memory=True,
+                ).to(device=blocks.device, non_blocking=True)
+                src, dst, sizes = descriptors.unbind(0)
+                batch_memcpy_kernel[(count,)](src, dst, sizes, BLOCK_SIZE=8192)
+                return
     for copy in copies:
         blocks[copy.dst_block_id].copy_(blocks[copy.src_block_id])
 
