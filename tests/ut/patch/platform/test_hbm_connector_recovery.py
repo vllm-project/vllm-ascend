@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Recovery ordering across PD transport and a shared pool store."""
 
+import ast
 import logging
 import queue
 import sys
@@ -16,11 +17,12 @@ from unittest.mock import Mock
 import msgspec
 import pytest
 
-from .test_hbm_recovery_contract import load_method
+from .test_hbm_recovery_contract import ROOT, load_method
 
 SENTINEL = "vllm_ascend/worker/sentinel/mooncake_recovery.py"
 PD = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
 BACKEND = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py"
+BASE = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/base.py"
 
 
 @pytest.mark.parametrize("alive", [False, True])
@@ -33,24 +35,46 @@ def test_pool_closes_store_only_after_transfers_exit(alive):
     if alive:
         with pytest.raises(RuntimeError, match="did not exit"):
             prepare(worker, 0)
-        worker.m_store.close.assert_not_called()
+        worker.m_store.release_for_recovery.assert_not_called()
     else:
         prepare(worker, 1)
-        worker.m_store.close.assert_called_once()
+        worker.m_store.release_for_recovery.assert_called_once()
         assert worker._previous_save_batch is worker.kv_send_thread is None
         assert not worker._transfer_threads_started
     transfer.stop.assert_called_once()
 
 
+def test_normal_shutdown_does_not_native_close_mooncake_store():
+    backend_tree = ast.parse((ROOT / BACKEND).read_text())
+    backend = next(
+        node for node in backend_tree.body if isinstance(node, ast.ClassDef) and node.name == "MooncakeBackend"
+    )
+    backend_methods = {node.name for node in backend.body if isinstance(node, ast.FunctionDef)}
+    assert "release_for_recovery" in backend_methods
+    assert "close" not in backend_methods
+
+    base_tree = ast.parse((ROOT / BASE).read_text())
+    base = next(node for node in base_tree.body if isinstance(node, ast.ClassDef) and node.name == "Backend")
+    release = next(
+        node for node in base.body if isinstance(node, ast.FunctionDef) and node.name == "release_for_recovery"
+    )
+    assert "self.close()" in ast.unparse(release)
+
+
 def test_pool_close_releases_shared_engine_and_rebinds():
-    close = load_method(BACKEND, "MooncakeBackend", "close")
+    release = load_method(BACKEND, "MooncakeBackend", "release_for_recovery")
     release_pool = load_method(SENTINEL, None, "_release_pool_transfers")
     restore_pool = load_method(SENTINEL, None, "_restore_pool_transfers")
     release_pool.__globals__["time"] = time
     calls = Mock()
-    backend = NS(store=calls.store, _store_init_lock=threading.Lock())
+    backend = NS(
+        store=calls.store,
+        _store_init_lock=threading.Lock(),
+        _device_regions={100: 20},
+        _released_regions={100},
+    )
     calls.store.close.return_value = None
-    backend.close = lambda: close(backend)
+    backend.release_for_recovery = lambda: release(backend)
     manager = calls.manager
     manager.initialization_args = ("host", None)
     manager.release_engine_and_registrations.return_value = [(100, 20)]
@@ -80,6 +104,7 @@ def test_pool_close_releases_shared_engine_and_rebinds():
         )
         if name.startswith("release"):
             regions = method([pool, pd], 1)
+            assert not backend._device_regions and not backend._released_regions
         else:
             method(NS(), [pool, pd], regions)
     assert backend.store.engine is manager.transfer_engine
