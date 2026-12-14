@@ -14,6 +14,14 @@ from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launche
 
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
+from . import PLAN_ROWS, TABLE_ROWS
+
+# Flat dynamic arguments only need representative storage for compilation.
+WARMUP_ELEMENTS = 16
+# Bound the number of cached device wrappers separately from tensor layout metadata.
+DEVICE_CACHE_SIZE = 16
+_LAYOUT_CACHE_SIZE = 512
+
 CompileKeyT = TypeVar("CompileKeyT")
 
 _STR_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
@@ -39,7 +47,7 @@ def device_index_for(tensor: torch.Tensor) -> int:
     return int(torch.npu.current_device()) if tensor.device.type == "npu" else 0
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
 def layout_from_metadata(
     shape: tuple[int, ...], strides: tuple[int, ...], dtype: torch.dtype
 ) -> tuple[int, tuple[int, ...], str]:
@@ -86,10 +94,10 @@ class _CommitTableJitKernel(_GDNTileLangJitKernel[CompileKeyT]):
     def warmup_inputs(self, compile_key: Any) -> dict[str, Any]:
         return {
             "compile_key": compile_key,
-            "state_table": make_tilelang_warmup_tensor(torch.int64, 4 * compile_key.layers),
-            "conv_table": make_tilelang_warmup_tensor(torch.int64, 4 * compile_key.layers),
-            "page_ids": make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.index_dtype), 16),
-            "plan": make_tilelang_warmup_tensor(torch.int32, 6 * compile_key.capacity),
+            "state_table": make_tilelang_warmup_tensor(torch.int64, TABLE_ROWS * compile_key.layers),
+            "conv_table": make_tilelang_warmup_tensor(torch.int64, TABLE_ROWS * compile_key.layers),
+            "page_ids": make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.index_dtype), WARMUP_ELEMENTS),
+            "plan": make_tilelang_warmup_tensor(torch.int32, PLAN_ROWS * compile_key.capacity),
             "batch": 1,
             "pages": 2,
         }

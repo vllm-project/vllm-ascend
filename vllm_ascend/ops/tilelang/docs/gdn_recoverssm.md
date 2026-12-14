@@ -19,6 +19,14 @@
     - `GenericCommitJitKernel` (`gdn_recoverssm_generic_commit`): `T.Kernel(block_cap)` + `T.SimtVF(threads=512)` general commit fallback for FP32 states or $L > 4$.
 - **Supported products**: 950PR&950DT Products
 
+## Layout and tuning choices
+
+- Verify and Commit share one replay layout. With head dimension $D=128$, the delta starts at zero, the normalized key at $D$ and decay at $2D$. Only the SIMD staging buffer rounds the 257 FP32 elements up to 264 for 32-byte row alignment. The two key loads start at offsets 128 and 192.
+- The six plan rows hold total accepted length, length without a snapshot, length with a snapshot, destination page, boundary page and boundary step. The two split lengths preserve the Triton layout. Compact and state replay consume the total length and the three destination fields.
+- Recurrent Verify assigns one 32-lane warp to each value row, so each lane processes four key columns. Warmup and launch default to eight rows per block (256 threads).
+- Generic Commit assigns 128 threads per state row. A 512-thread block handles four rows at a time. The 64-row tile keeps 16 state values per thread. Windows longer than four use a 32-row tile to halve this count and a grid cap of at least 128 to allow more tasks in flight. These defaults can trade launch overhead for parallelism. Their performance depends on the workload.
+- Host caches bound the number of per-device wrapper sets (16), Chunked eligibility decisions (128) and tensor layouts (512). Layouts vary across more inputs than device wrappers. These limits control CPU cache retention and do not select the algorithm or set the maximum batch size.
+
 ## Parameters
 
 > [!NOTE]

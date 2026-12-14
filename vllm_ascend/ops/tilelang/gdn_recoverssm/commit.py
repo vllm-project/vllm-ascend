@@ -11,8 +11,22 @@ from typing import Any
 import torch
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 
-from . import DEFAULT_VECTOR_BLOCKS, HEAD_DIM
+from . import (
+    DEFAULT_VECTOR_BLOCKS,
+    DMA_SLOTS,
+    HEAD_DIM,
+    PLAN_BOUNDARY_PAGE,
+    PLAN_BOUNDARY_STEP,
+    PLAN_FINAL_PAGE,
+    PLAN_ROWS,
+    REPLAY_DECAY_OFFSET,
+    REPLAY_DIM,
+    REPLAY_KEY_OFFSET,
+    TABLE_ROWS,
+)
 from ._jit import (
+    DEVICE_CACHE_SIZE,
+    WARMUP_ELEMENTS,
     _CommitTableJitKernel,
     _GDNTileLangJitKernel,
     device_index_for,
@@ -25,8 +39,17 @@ from .compact import CompactJitKernel, CompactKey
 
 # The SIMD path unrolls at most four records. Longer windows use the generic kernel.
 _SIMD_MAX_WINDOW = 4
-_PLAN_THREADS = 32
+_PLAN_THREADS = 32  # One warp handles one request per lane.
+_SIMD_ROW_GROUP = 4  # Update four value rows per vector loop iteration.
+# Smaller tiles reduce the number of live state rows per thread on long windows.
+# Keep the existing grid floor to expose more parallel work on that path.
+_GENERIC_VALUE_TILE = 64
+_LONG_WINDOW_VALUE_TILE = 32
 _LONG_WINDOW_MIN_BLOCKS = 128
+# SIMD loads the key in two halves. Align each FP32 replay row to a 32-byte UB boundary.
+_KEY_SECOND_HALF = REPLAY_KEY_OFFSET + HEAD_DIM // 2
+_FP32_ALIGNMENT = 32 // 4
+_REPLAY_UB_STRIDE = (REPLAY_DIM + _FP32_ALIGNMENT - 1) // _FP32_ALIGNMENT * _FP32_ALIGNMENT
 
 
 def plan_grid_blocks(capacity: int, block_cap: int) -> int:
@@ -40,7 +63,7 @@ def static_state_parts_per_task(
     cap: int,
     group_limit: int = 4,
 ) -> int:
-    """Choose a static head-group size independent of runtime batch size."""
+    """Limit head grouping to keep enough tasks for the target block count."""
     parts = hv * (HEAD_DIM // value_tile)
     target_blocks = min(cap, layers * parts) if cap else layers * parts
     parts_per_task = 1
@@ -98,7 +121,7 @@ class GenericCommitKey:
     conv: bool
     block_cap: int
     value_tile: int
-    threads: int = 512
+    threads: int = 512  # Four complete head rows per SIMT block.
 
 
 def commit_keys(
@@ -123,7 +146,7 @@ def commit_keys(
     """Build the same static keys for warmup and launch, without request data."""
     long_window = spec_query_len > _SIMD_MAX_WINDOW
     if long_window or state_dtype != "bfloat16" or ss[-2:] != (HEAD_DIM, 1) or rs[-1] != 1:
-        value_tile = 32 if long_window else 64
+        value_tile = _LONG_WINDOW_VALUE_TILE if long_window else _GENERIC_VALUE_TILE
         effective_cap = max(block_cap, _LONG_WINDOW_MIN_BLOCKS) if long_window else block_cap
         generic_key = GenericCommitKey(
             num_layers,
@@ -219,12 +242,12 @@ def _make_plan_jit() -> Any:
         M: T.Tensor((nm,), types[3])  # type: ignore[no-redef]
         Table: T.Tensor((nt,), types[4])  # type: ignore[no-redef]
         N: T.Tensor((nc,), types[5])  # type: ignore[no-redef]
-        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
+        P: T.Tensor((PLAN_ROWS * capacity,), "int32")  # type: ignore[no-redef]
 
         with T.Kernel(grid_blocks) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
-            with T.SimtVF(threads=32):
-                for wave in T.serial((batch + grid_blocks * 32 - 1) // (grid_blocks * 32)):
-                    row = (wave * grid_blocks + block) * 32 + get_thread_binding(0)
+            with T.SimtVF(threads=_PLAN_THREADS):
+                for wave in T.serial((batch + grid_blocks * _PLAN_THREADS - 1) // (grid_blocks * _PLAN_THREADS)):
+                    row = (wave * grid_blocks + block) * _PLAN_THREADS + get_thread_binding(0)
                     if row < batch:
                         request = T.cast(M[row * strides[3][0]], "int64") if mapped else T.cast(row, "int64")
                         source = PageIds[row * strides[1][0]]
@@ -256,12 +279,13 @@ def _make_plan_jit() -> Any:
                         # destination. It needs only the ordinary final write.
                         # Preserve boundary metadata for the common compact ABI.
                         needs_snapshot = has_boundary and boundary_page != final_page
+                        # The first three plan rows retain the Triton split by snapshot requirement.
                         P[row] = T.cast(T.if_then_else(valid, length, 0), "int32")
                         P[capacity + row] = T.cast(T.if_then_else(valid and not needs_snapshot, length, 0), "int32")
                         P[2 * capacity + row] = T.cast(T.if_then_else(valid and needs_snapshot, length, 0), "int32")
-                        P[3 * capacity + row] = T.if_then_else(valid, final_page, 0)
-                        P[4 * capacity + row] = T.if_then_else(valid, boundary_page, 0)
-                        P[5 * capacity + row] = T.if_then_else(valid, boundary_step, 0)
+                        P[PLAN_FINAL_PAGE * capacity + row] = T.if_then_else(valid, final_page, 0)
+                        P[PLAN_BOUNDARY_PAGE * capacity + row] = T.if_then_else(valid, boundary_page, 0)
+                        P[PLAN_BOUNDARY_STEP * capacity + row] = T.if_then_else(valid, boundary_step, 0)
 
     return gdn_recoverssm_plan
 
@@ -278,10 +302,10 @@ def _make_state_commit_jit() -> Any:
             decays = T.simd.alloc_local((window,), "float32")
             for pos in T.unroll(window, explicit=True):
                 if pos < count:
-                    decays[pos] = T.simd.vld(replay_ub[slot, pos, 256], dist="BRC_B32")
+                    decays[pos] = T.simd.vld(replay_ub[slot, pos, REPLAY_DECAY_OFFSET], dist="BRC_B32")
                     key0, key1 = T.simd.vdintlv(
-                        T.simd.vld(replay_ub[slot, pos, 128]),
-                        T.simd.vld(replay_ub[slot, pos, 192]),
+                        T.simd.vld(replay_ub[slot, pos, REPLAY_KEY_OFFSET]),
+                        T.simd.vld(replay_ub[slot, pos, _KEY_SECOND_HALF]),
                     )
                     keys0[pos] = key0
                     keys1[pos] = key1
@@ -337,25 +361,25 @@ def _make_state_commit_jit() -> Any:
         block_cap = key.block_cap
         value_tile = key.value_tile
         parts_per_task = key.parts_per_task
-        commit_lens_row = 0
-        row_group = 4
-        parts = hv * (128 // value_tile)
+        commit_lens_row = 0  # Replay every accepted prefix, including boundary snapshots.
+        row_group = _SIMD_ROW_GROUP
+        parts = hv * (HEAD_DIM // value_tile)
         part_groups = parts // parts_per_task
         ni = T.dynamic("ni")
 
-        ST: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
-        CT: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        # ST holds checkpoint address, checkpoint page stride, replay address and replay page stride.
+        ST: T.Tensor((TABLE_ROWS * layers,), "int64")  # type: ignore[no-redef]
+        CT: T.Tensor((TABLE_ROWS * layers,), "int64")  # type: ignore[no-redef]
         PageIds: T.Tensor((ni,), key.index_dtype)  # type: ignore[no-redef]
-        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
+        P: T.Tensor((PLAN_ROWS * capacity,), "int32")  # type: ignore[no-redef]
         tasks = batch * (layers * part_groups)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve TileLang scopes
-            state_ub = T.alloc_shared((2, value_tile, 128), state_dtype)
-            boundary_state_ub = T.alloc_shared((2, value_tile, 128), state_dtype)
-            replay_ub = T.alloc_shared((2, window, 264), "float32")
-            # A 264-float pitch keeps each packed 257-float replay row 32-byte aligned.
+            state_ub = T.alloc_shared((DMA_SLOTS, value_tile, HEAD_DIM), state_dtype)
+            boundary_state_ub = T.alloc_shared((DMA_SLOTS, value_tile, HEAD_DIM), state_dtype)
+            replay_ub = T.alloc_shared((DMA_SLOTS, window, _REPLAY_UB_STRIDE), "float32")
             # The checkpoint is read and updated in the same slot. A previous
             # writeback must finish before that slot is reused two waves later.
-            for slot in T.unroll(2):
+            for slot in T.unroll(DMA_SLOTS):
                 T.ascend_set_flag("MTE3_MTE2", slot)
             for wave in T.serial((tasks + block_cap - 1) // block_cap):
                 task = wave * block_cap + block
@@ -367,9 +391,9 @@ def _make_state_commit_jit() -> Any:
                     count = P[commit_lens_row * capacity + row]
                     if count > 0:
                         src = T.cast(PageIds[row * index_stride[0]], "int64")
-                        dst = T.cast(P[3 * capacity + row], "int64")
-                        boundary_page = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
-                        boundary_step = P[5 * capacity + row] if align else 0
+                        dst = T.cast(P[PLAN_FINAL_PAGE * capacity + row], "int64")
+                        boundary_page = T.cast(P[PLAN_BOUNDARY_PAGE * capacity + row], "int64") if align else T.int64(0)
+                        boundary_step = P[PLAN_BOUNDARY_STEP * capacity + row] if align else 0
                         write_boundary = (
                             align
                             and boundary_page > 0
@@ -381,26 +405,26 @@ def _make_state_commit_jit() -> Any:
                         if src > 0 and src < pages and dst > 0 and dst < pages:
                             state = T.make_tensor_from_addr(
                                 ST[layer],
-                                (pages, hv, 128, 128),
+                                (pages, hv, HEAD_DIM, HEAD_DIM),
                                 state_dtype,
                                 strides=(ST[layers + layer], ss[0], ss[1], ss[2]),
                             )
                             replay = T.make_tensor_from_addr(
                                 ST[2 * layers + layer],
-                                (pages, hv, window, 257),
+                                (pages, hv, window, REPLAY_DIM),
                                 "float32",
                                 strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
                             )
                             for local_part in T.serial(parts_per_task):
                                 part = part_group * parts_per_task + local_part
-                                head = part // (128 // value_tile)
-                                vbase = (part % (128 // value_tile)) * value_tile
-                                slot = (wave * parts_per_task + local_part) % 2
+                                head = part // (HEAD_DIM // value_tile)
+                                vbase = (part % (HEAD_DIM // value_tile)) * value_tile
+                                slot = (wave * parts_per_task + local_part) % DMA_SLOTS
                                 T.ascend_wait_flag("MTE3_MTE2", slot)
-                                T.copy(state[src, head, vbase : vbase + value_tile, 0:128], state_ub[slot, :, :])
+                                T.copy(state[src, head, vbase : vbase + value_tile, 0:HEAD_DIM], state_ub[slot, :, :])
                                 # One strided DMA of the accepted records, not window
                                 # separate copies and not reads of rejected records.
-                                T.copy(replay[src, head, 0:count, 0:257], replay_ub[slot, 0:count, 0:257])
+                                T.copy(replay[src, head, 0:count, 0:REPLAY_DIM], replay_ub[slot, 0:count, 0:REPLAY_DIM])
                                 T.ascend_set_flag("MTE2_V", slot)
                                 T.ascend_wait_flag("MTE2_V", slot)
                                 if write_boundary and boundary_step < count:
@@ -437,22 +461,22 @@ def _make_state_commit_jit() -> Any:
                                     if window == 1:
                                         T.copy(
                                             state_ub[slot, :, :],
-                                            state[boundary_page, head, vbase : vbase + value_tile, 0:128],
+                                            state[boundary_page, head, vbase : vbase + value_tile, 0:HEAD_DIM],
                                         )
                                     else:
                                         if boundary_step == count:
                                             T.copy(
                                                 state_ub[slot, :, :],
-                                                state[boundary_page, head, vbase : vbase + value_tile, 0:128],
+                                                state[boundary_page, head, vbase : vbase + value_tile, 0:HEAD_DIM],
                                             )
                                         else:
                                             T.copy(
                                                 boundary_state_ub[slot, :, :],
-                                                state[boundary_page, head, vbase : vbase + value_tile, 0:128],
+                                                state[boundary_page, head, vbase : vbase + value_tile, 0:HEAD_DIM],
                                             )
-                                T.copy(state_ub[slot, :, :], state[dst, head, vbase : vbase + value_tile, 0:128])
+                                T.copy(state_ub[slot, :, :], state[dst, head, vbase : vbase + value_tile, 0:HEAD_DIM])
                                 T.ascend_set_flag("MTE3_MTE2", slot)
-            for slot in T.unroll(2):
+            for slot in T.unroll(DMA_SLOTS):
                 T.ascend_wait_flag("MTE3_MTE2", slot)
 
     return gdn_recoverssm_state_commit
@@ -481,22 +505,22 @@ def _make_generic_commit_jit() -> Any:
         block_cap = key.block_cap
         value_tile = key.value_tile
         threads = key.threads
-        state_tasks = hv * (128 // value_tile)
-        rows_per_warp_group = threads // 128
+        state_tasks = hv * (HEAD_DIM // value_tile)
+        rows_per_warp_group = threads // HEAD_DIM
         reg_rows = value_tile // rows_per_warp_group
         conv_tasks = (channels + threads - 1) // threads if conv else 0
         per_layer = state_tasks + conv_tasks
         ni = T.dynamic("ni")
 
-        ST: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
-        CT: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        ST: T.Tensor((TABLE_ROWS * layers,), "int64")  # type: ignore[no-redef]
+        CT: T.Tensor((TABLE_ROWS * layers,), "int64")  # type: ignore[no-redef]
         PageIds: T.Tensor((ni,), key.index_dtype)  # type: ignore[no-redef]
-        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
+        P: T.Tensor((PLAN_ROWS * capacity,), "int32")  # type: ignore[no-redef]
         tasks = batch * (layers * per_layer)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - preserve nested TileLang IR scopes
             with T.SimtVF(threads=threads):
                 tid = get_thread_binding(0)
-                lane = tid % 128
+                lane = tid % HEAD_DIM
                 for wave in T.serial((tasks + block_cap - 1) // block_cap):
                     task = wave * block_cap + block
                     safe_task = T.min(task, T.max(tasks - 1, 0))
@@ -506,9 +530,9 @@ def _make_generic_commit_jit() -> Any:
                     if task < tasks:
                         count = P[row]
                         src = T.cast(PageIds[row * index_stride[0]], "int64")
-                        dst = T.cast(P[3 * capacity + row], "int64")
-                        boundary_page = T.cast(P[4 * capacity + row], "int64")
-                        boundary_step = P[5 * capacity + row]
+                        dst = T.cast(P[PLAN_FINAL_PAGE * capacity + row], "int64")
+                        boundary_page = T.cast(P[PLAN_BOUNDARY_PAGE * capacity + row], "int64")
+                        boundary_step = P[PLAN_BOUNDARY_STEP * capacity + row]
                         write_boundary = (
                             align
                             and boundary_page > 0
@@ -519,17 +543,17 @@ def _make_generic_commit_jit() -> Any:
                         )
                         if count > 0 and src > 0 and src < pages and dst > 0 and dst < pages:
                             if part < state_tasks:
-                                head = part // (128 // value_tile)
-                                v0 = (part % (128 // value_tile)) * value_tile + tid // 128
+                                head = part // (HEAD_DIM // value_tile)
+                                v0 = (part % (HEAD_DIM // value_tile)) * value_tile + tid // HEAD_DIM
                                 state = T.make_tensor_from_addr(
                                     ST[0 * layers + layer],
-                                    (pages, hv, 128, 128),
+                                    (pages, hv, HEAD_DIM, HEAD_DIM),
                                     state_dtype,
                                     strides=(ST[1 * layers + layer], ss[0], ss[1], ss[2]),
                                 )
                                 replay = T.make_tensor_from_addr(
                                     ST[2 * layers + layer],
-                                    (pages, hv, window, 257),
+                                    (pages, hv, window, REPLAY_DIM),
                                     "float32",
                                     strides=(ST[3 * layers + layer], rs[0], rs[1], rs[2]),
                                 )
@@ -538,10 +562,10 @@ def _make_generic_commit_jit() -> Any:
                                     state_values[j] = T.cast(
                                         state[src, head, v0 + j * rows_per_warp_group, lane], "float32"
                                     )
-                                for pos in T.unroll(window) if window <= 4 else T.serial(count):
-                                    if window > 4 or pos < count:
-                                        decay = replay[src, head, pos, 256]
-                                        key_val = replay[src, head, pos, 128 + lane]
+                                for pos in T.unroll(window) if window <= _SIMD_MAX_WINDOW else T.serial(count):
+                                    if window > _SIMD_MAX_WINDOW or pos < count:
+                                        decay = replay[src, head, pos, REPLAY_DECAY_OFFSET]
+                                        key_val = replay[src, head, pos, REPLAY_KEY_OFFSET + lane]
                                         for j in T.unroll(reg_rows):
                                             state_values[j] = (
                                                 state_values[j] * decay
@@ -591,8 +615,10 @@ class PlanJitKernel(_GDNTileLangJitKernel[PlanKey]):
         return _make_plan_jit()
 
     def warmup_inputs(self, compile_key: PlanKey) -> dict[str, Any]:
-        tensors = tuple(make_tilelang_warmup_tensor(torch_dtype_from_name(dt), 16) for dt in compile_key.dtypes)
-        plan = make_tilelang_warmup_tensor(torch.int32, 6 * compile_key.capacity)
+        tensors = tuple(
+            make_tilelang_warmup_tensor(torch_dtype_from_name(dt), WARMUP_ELEMENTS) for dt in compile_key.dtypes
+        )
+        plan = make_tilelang_warmup_tensor(torch.int32, PLAN_ROWS * compile_key.capacity)
         return {"compile_key": compile_key, "inputs": (*tensors, plan), "batch": 1, "width": 1, "table_stride0": 1}
 
     @kernel_launcher
@@ -616,7 +642,7 @@ class GenericCommitJitKernel(_CommitTableJitKernel[GenericCommitKey]):
         return _make_generic_commit_jit()
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=DEVICE_CACHE_SIZE)
 def _default_commit_kernels(
     device_index: int,
 ) -> tuple[PlanJitKernel, StateCommitJitKernel, CompactJitKernel, GenericCommitJitKernel]:

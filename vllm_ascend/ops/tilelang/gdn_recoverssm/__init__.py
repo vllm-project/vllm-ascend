@@ -14,10 +14,26 @@ import torch
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 HEAD_DIM = 128
-REPLAY_DIM = 2 * HEAD_DIM + 1
+# Both Verify paths write [delta, normalized key, decay] and both Commit paths read it.
+REPLAY_KEY_OFFSET = HEAD_DIM
+REPLAY_DECAY_OFFSET = REPLAY_KEY_OFFSET + HEAD_DIM
+REPLAY_DIM = REPLAY_DECAY_OFFSET + 1
+
+# Commit plan rows 0..2 hold accepted lengths (all, direct, boundary).
+# The page fields below are shared by Plan, Compact and both state kernels.
+PLAN_FINAL_PAGE = 3
+PLAN_BOUNDARY_PAGE = 4
+PLAN_BOUNDARY_STEP = 5
+PLAN_ROWS = PLAN_BOUNDARY_STEP + 1
+# Per layer: state and replay pointers with page strides, or a conv pointer with three strides.
+TABLE_ROWS = 4
+DMA_SLOTS = 2  # Alternate reads and writebacks without reusing a slot in flight.
+
+DEFAULT_RECURRENT_TILE_V = 8  # Eight 32-lane warps per block for both warmup and runtime.
 # Validated operator domain, independent of the four-step Cube specialization.
 MAX_GQA_RATIO = 16
 MAX_WINDOW = 32
+# Fallback launch caps when the caller supplies no device-specific core counts.
 DEFAULT_CUBE_BLOCKS = 32
 DEFAULT_VECTOR_BLOCKS = 64
 StateDtypeName = Literal["bfloat16", "float32"]
@@ -230,7 +246,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
                     hk,
                     hv,
                     window,
-                    8,
+                    DEFAULT_RECURRENT_TILE_V,
                     block_cap,
                     bool(use_qk_l2norm_in_kernel),
                     scale_val,

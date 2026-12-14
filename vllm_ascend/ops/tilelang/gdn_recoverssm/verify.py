@@ -12,8 +12,20 @@ from typing import Any
 import torch
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher, make_tilelang_warmup_tensor
 
-from . import DEFAULT_CUBE_BLOCKS, DEFAULT_VECTOR_BLOCKS, HEAD_DIM, MAX_GQA_RATIO, MAX_WINDOW, REPLAY_DIM
+from . import (
+    DEFAULT_CUBE_BLOCKS,
+    DEFAULT_RECURRENT_TILE_V,
+    DEFAULT_VECTOR_BLOCKS,
+    HEAD_DIM,
+    MAX_GQA_RATIO,
+    MAX_WINDOW,
+    REPLAY_DECAY_OFFSET,
+    REPLAY_DIM,
+    REPLAY_KEY_OFFSET,
+)
 from ._jit import (
+    DEVICE_CACHE_SIZE,
+    WARMUP_ELEMENTS,
     _GDNTileLangJitKernel,
     device_index_for,
     flatten_strided,
@@ -21,9 +33,19 @@ from ._jit import (
     torch_dtype_from_name,
 )
 
+# Cache immutable dispatch decisions, independently of any compiled kernels.
+_DISPATCH_CACHE_SIZE = 128
+_NORM_EPS = 1e-6  # Add before rsqrt so zero vectors have a finite inverse norm.
 _CHUNKED_WINDOW = 4
+# Each vector subcore receives its own stack of K rows followed by Q rows.
+_SUBCORES = 2
+_PROBE_STRIDE = 2 * _CHUNKED_WINDOW
+_PROBE_ROWS = _SUBCORES * _PROBE_STRIDE
 _VECTOR_THREADS = 256
-_VALUE_ROWS_PER_SID = HEAD_DIM // 2
+_VALUE_ROWS_PER_SID = HEAD_DIM // _SUBCORES
+# One recurrent warp reduces a full head row.
+_WARP_SIZE = 32
+_COLS_PER_LANE = HEAD_DIM // _WARP_SIZE
 _BF16_ALIGNMENT = 32 // 2  # 32 bytes, expressed in BF16 elements.
 
 
@@ -98,24 +120,24 @@ def _make_chunked_verify_jit() -> Any:
         ids_strides = key.ids_strides
         out_strides = key.out_strides
         ratio = hv // hk
-        height = ratio * 128
+        height = ratio * HEAD_DIM
 
         na, ng, nb, nbi, nt, nv, ns, nr, noff, nids, nout = T.dynamic("na ng nb nbi nt nv ns nr noff nids nout")
         A: T.Tensor((na,), key.al_dtype)  # type: ignore[no-redef]
         G: T.Tensor((ng,), "bfloat16")  # type: ignore[no-redef]
         B: T.Tensor((nb,), "bfloat16")  # type: ignore[no-redef]
         Bias: T.Tensor((nbi,), key.bias_dtype)  # type: ignore[no-redef]
-        Q: T.StridedTensor((nt, hk, 128), key.qs_strides, "bfloat16")  # type: ignore[no-redef]
-        K: T.StridedTensor((nt, hk, 128), key.ks_strides, "bfloat16")  # type: ignore[no-redef]
+        Q: T.StridedTensor((nt, hk, HEAD_DIM), key.qs_strides, "bfloat16")  # type: ignore[no-redef]
+        K: T.StridedTensor((nt, hk, HEAD_DIM), key.ks_strides, "bfloat16")  # type: ignore[no-redef]
         V: T.Tensor((nv,), "bfloat16")  # type: ignore[no-redef]
-        S: T.Tensor((ns, 128), "bfloat16")  # type: ignore[no-redef]
+        S: T.Tensor((ns, HEAD_DIM), "bfloat16")  # type: ignore[no-redef]
         R: T.Tensor((nr,), "float32")  # type: ignore[no-redef]
         Off: T.Tensor((noff,), key.off_dtype)  # type: ignore[no-redef]
         PageIds: T.Tensor((nids,), key.ids_dtype)  # type: ignore[no-redef]
         Out: T.Tensor((nout,), "bfloat16")  # type: ignore[no-redef]
         total_tasks = rows * hk
         waves = (total_tasks + blocks - 1) // blocks
-        with T.MixedKernel(blocks, sids=2) as (block, sid):
+        with T.MixedKernel(blocks, sids=_SUBCORES) as (block, sid):
             for wave in T.serial(waves):
                 task = wave * blocks + block
                 active_task = task < total_tasks
@@ -124,13 +146,13 @@ def _make_chunked_verify_jit() -> Any:
                 head = safe_task % hk
                 raw_page = T.min(T.max(T.cast(PageIds[row * ids_strides[0]], "int32"), 0), pages - 1)
                 page = T.if_then_else(active_task, raw_page, 0)
-                base = page * (ss_strides[0] // 128) + head * ratio * 128
-                state_l1 = T.alloc_l1((height, 128), "bfloat16")
-                probes_l1 = T.alloc_l1((16, 128), "bfloat16")
-                gram_l0c = T.alloc_l0c((16, 16), "float32")
-                projection_l0c = T.alloc_l0c((16, height), "float32")
-                projection_ub = T.alloc_shared((8, height), "float32")
-                gram_ub = T.alloc_shared((8, 16), "float32")
+                base = page * (ss_strides[0] // HEAD_DIM) + head * ratio * HEAD_DIM
+                state_l1 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
+                probes_l1 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
+                gram_l0c = T.alloc_l0c((_PROBE_ROWS, _PROBE_ROWS), "float32")
+                projection_l0c = T.alloc_l0c((_PROBE_ROWS, height), "float32")
+                projection_ub = T.alloc_shared((_PROBE_STRIDE, height), "float32")
+                gram_ub = T.alloc_shared((_PROBE_STRIDE, _PROBE_ROWS), "float32")
                 decay_ub = T.alloc_shared((ratio * L,), "float32")
                 beta_ub = T.alloc_shared((ratio * L,), "float32")
                 key_inv_norm_ub = T.alloc_shared((L,), "float32")
@@ -140,21 +162,35 @@ def _make_chunked_verify_jit() -> Any:
                 # dual_copy remains uniform while tail blocks write no outputs.
                 begin = T.if_then_else(active_task, T.cast(Off[row * off_strides[0]], "int64"), T.int64(0))
                 end = T.if_then_else(active_task, T.cast(Off[(row + 1) * off_strides[0]], "int64"), T.int64(0))
-                if active_task and begin == row * 4 and row * 4 + 4 <= nt:
-                    for copy in T.unroll(2):
-                        T.copy(K[row * 4 : row * 4 + 4, head, 0:128], probes_l1[copy * 8 : copy * 8 + 4, 0:128])
-                        T.copy(Q[row * 4 : row * 4 + 4, head, 0:128], probes_l1[copy * 8 + 4 : copy * 8 + 8, 0:128])
-                elif begin + 4 <= nt:
-                    for copy in T.unroll(2):
-                        T.copy(K[begin : begin + 4, head, 0:128], probes_l1[copy * 8 : copy * 8 + 4, 0:128])
-                        T.copy(Q[begin : begin + 4, head, 0:128], probes_l1[copy * 8 + 4 : copy * 8 + 8, 0:128])
+                if active_task and begin == row * L and row * L + L <= nt:
+                    for copy in T.unroll(_SUBCORES):
+                        T.copy(
+                            K[row * L : row * L + L, head, 0:HEAD_DIM],
+                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+                        )
+                        T.copy(
+                            Q[row * L : row * L + L, head, 0:HEAD_DIM],
+                            probes_l1[copy * _PROBE_STRIDE + L : copy * _PROBE_STRIDE + _PROBE_STRIDE, 0:HEAD_DIM],
+                        )
+                elif begin + L <= nt:
+                    for copy in T.unroll(_SUBCORES):
+                        T.copy(
+                            K[begin : begin + L, head, 0:HEAD_DIM],
+                            probes_l1[copy * _PROBE_STRIDE : copy * _PROBE_STRIDE + L, 0:HEAD_DIM],
+                        )
+                        T.copy(
+                            Q[begin : begin + L, head, 0:HEAD_DIM],
+                            probes_l1[copy * _PROBE_STRIDE + L : copy * _PROBE_STRIDE + _PROBE_STRIDE, 0:HEAD_DIM],
+                        )
                 else:
-                    for copy in T.unroll(2):
-                        for pos in T.unroll(4):
+                    for copy in T.unroll(_SUBCORES):
+                        for pos in T.unroll(L):
                             valid_row = T.if_then_else(begin + pos < end, begin + pos, 0)
-                            T.copy(K[valid_row, head, 0:128], probes_l1[copy * 8 + pos, 0:128])
-                            T.copy(Q[valid_row, head, 0:128], probes_l1[copy * 8 + 4 + pos, 0:128])
-                T.copy(S[base : base + height, 0:128], state_l1)
+                            T.copy(K[valid_row, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + pos, 0:HEAD_DIM])
+                            T.copy(
+                                Q[valid_row, head, 0:HEAD_DIM], probes_l1[copy * _PROBE_STRIDE + L + pos, 0:HEAD_DIM]
+                            )
+                T.copy(S[base : base + height, 0:HEAD_DIM], state_l1)
                 # Each AIV gets a copy of the K/Q rows projected onto the initial state.
                 T.gemm(probes_l1, state_l1, projection_l0c, transpose_B=True, clear_accum=True)
                 T.dual_copy(projection_l0c, projection_ub)
@@ -162,7 +198,7 @@ def _make_chunked_verify_jit() -> Any:
                 T.gemm(probes_l1, probes_l1, gram_l0c, transpose_B=True, clear_accum=True)
                 T.dual_copy(gram_l0c, gram_ub)
 
-                with T.SimtVF(threads=256):
+                with T.SimtVF(threads=_VECTOR_THREADS):
                     tid = get_thread_binding(0)
                     gate_page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
                     # Gate and normalization coefficients are independent of V.
@@ -197,15 +233,15 @@ def _make_chunked_verify_jit() -> Any:
                         key_inv_norm = T.alloc_var("float32", init=1.0)
                         query_inv_norm = T.alloc_var("float32", init=1.0)
                         if begin + tid < end and gate_page > 0 and gate_page < pages:
-                            key_inv_norm = T.rsqrt(gram_ub[tid, tid] + 1e-6) if normalize else 1.0
-                            query_inv_norm = T.rsqrt(gram_ub[L + tid, L + tid] + 1e-6) if normalize else 1.0
+                            key_inv_norm = T.rsqrt(gram_ub[tid, tid] + _NORM_EPS) if normalize else 1.0
+                            query_inv_norm = T.rsqrt(gram_ub[L + tid, L + tid] + _NORM_EPS) if normalize else 1.0
                         key_inv_norm_ub[tid] = key_inv_norm
                         query_inv_norm_ub[tid] = query_inv_norm
                     # All threads, including padded value lanes, participate.
                     T.evaluate(T.tvm_storage_sync("shared"))
-                    if tid < ratio * 64:
-                        h = head * ratio + tid // 64
-                        v = sid * 64 + tid % 64
+                    if tid < ratio * _VALUE_ROWS_PER_SID:
+                        h = head * ratio + tid // _VALUE_ROWS_PER_SID
+                        v = sid * _VALUE_ROWS_PER_SID + tid % _VALUE_ROWS_PER_SID
                         begin = T.if_then_else(active_task, T.cast(Off[row * off_strides[0]], "int64"), T.int64(0))
                         end = T.if_then_else(active_task, T.cast(Off[(row + 1) * off_strides[0]], "int64"), T.int64(0))
                         page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
@@ -225,11 +261,12 @@ def _make_chunked_verify_jit() -> Any:
                                     step_query_inv_norm = query_inv_norm_ub[t]
                                     prediction = T.alloc_var(
                                         "float32",
-                                        init=cumulative_decay * projection_ub[t, (h % ratio) * 128 + v],
+                                        init=cumulative_decay * projection_ub[t, (h % ratio) * REPLAY_KEY_OFFSET + v],
                                     )
                                     output = T.alloc_var(
                                         "float32",
-                                        init=cumulative_decay * projection_ub[L + t, (h % ratio) * 128 + v],
+                                        init=cumulative_decay
+                                        * projection_ub[L + t, (h % ratio) * REPLAY_KEY_OFFSET + v],
                                     )
                                     for j in T.unroll(t):
                                         update_weights[j] = update_weights[j] * decay
@@ -247,7 +284,7 @@ def _make_chunked_verify_jit() -> Any:
                                     )
                                     record = page * rs_strides[0] + h * rs_strides[1] + t * rs_strides[2]
                                     R[record + v * rs_strides[3]] = correction
-                                    R[record + (128 + v) * rs_strides[3]] = (
+                                    R[record + (REPLAY_KEY_OFFSET + v) * rs_strides[3]] = (
                                         T.cast(
                                             K[token, head, v],
                                             "float32",
@@ -255,7 +292,7 @@ def _make_chunked_verify_jit() -> Any:
                                         * key_inv_norms[t]
                                     )
                                     if v == 0:
-                                        R[record + 256 * rs_strides[3]] = decay
+                                        R[record + REPLAY_DECAY_OFFSET * rs_strides[3]] = decay
                                     Out[token * out_strides[0] + h * out_strides[1] + v * out_strides[2]] = T.cast(
                                         output, "bfloat16"
                                     )
@@ -276,7 +313,7 @@ def _make_recurrent_verify_jit() -> Any:
     def warp_sum(x):
         # Five butterfly stages broadcast the sum to every lane of one value row.
         for j in T.unroll(5):
-            x[0] = x[0] + T.call_extern("float32", "__shfl_xor", x[0], 1 << j, 32)
+            x[0] = x[0] + T.call_extern("float32", "__shfl_xor", x[0], 1 << j, _WARP_SIZE)
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def gdn_recoverssm_verify_recurrent(
@@ -292,8 +329,8 @@ def _make_recurrent_verify_jit() -> Any:
         scale = key.scale
         sp_beta = key.sp_beta
         threshold = key.threshold
-        lanes = 32
-        value_tiles = 128 // tile_v
+        lanes = _WARP_SIZE
+        value_tiles = HEAD_DIM // tile_v
 
         n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11 = T.dynamic("n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11")
         A: T.Tensor((n0,), dtypes[0])  # type: ignore[no-redef]
@@ -323,24 +360,24 @@ def _make_recurrent_verify_jit() -> Any:
                         page = T.cast(Id[row * indices[0]], "int64")
                         begin = T.cast(Off[row * starts[0]], "int64")
                         end = T.cast(Off[(row + 1) * starts[0]], "int64")
-                        state = T.alloc_local((4,), "float32")
-                        key_vec = T.alloc_local((4,), "float32")
-                        query = T.alloc_local((4,), "float32")
+                        state = T.alloc_local((_COLS_PER_LANE,), "float32")
+                        key_vec = T.alloc_local((_COLS_PER_LANE,), "float32")
+                        query = T.alloc_local((_COLS_PER_LANE,), "float32")
                         # Accumulate squared norms, then reuse each scalar for its reciprocal square root.
                         key_norm_acc = T.alloc_local((1,), "float32")
                         query_norm_acc = T.alloc_local((1,), "float32")
                         dot = T.alloc_local((1,), "float32")
                         if page > 0 and page < pages and begin < end:
-                            for j in T.unroll(4):
+                            for j in T.unroll(_COLS_PER_LANE):
                                 state[j] = T.cast(
-                                    S[page * ss[0] + h * ss[1] + vr * ss[2] + (lane + j * 32) * ss[3]], "float32"
+                                    S[page * ss[0] + h * ss[1] + vr * ss[2] + (lane + j * lanes) * ss[3]], "float32"
                                 )
                             for pos in T.serial(end - begin):
                                 t = begin + pos
                                 key_norm_acc[0] = 0.0
                                 query_norm_acc[0] = 0.0
-                                for j in T.unroll(4):
-                                    col = lane + j * 32
+                                for j in T.unroll(_COLS_PER_LANE):
+                                    col = lane + j * lanes
                                     key_vec[j] = T.cast(K[t * ks[0] + kh * ks[1] + col * ks[2]], "float32")
                                     query[j] = T.cast(Q[t * qs[0] + kh * qs[1] + col * qs[2]], "float32")
                                     if normalize:
@@ -349,8 +386,8 @@ def _make_recurrent_verify_jit() -> Any:
                                 if normalize:
                                     warp_sum(key_norm_acc)
                                     warp_sum(query_norm_acc)
-                                    key_norm_acc[0] = T.rsqrt(key_norm_acc[0] + 1e-6)
-                                    query_norm_acc[0] = T.rsqrt(query_norm_acc[0] + 1e-6)
+                                    key_norm_acc[0] = T.rsqrt(key_norm_acc[0] + _NORM_EPS)
+                                    query_norm_acc[0] = T.rsqrt(query_norm_acc[0] + _NORM_EPS)
                                 gate_input = T.cast(G[t * ga[0] + h * ga[1]], "float32") + T.cast(
                                     Bias[h * bias[0]], "float32"
                                 )
@@ -365,7 +402,7 @@ def _make_recurrent_verify_jit() -> Any:
                                 gate = T.cast(B[t * gb[0] + h * gb[1]], "float32")
                                 beta = 1.0 / (1.0 + T.exp(-gate))
                                 dot[0] = 0.0
-                                for j in T.unroll(4):
+                                for j in T.unroll(_COLS_PER_LANE):
                                     if normalize:
                                         key_vec[j] *= key_norm_acc[0]
                                         query[j] *= query_norm_acc[0]
@@ -378,14 +415,14 @@ def _make_recurrent_verify_jit() -> Any:
                                 if lane == 0:
                                     R[record + vr * rs[3]] = correction
                                 dot[0] = 0.0
-                                for j in T.unroll(4):
+                                for j in T.unroll(_COLS_PER_LANE):
                                     state[j] += correction * key_vec[j]
                                     dot[0] += state[j] * query[j]
                                     if vr == 0:
-                                        R[record + (128 + lane + j * 32) * rs[3]] = key_vec[j]
+                                        R[record + (REPLAY_KEY_OFFSET + lane + j * lanes) * rs[3]] = key_vec[j]
                                 warp_sum(dot)
                                 if vr == 0 and lane == 0:
-                                    R[record + 256 * rs[3]] = decay
+                                    R[record + REPLAY_DECAY_OFFSET * rs[3]] = decay
                                 if lane == 0:
                                     Out[t * os[0] + h * os[1] + vr * os[2]] = T.cast(dot[0] * scale, "bfloat16")
                         else:
@@ -407,17 +444,21 @@ class ChunkedVerifyJitKernel(_GDNTileLangJitKernel[ChunkedVerifyKey]):
             "compile_key": compile_key,
             "tensors": (
                 make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.al_dtype), compile_key.hv),
-                make_tilelang_warmup_tensor(torch.bfloat16, 16),
-                make_tilelang_warmup_tensor(torch.bfloat16, 16),
+                make_tilelang_warmup_tensor(torch.bfloat16, WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch.bfloat16, WARMUP_ELEMENTS),
                 make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.bias_dtype), compile_key.hv),
-                make_tilelang_warmup_tensor(torch.bfloat16, 4, compile_key.hk, 128, strides=compile_key.qs_strides),
-                make_tilelang_warmup_tensor(torch.bfloat16, 4, compile_key.hk, 128, strides=compile_key.ks_strides),
-                make_tilelang_warmup_tensor(torch.bfloat16, 16),
-                make_tilelang_warmup_tensor(torch.bfloat16, 128, 128),
-                make_tilelang_warmup_tensor(torch.float32, 16),
-                make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.off_dtype), 16),
-                make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.ids_dtype), 16),
-                make_tilelang_warmup_tensor(torch.bfloat16, 16),
+                make_tilelang_warmup_tensor(
+                    torch.bfloat16, _CHUNKED_WINDOW, compile_key.hk, HEAD_DIM, strides=compile_key.qs_strides
+                ),
+                make_tilelang_warmup_tensor(
+                    torch.bfloat16, _CHUNKED_WINDOW, compile_key.hk, HEAD_DIM, strides=compile_key.ks_strides
+                ),
+                make_tilelang_warmup_tensor(torch.bfloat16, WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch.bfloat16, HEAD_DIM, HEAD_DIM),
+                make_tilelang_warmup_tensor(torch.float32, WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.off_dtype), WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch_dtype_from_name(compile_key.ids_dtype), WARMUP_ELEMENTS),
+                make_tilelang_warmup_tensor(torch.bfloat16, WARMUP_ELEMENTS),
             ),
             "rows": 1,
             "pages": 2,
@@ -437,7 +478,9 @@ class RecurrentVerifyJitKernel(_GDNTileLangJitKernel[RecurrentVerifyKey]):
         return _make_recurrent_verify_jit()
 
     def warmup_inputs(self, compile_key: RecurrentVerifyKey) -> dict[str, Any]:
-        tensors = tuple(make_tilelang_warmup_tensor(torch_dtype_from_name(dt), 16) for dt in compile_key.dtypes)
+        tensors = tuple(
+            make_tilelang_warmup_tensor(torch_dtype_from_name(dt), WARMUP_ELEMENTS) for dt in compile_key.dtypes
+        )
         return {"compile_key": compile_key, "tensors": tensors, "rows": 1, "pages": 2}
 
     @kernel_launcher
@@ -447,7 +490,7 @@ class RecurrentVerifyJitKernel(_GDNTileLangJitKernel[RecurrentVerifyKey]):
         return (), (*tensors, rows, pages), {"key": compile_key}
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=DEVICE_CACHE_SIZE)
 def _default_verify_kernels(device_index: int) -> tuple[ChunkedVerifyJitKernel, RecurrentVerifyJitKernel]:
     del device_index
     return ChunkedVerifyJitKernel(), RecurrentVerifyJitKernel()
@@ -471,7 +514,7 @@ def prepare(
     softplus_threshold: float = 20.0,
     use_qk_l2norm_in_kernel: bool = True,
     out: torch.Tensor | None = None,
-    tile_v: int = 8,
+    tile_v: int = DEFAULT_RECURRENT_TILE_V,
     block_cap: int = DEFAULT_VECTOR_BLOCKS,
 ) -> tuple[torch.Tensor, tuple[Any, ...], tuple[torch.Tensor, ...]]:
     if q.ndim != 4 or q.shape[0] != 1 or q.shape[-1] != HEAD_DIM or k.shape != q.shape:
@@ -496,6 +539,7 @@ def prepare(
         raise ValueError("invalid checkpoint or replay shape")
     if query_start_loc.shape != (state_indices.numel() + 1,) or state_indices.ndim != 1:
         raise ValueError("expected one page ID per request and B+1 offsets")
+    # One 32-lane warp per value row gives 128, 256 or 512 threads per block.
     if tokens > state_indices.numel() * spec_query_len or tile_v not in (4, 8, 16) or block_cap < 0:
         raise ValueError("invalid window capacity or tile_v")
     if a.shape not in ((tokens, hv), (1, tokens, hv)) or b.shape not in ((tokens, hv), (1, tokens, hv)):
@@ -555,7 +599,7 @@ def prepare(
     return out, config, args
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=_DISPATCH_CACHE_SIZE)
 def supports_chunked_verify(
     window: int, state_dtype: str, heads_per_key: int, checkpoint_stride: tuple[int, ...], checkpoint_offset: int
 ) -> bool:
@@ -648,6 +692,7 @@ def verify(
             threshold,
         )
         # Keep Q and K strided for Cube. Flatten the page pool without copying padding.
+        # Only Q and K retain their token/head strides for the Cube copies.
         tensors = tuple(t if i in (4, 5) else flatten_strided(t) for i, t in enumerate(inputs))
         chunked_kernel(chunked_key, (*tensors[:7], tensors[7].reshape(-1, HEAD_DIM), *tensors[8:]), rows, pages)
     else:

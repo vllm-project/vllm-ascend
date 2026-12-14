@@ -11,10 +11,17 @@ Non-contiguous channels retain a scalar SIMT path for correctness.
 from dataclasses import dataclass
 from typing import Any
 
+from . import DMA_SLOTS, PLAN_BOUNDARY_PAGE, PLAN_BOUNDARY_STEP, PLAN_FINAL_PAGE, PLAN_ROWS, TABLE_ROWS
 from ._jit import _CommitTableJitKernel
 
+# Reserve 128 KiB for staged histories. Tile whole SIMT blocks for the strided fallback.
+_HISTORY_UB_BYTES = 128 * 1024
+_COMPACT_THREADS = 256
 
-def compact_geometry(channels: int, hist: int, conv_dtype: str, align: bool, threads: int = 256) -> tuple[int, int]:
+
+def compact_geometry(
+    channels: int, hist: int, conv_dtype: str, align: bool, threads: int = _COMPACT_THREADS
+) -> tuple[int, int]:
     """Budget at most 128 KiB UB; use a whole channel row when it fits.
 
     Two rotating slots each hold final and, for align, boundary history.
@@ -23,8 +30,8 @@ def compact_geometry(channels: int, hist: int, conv_dtype: str, align: bool, thr
     """
     item_bytes = 2 if conv_dtype in ("bfloat16", "float16") else 4
     histories = 2 if align else 1
-    bytes_per_channel = 2 * histories * hist * item_bytes
-    max_channels = (128 * 1024 // bytes_per_channel // threads) * threads
+    bytes_per_channel = DMA_SLOTS * histories * hist * item_bytes
+    max_channels = (_HISTORY_UB_BYTES // bytes_per_channel // threads) * threads
     if max_channels < threads:
         raise ValueError("convolution history exceeds the UB budget")
     tile = min(((channels + threads - 1) // threads) * threads, max_channels)
@@ -45,7 +52,7 @@ class CompactKey:
     align: bool
     block_cap: int
     shared_dim_stride: int | None
-    threads: int = 256
+    threads: int = _COMPACT_THREADS
     channel_tile: int | None = None
 
 
@@ -77,19 +84,19 @@ def _make_compact_jit() -> Any:
         chunks = (channels + channel_tile - 1) // channel_tile
         ni = T.dynamic("ni")
 
-        ST: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
-        CT: T.Tensor((4 * layers,), "int64")  # type: ignore[no-redef]
+        ST: T.Tensor((TABLE_ROWS * layers,), "int64")  # type: ignore[no-redef]
+        CT: T.Tensor((TABLE_ROWS * layers,), "int64")  # type: ignore[no-redef]
         PageIds: T.Tensor((ni,), key.index_dtype)  # type: ignore[no-redef]
-        P: T.Tensor((6 * capacity,), "int32")  # type: ignore[no-redef]
+        P: T.Tensor((PLAN_ROWS * capacity,), "int32")  # type: ignore[no-redef]
 
         tasks = batch * (layers * chunks)
         with T.Kernel(block_cap) as block:  # noqa: SIM117 - TileLang scopes
-            final_ub = T.alloc_shared((2, hist, channel_tile), conv_dtype)
-            boundary_ub = T.alloc_shared((2, hist, channel_tile), conv_dtype)
-            for slot in T.unroll(2):
+            final_ub = T.alloc_shared((DMA_SLOTS, hist, channel_tile), conv_dtype)
+            boundary_ub = T.alloc_shared((DMA_SLOTS, hist, channel_tile), conv_dtype)
+            for slot in T.unroll(DMA_SLOTS):
                 T.ascend_set_flag("MTE3_MTE2", slot)
             for wave in T.serial((tasks + block_cap - 1) // block_cap):
-                slot = wave % 2
+                slot = wave % DMA_SLOTS
                 task = wave * block_cap + block
                 safe_task = T.min(task, T.max(tasks - 1, 0))
                 row = safe_task // (layers * chunks)
@@ -100,9 +107,9 @@ def _make_compact_jit() -> Any:
                     count = P[row]
                     if count > 0:
                         src = T.cast(PageIds[row * index_stride[0]], "int64")
-                        dst = T.cast(P[3 * capacity + row], "int64")
-                        boundary_page = T.cast(P[4 * capacity + row], "int64") if align else T.int64(0)
-                        boundary_step = P[5 * capacity + row] if align else 0
+                        dst = T.cast(P[PLAN_FINAL_PAGE * capacity + row], "int64")
+                        boundary_page = T.cast(P[PLAN_BOUNDARY_PAGE * capacity + row], "int64") if align else T.int64(0)
+                        boundary_step = P[PLAN_BOUNDARY_STEP * capacity + row] if align else 0
                         write_boundary = (
                             align
                             and boundary_page > 0
@@ -112,6 +119,7 @@ def _make_compact_jit() -> Any:
                             and boundary_page != dst
                         )
                         if src > 0 and src < pages and dst > 0 and dst < pages:
+                            # CT stores the base address, then page, channel and history strides.
                             if CT[2 * layers + layer] == 1 if shared_dim_stride is None else shared_dim_stride == 1:
                                 cache = T.make_tensor_from_addr(
                                     CT[layer],
@@ -170,7 +178,7 @@ def _make_compact_jit() -> Any:
                                             for j in T.unroll(hist):
                                                 cache_fallback[dst, channel, j] = final_hist[j]
                                 T.ascend_pipe_barrier("PIPE_ALL")
-            for slot in T.unroll(2):
+            for slot in T.unroll(DMA_SLOTS):
                 T.ascend_wait_flag("MTE3_MTE2", slot)
 
     return compact_dma
