@@ -15,9 +15,7 @@ def gather_patches(pixels, offsets, patch_size, mean, clip_std, std):
         + channels
     )
     values = pixels.flatten().index_select(0, gather.flatten()).view_as(gather).float()
-    mean, clip_std, std = (
-        torch.tensor(t, device=pixels.device) for t in (mean, clip_std, std)
-    )
+    mean, clip_std, std = (torch.tensor(t, device=pixels.device) for t in (mean, clip_std, std))
     normalized = ((values / 255 - mean) / clip_std).to(pixels.dtype)
     return (2 * (normalized.float() * std + mean) - 1).to(pixels.dtype).flatten(1)
 
@@ -47,12 +45,8 @@ def embed_tokens(
         )
         pos = pos.squeeze(0).permute(1, 2, 0).reshape(count, -1).to(patches.dtype)
         rows = patch_rows[offset + 1 : offset + count + 1].long()
-        image_patches = (patches.index_select(0, rows).float() + pos.float()).to(
-            patches.dtype
-        )
-        cls = (
-            (class_embed.float() + class_position.float()).to(patches.dtype).view(1, -1)
-        )
+        image_patches = (patches.index_select(0, rows).float() + pos.float()).to(patches.dtype)
+        cls = (class_embed.float() + class_position.float()).to(patches.dtype).view(1, -1)
         chunks.append(torch.cat((cls, image_patches)))
         offset += count + 1
     hidden = pre_norm(torch.cat(chunks).contiguous())
@@ -68,18 +62,14 @@ def residual_norm(hidden, update, gamma, norm):
 def vision_attention(self, hidden, metadata):
     qkv = self.qkv_proj(hidden)
     q, k, v = qkv.reshape(-1, 3, self.num_heads, self.head_dim).unbind(1)
-    exponents = [
-        10000.0 ** (-dim / self.head_dim) for dim in range(0, self.head_dim, 4)
-    ]
+    exponents = [10000.0 ** (-dim / self.head_dim) for dim in range(0, self.head_dim, 4)]
     freq = torch.tensor(exponents, device=hidden.device)
     angles = (metadata.meta[:, [1, 0]].float() + 1).unsqueeze(-1) * freq
     cos, sin = angles.flatten(1).cos()[:, None], angles.flatten(1).sin()[:, None]
 
     def rotate(tensor):
         even, odd = tensor.float().unflatten(-1, (-1, 2)).unbind(-1)
-        return torch.stack(
-            (even * cos - odd * sin, even * sin + odd * cos), -1
-        ).flatten(-2)
+        return torch.stack((even * cos - odd * sin, even * sin + odd * cos), -1).flatten(-2)
 
     q, k = rotate(q).to(v.dtype), rotate(k).to(v.dtype)
     encoded = self.mm_attention.forward_oot(

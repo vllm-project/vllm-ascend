@@ -53,17 +53,13 @@ def _decode_conv(
         prior = pos - lag
         cached = row - lag < start
         valid = (slot >= 0) & (prior >= 0)
-        previous_block = tl.load(
-            blocks + request * sb0 + tl.maximum(prior, 0) // N, cached & valid, 0
-        ).to(tl.int64)
+        previous_block = tl.load(blocks + request * sb0 + tl.maximum(prior, 0) // N, cached & valid, 0).to(tl.int64)
         past = tl.load(
             cache + previous_block * sc0 + (tl.maximum(prior, 0) % N) * sc2 + channel,
             valid_col & cached & valid,
             0,
         ).to(tl.float32)
-        recent = tl.load(
-            x + tl.maximum(row - lag, 0) * sx0 + col, valid_col & ~cached & valid, 0
-        ).to(tl.float32)
+        recent = tl.load(x + tl.maximum(row - lag, 0) * sx0 + col, valid_col & ~cached & valid, 0).to(tl.float32)
         if DYNAMIC:
             tap = tl.load(weights + lag * sw0 + col * sw1, valid_col, 0).to(tl.float32)
             delta = tl.load(dynamic + row * sd0 + head * W + lag, valid_col, 0)
@@ -76,15 +72,10 @@ def _decode_conv(
     if ADDEND:
         extra = tl.load(addend + row * C + col, valid_col, 0).to(tl.float32)
         if RESIDUAL:
-            extra = (
-                tl.load(residual + row * C + col, valid_col, 0).to(tl.float32) + extra
-            )
+            extra = tl.load(residual + row * C + col, valid_col, 0).to(tl.float32) + extra
         value = (value.to(tl.float32) + extra).to(x.dtype.element_ty)
     tl.store(
-        cache
-        + (tl.maximum(slot, 0) // N) * sc0
-        + (tl.maximum(slot, 0) % N) * sc2
-        + channel,
+        cache + (tl.maximum(slot, 0) // N) * sc0 + (tl.maximum(slot, 0) % N) * sc2 + channel,
         current,
         valid_col & (slot >= 0),
     )
@@ -142,17 +133,13 @@ def _prefill_conv(
         prior = pos - lag
         cached = row - lag < start
         valid = valid_row & (slot >= 0) & (prior >= 0)
-        previous_block = tl.load(
-            blocks + request * sb0 + tl.maximum(prior, 0) // N, cached & valid, 0
-        ).to(tl.int64)
+        previous_block = tl.load(blocks + request * sb0 + tl.maximum(prior, 0) // N, cached & valid, 0).to(tl.int64)
         past = tl.load(
             cache + previous_block * sc0 + (tl.maximum(prior, 0) % N) * sc2 + channel,
             valid_col & cached & valid,
             0,
         ).to(tl.float32)
-        recent = tl.load(
-            x + tl.maximum(row - lag, 0) * sx0 + col, valid_col & ~cached & valid, 0
-        ).to(tl.float32)
+        recent = tl.load(x + tl.maximum(row - lag, 0) * sx0 + col, valid_col & ~cached & valid, 0).to(tl.float32)
         if DYNAMIC:
             tap = tl.load(weights + lag * sw0 + col * sw1, col < C, 0).to(tl.float32)
             delta = tl.load(dynamic + row * sd0 + head * W + lag, valid_col, 0)
@@ -165,15 +152,10 @@ def _prefill_conv(
     if ADDEND:
         extra = tl.load(addend + row * C + col, valid_col, 0).to(tl.float32)
         if RESIDUAL:
-            extra = (
-                tl.load(residual + row * C + col, valid_col, 0).to(tl.float32) + extra
-            )
+            extra = tl.load(residual + row * C + col, valid_col, 0).to(tl.float32) + extra
         value = (value.to(tl.float32) + extra).to(x.dtype.element_ty)
     tl.store(
-        cache
-        + (tl.maximum(slot, 0) // N) * sc0
-        + (tl.maximum(slot, 0) % N) * sc2
-        + channel,
+        cache + (tl.maximum(slot, 0) // N) * sc0 + (tl.maximum(slot, 0) % N) * sc2 + channel,
         current,
         valid_col & (slot >= 0),
     )
@@ -211,9 +193,7 @@ def install():
             or x.stride(1) != 1
             or cache.stride(-1) != 1
             or (dynamic is not None and dynamic.stride(-1) != 1)
-            or any(
-                t is not None and not t.is_contiguous() for t in (addend, residual, out)
-            )
+            or any(t is not None and not t.is_contiguous() for t in (addend, residual, out))
         ):
             return reference(
                 x,
@@ -266,9 +246,7 @@ def install():
             tile,
         )
         if tokens <= 16:
-            _decode_conv[(tokens, triton.cdiv(channels, tile))](
-                *args, num_warps=4, enable_fp_fusion=False
-            )
+            _decode_conv[(tokens, triton.cdiv(channels, tile))](*args, num_warps=4, enable_fp_fusion=False)
         else:
             row_tile = 8 if dynamic is None else 1
             _prefill_conv[(triton.cdiv(tokens, row_tile), triton.cdiv(channels, tile))](

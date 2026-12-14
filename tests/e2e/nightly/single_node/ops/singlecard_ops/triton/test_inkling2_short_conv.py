@@ -34,9 +34,7 @@ def test_inkling2_prefill_short_conv_replay(rows, dynamic):
     output = torch.empty((rows, channels), dtype=x.dtype, device=device)
 
     split = rows // 2
-    pos = torch.cat(
-        (torch.arange(124, 124 + split), torch.arange(259, 259 + rows - split))
-    )
+    pos = torch.cat((torch.arange(124, 124 + split), torch.arange(259, 259 + rows - split)))
     req = (torch.arange(rows) >= split).long()
     blocks = torch.arange(12, dtype=torch.int32).reshape(2, 6)
 
