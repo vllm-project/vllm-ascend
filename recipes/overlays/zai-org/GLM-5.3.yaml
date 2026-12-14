@@ -1,13 +1,20 @@
 # Source: https://github.com/vllm-project/vllm/blob/52a65d7b19e9e3ad86bf1e3b6954e4e11eeec7da/recipes/models/zai-org/GLM-5.3.yaml
 # Extracted with vllm-project/recipes@b08ad73889f9e33319d8ac9c887dec6a0975c55d.
 meta:
+  default_variant:
+    ascend_910b: ascend_w8a8c8
+    ascend_950dt: ascend_w8a8c8_mxfp8
   hardware:
     ascend_950pr_8x: verified
+    ascend_950dt: verified
     ascend_910b: verified
 hardware_notes:
   ascend_950pr_8x:
     title: vLLM Ascend A5 image required
     body: Single-node TP8 on 8×950PR. Pin quay.io/ascend/vllm-ascend:nightly-main-a5 and overlay vllm-ascend#15346 for native FP8. EP is not available on this interconnect. Set HCCL_BUFFSIZE=1024 before launch.
+  ascend_950dt: 
+    title: mxfp8 W8A8C8 prefill/decode disaggregation on Ascend 950DT
+    body: Validated on 4 nodes x 8 NPU (32x Ascend 950DT, 96 GB HBM each), prefill pool 2 nodes at PCP 8 x DP 2 and decode pool 2 nodes at DP16 x TP1.
   ascend_910b:
     title: W8A8C8 prefill/decode disaggregation on Ascend 910B
     body: Validated on 8 nodes x 8 NPU (64x Ascend 910B, 64 GB HBM each), prefill pool 4 nodes at PP 4 x TP8 x DP1 and decode pool 4 nodes at DP16 x TP2
@@ -15,6 +22,9 @@ hardware_notes:
       label: vLLM Ascend GLM-5.2 & 5.3 tutorial
       href: https://docs.vllm.ai/projects/ascend/en/v0.30.0/tutorials/models/GLM5.2.html      
 strategy_hardware:
+  single_node_tp:
+    ascend_910b: unsupported
+    ascend_950dt: unsupported
   single_node_tep:
     npu: unsupported
   multi_node_tp:
@@ -27,8 +37,11 @@ strategy_hardware:
     npu: unsupported
   pd_cluster:
     npu: unsupported
+    ascend_950dt: supported
     ascend_910b: supported
 strategy_min_gpus:
+  ascend_950dt:
+    pd_cluster: 32
   ascend_910b:
     pd_cluster: 64
 features:
@@ -73,12 +86,18 @@ variants:
   ascend_w8a8c8:
     hub: modelscope
     model_id: Eco-Tech/GLM-5.3-w8a8c8
-    label: W8A8C8
+    label: W8A8C8 (ASCEND)
     precision: int8
     vram_minimum_gb: 855
-    description: 'ModelSlim INT8 w8a8c8 checkpoint measured on a 8-node Ascend 910B, Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8.'
+    description: 'ModelSlim INT8 w8a8c8 checkpoint measured on 8 nodes Ascend 910B, Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8.'
     supported_hardware:
       - ascend_910b
+    supported_features:
+      - tool_calling
+      - reasoning
+      - spec_decoding
+    default_modes:
+      spec_decoding: mtp
     min_vllm_version: '0.30.0'
     extra_args:
       - '--enable-expert-parallel'
@@ -115,24 +134,69 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
+  ascend_w8a8c8_mxfp8:
+    hub: modelscope
+    model_id: Eco-Tech/GLM-5.3-W8A8C8-mxfp8
+    label: W8A8C8 MXFP8 (ASCEND)
+    precision: mxfp8
+    vram_minimum_gb: 944
+    description: 'ModelSlim mxfp8 W8A8C8 checkpoint measured on 4 nodes Ascend 950DT. Published on ModelScope at https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8.'
+    supported_hardware:
+      - ascend_950dt
+    supported_features:
+      - tool_calling
+      - reasoning
+      - spec_decoding
+    default_modes:
+      spec_decoding: mtp
+    min_vllm_version: '0.32.0'
+    extra_args:
+      - '--enable-expert-parallel'
+      - '--served-model-name'
+      - glm
+      - '--gpu-memory-utilization'
+      - '0.95'
+      - '--trust-remote-code'
+      - '--quantization'
+      - ascend
+      - '--enable-prefix-caching'
+      - '--kv-cache-dtype'
+      - fp8
+      - '--attention-config'
+      - '{"indexer_kv_dtype": "fp8"}'
+      - '--max-model-len'
+      - '135000'
+      - '--tokenizer-mode'
+      - 'auto'
+      - '--async-scheduling'
+    extra_env:
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    hardware_overrides:
+      ascend_950dt:
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a5
+        docker_shm_size: "512g"
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
 presets:
   ascend_a2_w8a8c8_pd:
     label: W8A8C8 PD (1P + 1D)
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w8a8c8]
-    default: false
+    default: true
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
+      features:
+        spec_decoding: true
     workload: 'Prefill/decode disaggregation, 1M context, 8 nodes x 8 Ascend 910B'
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0
     runbook: |
-      Transcribed from a validated 8-node x 8 NPU (Ascend 910B) W8A8 PD
-      deployment: prefill pool 4 nodes DP1 x TP8 x PP4, decode pool 4 nodes DP16 x TP2
-      (see the linked tutorial runbook).
+      Transcribed from a validated 8-node x 8 NPU (Ascend 910B) W8A8C8 PD deployment: 
+      prefill pool 4 nodes DP1 x TP8 x PP4, decode pool 4 nodes DP16 x TP2.
     roles:
       prefill:
         nodes: 4
@@ -149,8 +213,6 @@ presets:
           - '--enforce-eager'
           - '--additional-config'
           - '{"enable_flashcomm1":true,"enable_shared_expert_dp":true,"ascend_compilation_config":{"fuse_muls_add":true}}'
-          - '--speculative-config'
-          - '{"method": "deepseek_mtp", "num_speculative_tokens": 1, "enforce_eager": true}'
         env:
           VLLM_PP_LAYER_PARTITION: 20,20,20,18
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -159,6 +221,10 @@ presets:
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
+          --speculative-config:
+            method: deepseek_mtp
+            num_speculative_tokens: 1
+            enforce_eager: true
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
             kv_role: kv_producer
@@ -187,8 +253,6 @@ presets:
           - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
           - '--additional-config'
           - '{"recompute_scheduler_enable":true,"enable_sparse_sfa_c8":true,"enable_sparse_li_c8":true,"enable_shared_expert_dp":true}'
-          - '--speculative-config' 
-          - '{"num_speculative_tokens":3,"method":"deepseek_mtp","enforce_eager":true}' 
         env:
           HCCL_IF_IP: $DECODE_NODE_1
           VLLM_HOST_IP: $DECODE_NODE_1
@@ -196,6 +260,10 @@ presets:
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
+          --speculative-config:
+            method: deepseek_mtp
+            num_speculative_tokens: 3
+            enforce_eager: true
           --kv-transfer-config:
             kv_connector: MooncakeConnectorV2
             kv_role: kv_consumer
@@ -211,3 +279,130 @@ presets:
               decode:
                 dp_size: 16
                 tp_size: 2
+  ascend_a5_w8a8c8_mxfp8_pd:
+    label: W8A8C8 MXFP8 PD (1P + 1D)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [ascend_w8a8c8_mxfp8]
+    default: true
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features:
+        spec_decoding: true
+    workload: 'Prefill/decode disaggregation, 135000 tokens context, 4 nodes x 8 Ascend 950DT'
+    image:
+      vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.32.0rc-a5
+    runbook: |
+      Transcribed from a validated 4-node x 8 NPU (Ascend 950DT) W8A8C8_MXFP8 PD deployment: 
+      prefill pool 2 nodes at PCP 8 x DP 2 and decode pool 2 nodes at DP16 x TP1.
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: dep
+        pcp: 8
+        tp: 1
+        remove_args:
+          - '--compilation-config'
+          - '--no-disable-hybrid-kv-cache-manager'
+        args:
+          - '--distributed-executor-backend'
+          - 'mp'
+          - '--max-num-seqs'
+          - '500'
+          - '--max-num-batched-tokens'
+          - '16384'
+          - '--enforce-eager'
+          - '--additional-config'
+          - '{"enable_cpu_binding": true, "enable_flashcomm1": true, "enable_fused_mc2": 2, "multistream_overlap_shared_expert": false, "enable_shared_expert_dp": true}'
+        env:
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_ALGO: level0:fullmesh
+          HCCL_BUFFSIZE: '1200'
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          OMP_PROC_BIND: false
+          OMP_NUM_THREADS: '10'
+          TASK_QUEUE_ENABLE: '1'
+          VLLM_USE_FASTOKENS: '1'
+          VLLM_DISABLE_COMPILE_CACHE: '1'
+          VLLM_SSM_CONV_STATE_LAYOUT: DS
+          VLLM_KV_CACHE_LAYOUT: HND
+        json_args:
+          --speculative-config:
+            method: deepseek_mtp
+            num_speculative_tokens: 1
+            enforce_eager: true
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_role: kv_producer
+            engine_id: '0'
+            kv_port: '30100'
+            kv_connector_extra_config:
+              use_ascend_direct: true
+              prefill:
+                dp_size: 2
+                pp_size: 1
+                pcp_size: 8
+                tp_size: 1
+              decode:
+                dp_size: 16
+                tp_size: 1
+                pp_size: 1
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 1
+        remove_args:
+          - '--no-disable-hybrid-kv-cache-manager'
+        args:
+          - '--max-num-seqs'
+          - '60'
+          - '--max-num-batched-tokens'
+          - '360'
+          - '--compilation-config'
+          - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
+          - '--additional-config'
+          - '{"weight_nz_mode": 1, "enable_cpu_binding": true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false, "enable_super_kernel": false}, "scheduler_config": {"recompute_scheduler_enable": true}, "multistream_overlap_shared_expert": true,"finegrained_tp_config": {"lmhead_tensor_parallel_size":8}, "enable_mlapo": true, "enable_shared_expert_dp": true}'
+        env:
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
+          HCCL_ALGO: level0:fullmesh
+          OMP_PROC_BIND: false
+          OMP_NUM_THREADS: '10'
+          TASK_QUEUE_ENABLE: '1'
+          VLLM_USE_FASTOKENS: '1'
+          VLLM_DISABLE_COMPILE_CACHE: '1'
+          HCCL_BUFFSIZE: '1800'
+          VLLM_SSM_CONV_STATE_LAYOUT: DS
+          VLLM_KV_CACHE_LAYOUT: HND
+        json_args:
+          --speculative-config:
+            method: deepseek_mtp
+            num_speculative_tokens: 5
+            enforce_eager: true
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_role: kv_consumer
+            kv_port: '29200'
+            engine_id: '2'
+            kv_connector_extra_config:
+              use_ascend_direct: true
+              prefill:
+                dp_size: 2
+                pp_size: 1
+                pcp_size: 8
+                tp_size: 1
+              decode:
+                dp_size: 16
+                tp_size: 1
+                pp_size: 1
