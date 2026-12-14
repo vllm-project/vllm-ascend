@@ -456,6 +456,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_full_prompt_queries_the_aligned_restart_boundary(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler.use_eagle = False
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
         scheduler._floor_to_cache_transfer_granularity = lambda value: value // 16 * 16

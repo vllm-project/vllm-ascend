@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVI
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
+    needs_eagle_drop,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseTransferLayout,
@@ -242,9 +243,7 @@ class BaseKVPoolWorker(ABC):
         self.use_hybrid = self._compute_use_hybrid(vllm_config, kv_cache_groups)
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.use_eagle = needs_eagle_drop(vllm_config)
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
@@ -1275,16 +1274,7 @@ class BaseKVPoolWorker(ABC):
                 return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(self.hash_block_size, present)
-            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
-            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
-            # the process-wide roles and this worker sees the AscendStore child role.
-            hit = coordinator.find_partial_hit_tokens(
-                hashes,
-                token_len,
-                pool,
-                hbm_hit_tokens=hbm_hit_tokens,
-                apply_eagle=self.kv_role != "kv_producer",
-            )
+            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))

@@ -1,35 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for the hybrid coordinator MTP + prefix-cache fix.
-
-The patch ``0001-fix-mtp-prefix-cache-hit-hybrid-pd`` makes three changes to
-``AscendHybridKVCacheCoordinator``:
-
-1. ``eagle_group_ids`` fallback flags **only FullAttention** groups when no
-   group carries ``is_eagle_group`` (Mamba/GDN groups must stay out because
-   draft models have no mamba layers).
-2. The standard ``find_longest_cache_hit`` skips the EAGLE last-block drop on
-   the PD prefill producer and on standalone instances. The role is derived
-   from ``kv_transfer_config`` (``is_kv_producer and not is_kv_consumer``),
-   attached onto ``KVCacheConfig`` by the ``get_kv_cache_config_from_groups``
-   builder in ``vllm_ascend.core.kv_cache_config_builder``, and read back by
-   the coordinator - no role environment variable is involved.
-3. ``find_longest_cache_hit_per_group`` applies the same drop gating and
-   keeps the ``(block_hashes, max_cache_hit_length)`` call convention used by
-   RecomputeScheduler / DyntraLB / BalanceScheduler.
-4. The producer/standalone EAGLE block-drop suppression is applied inline
-   inside ``Scheduler._mamba_block_aligned_split`` (see
-   ``patch_mamba_block_aligned_split``): on a pure producer or a standalone
-   instance the EAGLE block-drop bit (``use_eagle`` on vLLM 0.28.x,
-   ``use_eagle_block_drop`` on newer revisions) is cleared for the duration
-   of the original call. Otherwise the scheduler's one-page backoff
-   suppresses the final full mamba-align chunk split and the boundary state
-   is never materialized. Consumers / kv_both instances pass through
-   unchanged. The scheduler-side behavior itself is exercised in
-   ``test_patch_mamba_block_aligned_split``.
-
-The lookahead regression exercises the real block pool and cache managers on
-CPU. The role-specific tests use lightweight doubles to record drop decisions.
-"""
+"""Hybrid HBM lookup, replay boundary and cache group regressions."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -180,8 +150,7 @@ def test_explicit_eagle_group_marker_takes_precedence(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Fix ② role detection: kv_transfer_config (attached by the kv-cache-utils
-# builder) -> coordinator
+# Role-independent lookups and checkpoint materialization
 # ---------------------------------------------------------------------------
 
 
@@ -190,6 +159,47 @@ def _kv_transfer_config(*, is_kv_producer: bool, is_kv_consumer: bool):
         is_kv_producer=is_kv_producer,
         is_kv_consumer=is_kv_consumer,
     )
+
+
+@pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer", "kv_both"])
+def test_legacy_mtp_recomputes_unverified_tail_for_every_role(role):
+    register_all_kvcache_specs(None)
+    init_none_hash(sha256)
+    config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["target", "draft"], FA_SPEC, is_eagle_group=True),
+            KVCacheGroupSpec(["state"], replace(MAMBA_SPEC, block_size=HASH_BLOCK_SIZE)),
+        ],
+    )
+    if role:
+        config.kv_transfer_config = _kv_transfer_config(
+            is_kv_producer=role != "kv_consumer", is_kv_consumer=role != "kv_producer"
+        )
+    coordinator = mod.get_kv_cache_coordinator(
+        config, max_model_len=1024, scheduler_block_size=128, hash_block_size=128, use_eagle=True
+    )
+
+    def request(name, ids):
+        return Request(
+            request_id=name,
+            prompt_token_ids=ids,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(128, sha256),
+        )
+
+    warm = request("warm", [2] * 261)
+    probe = request("fork", [2] * 256 + [3] * 256)
+    # The hash for block 1 cannot distinguish the two inputs at position 256.
+    assert probe.block_hashes[:2] == warm.block_hashes[:2]
+    for end in (128, 256):
+        coordinator.allocate_new_blocks(warm.request_id, end, end)
+        coordinator.cache_blocks(warm, end)
+    coordinator.free(warm.request_id)
+    assert coordinator.find_longest_cache_hit_per_group(probe.block_hashes, 511)[1][0] == 128
+    assert coordinator.find_longest_cache_hit(probe.block_hashes, 511)[1] == 128
 
 
 @pytest.mark.parametrize("num_pages", [1, 5])
@@ -235,51 +245,11 @@ def test_lookahead_hash_preserves_hybrid_mtp_hit(num_pages):
     assert group_hits == (prefix_len, prefix_len)
 
 
-def test_coordinator_reads_producer_tag(monkeypatch):
-    coordinator = _make_coordinator(
-        monkeypatch,
-        use_eagle=True,
-        kv_transfer_config=_kv_transfer_config(is_kv_producer=True, is_kv_consumer=False),
-    )
-    assert coordinator.skips_eagle_block_drop is True
-
-
-def test_coordinator_non_producer_tag(monkeypatch):
-    coordinator = _make_coordinator(
-        monkeypatch,
-        use_eagle=True,
-        kv_transfer_config=_kv_transfer_config(is_kv_producer=False, is_kv_consumer=True),
-    )
-    assert coordinator.skips_eagle_block_drop is False
-
-
-def test_coordinator_reads_standalone_drop_exemption(monkeypatch):
-    # No kv-transfer config attached: a standalone instance. Not a PD
-    # producer, but every content-hash match is a verified local prompt
-    # block, so the EAGLE drop is suppressed just like on the producer.
-    coordinator = _make_coordinator(monkeypatch, use_eagle=True, kv_transfer_config=None)
-    assert coordinator.skips_eagle_block_drop is True
-
-
-@pytest.mark.parametrize(
-    ("kv_transfer_config", "expected"),
-    [
-        (_kv_transfer_config(is_kv_producer=True, is_kv_consumer=False), True),
-        (_kv_transfer_config(is_kv_producer=False, is_kv_consumer=True), False),
-        (_kv_transfer_config(is_kv_producer=True, is_kv_consumer=True), False),
-        (_kv_transfer_config(is_kv_producer=False, is_kv_consumer=False), False),
-        (None, True),
-    ],
-)
-def test_skips_eagle_block_drop_role_semantics(kv_transfer_config, expected):
-    assert mod._skips_eagle_block_drop(kv_transfer_config) is expected
-
-
 @pytest.mark.parametrize(
     ("kv_transfer_config", "use_eagle", "mamba_eagle", "expected"),
     [
-        pytest.param(None, True, True, False, id="standalone"),
-        pytest.param(_kv_transfer_config(is_kv_producer=True, is_kv_consumer=False), True, True, False, id="producer"),
+        pytest.param(None, True, True, True, id="standalone"),
+        pytest.param(_kv_transfer_config(is_kv_producer=True, is_kv_consumer=False), True, True, True, id="producer"),
         pytest.param(_kv_transfer_config(is_kv_producer=False, is_kv_consumer=True), True, True, True, id="consumer"),
         pytest.param(
             _kv_transfer_config(is_kv_producer=True, is_kv_consumer=True), True, False, True, id="both-unmarked"
@@ -342,10 +312,8 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     # A generic layout matches no Ascend divisor, so the public builder
-    # returns through the upstream default materializer. The PD consumer
-    # role must ride on that result too: the hybrid coordinator treats a
-    # config without it as standalone and would skip the EAGLE replay block
-    # drop used for external cache loads.
+    # returns through the upstream default materializer. Keep transfer
+    # metadata available to consumers of the resolved cache layout.
     sentinel_config = SimpleNamespace()
     vllm_config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -370,8 +338,7 @@ def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, k
 
 
 class _RecordingManager:
-    """Reports a hit equal to the offered max_length (never shrinks it) and
-    records the ``drop_eagle_block`` flag the coordinator passed."""
+    """Record the lookup limit, accounting for the optional proof block."""
 
     supports_fine_grained_hash_lookup = False
     calls: list[dict] = []
@@ -392,6 +359,8 @@ class _RecordingManager:
         cls.calls.append(
             {"max_length": max_length, "drop_eagle_block": drop_eagle_block, "dcp_world_size": dcp_world_size}
         )
+        if drop_eagle_block:
+            max_length = max(0, max_length - kv_cache_spec.block_size)
         return (([],), max_length)
 
 
@@ -403,9 +372,8 @@ class _RecordingMamba(_RecordingManager):
     calls = []
 
 
-def _make_lookup_coordinator(*, producer: bool, standalone: bool = False):
+def _make_lookup_coordinator():
     coordinator = AscendHybridKVCacheCoordinator.__new__(AscendHybridKVCacheCoordinator)
-    coordinator.skips_eagle_block_drop = producer or standalone
     coordinator.dcp_world_size = 1
     coordinator.hash_block_size = HASH_BLOCK_SIZE
     coordinator.scheduler_block_size = None
@@ -419,15 +387,6 @@ def _make_lookup_coordinator(*, producer: bool, standalone: bool = False):
         SpecGroup(FA_SPEC, [0], _RecordingFA, True),
         SpecGroup(MAMBA_SPEC, [1], _RecordingMamba, False),
     ]
-    # Newer PD/partial-hit revisions cap the offered hit length at lookup
-    # entry. That behavior is outside this regression's scope; install a
-    # pass-through stub so the drop-gating logic runs with the original
-    # length. On the baseline revision the method does not exist and no stub
-    # is needed.
-    if hasattr(AscendHybridKVCacheCoordinator, "_producer_hit_cap"):
-        coordinator.pd_has_state_groups = False
-        coordinator.enable_partial_hash_hits = False
-        coordinator._producer_hit_cap = lambda length: length
     return coordinator
 
 
@@ -436,77 +395,42 @@ def _make_lookup_coordinator(*, producer: bool, standalone: bool = False):
 # ---------------------------------------------------------------------------
 
 
-def test_standard_lookup_drops_last_block_on_consumer():
-    coordinator = _make_lookup_coordinator(producer=False)
-    coordinator.find_longest_cache_hit(block_hashes=[], max_cache_hit_length=2048)
+def test_standard_lookup_drops_last_block():
+    coordinator = _make_lookup_coordinator()
+    coordinator.find_longest_cache_hit(block_hashes=[b"h"] * 16, max_cache_hit_length=2048)
     assert _RecordingFA.calls[-1]["drop_eagle_block"] is True
     # Mamba group is never eagle.
     assert _RecordingMamba.calls[-1]["drop_eagle_block"] is False
 
 
-def test_standard_lookup_skips_drop_on_producer():
-    coordinator = _make_lookup_coordinator(producer=True)
-    coordinator.find_longest_cache_hit(block_hashes=[], max_cache_hit_length=2048)
-    assert _RecordingFA.calls[-1]["drop_eagle_block"] is False
-    assert _RecordingMamba.calls[-1]["drop_eagle_block"] is False
-
-
-def test_standard_lookup_skips_drop_on_standalone():
-    coordinator = _make_lookup_coordinator(producer=False, standalone=True)
-    coordinator.find_longest_cache_hit(block_hashes=[], max_cache_hit_length=2048)
-    assert _RecordingFA.calls[-1]["drop_eagle_block"] is False
-    assert _RecordingMamba.calls[-1]["drop_eagle_block"] is False
-
-
-# ---------------------------------------------------------------------------
-# Fix ③: per-group lookup drop gating + call-site signature
-# ---------------------------------------------------------------------------
-
-
-def test_per_group_lookup_drops_last_block_on_consumer():
-    coordinator = _make_lookup_coordinator(producer=False)
-    _, hit_lengths = coordinator.find_longest_cache_hit_per_group([], 2048)
+def test_per_group_lookup_drops_last_block():
+    coordinator = _make_lookup_coordinator()
+    _, hit_lengths = coordinator.find_longest_cache_hit_per_group([b"h"] * 16, 2048)
     assert _RecordingFA.calls[-1]["drop_eagle_block"] is True
     assert _RecordingMamba.calls[-1]["drop_eagle_block"] is False
-    assert hit_lengths == (2048, 2048)
-
-
-def test_per_group_lookup_skips_drop_on_producer():
-    coordinator = _make_lookup_coordinator(producer=True)
-    _, hit_lengths = coordinator.find_longest_cache_hit_per_group([], 2048)
-    assert _RecordingFA.calls[-1]["drop_eagle_block"] is False
-    assert _RecordingMamba.calls[-1]["drop_eagle_block"] is False
-    assert hit_lengths == (2048, 2048)
-
-
-def test_per_group_lookup_skips_drop_on_standalone():
-    coordinator = _make_lookup_coordinator(producer=False, standalone=True)
-    _, hit_lengths = coordinator.find_longest_cache_hit_per_group([], 2048)
-    assert _RecordingFA.calls[-1]["drop_eagle_block"] is False
-    assert _RecordingMamba.calls[-1]["drop_eagle_block"] is False
-    assert hit_lengths == (2048, 2048)
+    assert hit_lengths == (1920, 2048)
 
 
 def test_per_group_lookup_matches_scheduler_call_convention():
     # RecomputeScheduler / DyntraLBScheduler / BalanceScheduler all call with
     # exactly two positional args: (request.block_hashes, request.num_tokens-1).
-    coordinator = _make_lookup_coordinator(producer=True)
-    block_hashes = ["hash-0", "hash-1"]
+    coordinator = _make_lookup_coordinator()
+    block_hashes = [b"h"] * 32
     blocks, hit_lengths = coordinator.find_longest_cache_hit_per_group(block_hashes, 4095)
     assert len(blocks) == 2
-    assert _RecordingFA.calls[-1]["max_length"] == 4095
-    assert hit_lengths == (4095, 4095)
+    assert _RecordingFA.calls[-1]["max_length"] == 4096
+    assert hit_lengths == (3968, 4095)
 
 
 def test_per_group_lookup_preserves_replicated_draft_positions():
-    coordinator = _make_lookup_coordinator(producer=True)
+    coordinator = _make_lookup_coordinator()
     coordinator.dcp_world_size = 2
     draft_spec = replace(FA_SPEC, is_draft=True, dcp_sharded=False)
     coordinator.attention_groups = [
         SpecGroup(FA_SPEC, [0], _RecordingFA, False),
         SpecGroup(draft_spec, [1], _RecordingMamba, True),
     ]
-    coordinator.find_longest_cache_hit_per_group([], 2048)
+    coordinator.find_longest_cache_hit_per_group([b"h"] * 16, 2048)
     assert _RecordingFA.calls[-1]["dcp_world_size"] == 2
     assert _RecordingMamba.calls[-1]["dcp_world_size"] == 1
 
