@@ -814,3 +814,25 @@ def test_arch22_repeated_selection(delta):
                 assert not expected[3][:, 0].any()
                 assert expected[3][0, 2].item() == topk + 3 * 512
                 torch.testing.assert_close(actual, expected)
+
+        # Keep the graph and tensor addresses fixed while the live prefix shrinks.
+        # Change only the final token of two tiles so the other six stay shared.
+        for layout in (pages, pages.flip(1)):
+            source.copy_(layout)
+            source[:, 20:] = 0
+            logical.copy_(original)
+            logical[3, 511] = topk
+            logical[3, 1535] = topk + 1
+            graph.replay()
+            expected = run(2 * topk)
+            assert not expected[3][:, 0].any()
+            assert expected[3][0, 2].item() == topk + 2
+            torch.testing.assert_close(actual, expected)
+
+        # A hole in the middle of the table must not hide the following page.
+        source.copy_(pages)
+        source[:, 20] = 0
+        logical.copy_(original)
+        logical[3, -1] = 21 * 128
+        graph.replay()
+        check(actual, 21 * 128)

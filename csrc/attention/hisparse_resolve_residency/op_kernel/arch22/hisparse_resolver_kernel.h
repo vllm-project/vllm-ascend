@@ -499,7 +499,10 @@ public:
             return;
         }
         // A fully shared selection is a window with no new suffix.
-        if (topk == 2048 && shared == (1U << (2048 / kTile)) - 1 && ColdUnion(logicalBase, stride, 0)) return;
+        if (topk == 2048) {
+            const bool identical = shared == (1U << (2048 / kTile)) - 1;
+            if (ColdUnion(logicalBase, stride, identical ? 0 : -1, shared)) return;
+        }
         // Always scan the complete first row in order. A proven matching tile
         // in another row only repeats references and cannot add a new writer.
         for (int32_t row = first; row < end; ++row) {
@@ -650,34 +653,42 @@ public:
     }
 
     // Reuse order scratch until LRU load. No assumptions on page ordering.
-    __aicore__ __attribute__((noinline)) bool ColdUnion(uint64_t logicalBase, int64_t stride, int32_t shift = -1)
+    __aicore__ __attribute__((noinline)) bool ColdUnion(uint64_t logicalBase, int64_t stride, int32_t shift = -1, uint32_t shared = 0)
     {
-        const int32_t cols = d.geometry[8];
+        const int32_t capacity = d.geometry[8];
+        int32_t cols = capacity;
         if (!sharedPages || cols <= 0 || cols > 1024 || cols > hot ||
             end-first != 4 || topk != 2048) return false;
         const int64_t src = int64_t(request) * d.geometry[9];
         const int64_t dst = int64_t(state) * d.geometry[13];
         const int32_t firstHost = Read<int32_t>(d.pointers[3], src);
         bool contiguous = true;
-        for (int32_t c = 0; c < cols; ++c) {
+        for (int32_t c = 0; c < capacity; ++c) {
             const int32_t h = Read<int32_t>(d.pointers[3], src + c);
             const int32_t dev = Read<int32_t>(d.pointers[4], dst + c);
-            if (h <= 0 || int64_t(h)*128 + 127 >= int64_t(d.geometry[3]) ||
-                int64_t(h)*128 + 127 > INT32_MAX || (dev >= 0 && dev != d.geometry[15])) return false;
+            // Only trim a suffix with neither a host nor a resident mapping.
+            if (dev >= 0 && dev != d.geometry[15]) return false;
+            if (h <= 0) {
+                if (cols == capacity) cols = c;
+                continue;
+            }
+            if (cols != capacity || int64_t(h)*128 + 127 >= int64_t(d.geometry[3]) ||
+                int64_t(h)*128 + 127 > INT32_MAX) return false;
             order.SetValue(c, h*128);
             contiguous &= (h - firstHost == c);
         }
+        if (cols == 0) return false;
         if (shift >= 0) {
             if (shift % 128 != 0 || shift >= 2048) return false;
             return contiguous ? ColdRows<true, true>(logicalBase, stride, cols, firstHost, shift)
                               : ColdRows<false, true>(logicalBase, stride, cols, firstHost, shift);
         }
-        return contiguous ? ColdRows<true>(logicalBase, stride, cols, firstHost)
-                          : ColdRows<false>(logicalBase, stride, cols, firstHost);
+        return contiguous ? ColdRows<true>(logicalBase, stride, cols, firstHost, 0, shared)
+                          : ColdRows<false>(logicalBase, stride, cols, firstHost, 0, shared);
     }
 
     template <bool linear, bool window = false>
-    __aicore__ inline bool ColdRows(uint64_t logicalBase, int64_t stride, int32_t cols, int32_t firstHost, int32_t shift = 0)
+    __aicore__ inline bool ColdRows(uint64_t logicalBase, int64_t stride, int32_t cols, int32_t firstHost, int32_t shift = 0, uint32_t shared = 0)
     {
         constexpr int32_t width = window ? 128 : kTile;
         for (int32_t row = first; row < end; ++row) {
@@ -686,6 +697,10 @@ public:
                 int32_t weight = 1;
                 if constexpr (window) {
                     while (row + weight < end && base >= weight * shift) ++weight;
+                } else if (shared & (1U << (base / kTile))) {
+                    // SharedTiles verified this entire tile across all four queries.
+                    if (row != first) continue;
+                    weight = 4;
                 }
                 const int64_t offset = int64_t(row)*stride + base;
                 for (int32_t i = 0; i < width; i += 4, pos += 4) {
