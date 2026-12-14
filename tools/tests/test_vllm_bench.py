@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import argparse
+import json
 
 import pytest
 
@@ -27,3 +28,27 @@ def test_bench_ignore_eos_is_a_flag(config_key, enabled):
         assert args.ignore_eos is enabled
         assert args.num_prompts == 10
         assert config == {config_key: enabled, "num_prompts": 10}
+
+
+@pytest.mark.parametrize(
+    "counts, expected_error",
+    [
+        pytest.param({"completed": 499, "failed": 1}, "1 failed", id="partial-failure"),
+        pytest.param({"completed": 500, "failed": 0}, None, id="all-completed"),
+        pytest.param({"completed": 500}, None, id="legacy-result"),
+    ],
+)
+def test_bench_checks_failed_requests_even_when_throughput_passes(tmp_path, counts, expected_error):
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps({"output_throughput": 1600, **counts}), encoding="utf-8")
+    runner = vllm_bench.VllmbenchRunner.__new__(vllm_bench.VllmbenchRunner)
+    runner.result_filename = str(result_file)
+    runner.baseline = 1514
+    runner.threshold = 0.97
+
+    if expected_error:
+        with pytest.raises(AssertionError, match=expected_error):
+            runner._performance_verify()
+    else:
+        runner._performance_verify()
+        assert runner.result["completed"] == 500
