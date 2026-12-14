@@ -15,7 +15,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, cast
 
 import numpy as np
@@ -45,6 +46,7 @@ from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_wrapper,
 )
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
+    DynamicDraftWidthMixin,
     detect_draft_attn_architecture,
     install_ascend_dflash_input_preparation,
 )
@@ -56,11 +58,13 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
-class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+class AscendDSparkSpeculator(DynamicDraftWidthMixin, LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
     _speculator_name = "DSpark"
+    _step_cols: torch.Tensor
+    _anchor_idx: torch.Tensor
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -75,12 +79,53 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = build_dspark_draft_config(vllm_config)
         super().__init__(vllm_config, device)
+        self._init_dynamic_draft_width()
+        if hasattr(self, "_draft_block_steps") and hasattr(self, "_step_cols") and hasattr(self, "_anchor_idx"):
+            self._full_step_cols = self._step_cols
+            self._anchor_idxs: dict[int, torch.Tensor] = {self._max_num_query_per_req: self._anchor_idx}
+            for k in self._draft_block_steps:
+                query_len = self._query_len_for_steps(k)
+                if query_len not in self._anchor_idxs:
+                    self._anchor_idxs[query_len] = (
+                        torch.arange(self.max_num_reqs, dtype=torch.int64, device=device) * query_len
+                    )
         if not self.context_kv_only:
             self._lmhead_tp_validate_draft_sampling()
         self.attn_architecture: str | None = None
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
         self._init_dcp()
+
+    def _can_narrow_draft_block(self) -> bool:
+        if not super()._can_narrow_draft_block():
+            return False
+        # DSA/SFA draft layers bind fixed-width SWA index tables to max K, and
+        # model-fused sequential kernels assume full-width step buffers.
+        if getattr(self, "attn_architecture", None) not in ("GQA", "MLA"):
+            return False
+        model = getattr(self, "model", None)
+        return not (hasattr(model, "sample_sequential") or hasattr(model, "sample_markov_chain"))
+
+    @contextmanager
+    def _draft_block_width(self, num_steps: int | None) -> Iterator[None]:
+        if (
+            num_steps is None
+            or num_steps == getattr(self, "num_speculative_steps", None)
+            or not self._can_narrow_draft_block()
+        ):
+            yield
+            return
+        prev_step_cols = self._step_cols
+        prev_anchor_idx = self._anchor_idx
+        query_len = self._query_len_for_steps(num_steps)
+        with super()._draft_block_width(num_steps):
+            self._step_cols = self._full_step_cols[:num_steps]
+            self._anchor_idx = self._anchor_idxs[query_len]
+            try:
+                yield
+            finally:
+                self._step_cols = prev_step_cols
+                self._anchor_idx = prev_anchor_idx
 
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
@@ -152,7 +197,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        if self._can_narrow_draft_block():
+            self._init_narrowed_cudagraph_manager(cudagraph_mode)
+        else:
+            super().init_cudagraph_manager(cudagraph_mode)
         # The Ascend graph manager is patched onto the upstream module and
         # created by super().init_cudagraph_manager without a speculator ref.
         # It needs this speculator to update full-graph params, so set it here.
@@ -373,22 +421,29 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             elif num_speculative_tokens == 0:
                 num_speculative_tokens = None
         self.draft_graph_replay_metadata = None
-        return super().propose(
-            input_batch,
-            attn_metadata,
-            slot_mappings,
-            last_hidden_states,
-            aux_hidden_states,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            temperature,
-            seeds,
-            sync_state,
-            dummy_run,
-            skip_attn_for_dummy_run,
-            mm_inputs,
+        num_draft_steps = self._resolve_draft_steps(
+            num_speculative_tokens,
+            dummy_run=dummy_run,
             is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
         )
+        with self._draft_block_width(num_draft_steps):
+            draft_tokens = super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+        return self._finalize_narrowed_draft_outputs(draft_tokens, num_draft_steps)
