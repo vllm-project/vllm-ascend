@@ -40,7 +40,7 @@ def test_commit_and_compact(monkeypatch, state_dtype, align, pattern, mapped, he
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
-    from vllm_ascend.ops import gdn_recoverssm
+    from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_recoverssm
 
     device = "npu"
     torch.manual_seed(22552)

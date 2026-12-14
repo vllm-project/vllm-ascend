@@ -23,6 +23,12 @@ for the operator document. When adding or moving a module, update this
 inventory, production imports, warmup registrations, tests and mock targets,
 and documentation examples and links together.
 
+## GDN RecoverSSM adapter
+
+The adapter exposes the same Verify and Commit entry points for Triton and
+TileLang. It registers warmup after KV cache initialization and loads the
+TileLang operator package only when the selected backend requires it.
+
 ## Shared infrastructure
 
 | Module | Purpose |
@@ -33,6 +39,7 @@ and documentation examples and links together.
 
 | Module | Production callers | Documentation |
 | --- | --- | --- |
+| [gdn_recoverssm_adapter.py](gdn_recoverssm_adapter.py) | GDN attention, group commit and Qwen model warmup | [GDN RecoverSSM adapter](#gdn-recoverssm-adapter) |
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [candidate_compact_lengths.py](candidate_compact_lengths.py) | DeepSeek V4.1 C1 indexer | [Visible token counts](docs/candidate_compact_lengths.md) |
 | [restore_candidate_indices.py](restore_candidate_indices.py) | DeepSeek V4.1 C1 indexer | [Logical token indices](docs/restore_candidate_indices.md) |

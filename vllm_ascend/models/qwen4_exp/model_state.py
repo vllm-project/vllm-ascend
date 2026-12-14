@@ -126,7 +126,7 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
         if self.recoverssm is not None:
-            from vllm_ascend.ops.gdn_recoverssm import prepare_gdn_recoverssm
+            from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import prepare_gdn_recoverssm
 
             # The V2 runner keeps the registry active across the entire upstream
             # initialization. Mamba cache views now have their final strides.

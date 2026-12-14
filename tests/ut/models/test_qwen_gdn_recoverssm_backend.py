@@ -12,7 +12,7 @@ import torch
 from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.ops import gdn_recoverssm as provider
+from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as provider
 
 
 def _config(tp=8):

@@ -8,7 +8,7 @@ from typing import Any
 
 import torch
 
-from vllm_ascend.ops.gdn_recoverssm import (
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import (
     GDNCommitDescriptors,
     GDNRecoverSSMCommitPlan,
     GDNRecoverSSMLayerCache,

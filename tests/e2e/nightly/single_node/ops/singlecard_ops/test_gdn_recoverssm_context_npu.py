@@ -22,7 +22,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     verify,
 )
 from vllm_ascend.attention import recoverssm_gdn as gdn_context  # noqa: E402
-from vllm_ascend.ops import gdn_recoverssm as gdn_ops  # noqa: E402
+from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_ops  # noqa: E402
 
 
 @pytest.fixture
