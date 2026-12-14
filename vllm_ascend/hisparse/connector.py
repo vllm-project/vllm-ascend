@@ -11,12 +11,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSp
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
-from vllm_ascend.utils import vllm_version_is
 
 
 def _needs_import_backport() -> bool:
     # Remove this compatibility path once the release depends on vllm-project/vllm#65888.
-    return vllm_version_is("0.34.0") and not hasattr(HiSparseCoordinator, "_promote_imported_pages")
+    return not hasattr(HiSparseCoordinator, "_promote_imported_pages")
 
 
 class HiSparseConnector(CoreHiSparseConnector):

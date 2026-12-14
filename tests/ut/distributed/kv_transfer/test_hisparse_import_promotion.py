@@ -14,19 +14,9 @@ from vllm_ascend.hisparse import connector  # noqa: E402
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker  # noqa: E402
 
 
-@pytest.mark.parametrize(
-    "version,native,expected",
-    [
-        ("0.34.0", False, True),
-        ("0.34.0+local", False, True),
-        ("0.34.0", True, False),
-        ("0.34.0+local", True, False),
-        ("0.35.0", False, False),
-    ],
-)
-def test_automatic_import_backport(monkeypatch, version, native, expected):
-    monkeypatch.setenv("VLLM_VERSION", version)
-    monkeypatch.setattr(connector, "vllm_version_is", connector.vllm_version_is.__wrapped__)
+@pytest.mark.parametrize("native", [False, True])
+def test_automatic_import_backport(monkeypatch, native):
+    expected = not native
     coordinator = NS()
     if native:
         coordinator._promote_imported_pages = Mock()
