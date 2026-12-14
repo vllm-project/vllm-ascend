@@ -61,6 +61,17 @@ def tensor_layout(tensor: torch.Tensor) -> tuple[int, tuple[int, ...], str]:
     return layout_from_metadata(tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
 
 
+@lru_cache(maxsize=_LAYOUT_CACHE_SIZE)
+def validate_write_layout(shape: tuple[int, ...], strides: tuple[int, ...]) -> None:
+    """Allow padded and transposed dense axes, but never broadcast writable pages."""
+    span = 1
+    for stride, size in sorted(zip(strides, shape)):
+        if size > 1:
+            if stride < span:
+                raise ValueError("GDN writable tensor has overlapping strides")
+            span += (size - 1) * stride
+
+
 def flatten_strided(tensor: torch.Tensor) -> torch.Tensor:
     span, strides, _ = tensor_layout(tensor)
     if tensor.ndim == 1 and strides == (1,):

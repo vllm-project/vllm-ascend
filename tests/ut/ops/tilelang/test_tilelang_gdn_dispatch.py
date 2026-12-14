@@ -22,6 +22,19 @@ def test_geometry_validation():
             validate_geometry(2, 8, 128, 128, window, dtype)
 
 
+def _commit_descriptors(dtype, window):
+    return commit.prepare_commit(
+        plan=torch.empty(6, 2, dtype=torch.int32),
+        state_table=torch.empty(12, dtype=torch.int64),
+        conv_table=torch.empty(4, 3, dtype=torch.int64),
+        checkpoint=torch.empty(4, 2, 128, 128, dtype=dtype),
+        replay=torch.empty(4, 2, window, 257),
+        conv=torch.empty(4, 512, 3 + window - 1, dtype=torch.bfloat16),
+        window=window,
+        history=3,
+    )
+
+
 @pytest.mark.parametrize(
     "dtype,window,conv,expected",
     [
@@ -33,16 +46,7 @@ def test_geometry_validation():
 )
 def test_commit_kernel_order(dtype, window, conv, expected):
     events = []
-    descriptors = commit.prepare_commit(
-        plan=torch.empty(6, 8, dtype=torch.int32),
-        state_table=torch.empty(2, 2, 1, dtype=torch.int64),
-        conv_table=torch.empty(4, 1, dtype=torch.int64),
-        checkpoint=torch.empty(4, 2, 128, 128, dtype=dtype),
-        replay=torch.empty(4, 2, window, 257),
-        conv=torch.empty(4, 512, 3 + window - 1, dtype=torch.bfloat16),
-        window=window,
-        history=3,
-    )
+    descriptors = _commit_descriptors(dtype, window)
 
     def record(name):
         return lambda *args: events.append(name)
@@ -61,23 +65,27 @@ def test_commit_kernel_order(dtype, window, conv, expected):
     assert events == expected
 
 
-def test_nonempty_verify_requires_a_checkpoint_page():
-    q = torch.empty(1, 1, 1, 128, dtype=torch.bfloat16)
-    gate = torch.empty(1, 1, dtype=q.dtype)
-    with pytest.raises(ValueError, match="checkpoint page"):
+@pytest.mark.parametrize(
+    "pages,offsets,error",
+    [(0, [0, 2, 4], "checkpoint page"), (3, [0, 3, 4], "request span")],
+)
+def test_verify_rejects_invalid_page_or_span(pages, offsets, error):
+    q = torch.empty(1, 4, 1, 128, dtype=torch.bfloat16)
+    gates = torch.empty(4, 1, dtype=q.dtype)
+    with pytest.raises(ValueError, match=error):
         verify.prepare(
-            gate[0],
-            gate,
-            gate,
-            gate[0],
+            gates[0],
+            gates,
+            gates,
+            gates[0],
             q,
             q,
             q,
-            checkpoint_state=torch.empty(0, 1, 128, 128, dtype=q.dtype),
-            replay_cache=torch.empty(0, 1, 4, 257),
-            query_start_loc=torch.tensor([0, 1]),
-            state_indices=torch.tensor([0]),
-            spec_query_len=4,
+            checkpoint_state=torch.empty(pages, 1, 128, 128, dtype=q.dtype),
+            replay_cache=torch.empty(pages, 1, 2, 257),
+            query_start_loc=torch.tensor(offsets),
+            state_indices=torch.tensor([2, 1]),
+            spec_query_len=2,
         )
 
 
@@ -95,3 +103,12 @@ def test_chunked_verify_cache_requirements():
 def test_compact_tiles_fit_unified_buffer():
     tile, ub = compact.compact_geometry(8192, 3, "bfloat16", True)
     assert tile < 8192 and ub <= 128 * 1024 and tile % 256 == 0
+
+
+def test_commit_checks_flat_tables_and_sampler_bounds_before_launch():
+    desc = _commit_descriptors(torch.bfloat16, 4)
+    assert desc.num_layers == 3
+    with pytest.raises(ValueError, match="batch"):
+        commit.commit(desc, torch.ones(3, dtype=torch.int32), torch.arange(3), torch.arange(4))
+    with pytest.raises(ValueError, match="mapping"):
+        commit.commit(desc, torch.tensor([1]), torch.tensor([1]), torch.tensor([0, 1]), mapping=torch.tensor([1]))

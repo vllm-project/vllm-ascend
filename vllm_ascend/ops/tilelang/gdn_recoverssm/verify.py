@@ -31,6 +31,7 @@ from ._jit import (
     flatten_strided,
     tensor_layout,
     torch_dtype_from_name,
+    validate_write_layout,
 )
 
 # Cache immutable dispatch decisions, independently of any compiled kernels.
@@ -144,8 +145,10 @@ def _make_chunked_verify_jit() -> Any:
                 safe_task = T.min(task, T.max(total_tasks - 1, 0))
                 row = safe_task // hk
                 head = safe_task % hk
-                raw_page = T.min(T.max(T.cast(PageIds[row * ids_strides[0]], "int32"), 0), pages - 1)
-                page = T.if_then_else(active_task, raw_page, 0)
+                raw_page = T.cast(PageIds[row * ids_strides[0]], "int64")
+                page = T.cast(
+                    T.if_then_else(active_task and raw_page > 0 and raw_page < pages, raw_page, T.int64(0)), "int32"
+                )
                 base = page * (ss_strides[0] // HEAD_DIM) + head * ratio * HEAD_DIM
                 state_l1 = T.alloc_l1((height, HEAD_DIM), "bfloat16")
                 probes_l1 = T.alloc_l1((_PROBE_ROWS, HEAD_DIM), "bfloat16")
@@ -160,8 +163,11 @@ def _make_chunked_verify_jit() -> Any:
                 # Captured buffers and tail blocks beyond total_tasks clamp to
                 # read-only page 0 and empty [0, 0) token ranges so cross-core
                 # dual_copy remains uniform while tail blocks write no outputs.
-                begin = T.if_then_else(active_task, T.cast(Off[row * off_strides[0]], "int64"), T.int64(0))
-                end = T.if_then_else(active_task, T.cast(Off[(row + 1) * off_strides[0]], "int64"), T.int64(0))
+                start = T.cast(Off[row * off_strides[0]], "int64")
+                stop = T.cast(Off[(row + 1) * off_strides[0]], "int64")
+                valid_span = active_task and start >= 0 and start <= stop and stop <= nt and stop - start <= L
+                begin = T.if_then_else(valid_span, start, T.int64(0))
+                end = T.if_then_else(valid_span, stop, T.int64(0))
                 if active_task and begin == row * L and row * L + L <= nt:
                     for copy in T.unroll(_SUBCORES):
                         T.copy(
@@ -242,8 +248,6 @@ def _make_chunked_verify_jit() -> Any:
                     if tid < ratio * _VALUE_ROWS_PER_SID:
                         h = head * ratio + tid // _VALUE_ROWS_PER_SID
                         v = sid * _VALUE_ROWS_PER_SID + tid % _VALUE_ROWS_PER_SID
-                        begin = T.if_then_else(active_task, T.cast(Off[row * off_strides[0]], "int64"), T.int64(0))
-                        end = T.if_then_else(active_task, T.cast(Off[(row + 1) * off_strides[0]], "int64"), T.int64(0))
                         page = T.if_then_else(active_task, T.cast(PageIds[row * ids_strides[0]], "int64"), T.int64(0))
                         update_weights = T.alloc_local((L,), "float32")
                         for z0 in T.unroll(L):
@@ -317,7 +321,23 @@ def _make_recurrent_verify_jit() -> Any:
 
     @tilelang.jit(target="ascend", execution_backend="tvm_ffi")
     def gdn_recoverssm_verify_recurrent(
-        A, G, B, Bias, Q, K, V, S, R, Off, Id, Out, rows: T.int32, pages: T.int32, *, key: RecurrentVerifyKey
+        A,
+        G,
+        B,
+        Bias,
+        Q,
+        K,
+        V,
+        S,
+        R,
+        Off,
+        Id,
+        Out,
+        rows: T.int32,
+        pages: T.int32,
+        tokens: T.int32,
+        *,
+        key: RecurrentVerifyKey,
     ):
         dtypes = key.dtypes
         al, ga, gb, bias, qs, ks, vs, ss, rs, starts, indices, os = key.strides
@@ -359,7 +379,10 @@ def _make_recurrent_verify_jit() -> Any:
                         kh = h // (hv // hk)
                         page = T.cast(Id[row * indices[0]], "int64")
                         begin = T.cast(Off[row * starts[0]], "int64")
-                        end = T.cast(Off[(row + 1) * starts[0]], "int64")
+                        stop = T.cast(Off[(row + 1) * starts[0]], "int64")
+                        # Invalid rows must skip both the replay write and the null-page output loop.
+                        valid_span = begin >= 0 and begin <= stop and stop <= tokens and stop - begin <= key.window
+                        end = T.if_then_else(valid_span, stop, begin)
                         state = T.alloc_local((_COLS_PER_LANE,), "float32")
                         key_vec = T.alloc_local((_COLS_PER_LANE,), "float32")
                         query = T.alloc_local((_COLS_PER_LANE,), "float32")
@@ -481,13 +504,13 @@ class RecurrentVerifyJitKernel(_GDNTileLangJitKernel[RecurrentVerifyKey]):
         tensors = tuple(
             make_tilelang_warmup_tensor(torch_dtype_from_name(dt), WARMUP_ELEMENTS) for dt in compile_key.dtypes
         )
-        return {"compile_key": compile_key, "tensors": tensors, "rows": 1, "pages": 2}
+        return {"compile_key": compile_key, "tensors": tensors, "rows": 1, "pages": 2, "tokens": compile_key.window}
 
     @kernel_launcher
     def __call__(
-        self, compile_key: RecurrentVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int
+        self, compile_key: RecurrentVerifyKey, tensors: tuple[Any, ...], rows: int, pages: int, tokens: int
     ) -> tuple[tuple[()], tuple[Any, ...], Mapping[str, Any]]:
-        return (), (*tensors, rows, pages), {"key": compile_key}
+        return (), (*tensors, rows, pages, tokens), {"key": compile_key}
 
 
 @lru_cache(maxsize=DEVICE_CACHE_SIZE)
@@ -556,6 +579,22 @@ def prepare(
         raise TypeError("invalid checkpoint, replay or gate parameter dtype")
     if any(t.dtype not in (torch.int32, torch.int64) for t in (query_start_loc, state_indices)):
         raise TypeError("metadata must use INT32 or INT64")
+    if query_start_loc.device.type == state_indices.device.type == "cpu":
+        # Never transfer device metadata to the host during graph capture.
+        offsets = query_start_loc.tolist()
+        if (
+            offsets[0] < 0
+            or offsets[-1] > tokens
+            or any(not 0 <= end - start <= spec_query_len for start, end in zip(offsets, offsets[1:]))
+        ):
+            raise ValueError("invalid GDN request span")
+        active = [
+            page
+            for page, start, end in zip(state_indices.tolist(), offsets, offsets[1:])
+            if start < end and 0 < page < pages
+        ]
+        if len(active) != len(set(active)):
+            raise ValueError("active GDN requests must own distinct replay pages")
     scale_val = HEAD_DIM**-0.5 if scale is None else float(scale)
     if softplus_beta <= 0 or not all(map(math.isfinite, (softplus_beta, softplus_threshold, scale_val))):
         raise ValueError("invalid softplus or scale")
@@ -582,6 +621,9 @@ def prepare(
     if any(t.device != q.device for t in args):
         raise ValueError("all inputs must share a device")
     desc = tuple(tensor_layout(t) for t in args)
+    if tokens:
+        for index in (8, 11):  # Replay and output are the only writable buffers.
+            validate_write_layout(tuple(args[index].shape), desc[index][1])
     config = (
         desc,
         state_indices.numel(),
@@ -710,5 +752,5 @@ def verify(
             sp_beta,
             threshold,
         )
-        recurrent_kernel(recurrent_key, tuple(flatten_strided(t) for t in inputs), rows, pages)
+        recurrent_kernel(recurrent_key, tuple(flatten_strided(t) for t in inputs), rows, pages, q.shape[1])
     return out

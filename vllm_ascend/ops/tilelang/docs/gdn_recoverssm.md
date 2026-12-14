@@ -44,7 +44,7 @@
 | `state_indices` | Input | Per-request source Mamba page IDs `[B]` (page `0` is reserved null page) | `int32` / `int64` | ND |
 | `out` | Output | Verified GDN attention output `[1, T, HV, 128]` | `bfloat16` | ND |
 | `accepted`, `mapping`, `table`, `computed` | Input | Rejection sampling counts, optional row mapping, align block table, and computed token lengths | `int32` / `int64` | ND |
-| `state_table`, `conv_table`, `plan` | Input/Output | Per-layer device pointer/stride tables `[4 * num_layers]` and commit plan buffer `[6, capacity]` | `int64` / `int32` | ND |
+| `state_table`, `conv_table`, `plan` | Input/Output | Contiguous pointer/stride tables (state `[2, 2, layers]`, conv `[4, layers]`, or flat four fields per layer) and contiguous plan `[6, capacity]` | `int64` / `int32` | ND |
 | `spec_query_len` | Attribute | Speculative verification window $L \in [1, 32]$ (chunked verify requires $L = 4$) | `int` | Scalar |
 | `max_cube_blocks`, `max_vector_blocks` | Attribute | Physical AIC / AIV block caps queried per device | `int` | Scalar |
 
@@ -52,6 +52,9 @@
 
 - **Shape, dtype, stride, alignment, and value-range constraints**:
     - `head_k_dim == head_v_dim == 128`, `1 <= hk`, `hv % hk == 0`, `hv // hk <= 16`, `1 <= spec_query_len <= 32`.
+    - Each request owns a half-open token range with `0 <= begin <= end <= T` and `end - begin <= spec_query_len`. Empty rows and unused trailing tokens are allowed. Verify skips invalid spans on device. The caller must pass the same valid offsets to Commit, which has no token buffer to check against.
+    - Page zero is reserved for padding. Each active request needs an exclusive writable replay page. The scheduler owns page uniqueness. Writable state, replay, output and convolution views must have non-overlapping strides. Keep all pointer targets alive through the last graph replay.
+    - A mapped row refers to the original sampler arrays. Plan checks it against the shortest applicable array before indexing and checks page IDs before packing them into int32. Invalid rows have zero commit length. In aligned mode the block size covers at least one window.
     - **Chunked verify** uses a four-token window. The Cube operand contains two copies of four K and four Q rows. The kernel loads BF16 checkpoint rows of width 128 with dense heads, so the inner strides must be (16384, 128, 1) and the page stride must be divisible by 128. Each vector core assigns 64 threads per value head, limiting one key head to four value heads with 256 threads.
     - The checkpoint and Q/K rows must start on 32-byte boundaries for the BF16 copies. Q/K have unit inner stride. Misaligned views use **recurrent verify**, including when a compatible checkpoint receives a different Q/K slice. Warmup covers both paths for compatible layouts. These are kernel constraints. The current selector has no batch-size threshold.
     - Vectorized BF16 commit requires `spec_query_len <= 4`, `checkpoint_state.dtype == bfloat16`, `checkpoint_state.stride()[-2:] == (128, 1)`, and `replay_cache.stride(-1) == 1`; otherwise falls back to `GenericCommitJitKernel`.
@@ -62,14 +65,16 @@
     - All 6 kernels compile with `target="ascend", execution_backend="tvm_ffi"` under a single `JITImpl` per wrapper class and run inside `torch.npu.graph` (ACL Graph) capture/replay as well as under `torch.ops.vllm.qwen_gdn_attention_core` custom-op boundaries.
 - **Compile-key domain, specialization boundaries, and JIT warmup scope**:
     - All 6 kernels subclass `_GDNTileLangJitKernel(AscendTileLangJitKernel)` (one `JITImpl` per wrapper, `kernel_args=()`, compile-time `key` passed as keyword arg) and integrate with the upstream `JitWarmupRegistry` (`docs/source/developer_guide/Design_Documents/tilelang_jit_warmup.md`).
+    - Default registration uses contiguous int32 request metadata. For additional graph inputs, call `register_warmup` again with a `GDNWarmupLayout` for each distinct layout before capture. This can specify offset and sampler dtypes, the page-index stride and the Q/K/V token, head and element strides. Use `index_dtype` for page IDs. If Verify and Commit use different layouts, register both. Other layouts need eager compilation before capture.
+    - Rebuild pointer tables after replacing a cache tensor. A captured graph still refers to its original buffers, so discard it and capture again after an address change.
     - Batch size, page count, token count, block-table width and row pitch are dynamic. Changing these alone reuses the same compilation. A new layout or dtype can still require a new key. Verify warmup covers packed and contiguous QKV views for each registered cache layout.
     - Each worker owns its kernel instances. The registered kernel instances are reused during serving.
 
 | Kernel Wrapper | Static `CompileKey` | Runtime Dynamic Inputs (Excluded from Key) | Warmup Variants / Worker |
 | --- | --- | --- | :---: |
 | `ChunkedVerifyJitKernel` | dtypes, strides, `hk`, `hv`, `window`, `cube_block_cap`, `normalize`, `scale`, `sp_beta`, `threshold` | `T.dynamic` extents + `rows`, `pages` | 2 when supported, otherwise 0 |
-| `RecurrentVerifyJitKernel` | dtypes, strides, `hk`, `hv`, `window`, `tile_v`, `block_cap`, `normalize`, `scale`, `sp_beta`, `threshold` | 12 `T.dynamic` extents + `rows`, `pages` | 2 (packed and contiguous QKV) |
-| `PlanJitKernel` | dtypes, 1D strides, `table_col_stride`, `capacity`, `window`, `block_size`, `mapped`, `align`, `grid_blocks` | 6 `T.dynamic` extents + `batch`, `width`, `table_stride0` | 2 per unique `block_size` (`mapped=False/True`) |
+| `RecurrentVerifyJitKernel` | dtypes, strides, `hk`, `hv`, `window`, `tile_v`, `block_cap`, `normalize`, `scale`, `sp_beta`, `threshold` | 12 `T.dynamic` extents + `rows`, `pages`, `tokens` | 2 (packed and contiguous QKV) |
+| `PlanJitKernel` | dtypes, 1D strides, `table_col_stride`, `capacity`, `window`, `block_size`, `mapped`, `align`, `grid_blocks` | 6 `T.dynamic` extents + `batch`, `width`, `table_stride0`, `requests`, `pages` | 2 per unique `block_size` (`mapped=False/True`) |
 | `CompactJitKernel` | `layers`, `hv`, `window`, `channels`, `hist`, `capacity`, `index_stride`, `index_dtype`, `conv_dtype`, `align`, `block_cap`, `shared_dim_stride` | `PageIds` `T.dynamic` + `batch`, `pages` | 1 |
 | `StateCommitJitKernel` | `layers`, `hv`, `window`, `capacity`, `index_stride`, `index_dtype`, `state_dtype`, `ss_inner`, `rs_inner`, `align`, `block_cap`, `value_tile`, `parts_per_task` | `PageIds` `T.dynamic` + `batch`, `pages` | 1 |
 | `GenericCommitJitKernel` | `layers`, `hv`, `window`, `channels`, `hist`, `capacity`, `index_stride`, `index_dtype`, `state_dtype`, `conv_dtype`, `ss_inner`, `rs_inner`, `align`, `conv`, `block_cap`, `value_tile` | `PageIds` `T.dynamic` + `batch`, `pages` | 0 (BF16 `L=4`) or 2 (`conv=False/True`) |

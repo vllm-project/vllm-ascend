@@ -67,6 +67,22 @@ class GDNRecoverSSMContract:
     max_vector_blocks: int = DEFAULT_VECTOR_BLOCKS
 
 
+_TokenStrides = tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class GDNWarmupLayout:
+    """One additional graph input layout. Keep the ordinary worker's key count unchanged."""
+
+    offset_dtype: torch.dtype = torch.int32
+    accepted_dtype: torch.dtype = torch.int32
+    mapping_dtype: torch.dtype = torch.int32
+    table_dtype: torch.dtype = torch.int32
+    computed_dtype: torch.dtype = torch.int32
+    index_stride: int = 1
+    qkv_strides: tuple[_TokenStrides, _TokenStrides, _TokenStrides] | None = None
+
+
 @dataclass(frozen=True)
 class GDNRecoverSSMKernelSet:
     contract: GDNRecoverSSMContract
@@ -76,7 +92,7 @@ class GDNRecoverSSMKernelSet:
     register_warmup: Callable[..., None]
 
 
-def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernelSet:
+def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int = 0) -> GDNRecoverSSMKernelSet:
     validate_geometry(
         contract.local_num_k_heads,
         contract.local_num_v_heads,
@@ -92,32 +108,20 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
 
     from ._jit import dtype_name
     from .commit import (
-        GenericCommitJitKernel,
         GenericCommitKey,
-        PlanJitKernel,
         PlanKey,
-        StateCommitJitKernel,
+        _default_commit_kernels,
         commit,
         commit_keys,
         plan_grid_blocks,
         prepare_commit,
     )
-    from .compact import CompactJitKernel
-    from .verify import (
-        ChunkedVerifyJitKernel,
-        ChunkedVerifyKey,
-        RecurrentVerifyJitKernel,
-        RecurrentVerifyKey,
-        supports_chunked_verify,
-        verify,
-    )
+    from .verify import ChunkedVerifyKey, RecurrentVerifyKey, _default_verify_kernels, supports_chunked_verify, verify
 
-    chunked_kernel = ChunkedVerifyJitKernel()
-    recurrent_kernel = RecurrentVerifyJitKernel()
-    plan_kernel = PlanJitKernel()
-    state_kernel = StateCommitJitKernel()
-    compact_kernel = CompactJitKernel()
-    generic_kernel = GenericCommitJitKernel()
+    # Warmup and direct execution must use the same JIT instances on this device.
+    # Only immutable, model-specific launch parameters are bound to the callables below.
+    chunked_kernel, recurrent_kernel = _default_verify_kernels(device_index)
+    plan_kernel, state_kernel, compact_kernel, generic_kernel = _default_commit_kernels(device_index)
 
     verify_kwargs: dict[str, Any] = {
         "chunked_kernel": chunked_kernel,
@@ -154,6 +158,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         checkpoint_offset: int = 0,
         block_sizes: Sequence[int] = (),
         index_dtype: torch.dtype = torch.int32,
+        layout: GDNWarmupLayout | None = None,
         scale: float | None = None,
         softplus_beta: float = 1.0,
         softplus_threshold: float = 20.0,
@@ -165,7 +170,19 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         state_dt = contract.state_dtype
         al_dt = dtype_name(a_log_dtype)
         bias_dt = dtype_name(dt_bias_dtype)
-        idx_dt = dtype_name(index_dtype)
+        layout = layout or GDNWarmupLayout()
+        metadata = (
+            index_dtype,
+            layout.offset_dtype,
+            layout.accepted_dtype,
+            layout.mapping_dtype,
+            layout.table_dtype,
+            layout.computed_dtype,
+        )
+        if any(dt not in (torch.int32, torch.int64) for dt in metadata) or layout.index_stride < 1:
+            raise ValueError("GDN warmup requires integer metadata and a positive index stride")
+        idx_dt, off_dt, accepted_dt, mapping_dt, table_dt, computed_dt = map(dtype_name, metadata)
+        index_stride = (layout.index_stride,)
         conv_dt = dtype_name(conv_dtype)
         scale_val = HEAD_DIM**-0.5 if scale is None else float(scale)
         block_cap = contract.max_vector_blocks
@@ -174,8 +191,12 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         # Verify warmup: cover both strided packed-conv QKV views and contiguous QKV views.
         packed_row_stride = (2 * hk + hv) * HEAD_DIM
         qkv_layouts = (
-            ((packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1)),
-            ((hk * HEAD_DIM, HEAD_DIM, 1), (hk * HEAD_DIM, HEAD_DIM, 1), (hv * HEAD_DIM, HEAD_DIM, 1)),
+            (layout.qkv_strides,)
+            if layout.qkv_strides is not None
+            else (
+                ((packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1)),
+                ((hk * HEAD_DIM, HEAD_DIM, 1), (hk * HEAD_DIM, HEAD_DIM, 1), (hv * HEAD_DIM, HEAD_DIM, 1)),
+            )
         )
         if supports_chunked_verify(window, state_dt, hv // hk, checkpoint_stride, checkpoint_offset):
             chunked_kernel.register_warmup(
@@ -183,7 +204,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
                     ChunkedVerifyKey(
                         al_dt,
                         bias_dt,
-                        "int32",
+                        off_dt,
                         idx_dt,
                         (1,),
                         (hv, 1),
@@ -195,7 +216,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
                         tuple(checkpoint_stride),
                         tuple(replay_stride),
                         (1,),
-                        (1,),
+                        index_stride,
                         (hv * HEAD_DIM, HEAD_DIM, 1),
                         hk,
                         hv,
@@ -221,7 +242,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             "bfloat16",
             state_dt,
             "float32",
-            "int32",
+            off_dt,
             idx_dt,
             "bfloat16",
         )
@@ -240,7 +261,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
                         tuple(checkpoint_stride),
                         tuple(replay_stride),
                         (1,),
-                        (1,),
+                        index_stride,
                         (hv * HEAD_DIM, HEAD_DIM, 1),
                     ),
                     hk,
@@ -262,12 +283,18 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
         # block_table views share one compiled Plan kernel without misses.
         grid_blocks = plan_grid_blocks(capacity, block_cap)
         unique_block_sizes = list(dict.fromkeys(block_sizes)) if align else [1]
-        tbl_dt = "int32" if align else idx_dt
         plan_kernel.register_warmup(
             [
                 PlanKey(
-                    ("int32", idx_dt, "int32", "int32" if mapped else idx_dt, tbl_dt, tbl_dt),
-                    ((1,), (1,), (1,), (1,), (1,)),
+                    (
+                        accepted_dt,
+                        idx_dt,
+                        off_dt,
+                        mapping_dt if mapped else idx_dt,
+                        table_dt if align else idx_dt,
+                        computed_dt if align else idx_dt,
+                    ),
+                    ((1,), index_stride, (1,), (1,) if mapped else index_stride, (1,) if align else index_stride),
                     1,
                     capacity,
                     window,
@@ -291,7 +318,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract) -> GDNRecoverSSMKernel
             channels=conv_channels,
             history_len=conv_history_len,
             capacity=capacity,
-            index_stride=(1,),
+            index_stride=index_stride,
             index_dtype=idx_dt,
             state_dtype=state_dt,
             conv_dtype=conv_dt,

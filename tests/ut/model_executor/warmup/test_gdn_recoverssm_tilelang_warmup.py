@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -16,9 +17,18 @@ from tests.ut.model_executor.warmup.helpers import make_mock_worker, make_regist
 from vllm_ascend.ops.tilelang import gdn_recoverssm as pkg
 from vllm_ascend.ops.tilelang.gdn_recoverssm import GDNRecoverSSMContract, resolve_tilelang_ops
 from vllm_ascend.ops.tilelang.gdn_recoverssm._jit import _GDNTileLangJitKernel
-from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import GenericCommitJitKernel, PlanJitKernel, StateCommitJitKernel
+from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import (
+    GenericCommitJitKernel,
+    PlanJitKernel,
+    StateCommitJitKernel,
+    _default_commit_kernels,
+)
 from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import CompactJitKernel
-from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import ChunkedVerifyJitKernel, RecurrentVerifyJitKernel
+from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import (
+    ChunkedVerifyJitKernel,
+    RecurrentVerifyJitKernel,
+    _default_verify_kernels,
+)
 
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
 
@@ -73,12 +83,22 @@ def npu_warmup_env(monkeypatch):
     with patch.object(torch, "npu", create=True) as npu:
         npu.current_device.return_value = 0
         npu.is_current_stream_capturing.return_value = False
-        yield npu, compiler
+        try:
+            yield npu, compiler
+        finally:
+            # Do not leak mocked JIT instances into a later lowering test.
+            _default_verify_kernels.cache_clear()
+            _default_commit_kernels.cache_clear()
 
 
 def test_verify_fallback_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     npu, compiler = npu_warmup_env
     kernels = resolve_tilelang_ops(GDNRecoverSSMContract(2, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48))
+    assert isinstance(kernels.verify, partial) and isinstance(kernels.commit, partial)
+    assert kernels.verify.keywords["chunked_kernel"] is _default_verify_kernels(0)[0]
+    assert kernels.commit.keywords["plan_jit"] is _default_commit_kernels(0)[0]
+    assert _default_verify_kernels(0)[0] is not _default_verify_kernels(1)[0]
+    assert _default_commit_kernels(0)[0] is not _default_commit_kernels(1)[0]
     worker = make_mock_worker()
     with patch.dict(sys.modules, {"tilelang": None}), worker.model_runner.jit_warmup_registry.activate():
         kernels.register_warmup(**_WARMUP_KW)
@@ -151,8 +171,8 @@ def test_registered_kernels_lower_with_dynamic_scalars(monkeypatch):
     monkeypatch.setattr(pkg, "HAS_TILELANG", True)
     expected = {
         ChunkedVerifyJitKernel: ["rows", "pages"],
-        RecurrentVerifyJitKernel: ["rows", "pages"],
-        PlanJitKernel: ["batch", "width", "table_stride0"],
+        RecurrentVerifyJitKernel: ["rows", "pages", "tokens"],
+        PlanJitKernel: ["batch", "width", "table_stride0", "requests", "pages"],
         CompactJitKernel: ["batch", "pages"],
         StateCommitJitKernel: ["batch", "pages"],
         GenericCommitJitKernel: ["batch", "pages"],

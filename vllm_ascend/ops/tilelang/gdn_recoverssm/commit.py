@@ -15,6 +15,7 @@ from . import (
     DEFAULT_VECTOR_BLOCKS,
     DMA_SLOTS,
     HEAD_DIM,
+    MAX_WINDOW,
     PLAN_BOUNDARY_PAGE,
     PLAN_BOUNDARY_STEP,
     PLAN_FINAL_PAGE,
@@ -34,6 +35,7 @@ from ._jit import (
     flatten_strided,
     tensor_layout,
     torch_dtype_from_name,
+    validate_write_layout,
 )
 from .compact import CompactJitKernel, CompactKey
 
@@ -222,6 +224,8 @@ def _make_plan_jit() -> Any:
         batch: T.int32,
         width: T.int32,
         table_stride0: T.int32,
+        requests: T.int32,
+        pages: T.int32,
         *,
         key: PlanKey,
     ):
@@ -249,31 +253,48 @@ def _make_plan_jit() -> Any:
                 for wave in T.serial((batch + grid_blocks * _PLAN_THREADS - 1) // (grid_blocks * _PLAN_THREADS)):
                     row = (wave * grid_blocks + block) * _PLAN_THREADS + get_thread_binding(0)
                     if row < batch:
-                        request = T.cast(M[row * strides[3][0]], "int64") if mapped else T.cast(row, "int64")
-                        source = PageIds[row * strides[1][0]]
+                        # Mapping refers to the original sampler batch, not the compacted batch.
+                        mapped_row = T.cast(M[row * strides[3][0]], "int64") if mapped else T.cast(row, "int64")
+                        valid_request = mapped_row >= 0 and mapped_row < requests
+                        request = T.if_then_else(valid_request, mapped_row, T.int64(0))
+                        source = T.cast(PageIds[row * strides[1][0]], "int64")
+                        begin = T.cast(Offsets[row * strides[2][0]], "int64")
+                        end = T.cast(Offsets[(row + 1) * strides[2][0]], "int64")
+                        valid_span = begin >= 0 and begin <= end and end - begin <= window
                         length = T.min(
-                            window,
-                            T.min(
-                                T.max(A[request * strides[0][0]], 0),
-                                Offsets[(row + 1) * strides[2][0]] - Offsets[row * strides[2][0]],
-                            ),
+                            T.max(T.cast(A[request * strides[0][0]], "int64"), 0),
+                            T.if_then_else(valid_span, end - begin, T.int64(0)),
                         )
-                        boundary_page = T.alloc_var("int32", init=0)
+                        boundary_page = T.alloc_var("int64", init=0)
                         boundary_step = T.alloc_var("int32", init=0)
-                        final_page = T.alloc_var("int32", init=T.cast(source, "int32"))
+                        final_page = T.alloc_var("int64", init=source)
                         if align:
-                            start = T.cast(N[request * strides[4][0]], "int64")
-                            end = start + length
-                            col = T.min(T.max(end - 1, 0) // block_size, width - 1)
-                            final_page = T.cast(Table[request * table_stride0 + col * table_col_stride], "int32")
+                            computed = T.cast(N[request * strides[4][0]], "int64")
+                            limit = T.cast(width, "int64") * block_size
+                            in_table = computed >= 0 and computed <= limit - length
+                            start = T.if_then_else(in_table, computed, T.int64(0))
+                            stop = start + length
+                            col = T.max(stop - 1, 0) // block_size
+                            destination = Table[request * table_stride0 + col * table_col_stride]
+                            final_page = T.if_then_else(in_table, T.cast(destination, "int64"), T.int64(0))
                             boundary_col = start // block_size
                             next_end = (boundary_col + 1) * block_size
                             boundary_step = T.cast(next_end - start, "int32")
-                            if end >= next_end and boundary_col < width:
+                            if stop >= next_end and boundary_col < width:
                                 boundary_page = T.cast(
-                                    Table[request * table_stride0 + boundary_col * table_col_stride], "int32"
+                                    Table[request * table_stride0 + boundary_col * table_col_stride], "int64"
                                 )
-                        valid = source > 0 and length > 0
+                        # Check full-width IDs before packing the int32 plan. Page zero is reserved.
+                        valid = (
+                            valid_request
+                            and source > 0
+                            and source < pages
+                            and length > 0
+                            and final_page > 0
+                            and final_page < pages
+                            and boundary_page >= 0
+                            and boundary_page < pages
+                        )
                         has_boundary = boundary_page > 0 and boundary_step > 0
                         # At an exact block end the boundary page is the final
                         # destination. It needs only the ordinary final write.
@@ -283,8 +304,12 @@ def _make_plan_jit() -> Any:
                         P[row] = T.cast(T.if_then_else(valid, length, 0), "int32")
                         P[capacity + row] = T.cast(T.if_then_else(valid and not needs_snapshot, length, 0), "int32")
                         P[2 * capacity + row] = T.cast(T.if_then_else(valid and needs_snapshot, length, 0), "int32")
-                        P[PLAN_FINAL_PAGE * capacity + row] = T.if_then_else(valid, final_page, 0)
-                        P[PLAN_BOUNDARY_PAGE * capacity + row] = T.if_then_else(valid, boundary_page, 0)
+                        P[PLAN_FINAL_PAGE * capacity + row] = T.cast(
+                            T.if_then_else(valid, final_page, T.int64(0)), "int32"
+                        )
+                        P[PLAN_BOUNDARY_PAGE * capacity + row] = T.cast(
+                            T.if_then_else(valid, boundary_page, T.int64(0)), "int32"
+                        )
                         P[PLAN_BOUNDARY_STEP * capacity + row] = T.if_then_else(valid, boundary_step, 0)
 
     return gdn_recoverssm_plan
@@ -619,13 +644,28 @@ class PlanJitKernel(_GDNTileLangJitKernel[PlanKey]):
             make_tilelang_warmup_tensor(torch_dtype_from_name(dt), WARMUP_ELEMENTS) for dt in compile_key.dtypes
         )
         plan = make_tilelang_warmup_tensor(torch.int32, PLAN_ROWS * compile_key.capacity)
-        return {"compile_key": compile_key, "inputs": (*tensors, plan), "batch": 1, "width": 1, "table_stride0": 1}
+        return {
+            "compile_key": compile_key,
+            "inputs": (*tensors, plan),
+            "batch": 1,
+            "width": 1,
+            "table_stride0": 1,
+            "requests": 1,
+            "pages": 2,
+        }
 
     @kernel_launcher
     def __call__(
-        self, compile_key: PlanKey, inputs: tuple[Any, ...], batch: int, width: int, table_stride0: int
+        self,
+        compile_key: PlanKey,
+        inputs: tuple[Any, ...],
+        batch: int,
+        width: int,
+        table_stride0: int,
+        requests: int,
+        pages: int,
     ) -> tuple[tuple[()], tuple[Any, ...], Mapping[str, Any]]:
-        return (), (*inputs, batch, width, table_stride0), {"key": compile_key}
+        return (), (*inputs, batch, width, table_stride0, requests, pages), {"key": compile_key}
 
 
 class StateCommitJitKernel(_CommitTableJitKernel[StateCommitKey]):
@@ -712,9 +752,32 @@ def commit(
         indices,
         offsets,
         mapping if mapping is not None else indices,
-        table if align else indices,
-        computed if align else indices,
+        table if table is not None else indices,
+        computed if computed is not None else indices,
     )
+    if batch > capacity or indices.ndim != 1 or offsets.shape != (batch + 1,) or accepted.ndim != 1:
+        raise ValueError("invalid GDN commit batch or offsets")
+    if mapping is not None and (mapping.ndim != 1 or mapping.numel() < batch):
+        raise ValueError("GDN mapping must cover the commit batch")
+    requests = accepted.numel()
+    if table is not None:
+        if computed is None or computed.ndim != 1 or block_size is None or block_size < spec_query_len:
+            raise ValueError("GDN alignment requires computed lengths and a block covering one window")
+        if table.ndim != 2 or not table.shape[1]:
+            raise ValueError("GDN block table must have at least one column")
+        requests = min(requests, table.shape[0], computed.numel())
+    elif computed is not None or block_size is not None:
+        raise ValueError("incomplete GDN alignment metadata")
+    if not requests or (mapping is None and requests < batch):
+        raise ValueError("GDN sampler metadata is too short")
+    if any(t.device != plan.device or t.dtype not in (torch.int32, torch.int64) for t in args):
+        raise ValueError("GDN metadata must be int32 or int64 on the plan device")
+    if (
+        mapping is not None
+        and mapping.device.type == "cpu"
+        and any(not 0 <= row < requests for row in mapping[:batch].tolist())
+    ):
+        raise ValueError("GDN mapping exceeds sampler metadata")
     desc = tuple(tensor_layout(t) for t in args)
     _, strides, dtypes = zip(*desc)
     grid_blocks = plan_grid_blocks(capacity, block_cap)
@@ -733,7 +796,7 @@ def commit(
         grid_blocks,
     )
     flat_inputs = tuple(flatten_strided(t) for t in args) + (plan,)
-    plan_jit(plan_key, flat_inputs, batch, width, table_stride0)
+    plan_jit(plan_key, flat_inputs, batch, width, table_stride0, requests, pages)
 
     state_dtype, conv_dtype, ss, rs = state_layout
     _, index_stride, index_dtype = desc[1]
@@ -775,6 +838,38 @@ def prepare_commit(
     history: int,
     conv_dim_stride: int | None = None,
 ) -> CommitDescriptors:
+    if plan.ndim != 2 or plan.shape[0] != PLAN_ROWS or not plan.shape[1] or plan.dtype != torch.int32:
+        raise ValueError("GDN plan must be int32 with shape [6, capacity]")
+    if any(t.device != plan.device for t in (state_table, conv_table, checkpoint, replay, conv)):
+        raise ValueError("GDN commit tensors must share the plan device")
+    if not all(t.is_contiguous() for t in (plan, state_table, conv_table)):
+        raise ValueError("GDN plan and pointer tables must be contiguous")
+    layers, remainder = divmod(state_table.numel(), TABLE_ROWS)
+    if not layers or remainder or state_table.dtype != torch.int64 or conv_table.dtype != torch.int64:
+        raise ValueError("GDN pointer tables require four int64 fields per layer")
+    flat = (TABLE_ROWS * layers,)
+    if state_table.shape not in (flat, (2, 2, layers), (TABLE_ROWS, layers)) or conv_table.shape not in (
+        flat,
+        (TABLE_ROWS, layers),
+    ):
+        raise ValueError("GDN pointer tables must describe the same layers")
+    if checkpoint.ndim != 4 or not 1 <= window <= MAX_WINDOW or history < 1:
+        raise ValueError("invalid GDN checkpoint or window")
+    pages, heads, v_dim, k_dim = checkpoint.shape
+    if not 0 < pages <= torch.iinfo(torch.int32).max or not heads or (v_dim, k_dim) != (HEAD_DIM, HEAD_DIM):
+        raise ValueError("invalid GDN checkpoint geometry")
+    if replay.shape != (pages, heads, window, REPLAY_DIM) or replay.dtype != torch.float32:
+        raise ValueError("invalid GDN replay layout")
+    if conv.ndim != 3 or conv.shape[0] != pages or not conv.shape[1] or conv.shape[2] != history + window - 1:
+        raise ValueError("invalid GDN convolution layout")
+    if checkpoint.dtype not in (torch.bfloat16, torch.float32) or conv.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
+        raise ValueError("invalid GDN checkpoint or convolution dtype")
+    for tensor in (checkpoint, replay, conv):
+        validate_write_layout(tuple(tensor.shape), tuple(tensor.stride()))
     return CommitDescriptors(
         plan=plan.reshape(-1),
         state_table=state_table.reshape(-1),
@@ -782,7 +877,7 @@ def prepare_commit(
         capacity=plan.shape[1],
         pages=checkpoint.shape[0],
         hv=checkpoint.shape[1],
-        num_layers=state_table.shape[-1],
+        num_layers=layers,
         spec_query_len=window,
         channels=conv.shape[1],
         history_len=history,
