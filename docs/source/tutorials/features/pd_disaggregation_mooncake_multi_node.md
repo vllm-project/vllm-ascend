@@ -1277,17 +1277,20 @@ The layerwise proxy runs independently of vLLM. Copy
 `load_balance_proxy_layerwise_server_example.py` and install `fastapi`, `httpx`,
 `regex`, and `uvicorn` on the proxy host.
 
-With the Mooncake layerwise push connector, send one prompt per HTTP request;
-multi-prompt requests can hang waiting for KV transfer. Concurrent requests are
-supported with any worker count.
+For V1 layerwise transfers, upgrade prefill (P) servers first, then decode (D)
+servers and finally the example proxy. With matching versions, the proxy dispatches
+uncached prompts independently. Use one prompt per request during upgrades.
+For rollback, drain requests and restore the proxy before the endpoints.
+Use `n=1` with the layerwise proxy. Send each prompt embedding in its own
+request without a separate `prompt` field.
 
-In layerwise multi-worker mode, clients use `--port`, while D nodes send callbacks
-directly to the owning worker on ports `--port + 1` through `--port + --workers`.
-For example, `--port 1999 --workers 4` requires port `1999` for clients and ports
-`2000`–`2003` reachable from D nodes. All five ports must be free on the proxy
-host, including when P/D services run on the same host. The highest callback port
-must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
-ports are needed. The proxy supplies the callback URL to D automatically.
+In multi-worker mode, clients use `--port`. Both P and D need access to the owning
+worker on ports `--port + 1` through `--port + --workers`. D registers its target
+blocks and P retrieves the destination before transfer. For example,
+`--port 1999 --workers 4` requires port `1999` for clients and ports `2000`–`2003`
+for callbacks. All five ports must be free on the proxy host. The highest callback
+port must not exceed `65535`. With `--workers 1`, callbacks use `--port`.
+The proxy supplies the callback URL automatically.
 
 Run a proxy server on the same node where your prefiller service instance is deployed. You can find the proxy implementation in the repository's examples directory.
 
