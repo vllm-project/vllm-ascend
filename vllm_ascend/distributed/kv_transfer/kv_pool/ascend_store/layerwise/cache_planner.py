@@ -65,7 +65,10 @@ def get_layerwise_ascend_store_config(kv_transfer_config: Any, *, producer_only:
     if (producer_only and role != "kv_producer") or not extra_config.get("use_layerwise", False):
         return None
     if extra_config.get("layerwise_num_shared_buffers") is not None:
-        assert role == "kv_producer", "Layerwise shared-buffer KV reuse requires kv_role=kv_producer"
+        # Shared buffers are a process-wide resource governed by the outer role.
+        assert getattr(kv_transfer_config, "kv_role", None) == "kv_producer", (
+            "Layerwise shared-buffer KV reuse requires kv_role=kv_producer"
+        )
     return extra_config
 
 
