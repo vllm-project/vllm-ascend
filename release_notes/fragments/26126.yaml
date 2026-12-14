@@ -1,0 +1,8 @@
+pr: 26126
+entries:
+  - category: performance
+    text: >-
+      Users running Kimi speculative decoding on Ascend 950 no longer need
+      separate verification kernels for each decode batch size. At a capacity
+      of 20 requests, startup warms two variants per layout and gate mode
+      instead of 40. No configuration changes are required.
