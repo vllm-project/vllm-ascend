@@ -1,22 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared lifecycle scaffold for the mooncake V1 workers.
+"""Mooncake V1 worker startup, native registration ownership and shutdown.
 
-The pull and layerwise workers used to duplicate their shutdown and
-startup-readiness handling with only the log labels, thread attribute names and
-the resource-release step differing. The base now owns registration guards,
-startup rollback, thread readiness and shutdown.
-
-Contract for subclasses:
-  * _thread_label / _shutdown_log_name / _ready_thread_failed_message /
-    _ready_timeout_message must be set (missing attributes raise AttributeError,
-    never a silent no-op);
-  * _register_kv_caches() validates the cache layout and starts transfers.
-  * _transfer_threads() returns the (recv, send) thread attributes, either may
-    be None;
-  * _rollback_registration() releases this startup's native registration and
-    must be idempotent;
-  * _close_shutdown_resources() releases executor/socket resources AFTER the
-    threads have been stopped and joined. Return False if a retry is needed.
+Each worker identifies its transfer threads and supplies resource cleanup.
+Drain the threads before closing their resources or releasing registrations.
 """
 
 import time
@@ -29,7 +15,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.constants imp
     KV_CACHE_THREAD_STARTUP_TIMEOUT_SECONDS,
     SHUTDOWN_JOIN_TIMEOUT_SECONDS,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import BufferRegistrationError, global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    BufferRegistrationError,
+    GlobalTE,
+    global_te,
+)
 
 
 class MooncakeConnectorWorkerBase:
@@ -90,6 +80,19 @@ class MooncakeConnectorWorkerBase:
                 self.shutdown()
         if rollback:
             raise RuntimeError(f"{self._thread_label} KV cache registration interrupted by shutdown")
+
+    def _release_kv_buffers(self, registry: GlobalTE) -> None:
+        """Only roll back regions this worker claimed. Keep failures for retry."""
+        if not getattr(self, "_registered_kv_buffers", None):
+            return
+        try:
+            self._registered_kv_buffers = registry.release_buffers(self._registered_kv_buffers)
+        except Exception as error:
+            logger.warning(
+                "Failed to roll back mooncake KV cache registration. engine_id=%s. error=%s. ",
+                getattr(self, "engine_id", None),
+                error,
+            )
 
     def _register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         raise NotImplementedError

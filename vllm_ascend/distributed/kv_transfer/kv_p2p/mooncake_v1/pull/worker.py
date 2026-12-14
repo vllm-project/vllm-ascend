@@ -294,22 +294,8 @@ class MooncakeConnectorWorker(MooncakeConnectorWorkerBase):
         return True
 
     def _rollback_registered_kv_buffer(self) -> None:
-        """Release the native KV buffer registration made by this startup.
-
-        Idempotent and best effort: only the registration this worker made is
-        rolled back, so a registration owned by another connector or an earlier
-        startup is left untouched. Normal shutdown does not unregister.
-        """
-        if not self._can_rollback_registration() or not getattr(self, "_registered_kv_buffers", []):
-            return
-        try:
-            self._registered_kv_buffers = global_te.release_buffers(self._registered_kv_buffers)
-        except Exception as error:
-            logger.warning(
-                "Failed to roll back mooncake KV cache registration. engine_id=%s. error=%s. ",
-                getattr(self, "engine_id", None),
-                error,
-            )
+        if self._can_rollback_registration():
+            self._release_kv_buffers(global_te)
 
     def _get_prefill_decode_size(self, vllm_config: VllmConfig):
         # get prefill tp and dp size from extra config

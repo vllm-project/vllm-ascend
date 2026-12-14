@@ -3,8 +3,6 @@
 
 import asyncio
 import json
-from concurrent.futures import Future
-from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -12,13 +10,17 @@ import httpx
 import msgspec
 import pytest
 from fastapi import HTTPException
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.output import SchedulerOutput
 
 from examples.disaggregated_prefill_v1 import load_balance_proxy_layerwise_server_example as proxy
-from tests.ut.distributed.kv_transfer.kv_p2p.test_mooncake_layerwise_metaserver_failures import (
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake_layerwise_helpers import (
+    assert_receive_result,
+    capture_notifications,
     deliver_metadata,
-    make_scheduler_worker,
+    make_blocks,
+    make_decoder_scheduler,
+    make_receive_request,
+    make_worker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import worker as worker_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.scheduler import (
@@ -58,12 +60,7 @@ def _producer_plan(prefill, parent, active):
     scheduler._reqs_need_send_layerwise = {}
     scheduler.need_truncate = True
     scheduler.block_size = [128]
-    output = SimpleNamespace(
-        scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[], num_computed_tokens=[]),
-        scheduled_new_reqs=[],
-        scheduled_spec_decode_tokens={},
-        num_scheduled_tokens={},
-    )
+    output = SchedulerOutput.make_empty()
     for index, original in enumerate(active):
         # P indexes the prompts in this POST, independently of their D indices.
         pid = f"cmpl-{parent}-{index}-bbbbbbbb"
@@ -72,20 +69,14 @@ def _producer_plan(prefill, parent, active):
         assert len(request.prompt_token_ids) == 128
         assert request.kv_transfer_params["remote_port"] == 30000 + original
         request.all_token_ids = request._all_token_ids
-        scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(20 + index)],)), 0)
+        scheduler.update_state_after_alloc(request, make_blocks([20 + index]), 0)
         output.scheduled_new_reqs.append(SimpleNamespace(req_id=pid, num_computed_tokens=0))
         output.num_scheduled_tokens[pid] = 128
     return scheduler.build_connector_meta(output).requests
 
 
 def _check_completions(plans, parent, active, worker, receiver):
-    producer = worker_module.MooncakeLayerwiseConnectorWorker.__new__(worker_module.MooncakeLayerwiseConnectorWorker)
-    producer.side_channel_host = "prefill"
-    producer.handshake_port = 32000
-    producer.timeout = 1
-    with patch.object(worker_module, "zmq_ctx") as ctx, patch.object(worker_module, "ensure_zmq_send") as send:
-        sock = ctx.return_value.__enter__.return_value
-        sock.recv.return_value = b"ACK"
+    with capture_notifications() as (producer, send):
         for original, (pid, plan) in reversed(list(zip(active, plans.items()))):
             external_id = f"cmpl-{parent}-{original}"
             generation = external_id + "-aaaaaaaa"
@@ -97,9 +88,7 @@ def _check_completions(plans, parent, active, worker, receiver):
             message = msgspec.msgpack.decode(send.call_args.args[1], type=tuple)
             assert (message[1], message[4]) == (external_id, generation)
             receiver.update_done_task(receiver._notification_request_id(message), message[2], message[3])
-            results = worker.get_transfer_results()
-            assert results.finished_recving == {generation}
-            assert not results.failed_recving
+            assert_receive_result(worker, generation)
     assert not worker._recving_metadata and not worker.get_transfer_results().finished_recving
 
 
@@ -111,17 +100,11 @@ def test_layerwise_batch_preserves_each_decoder_destination(monkeypatch, proxy_s
     prompts = [[i, i + 1] if tokenized else f"prompt {i}" for i in range(len(hits))]
     active = [i for i, hit in enumerate(hits) if not hit]
 
-    scheduler, worker, receiver, _, client = make_scheduler_worker(None, allocate=False)
+    scheduler = make_decoder_scheduler()
+    worker, receiver = make_worker()
     scheduler.need_truncate = True
-    registrations = []
     send = AsyncMock()
     monkeypatch.setattr(proxy, "send_request_to_service", send)
-
-    def submit(function, *, url, message):
-        registrations.append(message)
-        return Future()
-
-    scheduler.executor.submit = submit
 
     async def decode(client, api, body, *, request_id, **kwargs):
         for i, hit in enumerate(hits):
@@ -130,13 +113,14 @@ def test_layerwise_batch_preserves_each_decoder_destination(monkeypatch, proxy_s
             count, load = scheduler.get_num_new_matched_tokens(request, request.num_computed_tokens)
             assert (count, load) == ((0, False) if hit else (128, True))
             scheduler.side_channel_port = 30000 + i
-            scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(7 + i)],)), count)
+            scheduler.update_state_after_alloc(request, make_blocks([7 + i]), count)
             if hit:
                 assert rid not in scheduler._metaserver_futures
                 scheduler.request_finished_all_groups(request, ([7 + i],))
         metadata = deliver_metadata(scheduler, worker)
         assert set(metadata.requests) == {f"cmpl-{request_id}-{i}-aaaaaaaa" for i in active}
         assert not worker.get_transfer_results().finished_recving
+        registrations = scheduler.executor.messages
         assert len(registrations) == len(hits)
         assert ["remote_block_ids" in msg for msg in registrations] == [not hit for hit in hits]
 
@@ -166,8 +150,7 @@ def test_layerwise_batch_preserves_each_decoder_destination(monkeypatch, proxy_s
         assert b"done" in b"".join([chunk async for chunk in response.body_iterator])
         assert not proxy_state.req_data_dict and not proxy_state.metaserver_dispatch_tasks
 
-    with closing(client):
-        asyncio.run(exercise())
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(
@@ -290,26 +273,24 @@ def test_missing_child_never_uses_top_level_destination(batch):
         {"do_remote_decode": True, "remote_block_ids": [[7]], proxy.BATCH_KV_TRANSFER_PARAMS: batch},
     )
     with pytest.raises(ValueError, match="cmpl-parent-1"):
-        scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(8)],)), 0)
+        scheduler.update_state_after_alloc(request, make_blocks([8]), 0)
 
 
 @pytest.mark.parametrize("pages,drafts", [(1, 1), (2, 0), (2, 1), (3, 2)])
 def test_boundary_hit_keeps_aligned_mamba_state_before_speculative_slots(pages, drafts):
-    scheduler, _, _, request, client = make_scheduler_worker(None, allocate=False)
+    scheduler = make_decoder_scheduler()
     scheduler.need_truncate = True
     scheduler.block_size = [128, 128]
     scheduler._state_groups = frozenset({1})
-    request.prompt_token_ids = list(range(128 * pages + 1))
+    request = make_receive_request(tokens=128 * pages + 1)
     count, load = scheduler.get_num_new_matched_tokens(request, 0)
     assert load and count == 128 * pages
     # D allocates N - 1 tokens. The extra state slots are reserved for draft
     # tokens. A zero on an earlier page denotes a null block.
     attention = list(range(1, pages + 1))
     state = [0] * (pages - 1) + [10] + list(range(11, 11 + drafts))
-    blocks = KVCacheBlocks(tuple([KVCacheBlock(i) for i in group] for group in (attention, state)))
-    with closing(client):
-        scheduler.update_state_after_alloc(request, blocks, count)
-        message = scheduler.executor.kwargs["message"]
+    scheduler.update_state_after_alloc(request, make_blocks(attention, state), count)
+    message = scheduler.executor.kwargs["message"]
     assert message["remote_block_ids"] == (attention, state)
 
     producer = worker_module.MooncakeLayerwiseConnectorWorker.__new__(worker_module.MooncakeLayerwiseConnectorWorker)

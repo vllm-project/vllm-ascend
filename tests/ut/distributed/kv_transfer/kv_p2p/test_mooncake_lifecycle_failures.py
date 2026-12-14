@@ -3,24 +3,23 @@
 
 import contextlib
 import ctypes
+import queue
 import threading
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import Mock, call
+from typing import Any
+from unittest.mock import Mock
 
+import msgspec
 import pytest
 import zmq
 from vllm.v1.core.sched.scheduler import Scheduler
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.base import worker as base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import LayerMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import threads as layerwise_threads
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import worker as layerwise_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.connector import MooncakeLayerwiseConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import SendTask
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.step import LayerwiseStepController
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import worker as pull_worker
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
 
 
 def make_worker(sender=None, receiver=None):
@@ -30,38 +29,21 @@ def make_worker(sender=None, receiver=None):
     return worker
 
 
-@pytest.mark.parametrize("worker_module", [pull_worker, layerwise_worker])
-def test_partial_registration_failure_keeps_regions_for_worker_retry(worker_module, monkeypatch):
-    engine = SimpleNamespace(
-        register_memory=lambda ptr, size: -1 if ptr == 0x3000 else 0,
-        unregister_memory=Mock(side_effect=[-1, 0]),
+@pytest.fixture
+def receiver(monkeypatch):
+    monkeypatch.setattr(layerwise_threads, "get_ip", lambda: "127.0.0.1")
+    return layerwise_threads.KVCacheRecvingLayerThread(
+        tp_rank=0,
+        side_channel_port=30000,
+        tp_size=1,
+        pd_head_ratio=1,
+        local_engine_id="decoder",
+        metadata=layerwise_threads.MooncakeAgentMetadata(te_rpc_port=30001, layer_metadata={}),
+        ready_event=threading.Event(),
     )
-    global_engine = GlobalTE()
-    global_engine.transfer_engine = engine
-    worker_class = (
-        pull_worker.MooncakeConnectorWorker
-        if worker_module is pull_worker
-        else layerwise_worker.MooncakeLayerwiseConnectorWorker
-    )
-    # Construct only the lifecycle state shared by these two concrete workers.
-    worker = cast(Any, worker_class.__new__(worker_class))
-    worker._registered_kv_buffers = []
-    worker._registered_engine_buffers = []
-    worker.engine = engine
-    monkeypatch.setattr(base_worker, "global_te", global_engine)
-    monkeypatch.setattr(worker_module, "global_te", global_engine)
-
-    with pytest.raises(RuntimeError, match="registration failed"):
-        worker._claim_kv_buffer_registration(SimpleNamespace(ptrs=[0x2000, 0x3000], lengths=[16, 16]))
-    assert worker._registered_kv_buffers == [(0x2000, 16)]
-    worker._rollback_registration()
-    worker._rollback_registration()
-    assert worker._registered_kv_buffers == []
-    assert global_engine.registered_buffers == []
-    assert engine.unregister_memory.call_args_list == [call(0x2000), call(0x2000)]
 
 
-def test_runtime_receiver_fatal_reaches_worker_without_completing_pending_requests(monkeypatch):
+def test_runtime_receiver_fatal_reaches_worker_without_completing_pending_requests(monkeypatch, receiver):
     context = zmq.Context()  # type: ignore[attr-defined]
 
     @contextlib.contextmanager
@@ -73,17 +55,7 @@ def test_runtime_receiver_fatal_reaches_worker_without_completing_pending_reques
         finally:
             sock.close(linger=0)
 
-    monkeypatch.setattr(layerwise_threads, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(layerwise_threads, "zmq_ctx", socket_context)
-    receiver = layerwise_threads.KVCacheRecvingLayerThread(
-        0,
-        30000,
-        1,
-        1,
-        "decoder",
-        layerwise_threads.MooncakeAgentMetadata(te_rpc_port=30001, layer_metadata={}),
-        threading.Event(),
-    )
     worker = make_worker(receiver=receiver)
     worker.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_consumer=True))
     worker.request_map = {"pending": "pending-12345678"}
@@ -103,6 +75,69 @@ def test_runtime_receiver_fatal_reaches_worker_without_completing_pending_reques
         worker.get_transfer_results()
     assert worker.request_map == {"pending": "pending-12345678"}
     assert receiver.done_requests == set()
+
+
+def test_layerwise_recv_thread_setup_failure_records_fatal_error(monkeypatch, receiver):
+    monkeypatch.setattr(layerwise_threads, "zmq_ctx", Mock(side_effect=RuntimeError("zmq setup failed")))
+
+    receiver.run()
+
+    assert isinstance(receiver.fatal_error, RuntimeError)
+    assert str(receiver.fatal_error) == "zmq setup failed"
+    assert not receiver.ready_event.is_set()
+
+    worker = make_worker(receiver=receiver)
+    assert worker.get_thread_fatal_error() is receiver.fatal_error
+
+
+@pytest.fixture
+def recv_socket(monkeypatch):
+    sock = Mock()
+    monkeypatch.setattr(layerwise_threads, "zmq_ctx", lambda *args: contextlib.nullcontext(sock))
+    return sock
+
+
+def test_layerwise_recv_thread_transport_failure_is_fatal(receiver, recv_socket):
+    recv_socket.poll.side_effect = RuntimeError("poll broke")
+
+    receiver.run()
+
+    assert isinstance(receiver.fatal_error, RuntimeError)
+    assert str(receiver.fatal_error) == "poll broke"
+    assert receiver.ready_event.is_set()
+
+
+def test_layerwise_recv_thread_send_failure_is_fatal(receiver, recv_socket):
+    encoded_done = msgspec.msgpack.encode((layerwise_threads.DONE_SENDING_MSG, "req-send", 1, "path1"))
+    recv_socket.poll.side_effect = [1, RuntimeError("did not attempt to ACK the first notification")]
+    recv_socket.recv_multipart.return_value = [b"identity", b"", encoded_done]
+    recv_socket.send_multipart.side_effect = RuntimeError("send broke")
+
+    receiver.run()
+
+    assert isinstance(receiver.fatal_error, RuntimeError)
+    assert str(receiver.fatal_error) == "send broke"
+    assert receiver.done_requests == {"req-send"}
+    recv_socket.send_multipart.assert_called_once_with((b"identity", b"", b"ACK"))
+
+
+def test_layerwise_recv_thread_decode_error_is_not_fatal(receiver, recv_socket):
+    def poll(timeout):
+        if recv_socket.poll.call_count == 1:
+            return 1
+        receiver.stop()
+        return 0
+
+    recv_socket.poll.side_effect = poll
+    recv_socket.recv_multipart.return_value = [b"identity", b"", b"\xc1"]
+
+    receiver.run()
+
+    assert receiver._stop_event.is_set()
+    assert recv_socket.poll.call_count == 2
+    recv_socket.recv_multipart.assert_called_once_with()
+    recv_socket.send_multipart.assert_not_called()
+    assert receiver.fatal_error is None
 
 
 def make_sender(monkeypatch, engine=None, callback=None, *, pd_head_ratio=1):
@@ -132,6 +167,22 @@ def make_sender(monkeypatch, engine=None, callback=None, *, pd_head_ratio=1):
     )
 
 
+def test_layerwise_sending_thread_run_records_fatal_error(monkeypatch):
+    sender = make_sender(monkeypatch)
+    sender.send_queue = Mock()
+    sender.send_queue.get.side_effect = RuntimeError("queue broke")
+    sender.send_queue.get_nowait.side_effect = queue.Empty
+    sender._handle_request = Mock()
+
+    with pytest.raises(RuntimeError) as excinfo:
+        sender.run()
+
+    assert str(excinfo.value) == "queue broke"
+    assert sender.fatal_error is excinfo.value
+    assert sender.ready_event.is_set()
+    sender._handle_request.assert_not_called()
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_wait_for_save_prevents_next_forward_overwriting_source(monkeypatch, cancelled):
     source = ctypes.create_string_buffer(b"OLD!", 4)
@@ -148,18 +199,15 @@ def test_wait_for_save_prevents_next_forward_overwriting_source(monkeypatch, can
 
     sender = make_sender(monkeypatch, DelayedCpuEngine())
     sender.layer_metadata = {"layer0": LayerMetadata([0], [ctypes.addressof(source)], [4], [1])}
-    request = cast(
-        Any,
-        SimpleNamespace(
-            planning_error=None,
-            local_block_ids=[[0]],
-            remote_block_ids=[[0]],
-            remote_block_id_scale=[1],
-            remote_layer_metadata={"layer0": LayerMetadata([0], [ctypes.addressof(destination)], [4], [1])},
-            remote_host="decoder",
-            remote_te_rpc_port=30001,
-            chunk_finish=True,
-        ),
+    request: Any = SimpleNamespace(
+        planning_error=None,
+        local_block_ids=[[0]],
+        remote_block_ids=[[0]],
+        remote_block_id_scale=[1],
+        remote_layer_metadata={"layer0": LayerMetadata([0], [ctypes.addressof(destination)], [4], [1])},
+        remote_host="decoder",
+        remote_te_rpc_port=30001,
+        chunk_finish=True,
     )
     task = SendTask(
         send_request={"req": request},
@@ -226,16 +274,6 @@ def test_transfer_result_poll_does_not_wait_for_sender(monkeypatch):
     assert sender.send_queue.unfinished_tasks == 1
 
 
-def test_pull_result_reports_background_fatal_before_consuming_completions():
-    worker = object.__new__(pull_worker.MooncakeConnectorWorker)
-    error = RuntimeError("pull listener failed")
-    worker.kv_send_thread = cast(Any, SimpleNamespace(fatal_error=error))
-    worker.kv_recv_thread = None
-    with pytest.raises(RuntimeError, match="transfer thread failed") as raised:
-        worker.get_transfer_results()
-    assert raised.value.__cause__ is error
-
-
 def _unavailable_sender(monkeypatch, state, pd_head_ratio=1):
     sender = make_sender(monkeypatch, pd_head_ratio=pd_head_ratio)
     sender.send_queue.put(SendTask())
@@ -263,6 +301,13 @@ def test_save_barrier_refuses_stopped_sender(monkeypatch, state):
         worker.wait_for_save()
 
 
+@pytest.mark.parametrize("state", ["dead", "stopped", "fatal"])
+def test_full_send_queue_rejects_unavailable_sender(monkeypatch, state):
+    sender = _unavailable_sender(monkeypatch, state, pd_head_ratio=2)
+    with pytest.raises(RuntimeError, match="transfer thread failed|send thread stopped"):
+        _enqueue(sender)
+
+
 def test_layer_reuse_wait_rejects_shutdown_with_sender_still_alive(monkeypatch):
     worker = make_worker(sender=SimpleNamespace(is_alive=lambda: True))
     worker._shutdown_started = True
@@ -286,19 +331,12 @@ def test_empty_send_queue_rejects_publication_after_stop(monkeypatch):
     assert sender.send_queue.unfinished_tasks == 0
 
 
-@pytest.mark.parametrize("state", ["dead", "stopped", "fatal"])
-def test_full_send_queue_rejects_unavailable_sender(monkeypatch, state):
-    sender = _unavailable_sender(monkeypatch, state, pd_head_ratio=2)
-    with pytest.raises(RuntimeError, match="transfer thread failed|send thread stopped"):
-        _enqueue(sender)
-
-
 def test_callback_error_reaches_save_barrier(monkeypatch):
     error = RuntimeError("completion callback failed")
     sender = make_sender(monkeypatch, callback=Mock(side_effect=error))
     sender.layer_metadata = {"layer0": LayerMetadata([0], [1000], [16], [1])}
     monkeypatch.setattr(sender, "_transfer_kv_cache", lambda task: None)
-    request = cast(Any, SimpleNamespace(chunk_finish=True))
+    request: Any = SimpleNamespace(chunk_finish=True)
     task = SendTask(send_request={"req": request}, layer_name="layer0")
     sender.send_queue.put(task)
     sender.send_queue.put(SendTask())

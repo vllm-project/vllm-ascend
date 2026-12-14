@@ -2,102 +2,33 @@
 """Request-level layerwise receive results and the upstream scheduler contract."""
 
 import itertools
-import queue
-import threading
 import unittest
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import msgspec
-from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake_layerwise_helpers import (
+    assert_receive_result,
+    make_facade,
+    make_scheduler,
+    make_sender,
+    make_worker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import (
     DONE_SENDING_MSG,
     FAILED_SENDING_MSG,
     LayerMetadata,
-    LayerwiseAgentMetadata,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import threads as layerwise_threads
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.connector import MooncakeLayerwiseConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import (
     MooncakeLayerwiseConnectorMetadata,
     ReqMeta,
     SendTask,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.threads import (
-    KVCacheRecvingLayerThread,
-    KVCacheSendingLayerThread,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.worker import MooncakeLayerwiseConnectorWorker
-
-
-def make_worker(request_blocks=None, *, consumer=True):
-    request_blocks = request_blocks or {}
-    with patch.object(layerwise_threads, "get_ip", return_value="127.0.0.1"):
-        receiver = KVCacheRecvingLayerThread(
-            tp_rank=0,
-            side_channel_port=30000,
-            tp_size=1,
-            pd_head_ratio=1,
-            local_engine_id="decoder",
-            metadata=LayerwiseAgentMetadata(te_rpc_port=30001, layer_metadata={}),
-            ready_event=threading.Event(),
-        )
-
-    worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=consumer, is_kv_producer=not consumer)
-    )
-    worker.kv_send_layer_thread = None
-    worker.num_kv_cache_groups = len(next(iter(request_blocks.values()))) if request_blocks else 1
-    worker.kv_recv_layer_thread = receiver
-    worker.request_map = {request_id: request_id + "-12345678" for request_id in request_blocks}
-    worker._recving_metadata = {
-        worker.request_map[request_id]: cast(ReqMeta, SimpleNamespace(local_block_ids=blocks))
-        for request_id, blocks in request_blocks.items()
-    }
-    worker.virtual_request = set()
-    worker._invalid_block_ids = set()
-    return worker, receiver
-
-
-def make_facade(worker):
-    connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
-    connector.connector_worker = worker
-    connector.connector_scheduler = None
-    return connector
-
-
-def make_scheduler(request_ids, *, aborted=False):
-    scheduler: Any = Scheduler.__new__(Scheduler)
-    scheduler.requests = {
-        request_id: SimpleNamespace(
-            request_id=request_id,
-            status=RequestStatus.FINISHED_ABORTED if aborted else RequestStatus.WAITING_FOR_REMOTE_KVS,
-            num_computed_tokens=16,
-            num_tokens=32,
-            num_preemptions=0,
-        )
-        for request_id in request_ids
-    }
-    scheduler.connector = MagicMock()
-    scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=[object(), object()])
-    scheduler.kv_cache_manager = MagicMock()
-    scheduler.recompute_kv_load_failures = True
-    scheduler._kv_transfer_req_ids = set(scheduler.requests)
-    scheduler.queued_workload_tally = None
-    scheduler.failed_recving_kv_req_ids = set()
-    scheduler.finished_recving_kv_req_ids = set()
-    scheduler._aborted_kv_loads = set(scheduler.requests) if aborted else set()
-    scheduler.prefix_replay_tokens = 0
-    scheduler._set_kv_fetch_stage = MagicMock()
-    scheduler._reserve_parked = MagicMock()
-    scheduler._load_restores_replay_window = MagicMock(return_value=True)
-    scheduler._free_blocks = MagicMock()
-    return scheduler
 
 
 def deliver_notifications(receiver, messages, after_ack):
@@ -147,55 +78,30 @@ class TestLayerwiseTransferResults(unittest.TestCase):
                 self.assertEqual(worker.get_block_ids_with_load_errors(), set())
                 self.assertEqual(worker.request_map, {})
                 self.assertEqual(worker._recving_metadata, {})
-                repeated = worker.get_transfer_results()
-                self.assertEqual(repeated.finished_recving, set())
-                self.assertEqual(repeated.failed_recving, set())
-
-    def test_colliding_group_block_ids_do_not_fail_another_request(self):
-        worker, receiver = make_worker({"failure": [[7], [8]], "success": [[8], [7]]})
-        receiver.update_failed_task("failure", 1, "source")
-        receiver.update_done_task("success", 1, "source")
-
-        results = make_facade(worker).get_transfer_results(set())
-
-        self.assertEqual(results.finished_recving, {"failure-12345678", "success-12345678"})
-        self.assertEqual(results.failed_recving, {"failure-12345678"})
-        self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+                assert_receive_result(worker, None)
 
     def test_failure_wins_when_the_same_request_is_also_done(self):
         worker, receiver = make_worker({"request": [[1], [2]]})
-        receiver.update_done_task("request", 2, "source1")
-        receiver.update_failed_task("request", 2, "source2")
-
-        results = worker.get_transfer_results()
-
-        self.assertEqual(results.finished_recving, {"request-12345678"})
-        self.assertEqual(results.failed_recving, {"request-12345678"})
-        receiver.update_done_task("request", 2, "source1")
-        receiver.update_failed_task("request", 2, "source2")
-        repeated = worker.get_transfer_results()
-        self.assertEqual(repeated.finished_recving, set())
-        self.assertEqual(repeated.failed_recving, set())
+        for expected in ({"request-12345678"}, set()):
+            receiver.update_done_task("request", 2, "source1")
+            receiver.update_failed_task("request", 2, "source2")
+            results = worker.get_transfer_results()
+            self.assertEqual(results.finished_recving, expected)
+            self.assertEqual(results.failed_recving, expected)
 
     def test_unknown_notifications_are_ignored(self):
         worker, receiver = make_worker()
         receiver.update_done_task("unknown", 1, "source")
         receiver.update_failed_task("unknown", 1, "source")
 
-        results = worker.get_transfer_results()
-
-        self.assertEqual(results.finished_recving, set())
-        self.assertEqual(results.failed_recving, set())
+        assert_receive_result(worker, None)
 
     def test_producer_does_not_poll_receive_thread(self):
         worker, _ = make_worker(consumer=False)
         worker.kv_recv_layer_thread = MagicMock()
 
-        results = worker.get_transfer_results()
-
+        results = assert_receive_result(worker, None)
         self.assertEqual(results.finished_sending, set())
-        self.assertEqual(results.finished_recving, set())
-        self.assertEqual(results.failed_recving, set())
         worker.kv_recv_layer_thread.get_and_clear_done_requests.assert_not_called()
         worker.kv_recv_layer_thread.get_and_clear_failed_requests.assert_not_called()
         worker.kv_recv_layer_thread.get_and_clear_transfer_results.assert_not_called()
@@ -220,9 +126,7 @@ class TestLayerwiseTransferResults(unittest.TestCase):
 
         self.assertEqual(worker.get_finished(), (set(), {"failure-12345678"}))
         self.assertEqual(worker.get_block_ids_with_load_errors(), set())
-        repeated = worker.get_transfer_results()
-        self.assertEqual(repeated.finished_recving, set())
-        self.assertEqual(repeated.failed_recving, set())
+        assert_receive_result(worker, None)
 
     def test_facade_results_allow_scheduler_recompute_without_invalid_blocks(self):
         worker, receiver = make_worker({"failure": [[7], [8]], "success": [[8], [7]]})
@@ -230,6 +134,9 @@ class TestLayerwiseTransferResults(unittest.TestCase):
         receiver.update_done_task("success", 1, "source")
         connector = make_facade(worker)
         results = connector.get_transfer_results(set())
+        # The two requests use the same block IDs in different cache groups.
+        self.assertEqual(results.finished_recving, {"failure-12345678", "success-12345678"})
+        self.assertEqual(results.failed_recving, {"failure-12345678"})
         output = KVConnectorOutput(
             finished_sending=results.finished_sending,
             finished_recving=results.finished_recving,
@@ -240,7 +147,7 @@ class TestLayerwiseTransferResults(unittest.TestCase):
         requests = scheduler.requests
 
         self.assertEqual(scheduler._handle_failed_recving(output.failed_recving), set())
-        self.assertFalse(output.invalid_block_ids)
+        self.assertEqual(output.invalid_block_ids, set())
         scheduler._update_from_kv_xfer_finished(output)
         self.assertEqual(scheduler.failed_recving_kv_req_ids, {"failure-12345678"})
         for request in requests.values():
@@ -279,6 +186,15 @@ class TestLayerwiseTransferResults(unittest.TestCase):
         connector = make_facade(worker)
         scheduler = make_scheduler({"request-12345678"}, aborted=aborted)
         request = scheduler.requests["request-12345678"]
+        # Repeated terminal messages cannot substitute for another sender.
+        messages = [
+            (FAILED_SENDING_MSG, "request", 3, "source0"),
+            (FAILED_SENDING_MSG, "request", 3, "source0"),
+            (DONE_SENDING_MSG, "request", 3, "source0"),
+            (DONE_SENDING_MSG, "request", 3, "source1"),
+            (DONE_SENDING_MSG, "request", 3, "source1"),
+            (DONE_SENDING_MSG, "request", 3, "source2"),
+        ]
         ack_count = 0
 
         def after_ack(frames):
@@ -288,45 +204,26 @@ class TestLayerwiseTransferResults(unittest.TestCase):
             ack_count += 1
             self.assertEqual(connector.get_block_ids_with_load_errors(), set())
             scheduler._handle_failed_recving(results.failed_recving)
-            scheduler._update_from_kv_xfer_finished(
-                KVConnectorOutput(
-                    finished_recving=results.finished_recving,
-                    failed_recving=results.failed_recving,
-                )
-            )
-            if ack_count < 6:
-                self.assertEqual(results.finished_recving, set())
-                self.assertEqual(results.failed_recving, set())
+            output = KVConnectorOutput(finished_recving=results.finished_recving, failed_recving=results.failed_recving)
+            scheduler._update_from_kv_xfer_finished(output)
+            complete = ack_count == len(messages)
+            expected = {request.request_id} if complete else set()
+            self.assertEqual(results.finished_recving, expected)
+            self.assertEqual(results.failed_recving, expected)
+            if not complete:
                 self.assertIn(request.request_id, worker._recving_metadata)
                 scheduler.kv_cache_manager.free.assert_not_called()
                 scheduler._free_blocks.assert_not_called()
                 self.assertEqual(request.num_computed_tokens, 16)
                 if not aborted:
                     self.assertFalse(scheduler._handle_blocked_waiting_request(request))
-            elif ack_count == 6:
-                self.assertEqual(results.finished_recving, {request.request_id})
-                self.assertEqual(results.failed_recving, {request.request_id})
-                if not aborted:
-                    self.assertTrue(scheduler._handle_blocked_waiting_request(request))
-                    self.assertEqual(request.status, RequestStatus.WAITING)
-                    self.assertEqual(request.num_computed_tokens, 0)
+            elif not aborted:
+                self.assertTrue(scheduler._handle_blocked_waiting_request(request))
+                self.assertEqual(request.status, RequestStatus.WAITING)
+                self.assertEqual(request.num_computed_tokens, 0)
 
-        # Three P/CP sources write into this D worker. Repeated terminal
-        # messages from one source cannot substitute for another source.
-        deliver_notifications(
-            receiver,
-            [
-                (FAILED_SENDING_MSG, "request", 3, "source0"),
-                (FAILED_SENDING_MSG, "request", 3, "source0"),
-                (DONE_SENDING_MSG, "request", 3, "source0"),
-                (DONE_SENDING_MSG, "request", 3, "source1"),
-                (DONE_SENDING_MSG, "request", 3, "source1"),
-                (DONE_SENDING_MSG, "request", 3, "source2"),
-            ],
-            after_ack,
-        )
-
-        self.assertEqual(ack_count, 6)
+        deliver_notifications(receiver, messages, after_ack)
+        self.assertEqual(ack_count, len(messages))
         self.assertEqual(worker.get_transfer_results().finished_recving, set())
         if aborted:
             scheduler._free_blocks.assert_called_once_with(request)
@@ -340,10 +237,8 @@ class TestLayerwiseTransferResults(unittest.TestCase):
             with self.subTest(order=order):
                 worker, receiver = make_worker({"request": [[1], [2]]})
                 for index, sender in enumerate(order):
-                    if sender == "failed":
-                        receiver.update_failed_task("request", 3, sender)
-                    else:
-                        receiver.update_done_task("request", 3, sender)
+                    update = receiver.update_failed_task if sender == "failed" else receiver.update_done_task
+                    update("request", 3, sender)
                     results = worker.get_transfer_results()
                     expected = {"request-12345678"} if index == 2 else set()
                     self.assertEqual(results.finished_recving, expected)
@@ -352,14 +247,10 @@ class TestLayerwiseTransferResults(unittest.TestCase):
     def test_conflicting_sender_counts_never_finish_the_request(self):
         worker, receiver = make_worker({"request": [[1], [2]]})
         receiver.update_failed_task("request", 3, "source0")
-        with self.assertRaises(ValueError):
-            receiver.update_done_task("request", 2, "source1")
-        for sender in ("source1", "source2"):
+        for count, sender in ((2, "source1"), (3, "source1"), (3, "source2")):
             with self.assertRaises(ValueError):
-                receiver.update_done_task("request", 3, sender)
-        results = worker.get_transfer_results()
-        self.assertEqual(results.finished_recving, set())
-        self.assertEqual(results.failed_recving, set())
+                receiver.update_done_task("request", count, sender)
+        assert_receive_result(worker, None)
         self.assertIn("request-12345678", worker._recving_metadata)
 
     def test_receive_result_snapshot_consumes_done_and_failure_together(self):
@@ -387,14 +278,10 @@ class TestLayerwiseTransferResults(unittest.TestCase):
                 if early_count == 2:
                     receiver.update_done_task("request", 2, "source1")
                 next_metadata = MooncakeLayerwiseConnectorMetadata()
-                next_metadata.requests["request-87654321"] = cast(
-                    ReqMeta, SimpleNamespace(local_block_ids=[[3], [4]], do_virtual=False)
-                )
+                next_metadata.add_new_req("request-87654321", [[3], [4]], {})
                 worker.start_load_kv(next_metadata)
                 if early_count == 1:
-                    partial = worker.get_transfer_results()
-                    self.assertEqual(partial.finished_recving, set())
-                    self.assertEqual(partial.failed_recving, set())
+                    assert_receive_result(worker, None)
                     receiver.update_done_task("request", 2, "source1")
 
                 results = make_facade(worker).get_transfer_results(set())
@@ -404,15 +291,7 @@ class TestLayerwiseTransferResults(unittest.TestCase):
                 self.assertEqual(worker._recving_metadata, {})
 
     def test_sender_reports_failure_after_sync_writes_return(self):
-        sender = KVCacheSendingLayerThread.__new__(KVCacheSendingLayerThread)
-        sender.pd_head_ratio = 1
-        sender.total_layers = 1
-        sender.layer_metadata = {
-            "layer": LayerMetadata(tensor_group_idx=[0], kv_caches_base_addr=[0], block_len=[1], block_size_scale=[1])
-        }
-        sender.failed_reqs = set()
-        sender.send_queue = queue.Queue()
-        sender.reuse_completion_callback = None
+        sender = make_sender({"layer": LayerMetadata([0], [0], [1], [1])})
         events = []
 
         def sync_write(session, *_args):

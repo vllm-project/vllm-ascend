@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Partial prefix transfers through the V1 scheduler, planner and sender."""
 
-import queue
-from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -16,59 +14,57 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
-from tests.ut.distributed.kv_transfer.kv_p2p.test_mooncake_layerwise_metaserver_failures import make_scheduler_worker
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake_layerwise_helpers import (
+    make_blocks,
+    make_decoder_scheduler,
+    make_facade,
+    make_producer,
+    make_receive_request,
+    make_sender,
+    make_worker,
+)
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import LayerMetadata
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.connector import MooncakeLayerwiseConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import (
     MooncakeLayerwiseConnectorMetadata,
     SendTask,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.threads import KVCacheSendingLayerThread
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.worker import MooncakeLayerwiseConnectorWorker
 
 
-def _producer(rank, *, tp=1, pcp=1, dcp=1, heads=1, layers=None):
-    worker = object.__new__(MooncakeLayerwiseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_producer=True))
-    worker.tp_size, worker.pcp_size, worker.dcp_size = tp, pcp, dcp
-    worker.tp_rank, worker.pcp_rank, worker.dcp_rank = rank % tp, rank // tp, rank % dcp
-    worker.pd_head_ratio = 1
-    worker.total_num_kv_heads, worker.use_mla = heads, heads == 1
-    if layers is None:
-        layers = {"kv": FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float16)}
-    worker.kv_cache_specs = list(layers.values())
-    worker.block_size = [spec.block_size for spec in worker.kv_cache_specs]
-    worker.kernel_block_size_scale = [1] * len(layers)
-    worker.total_layers = worker.num_kv_cache_groups = len(layers)
-    worker.index_to_name = {i: [name] for i, name in enumerate(layers)}
-    worker.layer_metadata = {name: LayerMetadata([i], [1000], [128], [1]) for i, name in enumerate(layers)}
-    worker.sparse_sfa_c8_layers = set()
-    return worker
-
-
-@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("mode", ["normal", "deferred", "embeddings"])
 @pytest.mark.parametrize("hybrid", [False, True])
-def test_decoder_adopts_shared_prefix_before_computed_tokens_are_published(deferred, hybrid):
-    scheduler, _, _, req, client = make_scheduler_worker(None, allocate=False)
-    with closing(client):
-        scheduler.need_truncate = hybrid
-        req.prompt_token_ids = list(range(257 if hybrid else 256))
-        original = req.kv_transfer_params
+def test_decoder_adopts_shared_prefix_before_computed_tokens_are_published(mode, hybrid):
+    scheduler = make_decoder_scheduler()
+    scheduler.need_truncate = hybrid
+    tokens = 257 if hybrid else 256
+    req = make_receive_request(tokens=tokens)
+    original = req.kv_transfer_params
+    if mode == "embeddings":
+        req = Request(
+            req.request_id,
+            None,
+            SamplingParams(max_tokens=1),
+            None,
+            prompt_embeds=torch.zeros(tokens, 8),
+            block_hashes=[],
+        )
+        req.kv_transfer_params = original
+    else:
         # A fresh lookup after a failed admission must supersede the old one.
         assert scheduler.get_num_new_matched_tokens(req, 0) == (256, True)
-        count, load = scheduler.get_num_new_matched_tokens(req, 128)
-        assert (count, load, req.num_computed_tokens) == (128, True, 0)
-        shared = KVCacheBlock(7)
+    count, load = scheduler.get_num_new_matched_tokens(req, 128)
+    assert (count, load, req.num_computed_tokens) == (128, True, 0)
+    shared = KVCacheBlock(7)
+    if mode != "embeddings":
         shared.ref_cnt = 2
-        if deferred:
-            req.num_computed_tokens = 256
-        scheduler.update_state_after_alloc(req, KVCacheBlocks(([shared, KVCacheBlock(8)],)), count)
-        assert original["do_remote_prefill"]
-        message = scheduler.executor.kwargs["message"]
-        assert message["remote_cached_tokens"] == 128
-        assert message["remote_block_ids"] == ([7, 8],)
+    if mode == "deferred":
+        req.num_computed_tokens = 256
+    scheduler.update_state_after_alloc(req, KVCacheBlocks(([shared, KVCacheBlock(8)],)), count)
+    assert original["do_remote_prefill"]
+    message = scheduler.executor.kwargs["message"]
+    assert message["remote_cached_tokens"] == 128
+    assert message["remote_block_ids"] == ([7, 8],)
 
     metadata = MooncakeLayerwiseConnectorMetadata()
     metadata.add_new_req(
@@ -80,39 +76,16 @@ def test_decoder_adopts_shared_prefix_before_computed_tokens_are_published(defer
         local_computed_tokens=256,
         remote_cache_tokens=message["remote_cached_tokens"],
     )
-    worker = _producer(0)
+    worker = make_producer(0)
     worker.prepare_layerwise_step(metadata)
     planned = worker._layerwise_step_plan.requests["req"]
     assert planned.local_block_ids == [[21]]
     assert planned.remote_block_ids == [[8]]
 
 
-@pytest.mark.parametrize("hybrid", [False, True])
-def test_embedding_only_request_uses_embedding_length_for_remote_suffix(hybrid):
-    scheduler, _, _, template, client = make_scheduler_worker(None, allocate=False)
-    with closing(client):
-        scheduler.need_truncate = hybrid
-        req = Request(
-            template.request_id,
-            None,
-            SamplingParams(max_tokens=1),
-            None,
-            prompt_embeds=torch.zeros(257 if hybrid else 256, 8),
-            block_hashes=[],
-        )
-        req.kv_transfer_params = template.kv_transfer_params
-        count, load = scheduler.get_num_new_matched_tokens(req, 128)
-        assert (count, load) == (128, True)
-        scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(7), KVCacheBlock(8)],)), count)
-        message = scheduler.executor.kwargs["message"]
-        assert message["remote_cached_tokens"] == 128
-        assert message["remote_block_ids"] == ([7, 8],)
-
-
 def test_warm_hybrid_producer_reserves_forward_token_before_cache_lookup():
-    scheduler, _, _, _, client = make_scheduler_worker(None, allocate=False)
-    client.close()
-    attention = _producer(0).kv_cache_specs[0]
+    scheduler = make_decoder_scheduler()
+    attention = make_producer(0).kv_cache_specs[0]
     state = MambaSpec(
         block_size=128,
         shapes=((2, 3), (2, 2)),
@@ -125,8 +98,7 @@ def test_warm_hybrid_producer_reserves_forward_token_before_cache_lookup():
     scheduler.need_truncate = True
     scheduler.kv_cache_config = config
     scheduler.vllm_config.num_hash_lookahead_tokens = 0
-    facade = object.__new__(MooncakeLayerwiseConnector)
-    facade.connector_scheduler = scheduler
+    facade = make_facade(scheduler=scheduler)
     upstream = object.__new__(Scheduler)
     upstream.connector = facade
     cache = upstream.kv_cache_manager = KVCacheManager(config, 1024, 128, 128)
@@ -178,8 +150,6 @@ def _send_chunk(worker, thread, metadata):
     if plan.requests:
         controller = worker._layerwise_step_controller
         controller._cache_write_events = [MagicMock() for _ in range(worker.total_layers)]
-        controller.update_decoder_info = lambda req_id, req_meta: req_meta
-        controller._mark_layer_reuse_pending = MagicMock()
         for name in worker.layer_metadata:
             controller.save_layer(name, [], None, plan)
             thread._handle_request(thread.send_queue.get_nowait())
@@ -187,22 +157,16 @@ def _send_chunk(worker, thread, metadata):
 
 
 def _sender(worker):
-    thread = object.__new__(KVCacheSendingLayerThread)
-    thread.total_layers = worker.total_layers
+    thread = make_sender(worker.layer_metadata)
     thread.kv_cache_specs = worker.kv_cache_specs
     thread.pd_head_ratio = worker.pd_head_ratio
-    thread.layer_metadata = worker.layer_metadata
-    thread.send_queue = queue.Queue()
-    thread.failed_reqs = set()
-    thread.reuse_completion_callback = None
-    thread.callback_func = MagicMock()
     thread._transfer_kv_cache = MagicMock(return_value=None)
     return thread
 
 
 @pytest.mark.parametrize("kernel_scale,padding", [(1, 0), (1, 64), (2, 0), (2, 64)])
 def test_suffix_subblocks_respect_decoder_kernel_layout(kernel_scale, padding):
-    worker = _producer(0)
+    worker = make_producer(0)
     # Each D page represents two P blocks. Page 7 is a shared prefix;
     # pages 8 and 10 are writable. Padding separates physical blocks.
     metadata = _chunk([1, 2, 3, 4, 5, 6], [7, 8, 10], hit=256, prompt=768, remote_size=256)
@@ -229,7 +193,7 @@ def test_suffix_subblocks_respect_decoder_kernel_layout(kernel_scale, padding):
 @pytest.mark.parametrize("remote_size", [128, 256])
 def test_sliding_window_never_targets_decoder_null_page(remote_size):
     spec = SlidingWindowSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float16, sliding_window=256)
-    worker = _producer(0, layers={"kv": spec})
+    worker = make_producer(0, layers={"kv": spec})
     remote = [0, 0, 0, 6, 7] if remote_size == 128 else [0, 6, 7]
     metadata = _chunk([6, 7, 8, 9, 10], remote, hit=0, prompt=640, remote_size=remote_size)
     worker.prepare_layerwise_step(metadata)
@@ -245,7 +209,7 @@ def test_pcp_counts_only_suffix_writers_and_drains_prior_chunk_failure():
     first = _chunk([10, 11], [7, 8, 9], hit=128, end=256, prompt=257)
     final = _chunk([10, 11, 12], [7, 8, 9], hit=128, prompt=257, previous=256)
     for rank in range(4):
-        worker = _producer(rank, pcp=4, heads=8)
+        worker = make_producer(rank, pcp=4, heads=8)
         thread = _sender(worker)
         thread._transfer_kv_cache.side_effect = RuntimeError("first chunk failed")
         prior = _send_chunk(worker, thread, first)
@@ -273,31 +237,31 @@ def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end
     # the missing last chunk. A shorter first chunk uses no rank at all.
     if end is None:
         monkeypatch.setenv("VLLM_DISABLE_REQUEST_ID_RANDOMIZATION", "1")
-    scheduler, decoder, receiver, receive, client = make_scheduler_worker(None, allocate=False)
-    client.close()
+    scheduler = make_decoder_scheduler()
+    decoder, receiver = make_worker()
+    receive = make_receive_request(tokens=257)
     groups = 2 if hybrid else 1
     scheduler.block_size = [128] * groups
-    receive.prompt_token_ids = list(range(257))
     suffix, _ = scheduler.get_num_new_matched_tokens(receive, 128)
-    targets = KVCacheBlocks(tuple([KVCacheBlock(7), KVCacheBlock(8), KVCacheBlock(9)] for _ in range(groups)))
+    targets = make_blocks(*([[7, 8, 9]] * groups))
     scheduler.update_state_after_alloc(receive, targets, suffix)
     decoder.start_load_kv(scheduler.build_connector_meta(SchedulerOutput.make_empty()))
     scheduler.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_consumer=False))
     params = scheduler.executor.kwargs["message"]
     req = SimpleNamespace(request_id="req", all_token_ids=receive.prompt_token_ids, kv_transfer_params=params)
-    blocks = KVCacheBlocks(tuple([KVCacheBlock(10), KVCacheBlock(11)] for _ in range(groups)))
+    local = make_blocks(*([[10, 11]] * groups))
     scheduler.on_new_request(req)
     output = SchedulerOutput.make_empty()
     # Cancel in the admission queue, after allocation or after a partial forward.
     if end is not None:
-        scheduler.update_state_after_alloc(req, blocks, 0)
+        scheduler.update_state_after_alloc(req, local, 0)
     if end:
         output.num_scheduled_tokens["req"] = end
     first = scheduler.build_connector_meta(output)
     if end == 256 and not hybrid:
         # Preemption followed by a sibling connector's async pool hit:
         # cancellation can precede the first forward with the new blocks.
-        scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(12)],)), 0)
+        scheduler.update_state_after_alloc(req, make_blocks([12]), 0)
     scheduler.request_finished(req, [])
     generations = [params["remote_request_id"]]
     if end is None:
@@ -317,11 +281,11 @@ def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end
         assert not first.requests["req"].chunk_finish
     else:
         assert not first.requests
-    layers = {"kv": _producer(0).kv_cache_specs[0]}
+    layers = {"kv": make_producer(0).kv_cache_specs[0]}
     if hybrid:
         layers["state"] = MambaSpec(block_size=128, shapes=((2, 3), (2, 2)), dtypes=(torch.float32, torch.float32))
     for rank in range(4):
-        worker = _producer(rank, pcp=4, heads=8, layers=layers)
+        worker = make_producer(rank, pcp=4, heads=8, layers=layers)
         thread = _sender(worker)
         thread.raise_if_stopped = MagicMock()
         prior = _send_chunk(worker, thread, first)
@@ -346,8 +310,8 @@ def test_cancelled_prefill_reports_all_final_writers_without_another_forward(end
 
 @pytest.mark.parametrize("case", ["unregistered", "local", "virtual", "completed"])
 def test_finish_without_pending_send_does_not_report_failure(case):
-    scheduler, _, _, _, client = make_scheduler_worker(None)
-    client.close()
+    scheduler = make_decoder_scheduler()
+    scheduler.update_state_after_alloc(make_receive_request(), make_blocks([7]), 128)
     scheduler.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_consumer=False))
     params = scheduler.executor.kwargs["message"]
     req = SimpleNamespace(request_id="req", all_token_ids=list(range(128)), kv_transfer_params=params)
@@ -358,7 +322,7 @@ def test_finish_without_pending_send_does_not_report_failure(case):
     if case != "unregistered":
         scheduler.on_new_request(req)
     if case == "completed":
-        scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(10)],)), 0)
+        scheduler.update_state_after_alloc(req, make_blocks([10]), 0)
         output = SchedulerOutput.make_empty()
         output.num_scheduled_tokens["req"] = 128
         assert scheduler.build_connector_meta(output).requests["req"].chunk_finish
@@ -383,7 +347,7 @@ def test_mixed_page_sizes_have_one_completion_count_across_groups(sizes, pcp, hi
             name: FullAttentionSpec(block_size=size, num_kv_heads=1, head_size=32768 // size, dtype=torch.float16)
             for name, size in zip(("a", "b"), sizes, strict=True)
         }
-        worker = _producer(rank, pcp=pcp, heads=8, layers=layers)
+        worker = make_producer(rank, pcp=pcp, heads=8, layers=layers)
         thread = _sender(worker)
         _send_chunk(worker, thread, metadata)
         thread.callback_func.assert_called_once()
@@ -397,7 +361,7 @@ def test_mixed_page_sizes_have_one_completion_count_across_groups(sizes, pcp, hi
 def test_idle_decoder_dcp_rank_receives_completion_without_block_access():
     metadata = _chunk([10, 11], [7, 8], hit=256, prompt=257, dcp=2, tp=2)
     for rank in range(2):
-        worker = _producer(rank, tp=2, dcp=2)
+        worker = make_producer(rank, tp=2, dcp=2)
         thread = _sender(worker)
         planned = _send_chunk(worker, thread, metadata)
         assert planned.remote_port == 30000 + rank
@@ -412,7 +376,7 @@ def test_idle_quantized_group_only_signals_completion(quant):
     # This PCP rank wrote the preceding chunk. Its final task has no
     # blocks to gather or reshard, but still owes a terminal notification.
     metadata = _chunk([10, 11, 12], [7, 8, 9], hit=128, prompt=257, previous=256)
-    worker = _producer(2, pcp=4, tp=2, heads=8)
+    worker = make_producer(2, pcp=4, tp=2, heads=8)
     worker.pd_head_ratio = 2
     worker.attn_resharding_group_idx = {0}
     worker.k_buffer = SimpleNamespace(device="cpu")
@@ -433,7 +397,7 @@ def test_chunk_reordering_keeps_the_same_head_replica_per_destination():
     for position, chunk in enumerate(chunks):
         writers = {}
         for rank in range(8):
-            worker = _producer(rank, tp=8, heads=2)
+            worker = make_producer(rank, tp=8, heads=2)
             route = worker._get_kv_split_metadata(chunk.requests["req"], position, "req", 0)
             if route:
                 assert list(route) == [("D", 30000 + rank // 2)]
@@ -453,7 +417,7 @@ def test_stacked_mla_uses_runtime_dcp_order_without_double_counting_pcp(dcp, ran
     writes = []
     senders = [0, 0]
     for rank, dcp_rank in enumerate(rank_order):
-        worker = _producer(rank, tp=2, pcp=2, dcp=dcp)
+        worker = make_producer(rank, tp=2, pcp=2, dcp=dcp)
         worker.dcp_rank = dcp_rank
         thread = _sender(worker)
         planned = _send_chunk(worker, thread, metadata)
@@ -477,14 +441,12 @@ def test_stacked_mla_uses_runtime_dcp_order_without_double_counting_pcp(dcp, ran
 def test_prompt_scoring_never_requests_remote_prefill():
     # A recompute scheduler can consult the connector without filtering
     # external KV reads. The producer cannot serve scored rows from cache.
-    scheduler, _, _, template, client = make_scheduler_worker(None, allocate=False)
-    with closing(client):
-        req = Request(
-            "scored", list(range(128)), SamplingParams(max_tokens=1, prompt_logprobs=1), None, block_hashes=[]
-        )
-        req.kv_transfer_params = template.kv_transfer_params
-        assert req.skip_reading_external_kv
-        assert scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
-        scheduler.update_state_after_alloc(req, KVCacheBlocks(([KVCacheBlock(7)],)), 0)
-        assert not scheduler._reqs_need_recv and not scheduler._metaserver_futures
-        assert template.kv_transfer_params["do_remote_prefill"]
+    scheduler = make_decoder_scheduler()
+    template = make_receive_request()
+    req = Request("scored", list(range(128)), SamplingParams(max_tokens=1, prompt_logprobs=1), None, block_hashes=[])
+    req.kv_transfer_params = template.kv_transfer_params
+    assert req.skip_reading_external_kv
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
+    scheduler.update_state_after_alloc(req, make_blocks([7]), 0)
+    assert not scheduler._reqs_need_recv and not scheduler._metaserver_futures
+    assert template.kv_transfer_params["do_remote_prefill"]

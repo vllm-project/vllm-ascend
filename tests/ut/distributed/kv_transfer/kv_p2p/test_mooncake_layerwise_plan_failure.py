@@ -2,7 +2,6 @@
 """Planning failures retain the layerwise request-level FAILED notification."""
 
 import copy
-import queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,64 +10,38 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake_layerwise_helpers import (
+    capture_notifications,
+    make_facade,
+    make_producer,
+    make_sender,
+    make_worker,
+)
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.protocol import (
     DONE_SENDING_MSG,
     FAILED_SENDING_MSG,
     LayerMetadata,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import worker as worker_module
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.connector import MooncakeLayerwiseConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import (
     MooncakeLayerwiseConnectorMetadata,
     SendTask,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.threads import KVCacheSendingLayerThread
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.worker import MooncakeLayerwiseConnectorWorker
-
-
-def _producer(specs, tp_size=1, tp_rank=0, drafts=None):
-    worker = object.__new__(MooncakeLayerwiseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(is_kv_producer=True),
-        cache_config=SimpleNamespace(mamba_cache_mode="align", enable_prefix_caching=True),
-        speculative_config=SimpleNamespace(num_speculative_tokens=drafts) if drafts is not None else None,
-    )
-    worker.tp_size, worker.tp_rank = tp_size, tp_rank
-    worker.kv_cache_specs = specs
-    worker.total_layers = worker.num_kv_cache_groups = len(specs)
-    worker.attn_resharding_group_idx = set()
-    worker.block_size = [spec.block_size for spec in specs]
-    worker.kernel_block_size_scale = [1] * len(specs)
-    return worker
-
-
-def _mock_sender(layer_metadata):
-    thread = object.__new__(KVCacheSendingLayerThread)
-    thread.total_layers = len(layer_metadata)
-    thread.layer_metadata = layer_metadata
-    thread.failed_reqs = set()
-    thread.send_queue = queue.Queue()
-    thread.callback_func = MagicMock()
-    thread.reuse_completion_callback = None
-    thread._transfer_kv_cache = MagicMock(return_value=None)
-    return thread
 
 
 @pytest.mark.parametrize(
     "local_blocks,remote_blocks,drafts,should_fail",
     [([10], [20], 2, True), ([], [20], 0, True), ([10], [], 0, True), ([10, 11], [20, 21], 1, False)],
 )
-def test_bind_plans_state_and_sender_reports_failure_without_escaping(
-    monkeypatch, local_blocks, remote_blocks, drafts, should_fail
-):
+def test_bind_plans_state_and_sender_reports_failure_without_escaping(local_blocks, remote_blocks, drafts, should_fail):
     spec = MambaSpec(block_size=16, shapes=((2, 3), (2, 2)), dtypes=(torch.float32, torch.float32))
-    worker = _producer([spec], drafts=drafts)
+    worker = make_producer(0, layers={"layer": spec}, drafts=drafts)
+    worker.layer_metadata = {"layer": LayerMetadata([0], [1000, 2000], [24, 16], [1, 1])}
+    thread = worker.kv_send_layer_thread = make_sender(worker.layer_metadata)
     worker.side_channel_host = "producer"
     worker.handshake_port = 31000
     worker.timeout = 0.01
-    connector = object.__new__(MooncakeLayerwiseConnector)
-    connector.connector_worker = worker
+    connector = make_facade(worker)
     metadata = MooncakeLayerwiseConnectorMetadata()
     metadata.add_new_req(
         "request-12345678",
@@ -102,45 +75,27 @@ def test_bind_plans_state_and_sender_reports_failure_without_escaping(
         assert planned.mamba_state_blocks == {0: (10, 20)}
         planned.remote_layer_metadata = {"layer": LayerMetadata([0], [3000, 4000], [24, 16], [1, 1])}
 
-    thread = object.__new__(KVCacheSendingLayerThread)
     thread.vllm_config = worker.vllm_config
     thread.kv_cache_specs = worker.kv_cache_specs
-    thread.tp_size = 1
-    thread.tp_rank = 0
-    thread.pd_head_ratio = 1
-    thread.total_layers = 1
-    thread.layer_metadata = {"layer": LayerMetadata([0], [1000, 2000], [24, 16], [1, 1])}
-    thread.failed_reqs = set()
+    thread.tp_size, thread.tp_rank = worker.tp_size, worker.tp_rank
     thread.engine = MagicMock()
     thread.engine.batch_transfer_sync_write.return_value = 0
     thread.callback_func = worker.send_done_send_signal
     thread.reuse_completion_callback = MagicMock()
-    thread.send_queue = queue.Queue()
     event = MagicMock()
     if should_fail:
         with pytest.raises(RuntimeError, match="Mamba"):
             thread.get_transfer_meta(SendTask(), "request-12345678", planned, "layer", 0)
     controller = worker._layerwise_step_controller
     assert controller is not None
-    controller.index_to_name = {0: ["layer"]}
-    controller.layer_metadata = thread.layer_metadata
-    controller.sparse_sfa_c8_layers = set()
-    controller.pd_head_ratio = 1
-    controller.kv_send_layer_thread = thread
     controller._cache_write_events = [event]
-    controller.update_decoder_info = lambda req_id, req_meta: req_meta
-    controller._mark_layer_reuse_pending = MagicMock()
     # Use the real step publisher: an empty block table must not hide an
     # explicit planning failure before the send handler can report it.
     controller.save_layer("layer", [], None, plan)
-    socket_context = MagicMock()
-    socket_context.return_value.__enter__.return_value.recv.return_value = b"ACK"
-    monkeypatch.setattr(worker_module, "zmq_ctx", socket_context)
-    send = MagicMock()
-    monkeypatch.setattr(worker_module, "ensure_zmq_send", send)
 
     # Actual handler catches the planner error and its real callback encodes FAILED.
-    thread._handle_request(thread.send_queue.get_nowait())
+    with capture_notifications(worker) as (_, send):
+        thread._handle_request(thread.send_queue.get_nowait())
     assert thread.send_queue.unfinished_tasks == 0
     send.assert_called_once()
     message = msgspec.msgpack.decode(send.call_args.args[1])
@@ -166,15 +121,12 @@ def test_mixed_tp_waits_for_state_writers_even_if_last_attention_skips_rank(bad_
 
 
 def _run_mixed_rank(rank, bad_state):
-    specs = [
-        FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float16),
-        MambaSpec(block_size=128, shapes=((2, 3), (2, 2)), dtypes=(torch.float32, torch.float32)),
-    ]
-    worker = _producer(specs, tp_size=2, tp_rank=rank)
-    worker.pcp_size = worker.dcp_size = worker.total_num_kv_heads = worker.pd_head_ratio = 1
-    worker.pcp_rank = worker.dcp_rank = 0
-    worker.use_mla = worker.enable_kv_quant = worker.enable_c8_quant = False
-    worker.sparse_sfa_c8_layers = set()
+    layers = {
+        "attention": FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float16),
+        "state": MambaSpec(block_size=128, shapes=((2, 3), (2, 2)), dtypes=(torch.float32, torch.float32)),
+    }
+    worker = make_producer(rank, tp=2, layers=layers)
+    worker.use_mla = False
     worker.index_to_name = {0: ["state"], 1: ["attention"]}
     worker.layer_metadata = {
         "state": LayerMetadata([1, 1], [1000, 2000], [24, 16], [1, 1]),
@@ -198,13 +150,12 @@ def _run_mixed_rank(rank, bad_state):
         remote_cache_tokens=128,
         local_computed_tokens=256,
     )
-    thread = _mock_sender(worker.layer_metadata)
+    thread = make_sender(worker.layer_metadata)
+    thread._transfer_kv_cache = MagicMock(return_value=None)
     worker.kv_send_layer_thread = thread
     worker.prepare_layerwise_step(metadata)
     controller = worker._layerwise_step_controller
     controller._cache_write_events = [MagicMock(), MagicMock()]
-    controller.update_decoder_info = lambda req_id, req_meta: req_meta
-    controller._mark_layer_reuse_pending = MagicMock()
     for name in ("state", "attention"):
         controller.save_layer(name, [], None, worker._layerwise_step_plan)
     thread._handle_request(thread.send_queue.get_nowait())
@@ -226,7 +177,8 @@ def _run_mixed_rank(rank, bad_state):
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_cancel_after_failed_chunk_retires_only_finished_sends(legacy):
-    thread = _mock_sender({"layer": LayerMetadata([0], [1000], [128], [1])})
+    thread = make_sender({"layer": LayerMetadata([0], [1000], [128], [1])})
+    thread._transfer_kv_cache = MagicMock(return_value=None)
     partial = SimpleNamespace(chunk_finish=False)
     task = SendTask(layer_name="layer", failed_requests={"cancel": partial, "live": partial})
     thread.send_queue.put(task)
@@ -234,13 +186,9 @@ def test_cancel_after_failed_chunk_retires_only_finished_sends(legacy):
     thread.callback_func.assert_not_called()
     assert thread.failed_reqs == {"cancel", "live"}
 
-    worker = object.__new__(MooncakeLayerwiseConnectorWorker)
+    worker, _ = make_worker(consumer=False)
     worker.kv_send_layer_thread = thread
-    worker.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(is_kv_consumer=False))
-    worker.virtual_request = set()
-    worker.num_kv_cache_groups = 1
-    connector = object.__new__(MooncakeLayerwiseConnector)
-    connector.connector_worker = worker
+    connector = make_facade(worker)
     # A new generation of "live" failed during this very forward. Its
     # previous generation also appears in this step's finished_req_ids.
     current = MooncakeLayerwiseConnectorMetadata()

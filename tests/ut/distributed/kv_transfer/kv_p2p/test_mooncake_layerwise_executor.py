@@ -3,28 +3,28 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
-from tests.ut.distributed.kv_transfer.kv_p2p.test_mooncake_layerwise_metaserver_failures import (
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake_layerwise_helpers import (
     deliver_metadata,
-    make_scheduler_worker,
+    make_blocks,
+    scheduler_worker,
     upstream_consume,
 )
 
 
 @pytest.mark.parametrize("failure", ["shutdown", "first_thread", "pool_growth"])
 def test_rejected_submit_never_posts_after_release(failure):
-    service = MagicMock(side_effect=lambda request: httpx.Response(200, request=request))
-    scheduler, worker, _, request, client = make_scheduler_worker(service, allocate=False)
+    service = MagicMock(return_value=httpx.Response(200))
     release = threading.Event()
     # Keep the client open until the real pool has drained all queued work.
-    with closing(client), ThreadPoolExecutor(max_workers=2) as pool:
+    with (
+        scheduler_worker(service, allocate=False) as (scheduler, worker, _, request),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
         scheduler.executor = pool
         if failure == "shutdown":
             pool.shutdown()
@@ -33,7 +33,7 @@ def test_rejected_submit_never_posts_after_release(failure):
             pool.submit(release.wait, 10)
         try:
             with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")) as start:
-                scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(7)],)), 128)
+                scheduler.update_state_after_alloc(request, make_blocks([7]), 128)
             assert start.call_count == (0 if failure == "shutdown" else 1)
             scheduler.request_finished_all_groups(request, ([7],))
             metadata = deliver_metadata(scheduler, worker)
@@ -51,11 +51,13 @@ def test_rejected_submit_never_posts_after_release(failure):
 
 
 def test_accepted_submit_registers_once():
-    service = MagicMock(side_effect=lambda request: httpx.Response(200, request=request))
-    scheduler, worker, _, request, client = make_scheduler_worker(service, allocate=False)
-    with closing(client), ThreadPoolExecutor(max_workers=1) as pool:
+    service = MagicMock(return_value=httpx.Response(200))
+    with (
+        scheduler_worker(service, allocate=False) as (scheduler, worker, _, request),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
         scheduler.executor = pool
-        scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(7)],)), 128)
+        scheduler.update_state_after_alloc(request, make_blocks([7]), 128)
         scheduler._metaserver_futures[request.request_id].result(timeout=5)
         assert not deliver_metadata(scheduler, worker).metaserver_errors
         assert not scheduler._metaserver_futures
@@ -66,10 +68,7 @@ def test_accepted_submit_registers_once():
 @pytest.mark.parametrize("outcome", ["success", "http_error", "rejected"])
 def test_inline_executor_defers_post_until_submit_returns(outcome):
     status = 503 if outcome == "http_error" else 200
-    service = MagicMock(side_effect=lambda request: httpx.Response(status, request=request))
-    scheduler, worker, _, request, client = make_scheduler_worker(service, allocate=False)
-    executor = scheduler.executor
-    submit = executor.submit
+    service = MagicMock(return_value=httpx.Response(status))
 
     def run_inline(function, **kwargs):
         future = submit(function, **kwargs)
@@ -79,8 +78,11 @@ def test_inline_executor_defers_post_until_submit_returns(outcome):
             raise RuntimeError("submission rejected")
         return future
 
-    with closing(client), patch.object(executor, "submit", side_effect=run_inline):
-        scheduler.update_state_after_alloc(request, KVCacheBlocks(([KVCacheBlock(7)],)), 128)
+    with scheduler_worker(service, allocate=False) as (scheduler, worker, _, request):
+        executor = scheduler.executor
+        submit = executor.submit
+        with patch.object(executor, "submit", side_effect=run_inline):
+            scheduler.update_state_after_alloc(request, make_blocks([7]), 128)
         metadata = deliver_metadata(scheduler, worker)
         expected = {} if outcome == "success" else {request.request_id: outcome == "rejected"}
         assert metadata.metaserver_errors == expected

@@ -12,10 +12,7 @@ import pytest
 import torch
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (
-    MooncakeLayerwiseConnector,
     MooncakeLayerwiseConnectorMetadata,
-    MooncakeLayerwiseConnectorWorker,
-    SendTask,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.step import (
     LayerwiseStepController,
@@ -24,30 +21,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.step impor
 
 
 def _metadata(*, local_block=3, remote_block=5):
-    request = SimpleNamespace(
-        local_block_ids=[[local_block]],
-        remote_block_ids=[[remote_block]],
-        remote_block_size=[16],
-        remote_host="host",
-        remote_port=30000,
-        remote_engine_id="engine",
-        remote_request_id="req",
-        remote_tp_size=1,
-        remote_pcp_size=1,
-        remote_dcp_size=1,
-        num_external_tokens=8,
-        num_computed_tokens=0,
-        num_prompt_blocks=1,
-        local_full_block_ids=None,
-        chunk_finish=False,
-        do_virtual=False,
-    )
-    return SimpleNamespace(
-        requests={"req": request},
-        send_task=SendTask(),
-        spec=SimpleNamespace(kv_cache_spec_type="FullAttentionSpec"),
-        producer=True,
-    )
+    metadata = MooncakeLayerwiseConnectorMetadata()
+    metadata.add_new_req("req", [[local_block]], {"remote_block_ids": [[remote_block]], "remote_block_size": [16]})
+    return metadata
 
 
 def _split(*_):
@@ -82,24 +58,18 @@ def _controller(*, align=None, split=_split, mark=None, complete=None, send_queu
         enable_c8_quant=False,
         enable_kv_quant=False,
         k_buffer=SimpleNamespace(device="cpu"),
-        v_buffer=None,
         kv_send_layer_thread=SimpleNamespace(send_queue=send_queue or MagicMock()),
         resharding_stream=None,
         current_layer=0,
-        cache_write_events=[MagicMock()],
-        layer_storage_slots={0: (0,)},
-        storage_send_done_events=[],
-        pending_reuse_layers=set(),
-        storage_send_errors={},
+        _cache_write_events=[MagicMock()],
         align_remote_block_ids=align or (lambda req_meta: None),
         get_kv_split_metadata=split,
         get_kv_split_metadata_for_mamba=lambda *_a, **_k: {},
         get_kernel_block_ids=lambda block_ids: block_ids,
         update_decoder_info=lambda _req_id, req_meta: req_meta,
         get_nz_cache=lambda cache, _idx: cache,
-        mark_layer_reuse_pending=mark or MagicMock(),
-        complete_layer_reuse=complete or MagicMock(),
-        send_task_factory=SendTask,
+        _mark_layer_reuse_pending=mark or MagicMock(),
+        _complete_layer_reuse=complete or MagicMock(),
     )
 
 
@@ -139,19 +109,19 @@ def test_prepare_zero_write_deep_snapshot_guard():
     metadata = _metadata(remote_block=4)
     requests_before = metadata.requests
     original_req = metadata.requests["req"]
-    snapshot = copy.deepcopy(metadata)
+    snapshot = copy.deepcopy(vars(metadata))
 
     controller = _controller(align=_align)
     plan = controller.prepare(metadata)
 
     assert metadata.requests is requests_before
     assert metadata.requests["req"] is original_req
-    assert metadata == snapshot
+    assert vars(metadata) == snapshot
 
     controller.apply(plan, metadata)
 
     assert metadata.requests is not requests_before
-    assert metadata != snapshot
+    assert vars(metadata) != snapshot
 
 
 def test_apply_replays_chunk_finish_on_original_req():
@@ -199,19 +169,6 @@ def test_save_layer_marks_reuse_pending_and_queues_once():
     mark.assert_called_once_with(0)
     send_queue.put.assert_called_once()
     assert controller.current_layer == 1
-
-
-def test_facade_on_kv_cache_written_noops_without_plan():
-    connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
-    connector._is_kv_producer = True
-    connector._connector_metadata = MooncakeLayerwiseConnectorMetadata()
-    connector._connector_metadata.requests["req"] = MagicMock()
-    connector.connector_worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
-    connector.connector_worker.on_kv_cache_written = MagicMock()
-
-    connector.on_kv_cache_written("layer0")
-
-    connector.connector_worker.on_kv_cache_written.assert_not_called()
 
 
 def test_save_layer_rejects_missing_plan_send_task():

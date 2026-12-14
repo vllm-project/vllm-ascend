@@ -1,24 +1,17 @@
-"""Lifecycle/shutdown tests for the layerwise mooncake connector.
-
-Instances are built with ``__new__`` and only the fields touched by the
-lifecycle code are wired, so no vLLM worker bootstrap, NPU device or ZMQ socket
-is required.
-"""
+"""Layerwise scheduler, socket and handshake shutdown tests."""
 
 import queue
 import threading
 import time
-import types
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import MagicMock, call, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import pytest
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (
-    SHUTDOWN_JOIN_TIMEOUT_SECONDS,
-    KVCacheRecvingLayerThread,
     KVCacheSendingLayerThread,
     MooncakeLayerwiseConnector,
     MooncakeLayerwiseConnectorScheduler,
@@ -30,7 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.metaserver
 
 
 def _make_scheduler(client, executor):
-    scheduler = MooncakeLayerwiseConnectorScheduler.__new__(MooncakeLayerwiseConnectorScheduler)
+    scheduler = object.__new__(MooncakeLayerwiseConnectorScheduler)
     scheduler._shutdown_complete = False
     scheduler.engine_id = "engine-test"
     scheduler.executor = executor
@@ -38,15 +31,9 @@ def _make_scheduler(client, executor):
     return scheduler
 
 
-def _fake_vllm_config():
-    return types.SimpleNamespace(
-        kv_transfer_config=types.SimpleNamespace(get_from_extra_config=lambda *args, **kwargs: {})
-    )
-
-
 @pytest.mark.parametrize("fails", [False, True], ids=["success", "client-and-executor-fail"])
 def test_scheduler_shutdown_order_and_idempotent(fails):
-    resources = MagicMock()
+    resources = Mock()
     scheduler = _make_scheduler(resources.client, resources.executor)
     if fails:
         resources.client.close.side_effect = RuntimeError("client failed")
@@ -58,7 +45,9 @@ def test_scheduler_shutdown_order_and_idempotent(fails):
     assert resources.mock_calls == [call.client.close(), call.executor.shutdown(wait=True, cancel_futures=True)]
 
 
-def _assert_bounded_scheduler_shutdown(client, url, request_started):
+def _assert_bounded_scheduler_shutdown(url, request_started):
+    config = SimpleNamespace(kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda *_: {}))
+    client = MetaserverClient(config)
     scheduler = _make_scheduler(client, ThreadPoolExecutor(max_workers=1))
     future = scheduler.executor.submit(scheduler._access_metaserver, url, {"request_id": "req-1"})
     assert request_started.wait(2.0), "metaserver request never arrived"
@@ -73,106 +62,71 @@ def _assert_bounded_scheduler_shutdown(client, url, request_started):
         scheduler.executor.submit(lambda: None)
 
 
-class _BlockingHttpClient:
-    """Fake httpx client whose ``post`` blocks until ``close`` wakes it."""
+def test_scheduler_shutdown_bounded_when_metaserver_hangs():
+    entered, closed = threading.Event(), threading.Event()
 
-    def __init__(self):
-        self.post_entered = threading.Event()
-        self._closed_event = threading.Event()
-
-    def post(self, url, json):
-        self.post_entered.set()
-        self._closed_event.wait(timeout=10.0)
+    def post(url, json):
+        entered.set()
+        closed.wait(timeout=10)
         raise RuntimeError("request aborted by close")
 
-    def close(self):
-        self._closed_event.set()
+    def close():
+        closed.set()
         raise RuntimeError("close failed")
 
-
-def test_scheduler_shutdown_bounded_when_metaserver_hangs():
-    fake_http = _BlockingHttpClient()
-    with patch.object(metaserver.httpx, "Client", return_value=fake_http):
-        client = MetaserverClient(_fake_vllm_config())
-    _assert_bounded_scheduler_shutdown(client, "http://metaserver", fake_http.post_entered)
-
-
-class _BlockingMetaserverHandler(BaseHTTPRequestHandler):
-    """HTTP handler that blocks until the test releases it."""
-
-    received = threading.Event()
-    release = threading.Event()
-
-    def do_POST(self):
-        type(self).received.set()
-        type(self).release.wait(timeout=10.0)
-
-    def log_message(self, format, *args):
-        pass
+    with patch.object(metaserver.httpx, "Client", return_value=SimpleNamespace(post=post, close=close)):
+        _assert_bounded_scheduler_shutdown("http://metaserver", entered)
 
 
 def test_scheduler_shutdown_bounded_with_real_httpx(monkeypatch):
     """A hung metaserver must not block shutdown when the read timeout fires."""
+    received, release = threading.Event(), threading.Event()
+
+    class BlockingHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.set()
+            release.wait(timeout=10)
+
+        def log_message(self, format, *args):
+            pass
+
     monkeypatch.setattr(metaserver, "METASERVER_CONNECT_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(metaserver, "METASERVER_READ_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(metaserver, "METASERVER_WRITE_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(metaserver, "METASERVER_POOL_TIMEOUT_SECONDS", 0.1)
-    _BlockingMetaserverHandler.received.clear()
-    _BlockingMetaserverHandler.release.clear()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _BlockingMetaserverHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BlockingHandler)
     server.daemon_threads = True
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     try:
-        client = MetaserverClient(_fake_vllm_config())
         url = f"http://127.0.0.1:{server.server_address[1]}/metaserver"
-        _assert_bounded_scheduler_shutdown(client, url, _BlockingMetaserverHandler.received)
+        _assert_bounded_scheduler_shutdown(url, received)
     finally:
-        _BlockingMetaserverHandler.release.set()
+        release.set()
         server.shutdown()
         server.server_close()
         server_thread.join(2.0)
 
 
-def _make_layer_thread_mock():
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = False
-    return thread
-
-
-def _make_worker(recv_thread, send_thread):
-    worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
+@pytest.fixture
+def socket_worker(monkeypatch):
+    worker = object.__new__(MooncakeLayerwiseConnectorWorker)
     worker._shutdown_lock = threading.Lock()
     worker.engine_id = "engine-test"
-    worker.kv_recv_layer_thread = recv_thread
-    worker.kv_send_layer_thread = send_thread
-    return worker
-
-
-def test_worker_shutdown_stops_layer_threads():
-    recv_thread, send_thread = _make_layer_thread_mock(), _make_layer_thread_mock()
-    teardown = MagicMock()
-    recv_thread.stop = teardown.stop_recv
-    send_thread.stop = teardown.stop_send
-    recv_thread.join = teardown.join_recv
-    send_thread.join = teardown.join_send
-    worker = _make_worker(recv_thread, send_thread)
-
-    worker.shutdown()
-    worker.shutdown()
-
-    assert teardown.mock_calls == [
-        call.stop_recv(),
-        call.stop_send(),
-        call.join_recv(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS),
-        call.join_send(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS),
-    ]
-
-
-def test_worker_shutdown_without_threads_is_safe():
-    worker = _make_worker(None, None)
-    worker.shutdown()
-    worker.shutdown()
+    worker.kv_recv_layer_thread = worker.kv_send_layer_thread = None
+    worker.remote_sockets_lock = threading.Lock()
+    worker.remote_sockets = defaultdict(deque)
+    worker.remote_socket_contexts = {}
+    worker.remote_poller = Mock()
+    worker.remote_layer_metadata = defaultdict(dict)
+    worker.remote_te_port = defaultdict(dict)
+    worker.encoder = Mock()
+    worker.timeout = 1.0
+    zmq = Mock(spec=["Context", "REQ", "SNDTIMEO", "RCVTIMEO", "POLLIN"])
+    make_socket = Mock()
+    monkeypatch.setattr(layerwise_worker, "zmq", zmq)
+    monkeypatch.setattr(layerwise_worker, "make_zmq_socket", make_socket)
+    return worker, zmq, make_socket
 
 
 @pytest.mark.parametrize(
@@ -180,14 +134,13 @@ def test_worker_shutdown_without_threads_is_safe():
     [(True, False), (False, False), (True, True)],
     ids=["pooled", "tracked-without-pool-entry", "cleanup-failures"],
 )
-def test_worker_shutdown_closes_remote_sockets_and_contexts(pooled, fail_cleanup):
-    worker = _make_worker(None, None)
-    sock, ctx = MagicMock(), MagicMock()
-    worker.remote_sockets_lock = threading.Lock()
+def test_worker_shutdown_closes_remote_sockets_and_contexts(socket_worker, pooled, fail_cleanup):
+    worker, _, _ = socket_worker
+    sock, ctx = Mock(), Mock()
     # update_decoder_info can leave a tracked socket outside the pool.
-    worker.remote_sockets = {"tcp://remote-host:1234": deque([sock])} if pooled else {}
-    worker.remote_socket_contexts = {sock: ctx}
-    worker.remote_poller = MagicMock()
+    if pooled:
+        worker.remote_sockets["tcp://remote-host:1234"].append(sock)
+    worker.remote_socket_contexts[sock] = ctx
     if fail_cleanup:
         worker.remote_poller.unregister.side_effect = RuntimeError("unregister failed")
         sock.close.side_effect = RuntimeError("close failed")
@@ -200,21 +153,6 @@ def test_worker_shutdown_closes_remote_sockets_and_contexts(pooled, fail_cleanup
         ctx.destroy.assert_called_once_with(linger=0)
         assert not worker.remote_sockets
         assert not worker.remote_socket_contexts
-
-
-@pytest.fixture
-def socket_worker(monkeypatch):
-    worker = _make_worker(None, None)
-    worker.remote_sockets_lock = threading.Lock()
-    worker.remote_sockets = defaultdict(deque)
-    worker.remote_socket_contexts = {}
-    worker.remote_poller = MagicMock()
-    worker.timeout = 1.0
-    zmq = MagicMock(spec=["Context", "REQ", "SNDTIMEO", "RCVTIMEO", "POLLIN"])
-    make_socket = MagicMock()
-    monkeypatch.setattr(layerwise_worker, "zmq", zmq)
-    monkeypatch.setattr(layerwise_worker, "make_zmq_socket", make_socket)
-    return worker, zmq, make_socket
 
 
 def test_get_remote_socket_tracks_context_and_registers_poller(socket_worker):
@@ -242,22 +180,17 @@ def test_get_remote_socket_tracks_context_and_registers_poller(socket_worker):
 
 
 @pytest.mark.parametrize("stage", ["recv", "recv-error", "create-link"])
-def test_shutdown_waits_for_foreground_decoder_handshake(monkeypatch, stage):
-    worker = _make_worker(None, _make_layer_thread_mock())
+def test_shutdown_waits_for_foreground_decoder_handshake(monkeypatch, socket_worker, stage):
+    worker, fake_zmq, make_socket = socket_worker
+    sock, ctx = make_socket.return_value, fake_zmq.Context.return_value
+    worker.kv_send_layer_thread = Mock(fatal_error=None, is_alive=lambda: False)
     worker._register_kv_caches = lambda views: None
-    worker.register_kv_caches({"layer0": MagicMock()})
-    sock, ctx = MagicMock(), MagicMock()
-    worker.remote_socket_contexts = {sock: ctx}
-    worker.remote_poller = MagicMock()
-    worker.remote_layer_metadata = defaultdict(dict)
-    worker.remote_te_port = defaultdict(dict)
-    worker._get_remote_socket = MagicMock(return_value=sock)
-    worker.encoder = MagicMock()
-    worker.decoder = MagicMock()
-    worker.layer_metadata = {"layer0": types.SimpleNamespace(kv_caches_base_addr=[0x1000])}
-    worker.decoder.decode.return_value = types.SimpleNamespace(layer_metadata=worker.layer_metadata, te_rpc_port=4567)
+    worker.register_kv_caches({"layer0": object()})
+    worker.decoder = Mock()
+    worker.layer_metadata = {"layer0": SimpleNamespace(kv_caches_base_addr=[0x1000])}
+    worker.decoder.decode.return_value = SimpleNamespace(layer_metadata=worker.layer_metadata, te_rpc_port=4567)
     worker.pd_head_ratio = 2 if stage == "create-link" else 1
-    worker.engine = MagicMock()
+    worker.engine = Mock()
     entered, resume = threading.Event(), threading.Event()
 
     def blocked(*args):
@@ -267,12 +200,10 @@ def test_shutdown_waits_for_foreground_decoder_handshake(monkeypatch, stage):
             raise RuntimeError("metadata failure")
         return 0
 
-    monkeypatch.setattr(layerwise_worker, "ensure_zmq_send", MagicMock())
-    monkeypatch.setattr(
-        layerwise_worker, "ensure_zmq_recv_with_poller", MagicMock() if stage == "create-link" else blocked
-    )
+    monkeypatch.setattr(layerwise_worker, "ensure_zmq_send", Mock())
+    monkeypatch.setattr(layerwise_worker, "ensure_zmq_recv_with_poller", Mock() if stage == "create-link" else blocked)
     worker.engine.batch_transfer_sync_write.side_effect = blocked
-    req_meta = types.SimpleNamespace(remote_engine_id="remote", remote_host="host", remote_port=1234)
+    req_meta = SimpleNamespace(remote_engine_id="remote", remote_host="host", remote_port=1234)
     with ThreadPoolExecutor(max_workers=1) as pool:
         handshake = pool.submit(worker.update_decoder_info, "req", req_meta)
         try:
@@ -284,6 +215,8 @@ def test_shutdown_waits_for_foreground_decoder_handshake(monkeypatch, stage):
             ctx.destroy.assert_not_called()
             with pytest.raises(RuntimeError, match="shutting down"):
                 worker.update_decoder_info("late", req_meta)
+            with pytest.raises(RuntimeError, match="shutting down"):
+                worker._get_remote_socket("127.0.0.1", 30000)
         finally:
             resume.set()
         if stage == "recv-error":
@@ -302,15 +235,12 @@ def test_update_decoder_info_discards_socket_when_query_fails(monkeypatch, socke
     registered = set()
     worker.remote_poller.register.side_effect = lambda sock, event: registered.add(sock)
     worker.remote_poller.unregister.side_effect = registered.discard
-    worker.remote_layer_metadata = defaultdict(dict)
-    worker.remote_te_port = defaultdict(dict)
-    worker.encoder = MagicMock()
-    monkeypatch.setattr(layerwise_worker, "ensure_zmq_send", MagicMock(side_effect=RuntimeError("send failed")))
-    req_meta = types.SimpleNamespace(remote_engine_id="engine-remote", remote_host="host", remote_port=1234)
+    monkeypatch.setattr(layerwise_worker, "ensure_zmq_send", Mock(side_effect=RuntimeError("send failed")))
+    req_meta = SimpleNamespace(remote_engine_id="engine-remote", remote_host="host", remote_port=1234)
 
     # Repeated failures must not accumulate poller entries or contexts.
     for req_id in ("req-1", "req-2"):
-        sock, ctx = MagicMock(), MagicMock()
+        sock, ctx = Mock(), Mock()
         fake_zmq.Context.return_value = ctx
         make_socket.return_value = sock
         with pytest.raises(RuntimeError, match="send failed"):
@@ -327,43 +257,13 @@ def test_update_decoder_info_discards_socket_when_query_fails(monkeypatch, socke
         ctx.destroy.assert_called_once_with(linger=0)
 
 
-def test_worker_shutdown_tolerates_failures():
-    recv_thread, send_thread = _make_layer_thread_mock(), _make_layer_thread_mock()
-    recv_thread.join.side_effect = RuntimeError("join failed")
-    send_thread.stop.side_effect = RuntimeError("stop failed")
-    worker = _make_worker(recv_thread, send_thread)
-
-    worker.shutdown()
-
-    send_thread.stop.assert_called_once_with()
-    recv_thread.join.assert_called_once_with(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS)
-    send_thread.join.assert_called_once_with(timeout=SHUTDOWN_JOIN_TIMEOUT_SECONDS)
-    assert worker._shutdown_started and not worker.shutdown_complete
-
-
-@pytest.mark.parametrize("role", ["scheduler", "worker", "neither"])
-def test_connector_shutdown_delegates_by_role(role):
-    connector = MooncakeLayerwiseConnector.__new__(MooncakeLayerwiseConnector)
-    resource = MagicMock(shutdown_complete=True)
-    connector.connector_scheduler = resource if role == "scheduler" else None
-    connector.connector_worker = resource if role == "worker" else None
-
-    connector.shutdown()
-    connector.shutdown()
-
-    assert connector._shutdown_complete
-    if role != "neither":
-        resource.shutdown.assert_called_once_with()
-
-
 def test_connector_shutdown_uses_class_default_without_init():
     class _SubclassWithoutSuperInit(MooncakeLayerwiseConnector):
         def __init__(self):
             self.connector_scheduler = None
-            self.connector_worker = MagicMock()
+            self.connector_worker = Mock()
 
-    connector = _SubclassWithoutSuperInit.__new__(_SubclassWithoutSuperInit)
-    _SubclassWithoutSuperInit.__init__(connector)
+    connector = _SubclassWithoutSuperInit()
 
     assert connector._shutdown_complete is False
     connector.shutdown()
@@ -372,27 +272,16 @@ def test_connector_shutdown_uses_class_default_without_init():
     assert connector.connector_worker.shutdown.call_count == 1
 
 
-@pytest.mark.parametrize("thread_cls", [KVCacheSendingLayerThread, KVCacheRecvingLayerThread])
-def test_layer_threads_stop_is_idempotent(thread_cls):
-    thread = thread_cls.__new__(thread_cls)
-    thread._stop_event = threading.Event()
-    thread.stop()
-    thread.stop()
-    assert thread._stop_event.is_set()
-
-
-def test_worker_refuses_new_remote_socket_after_shutdown():
-    worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
-    worker.remote_sockets_lock = threading.Lock()
-    worker.remote_sockets = defaultdict(deque)
-    worker._shutdown_started = True
+def test_worker_refuses_new_remote_socket_after_shutdown(socket_worker):
+    worker, _, _ = socket_worker
+    worker.shutdown()
 
     with pytest.raises(RuntimeError, match="shutting down"):
         worker._get_remote_socket("127.0.0.1", 30000)
 
 
 def test_sending_thread_drops_queued_tasks_at_shutdown():
-    sending_thread = KVCacheSendingLayerThread.__new__(KVCacheSendingLayerThread)
+    sending_thread = object.__new__(KVCacheSendingLayerThread)
     sending_thread.send_queue = queue.Queue()
     sending_thread.send_queue.put(object())
     sending_thread.send_queue.put(object())

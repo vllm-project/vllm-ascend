@@ -3,13 +3,11 @@
 
 import copy
 import queue
-import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
@@ -63,19 +61,21 @@ def test_invalid_state_allocation_rejected_during_planning(local, remote, mode, 
         select_mamba_state_blocks(local, remote, mamba_cache_mode=mode, num_speculative_tokens=drafts, is_pull=is_pull)
 
 
-@pytest.mark.parametrize("independent", [False, True])
-def test_pull_plan_preserves_tp_pp_and_full_block_tables(independent):
+@pytest.mark.parametrize(
+    "scales,local,remote",
+    [
+        ([[1], [1], [1]], ([1, 2], [10, 11, 12]), ([3, 4], [20, 21, 22])),
+        ([[1], [2], [1]], ([1, 2], [5, 6, 7, 8], [10, 11, 12]), ([3, 4], [9, 10, 11, 12], [20, 21, 22])),
+    ],
+    ids=["shared_tables", "independent_tables"],
+)
+def test_pull_plan_preserves_tp_pp_and_full_block_tables(scales, local, remote):
+    attention = {"kv_cache_spec_type": "FullAttentionSpec", "kv_cache_group_id": 0}
     groups = {
-        0: ({"kv_cache_spec_type": "FullAttentionSpec", "kv_cache_group_id": 0}, [0]),
-        1: ({"kv_cache_spec_type": "FullAttentionSpec", "kv_cache_group_id": 0}, [1]),
+        0: (attention, [0]),
+        1: (attention.copy(), [1]),
         2: ({"kv_cache_spec_type": "MambaSpec", "kv_cache_group_id": 1}, [2]),
     }
-    scales = [[1], [2 if independent else 1], [1]]
-    local: BlockIds = ([1, 2], [10, 11, 12])
-    remote: BlockIds = ([3, 4], [20, 21, 22])
-    if independent:
-        local = ([1, 2], [5, 6, 7, 8], [10, 11, 12])
-        remote = ([3, 4], [9, 10, 11, 12], [20, 21, 22])
     original = copy.deepcopy((local, remote))
     pulls = [GroupPull(0, 1, 2, 1), GroupPull(2, 1, 2, 1, True)]
     planned = plan_mamba_group_pulls(
@@ -147,52 +147,10 @@ def test_pull_worker_enqueues_explicit_state_plan():
     assert all(task["remote_block_ids"] == ([20, 21],) for task in queued)
 
 
-def _planned_state_payload(thread, mode):
-    local, remote = ([2, 20, 21],), ([3] if mode == "align" else [3, 30, 31],)
-    pulls = plan_mamba_group_pulls(
-        [GroupPull(0, 0, 1)],
-        thread.kv_group2layeridx,
-        local,
-        remote,
-        block_size_scale=thread.block_size_scale,
-        mamba_cache_mode=mode,
-        num_speculative_tokens=2,
-    )
-    return TransferRequest("req", "remote-req", local, remote, pulls, "remote", "host", 5678).as_legacy_dict()
-
-
-def test_pull_execution_uses_planned_state_with_full_tables():
-    thread = object.__new__(KVCacheRecvingThread)
-    thread.tp_rank = 0
-    thread.tp_size = 1
-    thread.local_engine_id = "local"
-    thread.local_handshake_port = 1234
-    thread.remote_metadata_lock = threading.Lock()
-    thread.kv_caches_base_addr = {"local": {1234: [[1000, 2000]]}, "remote": {5678: [[3000, 4000]]}}
-    thread.remote_te_port = {"remote": {5678: 9000}}
-    thread.remote_block_stride_per_addr = {"remote": {5678: [[160, 512]]}}
-    thread.kv_group2layeridx = {0: ({"kv_cache_spec_type": "MambaSpec"}, [0])}
-    thread.remote_kv_group2layeridx = {}
-    thread.block_size_scale = [[1, 1]]
-    thread.block_len_per_addr = [[100, 200]]
-    thread.block_stride_per_addr = [[128, 256]]
-    thread.pp_layer_indices = {0: (0, 1)}
-    thread.vllm_config = SimpleNamespace(speculative_config=None)
-    thread.engine = MagicMock()
-    thread.engine.batch_transfer_sync_read.return_value = 0
-    payload = _planned_state_payload(thread, "none")
-    thread._transfer_kv_cache_all_groups(payload)
-    thread.engine.batch_transfer_sync_read.assert_called_once_with(
-        "host:9000", [1000 + 2 * 128, 2000 + 2 * 256], [3000 + 3 * 160, 4000 + 3 * 512], [100, 200]
-    )
-    assert payload["local_block_ids"] == ([2, 20, 21],)
-    assert payload["remote_block_ids"] == ([3, 30, 31],)
-
-
 @pytest.mark.parametrize("mode,expected_local", [("align", 11), ("none", 10), ("all", 10)])
-@pytest.mark.parametrize("tp_size,tp_rank,remote_tp_size", [(1, 0, 1), (4, 3, 2)])
+@pytest.mark.parametrize("tp_size,tp_rank,remote_tp_size,ratio,port", [(1, 0, 1, 1, 30000), (4, 3, 2, 2, 30001)])
 def test_layerwise_worker_plan_survives_step_copy_and_drives_descriptors(
-    mode, expected_local, tp_size, tp_rank, remote_tp_size
+    mode, expected_local, tp_size, tp_rank, remote_tp_size, ratio, port
 ):
     worker = object.__new__(MooncakeLayerwiseConnectorWorker)
     worker.vllm_config = SimpleNamespace(
@@ -232,8 +190,7 @@ def test_layerwise_worker_plan_survives_step_copy_and_drives_descriptors(
     assert planned.mamba_state_blocks == {0: (expected_local, 21)}
     assert planned.local_block_ids == original.local_block_ids
     assert planned.remote_block_ids == original.remote_block_ids
-    ratio = tp_size // remote_tp_size
-    assert planned.remote_port == 30000 + tp_rank // ratio
+    assert planned.remote_port == port
     assert planned.trans_count == [ratio]
     assert metadata.requests["req"] == original
 
@@ -250,10 +207,9 @@ def test_layerwise_worker_plan_survives_step_copy_and_drives_descriptors(
         assert dst == [3000 + 21 * 24, 4000 + 21 * 16]
         assert lengths == [24, 16]
     else:
-        assert src[0] == 1000 + expected_local * 24
-        assert dst[0] == 3000 + 21 * 48 + 4
-        assert src[-1] == 2000 + expected_local * 16
-        assert dst[-1] == 4000 + 21 * 32 + 16
+        # TP rank 3 owns the second float in each interleaved pair on the decoder.
+        assert src == [1000 + expected_local * 24 + offset for offset in range(0, 24, 4)] + [2000 + expected_local * 16]
+        assert dst == [3000 + 21 * 48 + offset for offset in range(4, 48, 8)] + [4000 + 21 * 32 + 16]
         assert lengths == [4] * 6 + [16]
 
 
@@ -265,8 +221,9 @@ def test_layerwise_unfinished_chunk_does_not_select_state():
     assert worker._get_kv_split_metadata_for_mamba(metadata.requests["req"], 0, "req", 0) == {}
 
 
-@pytest.mark.parametrize("mode", ["align", "none"])
-def test_d2rh_keeps_legacy_attributes_and_maps_full_source_blocks_to_host_slots(monkeypatch, mode):
+@pytest.mark.parametrize("mode,remote_blocks", [("align", [3]), ("none", [3, 30, 31])])
+@pytest.mark.parametrize("staged,source_block", [(False, 3), (True, 7)], ids=["pull", "d2rh"])
+def test_pull_execution_uses_planned_state_or_mapped_host_slot(monkeypatch, staged, source_block, mode, remote_blocks):
     monkeypatch.setattr(pull_threads, "ThreadPoolExecutor", MagicMock())
     monkeypatch.setattr(pull_threads, "enable_sfa_dcp_replicated_indexer", lambda config: False)
     config = SimpleNamespace(
@@ -277,12 +234,13 @@ def test_d2rh_keeps_legacy_attributes_and_maps_full_source_blocks_to_host_slots(
         ),
         kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda key, default: default),
         cache_config=SimpleNamespace(mamba_cache_mode=mode, enable_prefix_caching=mode == "align", block_size=16),
-        speculative_config=SimpleNamespace(num_speculative_tokens=2, method="mtp"),
+        # D2RH still uses the legacy speculative count. Direct pull must use the plan alone.
+        speculative_config=SimpleNamespace(num_speculative_tokens=2, method="mtp") if staged else None,
     )
     groups = {0: ({"kv_cache_spec_type": "MambaSpec"}, [0])}
     engine = MagicMock()
     engine.batch_transfer_sync_read.return_value = 0
-    thread = d2rh.KVCacheRecvingThread(
+    params = dict(
         tp_rank=0,
         tp_size=1,
         _prefill_pp_size=1,
@@ -297,22 +255,45 @@ def test_d2rh_keeps_legacy_attributes_and_maps_full_source_blocks_to_host_slots(
         kv_caches={"layer": [torch.empty(1)]},
         kv_group2layeridx=groups,
         block_size_scale=[[1, 1]],
-        cpu_kv_caches_base_addr=[[3000, 4000]],
-        cpu_block_len_per_addr=[[100, 200]],
-        cpu_block_stride_per_addr=[[160, 512]],
-        cpu_block_size_scale=[[1, 1]],
-        cpu_te_rpc_port=9000,
-        cpu_kvcache_manager=MagicMock(),
-        remote_local_block_map={"remote-req": {(0, 3, 0): 7, (0, 30, 0): 8, (0, 31, 0): 9}},
     )
-    assert thread.mamba_cache_mode == mode
-    assert thread.num_speculative_tokens == 2
-    payload = _planned_state_payload(thread, mode)
+    if staged:
+        thread = d2rh.KVCacheRecvingThread(
+            **params,
+            cpu_kv_caches_base_addr=[[3000, 4000]],
+            cpu_block_len_per_addr=[[100, 200]],
+            cpu_block_stride_per_addr=[[160, 512]],
+            cpu_block_size_scale=[[1, 1]],
+            cpu_te_rpc_port=9000,
+            cpu_kvcache_manager=MagicMock(),
+            remote_local_block_map={"remote-req": {(0, 3, 0): 7, (0, 30, 0): 8, (0, 31, 0): 9}},
+        )
+        assert thread.mamba_cache_mode == mode
+        assert thread.num_speculative_tokens == 2
+        host = thread.cpu_host
+    else:
+        thread = KVCacheRecvingThread(**params)
+        host = "host"
+        thread.kv_caches_base_addr["remote"][5678] = [[3000, 4000]]
+        thread.remote_te_port["remote"][5678] = 9000
+        thread.remote_block_stride_per_addr["remote"][5678] = [[160, 512]]
+
+    local, remote = ([2, 20, 21],), (remote_blocks.copy(),)
+    pulls = plan_mamba_group_pulls(
+        [GroupPull(0, 0, 1)],
+        groups,
+        local,
+        remote,
+        block_size_scale=thread.block_size_scale,
+        mamba_cache_mode=mode,
+        num_speculative_tokens=2,
+    )
+    payload = TransferRequest("req", "remote-req", local, remote, pulls, "remote", "host", 5678).as_legacy_dict()
     thread._transfer_kv_cache_all_groups(payload)
     engine.batch_transfer_sync_read.assert_called_once_with(
-        f"{thread.cpu_host}:9000",
+        f"{host}:9000",
         [1000 + 2 * 128, 2000 + 2 * 256],
-        [3000 + 7 * 160, 4000 + 7 * 512],
+        [3000 + source_block * 160, 4000 + source_block * 512],
         [100, 200],
     )
-    assert payload["remote_block_ids"] == ([3] if mode == "align" else [3, 30, 31],)
+    assert payload["local_block_ids"] == ([2, 20, 21],)
+    assert payload["remote_block_ids"] == (remote_blocks,)

@@ -10,9 +10,8 @@ apply() retains the legacy metadata write-back for compatibility callers.
 
 import copy
 import queue
-import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -41,7 +40,7 @@ class LayerwiseSendTaskUpdate:
 class LayerwiseTransferPlan:
     producer: bool
     requests: dict[str, Any]
-    aligned_remote_block_ids: list[tuple[Any, dict[int, list[int]], list[bool]]]
+    aligned_remote_block_ids: list[tuple[Any, dict[int, list[int]], list[bool]]] = field(default_factory=list)
     send_task_update: LayerwiseSendTaskUpdate | None = None
     send_task: Any = None
 
@@ -65,94 +64,50 @@ class _ChunkFinishRecorder:
         setattr(self._target, name, value)
 
 
+@dataclass(kw_only=True, repr=False, eq=False)
 class LayerwiseStepController:
-    def __init__(
-        self,
-        *,
-        vllm_config: Any,
-        kv_cache_specs: Any,
-        num_kv_cache_groups: int,
-        block_size: Any,
-        kernel_block_size_scale: Any,
-        attn_resharding_group_idx: Any,
-        total_layers: int,
-        index_to_name: Any,
-        layer_metadata: Any,
-        sparse_sfa_c8_layers: Any,
-        pd_head_ratio: Any,
-        enable_c8_quant: bool,
-        enable_kv_quant: bool,
-        k_buffer: Any,
-        v_buffer: Any,
-        kv_send_layer_thread: Any,
-        resharding_stream: Any,
-        current_layer: int,
-        cache_write_events: Any,
-        layer_storage_slots: Any,
-        storage_send_done_events: Any,
-        pending_reuse_layers: Any,
-        storage_send_errors: Any,
-        align_remote_block_ids: Callable[..., Any],
-        get_kv_split_metadata: Callable[..., Any],
-        get_kv_split_metadata_for_mamba: Callable[..., Any],
-        get_kernel_block_ids: Callable[..., Any],
-        update_decoder_info: Callable[..., Any],
-        get_nz_cache: Callable[..., Any],
-        mark_layer_reuse_pending: Callable[..., Any],
-        complete_layer_reuse: Callable[..., Any],
-        send_task_factory: Callable[..., Any],
-    ) -> None:
-        self.vllm_config = vllm_config
-        self.kv_cache_specs = kv_cache_specs
-        self.num_kv_cache_groups = num_kv_cache_groups
-        self.block_size = block_size
-        self.kernel_block_size_scale = kernel_block_size_scale
-        self.attn_resharding_group_idx = attn_resharding_group_idx
-        self.total_layers = total_layers
-        self.index_to_name = index_to_name
-        self.layer_metadata = layer_metadata
-        self.sparse_sfa_c8_layers = sparse_sfa_c8_layers
-        self.pd_head_ratio = pd_head_ratio
-        self.enable_c8_quant = enable_c8_quant
-        self.enable_kv_quant = enable_kv_quant
-        self.k_buffer = k_buffer
-        self.v_buffer = v_buffer
-        self.kv_send_layer_thread = kv_send_layer_thread
-        self.resharding_stream = resharding_stream
-        self.current_layer = current_layer
-        self._cache_write_events = cache_write_events
-        self.layer_storage_slots = layer_storage_slots
-        self.storage_send_done_events = storage_send_done_events
-        self._pending_reuse_layers = pending_reuse_layers
-        self._storage_send_errors = storage_send_errors
-        self._align_remote_block_ids = align_remote_block_ids
-        self._get_kv_split_metadata = get_kv_split_metadata
-        self._get_kv_split_metadata_for_mamba = get_kv_split_metadata_for_mamba
-        self._get_kernel_block_ids = get_kernel_block_ids
-        self.update_decoder_info = update_decoder_info
-        self.get_nz_cache = get_nz_cache
-        self._mark_layer_reuse_pending = mark_layer_reuse_pending
-        self._complete_layer_reuse = complete_layer_reuse
-        self.send_task_factory = send_task_factory
+    """One forward's inputs and cursor. The worker owns storage reuse across forwards."""
+
+    vllm_config: Any
+    kv_cache_specs: Any
+    num_kv_cache_groups: int
+    block_size: Any
+    kernel_block_size_scale: Any
+    attn_resharding_group_idx: Any
+    total_layers: int
+    index_to_name: Any
+    layer_metadata: Any
+    sparse_sfa_c8_layers: Any
+    pd_head_ratio: Any
+    enable_c8_quant: bool
+    enable_kv_quant: bool
+    k_buffer: Any
+    kv_send_layer_thread: Any
+    resharding_stream: Any
+    current_layer: int
+    _cache_write_events: Any
+    align_remote_block_ids: Callable[..., Any]
+    get_kv_split_metadata: Callable[..., Any]
+    get_kv_split_metadata_for_mamba: Callable[..., Any]
+    get_kernel_block_ids: Callable[..., Any]
+    update_decoder_info: Callable[..., Any]
+    get_nz_cache: Callable[..., Any]
+    _mark_layer_reuse_pending: Callable[..., Any]
+    _complete_layer_reuse: Callable[..., Any]
 
     def prepare(self, metadata: Any) -> LayerwiseTransferPlan:
         """Compute the layerwise step plan without mutating the input metadata."""
         self.current_layer = 0
         self._cache_write_events = [None] * self.total_layers
         producer = bool(self.vllm_config.kv_transfer_config.is_kv_producer)
-        if not producer or not metadata.requests:
-            return LayerwiseTransferPlan(
-                producer=producer,
-                requests=metadata.requests if not producer else {},
-                aligned_remote_block_ids=[],
-                send_task=metadata.send_task,
-            )
         plan = LayerwiseTransferPlan(
-            producer=True, requests={}, aligned_remote_block_ids=[], send_task=metadata.send_task
+            producer=producer, requests={} if producer else metadata.requests, send_task=metadata.send_task
         )
+        if not producer or not metadata.requests:
+            return plan
         for index, (req_id, original) in enumerate(metadata.requests.items()):
             request = copy.deepcopy(original)
-            self._align_remote_block_ids(request)
+            self.align_remote_block_ids(request)
             # Keep alignment edits separate from the kernel table selected
             # below. Only legacy apply() writes them back to the caller.
             changed = {
@@ -178,11 +133,11 @@ class LayerwiseStepController:
         counts = [0] * self.num_kv_cache_groups
         for group, spec in enumerate(self.kv_cache_specs):
             if isinstance(spec, MambaSpec):
-                routes = self._get_kv_split_metadata_for_mamba(request, index, req_id, group)
+                routes = self.get_kv_split_metadata_for_mamba(request, index, req_id, group)
                 if routes:
                     request.completion_group_idx = group
             else:
-                routes = self._get_kv_split_metadata(request, index, req_id, group)
+                routes = self.get_kv_split_metadata(request, index, req_id, group)
             for peer, blocks in routes.items():
                 if destination is not None and peer != destination:
                     raise AssertionError(f"Not support add mutil transfer task for req_id:{req_id}")
@@ -194,8 +149,8 @@ class LayerwiseStepController:
         if destination is None:
             return False
         request.remote_host, request.remote_port = destination
-        request.local_block_ids = self._get_kernel_block_ids(local)
-        request.remote_block_ids = self._get_kernel_block_ids(remote)
+        request.local_block_ids = self.get_kernel_block_ids(local)
+        request.remote_block_ids = self.get_kernel_block_ids(remote)
         request.trans_count = counts
         return True
 
@@ -294,7 +249,7 @@ class LayerwiseStepController:
         )
 
         assert self.kv_send_layer_thread is not None
-        layer_send_task = self.send_task_factory(
+        layer_send_task = SendTask(
             wait_event=cache_write_event,
             k_cache=keys,
             v_cache=values,
@@ -442,24 +397,6 @@ class LayerwiseStepController:
                 return
             except queue.Full:
                 continue
-
-    def init_reuse_state(self) -> None:
-        slot_by_addr: dict[int, int] = {}
-        layer_storage_slots: dict[int, tuple[int, ...]] = {}
-        for layer_idx, layer_names in self.index_to_name.items():
-            slots: list[int] = []
-            for layer_name in layer_names:
-                for addr in self.layer_metadata[layer_name].kv_caches_base_addr:
-                    slot_id = slot_by_addr.setdefault(addr, len(slot_by_addr))
-                    if slot_id not in slots:
-                        slots.append(slot_id)
-            layer_storage_slots[layer_idx] = tuple(slots)
-        self.layer_storage_slots = layer_storage_slots
-        self.storage_send_done_events = []
-        for _ in range(len(slot_by_addr)):
-            event = threading.Event()
-            event.set()
-            self.storage_send_done_events.append(event)
 
 
 __all__ = [

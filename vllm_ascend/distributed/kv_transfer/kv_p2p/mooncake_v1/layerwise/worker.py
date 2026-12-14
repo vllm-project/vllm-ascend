@@ -77,7 +77,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common.transport imp
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.protocol import (
     MooncakeLayerwiseConnectorMetadata,
     ReqMeta,
-    SendTask,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise.step import (
     LayerwiseStepController,
@@ -249,13 +248,7 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
         self._metaserver_no_dispatch_failures: set[str] = set()
 
     def _rollback_registered_memory(self) -> None:
-        """Release the native memory registrations made by this startup.
-
-        Idempotent and best effort: the engine buffers registered by
-        ``create_kv_buffer`` are unregistered in reverse order, then the
-        process-wide transfer engine registration is released only if this
-        startup made it. Normal shutdown does not unregister.
-        """
+        """Release temporary engine buffers in reverse order, then shared KV regions."""
         if not self._can_rollback_registration():
             return
         engine_buffers = list(getattr(self, "_registered_engine_buffers", None) or [])
@@ -276,23 +269,23 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
                     ptr,
                     error,
                 )
-        if not getattr(self, "_registered_kv_buffers", []):
-            return
-        try:
-            self._registered_kv_buffers = global_te.release_buffers(self._registered_kv_buffers)
-        except Exception as error:
-            logger.warning(
-                "Failed to roll back mooncake KV cache registration. engine_id=%s. error=%s. ",
-                getattr(self, "engine_id", None),
-                error,
-            )
+        self._release_kv_buffers(global_te)
 
     def _init_layerwise_reuse_state(self) -> None:
-        """Thin delegate to the layerwise step controller."""
-        controller = self._new_layerwise_step_controller()
-        controller.init_reuse_state()
-        self.layer_storage_slots = controller.layer_storage_slots
-        self.storage_send_done_events = controller.storage_send_done_events
+        """Layers sharing a physical KV address must wait on the same event."""
+        slot_by_addr: dict[int, int] = {}
+        layer_storage_slots: dict[int, tuple[int, ...]] = {}
+        for layer_idx, layer_names in self.index_to_name.items():
+            slots: dict[int, None] = {}
+            for name in layer_names:
+                for addr in self.layer_metadata[name].kv_caches_base_addr:
+                    slot = slot_by_addr.setdefault(addr, len(slot_by_addr))
+                    slots[slot] = None
+            layer_storage_slots[layer_idx] = tuple(slots)
+        self.layer_storage_slots = layer_storage_slots
+        self.storage_send_done_events = [threading.Event() for _ in slot_by_addr]
+        for event in self.storage_send_done_events:
+            event.set()
         self._layerwise_step_controller = None
 
     def _mark_layer_reuse_pending(self, layer_idx: int) -> None:
@@ -932,24 +925,18 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             enable_c8_quant=getattr(self, "enable_c8_quant", False),
             enable_kv_quant=getattr(self, "enable_kv_quant", False),
             k_buffer=getattr(self, "k_buffer", None),
-            v_buffer=getattr(self, "v_buffer", None),
             kv_send_layer_thread=getattr(self, "kv_send_layer_thread", None),
             resharding_stream=getattr(self, "resharding_stream", None),
             current_layer=getattr(self, "current_layer", 0),
-            cache_write_events=getattr(self, "_cache_write_events", None),
-            layer_storage_slots=getattr(self, "layer_storage_slots", None),
-            storage_send_done_events=getattr(self, "storage_send_done_events", None),
-            pending_reuse_layers=getattr(self, "_pending_reuse_layers", None),
-            storage_send_errors=getattr(self, "_storage_send_errors", None),
+            _cache_write_events=getattr(self, "_cache_write_events", None),
             align_remote_block_ids=self._align_remote_block_ids,
             get_kv_split_metadata=self._get_kv_split_metadata,
             get_kv_split_metadata_for_mamba=self._get_kv_split_metadata_for_mamba,
             get_kernel_block_ids=self._get_kernel_block_ids,
             update_decoder_info=self.update_decoder_info,
             get_nz_cache=self.get_nz_cache,
-            mark_layer_reuse_pending=self._mark_layer_reuse_pending,
-            complete_layer_reuse=self._complete_layer_reuse,
-            send_task_factory=SendTask,
+            _mark_layer_reuse_pending=self._mark_layer_reuse_pending,
+            _complete_layer_reuse=self._complete_layer_reuse,
         )
 
     def _fail_cancelled_sends(self, cancelled: list[tuple[str, ReqMeta]]) -> None:
@@ -982,7 +969,6 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
             self._layerwise_step_plan = LayerwiseTransferPlan(
                 producer=producer,
                 requests=metadata.requests if not producer else {},
-                aligned_remote_block_ids=[],
                 send_task=metadata.send_task,
             )
             self._layerwise_step_metadata = metadata
@@ -1044,13 +1030,10 @@ class MooncakeLayerwiseConnectorWorker(MooncakeConnectorWorkerBase):
 
     def _compat_layerwise_plan(self, connector_metadata: MooncakeLayerwiseConnectorMetadata) -> LayerwiseTransferPlan:
         """Build a read-only plan for direct worker calls that skipped prepare."""
-        send_task = connector_metadata.send_task
         return LayerwiseTransferPlan(
             producer=True,
             requests=copy.deepcopy(connector_metadata.requests),
-            aligned_remote_block_ids=[],
-            send_task_update=None,
-            send_task=send_task,
+            send_task=connector_metadata.send_task,
         )
 
     # NOTE: Due to the FIA operator constraints, the expected kv cache is ND format, NZ shape,

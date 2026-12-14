@@ -1,12 +1,10 @@
-"""Startup rollback + thread fatal-error tests for the mooncake connectors."""
+"""Shared startup, rollback and shutdown contracts for pull and layerwise workers."""
 
-import contextlib
-import queue
 import threading
-import types
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, call, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -18,26 +16,29 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p import (
     mooncake_layerwise_connector as layerwise_connector,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.base import worker as base_worker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import threads as layerwise_threads
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.layerwise import worker as layerwise_worker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import threads as pull_threads
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.pull import worker as pull_worker
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import GlobalTE
 
 
 def _expire_startup_timeout(monkeypatch):
-    clock = MagicMock()
+    clock = Mock()
     clock.time.side_effect = [0.0, base_worker.KV_CACHE_THREAD_STARTUP_TIMEOUT_SECONDS + 1.0]
     monkeypatch.setattr(base_worker, "time", clock)
 
 
-def _make_worker(module):
+@pytest.fixture(params=[pull_worker, layerwise_worker], ids=["pull", "layerwise"])
+def module(request):
+    return request.param
+
+
+def _make_worker(module, recv=None, send=None):
     if module is pull_worker:
         worker = object.__new__(pull_connector.MooncakeConnectorWorker)
-        worker.kv_recv_thread = worker.kv_send_thread = None
+        worker.kv_recv_thread, worker.kv_send_thread = recv, send
     else:
         worker = object.__new__(layerwise_connector.MooncakeLayerwiseConnectorWorker)
-        worker.kv_recv_layer_thread = worker.kv_send_layer_thread = None
+        worker.kv_recv_layer_thread, worker.kv_send_layer_thread = recv, send
         worker._registered_engine_buffers = []
     worker._shutdown_lock = threading.Lock()
     worker.engine_id = "test"
@@ -50,12 +51,15 @@ def test_startup_timeout_constants_are_five_minutes():
     assert layerwise_connector.KV_CACHE_THREAD_STARTUP_TIMEOUT_SECONDS == 5 * 60
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker], ids=["pull", "layerwise"])
-def test_wait_until_ready_ready_path_does_not_rollback(module):
+@pytest.fixture
+def worker(module):
     worker = _make_worker(module)
-    worker.shutdown = MagicMock(wraps=worker.shutdown)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = True
+    worker.shutdown = Mock(wraps=worker.shutdown)
+    return worker
+
+
+def test_wait_until_ready_ready_path_does_not_rollback(worker):
+    thread = Mock(fatal_error=None, is_alive=lambda: True)
     ready_event = threading.Event()
     ready_event.set()
 
@@ -67,19 +71,15 @@ def test_wait_until_ready_ready_path_does_not_rollback(module):
 @pytest.mark.parametrize(
     "module, alive, message",
     [
-        pytest.param(pull_worker, False, "KV Cache sending/receiving thread failed to start.", id="pull-exit"),
-        pytest.param(layerwise_worker, False, "KV Cache layer thread failed to start.", id="layerwise-exit"),
-        pytest.param(pull_worker, True, "Timeout waiting for KV Cache thread to be ready.", id="pull-timeout"),
-        pytest.param(
-            layerwise_worker, True, "Timeout waiting for KV Cache layer thread to be ready.", id="layerwise-timeout"
-        ),
+        (pull_worker, False, "KV Cache sending/receiving thread failed to start."),
+        (layerwise_worker, False, "KV Cache layer thread failed to start."),
+        (pull_worker, True, "Timeout waiting for KV Cache thread to be ready."),
+        (layerwise_worker, True, "Timeout waiting for KV Cache layer thread to be ready."),
     ],
+    ids=["pull-exit", "layerwise-exit", "pull-timeout", "layerwise-timeout"],
 )
-def test_wait_until_ready_failure_rolls_back(monkeypatch, module, alive, message):
-    worker = _make_worker(module)
-    worker.shutdown = MagicMock(wraps=worker.shutdown)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = alive
+def test_wait_until_ready_failure_rolls_back(monkeypatch, worker, alive, message):
+    thread = Mock(fatal_error=None, is_alive=lambda: alive)
     if alive:
         _expire_startup_timeout(monkeypatch)
 
@@ -90,7 +90,6 @@ def test_wait_until_ready_failure_rolls_back(monkeypatch, module, alive, message
     worker.shutdown.assert_called_once_with()
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker], ids=["pull", "layerwise"])
 @pytest.mark.parametrize(
     "alive, failed",
     [
@@ -99,13 +98,10 @@ def test_wait_until_ready_failure_rolls_back(monkeypatch, module, alive, message
         pytest.param(True, True, id="alive-with-error"),
     ],
 )
-def test_ready_signal_does_not_hide_thread_failure(module, alive, failed):
-    worker = _make_worker(module)
-    worker.shutdown = MagicMock(wraps=worker.shutdown)
-    worker._rollback_registration = MagicMock()
+def test_ready_signal_does_not_hide_thread_failure(worker, alive, failed):
+    worker._rollback_registration = Mock()
     error = RuntimeError("transfer loop failed") if failed else None
-    thread = MagicMock(fatal_error=error)
-    thread.is_alive.return_value = alive
+    thread = Mock(fatal_error=error, is_alive=lambda: alive)
     ready_event = threading.Event()
     ready_event.set()
 
@@ -117,205 +113,124 @@ def test_ready_signal_does_not_hide_thread_failure(module, alive, failed):
     worker._rollback_registration.assert_called_once_with()
 
 
-def test_pull_get_thread_fatal_error():
-    worker = _make_worker(pull_worker)
+def test_get_thread_fatal_error_prefers_receiver(module):
+    assert _make_worker(module).get_thread_fatal_error() is None
+    send = SimpleNamespace(fatal_error=None)
+    assert _make_worker(module, send=send).get_thread_fatal_error() is None
+    recv = SimpleNamespace(fatal_error=None)
+    worker = _make_worker(module, recv, send)
     assert worker.get_thread_fatal_error() is None
 
-    worker.kv_recv_thread = MagicMock(fatal_error=None)
-    worker.kv_send_thread = MagicMock(fatal_error=None)
-    assert worker.get_thread_fatal_error() is None
-
-    send_error = RuntimeError("send fatal")
-    worker.kv_send_thread = MagicMock(fatal_error=send_error)
-    assert worker.get_thread_fatal_error() is send_error
-
-    recv_error = RuntimeError("recv fatal")
-    worker.kv_recv_thread = MagicMock(fatal_error=recv_error)
-    assert worker.get_thread_fatal_error() is recv_error
+    send.fatal_error = RuntimeError("send fatal")
+    assert worker.get_thread_fatal_error() is send.fatal_error
+    recv.fatal_error = RuntimeError("recv fatal")
+    assert worker.get_thread_fatal_error() is recv.fatal_error
+    send.fatal_error = None
+    assert worker.get_thread_fatal_error() is recv.fatal_error
 
 
-def test_layerwise_get_thread_fatal_error():
-    worker = _make_worker(layerwise_worker)
-    worker.kv_send_layer_thread = types.SimpleNamespace(fatal_error=None)
-    assert worker.get_thread_fatal_error() is None
-
-    fatal = RuntimeError("layer fatal")
-    worker.kv_recv_layer_thread = types.SimpleNamespace(fatal_error=fatal)
-    assert worker.get_thread_fatal_error() is fatal
-
-
-def test_pull_sending_thread_run_records_fatal_error(monkeypatch):
-    monkeypatch.setattr(pull_threads, "pull_handshake_port", lambda **kwargs: 12345)
-    monkeypatch.setattr(pull_threads, "make_zmq_path", lambda *args: "tcp://127.0.0.1:12345")
-    monkeypatch.setattr(pull_threads, "zmq_ctx", MagicMock(side_effect=RuntimeError("zmq setup failed")))
-
-    thread = pull_connector.KVCacheSendingThread.__new__(pull_connector.KVCacheSendingThread)
-    thread.tp_rank = 0
-    thread.pp_rank = 0
-    thread.pcp_rank = 0
-    thread.pcp_size = 1
-    thread.side_channel_port = 30000
-    thread.side_channel_host = "127.0.0.1"
-    thread.tp_size = 1
-    thread.ready_event = threading.Event()
-    thread.fatal_error = None
-
-    thread.run()
-
-    assert isinstance(thread.fatal_error, RuntimeError)
-    assert str(thread.fatal_error) == "zmq setup failed"
+@pytest.fixture
+def registry(monkeypatch):
+    """Share one real GlobalTE across claim and rollback, isolated per test."""
+    registry = GlobalTE()
+    registry.transfer_engine = Mock(register_memory=Mock(return_value=0), unregister_memory=Mock(return_value=0))
+    for owner in (base_worker, pull_worker, layerwise_worker):
+        monkeypatch.setattr(owner, "global_te", registry)
+    return registry
 
 
-def test_layerwise_sending_thread_run_records_fatal_error(monkeypatch):
-    monkeypatch.setattr(layerwise_threads, "get_world_group", lambda: types.SimpleNamespace(local_rank=0))
-    monkeypatch.setattr(
-        layerwise_threads,
-        "torch",
-        types.SimpleNamespace(
-            device=lambda name: name,
-            npu=types.SimpleNamespace(set_device=lambda device: None),
-        ),
-    )
-
-    thread = layerwise_connector.KVCacheSendingLayerThread.__new__(layerwise_connector.KVCacheSendingLayerThread)
-    thread._stop_event = threading.Event()
-    thread.ready_event = threading.Event()
-    thread.send_queue = MagicMock()
-    thread.send_queue.get.side_effect = RuntimeError("queue broke")
-    thread.send_queue.get_nowait.side_effect = queue.Empty
-    thread._handle_request = MagicMock()
-    thread.fatal_error = None
-
-    with pytest.raises(RuntimeError) as excinfo:
-        thread.run()
-
-    assert str(excinfo.value) == "queue broke"
-    assert thread.fatal_error is excinfo.value
-    assert thread.ready_event.is_set()
-    thread._handle_request.assert_not_called()
+def _register(registry, ptrs=(0x1000, 0x2000)):
+    registry.register_buffer(list(ptrs), [16] * len(ptrs))
+    assert registry.registered_buffers == [(ptr, 16) for ptr in ptrs]
+    assert not registry._unregistered_ptrs
+    return list(registry.registered_buffers)
 
 
-def _make_registered_global_te(ptrs=(0x1000, 0x2000)):
-    """Real GlobalTE with a fake native engine, registered by this test only."""
-    engine = MagicMock()
-    engine.register_memory.return_value = 0
-    engine.unregister_memory.return_value = 0
-    fake_te = GlobalTE()
-    fake_te.transfer_engine = engine
-    fake_te.register_buffer(list(ptrs), [16] * len(ptrs))
-    assert fake_te.registered_buffers == [(ptr, 16) for ptr in ptrs]
-    assert not fake_te._unregistered_ptrs
-    return fake_te, engine
+def test_partial_registration_failure_keeps_regions_for_worker_retry(module, registry):
+    worker = _make_worker(module)
+    worker.engine = engine = registry.transfer_engine
+    engine.register_memory.side_effect = lambda ptr, size: -1 if ptr == 0x3000 else 0
+    engine.unregister_memory.side_effect = [-1, 0]
+
+    with pytest.raises(RuntimeError, match="registration failed"):
+        worker._claim_kv_buffer_registration(SimpleNamespace(ptrs=[0x2000, 0x3000], lengths=[16, 16]))
+    assert worker._registered_kv_buffers == [(0x2000, 16)]
+    worker._rollback_registration()
+    worker._rollback_registration()
+    assert worker._registered_kv_buffers == []
+    assert registry.registered_buffers == []
+    assert engine.unregister_memory.call_args_list == [call(0x2000), call(0x2000)]
 
 
-def test_pull_startup_failure_rolls_back_this_registration(monkeypatch):
-    fake_te, engine = _make_registered_global_te()
-    unregister_spy = MagicMock(wraps=fake_te.release_buffers)
-    monkeypatch.setattr(fake_te, "release_buffers", unregister_spy)
-    monkeypatch.setattr(pull_worker, "global_te", fake_te)
-    worker = _make_worker(pull_worker)
-    worker._registered_kv_buffers = [(0x1000, 16), (0x2000, 16)]
-    worker.shutdown = MagicMock(wraps=worker.shutdown)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = False
+def test_startup_failure_rolls_back_this_registration(module, registry, worker):
+    ptrs = (0x1000, 0x2000) if module is pull_worker else (0x5000,)
+    worker._registered_kv_buffers = _register(registry, ptrs)
+    if module is layerwise_worker:
+        worker.engine = Mock(unregister_memory=Mock(return_value=0))
+        worker._registered_engine_buffers = [0x3000, 0x4000]
 
-    with pytest.raises(RuntimeError, match="failed to start"):
+    thread = Mock(fatal_error=None, is_alive=lambda: False)
+    with (
+        patch.object(registry, "release_buffers", wraps=registry.release_buffers) as release,
+        pytest.raises(RuntimeError, match="failed to start"),
+    ):
         worker._wait_until_ready(thread, threading.Event())
 
     worker.shutdown.assert_called_once_with()
     assert worker._registered_kv_buffers == []
-    assert not fake_te.registered_buffers
-    assert unregister_spy.call_count == 1
-    assert engine.unregister_memory.call_args_list == [call(0x1000), call(0x2000)]
+    assert not registry.registered_buffers
+    release.assert_called_once_with([(ptr, 16) for ptr in ptrs])
+    assert registry.transfer_engine.unregister_memory.call_args_list == [call(ptr) for ptr in ptrs]
+    if module is layerwise_worker:
+        assert worker._registered_engine_buffers == []
+        assert worker.engine.unregister_memory.call_args_list == [call(0x4000), call(0x3000)]
 
-    worker._rollback_registered_kv_buffer()  # idempotent: no second unregister
-    assert engine.unregister_memory.call_count == 2
+    worker._rollback_registration()  # Idempotent: no second unregister.
+    assert registry.transfer_engine.unregister_memory.call_count == len(ptrs)
+    if module is layerwise_worker:
+        assert worker.engine.unregister_memory.call_count == 2
 
 
-def test_pull_rollback_skips_registration_owned_elsewhere(monkeypatch):
-    fake_te, engine = _make_registered_global_te()
-    monkeypatch.setattr(pull_worker, "global_te", fake_te)
+def test_pull_rollback_skips_registration_owned_elsewhere(registry):
+    _register(registry)
     worker = _make_worker(pull_worker)
 
     worker._rollback_registered_kv_buffer()
     worker._rollback_registered_kv_buffer()
 
-    engine.unregister_memory.assert_not_called()
-    assert fake_te.registered_buffers == [(0x1000, 16), (0x2000, 16)]
-    assert not fake_te._unregistered_ptrs
+    registry.transfer_engine.unregister_memory.assert_not_called()
+    assert registry.registered_buffers == [(0x1000, 16), (0x2000, 16)]
+    assert not registry._unregistered_ptrs
 
 
-def test_layerwise_startup_failure_rolls_back_this_registration(monkeypatch):
-    fake_te, te_engine = _make_registered_global_te((0x5000,))
-    unregister_spy = MagicMock(wraps=fake_te.release_buffers)
-    monkeypatch.setattr(fake_te, "release_buffers", unregister_spy)
-    monkeypatch.setattr(layerwise_worker, "global_te", fake_te)
-    engine = MagicMock()
-    engine.unregister_memory.return_value = 0
+def test_layerwise_rollback_tolerates_unregister_failures(registry):
     worker = _make_worker(layerwise_worker)
-    worker.engine = engine
-    worker._registered_engine_buffers = [0x3000, 0x4000]
-    worker._registered_kv_buffers = list(fake_te.registered_buffers)
-    worker.shutdown = MagicMock(wraps=worker.shutdown)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = False
-
-    with pytest.raises(RuntimeError, match="failed to start"):
-        worker._wait_until_ready(thread, threading.Event())
-
-    worker.shutdown.assert_called_once_with()
-    assert engine.unregister_memory.call_args_list == [call(0x4000), call(0x3000)]
-    assert te_engine.unregister_memory.call_args_list == [call(0x5000)]
-    assert worker._registered_engine_buffers == []
-    assert worker._registered_kv_buffers == []
-    assert not fake_te.registered_buffers
-    assert unregister_spy.call_count == 1
-
-    worker._rollback_registered_memory()  # idempotent: no second unregister
-    assert engine.unregister_memory.call_count == 2
-    assert te_engine.unregister_memory.call_count == 1
-
-
-def test_layerwise_rollback_tolerates_unregister_failures(monkeypatch):
-    fake_te, te_engine = _make_registered_global_te((0x5000,))
-    monkeypatch.setattr(layerwise_worker, "global_te", fake_te)
-    engine = MagicMock()
+    worker.engine = engine = Mock()
     engine.unregister_memory.side_effect = [RuntimeError("engine unregister failed"), 1]
-    worker = _make_worker(layerwise_worker)
-    worker.engine = engine
     worker._registered_engine_buffers = [0x3000, 0x4000]
-    worker._registered_kv_buffers = list(fake_te.registered_buffers)
+    worker._registered_kv_buffers = _register(registry, (0x5000,))
 
-    worker._rollback_registered_memory()  # best effort: logs, never raises
+    worker._rollback_registered_memory()  # Best effort: logs, never raises.
 
     assert engine.unregister_memory.call_args_list == [call(0x4000), call(0x3000)]
-    assert te_engine.unregister_memory.call_args_list == [call(0x5000)]
+    registry.transfer_engine.unregister_memory.assert_called_once_with(0x5000)
     assert worker._registered_engine_buffers == [0x3000, 0x4000]
     assert worker._registered_kv_buffers == []
-    assert not fake_te.registered_buffers
+    assert not registry.registered_buffers
 
     engine.unregister_memory.side_effect = None
     engine.unregister_memory.return_value = 0
     worker._rollback_registered_memory()
     assert worker._registered_engine_buffers == []
     assert engine.unregister_memory.call_args_list == [call(0x4000), call(0x3000)] * 2
-    te_engine.unregister_memory.assert_called_once_with(0x5000)
+    registry.transfer_engine.unregister_memory.assert_called_once_with(0x5000)
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker], ids=["pull-recv", "layerwise-send"])
 def test_rollback_runs_after_threads_stop(monkeypatch, module):
-    worker = _make_worker(module)
+    teardown = Mock()
+    thread = Mock(fatal_error=None, is_alive=lambda: False, stop=teardown.stop, join=teardown.join)
+    worker = _make_worker(module, recv=thread) if module is pull_worker else _make_worker(module, send=thread)
     worker._registered_kv_buffers = [(0x1000, 16), (0x2000, 16)]
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = False
-    if module is pull_worker:
-        worker.kv_recv_thread = thread
-    else:
-        worker.kv_send_layer_thread = thread
-
-    teardown = MagicMock()
-    thread.stop = teardown.stop
-    thread.join = teardown.join
     teardown.release_buffers.return_value = []
     monkeypatch.setattr(module, "global_te", teardown)
 
@@ -337,8 +252,8 @@ class _TransferThread(threading.Thread):
         super().__init__()
         self.stopped = threading.Event()
         self.release = threading.Event()
-        self.executor = MagicMock()
-        self.remote_socket_pool = MagicMock()
+        self.executor = Mock()
+        self.remote_socket_pool = Mock()
 
     def run(self):
         self.release.wait(timeout=5)
@@ -347,20 +262,14 @@ class _TransferThread(threading.Thread):
         self.stopped.set()
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker])
-def test_unstarted_thread_allows_registration_rollback(monkeypatch, module):
-    registry, engine = _make_registered_global_te()
-    monkeypatch.setattr(module, "global_te", registry)
+def test_unstarted_thread_allows_registration_rollback(module, registry):
     thread = _TransferThread()
-    worker = _make_worker(module)
-    if module is pull_worker:
-        worker.kv_recv_thread = thread
-    else:
-        worker.kv_recv_layer_thread = thread
+    worker = _make_worker(module, recv=thread)
+    worker._registered_kv_buffers = _register(registry)
+    if module is layerwise_worker:
         del worker.kv_send_layer_thread  # Startup failed before creating the send thread.
         worker._registered_engine_buffers = [0x3000]
-        worker.engine = engine
-    worker._registered_kv_buffers = list(registry.registered_buffers)
+        worker.engine = registry.transfer_engine
 
     # A failed Thread.start leaves ident unset and join() raises. Creating
     # a separate thread for executor cleanup would also fail in this case.
@@ -380,13 +289,10 @@ def test_unstarted_thread_allows_registration_rollback(monkeypatch, module):
     assert thread.ident is None
 
 
-def test_concurrent_shutdown_blocks_startup_rollback_until_join(monkeypatch):
-    registry, engine = _make_registered_global_te()
-    monkeypatch.setattr(pull_worker, "global_te", registry)
-    worker = _make_worker(pull_worker)
-    worker._registered_kv_buffers = list(registry.registered_buffers)
+def test_concurrent_shutdown_blocks_startup_rollback_until_join(registry):
     transfer = _TransferThread()
-    worker.kv_send_thread = transfer
+    worker = _make_worker(pull_worker, send=transfer)
+    worker._registered_kv_buffers = _register(registry)
     worker._start_transfer_thread(transfer)
     shutdown = threading.Thread(target=worker.shutdown)
     attempted, returned = threading.Event(), threading.Event()
@@ -404,7 +310,7 @@ def test_concurrent_shutdown_blocks_startup_rollback_until_join(monkeypatch):
         cleanup.start()
         assert attempted.wait(2)
         assert not returned.wait(0.05)
-        engine.unregister_memory.assert_not_called()
+        registry.transfer_engine.unregister_memory.assert_not_called()
     finally:
         transfer.release.set()
         shutdown.join(timeout=2)
@@ -415,13 +321,12 @@ def test_concurrent_shutdown_blocks_startup_rollback_until_join(monkeypatch):
     assert not registry.registered_buffers
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker], ids=["pull", "layerwise"])
 @pytest.mark.parametrize("owned", [True, False], ids=["own-registration", "foreign-registration"])
 def test_claim_kv_buffer_registration(monkeypatch, module, owned):
     worker = _make_worker(module)
-    regions = types.SimpleNamespace(ptrs=[0x1000, 0x2000], lengths=[16, 32])
+    regions = SimpleNamespace(ptrs=[0x1000, 0x2000], lengths=[16, 32])
     claimed = [(0x1000, 16), (0x2000, 32)] if owned else []
-    registry = MagicMock()
+    registry = Mock()
     registry.register_buffer.side_effect = [owned, False]
     monkeypatch.setattr(base_worker, "global_te", registry)
 
@@ -436,10 +341,10 @@ def test_claim_kv_buffer_registration(monkeypatch, module, owned):
 
 
 def test_layerwise_create_kv_buffer_failure_records_only_successful_registrations(monkeypatch):
-    engine = MagicMock()
+    engine = Mock()
     engine.register_memory.side_effect = [0, 1]
     engine.unregister_memory.return_value = 0
-    fake_global_te = MagicMock()
+    fake_global_te = Mock()
     fake_global_te.release_buffers.return_value = []
     monkeypatch.setattr(layerwise_worker, "global_te", fake_global_te)
     worker = _make_worker(layerwise_worker)
@@ -449,8 +354,8 @@ def test_layerwise_create_kv_buffer_failure_records_only_successful_registration
     worker.enable_c8_quant = False
     worker._registered_kv_buffers = [(0x1000, 16), (0x2000, 16)]
     # Native registration requires 2 MiB aligned addresses.
-    worker.k_buffer = MagicMock(data_ptr=lambda: 0x200000, numel=lambda: 8, element_size=lambda: 2)
-    worker.v_buffer = MagicMock(data_ptr=lambda: 0x400000, numel=lambda: 8, element_size=lambda: 2)
+    worker.k_buffer = Mock(data_ptr=lambda: 0x200000, numel=lambda: 8, element_size=lambda: 2)
+    worker.v_buffer = Mock(data_ptr=lambda: 0x400000, numel=lambda: 8, element_size=lambda: 2)
 
     with pytest.raises(RuntimeError, match="memory registration failed"):
         worker.create_kv_buffer((object(), object()))
@@ -468,28 +373,24 @@ def test_layerwise_create_kv_buffer_failure_records_only_successful_registration
 
 def test_layerwise_post_registration_failure_rolls_back_and_shuts_down(monkeypatch):
     """The layerwise startup guard covers create_kv_buffer and the steps after it."""
-    teardown = MagicMock()
+    teardown = Mock()
     teardown.close_resources.return_value = True
-    fake_global_te = MagicMock()
-    fake_global_te.release_buffers = teardown.release_buffers
-    fake_global_te.release_buffers.return_value = []
-    fake_global_te.register_buffer.return_value = True
-    monkeypatch.setattr(layerwise_worker, "global_te", fake_global_te)
-    # The shared startup claim lives in base/worker.py and reads that module's
-    # global_te; the rollback still uses the layerwise worker module.
-    monkeypatch.setattr(base_worker, "global_te", fake_global_te)
+    teardown.release_buffers.return_value = []
+    teardown.register_buffer.return_value = True
+    monkeypatch.setattr(layerwise_worker, "global_te", teardown)
+    monkeypatch.setattr(base_worker, "global_te", teardown)
     monkeypatch.setattr(
         layerwise_worker,
         "collect_storage_merged_register_regions",
-        lambda kv_caches: types.SimpleNamespace(ptrs=[0x200000], lengths=[16]),
+        lambda kv_caches: SimpleNamespace(ptrs=[0x200000], lengths=[16]),
     )
     monkeypatch.setattr(layerwise_worker, "validate_register_region_count", lambda regions: None)
 
     worker = _make_worker(layerwise_worker)
-    worker.shutdown = MagicMock(wraps=worker.shutdown)
+    worker.shutdown = Mock(wraps=worker.shutdown)
     worker._close_shutdown_resources = teardown.close_resources
-    worker.kv_cache_config = types.SimpleNamespace(
-        kv_cache_groups=[types.SimpleNamespace(layer_names=["layer0"], kv_cache_spec=object())],
+    worker.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer0"], kv_cache_spec=object())],
         kv_cache_tensors=[],
         num_blocks=1,
     )
@@ -501,113 +402,29 @@ def test_layerwise_post_registration_failure_rolls_back_and_shuts_down(monkeypat
     worker.kernel_block_size_scale = [1]
     worker.layer_metadata = {}
     worker.sparse_sfa_c8_layers = set()
-    worker.create_kv_buffer = MagicMock(side_effect=RuntimeError("engine register failed"))
+    worker.create_kv_buffer = Mock(side_effect=RuntimeError("engine register failed"))
 
     with pytest.raises(RuntimeError, match="engine register failed"):
         worker.register_kv_caches({"layer0": torch.empty((1, 8), dtype=torch.float16, device="cpu")})
 
-    fake_global_te.register_buffer.assert_called_once_with([0x200000], [16])
     worker.shutdown.assert_called_once_with()
     assert worker._registered_kv_buffers == []
     # The startup guard stops the threads before it unregisters native memory.
-    assert teardown.mock_calls == [call.close_resources(), call.release_buffers([(0x200000, 16)])]
+    assert teardown.mock_calls == [
+        call.register_buffer([0x200000], [16]),
+        call.close_resources(),
+        call.release_buffers([(0x200000, 16)]),
+    ]
 
 
-def _make_recv_layer_thread():
-    with patch.object(layerwise_threads, "get_ip", return_value="127.0.0.1"):
-        return layerwise_connector.KVCacheRecvingLayerThread(
-            tp_rank=0,
-            side_channel_port=30000,
-            tp_size=1,
-            pd_head_ratio=1,
-            local_engine_id="decoder",
-            metadata=layerwise_connector.MooncakeAgentMetadata(te_rpc_port=0, layer_metadata={}),
-            ready_event=threading.Event(),
-        )
-
-
-def test_layerwise_recv_thread_setup_failure_records_fatal_error(monkeypatch):
-    monkeypatch.setattr(layerwise_threads, "zmq_ctx", MagicMock(side_effect=RuntimeError("zmq setup failed")))
-    thread = _make_recv_layer_thread()
-
-    thread.run()
-
-    assert isinstance(thread.fatal_error, RuntimeError)
-    assert str(thread.fatal_error) == "zmq setup failed"
-    assert not thread.ready_event.is_set()
-
-    worker = _make_worker(layerwise_worker)
-    worker.kv_recv_layer_thread = thread
-    assert worker.get_thread_fatal_error() is thread.fatal_error
-
-
-@pytest.fixture
-def recv_socket(monkeypatch):
-    sock = MagicMock()
-    monkeypatch.setattr(layerwise_threads, "zmq_ctx", lambda *args: contextlib.nullcontext(sock))
-    return sock
-
-
-def test_layerwise_recv_thread_transport_failure_is_fatal(recv_socket):
-    recv_socket.poll.side_effect = RuntimeError("poll broke")
-    thread = _make_recv_layer_thread()
-
-    thread.run()
-
-    assert isinstance(thread.fatal_error, RuntimeError)
-    assert str(thread.fatal_error) == "poll broke"
-    assert thread.ready_event.is_set()
-
-
-def test_layerwise_recv_thread_send_failure_is_fatal(recv_socket):
-    encoded_done = layerwise_connector.msgspec.msgpack.Encoder().encode(
-        (layerwise_connector.DONE_SENDING_MSG, "req-send", 1, "path1")
-    )
-    recv_socket.poll.side_effect = [1, RuntimeError("did not attempt to ACK the first notification")]
-    recv_socket.recv_multipart.return_value = [b"identity", b"", encoded_done]
-    recv_socket.send_multipart.side_effect = RuntimeError("send broke")
-    thread = _make_recv_layer_thread()
-
-    thread.run()
-
-    assert isinstance(thread.fatal_error, RuntimeError)
-    assert str(thread.fatal_error) == "send broke"
-    assert thread.done_requests == {"req-send"}
-    recv_socket.send_multipart.assert_called_once_with((b"identity", b"", b"ACK"))
-
-
-def test_layerwise_recv_thread_decode_error_is_not_fatal(recv_socket):
-    thread = _make_recv_layer_thread()
-
-    def poll(timeout):
-        if recv_socket.poll.call_count == 1:
-            return 1
-        thread.stop()
-        return 0
-
-    recv_socket.poll.side_effect = poll
-    recv_socket.recv_multipart.return_value = [b"identity", b"", b"\xc1"]
-
-    thread.run()
-
-    assert thread._stop_event.is_set()
-    assert recv_socket.poll.call_count == 2
-    recv_socket.recv_multipart.assert_called_once_with()
-    recv_socket.send_multipart.assert_not_called()
-    assert thread.fatal_error is None
-
-
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker], ids=["pull", "layerwise"])
 def test_live_transfer_thread_prevents_native_registration_rollback(monkeypatch, module):
-    worker = _make_worker(module)
-    worker.engine = MagicMock()
+    thread = Mock(fatal_error=None, is_alive=lambda: True)
+    worker = _make_worker(module, recv=thread)
+    worker.engine = Mock()
     worker._registered_kv_buffers = [(0x1000, 16)]
     worker._registered_engine_buffers = [0x2000]
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = True
-    worker._transfer_threads = lambda: (thread, None)
-    worker._close_shutdown_resources = MagicMock()
-    fake_global_te = MagicMock()
+    worker._close_shutdown_resources = Mock()
+    fake_global_te = Mock()
     monkeypatch.setattr(module, "global_te", fake_global_te)
 
     worker.shutdown()
@@ -622,37 +439,32 @@ def test_live_transfer_thread_prevents_native_registration_rollback(monkeypatch,
     assert worker._registered_engine_buffers == [0x2000]
 
 
-def _make_shutdown_connector(module, thread, registry, engine):
-    worker = _make_worker(module)
+def _make_shutdown_connector(module, thread, registry, ptrs=(0x1000,)):
+    worker = _make_worker(module, recv=thread)
     if module is pull_worker:
         connector = object.__new__(pull_connector.MooncakeConnector)
-        worker.kv_recv_thread = thread
         close = thread.remote_socket_pool.close
     else:
         connector = object.__new__(layerwise_connector.MooncakeLayerwiseConnector)
-        worker.kv_recv_layer_thread = thread
-        worker.engine = engine
+        worker.engine = registry.transfer_engine
         worker._registered_engine_buffers = [0x2000]
-        socket = MagicMock()
-        worker.remote_socket_contexts = {socket: MagicMock()}
+        socket = Mock()
+        worker.remote_socket_contexts = {socket: Mock()}
         close = socket.close
-    worker._registered_kv_buffers = list(registry.registered_buffers)
+    worker._registered_kv_buffers = _register(registry, ptrs)
     connector.connector_worker = worker
     connector.connector_scheduler = None
     return connector, worker, close
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker])
 @pytest.mark.parametrize("join_fails", [False, True], ids=["timeout", "join-error"])
 @pytest.mark.parametrize("startup_failure", [False, True], ids=["connector", "worker-rollback"])
-def test_shutdown_retries_incomplete_join(monkeypatch, module, join_fails, startup_failure):
-    registry, engine = _make_registered_global_te((0x1000,))
-    monkeypatch.setattr(module, "global_te", registry)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = True
+def test_shutdown_retries_incomplete_join(monkeypatch, module, registry, join_fails, startup_failure):
+    engine = registry.transfer_engine
+    thread = Mock(fatal_error=None, is_alive=Mock(return_value=True))
     if join_fails:
         thread.join.side_effect = RuntimeError("join failed")
-    connector, worker, close = _make_shutdown_connector(module, thread, registry, engine)
+    connector, worker, close = _make_shutdown_connector(module, thread, registry)
     if startup_failure:
         _expire_startup_timeout(monkeypatch)
         with pytest.raises(RuntimeError, match="Timeout waiting"):
@@ -665,7 +477,7 @@ def test_shutdown_retries_incomplete_join(monkeypatch, module, join_fails, start
     thread.executor.shutdown.assert_not_called()
     engine.unregister_memory.assert_not_called()
     with pytest.raises(RuntimeError, match="after shutdown"):
-        worker._start_transfer_thread(MagicMock())
+        worker._start_transfer_thread(Mock())
 
     thread.join.side_effect = None
     thread.is_alive.return_value = False
@@ -685,13 +497,10 @@ def test_shutdown_retries_incomplete_join(monkeypatch, module, join_fails, start
             engine.unregister_memory.assert_not_called()
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker])
-def test_registration_cannot_replace_thread_after_incomplete_shutdown(monkeypatch, module):
-    registry, engine = _make_registered_global_te((0x1000,))
-    monkeypatch.setattr(module, "global_te", registry)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = True
-    connector, worker, close = _make_shutdown_connector(module, thread, registry, engine)
+def test_registration_cannot_replace_thread_after_incomplete_shutdown(module, registry):
+    engine = registry.transfer_engine
+    thread = Mock(fatal_error=None, is_alive=lambda: True)
+    connector, worker, close = _make_shutdown_connector(module, thread, registry)
     connector.shutdown()
     with pytest.raises(RuntimeError, match="after shutdown"):
         connector.register_kv_caches({})
@@ -700,13 +509,10 @@ def test_registration_cannot_replace_thread_after_incomplete_shutdown(monkeypatc
     close.assert_not_called()
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker])
-def test_shutdown_retries_only_failed_startup_registrations(monkeypatch, module):
-    registry, engine = _make_registered_global_te((0x1000, 0x3000))
-    monkeypatch.setattr(module, "global_te", registry)
-    thread = MagicMock(fatal_error=None)
-    thread.is_alive.return_value = False
-    connector, worker, close = _make_shutdown_connector(module, thread, registry, engine)
+def test_shutdown_retries_only_failed_startup_registrations(module, registry):
+    engine = registry.transfer_engine
+    thread = Mock(fatal_error=None, is_alive=lambda: False)
+    connector, worker, close = _make_shutdown_connector(module, thread, registry, (0x1000, 0x3000))
     # Fail the extra layerwise buffer and the first KV buffer exactly once.
     extra = [call(0x2000)] if module is layerwise_worker else []
     engine.unregister_memory.side_effect = [-1] * len(extra) + [-1, 0] + [0] * (1 + len(extra))
@@ -721,13 +527,8 @@ def test_shutdown_retries_only_failed_startup_registrations(monkeypatch, module)
     assert connector._shutdown_complete
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker])
-def test_shutdown_during_native_registration_keeps_cache_until_rollback(monkeypatch, module):
-    registry, engine = GlobalTE(), MagicMock()
-    registry.transfer_engine = engine
-    engine.unregister_memory.return_value = 0
-    monkeypatch.setattr(base_worker, "global_te", registry)
-    monkeypatch.setattr(module, "global_te", registry)
+def test_shutdown_during_native_registration_keeps_cache_until_rollback(module, registry):
+    engine = registry.transfer_engine
     worker = _make_worker(module)
     entered, resume = threading.Event(), threading.Event()
     caches = {"layer0": torch.empty(4, device="cpu")}
@@ -741,7 +542,7 @@ def test_shutdown_during_native_registration_keeps_cache_until_rollback(monkeypa
         return 0
 
     def register(views):
-        worker._claim_kv_buffer_registration(types.SimpleNamespace(ptrs=[ptr], lengths=[16]))
+        worker._claim_kv_buffer_registration(SimpleNamespace(ptrs=[ptr], lengths=[16]))
         assert views["layer0"] is cache_ref()
 
     engine.register_memory.side_effect = block_registration
@@ -765,13 +566,11 @@ def test_shutdown_during_native_registration_keeps_cache_until_rollback(monkeypa
     assert not worker.kv_caches
 
 
-@pytest.mark.parametrize("module", [pull_worker, layerwise_worker], ids=["pull", "layerwise"])
-def test_connector_finishes_cleanup_after_single_shutdown(monkeypatch, module):
-    registry, engine = _make_registered_global_te((0x1000,))
-    monkeypatch.setattr(module, "global_te", registry)
+def test_connector_finishes_cleanup_after_single_shutdown(monkeypatch, module, registry):
+    engine = registry.transfer_engine
     monkeypatch.setattr(base_worker, "SHUTDOWN_JOIN_TIMEOUT_SECONDS", 0.01)
     thread = _TransferThread()
-    connector, worker, close = _make_shutdown_connector(module, thread, registry, engine)
+    connector, worker, close = _make_shutdown_connector(module, thread, registry)
     closed = threading.Event()
     close.side_effect = lambda **kwargs: closed.set()
     runner_caches = {"layer0": torch.empty(4, device="cpu")}
@@ -806,3 +605,95 @@ def test_connector_finishes_cleanup_after_single_shutdown(monkeypatch, module):
     if module is pull_worker:
         thread.executor.shutdown.assert_called_once_with(wait=True)
     engine.unregister_memory.assert_not_called()
+
+
+def test_worker_shutdown_stops_threads_and_resources(module):
+    resources = Mock()
+    for thread in (resources.recv, resources.send):
+        thread.fatal_error = None
+        thread.is_alive = lambda: False
+    worker = _make_worker(module, resources.recv, resources.send)
+    worker.shutdown()
+    worker.shutdown()
+
+    # Stop both threads before joining either or releasing the executor and pool.
+    expected = [
+        call.recv.stop(),
+        call.send.stop(),
+        call.recv.join(timeout=base_worker.SHUTDOWN_JOIN_TIMEOUT_SECONDS),
+        call.send.join(timeout=base_worker.SHUTDOWN_JOIN_TIMEOUT_SECONDS),
+    ]
+    if module is pull_worker:
+        expected.extend([call.recv.executor.shutdown(wait=True), call.recv.remote_socket_pool.close()])
+    assert resources.mock_calls == expected
+
+
+def test_worker_shutdown_without_threads_is_safe(module):
+    worker = _make_worker(module)
+    worker.shutdown()
+    worker.shutdown()
+    assert worker.shutdown_complete
+
+
+def test_worker_shutdown_tolerates_failures(module):
+    recv = Mock(fatal_error=None, is_alive=lambda: False)
+    send = Mock(fatal_error=None, is_alive=lambda: False)
+    recv.join.side_effect = RuntimeError("join failed")
+    send.stop.side_effect = RuntimeError("stop failed")
+    if module is pull_worker:
+        send.fatal_error = RuntimeError("send failed")
+    worker = _make_worker(module, recv, send)
+
+    worker.shutdown()
+
+    assert worker.get_thread_fatal_error() is send.fatal_error
+    send.stop.assert_called_once_with()
+    recv.join.assert_called_once_with(timeout=base_worker.SHUTDOWN_JOIN_TIMEOUT_SECONDS)
+    send.join.assert_called_once_with(timeout=base_worker.SHUTDOWN_JOIN_TIMEOUT_SECONDS)
+    assert worker._shutdown_started and not worker.shutdown_complete
+    assert not worker._can_rollback_registration()
+    if module is pull_worker:
+        recv.executor.shutdown.assert_not_called()
+        recv.remote_socket_pool.close.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "connector_cls, role, delegates",
+    [
+        (pull_connector.MooncakeConnector, "worker", True),
+        (pull_connector.MooncakeConnector, "scheduler", False),
+        (layerwise_connector.MooncakeLayerwiseConnector, "worker", True),
+        (layerwise_connector.MooncakeLayerwiseConnector, "scheduler", True),
+        (layerwise_connector.MooncakeLayerwiseConnector, "neither", False),
+    ],
+)
+def test_connector_shutdown_delegates_by_role(connector_cls, role, delegates):
+    connector = object.__new__(connector_cls)
+    resource = Mock(shutdown_complete=True)
+    connector.connector_scheduler = resource if role == "scheduler" else None
+    connector.connector_worker = resource if role == "worker" else None
+
+    connector.shutdown()
+    connector.shutdown()
+
+    assert connector._shutdown_complete
+    if delegates:
+        resource.shutdown.assert_called_once_with()
+    else:
+        resource.shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "thread_cls",
+    [
+        pull_connector.KVCacheSendingThread,
+        layerwise_connector.KVCacheSendingLayerThread,
+        layerwise_connector.KVCacheRecvingLayerThread,
+    ],
+)
+def test_transfer_thread_stop_is_idempotent(thread_cls):
+    thread = object.__new__(thread_cls)
+    thread._stop_event = threading.Event()
+    for _ in range(2):
+        thread.stop()
+        assert thread._stop_event.is_set()

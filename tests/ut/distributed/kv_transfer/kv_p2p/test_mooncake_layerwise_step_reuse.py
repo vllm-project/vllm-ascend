@@ -99,13 +99,6 @@ def worker(monkeypatch):
     return worker
 
 
-def _assert_live_storage(controller, worker):
-    assert controller.layer_storage_slots is worker.layer_storage_slots
-    assert controller.storage_send_done_events is worker.storage_send_done_events
-    assert controller._pending_reuse_layers is worker._pending_reuse_layers
-    assert controller._storage_send_errors is worker._storage_send_errors
-
-
 def _save_written_layer(worker, metadata, layer_idx, layer_name):
     worker.on_kv_cache_written(layer_name)
     event = worker._cache_write_events[layer_idx]
@@ -151,14 +144,15 @@ def test_next_forward_refreshes_replaced_worker_dependencies(worker):
     previous_controller = worker._layerwise_step_controller
     previous_queue = worker.kv_send_layer_thread.send_queue
     _install_layer_storage(worker, "replacement.layer0", address=2000, slot=1)
+    worker.storage_send_done_events[1].set()
     metadata = _metadata()
     worker.prepare_layerwise_step(metadata)
     controller = worker._layerwise_step_controller
     assert controller is not previous_controller
     assert controller.layer_metadata is worker.layer_metadata
-    _assert_live_storage(controller, worker)
     task = _save_written_layer(worker, metadata, 0, "replacement.layer0")
     assert previous_queue.empty()
+    assert not worker.storage_send_done_events[1].is_set()
     assert task.layer_name == "replacement.layer0"
     assert worker._pending_reuse_layers == {0}
 
@@ -220,15 +214,14 @@ def test_controller_keeps_live_reuse_and_event_references(worker):
     metadata = _metadata()
     worker.prepare_layerwise_step(metadata)
     controller = worker._layerwise_step_controller
-    _assert_live_storage(controller, worker)
     assert worker._cache_write_events is controller._cache_write_events
     _save_written_layer(worker, metadata, 0, "layer0")
-    assert controller._pending_reuse_layers == {0}
-    assert not controller.storage_send_done_events[0].is_set()
+    assert worker._pending_reuse_layers == {0}
+    assert not worker.storage_send_done_events[0].is_set()
     worker._complete_layer_reuse(0, "transfer failed")
-    assert controller._pending_reuse_layers == set()
-    assert controller._storage_send_errors == {0: "transfer failed"}
-    assert controller.storage_send_done_events[0].is_set()
+    assert worker._pending_reuse_layers == set()
+    assert worker._storage_send_errors == {0: "transfer failed"}
+    assert worker.storage_send_done_events[0].is_set()
 
 
 def test_legacy_direct_hooks_keep_worker_state_and_accept_fresh_metadata(worker):

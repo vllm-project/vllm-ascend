@@ -1,32 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Transport helpers shared by the mooncake v1 KV connectors.
+"""Transport for both V1 connectors.
 
-These helpers originated in ``mooncake_connector``. Both V1 connectors (pull
-and layerwise) share this implementation and a single unit-test patch target.
-
-They are intentionally **not** imported from the V2 ``mooncake/utils.py``:
-
-* V2 ``mooncake/__init__.py`` eagerly imports the whole V2 package
-  (base_scheduler/base_worker/connector/metadata/pull_scheduler/pull_worker/
-  stats), so reusing its utils would drag V2 into the V1 import graph;
-* the two copies have already diverged: ``zmq_ctx`` here accepts ``DEALER``
-  while the V2 version only accepts ``ROUTER``/``REQ``, and V2 ``SizedDict`` is
-  a generic version;
-* keeping the copy local gives the V1 unit tests a stable ``mooncake_v1.common``
-  patch target instead of coupling them to the V2 module.
-
-``RemoteSocketPool.close()`` is wired into the pull connector worker shutdown
-and is terminal: once it runs, ``get()`` raises and ``return_socket()``
-releases a checked-out socket in place instead of pooling it. Sockets that are
-checked out while ``close()`` runs stay owned by their borrower, so their ZMQ
-contexts are kept until they are returned or discarded.
-
-This module must not import any ``vllm_ascend.*`` module.
+Keep this module independent of V2. V1 also accepts DEALER sockets and
+uses its own SizedDict for per-peer metadata.
 """
 
 import contextlib
 import hashlib
-import struct
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
@@ -125,13 +105,8 @@ def split_if_not_byte_contiguous(
 
 
 def string_to_int64_hash(input_str):
-    """
-    Hash the string using SHA-256 and convert it into an int64 integer.
-    """
-    hashed_bytes = hashlib.sha256(input_str.encode("utf-8")).digest()
-    trunked_bytes = hashed_bytes[:8]
-    uint64_value = struct.unpack("<Q", trunked_bytes)[0]
-    return uint64_value
+    """Use the first eight SHA-256 bytes as an unsigned little-endian ID."""
+    return int.from_bytes(hashlib.sha256(input_str.encode("utf-8")).digest()[:8], "little")
 
 
 def ensure_zmq_send(
@@ -175,21 +150,10 @@ def ensure_zmq_recv(
 
 
 class RemoteSocketPool:
-    """Reusable REQ sockets keyed by the remote ``host:port`` path.
+    """Pool REQ sockets by endpoint with bounded send and receive times.
 
-    Extracted from ``KVCacheRecvingThread`` without behaviour changes: sockets
-    are created lazily per path, reused through a FIFO queue and bounded by
-    ``timeout`` seconds (``SNDTIMEO``/``RCVTIMEO``).
-
-    ``close`` releases the sockets pooled by this instance together with the ZMQ
-    context each of them created and puts the pool in its terminal state. The
-    pull connector worker calls it during shutdown. After ``close``, ``get``
-    raises and a checked-out socket returned with ``return_socket`` is closed in
-    place. Sockets still checked out when ``close`` runs are not closed (their
-    borrower owns them); their contexts are kept until they are returned with
-    ``return_socket`` or released with ``discard``. A borrowed socket that is
-    neither returned nor discarded keeps its context alive with the pool, so
-    that responsibility stays with the borrower.
+    Closing is terminal. Borrowers retain their sockets and ZMQ contexts
+    until they return or discard them, even if the pool closes first.
     """
 
     def __init__(self, timeout: float = 1.0):
@@ -236,12 +200,7 @@ class RemoteSocketPool:
         remote_host: str,
         remote_handshake_port: int,
     ) -> None:
-        """Return the remote socket to the pool, or release it after close.
-
-        Best effort: once the pool is closed the checked-out socket is closed and
-        its context destroyed in place instead of being pooled, so a failure here
-        only logs a warning and never raises.
-        """
+        """Release a borrowed socket instead of pooling it after shutdown."""
         remote_path = make_zmq_path("tcp", remote_host, remote_handshake_port)
         with self.lock:
             if not self._closed:
@@ -251,14 +210,7 @@ class RemoteSocketPool:
         self._close_socket(sock, ctx, remote_path)
 
     def close(self) -> None:
-        """Close the pooled sockets and destroy the contexts this pool created.
-
-        Terminal and idempotent: the first call closes the pooled sockets and
-        destroys their contexts, later calls are no-ops. Sockets checked out at
-        that moment are left open and their contexts stay in ``_contexts`` until
-        ``return_socket`` or ``discard`` releases them; ``close`` never touches a
-        borrowed socket.
-        """
+        """Detach idle sockets under the lock and close them outside it."""
         with self.lock:
             if self._closed:
                 return
@@ -273,11 +225,7 @@ class RemoteSocketPool:
             self._close_socket(sock, ctx, remote_path)
 
     def discard(self, sock: Any) -> None:  # type: ignore
-        """Release one checked-out socket that will not be returned to the pool.
-
-        Best effort: the socket is closed and its ZMQ context destroyed in place,
-        logging a warning instead of raising.
-        """
+        """Release a failed socket and the context it owns."""
         with self.lock:
             ctx = self._contexts.pop(sock, None)
         self._close_socket(sock, ctx, "<discarded>")
