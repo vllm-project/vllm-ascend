@@ -2645,7 +2645,13 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         # config flowing to upstream instead of clearing it; model/layer/device
         # validation is already patched in patch_engram_config.py.
         return
+    load_format = vllm_config.load_config.load_format
     if engram_config is None:
+        # The loader stays neutral towards engram: an unconfigured run resolves
+        # exactly like the default loader (upstream auto-infers EngramConfig
+        # from engram_layer_ids; older vLLM builds skip the auto-defaults on
+        # non-CUDA platforms, so supply the native config here and reuse the
+        # upstream resolver and validation). An explicit config is kept.
         if (
             model_config is None
             or model_config.architecture != "DeepseekV41ForCausalLM"
@@ -2676,8 +2682,10 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
         raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
-    if load_format not in ("auto", "safetensors", "rfork", "dummy"):
-        raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
+    if load_format not in ("auto", "safetensors", "rfork", "bigtensorloader", "dummy"):
+        raise ValueError(
+            "Ascend Engram requires indexed safetensors (auto/safetensors/rfork), bigtensorloader, or dummy weights."
+        )
 
 
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:
