@@ -73,11 +73,8 @@ class TestGraphFusionPassManagerConfig(TestBase):
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_mega_moe_owns_the_ai_cpu_resources(self, mock_platform):
-        # CANN MegaMoe keeps the AI CPU (KFC) resources for its own
-        # reduce-scatter; a second MC2 operator in the same graph fails
-        # HcclAllocComResourceByTiling (507018). MegaMoe is requested with
-        # enable_fused_mc2=2/3, which is rolled back to 1 internally, so the
-        # runtime marker is is_mega_moe_supported().
+        # MegaMoe (requested as 2/3, rolled back to 1) holds the AI CPU (KFC)
+        # resources, so the GEMM+RS pass must not be registered.
         vllm_config = VllmConfig()
         vllm_config.additional_config = {
             "ascend_compilation_config": {
@@ -107,9 +104,8 @@ class TestGraphFusionPassManagerConfig(TestBase):
 
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_plain_dispatch_ffn_combine_keeps_gemm_comms_fusion(self, mock_platform):
-        # enable_fused_mc2=1 runs plain dispatch-FFN-combine, which does not
-        # take the AI CPU communication resources, so GEMM+ReduceScatter
-        # fusion stays available for prefill.
+        # Plain dispatch-FFN-combine (=1) does not hold the KFC resources, so
+        # GEMM+ReduceScatter fusion stays registered.
         vllm_config = VllmConfig()
         vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
         vllm_config.additional_config = {

@@ -307,13 +307,9 @@ def test_non_parallel_input_is_split_before_fallback(harness):
 @pytest.mark.parametrize(
     ("enable_fused_mc2", "mega_moe_supported", "fused"),
     [
-        # CANN MegaMoe keeps the AI CPU (KFC) resources; a second MC2 operator
-        # in the same process fails HcclAllocComResourceByTiling (507018).
-        # MegaMoe is requested with 2/3 and rolled back to 1 internally, so
-        # the runtime marker is is_mega_moe_supported().
+        # (1, True): MegaMoe (requested as 2/3, rolled back to 1) holds the KFC
+        # resources, so fusion stays off; plain dispatch (=1) and off (=0) fuse.
         (1, True, False),
-        # Plain dispatch-FFN-combine does not hold those resources, so an
-        # otherwise identical prefill batch keeps the fused path.
         (1, False, True),
         (0, False, True),
     ],

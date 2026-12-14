@@ -81,11 +81,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if weight is None or weight.ndim != 2 or weight.dtype != torch.bfloat16:
             return "requires unquantized BF16 projection weights"
         config = get_current_vllm_config()
-        # CANN MegaMoe owns the device AI CPU (KFC) communication resources for
-        # its own reduce-scatter. Allocating a second MC2 operator in the same
-        # process makes HcclAllocComResourceByTiling fail (507018), so MegaMoe
-        # keeps this projection on the plain MM + ReduceScatter fallback. Plain
-        # dispatch-FFN-combine does not hold those resources and keeps fusion.
+        # MegaMoe holds the device AI CPU (KFC) comm resources; a second MC2
+        # operator in this process fails HcclAllocComResourceByTiling (507018).
         if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
             return "the fused MC2 MoE operator owns the AI CPU communication resources"
         # Pure decode nodes (PD-disaggregated kv_consumer) never see a

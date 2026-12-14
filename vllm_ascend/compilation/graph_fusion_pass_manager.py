@@ -72,10 +72,8 @@ class GraphFusionPassManager:
             from .passes.muls_add_pass import MulsAddFusionPass
 
             self.passes.append(MulsAddFusionPass(config))
-        # CANN MegaMoe owns the device AI CPU (KFC) communication resources in
-        # this process; a second MC2 operator in the same graph fails
-        # HcclAllocComResourceByTiling, so keep GEMM+RS fusion off next to it.
-        # Plain dispatch-FFN-combine does not hold those resources.
+        # MegaMoe holds the AI CPU (KFC) comm resources; a second MC2 operator
+        # in the same graph fails (507018). Plain dispatch-FFN-combine does not.
         fuse_gemm_comms = enable_sp(config) and not (get_ascend_config().enable_fused_mc2 and is_mega_moe_supported())
         if fuse_gemm_comms and profile.supports(HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION):
             from .passes.mm_reduce_scatter_fusion_pass import MatmulReduceScatterFusionPass
