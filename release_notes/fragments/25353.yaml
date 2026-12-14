@@ -1,0 +1,10 @@
+pr: 25353
+entries:
+  - category: feature
+    text: >-
+      HiSparse on Ascend can share one Hot KV pool across decode requests and attention layers on each NPU.
+      Set `hisparse_config.global_hot_pool_rows` in `--attention-config` to opt in on a compatible vLLM Core build.
+  - category: feature
+    text: >-
+      With `--kv-cache-metrics`, HiSparse on Ascend reports decode Top-K HBM hit rates per layer and request,
+      and reports per-layer HBM hit and Host DRAM miss counts.
