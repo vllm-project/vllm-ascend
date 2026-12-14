@@ -35,6 +35,12 @@ def _scheduler_config_with_pp_owners(kv_cache_configs):
         # Remove this adapter when Core exposes projected ownership to connectors.
         if any(worker.layerwise_cp_identity != cfg.layerwise_cp_identity for worker in kv_cache_configs):
             raise ValueError("Layerwise workers disagree on cache layout")
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
+
+        # PP0 may have no layers for a state group owned by a later stage.
+        cfg.layerwise_pcp_sharded_group_ids = {
+            group_id for worker in kv_cache_configs for group_id in get_sharded_mamba_group_ids(worker)
+        }
         cfg.worker_group_presence = tuple(
             tuple(bool(group.layer_names) for group in worker.kv_cache_groups) for worker in kv_cache_configs
         )

@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.sched.output import CachedRequestData
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.utils import vllm_version_is
 
@@ -21,7 +22,10 @@ if not vllm_version_is("0.34.0"):
 def _can_trim_local_hit(scheduler: Scheduler, computed_blocks: KVCacheBlocks, boundary: int) -> bool:
     manager = scheduler.kv_cache_manager
     return all(
-        not group.kv_cache_spec.prefix_cacheable or len(blocks) * mgr.block_size >= boundary
+        not group.kv_cache_spec.prefix_cacheable
+        # As in truncate_computed_blocks, the connector can supply the final Mamba state.
+        or isinstance(group.kv_cache_spec, MambaSpec)
+        or len(blocks) * mgr.block_size >= boundary
         for blocks, mgr, group in zip(
             computed_blocks.blocks,
             manager.coordinator.single_type_managers,
