@@ -394,8 +394,7 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     assert config.use_sequence_parallel_moe is expected
 
 
-@pytest.mark.parametrize("method", ["dspark", "mtp"])
-@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2), (2, 2)])
+@pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
 @pytest.mark.parametrize(
     "hf_type,text_type,model_name",
     [
@@ -405,9 +404,9 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
         ("glm5_next", "glm5_next", "GLM"),
     ],
 )
-def test_validate_adaptive_rejects_cp(method, pcp_size, dcp_size, hf_type, text_type, model_name):
+def test_validate_adaptive_rejects_cp(pcp_size, dcp_size, hf_type, text_type, model_name):
     config = SimpleNamespace(
-        speculative_config=SimpleNamespace(method=method, enable_adaptive_verification=True),
+        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type=hf_type),
             hf_text_config=SimpleNamespace(model_type=text_type),

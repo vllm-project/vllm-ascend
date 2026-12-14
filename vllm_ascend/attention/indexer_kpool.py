@@ -392,14 +392,15 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         CANN's causal masking derives the remaining rows from it.
         """
         num_rows = int(common_attn_metadata.num_actual_tokens)
+        if not self._indexer_row_sharding_supported(num_rows, graph_capture):
+            return None
         num_reqs = common_attn_metadata.num_reqs
         # With adaptive verification enabled, only pure prefill batches can use row sharding.
         spec = getattr(self.vllm_config, "speculative_config", None)
-        adaptive_sharding_allowed = not getattr(spec, "enable_adaptive_verification", False) or (
-            common_attn_metadata.is_prefilling is not None
-            and common_attn_metadata.is_prefilling[:num_reqs].count_nonzero().item() == num_reqs
-        )
-        if not self._indexer_row_sharding_supported(num_rows, graph_capture) or not adaptive_sharding_allowed:
+        if getattr(spec, "enable_adaptive_verification", False) and (
+            common_attn_metadata.is_prefilling is None
+            or common_attn_metadata.is_prefilling[:num_reqs].count_nonzero().item() != num_reqs
+        ):
             return None
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].to(
             dtype=torch.int64, device="cpu"
