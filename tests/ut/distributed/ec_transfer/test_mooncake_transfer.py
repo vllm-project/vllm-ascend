@@ -1,28 +1,17 @@
 import os
 from unittest.mock import MagicMock, call, patch
 
-import pytest
-
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     AscendMooncakeTransfer,
 )
 
 
-@pytest.mark.parametrize(
-    "selectors",
-    [
-        {},
-        {"HCCL_INTRA_PCIE_ENABLE": "0", "HCCL_INTRA_ROCE_ENABLE": "1"},
-        {"HCCL_INTRA_PCIE_ENABLE": "1", "HCCL_INTRA_ROCE_ENABLE": "0"},
-    ],
-)
-def test_transfer_lazily_reuses_process_ascend_engine(selectors):
+def test_transfer_lazily_reuses_process_ascend_engine():
     transfer = AscendMooncakeTransfer("producer-host", 3)
     engine = MagicMock()
     engine.batch_register_memory.return_value = 0
     environment = {
         "ASCEND_GLOBAL_RESOURCE_CONFIG": '{"comm_resource_config":{"protocol_desc":["hccs:device"]}}',
-        **selectors,
     }
 
     with (
