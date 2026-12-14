@@ -896,14 +896,16 @@ guide_sections:
 #                   kv_connector_extra_config: {prefill: {pp_size: null}, decode: {pp_size: null}}
 # END D01
 
-# D02  Shared host with an even device split
-# Set shared_node on the preset or point. Prefill gets devices 0–3 and Decode gets 4–7 on the
-# same host. Omit device lists and masks, and reserve distinct HTTP, DP RPC, KV and router
-# ports.
+# D02  Switch between shared and dedicated hosts
+# The default shared point inherits shared_node: true. Prefill uses NPUs 0–3 (TP4)
+# and Decode uses NPUs 4–7 (TP2 × DP2) on one host. Omit device lists and masks.
+# The dedicated point sets shared_node: false. Each role gets its own eight-NPU host.
+# Prefill scales to TP8 unless the point pins tp. Decode keeps TP2 and scales to DP4.
+# Reserve distinct HTTP, DP RPC, KV and router ports.
 # BEGIN D02
 # presets:
 #   pd_shared:
-#     label: Shared host
+#     label: PD host placement
 #     hardware: ascend_910b
 #     strategy: pd_cluster
 #     variants: [default]
@@ -922,6 +924,13 @@ guide_sections:
 #         tp: 2
 #         data_parallel_lb: internal
 #         args: ["--port", "8200", "--data-parallel-rpc-port", "13389"]
+#     points:
+#       shared:
+#         label: Shared host
+#         default: true
+#       dedicated:
+#         label: Dedicated hosts
+#         shared_node: false
 # END D02
 
 # D03  Dedicated device lists and a Prefill CPU cache
@@ -1638,6 +1647,7 @@ guide_sections:
 # /<org>/<repo>.json?hardware=ascend_910c
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_shared&point=dedicated
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1
 # /<org>/<repo>.md?hardware=ascend_950dt&strategy=pd_cluster&preset=pd_mooncake
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_memcache&pool_mode=existing

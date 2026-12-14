@@ -914,14 +914,16 @@ guide_sections:
 #                   kv_connector_extra_config: {prefill: {pp_size: null}, decode: {pp_size: null}}
 # END D01
 
-# D02  单机共置与自动对半分卡
-# 在预设或配置点上写 shared_node。
-# Prefill 自动分到同一主机的 0–3 号卡，Decode 分到 4–7 号卡。
-# 省略设备列表和手工掩码，为 HTTP、DP RPC、KV 和路由分别预留端口。
+# D02  在单机共置与独立节点之间切换
+# 默认配置点 shared 继承预设的 shared_node: true，同一台主机自动对半分卡。
+# Prefill 使用 0–3 号卡（TP4），Decode 使用 4–7 号卡（TP2 × DP2）。省略设备列表和手工掩码。
+# 配置点 dedicated 设置 shared_node: false，两侧各用一台八卡主机。
+# 该配置点未指定 tp，因此 Prefill 扩展至 TP8。Decode 保持 TP2，扩展至 DP4。
+# 为 HTTP、DP RPC、KV 和路由分别预留端口。
 # BEGIN D02
 # presets:
 #   pd_shared:
-#     label: Shared host
+#     label: PD host placement
 #     hardware: ascend_910b
 #     strategy: pd_cluster
 #     variants: [default]
@@ -940,6 +942,13 @@ guide_sections:
 #         tp: 2
 #         data_parallel_lb: internal
 #         args: ["--port", "8200", "--data-parallel-rpc-port", "13389"]
+#     points:
+#       shared:
+#         label: Shared host
+#         default: true
+#       dedicated:
+#         label: Dedicated hosts
+#         shared_node: false
 # END D02
 
 # D03  独立节点选卡与 Prefill 侧 CPU 缓存
@@ -1663,6 +1672,7 @@ guide_sections:
 # /<org>/<repo>.json?hardware=ascend_910c
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_shared&point=dedicated
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1
 # /<org>/<repo>.md?hardware=ascend_950dt&strategy=pd_cluster&preset=pd_mooncake
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_memcache&pool_mode=existing
