@@ -60,7 +60,7 @@ test_cases:
         request_conf: vllm_api_general_chat
         dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
         max_out_len: 131072
-        batch_size: 60
+        batch_size: 32
         baseline: 92
         threshold: 4
         temperature: 1
