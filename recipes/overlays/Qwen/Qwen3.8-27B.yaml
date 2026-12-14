@@ -5,7 +5,7 @@ meta:
     ascend_910c: ascend_w8a8
     ascend_950pr: ascend_w8a8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-13
+  date_updated: 2026-12-14
   hardware:
     ascend_910b: supported
     ascend_910c: supported
@@ -217,6 +217,16 @@ guide_sections:
     TP greater than one. The tutorial does not cover the optional BF16
     and native FP8 checkpoints.
 
-    For disaggregation, use the tutorial's per-instance device lists, engine
-    IDs, HTTP ports and KV ports for [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation-atlas-800i-a3)
-    or [950PR/950DT 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products).
+    ### Single-host disaggregation
+
+    Use the tutorial scripts for these independent MooncakeConnectorV1
+    instances. Each needs its own device group, engine ID and HTTP and KV
+    ports. The builder's shared-host layout splits the devices into two
+    equal groups and cannot place several independent Prefill instances.
+
+    - [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation-atlas-800i-a3)
+      uses TP2 per instance. Assign devices 8–9, 10–11 and 12–13 to Prefill
+      and 14–15 to Decode. Send requests to the proxy on port 8199.
+    - [950PR/950DT 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products)
+      uses TP1 per instance. Assign devices 0 through 3 to four Prefill
+      instances and device 4 to Decode. Use proxy port 8090.
