@@ -143,6 +143,7 @@ def _build_packed_cache_slot_mapping_batch_kernel(
     PAGE_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     SLOTS_ARE_INT32: tl.constexpr,
+    MASK_ALL_PADDED_ROWS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     # Each group owns its slot inputs and persistent output buffers. Request
@@ -170,7 +171,7 @@ def _build_packed_cache_slot_mapping_batch_kernel(
         PAGE_SIZE,
         COMPRESS_RATIO,
         True,  # HAS_POSITIONS
-        True,  # MASK_ALL_PADDED_ROWS
+        MASK_ALL_PADDED_ROWS,
         BLOCK_SIZE,
     )
 
@@ -188,6 +189,7 @@ class PackedCacheSlotMapping:
     skip_update: bool
     coordinates: torch.Tensor
     flat_slots: torch.Tensor
+    mask_all_padded_rows: bool = True
 
     def run(self) -> None:
         build_packed_cache_slot_mapping(
@@ -200,6 +202,7 @@ class PackedCacheSlotMapping:
             self.page_size,
             self.compress_ratio,
             skip_update=self.skip_update,
+            mask_all_padded_rows=self.mask_all_padded_rows,
             coordinates_output=self.coordinates,
             flat_output=self.flat_slots,
         )
@@ -225,6 +228,7 @@ class PackedCacheSlotMapping:
             self.page_size,
             self.compress_ratio,
             self.skip_update,
+            self.mask_all_padded_rows,
             self.slots.stride(0),
             self.positions.stride(0),
             self.query_start_loc.stride(0),
@@ -300,6 +304,7 @@ def flush_packed_cache_slot_mappings(entries: list[PackedSlotGroup]) -> None:
             PAGE_SIZE=first.page_size,
             COMPRESS_RATIO=first.compress_ratio,
             SLOTS_ARE_INT32=first.slots.dtype == torch.int32,
+            MASK_ALL_PADDED_ROWS=first.mask_all_padded_rows,
             BLOCK_SIZE=_SLOT_BLOCK_SIZE,
         )
     entries.clear()

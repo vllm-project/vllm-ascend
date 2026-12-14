@@ -104,3 +104,9 @@ positions are available, odd token parity. Other non-packed planes rely on
 the block table producer to mark padding with -1. Packed callers retain
 the live query bound on every plane. The padding policy and position
 availability specialize the kernel independently of the request count.
+
+For causal full-graph decode, the V2 runner can batch A3 mappings with
+shared position and query buffers. The batch key includes the padding
+policy so a non-packed SWA plane never inherits packed tail masking.
+Capture, missing positions, prefill, and replacement backends use the
+single-group path. Overlapping output views flush in submission order.
