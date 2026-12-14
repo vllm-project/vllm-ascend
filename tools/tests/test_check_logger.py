@@ -4,7 +4,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
 
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="The logger hook requires Bash")
 def test_check_logger_in_checkout_with_spaces(tmp_path):
     root = tmp_path / "checkout with spaces"
     (root / "tools").mkdir(parents=True)
