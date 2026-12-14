@@ -52,6 +52,7 @@ def worker(monkeypatch, calls):
     worker._sleep_mode_backend = calls.backend
     worker._extra_cleanup_pending = False
     worker.sleep_wakeup_manager = calls.sleep_wakeup_manager
+    worker.vllm_config = SimpleNamespace()
     model_runner = MagicMock(spec=NPUModelRunner)
     model_runner.model = Mock(named_buffers=Mock(return_value=[]))
     model_runner.restore_c8_mxfp_v_scale_caches.side_effect = calls.model_runner.restore_c8_mxfp_v_scale_caches
