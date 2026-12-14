@@ -378,11 +378,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and self.backend_name == "memcache"
             and self.pcp_rank > 0
             and self.num_kv_cache_groups == 1
-            and not self.has_shared_kv
-            and not self.use_kvpp
-            and not self._recurrent_layers
-            and not self._enable_early_tail_save
-            and self._dflash_draft_start_layer is None
         )
         self.sync_save_events: list[torch.npu.Event] | None = None
 
@@ -1477,7 +1472,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
 
     def _stagger_shared_read(self, shared: SharedBlockData) -> None:
-        """Spread PCP readers over one leased GVA batch before publishing it to the layers."""
+        """Rotate paired GVA sources and block destinations once per shared load batch."""
         ids, gvas = shared.block_ids_arr, shared.block_gvas_arr
         if gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
             return
@@ -1508,11 +1503,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     continue
                 shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
-                    if (
-                        self._stagger_gva_reads
-                        and self._uses_scheduler_lease
-                        and self.external_slot_release_waiter is None
-                    ):
+                    if self._stagger_gva_reads:
                         self._stagger_shared_read(shared)
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
