@@ -19,7 +19,19 @@ class AscendInkling2DSparkSpeculator(AscendDSparkSpeculator, Inkling2DSparkSpecu
 class DraftCacheImpl(FlashAttentionImpl):
     """The upstream draft owns its attention computation and uses this for metadata."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        num_kv_heads: int,
+        *args,
+        **kwargs,
+    ) -> None:
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.scale = float(scale)
+        self.num_kv_heads = num_kv_heads
         self.supports_quant_query_input = False
 
 
