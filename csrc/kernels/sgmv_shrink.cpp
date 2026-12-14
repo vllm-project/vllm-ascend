@@ -48,7 +48,7 @@ public:
         maxLoRARank_ = maxLoRARank;
         scale_ = scale;
         inputRowStride_ = inputRowStride;
-        singleLoRAWeightLen_ = inputHiddenDim_ * maxLoRARank_;
+        singleLoRAWeightLen_ = static_cast<uint64_t>(inputHiddenDim_) * maxLoRARank_;
         incremental_ = inputHiddenDim_ > TILE_LENGTH;
 
         xGm_.SetGlobalBuffer((__gm__ X_T *)x);
@@ -145,14 +145,14 @@ private:
     __aicore__ inline void CopyInX(const int64_t idx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
-        vllm_ascend::LoraCopyIn(xLocal, xGm_[inputRowStride_ * idx + colIdx * TILE_LENGTH], numElements);
+        vllm_ascend::LoraCopyIn(xLocal, xGm_[inputRowStride_ * idx + static_cast<uint64_t>(colIdx) * TILE_LENGTH], numElements);
         inQueueX_.EnQue(xLocal);
     }
 
     __aicore__ inline void CopyInW(int32_t rowIdx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
-        vllm_ascend::LoraCopyIn(wLocal, wGm_[reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
+        vllm_ascend::LoraCopyIn(wLocal, wGm_[reqLoRAWeightOffset_ + static_cast<uint64_t>(rowIdx) * inputHiddenDim_ + static_cast<uint64_t>(colIdx) * TILE_LENGTH], numElements);
         inQueueW_.EnQue(wLocal);
     }
 
@@ -263,7 +263,7 @@ private:
     uint64_t inputRowStride_;
     uint32_t maxLoRARank_;
     float scale_;
-    uint32_t singleLoRAWeightLen_;
+    uint64_t singleLoRAWeightLen_;
     int64_t reqLoRAIndex_;
     uint64_t reqLoRAWeightOffset_;
     bool incremental_;
