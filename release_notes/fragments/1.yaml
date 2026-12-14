@@ -1,7 +1,0 @@
-# Placeholder PR number: rename this file to <PR number>.yaml and set "pr" before opening the PR.
-pr: 1
-entries:
-  - category: performance
-    text: HiSparse Decode now also captures the paged draft decode graph for MTP drafts with 3 steps, so the draft layers read the KV pages that are resident on the device instead of running the page resolver in the draft steps. MTP drafts with 5 steps already got this graph. No setting is needed.
-    model: glm-5.3-flash
-    hardware: [A3]

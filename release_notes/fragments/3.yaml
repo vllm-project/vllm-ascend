@@ -1,7 +1,0 @@
-# Placeholder PR number: rename this file to <PR number>.yaml and set "pr" before opening the PR.
-pr: 3
-entries:
-  - category: performance
-    text: HiSparse Decode now also captures a decode graph that fetches the key/value rows from host memory inside the graph, so a decode batch whose pages are not all on the device can replay a graph instead of running operator by operator. The batch runs eagerly as before when no such graph covers it. The graphs are captured with cudagraph_mode FULL_DECODE_ONLY and the paged HiSparse decode graphs. On Atlas A3, a 32k-context request whose cache rows come from host memory runs at 17.1 ms per token instead of 58.9 ms.
-    model: glm-5.3-flash
-    hardware: [A3]
