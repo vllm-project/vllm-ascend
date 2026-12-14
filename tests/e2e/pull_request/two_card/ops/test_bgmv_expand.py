@@ -90,7 +90,6 @@ def test_lora_padded_logits(dtype, fp32_logits):
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
     wrapper = object.__new__(PunicaWrapperNPU)
-    wrapper.ascend_device_type = get_ascend_device_type()
     wrapper._sampler_indices = torch.tensor([0, 1, -1], device="npu")
     wrapper.bgmv_shrink = lora_ops.bgmv_shrink
     wrapper.bgmv_expand = lora_ops.bgmv_expand

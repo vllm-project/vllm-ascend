@@ -390,23 +390,6 @@ def test_add_lora_logits_uses_sampler_indices() -> None:
     wrapper.bgmv_expand.assert_called_once()
 
 
-@pytest.mark.parametrize("width", [3, 17])
-def test_add_lora_logits_310p_unaligned_head(width: int) -> None:
-    wrapper = _make_wrapper(device_type=AscendDeviceType._310P)
-    y = torch.full((2, 32), 7.0)
-    x = torch.ones(2, 32, dtype=torch.float16)
-    a = torch.ones(2, 1, 8, 32, dtype=torch.float16)
-    b = torch.ones(2, 1, width, 8, dtype=torch.float16)
-    b[1] *= 2
-    wrapper.add_lora_logits(y, x, a, b, 0.5)
-    expected = torch.full_like(y, 7)
-    expected[0, :width] += 256
-    expected[1, :width] += 128
-    torch.testing.assert_close(y, expected)
-    wrapper.bgmv_shrink.assert_not_called()
-    wrapper.bgmv_expand_slice.assert_not_called()
-
-
 def test_add_lora_logits_rejects_oversized_b() -> None:
     wrapper = _make_wrapper()
     with pytest.raises(ValueError, match="wider than the logits"):

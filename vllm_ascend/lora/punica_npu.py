@@ -624,8 +624,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
 
-        # Keep the classifier fallback and avoid partial FP16 DMA blocks on 310P.
-        if width < r or (self.ascend_device_type == AscendDeviceType._310P and (width % 16 or y.size(1) % 16)):
+        # A sequence-classification head can have fewer labels than the rank.
+        if width < r:
             self._add_lora_logits_matmul(y[:, :width], x, lora_a_stacked, lora_b_stacked, scale, indices)
             return
 
