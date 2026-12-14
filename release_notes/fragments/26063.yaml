@@ -1,0 +1,9 @@
+pr: 26063
+entries:
+  - category: dependency
+    text: >-
+      Previously unpinned, vLLM Ascend wheels and sdists now declare the exact
+      paired vLLM version as a dependency, so pip resolves the matching vLLM
+      version automatically when installing `vllm-ascend`. vLLM is still
+      installed from its source distribution, so pass `--no-binary vllm` and
+      set `VLLM_TARGET_DEVICE=empty` when installing it.

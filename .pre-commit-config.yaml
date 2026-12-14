@@ -143,6 +143,13 @@ repos:
     additional_dependencies: [pyyaml]
     pass_filenames: false
     always_run: true
+  - id: check-dockerfile-cann-version
+    name: Check CANN versions match between buildwheel and main Dockerfiles
+    entry: python3 tools/check_dockerfile_cann_version.py
+    language: python
+    additional_dependencies: [regex]
+    pass_filenames: false
+    always_run: true
   - id: forbid-removed-fused-mc2-env
     name: Forbid the removed VLLM_ASCEND_ENABLE_FUSED_MC2 env var (use additional_config.enable_fused_mc2)
     entry: VLLM_ASCEND_ENABLE_FUSED_MC2
