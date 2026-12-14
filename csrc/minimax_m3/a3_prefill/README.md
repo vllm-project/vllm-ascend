@@ -72,3 +72,23 @@ shared expert.
 The W4 path keeps transposed weights and workspace addresses for the worker's
 lifetime. Use at most 4,096 rows per rank. Restart the worker before changing the
 weights, placement or libraries. Weight reload and sleep/resume are unsupported.
+
+## Pipeline scheduling and send buffers
+
+For dedicated MiniMax M3 prefill with async scheduling, select these
+classes from the installed plugin. They work independently of
+`enable_a3_fused_prefill` and require no extra Python files.
+
+```bash
+--async-scheduling \
+--scheduler-cls vllm_ascend.core.pipeline_prefill_scheduler.PipelinePrefillAsyncScheduler \
+--worker-cls vllm_ascend.worker.minimax_m3_prefill.MiniMaxM3PrefillWorker
+```
+
+The scheduler rounds the longest active or next waiting prompt up to a
+multiple of 4,096 tokens and caps the step at the configured budget.
+On non-final pipeline ranks with sharded MiniMax M3 activations, the
+worker copies outgoing tensors into private storage. It can then run the
+next forward before waiting for the send to finish. Each sending rank
+needs one extra set of activation buffers. Omit both class options for
+decode or to use the default scheduling and send order.

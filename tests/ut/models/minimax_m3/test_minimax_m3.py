@@ -1024,5 +1024,21 @@ class TestAGMMIntegration(unittest.TestCase):
             torch.testing.assert_close(separate.call_args.args[:5], qkv.split([4, 2, 2, 2, 2], dim=-1))
 
 
+def test_pipeline_prefill_budget_is_local_to_one_step():
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+
+    from vllm_ascend.core.pipeline_prefill_scheduler import PipelinePrefillAsyncScheduler
+
+    scheduler = object.__new__(PipelinePrefillAsyncScheduler)
+    scheduler.running = [SimpleNamespace(num_prompt_tokens=131072, num_computed_tokens=131072)]
+    scheduler.waiting = Mock()
+    scheduler.max_num_scheduled_tokens = 16384
+    with patch.object(AsyncScheduler, "schedule", side_effect=lambda _: scheduler.max_num_scheduled_tokens):
+        for length, expected in [(4096, 4096), (4097, 8192), (131072, 16384)]:
+            scheduler.waiting.peek_request.return_value.num_prompt_tokens = length
+            assert scheduler.schedule() == expected
+            assert scheduler.max_num_scheduled_tokens == 16384
+
+
 if __name__ == "__main__":
     unittest.main()
