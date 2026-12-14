@@ -107,6 +107,7 @@ class PreemptOffloadScheduler:
             max_model_len=vllm_config.model_config.max_model_len,
             max_in_flight_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
             use_eagle=False,
+            num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             enable_caching=self.enable_offload_prefix_caching,
             enable_kv_cache_events=self.enable_kv_cache_events,
             dcp_world_size=dcp_world_size,

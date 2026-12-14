@@ -2984,22 +2984,25 @@ def test_bulk_lookup_passes_result_directly_to_load_spec(mock_client_cls, partia
 
 
 @pytest.mark.parametrize("block_key", [False, True])
-def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key):
+@pytest.mark.parametrize(("length", "lookahead"), [(48, 0), (49, 1), (50, 2), (48, 1)])
+def test_layerwise_lookup_returns_result_without_tail_boundaries(block_key, length, lookahead):
     scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
     scheduler.layerwise_offload = False
     scheduler.use_block_key_layerwise = block_key
     scheduler.use_layerwise_transfer = not block_key
-    scheduler.use_eagle = False
+    scheduler.num_hash_lookahead_tokens = lookahead
+    scheduler.use_eagle = bool(lookahead)
     scheduler.cacheable_group_ids = [0]
     scheduler.original_block_size = [16]
     scheduler.cache_transfer_granularity = 16
     scheduler._get_block_key_layerwise_hit_tokens = MagicMock(return_value=32)
     scheduler._get_layerwise_hit_tokens = MagicMock(return_value=32)
-    request = SimpleNamespace(prompt_token_ids=list(range(48)))
+    request = SimpleNamespace(prompt_token_ids=list(range(length)))
 
     assert scheduler._lookup_external_hit_tokens(request, 16) == StoreLookupResult(32)
     selected = scheduler._get_block_key_layerwise_hit_tokens if block_key else scheduler._get_layerwise_hit_tokens
-    selected.assert_called_once_with(request, 48, 16)
+    eligible = length - lookahead
+    selected.assert_called_once_with(request, eligible // 16 * 16 if block_key else eligible, 16)
 
 
 @pytest.mark.parametrize("pool_hit_tokens", [832, 896])
@@ -3029,3 +3032,13 @@ def test_layerwise_partial_tail_preserves_zero_external_load(pool_hit_tokens):
     assert load_spec.vllm_cached_tokens == aligned_local_tokens
     assert load_spec.kvpool_cached_tokens == pool_hit_tokens
     assert load_spec.can_load
+
+
+def test_store_respects_remote_draft_publication_limit():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+
+    scheduler = SimpleNamespace(num_hash_lookahead_tokens=1, hash_block_size=16)
+    request = SimpleNamespace(block_hashes=[b"h16", b"h32"], kv_transfer_params={"_ascend_mtp_cache_limit": 16})
+    assert BaseKVPoolScheduler._store_block_hashes(scheduler, request) == [b"h16"]
+    request.kv_transfer_params.clear()
+    assert BaseKVPoolScheduler._store_block_hashes(scheduler, request) == [b"h16", b"h32"]

@@ -39,7 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
-from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+from vllm_ascend.distributed.kv_transfer.utils.utils import remote_prefix_tokens, truncate_block_hashes_fallback
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -594,12 +594,16 @@ class MooncakeBaseConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            token_ids = request.prompt_token_ids or []
-            actual = self._state_prefill_token_count(len(token_ids))
+            actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
             params["num_computed_tokens"] = num_computed_tokens
-            count = max(actual - num_computed_tokens, 0)
-            if count > 0:
-                return count, True
+            count = remote_prefix_tokens(
+                request,
+                actual,
+                num_computed_tokens,
+                self.kv_cache_config.hash_block_size,
+                self.vllm_config.num_hash_lookahead_tokens,
+            )
+            return count, count > 0
 
         return 0, False
 

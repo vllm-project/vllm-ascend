@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.request import Request
 
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 
@@ -98,6 +99,34 @@ def _manager_spec(spec: KVCacheSpec) -> KVCacheSpec:
     return spec
 
 
+def _verified_prefix(request: Request, scheduled: int, lookahead: int, page_size: int) -> int:
+    params = request.kv_transfer_params
+    if not lookahead or not params:
+        return scheduled
+    if params.get("_ascend_defer_mtp_tail_cache"):
+        # allocate_slots can cache a scheduled page before its proof has run.
+        processed = request.num_computed_tokens - request.num_in_flight_tokens
+        limit = max(0, processed - lookahead)
+    else:
+        limit = params.get("_ascend_mtp_cache_limit", scheduled)
+    if scheduled <= limit:
+        return scheduled
+    # A publication limit is not a computed Mamba checkpoint. Passing a
+    # synthetic partial boundary to cache_blocks would schedule a copy of
+    # a state that has already advanced, possibly even after its page retired.
+    return limit // page_size * page_size
+
+
+class _AscendUnitaryKVCacheCoordinator(vllm_kv_cache_coordinator.UnitaryKVCacheCoordinator):
+    """Guard single-group draft pages that can cross a boundary on decode."""
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        verified = _verified_prefix(
+            request, num_computed_tokens, self.block_pool.num_hash_lookahead_tokens, self.block_size
+        )
+        super().cache_blocks(request, verified)
+
+
 class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
     """
     KV cache coordinator for hybrid models with multiple KV cache types, and
@@ -106,6 +135,15 @@ class AscendHybridKVCacheCoordinator(HybridKVCacheCoordinator):
     two types of KV cache groups, and one of them must be full attention.
     May extend to more general cases in the future.
     """
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        verified = _verified_prefix(
+            request,
+            num_computed_tokens,
+            self.block_pool.num_hash_lookahead_tokens,
+            self.scheduler_block_size or self.lcm_block_size,
+        )
+        super().cache_blocks(request, verified)
 
     def __init__(  # type: ignore[misc]
         self,
@@ -613,6 +651,8 @@ def get_kv_cache_coordinator(  # type: ignore[misc]
 
     return AscendHybridKVCacheCoordinator(**hybrid_kwargs)  # type: ignore[call-arg]
 
+
+vllm_kv_cache_coordinator.UnitaryKVCacheCoordinator = _AscendUnitaryKVCacheCoordinator
 
 vllm.v1.core.kv_cache_coordinator.get_kv_cache_coordinator = get_kv_cache_coordinator  # type: ignore[attr-defined]
 

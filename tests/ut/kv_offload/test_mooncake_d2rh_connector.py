@@ -509,6 +509,22 @@ class TestPrefixFingerprint:
     def _request(block_hashes, token_ids):
         return SimpleNamespace(block_hashes=block_hashes, prompt_token_ids=token_ids)
 
+    def test_lookahead_host_cache_uses_only_proven_producer_hashes(self):
+        scheduler = self._scheduler()
+        scheduler.vllm_config.num_hash_lookahead_tokens = 1
+        scheduler.kv_cache_config = SimpleNamespace(hash_block_size=2)
+        scheduler.need_truncate = True
+        scheduler.pcp_size = scheduler.dcp_size = 1
+        scheduler.group_transfer_info = [SimpleNamespace(is_state_group=False, tokens_per_block=2, blocks_per_window=0)]
+        ids = ([7, 8],)
+        producer = self._request([b"proof-a"], [1, 2, 3, 4])
+        consumer = self._request([b"proof-a", b"unproven"], [1, 2, 3, 4, 5])
+        keys = scheduler._d2rh_get_transfer_block_hashes(producer, ids, ids)
+        assert keys == scheduler._d2rh_get_decode_block_hashes(consumer, ids)
+        assert keys[0][0] is not None and keys[0][1] is None
+        consumer.block_hashes[0] = b"proof-b"
+        assert keys != scheduler._d2rh_get_decode_block_hashes(consumer, ids)
+
     def test_is_deterministic_and_token_sensitive(self):
         scheduler = self._scheduler()
         request = self._request([b"\xaa" * 32], [1, 2, 3])
@@ -543,6 +559,8 @@ class TestGetNumNewMatchedTokens:
     def _scheduler(ready: bool = True):
         scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
         scheduler.host_cache_hash_source = "prefill"
+        scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.all_requests = set()
         scheduler.listeningthread = SimpleNamespace(
             ready_lock=threading.Lock(),
@@ -590,7 +608,6 @@ class TestGetNumNewMatchedTokens:
         scheduler.use_sparse = False
         scheduler.tp_size = 2
         scheduler.kv_cache_groups = []
-        scheduler.vllm_config = SimpleNamespace()
         scheduler._send_start_pull = lambda request_id, params, port: b"ACK"
         request = self._request(
             {
@@ -629,7 +646,6 @@ class TestGetNumNewMatchedTokens:
         scheduler.use_sparse = False
         scheduler.tp_size = 2
         scheduler.kv_cache_groups = []
-        scheduler.vllm_config = SimpleNamespace()
         scheduler._send_start_pull = lambda request_id, params, port: d2rh.STAGING_FULL
         request = self._request(
             {

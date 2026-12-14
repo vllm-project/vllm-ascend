@@ -283,15 +283,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
-        prompt_token_len = len(request.prompt_token_ids)
+        prompt_len = len(request.prompt_token_ids)
+        prompt_token_len = max(0, prompt_len - self.num_hash_lookahead_tokens)
         if self.use_block_key_layerwise:
             if self.layerwise_offload:
                 if getattr(request, "skip_reading_external_kv", False):
                     return None
                 # KDA needs a checkpoint at the restart boundary before the final prompt token.
-                prompt_token_len -= 1
+                prompt_token_len = min(prompt_token_len, max(0, prompt_len - 1))
             elif not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size):
-                prompt_token_len -= 1
+                prompt_token_len = min(prompt_token_len, max(0, prompt_len - 1))
             token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len, 0))
             if token_len < self.cache_transfer_granularity:
                 return None
@@ -317,7 +318,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if token_len <= 0:
                 return 0
         if self.cache_coordinator is not None:
-            if self.use_eagle:
+            if self.use_eagle and not self.num_hash_lookahead_tokens:
                 final_block_start = (request.num_tokens - 1) // self.lcm_block_size * self.lcm_block_size
                 token_len = min(token_len, final_block_start)
                 if token_len <= 0:
