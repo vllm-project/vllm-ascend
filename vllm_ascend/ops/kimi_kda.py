@@ -894,10 +894,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         # the original offset, and the output must keep the original slots.
         if (
             num_accepted_tokens is not None
-            and state_indices.ndim == 2
             and state_indices.shape[0] == 1
-            and num_accepted_tokens.numel() == 1
-            and q.shape[0] == 1
             and 0 < q.shape[1] < state_indices.shape[1]
             and get_ascend_device_type() == AscendDeviceType.A3
         ):
