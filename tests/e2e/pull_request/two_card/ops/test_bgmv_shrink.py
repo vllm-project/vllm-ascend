@@ -12,6 +12,11 @@ enable_custom_op()
 DEFAULT_ATOL = 1e-3
 DEFAULT_RTOL = 1e-3
 
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="These tests cover the A2/A3/A5 native LoRA kernels",
+)
+
 
 def bgmv_shrink_cpu_impl(
     x: torch.Tensor, w: torch.Tensor, indices: torch.Tensor, y: torch.tensor, scaling: float
@@ -22,10 +27,6 @@ def bgmv_shrink_cpu_impl(
     return y
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="BGMV is registered only in A2/A3 builds",
-)
 @torch.inference_mode()
 def test_bgmv_shrink():
     B = 1
@@ -47,3 +48,31 @@ def test_bgmv_shrink():
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.parametrize("segmented", [False, True], ids=["bgmv", "sgmv"])
+@pytest.mark.parametrize("local_rank", [1, 2, 4])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_fully_sharded_shrink(segmented, local_rank, dtype):
+    # Rank 8 before TP8/TP4/TP2 sharding. Each FP32 output row is shorter than a DMA block.
+    x = torch.zeros((4, 128), dtype=dtype)
+    x[:, 0] = torch.tensor([1, 2, 3, 4], dtype=dtype)
+    a = torch.zeros((2, 1, local_rank, 128), dtype=dtype)
+    a[:, 0, :, 0] = torch.arange(1, 2 * local_rank + 1, dtype=dtype).view(2, local_rank)
+    storage = torch.full((6, local_rank), -7.0, dtype=torch.float32, device="npu")
+    y = storage[1:-1]
+    if segmented:
+        ids = torch.tensor([0, -1, 1], device="npu")
+        lengths = torch.tensor([2, 1, 1], device="npu")
+        torch.ops._C_ascend.sgmv_shrink(x.npu(), a.npu(), ids, lengths, y, 0.5)
+    else:
+        ids = torch.tensor([0, 0, -1, 1], device="npu")
+        torch.ops._C_ascend.bgmv_shrink(x.npu(), a.npu(), ids, y, 0.5)
+
+    # Check the two guard rows and the inactive token as well as every local column.
+    expected = torch.full((6, local_rank), -7.0, dtype=torch.float32)
+    expected[1] = a[0, 0, :, 0].float() * 0.5
+    expected[2] = a[0, 0, :, 0].float()
+    expected[4] = a[1, 0, :, 0].float() * 2
+    torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)

@@ -570,7 +570,16 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
                 (shrink ? x.scalar_type() == w.scalar_type() && y.scalar_type() == at::kFloat :
                           y.scalar_type() == w.scalar_type() && x.scalar_type() == at::kFloat), "LoRA dtype mismatch");
     const int64_t r = shrink ? y.size(1) : x.size(1);
-    TORCH_CHECK(r == 8 || r == 16 || r == 32 || r == 64, "LoRA rank unsupported");
+    const bool full_rank = r == 8 || r == 16 || r == 32 || r == 64;
+    // Fully sharded column projections shrink to a TP-local rank before all-gather.
+    // Expand still needs a full rank supported by its reduction kernels.
+#ifdef ASCEND_PLATFORM_310P
+    // Shrink on 310P writes whole 32-byte blocks (eight FP32 elements).
+    const bool shrink_rank = full_rank;
+#else
+    const bool shrink_rank = full_rank || r == 1 || r == 2 || r == 4;
+#endif
+    TORCH_CHECK(shrink ? shrink_rank : full_rank, "LoRA rank unsupported for ", shrink ? "shrink" : "expand", ": ", r);
     TORCH_CHECK(x.size(0) <= INT32_MAX && x.size(1) <= INT32_MAX && y.size(1) <= INT32_MAX &&
                 ids.numel() <= INT32_MAX, "LoRA size too large");
     TORCH_CHECK(shrink ? x.size(1) > r : (offset >= 0 && offset <= y.size(1) && width >= 0 &&
