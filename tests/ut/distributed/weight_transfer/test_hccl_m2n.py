@@ -126,6 +126,34 @@ def test_replicated_source_selects_one_sender_per_target():
         assert receive.local_slice == (slice(0, 4), slice(0, 4))
 
 
+@pytest.mark.parametrize("src_dp", [3, 4, 5])
+def test_replicated_source_balances_destination_shards_and_replicas(src_dp):
+    src = M2NLayout(M2NMesh((src_dp, 2), 0), (-1, 0))
+    dst = M2NLayout(M2NMesh((2, 2), src_dp * 2), (-1, 1))
+    weight = torch.arange(64).reshape(8, 8)
+    totals = [0] * src.mesh.size
+    for index in range(src_dp):
+        plans = [
+            plan_rank_transfers((8, 8), src, dst, rank, param_index=index)
+            for rank in range(src.mesh.size + dst.mesh.size)
+        ]
+        counts = [len(plan) for plan in plans[: src.mesh.size]]
+        assert sum(counts) == 8
+        assert max(counts) - min(counts) <= 1
+        for rank, count in enumerate(counts):
+            totals[rank] += count
+
+        for rank, receives in enumerate(plans[src.mesh.size :], start=src.mesh.size):
+            assert len(receives) == 2
+            received = torch.full((8, 4), -1, dtype=weight.dtype)
+            for receive in receives:
+                (send,) = [piece for piece in plans[receive.peer] if piece.peer == rank]
+                shard = weight.chunk(2, dim=0)[receive.peer % 2]
+                received[receive.local_slice] = shard[send.local_slice]
+            torch.testing.assert_close(received, weight.chunk(2, dim=1)[rank % 2])
+    assert totals == [4] * src.mesh.size
+
+
 def test_replicated_source_distributes_load_across_params():
     src = M2NLayout(M2NMesh((4, 1), 0), None)
     dst = M2NLayout(M2NMesh((1, 1), 4), None)

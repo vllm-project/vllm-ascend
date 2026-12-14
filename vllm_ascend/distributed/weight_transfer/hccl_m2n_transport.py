@@ -58,6 +58,9 @@ def plan_rank_transfers(
     for dst_index, (dst_origin, dst_ranks) in enumerate(dst_regions.items()):
         if not sending and rank not in dst_ranks:
             continue
+        # Give each (destination shard, replica) a distinct ordinal before
+        # rotating the source replicas across parameters.
+        sender_offset = param_index + dst_index * len(dst_ranks)
         for src_origin, src_ranks in src_regions.items():
             start = tuple(max(src, dst) for src, dst in zip(src_origin, dst_origin))
             stop = tuple(
@@ -70,11 +73,11 @@ def plan_rank_transfers(
             local_slice = tuple(slice(lo - base, hi - base) for lo, hi, base in zip(start, stop, local_origin))
             if not sending:
                 replica = dst_ranks.index(rank)
-                src_rank = src_ranks[(param_index + dst_index + replica) % len(src_ranks)]
+                src_rank = src_ranks[(sender_offset + replica) % len(src_ranks)]
                 pieces.append(TransferPiece(src_rank, local_slice))
                 continue
             for replica, dst_rank in enumerate(dst_ranks):
-                if rank == src_ranks[(param_index + dst_index + replica) % len(src_ranks)]:
+                if rank == src_ranks[(sender_offset + replica) % len(src_ranks)]:
                     pieces.append(TransferPiece(dst_rank, local_slice))
     return tuple(sorted(pieces, key=lambda piece: piece.peer))
 
