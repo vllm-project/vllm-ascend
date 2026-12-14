@@ -174,7 +174,8 @@ def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
 
 
 @pytest.mark.parametrize("activation", ["sigmoid", "swish"])
-def test_RMSNormGated_forwards_activation(default_vllm_config, activation):
+@pytest.mark.parametrize("use_out", [False, True])
+def test_RMSNormGated_forwards_activation(default_vllm_config, activation, use_out):
     layer = AscendRMSNormGated(
         hidden_size=8,
         eps=1e-6,
@@ -185,10 +186,11 @@ def test_RMSNormGated_forwards_activation(default_vllm_config, activation):
     z = torch.randn_like(x)
     expected = torch.empty_like(x)
 
+    out = expected if use_out else None
     with patch.object(LayerNormFn, "apply", return_value=expected) as apply:
-        assert layer.forward_oot(x, z) is expected
-
-    assert apply.call_args.args[-1] == activation
+        actual = layer.forward_oot(x, z, out=out) if use_out else layer.forward_oot(x, z)
+    assert actual is expected
+    apply.assert_called_once_with(x, layer.weight, layer.bias, z, 1e-6, None, True, True, activation, out)
 
 
 def test_LayerNormFn_forwards_sigmoid_to_npu_kernel(default_vllm_config):
