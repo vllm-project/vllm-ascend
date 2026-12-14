@@ -15,7 +15,6 @@ from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
@@ -657,8 +656,6 @@ class MooncakeBackend(Backend):
     def _register_buffers_with_host_staging(self, buffers: list[BufferDescriptor]) -> None:
         if not self._use_store_independent_te:
             raise RuntimeError("Mooncake mixed bulk registration requires a Store-owned transfer engine")
-        if envs.ASCEND_USE_ASYNC_TRANSFER:
-            raise ValueError("Mooncake Host staging requires synchronous Ascend Direct transfers")
         if self.config.enable_ssd_offload or self.config.enable_ssd_prefetch:
             raise ValueError("Mooncake Host staging requires a DDR Store without SSD offload or prefetch")
         if self._host_staging is not None:

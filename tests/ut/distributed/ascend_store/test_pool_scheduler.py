@@ -1309,6 +1309,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     def test_finished_partial_tail_keeps_session_affinity(self):
         scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+        scheduler._store_transfers_disabled = False
         scheduler.can_put = True
         scheduler.grouped_block_size = [16, 16]
         scheduler.cacheable_group_ids = []

@@ -548,21 +548,23 @@ def test_invalid_host_geometry_never_reaches_sdk(registered, offset, size, messa
 
 
 @pytest.mark.parametrize(
-    ("async_flag", "ssd_offload", "ssd_prefetch"),
-    [("", False, False), ("0", False, False), (None, True, False), (None, False, True)],
+    ("store_owned", "ssd_offload", "ssd_prefetch", "error", "message"),
+    [
+        (False, False, False, RuntimeError, "Store-owned transfer engine"),
+        (True, True, False, ValueError, "DDR Store"),
+        (True, False, True, ValueError, "DDR Store"),
+    ],
 )
-def test_mixed_registration_rejects_unsupported_store_modes(monkeypatch, async_flag, ssd_offload, ssd_prefetch):
+def test_mixed_registration_rejects_unsupported_store_modes(
+    monkeypatch, store_owned, ssd_offload, ssd_prefetch, error, message
+):
     backend = make_backend(Mock())
-    backend._use_store_independent_te = True
+    backend._use_store_independent_te = store_owned
     backend.config = SimpleNamespace(enable_ssd_offload=ssd_offload, enable_ssd_prefetch=ssd_prefetch)
     initialize = Mock()
     monkeypatch.setattr(backend, "ensure_initialized", initialize)
-    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
-    if async_flag is not None:
-        monkeypatch.setenv("ASCEND_USE_ASYNC_TRANSFER", async_flag)
-    message = "synchronous Ascend Direct" if async_flag is not None else "DDR Store"
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         backend.register_buffer([BufferDescriptor(address=100, size_bytes=32, memory_location=MemoryLocation.HOST)])
     initialize.assert_not_called()
     backend.store.register_buffer.assert_not_called()
@@ -586,7 +588,6 @@ def test_mixed_registration_rejects_incomplete_sdk_before_allocating_staging(mon
     backend = make_backend(sdk)
     backend._use_store_independent_te = True
     backend.config = SimpleNamespace(enable_ssd_offload=False, enable_ssd_prefetch=False)
-    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
 
     allocate_staging = Mock()
     monkeypatch.setattr(mooncake_backend, "MooncakeHostStaging", allocate_staging)
@@ -743,7 +744,6 @@ def test_registration_rollback_keeps_mappings_until_store_closes(
     monkeypatch, device_sizes, unregister_status, close_status
 ):
     monkeypatch.setattr(mooncake_staging, "_HOST_STAGING_BYTES", 16)
-    monkeypatch.delenv("ASCEND_USE_ASYNC_TRANSFER", raising=False)
     sdk = Mock()
     device_buffers = [
         BufferDescriptor(address=address, size_bytes=size)
