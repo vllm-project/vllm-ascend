@@ -16,6 +16,7 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
@@ -533,7 +534,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
         if getattr(self, "use_scheduler_lookup", False):
             # Probe committed keys here and resolve the leased addresses once when building the step.
-            existence_statuses = self.store_scheduler.exists(all_keys)
+            try:
+                existence_statuses = self.store_scheduler.exists(all_keys)
+            except BatchResultShapeError as exc:
+                logger.warning("%s; treating all %d keys as misses", exc, len(all_keys))
+                return [False] * len(keys_by_block)
             if existence_statuses is None or len(existence_statuses) != len(all_keys):
                 logger.warning("MemCache existence probe failed for %d keys; treating them as misses", len(all_keys))
                 return [False] * len(keys_by_block)

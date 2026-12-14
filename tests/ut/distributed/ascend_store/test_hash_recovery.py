@@ -575,7 +575,7 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         send.m_store.exists.assert_not_called()
 
 
-def _paired_worker(pp_size=4, cp_size=16):
+def _paired_layout(pp_size=4, cp_size=16):
     worker = object.__new__(KVPoolWorker)
     worker.backend_name = "memcache"
     worker.kv_role = "kv_producer"
@@ -588,6 +588,11 @@ def _paired_worker(pp_size=4, cp_size=16):
     )
     worker.sharded_mamba_group_ids = set()
     worker.kv_cache_group_families = ["default", "default"]
+    return worker
+
+
+def _paired_worker(pp_size=4, cp_size=16):
+    worker = _paired_layout(pp_size, cp_size)
     worker._paired_cp = worker._uses_paired_cp()
     worker.token_database = metadata.ChunkedTokenDatabase(
         [metadata.KeyMetadata("model", 0, 0, 0, g) for g in range(2)], [16, 16], None, hash_block_size=4
@@ -610,6 +615,7 @@ def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
     worker = _paired_worker(pp_size, cp_size)
     assert worker._paired_cp
     assert worker._group_tp_replication_factor(0) == 1
+    assert worker.group_required_reports == (pp_size * cp_size, (pp_size // 2) * cp_size)
     for group, stages, family in [(0, range(pp_size), "default"), (1, range(1, pp_size, 2), "mamba")]:
         key = worker.token_database._get_key_prefix(group) + "abc"
         keys = worker._expand_lookup_keys_by_rank([key], group)
@@ -619,6 +625,10 @@ def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
             for pp in stages
             for rank in range(cp_size)
         ]
+
+
+def test_paired_cp_requires_matching_ranks_and_excludes_layerwise():
+    worker = _paired_layout()
     worker.pcp_rank = 1
     with pytest.raises(ValueError, match="rank order"):
         worker._uses_paired_cp()
@@ -628,7 +638,7 @@ def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
 
 @pytest.mark.parametrize("tp,pp,pcp,dcp", [(2, 4, 8, 8), (1, 1, 8, 8), (1, 4, 1, 1), (1, 4, 8, 4)])
 def test_bulk_paired_cp_excludes_other_layouts(tp, pp, pcp, dcp):
-    worker = _paired_worker()
+    worker = _paired_layout()
     worker.tp_size, worker.pp_size, worker.pcp_size, worker.dcp_size = tp, pp, pcp, dcp
     assert not worker._uses_paired_cp()
 
@@ -658,8 +668,8 @@ def test_paired_cp_probe_rechecks_all_shards(missing):
 def test_paired_cp_batches_and_rejects_short_mmc_replies():
     worker = _paired_worker()
     keys = [str(i) for i in range(1025)]
-    worker.m_store = SimpleNamespace(exists=Mock(side_effect=lambda batch: [int(i) % 2 for i in batch]))
-    assert worker._lookup_exists(keys) == [i % 2 for i in range(len(keys))]
+    worker.m_store = SimpleNamespace(exists=Mock(side_effect=lambda batch: [int(key == "512") for key in batch]))
+    assert worker._lookup_exists(keys) == [0] * 512 + [1] + [0] * 512
     assert [len(c.args[0]) for c in worker.m_store.exists.call_args_list] == [512, 512, 1]
     worker.m_store.exists.side_effect = [[1] * 512, []]
     with pytest.raises(ValueError, match="Incomplete"):
