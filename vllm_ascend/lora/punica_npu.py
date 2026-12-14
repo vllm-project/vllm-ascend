@@ -34,7 +34,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
         # TODO(310P): Remove the device check once BGMV/SGMV expand handle
         # unaligned addresses and partial 32-byte blocks correctly.
-        self._supports_narrow_expand = not use_torch_ops and ascend_device_type != AscendDeviceType._310P
+        self._supports_extended_expand = not use_torch_ops and ascend_device_type != AscendDeviceType._310P
         if use_torch_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
@@ -408,15 +408,21 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             kwargs.get("add_inputs", True),
         )
 
+    def _can_expand_into(self, y: torch.Tensor) -> bool:
+        return (
+            self._supports_extended_expand
+            and y.is_contiguous()
+            and y.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        )
+
     def _can_use_narrow_expand(self, x: torch.Tensor, y: torch.Tensor, lora_b: torch.Tensor) -> bool:
         # All slices share a rank and dtype. Shrink still needs input width > rank.
         return (
-            self._supports_narrow_expand
+            self._can_expand_into(y)
             and x.size(-1) > lora_b.size(-1)
             and x.dtype == lora_b.dtype
             and x.dtype in (torch.float16, torch.bfloat16)
             and x.stride(-1) == 1
-            and y.is_contiguous()
         )
 
     def _lora_linear_kernel(
@@ -645,22 +651,16 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
 
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
-        if y.dtype in (torch.half, torch.bfloat16):
-            if width == y.size(1):
-                self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
-            else:
-                # Pass the contiguous output, not a strided view of its prefix.
-                self.bgmv_expand_slice(buffer, lora_b_stacked, y, indices, 0, width, add_inputs=True)
-        else:
-            # Ascend bgmv_expand only writes half/bf16 outputs. Compute
-            # the LoRA delta into a workspace of the weight dtype (matching
-            # the kernel's output dtype) and merge it back, so fp32
-            # classification outputs (classifier LoRA, #53555) work on
-            # vLLM main without quantizing the base logits.
-            op_dtype = lora_b_stacked.dtype
-            delta = torch.zeros((y.size(0), width), dtype=op_dtype, device=y.device)
+        if y.dtype != lora_b_stacked.dtype and not self._can_expand_into(y):
+            # Keep a separate delta for backends or layouts without mixed-output support.
+            delta = torch.zeros((y.size(0), width), dtype=lora_b_stacked.dtype, device=y.device)
             self.bgmv_expand(buffer, lora_b_stacked, delta, indices, add_inputs=True)
             y[:, :width].add_(delta.to(y.dtype))
+        elif width == y.size(1):
+            self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
+        else:
+            # Pass the contiguous output, not a strided view of its prefix.
+            self.bgmv_expand_slice(buffer, lora_b_stacked, y, indices, 0, width, add_inputs=True)
 
     def _add_lora_logits_matmul(
         self,

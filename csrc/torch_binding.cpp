@@ -565,8 +565,18 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
     }
     TORCH_CHECK(w.is_contiguous() && y.is_contiguous() && (shrink ?
                 (x.stride(1) == 1 && x.stride(0) >= x.size(1)) : x.is_contiguous()), "LoRA unsupported layout");
-    TORCH_CHECK((shrink ? x : y).scalar_type() == w.scalar_type() && (shrink ? y : x).scalar_type() == at::kFloat,
-                "LoRA dtype mismatch");
+    if (shrink) {
+        TORCH_CHECK(x.scalar_type() == w.scalar_type() && y.scalar_type() == at::kFloat, "LoRA dtype mismatch");
+    } else {
+        TORCH_CHECK(x.scalar_type() == at::kFloat && (w.scalar_type() == at::kHalf || w.scalar_type() == at::kBFloat16),
+                    "LoRA expand expects FP32 inputs and FP16 or BF16 weights");
+#ifdef ASCEND_PLATFORM_310P
+        TORCH_CHECK(y.scalar_type() == w.scalar_type(), "LoRA dtype mismatch");
+#else
+        TORCH_CHECK(y.scalar_type() == at::kHalf || y.scalar_type() == at::kBFloat16 || y.scalar_type() == at::kFloat,
+                    "LoRA expand expects FP16, BF16 or FP32 output");
+#endif
+    }
     const int64_t r = shrink ? y.size(1) : x.size(1);
     // Only shrink can write a TP-local rank before all-gather.
     const bool full_rank = r == 8 || r == 16 || r == 32 || r == 64;
@@ -633,8 +643,6 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
 void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
                  int64_t slice_offset, int64_t slice_size)
 {
-    at::ScalarType scalar_type = y.scalar_type();
-    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
     TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
     TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
@@ -647,6 +655,8 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     check_lora(x, weight, indices, nullptr, y, false, slice_size);
     if (x.size(0) == 0 || slice_size == 0) return;
 
+    const auto weight_type = get_dtype_from_torch(weight.scalar_type());
+    const auto output_type = get_dtype_from_torch(y.scalar_type());
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
@@ -658,15 +668,14 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("bgmv_expand");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, lora_rank,
-                          slice_offset, slice_size, output_full_dim]() -> int {
-        auto dtype = get_dtype_from_torch(scalar_type);
+    cmd.SetCustomHandler([weight_type, output_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr,
+                          batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
         int device_id = 0;
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
         TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
-        bgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_ptr, batch_size,
+        bgmv_expand_impl(weight_type, output_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_ptr, batch_size,
                          num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
     });
@@ -721,8 +730,6 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
                  at::Tensor &y, int64_t slice_offset, int64_t slice_size)
 {
-    at::ScalarType scalar_type = y.scalar_type();
-    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
     TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
     TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
@@ -732,6 +739,8 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     check_lora(x, weight, lora_indices, &seq_len, y, false, slice_size);
     if (x.size(0) == 0 || slice_size == 0) return;
 
+    const auto weight_type = get_dtype_from_torch(weight.scalar_type());
+    const auto output_type = get_dtype_from_torch(y.scalar_type());
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
@@ -745,16 +754,16 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
     at_npu::native::OpCommand cmd;
     cmd.Name("sgmv_expand");
-    cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr,
-                          batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
-        auto dtype = get_dtype_from_torch(scalar_type);
+    cmd.SetCustomHandler([weight_type, output_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr,
+                          seq_len_size, y_ptr, batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
         int device_id = 0;
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
         TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
-        sgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_ptr,
-                         batch_size, num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
+        sgmv_expand_impl(weight_type, output_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr,
+                         seq_len_size, y_ptr, y_ptr, batch_size, num_tokens_per_core, lora_rank, slice_size,
+                         slice_offset, output_full_dim);
         return 0;
     });
     cmd.Run();

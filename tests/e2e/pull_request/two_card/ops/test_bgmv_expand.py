@@ -90,6 +90,7 @@ def test_lora_padded_logits(dtype, fp32_logits):
     from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._supports_extended_expand = True
     wrapper._sampler_indices = torch.tensor([0, 1, -1], device="npu")
     wrapper.bgmv_shrink = lora_ops.bgmv_shrink
     wrapper.bgmv_expand = lora_ops.bgmv_expand
@@ -111,3 +112,26 @@ def test_lora_padded_logits(dtype, fp32_logits):
     logits[1, :65] += 2
     logits[:2, 64] += 1
     torch.testing.assert_close(y.cpu(), logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("segmented", [False, True], ids=["bgmv", "sgmv"])
+@pytest.mark.parametrize("weight_dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_expand_classifier_precision(segmented, weight_dtype, output_dtype):
+    # Rounding the delta before adding it to the base would change the winning class.
+    x = torch.tensor([[8.0, 2**-9] + [0.0] * 6] * 3, dtype=torch.float32, device="npu")
+    b = torch.zeros((1, 2, 8), dtype=weight_dtype)
+    b[0, 0, :2] = 1
+    base = torch.tensor([[5.0, -8.0, 2**-10, -7.0]] * 3, dtype=output_dtype)
+    y = base.npu()
+    if segmented:
+        ids = torch.tensor([0, -1], device="npu")
+        lengths = torch.tensor([2, 1], device="npu")
+        torch.ops._C_ascend.sgmv_expand(x, b.npu(), ids, lengths, y, 1, 2)
+    else:
+        ids = torch.tensor([0, 0, -1], device="npu")
+        torch.ops._C_ascend.bgmv_expand(x, b.npu(), ids, y, 1, 2)
+
+    base[:2, 1] = 2**-9
+    torch.testing.assert_close(y.cpu(), base, rtol=0, atol=0)

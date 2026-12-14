@@ -39,7 +39,8 @@ namespace vllm_ascend {
         float scale, uint64_t input_row_stride);
 
     extern void bgmv_expand_impl(
-        AscendType type,
+        AscendType weight_type,
+        AscendType output_type,
         void *stream,
         void *x,
         void *weight,
@@ -71,7 +72,8 @@ namespace vllm_ascend {
         float scale, uint64_t input_row_stride);
 
     extern void sgmv_expand_impl(
-        AscendType type,
+        AscendType weight_type,
+        AscendType output_type,
         void *stream,
         void *x,
         void *weight,

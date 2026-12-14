@@ -132,12 +132,13 @@ def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
 @pytest.mark.parametrize("packed", [False, True])
-def test_lora_linear_narrow_slices(device_type: AscendDeviceType, packed: bool) -> None:
+@pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_lora_linear_narrow_slices(device_type: AscendDeviceType, packed: bool, output_dtype: torch.dtype) -> None:
     wrapper = _single_slot_wrapper(device_type)
     wrapper._lora_linear_kernel = Mock()
     wrapper._lora_linear_matmul = Mock()
 
-    y = torch.zeros(2, 32, dtype=torch.float16)
+    y = torch.zeros(2, 32, dtype=output_dtype)
     x = torch.ones(2, 64, dtype=torch.float16)
     a = [torch.zeros(1, 1, 32, 64, dtype=torch.float16) for _ in range(2)]
     b = [torch.zeros(1, 1, 16, 32, dtype=torch.float16) for _ in range(2)]
@@ -147,7 +148,9 @@ def test_lora_linear_narrow_slices(device_type: AscendDeviceType, packed: bool) 
     with patch.object(lora_ops, "_try_lora_linear_triton", return_value=False):
         lora_ops.lora_linear(wrapper._wrapper_id, y, x, a, b, 1.0, [16, 16], packed_a, packed_b, True)
 
-    native = device_type == AscendDeviceType.A5 or (not packed and device_type != AscendDeviceType._310P)
+    native = device_type != AscendDeviceType._310P and (
+        device_type == AscendDeviceType.A5 or not packed or output_dtype != x.dtype
+    )
     assert wrapper._lora_linear_kernel.called is native
     assert wrapper._lora_linear_matmul.called is not native
 
@@ -398,6 +401,7 @@ def test_add_lora_logits_uses_sampler_indices() -> None:
     "device_type,hidden,logits_dtype,native",
     [
         (AscendDeviceType.A3, 64, torch.float32, True),
+        (AscendDeviceType.A5, 64, torch.bfloat16, True),
         (AscendDeviceType.A5, 64, torch.float16, True),
         (AscendDeviceType.A5, 32, torch.float16, False),
         (AscendDeviceType._310P, 64, torch.float16, False),
@@ -417,9 +421,8 @@ def test_add_lora_logits_narrow_head(device_type, hidden, logits_dtype, native) 
     wrapper.add_lora_logits(y, x, a, b, 1.0)
     assert wrapper._add_lora_logits_matmul.called is not native
     assert wrapper.bgmv_shrink.called is native
-    if native and logits_dtype == torch.float32:
-        assert wrapper.bgmv_expand.call_args.args[2].shape == (2, 3)
-    elif native:
+    if native:
+        assert wrapper.bgmv_expand_slice.call_args.args[2].data_ptr() == y.data_ptr()
         assert wrapper.bgmv_expand_slice.call_args.args[4:6] == (0, 3)
 
 
