@@ -695,7 +695,7 @@ def test_arch22_repeated_selection(delta):
     if delta is not None:
         logical[3, -3] += delta
     table = torch.arange(hot // 128, **kw).view(1, -1)
-    source = torch.arange(1, 529, **kw).view(1, -1)
+    source = torch.arange(1, 2049, **kw).view(1, -1)
     requests = torch.zeros(4, **kw)
     states = torch.zeros(1, **kw)
     valid = torch.tensor([4], **kw)
@@ -730,7 +730,7 @@ def test_arch22_repeated_selection(delta):
             None,
             None,
             None,
-            529 * 128,
+            2049 * 128,
             128,
             128,
             128,
@@ -836,3 +836,10 @@ def test_arch22_repeated_selection(delta):
         logical[3, -1] = 21 * 128
         graph.replay()
         check(actual, 21 * 128)
+
+        # Exercise the last entry in a 2048-column host page table.
+        source.copy_(pages)
+        logical.copy_(original)
+        logical[3, -1] = 2048 * 128 - 1
+        graph.replay()
+        check(actual, 2048 * 128 - 1)

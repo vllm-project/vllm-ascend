@@ -657,7 +657,7 @@ public:
     {
         const int32_t capacity = d.geometry[8];
         int32_t cols = capacity;
-        if (!sharedPages || cols <= 0 || cols > 1024 || cols > hot ||
+        if (!sharedPages || cols <= 0 || cols > 2048 || cols > hot ||
             end-first != 4 || topk != 2048) return false;
         const int64_t src = int64_t(request) * d.geometry[9];
         const int64_t dst = int64_t(state) * d.geometry[13];
