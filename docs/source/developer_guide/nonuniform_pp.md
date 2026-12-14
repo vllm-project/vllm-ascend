@@ -44,14 +44,17 @@ plans use 3/4/4/3 and 4/4/4/3. Account for this padding and endpoint work when
 measuring a plan; fewer decoder layers on the final stage do not guarantee a
 speedup.
 
-The CPU regression entries are:
+## Validation
 
-- `tests/ut/distributed/ascend_store/test_pp_partition.py`
-- `tests/ut/distributed/ascend_store/test_metadata.py`
-- `tests/ut/distributed/ascend_store/test_pool_worker.py`
-- `tests/ut/distributed/ascend_store/test_kv_transfer.py`
-- `tests/ut/models/test_qwen4_exp_pp_cache_layout.py`
-- `tests/ut/models/test_qwen4_exp_cache_config.py`
+CPU regression coverage includes:
+
+- `tests/ut/distributed/ascend_store/test_pp_partition.py`: physical descriptor
+  ownership, sparse groups, partial blocks, lookup expansion and draft tails.
+- `tests/ut/models/test_qwen4_exp_pp_cache_layout.py`: model cache-layout
+  regression coverage for nonuniform stage boundaries.
+- `tests/ut/distributed/ascend_store/test_metadata.py`, `test_pool_worker.py` and
+  `test_kv_transfer.py`, plus `tests/ut/models/test_qwen4_exp_cache_config.py`:
+  related metadata, transfer and cache-group regressions.
 
 Colocated graph-mode serving smoke tests validate model execution and projected
 cache layout. They do not validate remote AscendStore replay; that requires a
