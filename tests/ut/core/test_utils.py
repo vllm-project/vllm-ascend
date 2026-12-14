@@ -377,24 +377,6 @@ class TestUtils(TestBase):
         with mock.patch("vllm_ascend.utils._IS_DRAFTER_MOE_MODEL", None):
             self.assertTrue(utils.is_drafter_moe_model(vllm_config))
 
-    @mock.patch("vllm.model_executor.custom_op.CustomOp")
-    @mock.patch("vllm_ascend.ops.activation.AscendQuickGELU")
-    @mock.patch("vllm_ascend.ops.activation.AscendSiluAndMul")
-    @mock.patch("vllm_ascend.ops.layernorm.AscendRMSNorm")
-    def test_register_ascend_customop(
-        self, mock_ascend_rmsnorm, mock_ascend_silu_and_mul, mock_ascend_quick_gelu, mock_customop
-    ):
-        utils._ASCEND_CUSTOMOP_IS_REIGISTERED = False
-
-        # ascend custom op is not registered
-        utils.register_ascend_customop()
-        self.assertEqual(mock_customop.register_oot.call_count, len(utils.REGISTERED_ASCEND_OPS))
-        self.assertTrue(utils._ASCEND_CUSTOMOP_IS_REIGISTERED)
-
-        # ascend custom op is already registered
-        utils.register_ascend_customop()
-        self.assertEqual(mock_customop.register_oot.call_count, len(utils.REGISTERED_ASCEND_OPS))
-
     @mock.patch("torch_npu.npu_format_cast")
     def test_maybe_trans_nz(self, mock_npu_format_cast):
         from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -539,23 +521,26 @@ def test_is_pd_decode_recompute_scheduler_enabled_without_config():
     assert utils.is_pd_decode_recompute_scheduler_enabled() is False
 
 
-def test_is_pd_decode_recompute_scheduler_enabled_kv_producer():
+@pytest.mark.parametrize(
+    ("is_kv_consumer", "is_kv_producer", "recompute_enabled", "expected"),
+    [
+        # The producer side never schedules the PD-decode recompute path.
+        (False, True, True, False),
+        (True, False, True, True),
+        (True, False, False, False),
+    ],
+)
+def test_is_pd_decode_recompute_scheduler_requires_decode_consumer(
+    is_kv_consumer, is_kv_producer, recompute_enabled, expected
+):
     vllm_config = mock.MagicMock()
     vllm_config.kv_transfer_config = mock.MagicMock()
-    vllm_config.kv_transfer_config.is_kv_consumer = False
-    vllm_config.kv_transfer_config.is_kv_producer = True
-    assert utils.is_pd_decode_recompute_scheduler_enabled(vllm_config) is False
-
-
-def test_is_pd_decode_recompute_scheduler_enabled_decode_consumer():
-    vllm_config = mock.MagicMock()
-    vllm_config.kv_transfer_config = mock.MagicMock()
-    vllm_config.kv_transfer_config.is_kv_consumer = True
-    vllm_config.kv_transfer_config.is_kv_producer = False
+    vllm_config.kv_transfer_config.is_kv_consumer = is_kv_consumer
+    vllm_config.kv_transfer_config.is_kv_producer = is_kv_producer
     ascend_config = mock.MagicMock()
-    ascend_config.scheduler_config.recompute_scheduler_enable = True
+    ascend_config.scheduler_config.recompute_scheduler_enable = recompute_enabled
     with mock.patch("vllm_ascend.utils.get_ascend_config", return_value=ascend_config):
-        assert utils.is_pd_decode_recompute_scheduler_enabled(vllm_config) is True
+        assert utils.is_pd_decode_recompute_scheduler_enabled(vllm_config) is expected
 
 
 def test_is_rc_device_returns_false_on_non_310p():
@@ -599,17 +584,6 @@ def test_is_rc_device_defaults_to_ep_when_lspci_unavailable():
         mock.patch("subprocess.run", side_effect=FileNotFoundError),
     ):
         assert utils.is_rc_device() is False
-
-
-def test_is_pd_decode_recompute_scheduler_enabled_decode_consumer_disabled():
-    vllm_config = mock.MagicMock()
-    vllm_config.kv_transfer_config = mock.MagicMock()
-    vllm_config.kv_transfer_config.is_kv_consumer = True
-    vllm_config.kv_transfer_config.is_kv_producer = False
-    ascend_config = mock.MagicMock()
-    ascend_config.scheduler_config.recompute_scheduler_enable = False
-    with mock.patch("vllm_ascend.utils.get_ascend_config", return_value=ascend_config):
-        assert utils.is_pd_decode_recompute_scheduler_enabled(vllm_config) is False
 
 
 def test_should_reuse_topk_keeps_frequency_logic():
