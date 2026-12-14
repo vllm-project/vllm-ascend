@@ -122,7 +122,12 @@ def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_h
     scheduler.original_block_size = [16, 16]
     scheduler.cache_transfer_granularity = 16
     scheduler.client = Mock(closed=False, lookup=worker.lookup_scheduler)
-    request = SimpleNamespace(request_id="replay", prompt_token_ids=list(range(prompt_len)), block_hashes=hashes)
+    request = SimpleNamespace(
+        request_id="replay",
+        prompt_token_ids=list(range(prompt_len)),
+        block_hashes=hashes,
+        skip_reading_external_kv=False,
+    )
 
     # The checkpoint at 28 can be reused once the prompt has both proof tokens.
     result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)

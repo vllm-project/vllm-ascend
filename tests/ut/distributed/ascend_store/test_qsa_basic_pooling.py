@@ -197,6 +197,7 @@ def test_private_state_lookup_queries_the_restorable_boundary(backend_name, prom
             token_len
         )
         request = SimpleNamespace(
+            skip_reading_external_kv=False,
             request_id="private-tail",
             prompt_token_ids=[0] * prompt_tokens,
             num_tokens=prompt_tokens,

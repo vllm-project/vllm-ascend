@@ -60,6 +60,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
     HiSparseDraftHostMirrorSaveHook,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import (
+    InFlightSaveBlockTracker,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
@@ -83,6 +86,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.g
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
+    BoundaryPut,
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
@@ -1411,7 +1415,11 @@ class TestKVPPPoolWorker(unittest.TestCase):
                             scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
                         store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
                         hit_request = SimpleNamespace(
-                            request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
+                            request_id="hit",
+                            prompt_token_ids=[1] * 17,
+                            num_tokens=17,
+                            block_hashes=[block_hash],
+                            skip_reading_external_kv=False,
                         )
                         self.assertEqual(len(published), 15)
 
@@ -2766,6 +2774,101 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             )
         enqueue.assert_not_called()
 
+    def test_failed_load_rejects_all_checkpoints_and_releases_pins(self):
+        worker = self._make_worker()
+        worker.num_kv_cache_groups = 2
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 16, tp_rank=0)
+        worker.kv_send_thread = sender
+        failed_load = ReqMeta(
+            req_id="failed", token_len_chunk=16, can_save=True, boundary_puts=[BoundaryPut(0, 11, 16)]
+        )
+        checkpoint = ReqMeta(req_id="failed", token_len_chunk=0, can_save=True, boundary_puts=[BoundaryPut(1, 21, 16)])
+        healthy = ReqMeta(req_id="healthy", token_len_chunk=16, can_save=True, boundary_puts=[BoundaryPut(0, 31, 16)])
+        tracker = InFlightSaveBlockTracker(1)
+        pool = SimpleNamespace(blocks=list(range(32)), touch=MagicMock(), free_blocks=MagicMock())
+        metadata = AscendConnectorMetadata(set())
+        for request in (failed_load, checkpoint, healthy):
+            tracker.retain(request, pool)
+            metadata.add_request(request)
+        failed_events = {failed_load.event_id: 1, checkpoint.event_id: 1}
+        worker._record_failed_request(failed_load)
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with patch(f"{module}.torch.npu", create=True):
+            worker.wait_for_save(metadata)
+        self.assertEqual(set(sender.stored_requests), {"healthy"})
+        self.assertEqual(sender.completed_events, failed_events)
+        tracker.complete(sender.completed_events, pool)
+        self.assertEqual(pool.free_blocks.call_args_list, [call([11]), call([21])])
+        self.assertEqual(tracker.sending_events, {healthy.event_id: 0})
+        self.assertFalse(checkpoint.can_save)
+        self.assertEqual(worker.get_failed_requests(), {"failed"})
+        sender.complete_save_event(checkpoint)
+        self.assertEqual(sender.completed_events, failed_events)
+
+    def test_single_group_failure_cancels_shared_consumers_and_checkpoint(self):
+        worker = self._make_worker()
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 16, tp_rank=0)
+        worker.kv_send_thread = sender
+        failed = ReqMeta(req_id="failed", token_len_chunk=32, block_ids=[1, 2], can_save=True)
+        consumer = ReqMeta(req_id="consumer", token_len_chunk=32, block_ids=[1, 3], can_save=True)
+        checkpoint = ReqMeta(req_id="failed", token_len_chunk=0, can_save=True, event_id=77)
+        worker._record_failed_request(failed, [1])
+        metadata = AscendConnectorMetadata(set())
+        metadata.requests.extend([failed, consumer, checkpoint])
+        worker.wait_for_save(metadata)
+        self.assertFalse(consumer.can_save)
+        self.assertFalse(checkpoint.can_save)
+        self.assertTrue(sender.request_queue.empty())
+        self.assertEqual(sender.get_completed_events(), {77: 1})
+        sender.complete_save_event(checkpoint)
+        self.assertIsNone(sender.get_completed_events())
+        self.assertEqual(worker.get_block_ids_with_load_errors(), {1})
+        self.assertEqual(worker.get_failed_requests(), set())
+
+    def test_remote_rank_failure_prevents_local_suffix_save(self):
+        worker = self._make_worker()
+        worker.tp_size = 2
+        sender = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 16, tp_rank=0)
+        worker.kv_send_thread = sender
+        request = ReqMeta(
+            req_id="failed",
+            token_len_chunk=32,
+            block_ids=[1, 2],
+            can_save=True,
+            load_spec=LoadSpec(vllm_cached_tokens=0, kvpool_cached_tokens=16, can_load=True),
+        )
+        metadata = AscendConnectorMetadata(set())
+        metadata.add_request(request)
+
+        def gather(output, local, group):
+            self.assertEqual(local, set())
+            output[:] = [set(), {"failed"}]
+
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with (
+            patch(
+                f"{module}.get_inner_dp_world_group",
+                return_value=SimpleNamespace(world_size=2, cpu_group="model"),
+                create=True,
+            ),
+            patch(f"{module}.torch.distributed.all_gather_object", side_effect=gather) as collective,
+        ):
+            worker.wait_for_save(metadata)
+        collective.assert_called_once()
+        self.assertFalse(request.can_save)
+        self.assertTrue(sender.request_queue.empty())
+
+    def test_no_load_save_step_does_not_coordinate_ranks(self):
+        worker = self._make_worker()
+        worker.tp_size = 2
+        worker.kv_send_thread = KVCacheStoreSendingThread(worker.m_store, worker.token_database, 16, tp_rank=0)
+        metadata = AscendConnectorMetadata(set())
+        metadata.add_request(ReqMeta(req_id="decode", can_save=False))
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
+        with patch(f"{module}.get_inner_dp_world_group", create=True) as group:
+            worker.wait_for_save(metadata)
+        group.assert_not_called()
+
     def test_wait_for_save_skip_non_save(self):
         worker = self._make_worker()
         worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
@@ -3176,8 +3279,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         worker.configure_dspark_prefix_cache(DSparkPrefixKeys("checkpoint", pp_size=1, tp_size=1))
                     expected_groups = [0, 2] if paired else [0, 1, 2]
                     expected_keys = [f"llama-7b@{group}@h0@0" for group in expected_groups]
-                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: [101] * len(
-                        keys
+                    worker.m_store.batch_alloc.side_effect = lambda keys, sizes, ttl, session_ids=None: (
+                        [101] * len(keys)
                     )
                     info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
                     worker.m_store.batch_get_key_info.side_effect = lambda keys, info=info, **kwargs: [info] * len(keys)
@@ -3190,8 +3293,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         [key for call in worker.m_store.batch_alloc.call_args_list for key in call.args[0]],
                         expected_keys,
                     )
-                    for call in worker.m_store.batch_alloc.call_args_list:
-                        self.assertEqual(call.args[3], ["r1"] * len(call.args[0]))
+                    for recorded_call in worker.m_store.batch_alloc.call_args_list:
+                        self.assertEqual(recorded_call.args[3], ["r1"] * len(recorded_call.args[0]))
                     self.assertEqual(
                         [blocks.tolist() for blocks in save.transfer.block_ids_by_group_np], [[7], [8], [9]]
                     )
@@ -3562,6 +3665,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 worker.layerwise_offload = True
                 worker.num_layers = 3
                 worker.num_kv_cache_groups = 2
+                worker.enable_partial_hash_hits = False
                 request = ReqMeta(
                     req_id="r1",
                     token_len_chunk=32,
@@ -5024,6 +5128,44 @@ class TestKVPoolWorkerTpMismatch(unittest.TestCase):
             4,
         )
         worker.m_store.get.assert_not_called()
+
+    def test_sync_hybrid_backend_failures_report_request_once(self):
+        for result in ([0, -704], [-704, 0], None, [], RuntimeError("get failed"), [0, 0]):
+            with self.subTest(result=result):
+                worker = self._make_worker(tp_size=1, extra_config={"backend": "mooncake", "load_async": False})
+                worker.num_kv_cache_groups = 2
+                worker.grouped_block_size = [16, 16]
+                worker.group_uses_align_state = [False, False]
+                worker.cache_transfer_granularity = 16
+                worker.token_database = MagicMock()
+                worker.token_database.project_group_ids.return_value = [0, 1]
+                worker.token_database.process_token_key_strings_with_block_ids.side_effect = [
+                    [(0, 16, "key-0", b"h0", 11)],
+                    [(0, 16, "key-1", b"h0", 21)],
+                ]
+                worker.token_database.prepare_value.side_effect = [([1000], [16], 11), ([2000], [16], 21)]
+                worker.m_store = MagicMock()
+                if isinstance(result, Exception):
+                    worker.m_store.get.side_effect = result
+                else:
+                    worker.m_store.get.return_value = result
+                request = ReqMeta(
+                    req_id="hybrid-load",
+                    token_len_chunk=16,
+                    block_ids_by_group=[[11], [21]],
+                    kv_cache_group_ids=[0, 1],
+                    block_hashes=[b"h0"],
+                    load_spec=LoadSpec(0, 16, can_load=True, token_len=16),
+                )
+                request.can_save = True
+                metadata = AscendConnectorMetadata(set())
+                metadata.add_request(request)
+                worker.start_load_kv(metadata)
+                failed = result != [0, 0]
+                self.assertEqual(worker.get_failed_requests(), {request.req_id} if failed else set())
+                self.assertEqual(worker.get_failed_requests(), set())
+                self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+                self.assertEqual(request.can_save, not failed)
 
     def test_mooncake_layerwise_rejects_tp_mismatch(self):
         with self.assertRaisesRegex(ValueError, "TP mismatch"):

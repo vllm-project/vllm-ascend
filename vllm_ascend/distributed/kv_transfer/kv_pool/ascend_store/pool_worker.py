@@ -12,6 +12,7 @@ import vllm.envs as envs
 from packaging.version import InvalidVersion, Version
 from vllm.config import VllmConfig
 from vllm.distributed import (
+    get_inner_dp_world_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -1556,7 +1557,17 @@ class KVPoolWorker(BaseKVPoolWorker):
         kv_cache_config: KVCacheConfig | None = None,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._failed_save_req_ids: set[str] = set()
         self._init_cache_layout()
+
+    def _record_failed_request(self, request: ReqMeta, invalid_block_ids: Iterable[int] | None = None) -> None:
+        request.can_save = False
+        self._failed_save_req_ids.add(request.req_id)
+        if invalid_block_ids is None:
+            super()._record_failed_request(request)
+        else:
+            self._record_invalid_blocks_ids(invalid_block_ids)
+            self._save_disabled.set()
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
         return False
@@ -1637,6 +1648,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         self._transfer_threads_started = True
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
+        self._failed_save_req_ids.clear()
         if self.shared_pool is not None:
             self.shared_pool.start_load(metadata)
             return
@@ -1755,47 +1767,41 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            try:
+                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            except Exception:
+                logger.exception("KV pool get failed for request %s", request.req_id)
+                self._record_failed_request(request)
+                continue
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
                 len(key_list_c),
             )
-            if (self.backend_name == "memcache" or self.enable_partial_hash_hits) and (
-                ret is None or len(ret) != len(key_list_c) or any(r != 0 for r in ret)
+            if (
+                ret is None
+                or len(ret) != len(key_list_c)
+                or (
+                    (self.backend_name == "memcache" or self.enable_partial_hash_hits or self.num_kv_cache_groups > 1)
+                    and any(r != 0 for r in ret)
+                )
             ):
+                logger.warning(
+                    "KVPool synchronous load failed request=%s keys=%d result_count=%s error_codes=%s",
+                    request.req_id,
+                    len(key_list_c),
+                    len(ret) if ret is not None else None,
+                    sorted({code for code in ret or () if code != 0}),
+                )
                 self._record_failed_request(request)
                 continue
-            if ret is not None and any(r != 0 for r in ret):
+            if any(r != 0 for r in ret):
                 missing_block_ids = record_failed_blocks(
                     block_id_list_c,
                     ret,
                 )
                 if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._record_invalid_blocks_ids(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
+                    self._record_failed_request(request, missing_block_ids)
             logger.debug(
                 "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,
@@ -1811,7 +1817,33 @@ class KVPoolWorker(BaseKVPoolWorker):
             raise TypeError(
                 f"Non-layerwise KV save requires KVCacheStoreSendingThread, but got {type(send_thread).__name__}"
             )
-        requests = [request for request in connector_metadata.requests if request.can_save]
+        requests = []
+        failed_requests = self._failed_save_req_ids.copy()
+        if self.num_kv_cache_groups == 1:
+            with self._invalid_block_ids_lock:
+                invalid_blocks = self._invalid_block_ids.copy()
+            failed_requests.update(
+                request.req_id
+                for request in connector_metadata.requests
+                if invalid_blocks.intersection(request.block_ids)
+            )
+        if (
+            not self.load_async
+            and self.tp_size * self.pp_size * self.pcp_size > 1
+            and any(r.load_spec is not None and r.load_spec.can_load for r in connector_metadata.requests)
+        ):
+            group = get_inner_dp_world_group()
+            gathered: list[set[str]] = [set() for _ in range(group.world_size)]
+            torch.distributed.all_gather_object(gathered, failed_requests, group=group.cpu_group)
+            failed_requests.update(*gathered)
+        for request in connector_metadata.requests:
+            if request.req_id in failed_requests:
+                # Retries get fresh metadata; this step's invalid KV must not be saved.
+                request.can_save = False
+                send_thread.complete_save_event(request)
+                request.event_id = None
+            elif request.can_save:
+                requests.append(request)
         if requests:
             current_event = torch.npu.Event()
             current_event.record()

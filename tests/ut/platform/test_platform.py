@@ -2099,10 +2099,36 @@ class TestNPUPlatform(TestBase):
         vllm_config.model_config.is_hybrid = True
         vllm_config.kv_transfer_config = MagicMock(kv_load_failure_policy="recompute")
 
-        with pytest.raises(AssertionError, match="Hybrid models do not support recompute mode kv load failure policy"):
+        with pytest.raises(AssertionError, match="Hybrid KV load recompute requires"):
             from vllm_ascend import platform
 
             platform._validate_kv_load_failure_policy(vllm_config)
+
+    def test_hybrid_recompute_accepts_pd_store_and_rejects_empty_or_async_store(self):
+        from vllm_ascend.platform import _validate_kv_load_failure_policy
+
+        config = TestNPUPlatform.mock_vllm_config()
+        config.model_config.is_hybrid = True
+        store = {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}
+        children = [{"kv_connector": "MooncakeConnectorV1", "kv_role": "kv_producer"}, store]
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_load_failure_policy="recompute",
+            kv_connector_extra_config={"connectors": children},
+        )
+        _validate_kv_load_failure_policy(config)
+        children[0]["kv_role"] = "kv_consumer"
+        _validate_kv_load_failure_policy(config)
+        store["kv_connector_extra_config"] = {"load_async": True}
+        with pytest.raises(AssertionError, match="load_async=false"):
+            _validate_kv_load_failure_policy(config)
+        store["kv_connector_extra_config"] = {"store_tp_size": 1}
+        with pytest.raises(AssertionError, match="no store_tp_size"):
+            _validate_kv_load_failure_policy(config)
+        config.kv_transfer_config.kv_connector_extra_config["connectors"] = []
+        with pytest.raises(AssertionError, match="at least one"):
+            _validate_kv_load_failure_policy(config)
 
     @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
     @patch(

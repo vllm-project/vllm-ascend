@@ -868,6 +868,7 @@ def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, prod
         finegrained_tp_config=FinegrainedTPConfig(),
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(ascend_forward_context, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(
@@ -876,6 +877,43 @@ def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, prod
         lambda n, _: decode_route if n == 128 else MoECommType.ALLTOALL,
     )
     assert utils.should_skip_allreduce_across_dp_group(config) is expected
+
+
+@pytest.mark.parametrize(
+    "connector, expected",
+    [
+        ({"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"}, True),
+        (
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {"enable_lookup": True},
+            },
+            False,
+        ),
+        ({"kv_connector": "MooncakeConnectorV1", "kv_role": "kv_producer"}, True),
+        ({"kv_connector": "MooncakeConnectorV1", "kv_role": "kv_consumer"}, False),
+    ],
+)
+def test_decode_only_recompute_requires_a_real_load_path(monkeypatch, connector, expected):
+    from vllm.config import KVTransferConfig
+
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_load_failure_policy="recompute",
+            kv_connector_extra_config={"connectors": [connector]},
+        )
+    )
+    monkeypatch.setattr(
+        ascend_forward_context,
+        "get_ascend_config",
+        lambda: SimpleNamespace(
+            scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
+        ),
+    )
+    assert ascend_forward_context._is_decode_only_node(config) is expected
 
 
 @pytest.mark.parametrize("lmhead", [False, True])

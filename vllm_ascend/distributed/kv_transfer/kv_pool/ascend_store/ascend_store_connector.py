@@ -168,6 +168,15 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 
 class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
+    def supports_shared_sync_kv_loads(self, request: "Request", end_token: int) -> bool:
+        return (
+            not self.use_layerwise
+            and not self.load_async
+            and "store_tp_size" not in self._kv_transfer_config.kv_connector_extra_config
+            and self._kv_cache_config is not None
+            and len(self._kv_cache_config.kv_cache_groups) == 1
+        )
+
     shared_pool_enabled = False
 
     @classmethod
