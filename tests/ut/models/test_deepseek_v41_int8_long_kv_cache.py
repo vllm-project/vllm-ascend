@@ -87,6 +87,15 @@ def _dummy_context_batch(num_reqs):
     )
 
 
+@pytest.mark.parametrize("a5,head_size", [(True, 512), (False, 256)])
+def test_int8_long_kv_rejects_unsupported_layout(monkeypatch, a5, head_size):
+    from vllm_ascend.models.deepseek_v41 import cache_config
+
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: a5)
+    with pytest.raises(ValueError, match="INT8 long KV requires A2/A3 and head size 512"):
+        cache_config.make_mla_cache_spec(block_size=128, head_size=head_size, compress_ratio=2, int8_long_kv=True)
+
+
 @pytest.mark.parametrize("draft_layers", [0, 3])
 def test_int8_long_kv_views_and_capacity(draft_layers):
     from tests.deepseek_v41_utils import allocate_cache_views
@@ -333,7 +342,8 @@ def test_int8_long_kv_ring_dummy_and_block_copy():
 
 
 @pytest.mark.parametrize("num_blocks", [1, 9])
-def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks):
+@pytest.mark.parametrize("valid_state_slots", [False, True])
+def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks, valid_state_slots):
     from tests.deepseek_v41_utils import allocate_cache_views
     from vllm_ascend.patch.worker.patch_model_runner import set_dummy_context
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -364,7 +374,7 @@ def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks):
     batch.num_reqs_after_padding = 4
     batch.idx_mapping = torch.arange(4, dtype=torch.int32)
     batch.is_dummy = True
-    tables, slots = runner.prepare_dummy_attn(batch, valid_state_slots=True)
+    tables, slots = runner.prepare_dummy_attn(batch, valid_state_slots=valid_state_slots)
     assert slots.shape == (len(groups), 4 * 6) and torch.all(slots == -1)
     assert slots.data_ptr() == pcp._gathered_kv_slot_mappings.data_ptr()
     set_dummy_context(batch, runner.block_tables, 128, _dummy_context_block_counts(cfg), 1024, tables)

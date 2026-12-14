@@ -1500,7 +1500,7 @@ class NPUModelRunner(GPUModelRunner):
         # Generic state IDs 1..N would alias V4.1 groups that share a pool.
         v41_state = valid_state_slots and is_deepseek_v41_cache(self.kv_cache_config.kv_cache_groups)
         if vllm_version_is("0.34.0") and getattr(self.kv_cache_config, "requires_padded_dummy_slots", False):
-            # v0.34 slices at num_tokens. G64 metadata also consumes the padded
+            # v0.34 slices at num_tokens. INT8 metadata also consumes the padded
             # rows, using the persistent rank-major buffer under PCP.
             provider = self.pcp_manager or self.block_tables
             tables = provider.get_dummy_block_tables(input_batch.num_reqs)
@@ -1509,6 +1509,7 @@ class NPUModelRunner(GPUModelRunner):
             tables, slots = super().prepare_dummy_attn(
                 input_batch, valid_state_slots=valid_state_slots and not v41_state
             )
+        # PCP dummy batches keep null ring pages in both local and global tables.
         if self.pcp_manager is None and getattr(self.block_tables, "v41_shared_ring_groups", ()):
             # A normal dummy run after a writable warmup uses null pages again.
             self.block_tables.v41_dummy_read_limit = None

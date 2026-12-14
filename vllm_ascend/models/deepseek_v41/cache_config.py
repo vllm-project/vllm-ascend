@@ -82,6 +82,8 @@ def make_swa_cache_spec(
 
 def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=False, use_flashmla=False):
     if int8_long_kv:
+        if uses_a5_packed_cache() or head_size != MLA_HEAD_DIM:
+            raise ValueError(f"INT8 long KV requires A2/A3 and head size {MLA_HEAD_DIM}")
         head_size += (head_size // LONG_KV_INT8_QUANT_GROUP_SIZE) * torch.float32.itemsize
         dtype = torch.int8
         # The FP32 scales occupy the last 32 bytes of the same row.
