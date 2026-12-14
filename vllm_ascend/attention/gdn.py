@@ -39,6 +39,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -63,6 +64,11 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+
+
+def _is_fla_gdn_enabled() -> bool:
+    """Use the validated configuration of the current engine."""
+    return get_ascend_config().enable_fla_gdn
 
 
 @lru_cache(maxsize=1)
@@ -428,7 +434,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @classmethod
     def _supports_host_metadata_prefill(cls) -> bool:
         """Whether an available fused prefill path only needs host metadata."""
-        use_fla_gdn_prefill = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+        use_fla_gdn_prefill = _is_fla_gdn_enabled() and get_current_hardware_profile().supports(
+            HardwareCapability.FLA_GDN_PREFILL
+        )
         if use_fla_gdn_prefill and _get_fla_gdn_prefill_op() is not None:
             return True
         return cls._probe_fused_chunk()
@@ -1090,8 +1098,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and not use_checkpoint_prefill
                 and (head_sharded_pcp or get_pcp_group().world_size == 1)
             )
-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL
+            use_fla_gdn_prefill = (
+                supports_fused_prefill
+                and _is_fla_gdn_enabled()
+                and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
             # The built-in fused operator is NPU-only. Keep CPU/unit-test

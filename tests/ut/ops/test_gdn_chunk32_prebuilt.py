@@ -71,6 +71,7 @@ def test_fla_kernel_contract_isolated_by_device_and_chunk_size(
     with (
         patch("vllm_ascend.attention.gdn_attn_builder.get_current_hardware_profile", return_value=profile),
         patch("vllm_ascend.device.device_op.get_current_hardware_profile", return_value=profile),
+        patch("vllm_ascend.device.device_op.get_ascend_config", return_value=SimpleNamespace(fla_chunk_size=64)),
         patch(
             "vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd",
             side_effect=lambda x: torch.nn.functional.normalize(x.float(), dim=-1).to(x.dtype),

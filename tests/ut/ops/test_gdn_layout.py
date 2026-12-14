@@ -12,6 +12,11 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 
 
+@pytest.fixture(autouse=True)
+def configure_chunk_size(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.device.device_op.get_ascend_config", lambda: SimpleNamespace(fla_chunk_size=64))
+
+
 @pytest.mark.parametrize("kind", ["head_first", "sequence_first", "mixed_slice"])
 @pytest.mark.parametrize("chunk32_enabled", [False, True])
 def test_a5_prefill_layout_preserves_values_and_output(kind, chunk32_enabled):
