@@ -1230,6 +1230,8 @@ def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
+    supports_idle_dp_metadata = True
+
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
 
@@ -1308,7 +1310,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
 
         requests = compressed_metadata.seq_lens.shape[0]
         prepare_lengths = getattr(lengths_ops, "prepare_qsa_lengths", None)
-        if prepare_lengths is not None:
+        if prepare_lengths is not None and device.type == "npu":
             prepare_lengths(
                 compressed_metadata.seq_lens,
                 compressed_metadata.query_start_loc,
@@ -1384,6 +1386,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         fast_build: bool = False,
         *,
         for_capture: bool = False,
+        is_runtime_idle_dp: bool = False,
     ):
         full_graph_mode = _qsa_full_graph_replay.get()
         pcp_context = getattr(common_attn_metadata, "pcp_context", None)
@@ -1416,10 +1419,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         # The HiSparse target uses its own builder. Its dense MTP layers use standard GBSA.
         if for_capture or full_pcp_graph or self.vllm_config.attention_config.hisparse_config is not None:
             return metadata
-        from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
-
-        # MRV2 scopes ring-state suppression to execute_dummy_batch on idle DP ranks.
-        metadata.qsa_idle_eager = ring_state_update_skipped() and not full_graph_mode
+        # Runtime idle DP eager steps carry the runner-owned lifecycle marker.
+        metadata.qsa_idle_eager = is_runtime_idle_dp and not full_graph_mode
         phases = common_attn_metadata.is_prefilling
         if phases is None or phases.device.type != "cpu":
             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")

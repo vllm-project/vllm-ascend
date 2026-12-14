@@ -358,6 +358,7 @@ def dspark_metadata_class(parent):
         AscendAttentionState=SimpleNamespace(ChunkedPrefill="chunked"),
         build_attn_metadata_wrapper=nullcontext,
         build_attn_metadata_factory=lambda *args, **kwargs: nullcontext(),
+        _idle_dp_attn_metadata=lambda *args, **kwargs: nullcontext(),
         update_draft_attn_metadata=helpers["update_draft_attn_metadata"],
     )
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), scope)

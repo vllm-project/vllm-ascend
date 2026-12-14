@@ -321,13 +321,10 @@ def test_output_row_coverage_is_conservative(implementation, starts, tokens, cov
 
 
 def test_idle_attention_is_scoped_and_never_captured():
-    from vllm_ascend.worker.v2.attn_utils import skip_ring_state_update
-
     builder, _ = load_builder()
     common = SimpleNamespace(
         is_prefilling=torch.tensor([False]), graph_pad_size=4, query_start_loc=torch.tensor([0, 4])
     )
-    with skip_ring_state_update(True):
-        assert builder.build(0, common).qsa_idle_eager
-        assert not getattr(builder.build_for_cudagraph_capture(common), "qsa_idle_eager", False)
+    assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
+    assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager

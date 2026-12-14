@@ -82,7 +82,7 @@ def recovery():
     )
 
     def replay(n, **kwargs):
-        assert kwargs.get("skip_gdn_state_update") is True, "Replay must preserve live prefix ring pages"
+        assert not kwargs.get("valid_dummy_state_slots", False), "Replay must preserve live prefix ring pages"
         events.append(("replay", n))
         graph.recovery_replayed_graphs.add(next(d for d in descs if d.num_tokens == n))
 
