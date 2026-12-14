@@ -613,6 +613,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]):Default to None.
         """
+        # Prompt logprobs can project more rows than the sampler mapping
+        # covers. A base-only batch has no delta, so never read the unused
+        # tail of _sampler_indices. Keep the ops in graphs for adapter replay.
+        if self.no_lora and not self._in_graph_mode():
+            return
+
         y_org = y
         y = y.view(-1, y.shape[-1])
         x = x.view(-1, x.shape[-1])

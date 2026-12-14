@@ -379,15 +379,33 @@ def test_add_lora_fused_moe_scales_shrink_buffer_by_routed_weight() -> None:
     torch.testing.assert_close(delta, torch.tensor([[1.0, 1.0], [3.0, 3.0]]))
 
 
-def test_add_lora_logits_uses_sampler_indices() -> None:
-    wrapper = _make_wrapper()
+@pytest.mark.parametrize(("no_lora", "capturing"), [(False, False), (True, True)])
+def test_add_lora_logits_uses_sampler_indices(no_lora: bool, capturing: bool) -> None:
+    wrapper = _make_wrapper(no_lora=no_lora, capturing=capturing)
+    if no_lora:
+        wrapper._sampler_indices[:2] = -1
     y = torch.zeros(2, 8)
     x = torch.ones(2, 4)
     a = torch.ones(3, 4, 4)
     b = torch.ones(3, 8, 4)
     wrapper.add_lora_logits(y, x, a, b, 0.5)
-    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([1, 0]))
+    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], wrapper.sampler_indices)
     wrapper.bgmv_expand.assert_called_once()
+
+
+def test_base_only_prompt_logprobs_skip_unmapped_sampler_rows() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True)
+    # Two requests with two prompt tokens each. Only two sampler rows
+    # were populated. The tail can contain arbitrary out-of-range slots.
+    wrapper.indices_len[:2] = [4, 2]
+    wrapper._token_lora_indices.fill_(-1)
+    wrapper._sampler_indices = torch.tensor([-1, -1, 99, 99])
+    logits = torch.randn(4, 8)
+    original = logits.clone()
+    wrapper.add_lora_logits(logits, torch.ones(4, 4), torch.ones(3, 4, 4), torch.ones(3, 8, 4), 1.0)
+    wrapper.bgmv_shrink.assert_not_called()
+    wrapper.bgmv_expand.assert_not_called()
+    torch.testing.assert_close(logits, original)
 
 
 def test_punica_wrapper_is_collected_from_global_registry() -> None:
