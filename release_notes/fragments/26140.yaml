@@ -1,6 +1,0 @@
-pr: 26140
-entries:
-  - category: bugfix
-    text: >-
-      Fixed a startup error for Kimi K3 and K3.1 when using AscendStore with
-      `--use-replayssm` and `--no-enable-prefix-caching`.
