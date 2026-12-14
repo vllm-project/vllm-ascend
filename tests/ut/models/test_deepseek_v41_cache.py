@@ -44,7 +44,7 @@ from vllm_ascend.attention.dsa_v41 import (
     scatter_cache_sk,
 )
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder, get_ascend_kv_cache_config_from_groups
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -92,8 +92,6 @@ def _pool_bytes_per_block(runtime, groups):
 
 def _plan_from_bytes(runtime, groups, available_bytes):
     blocks = available_bytes // _pool_bytes_per_block(runtime, groups)
-    if vllm_version_is("0.34.0"):
-        return get_ascend_kv_cache_config_from_groups(runtime, groups, blocks)
     return AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, _planner_groups(groups), blocks)
 
 

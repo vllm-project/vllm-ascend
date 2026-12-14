@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.6-35B-A3B is a sparse MoE model in the Qwen3.6 family, with 35B total parameters and about 3B activated parameters per token. It uses the hybrid attention architecture used by Qwen3.5-style models, and is suitable for long-context online serving on Ascend hardware.
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-The `Qwen3.6-35B-A3B` model has been supported since vLLM-Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM-Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
+The `Qwen3.6-35B-A3B` model has been supported since vLLM Ascend `v0.18.0rc1`. For 950DT Products, use `v0.30.0` or later. This guide's deployment examples target vLLM Ascend `v0.30.0`; when using a newer version, check its release notes for configuration changes. The examples below use the version placeholder configured by the documentation build system.
 
 ## 2 Supported Features
 
@@ -42,7 +42,9 @@ It is recommended to download the model weight to the shared directory of multip
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 === "950DT Products"
 
@@ -120,7 +122,7 @@ Refer to [using docker](../../getting_started/installation.md#installation-prebu
     -it $IMAGE bash
     ```
 
-After entering the container, verify that vLLM and vLLM-Ascend can be imported:
+After entering the container, verify that vLLM and vLLM Ascend can be imported:
 
 ```shell
 python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
@@ -128,11 +130,11 @@ python -c "import vllm, vllm_ascend; print('vllm and vllm_ascend are ready')"
 
 ### 4.2 Source Code Installation
 
-You can also build and install `vllm-ascend` from source. Refer to [set up using python](../../getting_started/installation.md#installation-existing-cann-install).
+You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
 
 !!! note
 
-    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM-Ascend on Atlas 300I Duo:
+    For Atlas 300I Duo, source installation may pull in `triton` and `triton-ascend`. Uninstall them before running vLLM Ascend on Atlas 300I Duo:
 
     ```bash
     pip uninstall -y triton-ascend triton
@@ -162,6 +164,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
       --host 0.0.0.0 \
       --port 8000 \
+      --distributed-executor-backend mp \
       --served-model-name qwen3.6 \
       --trust-remote-code \
       --quantization ascend \
@@ -230,6 +233,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --host 0.0.0.0 \
       --port 8000 \
+      --distributed-executor-backend mp \
       --data-parallel-size 1 \
       --tensor-parallel-size 2 \
       --enable-expert-parallel \
@@ -275,6 +279,7 @@ Single-node deployment runs both Prefill and Decode on the same node. `Qwen3.6-3
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --host 127.0.0.1 \
       --port 8080 \
+      --distributed-executor-backend mp \
       --tensor-parallel-size 2 \
       --gpu-memory-utilization 0.90 \
       --max-num-seqs 16 \
@@ -322,9 +327,9 @@ This example deploys one Prefill (P) and one Decode (D) service on two NPUs of a
 | Prefill | 0 | 1 | 1 | 30060 | 55440 |
 | Decode | 1 | 1 | 1 | 30050 | 56460 |
 
-The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM-Ascend version on both sides and keep their KV transfer topology settings consistent.
+The `MooncakeConnectorV2` configuration below uses `ascend_local_comm_res_path=/etc/hixlep`. Follow the [950PR&950DT communication configuration guide](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md#950pr950dt-products-communication-configuration) to prepare HIXL endpoint files for physical devices 0 and 1, and mount the directory into the container at `/etc/hixlep`. Use the same vLLM Ascend version on both sides and keep their KV transfer topology settings consistent.
 
-Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+Start a 950DT container that can access devices 0 and 1, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mount to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
 ```bash
 -v /path/to/vllm-ascend:/workspace/vllm-ascend \
@@ -369,6 +374,7 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30060 \
+  --distributed-executor-backend mp \
   --served-model-name qwen3.6 \
   --trust-remote-code \
   --quantization ascend \
@@ -414,7 +420,7 @@ bash run_p.sh
 
 When the Prefill service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
-```text
+```output
 INFO:     Started server process [1817626]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -459,6 +465,7 @@ export LD_LIBRARY_PATH="/usr/local/Ascend/ascend-toolkit/latest/python/site-pack
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
   --host "$local_ip" \
   --port 30050 \
+  --distributed-executor-backend mp \
   --served-model-name qwen3.6 \
   --trust-remote-code \
   --quantization ascend \
@@ -504,7 +511,7 @@ bash run_d.sh
 
 When the Decode service starts, its terminal output includes lines similar to these. The process ID varies between runs:
 
-```text
+```output
 INFO:     Started server process [1817724]
 INFO:     Waiting for application startup.
 INFO:     Application startup complete.
@@ -563,9 +570,9 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     | Prefill | 4,5 | 2 | 1 | 30060 | 55440 |
     | Decode | 6,7 | 2 | 1 | 30050 | 56460 |
 
-    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM-Ascend, CANN, and Mooncake versions on both sides.
+    Use the bundled Mooncake library and prepare A3 communication according to the [Mooncake PD guide](../features/pd_disaggregation_mooncake_multi_node.md). The 950PR/950DT HIXL endpoint files and `ascend_local_comm_res_path` are not needed for this A3 example. Use matching vLLM, vLLM Ascend, CANN, and Mooncake versions on both sides.
 
-    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM-Ascend version:
+    Start an A3 container that can access devices 4,5,6,7, using the container setup in [Section 4.1](#41-docker-image-installation). To run the proxy inside that container, add the following bind mounts to the `docker run` command, pointing to a host checkout that matches the installed vLLM Ascend version:
 
     ```bash
     -v /path/to/vllm-ascend:/workspace/vllm-ascend \
@@ -663,7 +670,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     If the Prefill service starts successfully, information similar to the following example is displayed (the process ID varies):
 
-    ```text
+    ```output
     INFO:     Started server process [44611]
     INFO:     Waiting for application startup.
     INFO:     Application startup complete.
@@ -766,7 +773,7 @@ HTTP health checks confirm only that the processes are ready; they do not verify
 
     If the Decode service starts successfully, information similar to the following example is displayed (the process ID varies):
 
-    ```text
+    ```output
     INFO:     Started server process [44612]
     INFO:     Waiting for application startup.
     INFO:     Application startup complete.
@@ -823,6 +830,10 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     Profiling is optional. To collect traces, export `VLLM_SERVER_DEV_MODE=1` and add `--profiler-config` to the relevant service command with a writable, service-specific `torch_profiler_dir`. Mount that output directory into the container. Validate this example on A3 hardware before relying on it; no PD performance result is implied by the starting parameters.
 
 ### 5.4 Pooled Prefill-Decode Disaggregation
+
+!!! warning "Validation only"
+
+    The [model support matrix](../../user_guide/support_matrix/supported_models.md) lists non-layerwise MemCache KV pooling as unsupported for Qwen3.6-35B-A3B on A3 and 950DT. Use the examples in this section to validate the configurations.
 
 Add a shared MemCache DRAM KV cache pool to the ordinary PD deployment for your hardware. Prefill (P) looks up and stores reusable prefixes through AscendStore. Decode (D) pulls the current request's KV from P through `MooncakeConnectorV2`.
 
@@ -1028,7 +1039,7 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
     This example uses `device_sdma` for HCCS and requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) for A3 requirements.
 
-    Save the following as `mmc-local.conf` in the configuration directory for both P and D. Replace `<META_SERVICE_IP>` with the address chosen in [Section 5.4.1](#541-prepare-memcache). The AscendStore workers initialize LocalService inside vLLM.
+    Save the following as `mmc-local.conf` in the configuration directory for both P and D. Replace `<META_SERVICE_IP>` with the address chosen in [Section 5.4.1](#541-prepare-memcache). AscendStore workers in vLLM connect to the pool without contributing memory. The standalone LocalService on each A3 host provides the pool DRAM.
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:55037
@@ -1036,12 +1047,12 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 40GB
+    ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
 
-    This example requests `40GB` per LocalService instance. If P and D register four instances in total, the pool can require `160GB` of host DRAM. Check available host memory with `free -h` and set `ock.mmc.local_service.dram.size` before startup, leaving memory for vLLM and the operating system.
+    Copy the file to `mmc-local-standalone.conf` and set the copy's `dram.size` to the desired pool capacity on this host, for example `160GB`. Check available host memory with `free -h` and leave memory for vLLM and the operating system. Source `memcache-env.sh` and follow the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) to start the provider after MetaService and before P and D.
 
     ##### Update the P and D launchers
 
@@ -1144,7 +1155,12 @@ curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERV
 
 #### 5.4.3 Start and verify the pooled service
 
-1. For this verification, export `VLLM_SERVER_DEV_MODE=1` in the Prefill terminal before starting Prefill. After MetaService is ready, run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
+1. For this verification, export `VLLM_SERVER_DEV_MODE=1` in the Prefill terminal before starting Prefill. Wait for MetaService to be ready.
+
+    For MemCache deployments on A3, also wait for the standalone provider to register its DRAM.
+
+    Run `bash run_p.sh` and `bash run_d.sh` in separate terminals. Verify LocalService registration and DRAM capacity in the MemCache logs or at the configured MetaService metrics endpoint.
+
 2. Check both P and D `/health` endpoints on the service IP and HTTP ports `30060` and `30050`. Once both respond successfully, follow [Section 5.3.3](#533-proxy-and-functional-verification) for A3 or [Section 5.2.3](#523-proxy-and-functional-verification) for 950DT to start the Pull proxy and send a short generation request. Check that the request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
 3. Send a long prompt to model `qwen3.6` through the proxy. Wait for the Prefill logs to confirm that the prefix has been saved to MemCache.
 4. Clear the local NPU prefix cache by sending the following request directly to Prefill. Replace `<PREFILL_IP>` with the Prefill service IP. `reset_external=false` preserves the stored prefix in the shared DRAM pool.
@@ -1252,6 +1268,10 @@ Recommended tuning order:
 for cold requests that share a long prefix and have different suffixes.
 Check HBM usage, since retaining more checkpoints can increase cache use.
 
+**Hybrid block size and prefix-cache hit rate.** Qwen3.6-35B-A3B uses a hybrid attention architecture, so the effective block size is derived at startup so that one attention page can index the recurrent-state cache page: it is computed from the per-NPU recurrent state size and the per-token attention KV size, and the `--block-size` CLI value acts only as a lower bound. For Qwen3.6-35B-A3B the resolved value is `1152` when the KV cache uses the default bf16 dtype; with `--kv-cache-dtype mxfp8` the C8 kernel block is `512` tokens, so the value is a multiple of `512` and is not `1152`. The startup log line containing `Setting attention block size to <N> tokens` reports the value for the current configuration (for the default bf16 case, `<N>` is `1152`). Check this log line instead of assuming the CLI value took effect, and compare that value across releases when upgrading (the derivation depends on the recurrent state size and the alignment rules of each version), re-baselining prefix-cache-sensitive benchmarks before drawing performance conclusions.
+
+By default, prefix caching matches whole blocks only, so a shared prefix aligned to the block boundary (a multiple of the resolved block size) achieves the maximum hit rate, while a prefix just inside a block boundary leaves a residual that must be recomputed on every request. When `--prefix-match-unit` is set, hits can also land inside a physical block, so aligning the shared prefix to that unit is enough and the residual can be reused (see the [Qwen3.8-27B tutorial](./Qwen3.8-27B.md) for the trade-offs). When the shared prefix is a system prompt under your control, size it to a multiple of the resolved block size (or of the configured prefix match unit).
+
 ### 9.3 Model-Specific Optimizations
 
 | Optimization | Enablement | Benefit | Notes |
@@ -1264,7 +1284,7 @@ Check HBM usage, since retaining more checkpoints can increase cache use.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section only covers model-specific issues for Qwen3.6-35B-A3B.
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3.6-35B-A3B and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
 
 ### 10.1 Why does the service report OOM during startup or soon after accepting requests?
 
@@ -1281,3 +1301,7 @@ For common environment, installation, and general parameter issues, refer to [Pu
 **Cause:** Prefix caching only helps when requests share reusable prefixes. For random prompts or low cache hit rates, it may add memory pressure without visible gains.
 
 **Solution:** Enable prefix caching for repeated-prefix workloads. For random benchmark datasets or memory-constrained long-context workloads, compare with `--no-enable-prefix-caching`.
+
+### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
