@@ -300,9 +300,9 @@ class TestC8MXFPPerStepDerivations(TestBase):
         self.assertIs(first[1], second[1])
 
     def test_lengths_are_sanitized(self):
-        # -1 padding clamps to 0, and cummax keeps the boundaries monotonic
-        # so cu_seqlens_q[-1] still equals the token total.
-        self.attn_metadata.query_start_loc_gpu = torch.tensor([0, 4, 8, -1, -1], dtype=torch.int32)
+        # A stale boundary from a larger batch must clamp to the current
+        # token count before cummax repairs the trailing -1 padding.
+        self.attn_metadata.query_start_loc_gpu = torch.tensor([0, 4, 8, 16, -1], dtype=torch.int32)
         self.attn_metadata.seq_lens_gpu = torch.tensor([10, 20, 0, 0], dtype=torch.int32)
         cu_seqlens_q, seqused_kv = self.impl._qfa_step_lengths(self.attn_metadata, 8)
         self.assertEqual(cu_seqlens_q.tolist(), [0, 4, 8, 8, 8])

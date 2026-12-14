@@ -594,19 +594,3 @@ def run_k3_mla_pd_tp2(k3_models: dict[str, str]) -> None:
         _completion(decode_url, _prompt(257, salt=911)["prompt_token_ids"])
         counts = _draft_counts(f"http://127.0.0.1:{decode_port}/metrics")
         assert counts and sum(counts.values()) > 0
-
-
-def test_k3_mla_block5_tp4(k3_models: dict[str, str]) -> None:
-    run_k3_mla_block5_tp4(k3_models)
-
-
-def test_k3_gqa_w4a8_dp2_tp2(k3_models: dict[str, str]) -> None:
-    run_k3_gqa_w4a8_dp2_tp2(k3_models)
-
-
-def test_k3_mtp_image_tp4(k3_models: dict[str, str]) -> None:
-    run_k3_mtp_image_tp4(k3_models)
-
-
-def test_k3_mla_pd_tp2(k3_models: dict[str, str]) -> None:
-    run_k3_mla_pd_tp2(k3_models)

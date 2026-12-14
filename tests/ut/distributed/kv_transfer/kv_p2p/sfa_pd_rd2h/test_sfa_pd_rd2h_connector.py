@@ -1188,6 +1188,8 @@ def test_prefill_to_decode_tp_rank_mapping(p_tp, d_tp, p_rank, expected_d_rank):
         (3, 4, 1012),
         # Unequal-TP decode side (D tp_size=4), wider DP.
         (5, 4, 1020),
+        # The stride follows decode TP even at the same global DP rank.
+        (5, 2, 1010),
     ],
 )
 def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, tp_size, expected_port):
