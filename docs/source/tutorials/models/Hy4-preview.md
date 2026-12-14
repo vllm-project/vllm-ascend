@@ -163,7 +163,9 @@ Startup order:
 
 1. First execute the following script in the container on Node 1 (rank 0, including the API).
 2. After seeing the `Started DP Coordinator process` log, execute the corresponding script in the container on Node 2.
-3. After about 10 minutes, seeing `Application startup complete` indicates that the service is ready. The startup time is related to the disk read/write speed of the weights, etc.
+3. Wait for `Application startup complete` on Node 1 before sending requests. Startup time depends on the disk read speed and engine initialization on both nodes.
+
+Loading the 762 GB weights and initializing both engines can exceed the default 600-second readiness timeout. Both scripts below set `VLLM_ENGINE_READY_TIMEOUT_S=3600` (one hour) so the API server can wait for the engines instead of exiting before they are ready. Increase this value on both nodes if startup takes longer. A longer timeout does not resolve a missing or unreachable peer; start Node 2 as soon as the DP coordinator is ready.
 
 **Node 1 script:**
 
@@ -188,6 +190,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=${NIC}
 export GLOO_SOCKET_IFNAME=${NIC}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
 
 # Ensure the model path matches the directory recorded during download
 vllm serve ${MODEL} \
@@ -235,6 +238,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=${NIC}
 export GLOO_SOCKET_IFNAME=${NIC}
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export VLLM_ENGINE_READY_TIMEOUT_S=3600
 
 # Ensure the model path matches the directory recorded during download
 vllm serve ${MODEL} \
@@ -261,7 +265,7 @@ vllm serve ${MODEL} \
 
 > Note: `--data-parallel-address` is set to the local IP (i.e., the coordinator) on Node 1, and to the head node IP on Node 2; `--data-parallel-start-rank` is only set on the headless node.
 
-Because the weights are large, the load time is related to the disk read speed, and the first load usually takes about 10 minutes. The following logs indicate that the service has been started successfully:
+Loading the weights can take more than 10 minutes, depending on the disk read speed. The following logs indicate that the service has started successfully:
 
 ```output
 INFO:     Started server process [PID]
