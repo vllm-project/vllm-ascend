@@ -61,6 +61,16 @@ def test_rms_norm_cast_only_uses_supported_fused_operator(device, custom_ops):
         op.assert_not_called()
 
 
+def test_rms_norm_dynamic_quant_calls_cann_python_entry():
+    x, weight = torch.randn(2, 8, dtype=torch.float16), torch.ones(8, dtype=torch.float16)
+    outputs = (torch.empty_like(x, dtype=torch.int8), torch.empty(2, dtype=torch.float32))
+    official = mock.Mock(return_value=outputs)
+    with mock.patch.dict("sys.modules", {"cann_ops_nn": SimpleNamespace(rms_norm_dynamic_quant=official)}):
+        result = BaseDeviceAdaptor.rms_norm_dynamic_quant(x, weight, epsilon=1e-6)
+    official.assert_called_once_with(x, weight, epsilon=1e-6)
+    assert result is outputs
+
+
 @pytest.mark.parametrize(
     ("dtype_kind", "policy", "expected_scale_alg"),
     [
