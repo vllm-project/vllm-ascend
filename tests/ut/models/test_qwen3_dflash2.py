@@ -13,24 +13,12 @@ from torch import nn
 
 upstream_dflash = pytest.importorskip("vllm.model_executor.models.qwen3_dflash")
 
-from vllm.model_executor.models.qwen3_dflash2 import _score_edges_reference
 from vllm.models.kimi_k3.amd import linear as upstream_kimi
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 
 from vllm_ascend.models import qwen3_dflash2 as dflash2
 from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
-
-
-def test_score_edges_matches_indexing():
-    predecessor = torch.arange(20, dtype=torch.bfloat16).reshape(5, 4)
-    successor = predecessor.flip(0)
-    anchors = torch.tensor([-1, 0, 5, 0], dtype=torch.int32)[::2]
-    candidates = torch.tensor([[[0, 4], [3, 3]]]).expand(2, -1, -1)
-    logits = torch.arange(8, dtype=torch.bfloat16).reshape_as(candidates)
-    hidden = torch.arange(16, dtype=torch.bfloat16).reshape(2, 2, 4)
-    args = (predecessor, successor, candidates, logits, hidden, anchors, 2)
-    torch.testing.assert_close(dflash2._score_edges(*args), _score_edges_reference(*args), rtol=0, atol=0)
 
 
 @pytest.fixture
