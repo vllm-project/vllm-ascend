@@ -19,6 +19,21 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
+from vllm_ascend.ops.triton.triton_utils import (
+    extract_slice,
+    get_vectorcore_num,
+    init_device_properties_triton,
+    insert_slice,
+)
+
+
+def _get_vectorcore_num() -> int:
+    try:
+        return int(get_vectorcore_num())
+    except AssertionError:
+        init_device_properties_triton()
+        return int(get_vectorcore_num())
+
 
 _FUSED_INDEX_HEAD_DIM = 128
 _PACKED_KEY_WORDS = _FUSED_INDEX_HEAD_DIM // 2  # Two BF16 key values per INT32 word.
@@ -143,7 +158,88 @@ def _store_qsa_rows_kernel(
         tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
-@triton.jit(do_not_specialize=("stride_compressed_slots",))
+@triton.jit
+def _pool_qsa_group(
+    raw_keys_ptr,
+    compressor_state_cache_ptr,
+    source_row_map_ptr,
+    raw_row_stride,
+    stride_raw_dim,
+    state_block_stride,
+    state_token_stride,
+    stride_compressor_state_dim,
+    end_position,
+    chunk_start_position,
+    query_row_start,
+    query_row_end,
+    num_rows_i64,
+    num_source_rows_i64,
+    compressor_state_block,
+    valid_compressor_state_block,
+    dims,
+    dim_mask,
+    COMPRESSOR_STATE_SIZE: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    USE_SOURCE_ROW_MAP: tl.constexpr,
+):
+    """Accumulate one completed QSA group from current chunk keys and ring history."""
+    first_position = end_position - (COMPRESS_RATIO - 1)
+    accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for group_offset in tl.static_range(COMPRESS_RATIO):
+        position = first_position + group_offset
+        if position >= chunk_start_position:
+            raw_row = query_row_start + position - chunk_start_position
+            if (raw_row >= 0) & (raw_row >= query_row_start) & (raw_row < query_row_end) & (raw_row < num_rows_i64):
+                if USE_SOURCE_ROW_MAP:
+                    source_row = tl.load(source_row_map_ptr + raw_row).to(tl.int64)
+                else:
+                    source_row = raw_row
+                if (source_row >= 0) & (source_row < num_source_rows_i64):
+                    accumulator += tl.load(
+                        raw_keys_ptr + source_row * raw_row_stride + dims * stride_raw_dim,
+                        mask=dim_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+        elif valid_compressor_state_block:
+            ring_slot = position % COMPRESSOR_STATE_SIZE
+            accumulator += tl.load(
+                compressor_state_cache_ptr
+                + compressor_state_block * state_block_stride
+                + ring_slot * state_token_stride
+                + dims * stride_compressor_state_dim,
+                mask=dim_mask,
+                other=0.0,
+            ).to(tl.float32)
+    return accumulator
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_raw_row",
+        "stride_raw_positions_row",
+        "stride_raw_positions_dim",
+        "stride_compressor_state_block",
+        "stride_compressor_state_token",
+        "stride_rope_block",
+        "stride_rope_token",
+        "stride_compressor_state_table_req",
+        "stride_compressed_slots",
+        "stride_pooled_row",
+        "stride_positions_row",
+        "num_rows",
+        "num_source_rows",
+        "num_compressor_state_blocks",
+        "num_requests",
+        "rotary_cache_rows",
+        "rotary_cache_stride",
+        "compressed_stride_block",
+        "compressed_stride_token",
+        "compressed_scale_stride_block",
+        "compressed_scale_stride_token",
+        "compressed_num_slots",
+    ]
+)
 def _compress_qsa_groups_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -187,15 +283,15 @@ def _compress_qsa_groups_kernel(
     rotary_cache_ptr=None,
     compressed_cache_ptr=None,
     compressed_scales_ptr=None,
-    ROTARY_CACHE_ROWS: tl.constexpr = 0,
-    ROTARY_CACHE_STRIDE: tl.constexpr = 0,
-    COMPRESSED_STRIDE_BLOCK: tl.constexpr = 0,
-    COMPRESSED_STRIDE_TOKEN: tl.constexpr = 0,
+    rotary_cache_rows=0,
+    rotary_cache_stride=0,
+    compressed_stride_block=0,
+    compressed_stride_token=0,
     COMPRESSED_STRIDE_DIM: tl.constexpr = 0,
-    COMPRESSED_SCALE_STRIDE_BLOCK: tl.constexpr = 0,
-    COMPRESSED_SCALE_STRIDE_TOKEN: tl.constexpr = 0,
+    compressed_scale_stride_block=0,
+    compressed_scale_stride_token=0,
     COMPRESSED_PAGE_SIZE: tl.constexpr = 1,
-    COMPRESSED_NUM_SLOTS: tl.constexpr = 0,
+    compressed_num_slots=0,
     NORM_EPS: tl.constexpr = 1e-6,
     FUSE_NORM_STORE: tl.constexpr = False,
     FUSE_C8_STORE: tl.constexpr = False,
@@ -205,190 +301,293 @@ def _compress_qsa_groups_kernel(
     MROPE_SECTION_H: tl.constexpr = _FUSED_MROPE_SECTIONS[1],
     MROPE_SECTION_W: tl.constexpr = _FUSED_MROPE_SECTIONS[2],
 ) -> None:
-    row = tl.program_id(0)
+    """Persistent 1D-DMA QSA group pooling with optional fused Norm/MRoPE/store."""
+    # Partition contiguous row spans across physical AIV cores. Contiguous
+    # chunks keep all cores balanced when COMPRESS_RATIO divides core count
+    # (e.g. ratio=4 with 40/48 cores) and preserve L2 cache locality.
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    base_rows = num_rows // num_progs
+    remainder = num_rows % num_progs
+    if pid < remainder:
+        loop_rows = base_rows + 1
+        row_start = pid * loop_rows
+    else:
+        loop_rows = base_rows
+        row_start = pid * base_rows + remainder
+
     dims = tl.arange(0, BLOCK_D)
-    request = tl.load(token_to_req_ptr + row)
-    end_position = tl.load(logical_positions_ptr + row)
-    compressed_slot = tl.load(compressed_slots_ptr + row.to(tl.int64) * stride_compressed_slots)
-    valid_request = (request >= 0) & (request < num_requests)
-    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
-    query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0)
-    query_row_end = tl.load(query_start_loc_ptr + safe_request + 1, mask=valid_request, other=0)
-    chunk_start_position = end_position - (row - query_row_start)
-    compressor_state_block = tl.load(
-        compressor_state_table_ptr + safe_request * stride_compressor_state_table_req,
-        mask=valid_request,
-        other=-1,
-    )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
-        compressor_state_block < num_compressor_state_blocks
-    )
-    valid_row = (
-        (row < num_rows)
-        & valid_request
-        & (row >= query_row_start)
-        & (row < query_row_end)
-        & (end_position >= COMPRESS_RATIO - 1)
-        & (compressed_slot >= 0)
-    )
-    accumulator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dim_mask = dims < HEAD_DIM
+    HALF_ROPE: tl.constexpr = ROTARY_DIM // 2
 
-    for group_offset in tl.range(0, COMPRESS_RATIO):
-        position = end_position - (COMPRESS_RATIO - 1 - group_offset)
-        use_raw = position >= chunk_start_position
-        raw_row = query_row_start + position - chunk_start_position
-        raw_row_valid = (raw_row >= query_row_start) & (raw_row < query_row_end) & (raw_row < num_rows)
-        source_row = raw_row
-        if USE_SOURCE_ROW_MAP:
-            safe_map_row = tl.minimum(
-                tl.maximum(raw_row, 0),
-                num_rows - 1,
-            ).to(tl.int64)
-            source_row = tl.load(
-                source_row_map_ptr + safe_map_row,
-                mask=valid_row & use_raw & raw_row_valid,
-                other=0,
-            )
-        source_valid = (source_row >= 0) & (source_row < num_source_rows)
-        safe_source_row = tl.minimum(
-            tl.maximum(source_row, 0),
-            num_source_rows - 1,
-        ).to(tl.int64)
-        raw_values = tl.load(
-            raw_keys_ptr + safe_source_row * stride_raw_row + dims * stride_raw_dim,
-            mask=valid_row & use_raw & raw_row_valid & source_valid & (dims < HEAD_DIM),
-            other=0.0,
-        ).to(tl.float32)
-        compressor_state_values = tl.load(
-            compressor_state_cache_ptr
-            + tl.maximum(compressor_state_block, 0).to(tl.int64) * stride_compressor_state_block
-            + (position % COMPRESSOR_STATE_SIZE) * stride_compressor_state_token
-            + dims * stride_compressor_state_dim,
-            mask=valid_row & ~use_raw & valid_compressor_state_block & (dims < HEAD_DIM),
-            other=0.0,
-        ).to(tl.float32)
-        accumulator += tl.where(use_raw, raw_values, compressor_state_values)
+    zero_i64 = tl.zeros((), dtype=tl.int64)
+    num_rows_i64 = zero_i64 + num_rows
+    num_source_rows_i64 = zero_i64 + num_source_rows
+    num_requests_i64 = zero_i64 + num_requests
+    num_state_blocks_i64 = zero_i64 + num_compressor_state_blocks
+    raw_row_stride = zero_i64 + stride_raw_row
+    raw_pos_row_stride = zero_i64 + stride_raw_positions_row
+    raw_pos_dim_stride = zero_i64 + stride_raw_positions_dim
+    state_block_stride = zero_i64 + stride_compressor_state_block
+    state_token_stride = zero_i64 + stride_compressor_state_token
+    rope_block_stride = zero_i64 + stride_rope_block
+    rope_token_stride = zero_i64 + stride_rope_token
+    table_req_stride = zero_i64 + stride_compressor_state_table_req
+    comp_slots_stride = zero_i64 + stride_compressed_slots
+    pooled_row_stride = zero_i64 + stride_pooled_row
+    pos_out_row_stride = zero_i64 + stride_positions_row
 
-    if not FUSE_NORM_STORE:
-        tl.store(
-            pooled_ptr + row * stride_pooled_row + dims * stride_pooled_dim,
-            accumulator / COMPRESS_RATIO,
-            mask=(row < num_rows) & (dims < HEAD_DIM),
-        )
-
-    position_dims = tl.arange(0, 4)
-    first_position = end_position - COMPRESS_RATIO + 1
-    if LOAD_ROPE_POSITIONS:
-        first_from_raw = first_position >= chunk_start_position
-        raw_first_row = query_row_start + first_position - chunk_start_position
-        raw_first_row_valid = (
-            (raw_first_row >= query_row_start) & (raw_first_row < query_row_end) & (raw_first_row < num_rows)
-        )
-        first_source_row = raw_first_row
-        if USE_SOURCE_ROW_MAP:
-            safe_first_map_row = tl.minimum(
-                tl.maximum(raw_first_row, 0),
-                num_rows - 1,
-            ).to(tl.int64)
-            first_source_row = tl.load(
-                source_row_map_ptr + safe_first_map_row,
-                mask=valid_row & first_from_raw & raw_first_row_valid,
-                other=0,
-            )
-        first_source_valid = (first_source_row >= 0) & (first_source_row < num_source_rows)
-        safe_first_source_row = tl.minimum(
-            tl.maximum(first_source_row, 0),
-            num_source_rows - 1,
-        ).to(tl.int64)
-        raw_position_values = tl.load(
-            raw_positions_ptr
-            + safe_first_source_row * stride_raw_positions_row
-            + position_dims * stride_raw_positions_dim,
-            mask=valid_row & first_from_raw & raw_first_row_valid & first_source_valid & (position_dims < 3),
-            other=0,
-        )
-        compressor_state_position_values = tl.load(
-            rope_cache_ptr
-            + tl.maximum(compressor_state_block, 0).to(tl.int64) * stride_rope_block
-            + (first_position % COMPRESSOR_STATE_SIZE) * stride_rope_token
-            + position_dims * stride_rope_dim,
-            mask=valid_row & ~first_from_raw & valid_compressor_state_block & (position_dims < 3),
-            other=0,
-        )
-        position_values = tl.where(
-            first_from_raw,
-            raw_position_values,
-            compressor_state_position_values,
-        )
-    else:
-        position_values = tl.where(valid_row, first_position, 0)
-    position_values = tl.where(valid_row, position_values, 0)
     if FUSE_NORM_STORE:
-        # Keep the original materialization boundaries: pooling, normalization,
-        # both rotary products and the final add/sub all round to BF16.
-        pooled = (accumulator / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
-        weight = tl.load(norm_weight_ptr + dims, mask=dims < HEAD_DIM, other=0).to(tl.float32) + 1.0
-        variance = tl.sum(pooled * pooled, axis=0) / HEAD_DIM
-        normalized = (pooled * tl.rsqrt(variance + NORM_EPS) * weight).to(tl.bfloat16)
-        HALF_ROPE: tl.constexpr = ROTARY_DIM // 2
-        offsets = dims % HALF_ROPE
-        # MRoPE assigns rotary pairs to interleaved t/h/w axes (0/1/2).
-        # Multiplying section counts by 3 converts them to interleaved cutoffs.
-        axis = tl.where(
-            (offsets % 3 == 1) & (offsets < 3 * MROPE_SECTION_H),
-            1,
-            tl.where((offsets % 3 == 2) & (offsets < 3 * MROPE_SECTION_W), 2, 0),
-        )
-        if LOAD_ROPE_POSITIONS:
-            # Ascend gather cannot take INT64 data. Each reduction keeps one
-            # exact position from the four lanes and ignores the padding lane.
-            pos_t = tl.sum(tl.where(position_dims == 0, position_values, 0), axis=0)
-            pos_h = tl.sum(tl.where(position_dims == 1, position_values, 0), axis=0)
-            pos_w = tl.sum(tl.where(position_dims == 2, position_values, 0), axis=0)
-            rotary_position = tl.where(axis == 0, pos_t, tl.where(axis == 1, pos_h, pos_w))
-        else:
-            rotary_position = position_values
-        rotary_position = tl.minimum(tl.maximum(rotary_position, 0), ROTARY_CACHE_ROWS - 1)
-        cache_row = rotary_cache_ptr + rotary_position.to(tl.int64) * ROTARY_CACHE_STRIDE
-        cos = tl.load(cache_row + offsets, mask=dims < ROTARY_DIM, other=1).to(tl.float32)
-        sin = tl.load(cache_row + offsets + HALF_ROPE, mask=dims < ROTARY_DIM, other=0).to(tl.float32)
-        partner_dims = tl.where(dims < HALF_ROPE, dims + HALF_ROPE, tl.where(dims < ROTARY_DIM, dims - HALF_ROPE, dims))
-        partner = tl.gather(normalized, partner_dims, axis=0)
-        product_cos = (normalized * cos).to(tl.bfloat16)
-        product_sin = (partner * sin).to(tl.bfloat16)
-        rotated = (product_cos + tl.where(dims < HALF_ROPE, -product_sin, product_sin)).to(tl.bfloat16)
-        values = tl.where(dims < ROTARY_DIM, rotated, normalized)
-        # Match the old store mask, including zero results for invalid owners.
-        valid_slot = (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS)
-        # Keep masked addresses in bounds, as in _store_qsa_rows_kernel.
-        slot = tl.minimum(tl.maximum(compressed_slot, 0), COMPRESSED_NUM_SLOTS - 1).to(tl.int64)
-        page = slot // COMPRESSED_PAGE_SIZE
-        token = slot % COMPRESSED_PAGE_SIZE
-        destination = (
-            compressed_cache_ptr
-            + page * COMPRESSED_STRIDE_BLOCK
-            + token * COMPRESSED_STRIDE_TOKEN
-            + dims * COMPRESSED_STRIDE_DIM
-        )
-        if FUSE_C8_STORE:
-            values_f32 = values.to(tl.float32)
-            scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values_f32), 0), C8_QMAX), C8_SMIN)
-            quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values_f32, scale))
-            quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
-            tl.store(destination, quantized, mask=valid_slot & (dims < HEAD_DIM))
-            tl.store(
-                compressed_scales_ptr + page * COMPRESSED_SCALE_STRIDE_BLOCK + token * COMPRESSED_SCALE_STRIDE_TOKEN,
-                scale.to(tl.float16),
-                mask=valid_slot,
-            )
-        else:
-            tl.store(destination, values, mask=valid_slot & (dims < HEAD_DIM))
+        # Hoist invariant norm weight and MRoPE axis masks once per AIV core.
+        weight = tl.load(norm_weight_ptr + dims, mask=dim_mask, other=0.0).to(tl.float32) + 1.0
+        rotary_offsets = tl.arange(0, HALF_ROPE)
+        rotary_mod3 = rotary_offsets - (rotary_offsets // 3) * 3
+        h_mask = (rotary_mod3 == 1) & (rotary_offsets < 3 * MROPE_SECTION_H)
+        w_mask = (rotary_mod3 == 2) & (rotary_offsets < 3 * MROPE_SECTION_W)
+        max_rotary_row = zero_i64 + rotary_cache_rows - 1
+        rotary_row_stride = zero_i64 + rotary_cache_stride
+        comp_block_stride = zero_i64 + compressed_stride_block
+        comp_token_stride = zero_i64 + compressed_stride_token
+        comp_scale_block_stride = zero_i64 + compressed_scale_stride_block
+        comp_scale_token_stride = zero_i64 + compressed_scale_stride_token
+        max_comp_slots = zero_i64 + compressed_num_slots
     else:
-        tl.store(
-            first_positions_ptr + row * stride_positions_row + position_dims * stride_positions_dim,
-            position_values,
-            mask=(row < num_rows) & (position_dims < 3),
-        )
+        position_dims = tl.arange(0, 4)
+
+    for row_offset in range(loop_rows):
+        row_i64 = (row_start + row_offset).to(tl.int64)
+        compressed_slot = tl.load(compressed_slots_ptr + row_i64 * comp_slots_stride).to(tl.int64)
+        if FUSE_NORM_STORE:
+            active_slot = (compressed_slot >= 0) & (compressed_slot < max_comp_slots)
+        else:
+            active_slot = compressed_slot >= 0
+            pooled_dst = pooled_ptr + row_i64 * pooled_row_stride + dims * stride_pooled_dim
+            pos_dst = first_positions_ptr + row_i64 * pos_out_row_stride + position_dims * stride_positions_dim
+
+        # Skip non-group rows (typically 75% of tokens for ratio=4) before
+        # touching request metadata, history rings, norm, or rotary cache.
+        if active_slot:
+            request = tl.load(token_to_req_ptr + row_i64).to(tl.int64)
+            end_position = tl.load(logical_positions_ptr + row_i64).to(tl.int64)
+            valid_request = (request >= 0) & (request < num_requests_i64)
+            safe_request = tl.minimum(tl.maximum(request, 0), num_requests_i64 - 1)
+            query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0).to(tl.int64)
+            query_row_end = tl.load(query_start_loc_ptr + safe_request + 1, mask=valid_request, other=0).to(tl.int64)
+            chunk_start_position = end_position - (row_i64 - query_row_start)
+            compressor_state_block = tl.load(
+                compressor_state_table_ptr + safe_request * table_req_stride,
+                mask=valid_request,
+                other=-1,
+            ).to(tl.int64)
+            valid_compressor_state_block = (compressor_state_block >= 0) & (
+                compressor_state_block < num_state_blocks_i64
+            )
+            valid_row = (
+                valid_request
+                & (row_i64 >= query_row_start)
+                & (row_i64 < query_row_end)
+                & (end_position >= COMPRESS_RATIO - 1)
+            )
+            if FUSE_NORM_STORE:
+                page = compressed_slot // COMPRESSED_PAGE_SIZE
+                token = compressed_slot % COMPRESSED_PAGE_SIZE
+                destination = (
+                    compressed_cache_ptr
+                    + page * comp_block_stride
+                    + token * comp_token_stride
+                    + dims * COMPRESSED_STRIDE_DIM
+                )
+            if valid_row:
+                accumulator = _pool_qsa_group(
+                    raw_keys_ptr,
+                    compressor_state_cache_ptr,
+                    source_row_map_ptr,
+                    raw_row_stride,
+                    stride_raw_dim,
+                    state_block_stride,
+                    state_token_stride,
+                    stride_compressor_state_dim,
+                    end_position,
+                    chunk_start_position,
+                    query_row_start,
+                    query_row_end,
+                    num_rows_i64,
+                    num_source_rows_i64,
+                    compressor_state_block,
+                    valid_compressor_state_block,
+                    dims,
+                    dim_mask,
+                    COMPRESSOR_STATE_SIZE,
+                    COMPRESS_RATIO,
+                    BLOCK_D,
+                    USE_SOURCE_ROW_MAP,
+                )
+                first_position = end_position - COMPRESS_RATIO + 1
+                if FUSE_NORM_STORE:
+                    if LOAD_ROPE_POSITIONS:
+                        pos_t = zero_i64
+                        pos_h = zero_i64
+                        pos_w = zero_i64
+                        if first_position >= chunk_start_position:
+                            raw_first_row = query_row_start + first_position - chunk_start_position
+                            if (
+                                (raw_first_row >= 0)
+                                & (raw_first_row >= query_row_start)
+                                & (raw_first_row < query_row_end)
+                                & (raw_first_row < num_rows_i64)
+                            ):
+                                if USE_SOURCE_ROW_MAP:
+                                    first_source_row = tl.load(source_row_map_ptr + raw_first_row).to(tl.int64)
+                                else:
+                                    first_source_row = raw_first_row
+                                if (first_source_row >= 0) & (first_source_row < num_source_rows_i64):
+                                    pos_base = raw_positions_ptr + first_source_row * raw_pos_row_stride
+                                    pos_t = tl.load(pos_base).to(tl.int64)
+                                    pos_h = tl.load(pos_base + raw_pos_dim_stride).to(tl.int64)
+                                    pos_w = tl.load(pos_base + 2 * raw_pos_dim_stride).to(tl.int64)
+                        elif valid_compressor_state_block:
+                            ring_pos_slot = first_position % COMPRESSOR_STATE_SIZE
+                            pos_base = (
+                                rope_cache_ptr
+                                + compressor_state_block * rope_block_stride
+                                + ring_pos_slot * rope_token_stride
+                            )
+                            pos_t = tl.load(pos_base).to(tl.int64)
+                            pos_h = tl.load(pos_base + stride_rope_dim).to(tl.int64)
+                            pos_w = tl.load(pos_base + 2 * stride_rope_dim).to(tl.int64)
+                        pos_t = tl.minimum(tl.maximum(pos_t, 0), max_rotary_row)
+                        pos_h = tl.minimum(tl.maximum(pos_h, 0), max_rotary_row)
+                        pos_w = tl.minimum(tl.maximum(pos_w, 0), max_rotary_row)
+                        t_row = rotary_cache_ptr + pos_t * rotary_row_stride
+                        h_row = rotary_cache_ptr + pos_h * rotary_row_stride
+                        w_row = rotary_cache_ptr + pos_w * rotary_row_stride
+                        cos_t = tl.load(t_row + rotary_offsets).to(tl.float32)
+                        cos_h = tl.load(h_row + rotary_offsets).to(tl.float32)
+                        cos_w = tl.load(w_row + rotary_offsets).to(tl.float32)
+                        sin_t = tl.load(t_row + rotary_offsets + HALF_ROPE).to(tl.float32)
+                        sin_h = tl.load(h_row + rotary_offsets + HALF_ROPE).to(tl.float32)
+                        sin_w = tl.load(w_row + rotary_offsets + HALF_ROPE).to(tl.float32)
+                        cos = tl.where(h_mask, cos_h, tl.where(w_mask, cos_w, cos_t))
+                        sin = tl.where(h_mask, sin_h, tl.where(w_mask, sin_w, sin_t))
+                    else:
+                        pos_scalar = tl.minimum(tl.maximum(first_position, 0), max_rotary_row)
+                        cache_row = rotary_cache_ptr + pos_scalar * rotary_row_stride
+                        cos = tl.load(cache_row + rotary_offsets).to(tl.float32)
+                        sin = tl.load(cache_row + rotary_offsets + HALF_ROPE).to(tl.float32)
+
+                    # Keep the original materialization boundaries: pooling, normalization,
+                    # both rotary products and the final add/sub all round to BF16.
+                    # Reduce over [1, BLOCK_D] axis=1 to match triton_qsa_rmsnorm_mrope
+                    # and segmented QSA cache BF16 rounding on A5.
+                    pooled = (accumulator / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+                    pooled_row = pooled[None, :]
+                    variance = tl.sum(pooled_row * pooled_row, axis=1) / HEAD_DIM
+                    normalized = (pooled * tl.rsqrt(variance + NORM_EPS) * weight).to(tl.bfloat16)
+                    first = extract_slice(normalized, offsets=(0,), sizes=(HALF_ROPE,), strides=(1,))
+                    second = extract_slice(normalized, offsets=(HALF_ROPE,), sizes=(HALF_ROPE,), strides=(1,))
+                    first_cos = (first * cos).to(tl.bfloat16)
+                    second_sin = (second * sin).to(tl.bfloat16)
+                    second_cos = (second * cos).to(tl.bfloat16)
+                    first_sin = (first * sin).to(tl.bfloat16)
+                    rotated_first = (first_cos - second_sin).to(tl.bfloat16)
+                    rotated_second = (second_cos + first_sin).to(tl.bfloat16)
+                    values = insert_slice(normalized, rotated_first, offsets=(0,), sizes=(HALF_ROPE,), strides=(1,))
+                    values = insert_slice(
+                        values, rotated_second, offsets=(HALF_ROPE,), sizes=(HALF_ROPE,), strides=(1,)
+                    )
+                    if FUSE_C8_STORE:
+                        values_f32 = values.to(tl.float32)
+                        scale = tl.maximum(tl.div_rn(tl.max(tl.abs(values_f32), 0), C8_QMAX), C8_SMIN)
+                        quantized = tl.extra.cann.libdevice.nearbyint(tl.div_rn(values_f32, scale))
+                        quantized = tl.minimum(tl.maximum(quantized, -C8_QMAX), C8_QMAX).to(tl.int8)
+                        tl.store(destination, quantized, mask=dim_mask)
+                        tl.store(
+                            compressed_scales_ptr + page * comp_scale_block_stride + token * comp_scale_token_stride,
+                            scale.to(tl.float16),
+                        )
+                    else:
+                        tl.store(destination, values.to(compressed_cache_ptr.dtype.element_ty), mask=dim_mask)
+                else:
+                    tl.store(
+                        pooled_dst,
+                        (accumulator / COMPRESS_RATIO).to(pooled_ptr.dtype.element_ty),
+                        mask=dim_mask,
+                    )
+                    if LOAD_ROPE_POSITIONS:
+                        if first_position >= chunk_start_position:
+                            raw_first_row = query_row_start + first_position - chunk_start_position
+                            raw_first_valid = (
+                                (raw_first_row >= 0)
+                                & (raw_first_row >= query_row_start)
+                                & (raw_first_row < query_row_end)
+                                & (raw_first_row < num_rows_i64)
+                            )
+                            safe_raw_first_row = tl.minimum(tl.maximum(raw_first_row, 0), num_rows_i64 - 1)
+                            if USE_SOURCE_ROW_MAP:
+                                first_source_row = tl.load(
+                                    source_row_map_ptr + safe_raw_first_row,
+                                    mask=raw_first_valid,
+                                    other=0,
+                                ).to(tl.int64)
+                            else:
+                                first_source_row = raw_first_row
+                            first_source_valid = (
+                                raw_first_valid & (first_source_row >= 0) & (first_source_row < num_source_rows_i64)
+                            )
+                            safe_first_source_row = tl.minimum(tl.maximum(first_source_row, 0), num_source_rows_i64 - 1)
+                            position_values = tl.load(
+                                raw_positions_ptr
+                                + safe_first_source_row * raw_pos_row_stride
+                                + position_dims * raw_pos_dim_stride,
+                                mask=first_source_valid & (position_dims < 3),
+                                other=0,
+                            ).to(tl.int64)
+                        else:
+                            ring_pos_slot = first_position % COMPRESSOR_STATE_SIZE
+                            safe_state_block = tl.minimum(
+                                tl.maximum(compressor_state_block, 0), num_state_blocks_i64 - 1
+                            )
+                            position_values = tl.load(
+                                rope_cache_ptr
+                                + safe_state_block * rope_block_stride
+                                + ring_pos_slot * rope_token_stride
+                                + position_dims * stride_rope_dim,
+                                mask=valid_compressor_state_block & (position_dims < 3),
+                                other=0,
+                            ).to(tl.int64)
+                    else:
+                        position_values = tl.zeros((4,), dtype=tl.int64) + first_position
+                    tl.store(
+                        pos_dst,
+                        position_values.to(first_positions_ptr.dtype.element_ty),
+                        mask=position_dims < 3,
+                    )
+            elif FUSE_NORM_STORE:
+                # Match the legacy store mask, including zero results for invalid owners.
+                tl.store(
+                    destination,
+                    tl.zeros((BLOCK_D,), dtype=compressed_cache_ptr.dtype.element_ty),
+                    mask=dim_mask,
+                )
+                if FUSE_C8_STORE:
+                    tl.store(
+                        compressed_scales_ptr + page * comp_scale_block_stride + token * comp_scale_token_stride,
+                        tl.full((), C8_SMIN, dtype=tl.float32).to(tl.float16),
+                    )
+            else:
+                tl.store(pooled_dst, tl.zeros((BLOCK_D,), dtype=pooled_ptr.dtype.element_ty), mask=dim_mask)
+                tl.store(
+                    pos_dst,
+                    tl.zeros((4,), dtype=first_positions_ptr.dtype.element_ty),
+                    mask=position_dims < 3,
+                )
+        elif not FUSE_NORM_STORE:
+            tl.store(pooled_dst, tl.zeros((BLOCK_D,), dtype=pooled_ptr.dtype.element_ty), mask=dim_mask)
+            tl.store(
+                pos_dst,
+                tl.zeros((4,), dtype=first_positions_ptr.dtype.element_ty),
+                mask=position_dims < 3,
+            )
 
 
 def pack_qsa_group_indices_npu(
@@ -786,9 +985,11 @@ def qsa_compress_groups_with_ratio(
     else:
         compressed_codes, compressed_scales = compressed_cache, None
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
-    # Reuse the pooling path's fixed 4-warp launch for the fused row program;
-    # this change does not introduce or claim a new hardware-tuned setting.
-    _compress_qsa_groups_kernel[(rows,)](
+    head_dim = raw_keys.shape[2]
+    block_d = triton.next_power_of_2(head_dim)
+    # Cap launch grid at physical AIV core count so each core reuses hoisted
+    # norm weights and processes a balanced contiguous span of rows.
+    _compress_qsa_groups_kernel[(min(rows, _get_vectorcore_num()),)](
         raw_keys,
         raw_positions,
         compressor_state_cache,
@@ -823,23 +1024,23 @@ def qsa_compress_groups_with_ratio(
         num_requests,
         COMPRESSOR_STATE_SIZE=compressor_state_cache.shape[1],
         COMPRESS_RATIO=compress_ratio,
-        HEAD_DIM=raw_keys.shape[2],
+        HEAD_DIM=head_dim,
         LOAD_ROPE_POSITIONS=load_rope_positions,
         USE_SOURCE_ROW_MAP=source_row_map is not None,
-        BLOCK_D=triton.next_power_of_2(raw_keys.shape[2]),
+        BLOCK_D=block_d,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
         compressed_cache_ptr=compressed_codes,
         compressed_scales_ptr=compressed_scales,
-        ROTARY_CACHE_ROWS=rotary_cache.shape[0] if rotary_cache is not None else 0,
-        ROTARY_CACHE_STRIDE=rotary_cache.stride(0) if rotary_cache is not None else 0,
-        COMPRESSED_STRIDE_BLOCK=compressed_codes.stride(0) if compressed_codes is not None else 0,
-        COMPRESSED_STRIDE_TOKEN=compressed_codes.stride(1) if compressed_codes is not None else 0,
+        rotary_cache_rows=rotary_cache.shape[0] if rotary_cache is not None else 0,
+        rotary_cache_stride=rotary_cache.stride(0) if rotary_cache is not None else 0,
+        compressed_stride_block=compressed_codes.stride(0) if compressed_codes is not None else 0,
+        compressed_stride_token=compressed_codes.stride(1) if compressed_codes is not None else 0,
         COMPRESSED_STRIDE_DIM=compressed_codes.stride(3) if compressed_codes is not None else 0,
-        COMPRESSED_SCALE_STRIDE_BLOCK=compressed_scales.stride(0) if compressed_scales is not None else 0,
-        COMPRESSED_SCALE_STRIDE_TOKEN=compressed_scales.stride(1) if compressed_scales is not None else 0,
+        compressed_scale_stride_block=compressed_scales.stride(0) if compressed_scales is not None else 0,
+        compressed_scale_stride_token=compressed_scales.stride(1) if compressed_scales is not None else 0,
         COMPRESSED_PAGE_SIZE=compressed_codes.shape[1] if compressed_codes is not None else 1,
-        COMPRESSED_NUM_SLOTS=compressed_codes.shape[0] * compressed_codes.shape[1]
+        compressed_num_slots=compressed_codes.shape[0] * compressed_codes.shape[1]
         if compressed_codes is not None
         else 0,
         NORM_EPS=norm_eps,
@@ -850,7 +1051,6 @@ def qsa_compress_groups_with_ratio(
         ROTARY_DIM=_FUSED_ROPE_DIM,
         MROPE_SECTION_H=_FUSED_MROPE_SECTIONS[1],
         MROPE_SECTION_W=_FUSED_MROPE_SECTIONS[2],
-        num_warps=4,
     )
     return None if fuse_norm_store else (pooled, first_positions)
 
