@@ -1,0 +1,4 @@
+pr: 26115
+entries:
+  - category: feature
+    text: Added an experimental `ascend_fusion_config.c8_mxfp_fused_prep` switch for C8 MXFP8 attention on Ascend 950. It defaults to false and selects fused Q/K/V preparation only for supported shapes.
