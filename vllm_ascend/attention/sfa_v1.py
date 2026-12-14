@@ -59,7 +59,9 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+    attention_transfer_window,
+)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     OFFLOAD_K_CACHE_NPU_INDEX,
     OFFLOAD_KV_CACHE_TUPLE_LEN,
@@ -2307,6 +2309,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         # above - so the connector can dispatch the PD pull.
         notify_kv_cache_written(self.layer_name or "")
 
+        # Keep the attention boundary for every SFA layer. Some GLM-5.2 layers
+        # reuse cached top-k indices and have no indexer, so the indexer's
+        # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
             if has_local_query:
                 attn_output = self._execute_sparse_flash_attention_process(

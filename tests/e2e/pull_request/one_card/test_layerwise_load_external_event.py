@@ -4,6 +4,7 @@
 
 import multiprocessing
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
 
@@ -230,6 +231,9 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     save_finished = [threading.Event() for _ in range(num_layers)]
     compute_finished = [torch.npu.Event() for _ in range(num_layers)]
     release_save, save_started, later_get = (threading.Event() for _ in range(3))
+    next_load_started, next_load_finished = (threading.Event() for _ in range(2))
+    transfer_timeout_seconds = 10
+    blocked_load_check_seconds = 0.1
     store = SimpleNamespace(set_device=lambda: torch.npu.set_device(0))
     token_database = SimpleNamespace(group_block_len=[[kv.numel() * kv.element_size()]])
 
@@ -335,11 +339,20 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
         layer = int(gvas[0])
         if layer == 0:
             save_started.set()
-            assert release_save.wait(timeout=10), "host did not submit the full forward before PUT"
+            assert release_save.wait(timeout=transfer_timeout_seconds), "controller did not release PUT(0)"
         with torch.npu.stream(put_stream):
             saved[layer].copy_(kv)
         put_stream.synchronize()
         return 0
+
+    def release_first_save():
+        try:
+            assert save_started.wait(timeout=transfer_timeout_seconds), "PUT(0) did not start"
+            assert next_load_started.wait(timeout=transfer_timeout_seconds), "host did not request GET(1)"
+            assert not next_load_finished.wait(timeout=blocked_load_check_seconds), "host did not wait for GET(1)"
+            assert not later_get.is_set(), "a GET overwrote the shared buffer before its PUT finished"
+        finally:
+            release_save.set()
 
     receiver._batch_copy = get
     sender._batch_copy = put
@@ -351,17 +364,24 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
             release_save.clear()
             save_started.clear()
             later_get.clear()
+            next_load_started.clear()
+            next_load_finished.clear()
             worker.prepare_layerwise_step(SimpleNamespace(requests=[], snapshot_batch_id=str(step)))
-            # All layer names refer to the same tensor. Dispatch every layer
-            # while PUT(0) is held, so GET(1) cannot have completed on the host.
-            for layer in range(num_layers):
-                worker.wait_for_layer_load()
-                kv[1].fill_(100 + step * 10 + layer)
-                observed[layer].copy_(kv)
-                worker.save_kv_layer(None)
-            assert save_started.wait(timeout=10)
-            assert not later_get.is_set(), "a GET overwrote the shared buffer before its PUT finished"
-            release_save.set()
+            with ThreadPoolExecutor(max_workers=1) as controller:
+                release_future = controller.submit(release_first_save)
+                try:
+                    for layer in range(num_layers):
+                        if layer == 1:
+                            next_load_started.set()
+                        worker.wait_for_layer_load()
+                        if layer == 1:
+                            next_load_finished.set()
+                        kv[1].fill_(100 + step * 10 + layer)
+                        observed[layer].copy_(kv)
+                        worker.save_kv_layer(None)
+                    release_future.result(timeout=transfer_timeout_seconds)
+                finally:
+                    release_save.set()
             worker.wait_for_previous_save()
             compute_stream.synchronize()
             assert torch.equal(saved, observed)
@@ -376,7 +396,7 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     result_queue.put(results)
 
 
-def test_reused_buffer_loads_do_not_block_model_dispatch() -> None:
+def test_reused_buffer_loads_wait_for_save_before_overwrite() -> None:
     if not torch.npu.is_available():
         pytest.skip("requires an NPU")
     context = multiprocessing.get_context("spawn")
