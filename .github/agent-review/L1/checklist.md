@@ -6,11 +6,14 @@ IDs (`L1#slug`) so agent findings can cite them.
 
 ## Configuration
 
-- `L1#no-new-env-vars` [Default: MUST-FIX]: Do not add new environment variables. User-facing
-  configuration belongs in vLLM's additional config mechanism
-  (`vllm_ascend/ascend_config.py`). An env var is a last resort (bootstrap
-  values only), must follow `VLLM_ASCEND_*` naming, be defined in
-  `vllm_ascend/envs.py`, and be documented.
+- `L1#no-new-env-vars` [Default: MUST-FIX]: Adding an environment variable is not allowed. New
+  configuration goes in vLLM's additional config mechanism
+  (`vllm_ascend/ascend_config.py`). The only exception is a variable that
+  must be introduced because additional config cannot cover the case (e.g.
+  a value needed before the vLLM config exists); the PR must state that
+  strong reason, and the variable is defined in `vllm_ascend/envs.py` and
+  documented. "It is simpler" and "the surrounding code already uses one"
+  are not reasons.
 - `L1#no-raw-dict-config` [Default: MUST-FIX]: New config keys need typed parsing in
   `ascend_config.py` following the sub-config pattern (`EplbConfig`,
   `RlConfig`), a table entry in the additional config docs, and a name that

@@ -1132,3 +1132,339 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@requires_npu_graph
+@_arch22_only
+@pytest.mark.parametrize("compact,duplicate_tags", [(False, False), (True, False), (False, True)])
+def test_hisparse_resolve_residency_coop_max_union_rows_overflow_preserves_state(compact, duplicate_tags):
+    """TilingKey=1 cooperative and single-group paths enforce maxUnionRows < hot without mutating state."""
+    block, topk, hot, max_union_rows, cols = 128, 512, 2048, 1024, 32
+    rows = 3
+    source = torch.arange(1, cols + 1, dtype=torch.int32, device="npu")[None, :]
+    resident = torch.zeros((1, cols), dtype=torch.int32, device="npu")
+    resident[0, 0] = 33  # Page 0 is resident; pages 1..cols-1 are cold.
+    hot_table = torch.arange(1, hot // block + 1, dtype=torch.int32, device="npu")[None, :]
+    requests = torch.zeros(rows, dtype=torch.int32, device="npu")
+    states = torch.zeros(1, dtype=torch.int32, device="npu")
+
+    if duplicate_tags:
+        # Exactly 1024 distinct cold tokens (<= max_union_rows), plus 1 duplicate tag slot -> totalHits + misses = 1025.
+        row0 = torch.cat((torch.arange(0, 128, dtype=torch.int32), torch.arange(128, 512, dtype=torch.int32)))
+        row1 = torch.arange(512, 1024, dtype=torch.int32)
+        row2 = torch.cat((torch.arange(1024, 1152, dtype=torch.int32), torch.arange(0, 384, dtype=torch.int32)))
+        logical = torch.stack((row0, row1, row2)).npu()
+        tags = torch.full((1, hot), -1, dtype=torch.int32, device="npu")
+        first_cold_host = int(source[0, 1].item()) * block  # logical token 128
+        tags[0, 0] = first_cold_host
+        tags[0, 1] = first_cold_host
+        expected_err = 1025
+    else:
+        # 128 resident tokens + 1408 distinct cold tokens: max_union_rows (1024) < 1408 < hot (2048).
+        logical = torch.arange(rows * topk, dtype=torch.int32, device="npu").view(rows, topk)
+        tags = torch.full((1, hot), -1, dtype=torch.int32, device="npu")
+        first_cold_host = int(source[0, 1].item()) * block
+        tags[0, :64] = torch.arange(first_cold_host, first_cold_host + 64, dtype=torch.int32, device="npu")
+        tags[0, 64:128] = torch.arange(20000, 20064, dtype=torch.int32, device="npu")
+        expected_err = 1408
+
+    gen = torch.Generator().manual_seed(71)
+    lru = torch.randperm(hot, generator=gen, dtype=torch.int64).to(torch.int16)[None, :].npu()
+    original_tags, original_lru = tags.clone(), lru.clone()
+
+    out, resolved, sh, sd, attention = (torch.empty_like(logical) for _ in range(5))
+    counts, swaps = (torch.empty(rows, dtype=torch.int32, device="npu") for _ in range(2))
+    errors = torch.zeros((rows, 8), dtype=torch.int32, device="npu")
+    stats = torch.zeros(2, dtype=torch.int64, device="npu")
+    host_rows = (cols + 64) * block
+    attn_cap = 64 * block if compact else 0
+
+    def forward():
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            None,
+            tags,
+            lru,
+            out,
+            resolved,
+            errors,
+            attention,
+            counts,
+            sh,
+            sd,
+            swaps,
+            None,
+            stats,
+            host_rows,
+            block,
+            block,
+            block,
+            0,
+            block,
+            max_union_rows,
+            attn_cap,
+        )
+
+    with _replay_graph(forward) as (graph, stream):
+        torch.testing.assert_close(tags, original_tags)
+        torch.testing.assert_close(lru, original_lru)
+        assert errors[0, 0].item() == expected_err
+        assert torch.all(errors[1:, 0] == 0).item()
+        assert torch.all(out == -1).item()
+        assert torch.all(attention == -1).item()
+        assert torch.all(counts == 0).item()
+        assert torch.all(swaps == 0).item()
+        assert torch.all(stats == 0).item()
+
+        errors.zero_()
+        out.fill_(99)
+        attention.fill_(99)
+        counts.fill_(99)
+        swaps.fill_(99)
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        errors.zero_()
+        out.fill_(99)
+        attention.fill_(99)
+        counts.fill_(99)
+        swaps.fill_(99)
+        stats.zero_()
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(tags, original_tags)
+        torch.testing.assert_close(lru, original_lru)
+        assert errors[0, 0].item() == expected_err
+        assert torch.all(errors[1:, 0] == 0).item()
+        assert torch.all(out == -1).item()
+        assert torch.all(attention == -1).item()
+        assert torch.all(counts == 0).item()
+        assert torch.all(swaps == 0).item()
+        assert torch.all(stats == 0).item()
+
+    if not duplicate_tags and not compact:
+        # Also exercise TilingKey=1 ProcessSingleGroupVec (G=26 > blockDim/2): group 0 overflows while 1..25 succeed.
+        g_count = 26
+        batch_rows = 3 + (g_count - 1)
+        logical_b_cpu = torch.zeros((batch_rows, topk), dtype=torch.int32)
+        logical_b_cpu[:3] = torch.arange(3 * topk, dtype=torch.int32).view(3, topk)
+        for g in range(1, g_count):
+            logical_b_cpu[2 + g] = torch.arange(128, 128 + topk, dtype=torch.int32)
+        req_b_cpu = torch.cat((torch.zeros(3, dtype=torch.int32), torch.arange(1, g_count, dtype=torch.int32)))
+        states_b_cpu = torch.arange(g_count, dtype=torch.int32)
+        source_b_cpu = torch.arange(1, g_count * cols + 1, dtype=torch.int32).view(g_count, cols)
+        resident_b_cpu = torch.zeros((g_count, cols), dtype=torch.int32)
+        resident_b_cpu[:, 0] = 2000 + torch.arange(g_count, dtype=torch.int32)
+        hot_table_b_cpu = torch.arange(1, g_count * (hot // block) + 1, dtype=torch.int32).view(g_count, -1)
+        tags_b_cpu = torch.full((g_count, hot), -1, dtype=torch.int32)
+        lru_b_cpu = torch.arange(hot, dtype=torch.int16).repeat(g_count, 1)
+
+        expected_tail = reference(
+            logical_b_cpu[3:],
+            req_b_cpu[3:] - 1,
+            torch.arange(g_count - 1, dtype=torch.int32),
+            source_b_cpu[1:],
+            resident_b_cpu[1:],
+            hot_table_b_cpu[1:],
+            tags_b_cpu[1:],
+            lru_b_cpu[1:],
+            block,
+        )
+
+        logical_b, req_b, states_b, source_b, resident_b, hot_table_b = (
+            t.npu() for t in (logical_b_cpu, req_b_cpu, states_b_cpu, source_b_cpu, resident_b_cpu, hot_table_b_cpu)
+        )
+        tags_b, lru_b = tags_b_cpu.npu(), lru_b_cpu.npu()
+        out_b, resolved_b, sh_b, sd_b, attn_b = (torch.empty_like(logical_b) for _ in range(5))
+        counts_b, swaps_b = (torch.empty(batch_rows, dtype=torch.int32, device="npu") for _ in range(2))
+        errors_b = torch.zeros((batch_rows, 8), dtype=torch.int32, device="npu")
+        stats_b = torch.zeros(2, dtype=torch.int64, device="npu")
+
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            logical_b,
+            hot_table_b,
+            req_b,
+            states_b,
+            source_b,
+            resident_b,
+            None,
+            tags_b,
+            lru_b,
+            out_b,
+            resolved_b,
+            errors_b,
+            attn_b,
+            counts_b,
+            sh_b,
+            sd_b,
+            swaps_b,
+            None,
+            stats_b,
+            (g_count * cols + 64) * block,
+            block,
+            block,
+            block,
+            0,
+            block,
+            max_union_rows,
+            0,
+        )
+        torch.npu.synchronize()
+        torch.testing.assert_close(tags_b[0].cpu(), tags_b_cpu[0])
+        torch.testing.assert_close(lru_b[0].cpu(), lru_b_cpu[0])
+        assert errors_b[0, 0].item() == 1408
+        assert torch.all(out_b[:3] == -1).item()
+        assert torch.all(attn_b[:3] == -1).item()
+        assert torch.all(counts_b[:3] == 0).item()
+        assert torch.all(swaps_b[:3] == 0).item()
+        torch.testing.assert_close(out_b[3:].cpu(), expected_tail[0])
+        torch.testing.assert_close(counts_b[3:].cpu(), expected_tail[1])
+        torch.testing.assert_close(swaps_b[3:].cpu(), expected_tail[4])
+        torch.testing.assert_close(tags_b[1:].cpu(), expected_tail[5])
+        torch.testing.assert_close(lru_b[1:].cpu(), expected_tail[6])
+        torch.testing.assert_close(stats_b.cpu(), expected_tail[7])
+
+
+@requires_npu_graph
+@_arch22_only
+@pytest.mark.parametrize("group_count", [3, 5])
+@pytest.mark.parametrize("compact", [False, True])
+def test_hisparse_resolve_residency_coop_multigroup_matches_reference(group_count, compact):
+    """Multi-group TilingKey=1 cooperative waves (including remainder idle AIVs) match the torch oracle."""
+    block, topk, hot, cols = 128, 512, 2048, 32
+    row_counts = [1 + (g % 3) for g in range(group_count)]
+    active_rows = sum(row_counts)
+    padded_rows = active_rows + 2
+    generator = torch.Generator().manual_seed(101 + group_count)
+
+    state_cpu = torch.randperm(group_count, generator=generator).to(torch.int32)
+    source_cpu = torch.arange(1, group_count * cols + 1, dtype=torch.int32).view(group_count, cols)
+    hot_table_cpu = torch.arange(1, group_count * (hot // block) + 1, dtype=torch.int32).view(group_count, -1)
+    resident_cpu = torch.zeros((group_count, cols), dtype=torch.int32)
+    for g in range(group_count):
+        st = int(state_cpu[g])
+        if g == 0:
+            # All pages resident for group 0 (exercises per-group resident handling alongside cold groups).
+            resident_cpu[st] = 4000 + g * cols + torch.arange(cols, dtype=torch.int32)
+        else:
+            resident_cpu[st, :2] = 4000 + g * cols + torch.arange(2, dtype=torch.int32)
+
+    requests_cpu = torch.full((padded_rows,), group_count - 1, dtype=torch.int32)
+    logical_cpu = torch.randint(-1, cols * block, (padded_rows, topk), generator=generator, dtype=torch.int32)
+    cursor = 0
+    for g, cnt in enumerate(row_counts):
+        requests_cpu[cursor : cursor + cnt] = g
+        if g == 1:
+            # Keep misses <= 64 on group 1 (scattered tag update path) while other cold groups exceed 64 (bulk UB RMW).
+            logical_cpu[cursor : cursor + cnt] = torch.randint(
+                0, 3 * block, (cnt, topk), generator=generator, dtype=torch.int32
+            )
+            logical_cpu[cursor : cursor + cnt, 40:] = -1
+        logical_cpu[cursor, :4] = torch.tensor([-1, -(2**31), cols * block, 0], dtype=torch.int32)
+        cursor += cnt
+
+    dgi_init = torch.full((group_count, hot), -1, dtype=torch.int32)
+    lru_init = torch.stack([torch.randperm(hot, generator=generator) for _ in range(group_count)]).to(torch.int16)
+    for g in range(group_count):
+        st = int(state_cpu[g])
+        seeded_slots = torch.randperm(hot, generator=generator)[:96]
+        seeded_hosts = (source_cpu[g, 2] * block) + torch.arange(96, dtype=torch.int32)
+        dgi_init[st, seeded_slots] = seeded_hosts
+
+    live_logical = logical_cpu.clone()
+    live_logical[active_rows:] = -1
+    live_requests = requests_cpu.clone()
+    live_requests[active_rows:] = -1
+    expected = reference(
+        live_logical,
+        live_requests,
+        state_cpu,
+        source_cpu,
+        resident_cpu,
+        hot_table_cpu,
+        dgi_init,
+        lru_init,
+        block,
+    )
+
+    logical = logical_cpu.npu()
+    requests = requests_cpu.npu()
+    states = state_cpu.npu()
+    source = source_cpu.npu()
+    resident = resident_cpu.npu()
+    hot_table = hot_table_cpu.npu()
+    tags = dgi_init.npu()
+    lru = lru_init.npu()
+    valid_rows = torch.tensor([active_rows], dtype=torch.int32, device="npu")
+    out, resolved, sh, sd, attention = (torch.empty_like(logical) for _ in range(5))
+    counts, swaps = (torch.empty(padded_rows, dtype=torch.int32, device="npu") for _ in range(2))
+    errors = torch.empty((padded_rows, 8), dtype=torch.int32, device="npu")
+    stats = torch.zeros(2, dtype=torch.int64, device="npu")
+    stride = 256
+    capacity = (4000 + (group_count + 1) * cols) * stride if compact else 0
+
+    def forward():
+        torch.ops._C_ascend.hisparse_resolve_residency(
+            logical,
+            hot_table,
+            requests,
+            states,
+            source,
+            resident,
+            valid_rows,
+            tags,
+            lru,
+            out,
+            resolved,
+            errors,
+            attention,
+            counts,
+            sh,
+            sd,
+            swaps,
+            None,
+            stats,
+            (group_count * cols + 64) * block,
+            block,
+            block,
+            block,
+            0,
+            stride,
+            hot,
+            capacity,
+        )
+
+    with _replay_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            forward()
+        tags.copy_(dgi_init)
+        lru.copy_(lru_init)
+        stats.zero_()
+        errors.fill_(77)
+        graph.replay()
+        torch.npu.synchronize()
+
+    assert torch.all(errors[:, 0].cpu() == 0).item()
+    expected_out, expected_counts, exp_sh, exp_sd, exp_sc, exp_tags, exp_lru, exp_stats = expected
+    expected_attn = torch.where(expected_out >= 0, expected_out // block * stride + expected_out % block, -1)
+    if compact:
+        compacted = torch.full_like(expected_attn, -1)
+        for r in range(padded_rows):
+            kept = expected_attn[r][expected_attn[r] >= 0]
+            compacted[r, : kept.numel()] = kept
+        expected_attn = compacted
+    torch.testing.assert_close(out.cpu(), expected_out)
+    torch.testing.assert_close(attention.cpu(), expected_attn)
+    torch.testing.assert_close(counts.cpu(), expected_counts)
+    torch.testing.assert_close(swaps.cpu(), exp_sc)
+    for r in range(padded_rows):
+        n = int(exp_sc[r])
+        torch.testing.assert_close(sh[r, :n].cpu(), exp_sh[r, :n])
+        torch.testing.assert_close(sd[r, :n].cpu(), exp_sd[r, :n])
+    torch.testing.assert_close(tags.cpu(), exp_tags)
+    torch.testing.assert_close(lru.cpu(), exp_lru)
+    torch.testing.assert_close(stats.cpu(), exp_stats)

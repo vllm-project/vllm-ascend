@@ -1,5 +1,7 @@
 # Context Parallel
 
+This document describes how Prefill Context Parallel splits prefill tokens across ranks and how Decode Context Parallel shards the KV cache, covering KV-cache layout, PCP execution, attention execution, and integration with other features; it is intended for developers who extend or debug context parallel attention backends in vllm-ascend.
+
 ## Overview
 
 The context parallel features include Prefill Context Parallel (PCP) and Decode Context Parallel (DCP).
@@ -29,7 +31,7 @@ For a DCP size of `dcp_size`, a virtual block contains `block_size * dcp_size` t
 
 The slot-mapping calculation uses this layout so each DCP rank stores only its local sequence shard. The current implementation requires `block_size % cp_kv_cache_interleave_size == 0`.
 
-![DCP block table](../../assets/cp/blocktable.png)
+![DCP interleaved layout mapping virtual block offsets to per-rank slots](../../assets/cp/blocktable.png)
 
 PCP adds compute ranks but does not multiply the virtual block size. With DCP=1, each PCP rank retains the full sequence for its TP-local KV heads. With DCP enabled, only the owner of a token position writes its slot; other ranks and padding entries receive `PAD_SLOT_ID` (`-1`) and are excluded from cache writes.
 
@@ -120,7 +122,7 @@ During chunked or cached prefill, the local query must attend to KV-cache shards
 
 - MLA gathers the context KV cache, restores request-contiguous order, and computes attention for the current query chunk.
 
-![DCP prefill](../../assets/cp/dcp-prefill.png)
+![DCP prefill: gather remote KV shards, then attend local query chunk](../../assets/cp/dcp-prefill.png)
 
 PCP-only GQA and MLA gather current K/V or latent KV for cache insertion while computing local queries. With PCP+DCP, MLA gathers history KV in bounded chunks; senders derive a shared plan from the global batch so differing local fragment lengths produce matching collective sizes.
 
@@ -128,7 +130,7 @@ PCP-only GQA and MLA gather current K/V or latent KV for cache insertion while c
 
 Decode gathers the query heads required by each DCP rank, computes attention against the local KV-cache shard, and combines partial outputs and LSE values across the DCP group.
 
-![DCP decode](../../assets/cp/dcp-decode.png)
+![DCP decode: query-head gather, local KV shard attention, then LSE merge](../../assets/cp/dcp-decode.png)
 
 Causal multi-token decode can evaluate history and current tokens separately, then combine their results with LSE. This preserves current-token causality while history remains DCP-sharded.
 

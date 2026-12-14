@@ -32,6 +32,8 @@
 /.claude/ @MrZ20
 /AGENTS.md @MrZ20
 /CLAUDE.md @MrZ20
+/GEMINI.md @MrZ20
+/.github/copilot-instructions.md @MrZ20
 
 # AI review
 /.github/agent-review/ @wangxiyuan
@@ -39,7 +41,7 @@
 /.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
 /.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
 /.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/test_ai_review.py @wangxiyuan
+/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan
 /.github/agent-review/L1/ @wangxiyuan
 /.github/agent-review/L2/ci/ @zhangxinyuehfad
 /.github/agent-review/L2/doc-quality/ @liqian79
@@ -199,7 +201,6 @@
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
-/vllm_ascend/patch/worker/patch_kimi_k25.py @Dawn952 @hust17yixuan
 /vllm_ascend/patch/worker/patch_minimax_m2.py @CXY-Katrina
 /vllm_ascend/patch/worker/patch_step3p5.py @earthmanylf
 
@@ -212,6 +213,9 @@
 /vllm_ascend/worker/kvpp_cache.py @weiguihua2 @pisceskkk @zhaochuang001 @recky-c @li1how
 /vllm_ascend/worker/spec_decode_utils.py @wxsIcey @slippersss @lilinsiman @zhenwenqi2024 @jiajinzhu2
 /vllm_ascend/worker/utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
+
+# Worker sentinel
+/vllm_ascend/worker/sentinel/ @fangyuchu @zWaNg3
 
 # Worker V2
 /vllm_ascend/worker/v2/model_states @zzzzwwjj
@@ -314,6 +318,7 @@
 
 # observability
 /vllm_ascend/observability @wenjinhust @djh95
+/vllm_ascend/observability/ms_metrics @wenjinhust @djh95 @ChaseChe77
 
 # profiler
 # /vllm_ascend/profiler

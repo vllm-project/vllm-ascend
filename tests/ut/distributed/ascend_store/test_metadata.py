@@ -151,20 +151,6 @@ class TestMaskedBlockRuns(unittest.TestCase):
         self.assertEqual(masked_block_runs([False, False], 0, 2), [])
 
 
-class TestKeyMetadata(unittest.TestCase):
-    def test_fields(self):
-        meta = KeyMetadata(
-            model_name="llama",
-            head_or_tp_rank=0,
-            dcp_rank=0,
-            pp_rank=0,
-        )
-        self.assertEqual(meta.model_name, "llama")
-        self.assertEqual(meta.head_or_tp_rank, 0)
-        self.assertEqual(meta.dcp_rank, 0)
-        self.assertEqual(meta.pp_rank, 0)
-
-
 class TestPoolKey(unittest.TestCase):
     def setUp(self):
         self.meta = KeyMetadata("llama", 1, 3, 0)
@@ -572,16 +558,9 @@ class TestChunkedTokenDatabase(unittest.TestCase):
 
 
 class TestLoadSpec(unittest.TestCase):
-    def test_fields(self):
-        spec = LoadSpec(vllm_cached_tokens=10, kvpool_cached_tokens=20, can_load=True)
-        self.assertEqual(spec.vllm_cached_tokens, 10)
-        self.assertEqual(spec.kvpool_cached_tokens, 20)
-        self.assertTrue(spec.can_load)
-        self.assertEqual(spec.token_len, 0)
-
-    def test_token_len_default(self):
-        spec = LoadSpec(0, 0, False, token_len=128)
-        self.assertEqual(spec.token_len, 128)
+    def test_token_len(self):
+        self.assertEqual(LoadSpec(10, 20, True).token_len, 0)
+        self.assertEqual(LoadSpec(0, 0, False, token_len=128).token_len, 128)
 
 
 class TestRequestTracker(unittest.TestCase):
@@ -630,61 +609,49 @@ class TestRequestTracker(unittest.TestCase):
         self.assertEqual(tracker.allocated_block_ids_by_group[1], [0, 0, 4, 8])
         self.assertEqual(tracker.allocated_block_ids_by_group[2], [0, 6, 9])
 
-    def test_update_mamba_mtp_with_tuple_chunk2(self):
-        tracker = RequestTracker(
-            req_id="r1",
-            token_len=32,
-            allocated_block_ids_by_group=[
-                [1, 2],
-                [0, 3, 4, 5, 6],
-                [0, 7, 8, 9, 10],
-                [0, 11, 12, 13, 14],
-            ],
-            num_mamba_speculative_blocks_by_group={1: 3, 2: 3, 3: 3},
-            block_sizes=[16] * 4,
-        )
-
-        tracker.update(([15, 16], [4, 17], [8, 18], [12, 19]), 32)
-        self.assertEqual(tracker.allocated_block_ids_by_group[0], [1, 2, 15, 16])
-        self.assertEqual(tracker.allocated_block_ids_by_group[1], [0, 3, 0, 5, 6, 4, 17])
-        self.assertEqual(tracker.allocated_block_ids_by_group[2], [0, 7, 0, 9, 10, 8, 18])
-        self.assertEqual(tracker.allocated_block_ids_by_group[3], [0, 11, 0, 13, 14, 12, 19])
-
-    def test_update_mamba_mtp_with_tuple_chunk8(self):
-        tracker = RequestTracker(
-            req_id="r1",
-            token_len=128,
-            allocated_block_ids_by_group=[
-                [1, 2, 3, 4, 5, 6, 7, 8],
-                [0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12],
-                [0, 0, 0, 0, 0, 0, 0, 13, 14, 15, 16],
-                [0, 0, 0, 0, 0, 0, 0, 17, 18, 19, 20],
-            ],
-            num_mamba_speculative_blocks_by_group={1: 3, 2: 3, 3: 3},
-            block_sizes=[16] * 4,
-        )
-
-        tracker.update(
+    def test_update_mamba_mtp_with_tuple(self):
+        cases = [
             (
-                [21, 22, 23, 24, 25, 26, 27, 28],
-                [0, 0, 0, 0, 10, 11, 12, 29],
-                [0, 0, 0, 0, 14, 15, 16, 30],
-                [0, 0, 0, 0, 18, 19, 20, 31],
+                "chunk 2",
+                32,
+                [[1, 2], [0, 3, 4, 5, 6], [0, 7, 8, 9, 10], [0, 11, 12, 13, 14]],
+                ([15, 16], [4, 17], [8, 18], [12, 19]),
+                [[1, 2, 15, 16], [0, 3, 0, 5, 6, 4, 17], [0, 7, 0, 9, 10, 8, 18], [0, 11, 0, 13, 14, 12, 19]],
             ),
-            128,
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[0], [1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28]
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[1], [0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 29]
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[2], [0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 14, 15, 16, 30]
-        )
-        self.assertEqual(
-            tracker.allocated_block_ids_by_group[3], [0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 18, 19, 20, 31]
-        )
+            (
+                "chunk 8",
+                128,
+                [
+                    [1, 2, 3, 4, 5, 6, 7, 8],
+                    [0, 0, 0, 0, 0, 0, 0, 9, 10, 11, 12],
+                    [0, 0, 0, 0, 0, 0, 0, 13, 14, 15, 16],
+                    [0, 0, 0, 0, 0, 0, 0, 17, 18, 19, 20],
+                ],
+                (
+                    [21, 22, 23, 24, 25, 26, 27, 28],
+                    [0, 0, 0, 0, 10, 11, 12, 29],
+                    [0, 0, 0, 0, 14, 15, 16, 30],
+                    [0, 0, 0, 0, 18, 19, 20, 31],
+                ),
+                [
+                    [1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28],
+                    [0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 29],
+                    [0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 14, 15, 16, 30],
+                    [0, 0, 0, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0, 18, 19, 20, 31],
+                ],
+            ),
+        ]
+        for name, token_len, initial, update_args, expected in cases:
+            with self.subTest(case=name):
+                tracker = RequestTracker(
+                    req_id="r1",
+                    token_len=token_len,
+                    allocated_block_ids_by_group=[list(group) for group in initial],
+                    num_mamba_speculative_blocks_by_group={1: 3, 2: 3, 3: 3},
+                    block_sizes=[16] * 4,
+                )
+                tracker.update(update_args, token_len)
+                self.assertEqual(tracker.allocated_block_ids_by_group, expected)
 
 
 class TestReqMeta(unittest.TestCase):
@@ -1013,28 +980,22 @@ if __name__ == "__main__":
 
 
 class TestInferDcpMismatchInfo(unittest.TestCase):
-    def test_same_dcp_returns_false(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": 2}, 2))
-        self.assertFalse(infer_dcp_mismatch_info("kv_producer", {"decode_dcp_size": 8}, 8, 1))
-
-    def test_missing_peer_key_returns_false(self):
-        # single-group path: peer topology absent -> local layout authoritative
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", {}, 2, 1))
-
-    def test_consumer_prefill_dcp_mismatch_detected(self):
-        self.assertTrue(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": 8}, 2))
-
-    def test_producer_decode_dcp_mismatch_detected(self):
-        self.assertTrue(infer_dcp_mismatch_info("kv_producer", {"decode_dcp_size": 2}, 8))
-
-    def test_pcp_mismatch_detected(self):
-        self.assertTrue(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": 2, "prefill_pcp_size": 4}, 2, 1))
-
-    def test_non_mapping_extra_config_returns_false(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", object(), 2, 1))
-
-    def test_kv_both_returns_false(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_both", {"prefill_dcp_size": 8}, 2, 1))
-
-    def test_invalid_peer_value_treated_as_local(self):
-        self.assertFalse(infer_dcp_mismatch_info("kv_consumer", {"prefill_dcp_size": "bad"}, 2, 1))
+    def test_infer_dcp_mismatch_info(self):
+        cases = [
+            ("same dcp consumer", "kv_consumer", {"prefill_dcp_size": 2}, 2, 1, False),
+            ("same dcp producer", "kv_producer", {"decode_dcp_size": 8}, 8, 1, False),
+            # single-group path: peer topology absent -> local layout authoritative
+            ("missing peer key", "kv_consumer", {}, 2, 1, False),
+            ("consumer prefill mismatch", "kv_consumer", {"prefill_dcp_size": 8}, 2, 1, True),
+            ("producer decode mismatch", "kv_producer", {"decode_dcp_size": 2}, 8, 1, True),
+            ("pcp mismatch", "kv_consumer", {"prefill_dcp_size": 2, "prefill_pcp_size": 4}, 2, 1, True),
+            ("non mapping extra config", "kv_consumer", object(), 2, 1, False),
+            ("kv both", "kv_both", {"prefill_dcp_size": 8}, 2, 1, False),
+            ("invalid peer value", "kv_consumer", {"prefill_dcp_size": "bad"}, 2, 1, False),
+        ]
+        for name, kv_role, extra_config, local_dcp, local_pcp, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    infer_dcp_mismatch_info(kv_role, extra_config, local_dcp, local_pcp),
+                    expected,
+                )

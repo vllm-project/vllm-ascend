@@ -58,6 +58,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         _block_key_snapshots={},
         _reused_layers_by_group={0: [0]},
         _is_layerwise_save_owner=lambda group: True,
+        _layerwise_save_mask=lambda *_: None,
         _make_layerwise_full_key=lambda group, key: key,
         _compute_reachable_load_masks=lambda request, aligned: None,
         _open_layerwise_get_sessions=Mock(),

@@ -9,20 +9,143 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_gbsa_attention
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    pack_qsa_group_indices_npu,
+    quantize_qsa_indexer_rows,
+    store_qsa_mxfp8_kv,
+)
 
 pytestmark = pytest.mark.skipif(not HAS_TRITON, reason="Triton is not available")
 requires_a3 = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="Requires Ascend A3")
+requires_qsa_devices = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3/A5"
+)
+
+
+@requires_qsa_devices
+@pytest.mark.parametrize("groups", [31, 128, 511, 512])
+@pytest.mark.parametrize("sort_complete_groups", [False, True])
+@torch.no_grad()
+def test_gbsa_preparation_shuffled_groups_with_invalid_entries(groups, sort_complete_groups):
+    generator = torch.Generator().manual_seed(803)
+    compact = torch.full((2, 2 * (groups + 3)), -1, dtype=torch.int32, device="npu")[:, ::2]
+    compact[:, :groups] = torch.stack([torch.randperm(groups, generator=generator) for _ in range(2)]).to("npu")
+    compact[:, [0, groups // 3, groups // 2]] = -1
+    compact[0, groups // 4] = groups + 1
+    positions = torch.tensor([groups * 3 // 4 * 4 - 1, groups * 4 - 1], dtype=torch.int32, device="npu")
+    lengths = positions + 1
+    requests = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    pages_per_request = (groups * 4 + 127) // 128
+    table = torch.arange(2 * pages_per_request, dtype=torch.int32, device="npu").reshape(2, pages_per_request)
+    inputs = (compact, positions, lengths, requests, table)
+    before = [tensor.clone() for tensor in inputs]
+    sparse, counts, visible, cu_query, pages = prepare_qsa_gbsa_inputs(
+        *inputs, 2, sort_complete_groups=sort_complete_groups
+    )
+    expected_rows, expected_counts = [], []
+    for row, length in enumerate(lengths.cpu().tolist()):
+        selected = compact[row, :groups].cpu()
+        valid = (selected >= 0) & (selected < length // 4)
+        prefix = selected[valid]
+        assert not torch.equal(prefix, prefix.sort().values)
+        expected_counts.append(prefix.numel())
+        suffix = torch.full_like(selected[~valid], -1) if sort_complete_groups else selected[~valid]
+        expected_rows.append(torch.cat((prefix.sort().values if sort_complete_groups else prefix, suffix)))
+    torch.testing.assert_close(sparse.cpu(), torch.stack(expected_rows).expand(2, -1, -1), rtol=0, atol=0)
+    torch.testing.assert_close(counts.cpu(), torch.tensor(expected_counts).expand(2, -1).int(), rtol=0, atol=0)
+    torch.testing.assert_close(visible, lengths, rtol=0, atol=0)
+    torch.testing.assert_close(cu_query.cpu(), torch.arange(3), rtol=0, atol=0)
+    torch.testing.assert_close(pages, table, rtol=0, atol=0)
+    for tensor, old in zip(inputs, before):
+        torch.testing.assert_close(tensor, old, rtol=0, atol=0)
+
+
+@requires_qsa_devices
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("stride", [1, 2])
+@torch.no_grad()
+def test_gbsa_sort_preserves_wide_integer_group_ids(dtype, stride):
+    compact = torch.full((1, 35 * stride), -1, dtype=dtype, device="npu")[:, ::stride]
+    groups = torch.tensor([2**24 + 1, 0, 2**29 - 2, 2**24, 2**28 + 3, 2**29 - 1], dtype=dtype, device="npu")
+    compact[0, : groups.numel()] = groups
+    sparse, counts, _, _, _ = prepare_qsa_gbsa_inputs(
+        compact,
+        torch.tensor([2**31 - 2], dtype=dtype, device="npu"),
+        torch.tensor([2**31 - 1], dtype=dtype, device="npu"),
+        torch.tensor([0], dtype=dtype, device="npu"),
+        torch.zeros((1, 1), dtype=torch.int32, device="npu"),
+        1,
+    )
+    expected = torch.full((1, 1, 32), -1, dtype=torch.int32, device="npu")
+    expected[0, 0, :5] = groups[:5].cpu().sort().values.int().to("npu")
+    torch.testing.assert_close(sparse, expected, rtol=0, atol=0)
+    assert counts.item() == 5
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
+@pytest.mark.parametrize(("tokens", "heads"), [(1023, 1), (256, 4), (257, 4)])
+def test_qsa_indexer_fp8_rounding(tokens, heads):
+    # These shapes cover both sides of the 1024-row boundary and partial tiles.
+    # 57 / (84 / 448) is exactly halfway between two E4M3 values.
+    # Multiplying by the rounded reciprocal of 448 changes the tie to 0x79.
+    x = torch.randn((tokens, heads, 128), dtype=torch.bfloat16, generator=torch.Generator().manual_seed(293))
+    x[:2].zero_()
+    x[0, 0, :2] = torch.tensor([84, 57])
+    scales = x.float().abs().amax(dim=-1, keepdim=True) / 448.0
+    scales.masked_fill_(scales == 0, 1.0)
+    expected = (x.float() / scales).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert expected[0, 0, 1] == 0x7A
+
+    codes, actual_scales = quantize_qsa_indexer_rows(x.npu())
+    torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
+    torch.testing.assert_close(codes.view(torch.uint8).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 FP8")
+@pytest.mark.parametrize(("heads", "hnd"), [(1, False), (1, True), (2, False), (2, True)])
+def test_qsa_mxfp8_store_across_pages(heads, hnd):
+    # Keep different K/V page pitches and check untouched padding as well.
+    rows = [torch.randint(1, 255, (4, heads, width), dtype=torch.uint8) for width in (256, 256, 8)]
+    backing = [
+        torch.zeros((2, size, heads, width), dtype=torch.uint8, device="npu")
+        for size, width in ((129, 256), (130, 256), (128, 8))
+    ]
+    axes = (heads, 128) if hnd else (128, heads)
+    caches = [x[:, :128].view(2, *axes, x.shape[-1]) for x in backing]
+    key, value, scale = (row.npu() for row in rows)
+    fp8 = torch.float8_e4m3fn
+    slots = torch.tensor([127, -1, 256, 128], device="npu")
+    store_qsa_mxfp8_kv(
+        key.view(fp8), value.view(fp8), scale, caches[0].view(fp8), caches[1].view(fp8), caches[2], slots
+    )
+    for cache, row in zip(backing, rows):
+        expected = torch.zeros(cache.shape, dtype=torch.uint8)
+        view = expected[:, :128].view(2, *axes, row.shape[-1])
+        tokens = view.transpose(1, 2) if hnd else view
+        tokens[0, 127], tokens[1, 0] = row[0], row[3]
+        assert torch.equal(cache.cpu(), expected)
 
 
 @requires_a3
+@pytest.mark.parametrize("write_kv", [False, True])
 @torch.inference_mode()
-def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
+def test_qsa_pack_supports_non_power_of_two_output_width(write_kv) -> None:
     groups, ratio = 512, 4
     block_indices = torch.arange(groups, dtype=torch.int32).repeat(2, 1).npu()
     query_positions = torch.tensor([2048, 4094], dtype=torch.int64).npu()
     sequence_lengths = torch.tensor([4096, 4096], dtype=torch.int32).npu()
     token_to_req = torch.tensor([0, 1], dtype=torch.int32).npu()
+    kv = {}
+    if write_kv:
+        key = torch.arange(256, dtype=torch.bfloat16, device="npu").reshape(2, 128)
+        cache = torch.full((1, 3, 1, 128), -7, dtype=torch.bfloat16, device="npu")
+        kv = dict(
+            key=key,
+            value=key + 16,
+            key_cache=cache,
+            value_cache=cache.clone(),
+            slot_mapping=torch.tensor([0, 1], dtype=torch.int64, device="npu"),
+        )
 
     actual = pack_qsa_group_indices_npu(
         block_indices,
@@ -31,6 +154,7 @@ def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
         token_to_req,
         token_topk=2048,
         compress_ratio=ratio,
+        **kv,
     )
 
     expected = torch.full((2, groups + ratio - 1), -1, dtype=torch.int32)
@@ -39,6 +163,37 @@ def test_qsa_pack_supports_non_power_of_two_output_width() -> None:
     expected[1, :512] = torch.arange(512, dtype=torch.int32)
     expected[1, 512:515] = torch.arange(4092, 4095, dtype=torch.int32)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    if write_kv:
+        for name in ("key", "value"):
+            expected_cache = torch.full((3, 128), -7, dtype=torch.bfloat16)
+            expected_cache[:2].copy_(kv[name].cpu())
+            torch.testing.assert_close(kv[name + "_cache"][0, :, 0].cpu(), expected_cache, rtol=0, atol=0)
+
+
+@requires_a3
+@pytest.mark.parametrize("missing", ["key", "value", "key_cache", "value_cache", "slot_mapping"])
+def test_qsa_pack_rejects_incomplete_kv_store(missing):
+    groups = torch.arange(512, dtype=torch.int32, device="npu")[None, :]
+    positions = torch.tensor([2048], dtype=torch.int64, device="npu")
+    lengths = torch.tensor([2049], dtype=torch.int32, device="npu")
+    requests = torch.zeros(1, dtype=torch.int32, device="npu")
+    key = torch.ones((1, 128), dtype=torch.bfloat16, device="npu")
+    key_cache = torch.full((1, 2, 1, 128), -7, dtype=torch.bfloat16, device="npu")
+    value_cache = key_cache.clone()
+    out = torch.full((1, 515), -9, dtype=torch.int32, device="npu")
+    snapshots = [tensor.clone() for tensor in (out, key_cache, value_cache)]
+    kv = dict(
+        key=key,
+        value=key,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        slot_mapping=torch.zeros(1, dtype=torch.int64, device="npu"),
+    )
+    kv[missing] = None
+    with pytest.raises(ValueError, match="both caches and slot_mapping together"):
+        pack_qsa_group_indices_npu(groups, positions, lengths, requests, 4, 2048, out=out, **kv)
+    for actual, before in zip((out, key_cache, value_cache), snapshots):
+        torch.testing.assert_close(actual, before, rtol=0, atol=0)
 
 
 @requires_a3
@@ -215,24 +370,37 @@ def test_qwen4_exp_gbsa_npugraph_replays_updated_input() -> None:
     _assert_gbsa_close(captured_output, expected_replay)
 
 
-@pytest.mark.parametrize("current_visible", (2050, 2051, 2052))
+@pytest.mark.parametrize("packed", [False, True])
 @torch.inference_mode()
-def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(current_visible: int) -> None:
-    groups = torch.arange(512, dtype=torch.int32, device="npu").unsqueeze(0)
-    saved_tail = torch.tensor([[2048, 2049, -1]], dtype=torch.int32, device="npu")
-    compact = torch.cat((groups, saved_tail), dim=1)
-    positions = torch.tensor([current_visible - 1], dtype=torch.int64, device="npu")
-    lengths = torch.tensor([current_visible], dtype=torch.int32, device="npu")
-    token_to_req = torch.tensor([0], dtype=torch.int32, device="npu")
-    block_table = torch.arange(17, dtype=torch.int32, device="npu").unsqueeze(0)
+def test_qsa_gbsa_preparation_reuses_saved_mtp_tail(packed: bool) -> None:
+    # One query per request. Live lengths advance while the saved selection stays fixed.
+    groups = torch.arange(512, dtype=torch.int32)
+    compact = torch.cat((groups, torch.tensor([2048, 2049, -1], dtype=torch.int32))).repeat(3, 1).npu()
+    lengths = torch.tensor([2050, 2051, 2052], dtype=torch.int32, device="npu")
+    token_to_req = torch.arange(3, dtype=torch.int32, device="npu")
+    table = torch.arange(51, dtype=torch.int32).reshape(3, 17)
+    block_table = table.npu()
+    offsets = torch.arange(4, dtype=torch.int64, device="npu") if packed else None
 
-    sparse, counts, visible, _, _ = prepare_qsa_gbsa_inputs(
-        compact, positions, lengths, token_to_req, block_table, num_kv_heads=1
+    sparse, counts, visible, cu_query, row_table = prepare_qsa_gbsa_inputs(
+        compact,
+        lengths.long() - 1,
+        lengths,
+        token_to_req,
+        block_table,
+        num_kv_heads=1,
+        query_start_loc=offsets,
+        saved_row_lengths=packed,
     )
 
-    torch.testing.assert_close(sparse[0, 0, :512].cpu(), torch.arange(512, dtype=torch.int32), rtol=0, atol=0)
-    torch.testing.assert_close(counts.cpu(), torch.tensor([[512]], dtype=torch.int32), rtol=0, atol=0)
-    torch.testing.assert_close(visible.cpu(), torch.tensor([2050], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(sparse[0].cpu(), groups.expand(3, -1))
+    assert counts.tolist() == [[512, 512, 512]]
+    assert visible.tolist() == [2050, 2050, 2050]
+    assert lengths.tolist() == [2050, 2051, 2052]
+    assert cu_query.tolist() == [0, 1, 2, 3]
+    torch.testing.assert_close(row_table.cpu(), table)
+    if packed:
+        assert cu_query is offsets and row_table is block_table
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5 GBSA")
@@ -242,6 +410,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
     from types import SimpleNamespace
 
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope
 
@@ -256,6 +425,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
         token_to_req=pages.new_empty(rows), logical_positions=pages.new_empty(rows), seq_lens=pages.new_empty(3)
     )
     layer = SimpleNamespace(
+        kv_cache=(key, value),
         num_heads=12,
         num_kv_heads=1,
         head_dim=256,
@@ -263,6 +433,10 @@ def test_qsa_request_page_table_graph_replay(query_width):
         topk_indices_buffer=torch.arange(515, dtype=torch.int32, device="npu").repeat(rows, 1),
     )
     builder = AscendQSAMetadataBuilder.__new__(AscendQSAMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    builder.kv_cache_spec = FullAttentionSpec(
+        block_size=key.shape[1], num_kv_heads=key.shape[2], head_size=key.shape[3], dtype=key.dtype
+    )
     impl = AscendQSAImpl(12, 256, 256**-0.5, 1, "auto")
     adapter = Qwen4ExpPreparedInputAdapter([])
 
@@ -304,7 +478,7 @@ def test_qsa_request_page_table_graph_replay(query_width):
 
     def dispatch(meta):
         return impl._dispatch_qsa(
-            layer, query, (key, value), meta, output, raw.token_to_req, raw.logical_positions, raw.seq_lens
+            layer, query, layer.kv_cache, meta, output, raw.token_to_req, raw.logical_positions, raw.seq_lens
         )
 
     uniform = [query_width] * 3

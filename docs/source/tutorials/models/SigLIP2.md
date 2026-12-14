@@ -8,7 +8,7 @@ Supported use cases include image-text similarity, zero-shot ImageNet classifica
 
 This guide describes how to deploy and evaluate SigLIP2 with vLLM Ascend on **Atlas 300I Duo**.
 
-This document is validated and written based on the **vLLM-Ascend main branch** as of **2026-09-03**. The current model (`siglip2-base-patch16-224`) is fully supported for text and image embedding on this branch. As a pooling model, SigLIP2 is used for offline `llm.embed()` and online `/v1/embeddings` serving; features such as PD separation and MTP are not applicable. Use the **main branch** snapshot from that date or a later official release that includes SigLIP2 support.
+This document is validated and written based on the **vLLM Ascend main branch** as of **2026-09-03**. The current model (`siglip2-base-patch16-224`) is fully supported for text and image embedding on this branch. As a pooling model, SigLIP2 is used for offline `llm.embed()` and online `/v1/embeddings` serving; features such as PD separation and MTP are not applicable. Use the **main branch** snapshot from that date or a later official release that includes SigLIP2 support.
 
 ## 2 Supported Features
 
@@ -20,7 +20,7 @@ Refer to [Supported Models](../../user_guide/support_matrix/supported_models.md)
 
 | Weight Version | Hardware Requirements | Download Links |
 |----------------|-----------------------|----------------|
-| `siglip2-base-patch16-224` (FP16) | 1 Atlas 300I Duo node | [Modelscope](https://modelscope.cn/models/google/siglip2-base-patch16-224) \| [HuggingFace](https://huggingface.co/google/siglip2-base-patch16-224) |
+| `siglip2-base-patch16-224` (FP16) | 1 Atlas 300I Duo node | [ModelScope](https://modelscope.cn/models/google/siglip2-base-patch16-224) \| [Hugging Face](https://huggingface.co/google/siglip2-base-patch16-224) |
 
 > **Path description:** Please download the model weights to a directory of your choice and record this path. For example: `/root/.cache/modelscope/hub/models/google/siglip2-base-patch16-224`. In subsequent commands, replace `<YOUR_MODEL_PATH>` with the path you recorded here (a local directory or a Hugging Face / ModelScope model id such as `google/siglip2-base-patch16-224`).
 
@@ -87,7 +87,7 @@ You can use the official all-in-one Docker image. For the available image tags a
 
 ### 4.2 Source Code Installation
 
-If you don't want to use the docker image as above, you can also build all from source:
+If you don't want to use the Docker image as above, you can also build all from source:
 
 - Install `vllm-ascend` from source, refer to [installation](../../getting_started/installation.md).
 
@@ -188,7 +188,7 @@ The service returns HTTP 200 OK with a JSON response containing the `embedding` 
 }
 ```
 
-Use the template `"This is a photo of {}."` for zero-shot classification prompts. SigLIP2 was trained with `padding=max_length` and `max_length=64` for text; vLLM applies this when using offline `tokenization_kwargs`.
+Use the template `"This is a photo of a {}."` for zero-shot classification prompts. SigLIP2 was trained with `padding=max_length` and `max_length=64` for text; vLLM applies this when using offline `tokenization_kwargs`.
 
 ### 6.2 Image Embedding
 
@@ -281,7 +281,7 @@ ImageNet val zero-shot Top-1 is a common accuracy benchmark for SigLIP2.
 
 1. Download [ImageNet ILSVRC 2012 val images](https://opendatalab.com/OpenDataLab/ILSVRC2012_Images/tree/main/raw/Images) (login required).
 2. Download `val_label.txt` ([example-imagenet-test](https://github.com/rentainhe/simple-imagenet-test/blob/master/val_label.txt)). Each line: `ILSVRC2012_val_00000001.JPEG 65` (PyTorch class id 0–999).
-3. Download `imagenet1000_clsidx_to_labels.txt` for the 1000 class text templates from [yrevar gist](https://gist.github.com/yrevar/942d3a0ac09ec9e5eb3a)
+3. Download `imagenet1000_clsidx_to_labels.txt` for the 1000 class text templates from [yrevar gist](https://gist.github.com/yrevar/942d3a0ac09ec9e5eb3a).
 
 ### 7.2 Offline Evaluation
 
@@ -522,9 +522,9 @@ The following configurations are validated on Atlas 300I Duo and are categorized
 
 | Scenario | Workload | Deployment | NPUs | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Client Concurrency (ref.) |
 |----------|----------|------------|------|--------------|------------------------|---------------|---------------------------|
-| Text high throughput | Text `/v1/embeddings` | Single node | 1 (300I DUO) | 32 | 512 | 64 | 16–32 |
-| Image high throughput | Image `/v1/embeddings` (224×224) | Single node | 1 (300I DUO) | 16 | 256 | 64 | 8–16 |
-| Low latency | Text or image | Single node | 1 (300I DUO) | 8 | 128 | 64 | 4–8 |
+| Text high throughput | Text `/v1/embeddings` | Single node | 1 (300I Duo) | 32 | 512 | 64 | 16–32 |
+| Image high throughput | Image `/v1/embeddings` (224×224) | Single node | 1 (300I Duo) | 16 | 256 | 64 | 8–16 |
+| Low latency | Text or image | Single node | 1 (300I Duo) | 8 | 128 | 64 | 4–8 |
 
 > **Note**: `--max-num-seqs` and `--max-num-batched-tokens` are set at `vllm serve` startup. Client concurrency in [§8.1 HTTP Serving Benchmark](#81-http-serving-benchmark) controls how many HTTP requests are sent in parallel; keep it close to `--max-num-seqs` for stable batching. SigLIP2 does not support TP or PD separation.
 
@@ -550,7 +550,7 @@ The following optimizations are enabled in the recommended [§5.1 Single-Node On
 | ---------------------- | ------------------- | ------------------- |
 | ACL graph capture | Uses `--compilation-config '{"cudagraph_capture_sizes": [64,32]}'` to capture fixed small batch shapes on Atlas 300I Duo | Reduces per-request scheduling overhead for short text and image embed paths |
 | Pooling runner | Uses `--runner pooling` for embedding-only forward passes | Required for SigLIP2; avoids generative decode paths |
-| FP16 inference | Uses `--dtype float16` on Atlas 300I Duo | Matches 300I DUO supported precision and model weights |
+| FP16 inference | Uses `--dtype float16` on Atlas 300I Duo | Matches 300I Duo supported precision and model weights |
 
 ##### Optimizations That Require Explicit Enabling
 

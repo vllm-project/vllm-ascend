@@ -174,6 +174,7 @@ class BaseKVPoolScheduler(ABC):
             "discard_partial_chunks", True
         )
         self._unfinished_requests: dict[str, tuple[Request, list[list[int]]]] = {}
+        self._newly_allocated_req_ids: set[str] = set()
         self._async_loading_req_ids: set[str] = set()
 
         self._block_pool: BlockPool | None = None
@@ -228,13 +229,14 @@ class BaseKVPoolScheduler(ABC):
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
 
-    def _get_or_create_request_tracker(self, req_id: str) -> RequestTracker:
+    def _get_or_create_request_tracker(self, req_id: str, session_id: str | None = None) -> RequestTracker:
         tracker = self._request_trackers.get(req_id)
         if tracker is None:
             tracker = RequestTracker(
                 req_id=req_id,
                 token_len=0,
                 allocated_block_ids=[],
+                session_id=session_id,
             )
             self._request_trackers[req_id] = tracker
         return tracker
@@ -422,6 +424,7 @@ class BaseKVPoolScheduler(ABC):
             local_block_ids = normalize_block_ids_by_group(blocks.get_block_ids())
 
         self._unfinished_requests[request.request_id] = (request, local_block_ids)
+        self._newly_allocated_req_ids.add(request.request_id)
         if request.request_id not in self.load_specs:
             # No KV tokens from external KV cache, return
             logger.debug(
@@ -501,6 +504,7 @@ class BaseKVPoolScheduler(ABC):
             save_partial_block=self.layerwise_offload,
             hash_block_size=self.hash_block_size,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            allow_save_with_load=bool(getattr(self, "use_layerwise", False) and not getattr(self, "load_async", True)),
         )
         if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
             start, end = meta.save_start_token, meta.save_end_token
@@ -532,6 +536,9 @@ class BaseKVPoolScheduler(ABC):
         prefill_tokens = _new_req_prefill_tokens(request)
         request_tracker = RequestTracker(
             req_id=request.req_id,
+            # `scheduled_new_reqs` carries NewRequestData, not the original
+            # vLLM Request. Use the retained request, which owns session_id.
+            session_id=getattr(request_real, "session_id", None),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids_by_group,
             num_saved_tokens=self._floor_to_cache_transfer_granularity(writeback_start),
@@ -574,6 +581,7 @@ class BaseKVPoolScheduler(ABC):
         previous_tracker = self._request_trackers.get(req_id)
         request_tracker = RequestTracker(
             req_id=req_id,
+            session_id=getattr(request_real, "session_id", None),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=new_block_ids_by_group,
             num_saved_tokens=0,
@@ -671,6 +679,7 @@ class BaseKVPoolScheduler(ABC):
         previous_tracker = self._request_trackers.get(request_id)
         request_tracker = RequestTracker(
             req_id=request_id,
+            session_id=getattr(request, "session_id", None),
             token_len=num_tokens_to_compute,
             allocated_block_ids_by_group=block_ids,
             num_saved_tokens=0,
@@ -716,10 +725,13 @@ class BaseKVPoolScheduler(ABC):
             self._preempted_req_ids.discard(finished_req_id)
 
         for req_id in scheduler_output.preempted_req_ids:
-            self._preempted_req_ids.update(scheduler_output.preempted_req_ids)
+            self._preempted_req_ids.add(req_id)
             self._request_trackers.pop(req_id, None)
-            self._unfinished_requests.pop(req_id, None)
-            self._async_loading_req_ids.discard(req_id)
+            # Preserve new allocations, including loads not yet scheduled for compute.
+            if req_id not in self._newly_allocated_req_ids:
+                self._unfinished_requests.pop(req_id, None)
+                self._async_loading_req_ids.discard(req_id)
+        self._newly_allocated_req_ids.clear()
 
         meta = AscendConnectorMetadata(
             scheduler_output.preempted_req_ids,
@@ -839,6 +851,9 @@ class BaseKVPoolScheduler(ABC):
             if req_meta is None:
                 req_meta = ReqMeta(
                     req_id=req_id,
+                    # Boundary-only jobs still belong to one conversation, so
+                    # keep the original request's session for placement.
+                    session_id=getattr(request[0], "session_id", None),
                     token_len_chunk=0,
                     can_save=True,
                     block_hashes=list(request[0].block_hashes),
@@ -1088,6 +1103,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             mamba_puts.append(BoundaryPut(group_id, block_id, boundary))
         req_meta = ReqMeta(
             req_id=request.request_id,
+            session_id=getattr(request, "session_id", None),
             token_len_chunk=0,
             can_save=True,
             block_ids_by_group=[list(group) for group in block_ids],
