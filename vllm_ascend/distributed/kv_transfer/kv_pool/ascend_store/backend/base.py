@@ -126,6 +126,10 @@ class Backend(ABC):
         """Whether this client can no longer transfer KV for the worker."""
         return False
 
+    def release_for_recovery(self) -> None:
+        """Release backend resources before an in-place worker recovery."""
+        self.close()
+
     def ensure_initialized(self) -> None:
         """Initialize the store if this backend supports lazy initialization."""
         return None

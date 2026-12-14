@@ -29,22 +29,43 @@ def make_backend(store, staging=None):
     backend._host_staging = staging
     backend._store_init_lock = threading.Lock()
     backend._store_initialized = True
+    backend._device_regions = {}
+    backend._released_regions = set()
     return backend
 
 
-def test_backend_close_releases_non_staged_store():
+def test_backend_recovery_releases_non_staged_store():
     sdk = Mock()
     sdk.close.return_value = 0
     backend = make_backend(sdk)
     backend.local_seg = "pool:1234"
 
     backend.close()
-    backend.close()
+    sdk.close.assert_not_called()
+
+    backend.release_for_recovery()
+    backend.release_for_recovery()
 
     sdk.close.assert_called_once_with()
     assert backend.store is None
     assert backend.local_seg is None
     assert not backend._store_initialized
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_backend_recovery_only_releases_active_staging(retired):
+    staging = Mock(transfers_disabled=retired)
+    backend = make_backend(Mock(), staging)
+
+    if retired:
+        with pytest.raises(RuntimeError, match="retired"):
+            backend.release_for_recovery()
+        staging.shutdown.assert_not_called()
+        assert backend._host_staging is staging
+    else:
+        backend.release_for_recovery()
+        staging.shutdown.assert_called_once_with()
+        assert backend._host_staging is None
 
 
 @pytest.fixture

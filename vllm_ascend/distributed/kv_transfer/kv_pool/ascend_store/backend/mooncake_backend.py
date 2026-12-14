@@ -345,33 +345,40 @@ class MooncakeBackend(Backend):
 
         pcp_size = parallel_size("prefill_context_parallel_size")
         dcp_size = parallel_size("decode_context_parallel_size")
-        if pcp_size > 1 and dcp_size > 1:
-            raise ValueError(
-                "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
-                f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
-            )
+        stacked_cp = pcp_size > 1 and dcp_size > 1
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
-            num_kv_heads = (
-                1
-                if getattr(model_config, "use_mla", False)
-                else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
-            )
             tp_size = parallel.tensor_parallel_size
-            put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
-            if put_step < dcp_size:
-                raise ValueError(
-                    "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
-                    f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
-                    f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+            if stacked_cp:
+                if dcp_size not in (pcp_size, pcp_size * tp_size):
+                    raise ValueError(
+                        f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
+                    )
+                if not getattr(model_config, "use_mla", False):
+                    raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
+            else:
+                num_kv_heads = (
+                    1
+                    if getattr(model_config, "use_mla", False)
+                    else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
                 )
+                put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
+                if put_step < dcp_size:
+                    raise ValueError(
+                        "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
+                        f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
+                        f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+                    )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
         mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel)
-        namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
+        if stacked_cp:
+            namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+        else:
+            namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
         pp_size = parallel.pipeline_parallel_size
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
@@ -453,6 +460,8 @@ class MooncakeBackend(Backend):
                 self.store = None
                 self.local_seg = None
                 self._store_initialized = False
+                self._device_regions.clear()
+                self._released_regions.clear()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
@@ -683,11 +692,20 @@ class MooncakeBackend(Backend):
             raise
 
     def close(self) -> None:
+        # Only staging owns buffers that must be released before worker exit.
         staging = self._host_staging
         if staging is not None:
             staging.shutdown()
-        else:
+
+    def release_for_recovery(self) -> None:
+        staging = self._host_staging
+        if staging is None:
             self._close_store()
+            return
+        if staging.transfers_disabled:
+            raise RuntimeError("Cannot recover a retired Mooncake Host staging Store")
+        staging.shutdown()
+        self._host_staging = None
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):

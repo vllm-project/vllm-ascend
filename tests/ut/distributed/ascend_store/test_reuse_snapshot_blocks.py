@@ -84,6 +84,8 @@ def set_rotating_window(w, spec):
 
 
 def reset(w):
+    w._scheduler_gva_read_lease = None
+    w._uses_scheduler_lease = False
     w._step_load_keys = set()
     w._masked_runs_cache = {}
     w.layer_save_tasks, w.layer_load_tasks = [[], []], [[], []]

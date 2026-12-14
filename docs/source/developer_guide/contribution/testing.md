@@ -5,8 +5,8 @@ Where a test lives decides when CI runs it and on which hardware. Put a new test
 | Kind | Directory | Runs on | Runs when |
 | --- | --- | --- | --- |
 | Unit test | `tests/ut/` | CPU | On every pull request. The recommended tests, or the whole suite when build inputs change. |
-| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/e2e` |
-| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/nightly` |
+| PR E2E test | `tests/e2e/pull_request/<cards>/` | NPU runners: A2, A3, A5, 310P | When the pull request has a test label, or when you comment `/e2e`. |
+| Nightly test | `tests/e2e/nightly/` and `tests/SIT/` | NPU machines and multi-node clusters | Nightly and weekly schedules, or when you comment `/nightly`. |
 
 You cannot run an E2E test without an NPU. When you have no hardware, run the unit tests, state in the pull request which E2E tests should cover the change, and let CI produce the hardware evidence. A CPU mock does not establish NPU correctness.
 
@@ -25,7 +25,7 @@ You cannot run an E2E test without an NPU. When you have no hardware, run the un
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut
 
     # Run one file.
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/test_ascend_config.py
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
     When no NPU is present, `tests/ut/conftest.py` installs mocks for `torch_npu` and `triton.runtime`, so the same tests run on CPU.
@@ -39,13 +39,13 @@ You cannot run an E2E test without an NPU. When you have no hardware, run the un
     pytest -sv tests/ut
 
     # Run one file.
-    pytest -sv tests/ut/test_ascend_config.py
+    pytest -sv tests/ut/config/test_ascend_config.py
     ```
 
 ### Write a unit test
 
 - Mirror the path of the source file and prefix the name with `test_`: `vllm_ascend/worker/device_metadata.py` is tested by `tests/ut/worker/test_device_metadata.py`.
-- Write the test with the `unittest` framework. [`tests/ut/test_ascend_config.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/test_ascend_config.py) is a small example.
+- Write the test with the `unittest` framework. `tests/ut/config/test_ascend_config.py` is a small example.
 - Every unit test must pass on a machine without an NPU. Mock the device functions on the host instead of skipping the test.
 - 310P-specific tests live in `tests/ut/_310p/` and also run on CPU through the mocks.
 

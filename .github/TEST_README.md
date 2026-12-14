@@ -202,7 +202,7 @@ Then run it with `select_tests.py --curated a5` (optionally combined with
 
 ```bash
 # Route based on a recommended test list (mirrors the PR precision flow)
-printf 'tests/ut/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
+printf 'tests/ut/config/test_envs.py\ntests/e2e/pull_request/one_card/test_foo.py\n' > /tmp/recommended.txt
 python3 .github/workflows/scripts/select_tests.py --test-list-file /tmp/recommended.txt
 
 # Run a specific subset of e2e tests (mirrors the /e2e slash command)
