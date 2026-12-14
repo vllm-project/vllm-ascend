@@ -102,7 +102,9 @@ def test_union_fastpath_preserves_indices_masks_and_attention(dtype, num_heads, 
     metadata = prepare_union_gbsa_metadata(
         cu_q, lengths, groups, max_blocks, max(query_lens), max(seq_lens), num_heads, TOPK, dtype
     )
-    baseline, fast = torch.empty_like(query), torch.empty_like(query)
+    baseline = torch.empty_like(query)
+    guarded = query.new_full((query.shape[0] + 2, num_heads, HEAD_DIM), 23)
+    fast = guarded[1:-1]
     suffix = (
         kv,
         indices,
@@ -124,7 +126,9 @@ def test_union_fastpath_preserves_indices_masks_and_attention(dtype, num_heads, 
         return result
 
     with patch.object(cann_ops_nn, "union_sparse_gen_launch", side_effect=record_union):
-        minimax_m3_sparse_attn_union(query, *suffix, baseline, metadata)
+        # Compare the registered out path to the allocating operator, including a nonzero storage offset.
+        with patch.object(torch.ops._C_ascend, "npu_gbsa_fp8_union_out", None, create=True):
+            minimax_m3_sparse_attn_union(query, *suffix, baseline, metadata)
         minimax_m3_sparse_attn_union(
             fast_query, *suffix, fast, metadata, select_num_idx=counts, indices_are_sorted=True
         )
@@ -139,6 +143,7 @@ def test_union_fastpath_preserves_indices_masks_and_attention(dtype, num_heads, 
         )
     graph.replay()
     torch.npu.synchronize()
+    assert (guarded[[0, -1]].cpu() == 23).all()
     torch.testing.assert_close(fast, baseline, rtol=0, atol=0)
 
 

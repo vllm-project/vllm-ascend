@@ -80,6 +80,43 @@
 
 namespace vllm_ascend {
 
+// Fixed contract of the MiniMax Union prefill schedule. Keep the general GBSA
+// operator for other layouts, quantization modes and auxiliary outputs.
+void npu_gbsa_fp8_union_out(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+    const at::Tensor &indices, const at::Tensor &counts, const at::Tensor &metadata,
+    const at::Tensor &mask, const at::Tensor &cu_q, const at::Tensor &used_kv,
+    const at::Tensor &block_table, double scale, at::Tensor &out)
+{
+    TORCH_CHECK(q.dim() == 3 && q.size(2) == 128 && q.scalar_type() == at::ScalarType::Float8_e4m3fn,
+                "FP8 Union expects an E4M3 TND query with head dimension 128");
+    TORCH_CHECK(k.dim() == 4 && k.size(1) == 128 && k.size(2) == 1 && k.size(3) == 128 &&
+                v.sizes() == k.sizes() && k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type(),
+                "FP8 Union expects E4M3 K/V pages with shape [pages, 128, 1, 128]");
+    TORCH_CHECK(out.sizes() == q.sizes() && out.scalar_type() == at::kBFloat16 && out.is_contiguous(),
+                "FP8 Union requires a contiguous BF16 destination matching the query shape");
+    for (const auto *input : {&q, &k, &v, &indices, &counts, &metadata, &mask, &cu_q, &used_kv, &block_table}) {
+        TORCH_CHECK(input->device() == out.device() && !out.is_alias_of(*input),
+                    "FP8 Union destination must be on the input device and must not alias any input");
+    }
+    const c10::optional<at::Tensor> absent;
+    const std::array<int64_t, 2> blocks{8, 128};
+    const at::IntArrayRef block_shape(blocks);
+    char layout_q[] = "TND";
+    char layout_kv[] = "PA_BBND";
+    const int64_t layout_sparse = 4, mask_mode = 3, quant_mode = 5;
+    const int64_t precision = 0, window = -1, return_lse = 0, residual_mode = 0;
+    const double dst_type_max = 0.0;
+    const bool consistent_topk = false;
+    char *q_layout = layout_q;
+    char *kv_layout = layout_kv;
+    auto lse = at::empty({0}, q.options().dtype(at::kFloat));
+    EXEC_NPU_CMD(aclnnGenericBlockSparseAttention, q, k, v, indices, counts, metadata, mask,
+                 absent, absent, absent, absent, cu_q, absent, absent, used_kv, block_table,
+                 block_shape, q_layout, kv_layout, layout_sparse, scale, mask_mode, quant_mode,
+                 dst_type_max, precision, window, window, return_lse, residual_mode, consistent_topk, out, lse);
+}
+
 constexpr int64_t GBSA_METADATA_SIZE = 1024;
 at::Tensor npu_generic_block_sparse_attention_metadata(
     const at::Tensor &sparse_block_idx, const at::Tensor &sparse_block_count,
@@ -3213,6 +3250,13 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_generic_block_sparse_attention_metadata", torch::kPrivateUse1,
              &vllm_ascend::npu_generic_block_sparse_attention_metadata);
+
+    ops.def(
+        "npu_gbsa_fp8_union_out(Tensor q, Tensor k, Tensor v, Tensor indices, Tensor counts, "
+        "Tensor metadata, Tensor mask, Tensor cu_q, Tensor used_kv, Tensor block_table, "
+        "float scale, *, Tensor(a!) out) -> ()"
+    );
+    ops.impl("npu_gbsa_fp8_union_out", torch::kPrivateUse1, &vllm_ascend::npu_gbsa_fp8_union_out);
 
     ops.def(
         "npu_quant_sparse_lightning_indexer_metadata(int num_heads_q, int num_heads_k, int head_dim, int topk, "

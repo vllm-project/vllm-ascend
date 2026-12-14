@@ -262,6 +262,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention_meta(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(output, softmax_max, softmax_sum);
 }
 
+void npu_gbsa_fp8_union_out_meta(
+    const at::Tensor &q, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, double, at::Tensor &out)
+{
+    TORCH_CHECK(out.sym_sizes().equals(q.sym_sizes()) && out.scalar_type() == at::kBFloat16 && out.is_contiguous(),
+                "FP8 Union requires a contiguous BF16 destination matching the query shape");
+}
+
 at::Tensor npu_generic_block_sparse_attention_metadata_meta(
     const at::Tensor &sparse_block_idx, const at::Tensor &sparse_block_count,
     int64_t num_heads_q, int64_t num_heads_kv, int64_t head_dim,
@@ -1729,6 +1738,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
+    ops.impl("npu_gbsa_fp8_union_out", &vllm_ascend::meta::npu_gbsa_fp8_union_out_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",

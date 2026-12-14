@@ -167,8 +167,37 @@ def minimax_m3_sparse_attn_union(
     )
     # Union mask mode requires precision 0, including FP8; the native
     # non-Union FP8 path's precision 1 is a different operator contract.
+    query = _to_fp8_e4m3(q) if quantized else q
+    # Older extensions only provide the allocating CANN entry point.
+    write_union = getattr(torch.ops._C_ascend, "npu_gbsa_fp8_union_out", None)
+    if (
+        write_union is not None
+        and quantized
+        and query.device.type == "npu"
+        and query.ndim == 3
+        and query.shape[-1] == 128
+        and key.shape[1:] == (128, 1, 128)
+        and output.shape == query.shape
+        and output.dtype == torch.bfloat16
+        and output.is_contiguous()
+    ):
+        write_union(
+            query,
+            key,
+            value,
+            union_idx,
+            union_count,
+            metadata,
+            exact_mask,
+            cu_seqlens_q,
+            seq_lens,
+            block_table,
+            sm_scale,
+            out=output,
+        )
+        return
     result, _ = generic_block_sparse_attention(
-        _to_fp8_e4m3(q) if quantized else q,
+        query,
         key,
         value,
         union_idx,
