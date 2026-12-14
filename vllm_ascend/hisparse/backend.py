@@ -187,6 +187,10 @@ class AscendHiSparseBackend(HiSparseBackend):
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
+        if getattr(ops.host_mapping, "_urma_pool", None) is not None:
+            from vllm_ascend.hisparse.urma_group import bind_urma_group
+
+            bind_urma_group(runtime, ops)
         return ops
 
     def validate_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> None:
