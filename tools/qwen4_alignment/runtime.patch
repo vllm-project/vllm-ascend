@@ -1,0 +1,821 @@
+--- a/vllm_ascend/attention/gdn.py
++++ b/vllm_ascend/attention/gdn.py
+@@ -1162,142 +1162,13 @@
+                 a_non_spec = a_non_spec[num_decode_tokens:]
+                 b_non_spec = b_non_spec[num_decode_tokens:]
+
+-            # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
+-            # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
+-            # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
+-            # to the Triton pipeline instead of hitting an aclnn dtype error.
+-            use_checkpoint_prefill = (
+-                getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
+-            )
+-            supports_fused_prefill = (
+-                query_non_spec.dtype == torch.bfloat16
+-                and not use_checkpoint_prefill
+-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
+-            )
+-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
+-                HardwareCapability.FLA_GDN_PREFILL
+-            )
+-            fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
+-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
+-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+-            )
+-            g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
+-                self.A_log,
+-                a_non_spec.contiguous(),
+-                b_non_spec.contiguous(),
+-                self.dt_bias,
+-                # Official FLA accepts BTH gates even with BNSD Q/K/V.
+-                # Chunk32 applies sigmoid internally, independently of layout.
+-                output_head_major=False,
+-                output_raw_beta=use_chunk32,
+-            )
+-            # The built-in fused operator is NPU-only. Keep CPU/unit-test
+-            # dispatch on the Triton-compatible path even when its availability
+-            # probe was cached globally.
+-            use_fused_chunk = (
+-                fla_gdn_prefill_op is None
+-                and supports_fused_prefill
+-                and query_non_spec.device.type != "cpu"
+-                and AscendGatedDeltaNetAttention._probe_fused_chunk()
+-            )
+-            # Keep the same numerical recurrence on cold requests and
+-            # cache-hit tails, even when the tail creates no new checkpoint.
+-            if use_checkpoint_prefill:
+-                initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
+-                core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
+-                    self,
+-                    attn_metadata,
+-                    raw_prefill_qkv,
+-                    query_non_spec,
+-                    key_non_spec,
+-                    value_non_spec,
+-                    g_non_spec,
+-                    beta_non_spec,
+-                    initial_state,
+-                )
+-                scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
+-            elif fla_gdn_prefill_op is not None:
+-                initial_state = gather_ssm_states(
+-                    ssm_state,
+-                    prefill_state_indices,
+-                    prefill_has_initial_state,
+-                )
+-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
+-                    q=query_non_spec,
+-                    k=key_non_spec,
+-                    v=value_non_spec,
+-                    g=g_non_spec,
+-                    beta=beta_non_spec,
+-                    initial_state=initial_state,
+-                    scale=key_non_spec.shape[-1] ** -0.5,
+-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+-                    fused_fwd=fla_gdn_prefill_op,
+-                )
+-                scatter_ssm_states_(
+-                    ssm_state,
+-                    prefill_state_indices,
+-                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
+-                )
+-            elif use_fused_chunk:
+-                # Gather only the selected rows. Generic advanced indexing first
+-                # materializes the complete cache when ssm_state has a padded
+-                # batch stride under the hybrid KV-cache manager.
+-                initial_state = gather_ssm_states(
+-                    ssm_state,
+-                    prefill_state_indices,
+-                    prefill_has_initial_state,
+-                    output_dtype=torch.bfloat16,
+-                )
+-                core_attn_out_non_spec, last_recurrent_state = (
+-                    AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
+-                        q=query_non_spec,
+-                        k=key_non_spec,
+-                        v=value_non_spec,
+-                        g=g_non_spec,
+-                        beta=beta_non_spec,
+-                        initial_state=initial_state,
+-                        cu_seqlens=prefill_query_start_loc,
+-                        scale=key_non_spec.shape[-1] ** -0.5,
+-                    )
+-                )
+-                scatter_ssm_states_(
+-                    ssm_state,
+-                    prefill_state_indices,
+-                    last_recurrent_state,
+-                )
+-            else:
+-                # Under the hybrid KV-cache manager the state cache is a view
+-                # over padded physical pages, so ``ssm_state[indices]`` would
+-                # first copy the entire cache on NPU. Gather only the selected
+-                # rows there; a packed contiguous cache keeps the plain index.
+-                padded_state = ssm_state.stride(0) != ssm_state[0].numel()
+-                if padded_state:
+-                    initial_state = gather_ssm_states(
+-                        ssm_state,
+-                        prefill_state_indices,
+-                        prefill_has_initial_state,
+-                    )
+-                else:
+-                    initial_state = ssm_state[prefill_state_indices]
+-                    clear_ssm_states(initial_state, prefill_has_initial_state)
+-                (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
+-                    q=query_non_spec,
+-                    k=key_non_spec,
+-                    v=value_non_spec,
+-                    g=g_non_spec,
+-                    beta=beta_non_spec,
+-                    initial_state=initial_state.transpose(-1, -2).contiguous(),
+-                    output_final_state=True,
+-                    cu_seqlens=prefill_query_start_loc,
+-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
+-                    head_first=False,
+-                    use_qk_l2norm_in_kernel=True,
+-                )
+-                final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
+-                if padded_state:
+-                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
+-                else:
+-                    ssm_state[prefill_state_indices] = final_state
++            from q4_phase_gdn import packet_forward
++            core_attn_out_non_spec = packet_forward(
++                query_non_spec, key_non_spec, value_non_spec, a_non_spec, b_non_spec,
++                prefill_query_start_loc, prefill_state_indices, prefill_has_initial_state,
++                ssm_state, recurrent_fusion_kwargs, self, getattr(attn_metadata, 'q4_recur_layout', None),
++                getattr(attn_metadata, 'q4_phase_plan', None),
++            )
+             if split_non_spec:
+                 core_attn_out_non_spec = torch.cat(
+                     [core_attn_out_decode, core_attn_out_non_spec],
+--- a/vllm_ascend/attention/gdn_attn_builder.py
++++ b/vllm_ascend/attention/gdn_attn_builder.py
+@@ -1328,6 +1328,15 @@
+         ):
+             self._pad_decode_metadata(attn_metadata, graph_request_count)
+             non_spec_conv1d_cache_indices = attn_metadata.non_spec_state_indices_tensor
++        if (num_prefills and prefill_query_start_loc is not None and prefill_query_start_loc_cpu is not None
++                and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")):
++            from q4_recurrent import prefill_layout
++            attn_metadata.q4_recur_layout = prefill_layout(prefill_query_start_loc, int(prefill_query_start_loc_cpu[-1]))
++            from q4_phase_gdn import make_plan, scheduler_spans
++            spans = scheduler_spans.get()
++            if spans is not None:
++                attn_metadata.q4_phase_plan = make_plan(spans, prefill_query_start_loc_cpu.diff().tolist(),
++                                                        num_decodes, prefill_query_start_loc)
+         # Attach once, using the final graph-stable Tensor references.
+         self._attach_non_spec_prefill_metadata(
+             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
+--- a/vllm_ascend/device_allocator/camem.py
++++ b/vllm_ascend/device_allocator/camem.py
+@@ -150,11 +150,11 @@
+
+     @staticmethod
+     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
+-        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
++        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=False)
+
+     @staticmethod
+     def _release_cpu_backup(backup: torch.Tensor) -> None:
+-        # Pin-memory backups are owned by PyTorch's host allocator. Dropping
++        # Pageable backups are owned by PyTorch's host allocator. Dropping
+         # the tensor releases the block; no ACL/CUDA unregister is needed.
+         return None
+
+@@ -251,8 +251,9 @@
+             size_in_bytes = data.handle[1]
+             cpu_ptr = data.cpu_backup_tensor.data_ptr()
+             ACL_MEMCPY_DEVICE_TO_HOST = 2
+-            dest_max = cpu_ptr + size_in_bytes * 2
+-            memcpy(cpu_ptr, dest_max, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
++            rc = memcpy(cpu_ptr, size_in_bytes, ptr, size_in_bytes, ACL_MEMCPY_DEVICE_TO_HOST)
++            if rc != 0:
++                raise RuntimeError(f"Q4 ACL DEVICE_TO_HOST failed {rc} for {size_in_bytes} bytes")
+         elif data.cpu_backup_tensor is not None:
+             self._release_cpu_backup(data.cpu_backup_tensor)
+             data.cpu_backup_tensor = None
+@@ -280,8 +281,9 @@
+                     size_in_bytes = handle[1]
+                     cpu_ptr = data.cpu_backup_tensor.data_ptr()
+                     ACL_MEMCPY_HOST_TO_DEVICE = 1
+-                    dest_max = ptr + size_in_bytes * 2
+-                    memcpy(ptr, dest_max, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
++                    rc = memcpy(ptr, size_in_bytes, cpu_ptr, size_in_bytes, ACL_MEMCPY_HOST_TO_DEVICE)
++                    if rc != 0:
++                        raise RuntimeError(f"Q4 ACL HOST_TO_DEVICE failed {rc} for {size_in_bytes} bytes")
+
+     @contextmanager
+     def use_memory_pool(self, tag: str | None = None):
+--- a/vllm_ascend/models/qwen3_5_vl.py
++++ b/vllm_ascend/models/qwen3_5_vl.py
+@@ -175,8 +175,8 @@
+         # shared by processor and worker) restores the complete stock CPU
+         # pipeline; the worker follows the emitted keys.
+         processor = super().get_hf_processor(**kwargs)
+-        if processor.image_processor.__class__ is not AscendQwen2VLImageProcessor:
+-            processor.image_processor.__class__ = AscendQwen2VLImageProcessor
++        # Keep stock CPU Qwen2VLImageProcessor so rollout and actor use bitwise-identical uint8 resize.
++        # (CANN NPU float32 F.interpolate bicubic differs by +/-1 on ~1-137 pixels for upscaled small images.)
+         return processor
+
+
+--- a/vllm_ascend/models/qwen4_exp/gbsa.py
++++ b/vllm_ascend/models/qwen4_exp/gbsa.py
+@@ -28,6 +28,8 @@
+     *,
+     query_start_loc: torch.Tensor | None = None,
+     max_query_len: int | None = None,
++    dense_only: bool = False,
++    packed_stable: bool = False,
+ ) -> torch.Tensor:
+     if key_cache.ndim != 4 or value_cache.ndim != 4:
+         raise ValueError("QSA GBSA requires 4-D K/V caches")
+@@ -84,7 +86,7 @@
+         query_start_loc = torch.arange(query.shape[0] + 1, dtype=torch.int64, device=query.device)
+
+     sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
+-        compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc
++        compact_indices, logical_positions, seq_lens, token_to_req, block_table, num_kv_heads, query_start_loc, dense_only=dense_only
+     )
+     common = dict(
+         cu_seqlens_q=cu_q,
+@@ -111,6 +113,9 @@
+             max_seqlen_kv=int(logical_max_seqlen_kv),
+             **common,
+         )
++    if packed_stable:
++        from q4_gbsa_whole_rows import whole_rows
++        metadata = whole_rows(metadata)
+     use_direct_output = output.is_contiguous() and hasattr(
+         torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
+     )
+@@ -134,3 +139,100 @@
+
+
+ __all__ = ["qsa_gbsa_attention"]
++
++
++
++
++def _ordered_qsa_exact(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output):
++    n, h, d = query.shape
++    if n == 0:
++        return output
++    kv = key_cache.shape[2]
++    m = h // kv
++    width = compact_indices.shape[1] - 3
++    offs = torch.arange(4, dtype=torch.int32, device=query.device)
++    for a in range(0, n, 128):
++        b = min(n, a + 128)
++        t = b - a
++        q_sl = query[a:b]
++        idx_sl = compact_indices[a:b]
++        r_sl = token_to_req[a:b]
++        lp_sl = logical_positions[a:b]
++        # Pad every tile with t < 16 (including tail tiles when n % 128 < 16, e.g. n = 129, 130)
++        # up to 16 rows so torch.bmm PV never enters Split-K on Ascend CANN (for any m=4/8/16).
++        if t < 16:
++            rep = (16 + t - 1) // t
++            q_sl = q_sl.repeat(rep, 1, 1)[:16].contiguous()
++            idx_sl = idx_sl.repeat(rep, 1)[:16].contiguous()
++            r_sl = r_sl.repeat(rep)[:16].contiguous()
++            lp_sl = lp_sl.repeat(rep)[:16].contiguous()
++            t_eff = 16
++        else:
++            t_eff = t
++        r = r_sl.long().clamp(0, len(seq_lens) - 1)
++        length = seq_lens.index_select(0, r).int()
++        end = torch.minimum(length, lp_sl.int() + 1).clamp(min=0)
++        idx = idx_sl.int()
++        groups = idx[:, :width]
++        tail_tok = idx[:, width:]
++        valid = (groups >= 0) & (groups < (end[:, None] // 4))
++        groups = torch.sort(torch.where(valid, groups, 2147483647), dim=-1).values
++        groups = groups.masked_fill(groups == 2147483647, -1)
++        ids = torch.cat(((groups.unsqueeze(-1) * 4 + offs).flatten(1), tail_tok), dim=-1)
++        mask = (ids >= 0) & (ids < end[:, None])
++        pos = ids.masked_fill(~mask, 0).long()
++        table = block_table.index_select(0, r)
++        page = table.gather(1, pos // 128).long().clamp(0, len(key_cache) - 1)
++        slot = pos % 128
++        def fetch(cache):
++            x = cache[page, slot].masked_fill(~mask[:, :, None, None], 0)
++            return x.transpose(1, 2).reshape(t_eff * kv, -1, d).float()
++        q = q_sl.reshape(t_eff * kv, m, d).float()
++        logits = torch.bmm(q, fetch(key_cache).transpose(1, 2)).view(t_eff, h, -1) * (d ** -0.5)
++        logits = logits.masked_fill(~mask[:, None, :], -torch.inf)
++        probs = logits.softmax(-1).masked_fill(~mask[:, None, :], 0).view(t_eff * kv, m, -1)
++        out = torch.bmm(probs, fetch(value_cache)).reshape(t_eff, h, d)
++        output[a:b].copy_(out[:t].to(query.dtype))
++    return output
++
++
++def _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output, dense_only=False):
++    n = query.shape[0]
++    if n == 0:
++        return output
++    # prepare_qsa_gbsa_inputs inside qsa_gbsa_attention already sorts complete groups in Triton.
++    # Repeat n < 32 up to 32 rows so CANN GBSA never enters Split-K, keeping 100% bitwise equality
++    # across all dense tokens (logical_positions < 2048) between prefill/actor and decode/vllm.
++    if n >= 32:
++        return qsa_gbsa_attention(
++            query,
++            key_cache,
++            value_cache,
++            compact_indices,
++            block_table,
++            token_to_req,
++            logical_positions,
++            seq_lens,
++            output,
++            dense_only=dense_only,
++        )
++    rep = (32 + n - 1) // n
++    q_p = query.repeat(rep, 1, 1)[:32].contiguous()
++    s_p = compact_indices.repeat(rep, 1)[:32].contiguous()
++    r_p = token_to_req.repeat(rep)[:32].contiguous()
++    p_p = logical_positions.repeat(rep)[:32].contiguous()
++    o_p = torch.empty_like(q_p)
++    qsa_gbsa_attention(q_p, key_cache, value_cache, s_p, block_table, r_p, p_p, seq_lens, o_p, dense_only=dense_only)
++    output.copy_(o_p[:n])
++    return output
++
++
++def ordered_qsa(query, key_cache, value_cache, compact_indices, block_table, token_to_req, logical_positions, seq_lens, output, max_seq_len=None, is_full_graph=False, **kwargs):
++    from q4_sparse_attention import sparse_rows
++    has_sparse = is_full_graph or max_seq_len is None or max_seq_len > 2048
++    _ordered_qsa_gbsa(query, key_cache, value_cache, compact_indices, block_table,
++                      token_to_req, logical_positions, seq_lens, output, dense_only=has_sparse)
++    if has_sparse:
++        sparse_rows(query, key_cache, value_cache, compact_indices, block_table,
++                    token_to_req, logical_positions, seq_lens, output, compact=is_full_graph)
++    return output
+--- a/vllm_ascend/models/qwen4_exp/hc_fused.py
++++ b/vllm_ascend/models/qwen4_exp/hc_fused.py
+@@ -9,6 +9,7 @@
+
+ import torch
+ import torch.nn.functional as F
++import q4_capped_textgr  # registers the shape-polymorphic CANN wrapper
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.logger import logger
+@@ -258,19 +259,12 @@
+         else:
+             w_down = down.weight.detach()
+             w_gate = None
+-        outputs = torch.ops.cann_ops_transformer.text_gated_residual(
+-            hidden_states.unsqueeze(0),
+-            w_down,
+-            self.input_mix_weight_up.weight.detach(),
+-            w_gate=w_gate,
+-            channels=self.hc_count,
+-            gamma=self._textgr_gamma,
+-            eps=self.config.rms_norm_eps,
+-            need_backward=False,
++        mixed, inject = torch.ops.q4_a5.textgr_capped(
++            hidden_states, w_down, self.input_mix_weight_up.weight.detach(), w_gate,
++            self._textgr_gamma, self.hc_count, self.config.rms_norm_eps, 128,
+         )
+-        mixed = outputs[0]
+-        injection = outputs[1].squeeze(0) if self.use_combine else None
+-        return hidden_states, mixed.squeeze(0), injection
++        injection = inject if self.use_combine else None
++        return hidden_states, mixed, injection
+
+     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+         if not getattr(self, "_textgr_enabled", True):
+--- a/vllm_ascend/models/qwen4_exp/input_adapter.py
++++ b/vllm_ascend/models/qwen4_exp/input_adapter.py
+@@ -222,16 +222,22 @@
+             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
+             if main is None or raw is None or compressed is None:
+                 continue
+-            self._prepare_lightning(
+-                layer,
+-                compressed,
+-                full_graph=full_graph,
+-                prepared_this_step=prepared_this_step,
+-            )
++            from q4_decode_classes import dense_replay_metadata
++            if not (dense_replay_metadata.get() and layer.indexer.token_topk == 2048
++                    and layer.indexer.compress_ratio == 4):
++                self._prepare_lightning(
++                    layer,
++                    compressed,
++                    full_graph=full_graph,
++                    prepared_this_step=prepared_this_step,
++                )
+             # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
+             # its existing per-span fallback; the hot decode-only path has no
+             # host request plan and can safely reuse one prepared schedule.
+-            if getattr(main, "qsa_request_plan", None) is None:
++            # The aligned kernel constructs its own schedule for the sorted rows.
++            # Other attention implementations can still request the prepared native schedule.
++            if (getattr(getattr(layer, "impl", None), "uses_prepared_gbsa_metadata", True)
++                    and getattr(main, "qsa_request_plan", None) is None):
+                 self._prepare_gbsa(
+                     layer,
+                     main,
+--- a/vllm_ascend/models/qwen4_exp/lightning_indexer.py
++++ b/vllm_ascend/models/qwen4_exp/lightning_indexer.py
+@@ -91,59 +91,65 @@
+     # Metadata uses original-token lengths. Only request-sized arrays are
+     # materialized; there is no token-wise length or page-table gather.
+     lengths = attn_metadata.seq_lens[:requests]
+-    compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
+-    residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
+-    cu_seqlens_q = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
+-    prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
+-    weights = getattr(attn_metadata, "qsa_score_weights", None)
+-    if (
+-        compressed_lengths is None
+-        or residual_lengths is None
+-        or cu_seqlens_q is None
+-        or weights is None
+-        or rows != prepared_rows
+-        or weights.shape[1] < query.shape[1]
+-    ):
+-        weights, cu_seqlens_q, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
+-            query, lengths, attn_metadata.query_start_loc, compress_ratio
++    from q4_decode_classes import dense_capture
++    if dense_capture.get() and compress_ratio == 4 and token_topk == 2048:
++        # Every complete group is visible. The common packer masks padding and
++        # writes the live tail and K/V cache using the original slot mapping.
++        groups = torch.arange(512, device=query.device, dtype=torch.int32).view(1, 1, -1).expand(rows, 1, -1)
++    else:
++        compressed_lengths = getattr(attn_metadata, "qsa_compressed_lengths", None)
++        residual_lengths = getattr(attn_metadata, "qsa_residual_lengths", None)
++        cu_seqlens_q = getattr(attn_metadata, "qsa_cu_seqlens_q", None)
++        prepared_rows = int(getattr(attn_metadata, "qsa_num_live_tokens", attn_metadata.num_actual_tokens))
++        weights = getattr(attn_metadata, "qsa_score_weights", None)
++        if (
++            compressed_lengths is None
++            or residual_lengths is None
++            or cu_seqlens_q is None
++            or weights is None
++            or rows != prepared_rows
++            or weights.shape[1] < query.shape[1]
++        ):
++            weights, cu_seqlens_q, compressed_lengths, residual_lengths = prepare_qsa_lightning_v2_inputs(
++                query, lengths, attn_metadata.query_start_loc, compress_ratio
++            )
++        else:
++            compressed_lengths = compressed_lengths[:requests]
++            residual_lengths = residual_lengths[:requests]
++            cu_seqlens_q = cu_seqlens_q[: requests + 1]
++            weights = weights[:rows, : query.shape[1]]
++        common = dict(
++            cu_seqlens_q=cu_seqlens_q,
++            seqused_k=compressed_lengths,
++            cmp_residual_k=residual_lengths,
++            layout_q="TND",
++            layout_k="PA_BBND",
++            mask_mode=3,
++            cmp_ratio=compress_ratio,
+         )
+-    else:
+-        compressed_lengths = compressed_lengths[:requests]
+-        residual_lengths = residual_lengths[:requests]
+-        cu_seqlens_q = cu_seqlens_q[: requests + 1]
+-        weights = weights[:rows, : query.shape[1]]
+-    common = dict(
+-        cu_seqlens_q=cu_seqlens_q,
+-        seqused_k=compressed_lengths,
+-        cmp_residual_k=residual_lengths,
+-        layout_q="TND",
+-        layout_k="PA_BBND",
+-        mask_mode=3,
+-        cmp_ratio=compress_ratio,
+-    )
+-    block_topk = token_topk // compress_ratio
+-    # MRV2 prepares one schedule outside the layer loop. A caller that trims
+-    # the query further must regenerate it for the new boundary instead.
+-    metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
+-    if metadata is None or rows != prepared_rows:
+-        metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
+-            query.shape[1],
+-            1,
+-            _HEAD_DIM,
++        block_topk = token_topk // compress_ratio
++        # MRV2 prepares one schedule outside the layer loop. A caller that trims
++        # the query further must regenerate it for the new boundary instead.
++        metadata = getattr(attn_metadata, "qsa_lightning_v2_metadata", None)
++        if metadata is None or rows != prepared_rows:
++            metadata = torch.ops.cann_ops_transformer.lightning_indexer_metadata(
++                query.shape[1],
++                1,
++                _HEAD_DIM,
++                block_topk,
++                batch_size=requests,
++                **common,
++            )
++        groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
++            query,
++            compressed_key_cache,
++            weights,
+             block_topk,
+-            batch_size=requests,
++            block_table=attn_metadata.block_table[:requests],
++            metadata=metadata,
++            return_value=0,
+             **common,
+         )
+-    groups, _ = torch.ops.cann_ops_transformer.lightning_indexer(
+-        query,
+-        compressed_key_cache,
+-        weights,
+-        block_topk,
+-        block_table=attn_metadata.block_table[:requests],
+-        metadata=metadata,
+-        return_value=0,
+-        **common,
+-    )
+     pack_args = (
+         groups.squeeze(1),
+         attn_metadata.logical_positions[:rows],
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -810,6 +810,7 @@
+
+
+ class AscendQSAImpl(AttentionImplBase[Any]):
++    uses_prepared_gbsa_metadata = False
+     """Minimal QSA attention implementation independent of FlashAttention."""
+
+     supports_dcp = False
+@@ -874,7 +875,7 @@
+             raise NotImplementedError(
+                 "Ascend QSA GBSA attention needs the indexer metadata; call it through AscendQwen4ExpQSAAttention."
+             )
+-        return self._dispatch_qsa(
++        result = self._dispatch_qsa(
+             layer,
+             query,
+             kv_cache,
+@@ -884,6 +885,8 @@
+             logical_positions,
+             seq_lens,
+         )
++
++        return result
+
+     def _dispatch_qsa(
+         self,
+@@ -915,44 +918,78 @@
+         key_cache, value_cache = kv_cache
+         key_cache = canonicalize_singleton_dim_strides(key_cache)
+         value_cache = canonicalize_singleton_dim_strides(value_cache)
+-        if request_plan is None:
+-            logger.info_once("QSA attention is using the CANN GBSA backend.")
+-            cu_q = getattr(attn_metadata, "qsa_request_cu_q", None)
+-            prepared = getattr(attn_metadata, "qsa_gbsa_metadata", None)
+-            # Draft steps can keep an earlier top-k selection as positions advance.
+-            # The per-row path recovers its residual length from the saved tail.
+-            if getattr(layer.indexer, "skip_topk", False):
+-                cu_q = None
+-                prepared = None
+-            result = qsa_gbsa_attention(
+-                query[:num_tokens],
+-                key_cache,
+-                value_cache,
+-                compact_indices,
+-                attn_metadata.block_table,
+-                token_to_req[:num_tokens],
+-                logical_positions[:num_tokens],
+-                seq_lens,
+-                output[:num_tokens],
+-                query_start_loc=cu_q,
+-                max_query_len=max(attn_metadata.max_query_len, 1) if cu_q is not None else 1,
+-                prepared_metadata=prepared,
+-            )
+-            if getattr(attn_metadata, "pcp_full_graph", False):
+-                result.masked_fill_(logical_positions[:num_tokens, None, None] < 0, 0)
+-            return result
+-        return dispatch_qsa_attention(
+-            query[:num_tokens],
+-            key_cache,
+-            value_cache,
+-            compact_indices,
+-            attn_metadata.block_table,
+-            token_to_req[:num_tokens],
+-            logical_positions[:num_tokens],
+-            seq_lens,
+-            output[:num_tokens],
+-            request_plan,
+-        )
++        from .gbsa import ordered_qsa
++        assert not getattr(attn_metadata, "pcp_full_graph", False)
++        is_fg = bool(
++            _qsa_full_graph_replay.get()
++            or getattr(attn_metadata, "qsa_graph_query_offsets", None) is not None
++        )
++        cu = getattr(attn_metadata, "qsa_request_cu_q", None)
++        bound = getattr(attn_metadata, "q4_eager_length_bound", None)
++        if (not is_fg and (num_tokens >= 256 or getattr(attn_metadata, "q4_prefill_rows", None) is not None)
++                and not layer.indexer.skip_topk and cu is not None
++                and compact_indices.shape[1] == 515 and isinstance(bound, int) and bound > 0
++                and cu.numel() == seq_lens.numel() + 1 and attn_metadata.block_table.shape[0] == seq_lens.numel()):
++            from .gbsa import qsa_gbsa_attention
++            from q4_sparse_attention import sparse_rows
++            if not getattr(self, "_q4_packed_prefill_reported", False):
++                self._q4_packed_prefill_reported = True
++                logger.info("Q4_PACKED_STABLE_PREFILL rows=%s requests=%s bound=%s", num_tokens, seq_lens.numel(), bound)
++            q, r, p, out = query[:num_tokens], token_to_req[:num_tokens], logical_positions[:num_tokens], output[:num_tokens]
++            table = attn_metadata.block_table[:, :(bound + 127) // 128]
++            groups = getattr(attn_metadata, "q4_prefill_rows", None)
++            if groups is not None:
++                from q4_prefill_rows import run_groups
++                if num_tokens < 256 and groups[0] is not None:
++                    from .gbsa import _ordered_qsa_gbsa
++                    _ordered_qsa_gbsa(q,key_cache,value_cache,compact_indices,table,r,p,seq_lens,out,dense_only=True)
++                    groups=(None,groups[1],groups[2])
++                return run_groups(groups,q,key_cache,value_cache,compact_indices,table,p,out)
++            qsa_gbsa_attention(q, key_cache, value_cache, compact_indices, table, r, p, seq_lens, out,
++                               query_start_loc=cu, max_query_len=max(attn_metadata.max_query_len, 1),
++                               dense_only=bound > 2048, packed_stable=True)
++            if bound > 2048:
++                sparse_rows(q, key_cache, value_cache, compact_indices, table, r, p, seq_lens, out)
++            return out
++        from q4_dense_decode import decode_scope, dense_decode
++        bank = decode_scope.get()
++        if (bank is not None and is_fg and num_tokens > 0 and not layer.indexer.skip_topk
++                and compact_indices.shape[1] == 515 and key_cache.shape[1] == 128):
++            from q4_sparse_attention import sparse_rows
++            q = query[:num_tokens]
++            r, p = token_to_req[:num_tokens], logical_positions[:num_tokens]
++            out = output[:num_tokens]
++            from q4_decode_classes import long_capture
++            only_long = long_capture.get()
++            if not only_long:
++                dense_decode(q, key_cache, value_cache, attn_metadata.block_table, r, p, seq_lens, out, bank)
++            from q4_decode_classes import dense_capture
++            if not dense_capture.get():
++                sparse_rows(q, key_cache, value_cache, compact_indices, attn_metadata.block_table,
++                            r, p, seq_lens, out, compact=True, long_only=only_long)
++            return out
++        from q4_decode_classes import dense_capture
++        from q4_decode_classes import long_capture
++        if long_capture.get() and is_fg and not layer.indexer.skip_topk and compact_indices.shape[1] == 515:
++            from q4_sparse_attention import sparse_rows
++            out = output[:num_tokens]
++            return sparse_rows(query[:num_tokens], key_cache, value_cache, compact_indices, attn_metadata.block_table,
++                               token_to_req[:num_tokens], logical_positions[:num_tokens], seq_lens, out, compact=True, long_only=True)
++        if dense_capture.get() and is_fg and not layer.indexer.skip_topk and compact_indices.shape[1] == 515:
++            from .gbsa import _ordered_qsa_gbsa
++            return _ordered_qsa_gbsa(
++                query[:num_tokens], key_cache, value_cache, compact_indices,
++                attn_metadata.block_table, token_to_req[:num_tokens],
++                logical_positions[:num_tokens], seq_lens, output[:num_tokens], dense_only=True,
++            )
++        result = ordered_qsa(
++            query[:num_tokens], key_cache, value_cache, compact_indices,
++            attn_metadata.block_table, token_to_req[:num_tokens],
++            logical_positions[:num_tokens], seq_lens, output[:num_tokens],
++            max_seq_len=getattr(attn_metadata, "q4_eager_length_bound", None),
++            is_full_graph=is_fg,
++        )
++        return result
+
+     @staticmethod
+     def update_graph_params(
+@@ -1117,6 +1154,8 @@
+                     metadata.qsa_graph_query_offsets = common_attn_metadata.query_start_loc
+         if for_capture or full_pcp_graph:
+             return metadata
++        from q4_decode_classes import eager_bound
++        metadata.q4_eager_length_bound = eager_bound.get() or common_attn_metadata.max_seq_len
+         phases = common_attn_metadata.is_prefilling
+         if phases is None or phases.device.type != "cpu":
+             raise ValueError("QSA phase dispatch requires scheduler CPU is_prefilling metadata")
+@@ -1128,12 +1167,16 @@
+             )
+         # A packed query segment is the causal suffix of its request. Graph
+         # padding and PCP sharding can break that relationship.
+-        elif not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
++        if not full_graph_mode and pcp_context is None and getattr(common_attn_metadata, "graph_pad_size", -1) < 0:
+             n = common_attn_metadata.num_reqs
+             starts = common_attn_metadata.query_start_loc_cpu[: n + 1].tolist()
++            from q4_prefill_rows import prompt_spans as scheduler_spans
++            spans = scheduler_spans.get()
++            sparse_prompt = spans is not None and any(start < cut and start+count > 2048
++                                                        for start,count,cut in spans)
+             if (
+-                # With nonempty segments, extra tokens imply at least one multi-query request.
+-                0 < n < metadata.num_actual_tokens
++                # A one-row interrupted prompt still needs the actor's prompt attention.
++                0 < n <= metadata.num_actual_tokens and (n < metadata.num_actual_tokens or sparse_prompt)
+                 and n == metadata.block_table.shape[0]
+                 and len(starts) == n + 1
+                 and starts[0] == 0
+@@ -1141,6 +1184,10 @@
+                 and all(end > start for start, end in zip(starts, starts[1:]))
+             ):
+                 metadata.qsa_request_cu_q = common_attn_metadata.query_start_loc[: n + 1].to(torch.int64)
++                from q4_prefill_rows import prompt_spans as scheduler_spans
++                from q4_prefill_rows import make_groups
++                metadata.q4_prefill_rows = make_groups(scheduler_spans.get(), metadata.num_actual_tokens,
++                                                        metadata.qsa_request_cu_q.device)
+         return metadata
+
+     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata):
+--- a/vllm_ascend/ops/gbsa.py
++++ b/vllm_ascend/ops/gbsa.py
+@@ -123,8 +123,15 @@
+         generic_block_sparse_attention as cann_gbsa,
+     )
+
+-    op = cann_gbsa if out is None else torch.ops._C_ascend.npu_generic_block_sparse_attention_out
+-    output_args = () if out is None else (out,)
++    has_out_op = out is not None and hasattr(
++        torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
++    )
++    op = (
++        torch.ops._C_ascend.npu_generic_block_sparse_attention_out
++        if has_out_op
++        else cann_gbsa
++    )
++    output_args = (out,) if has_out_op else ()
+     result = op(
+         q,
+         k,
+@@ -159,7 +166,12 @@
+         is_consistent_topk=is_consistent_topk,
+         attention_out_dtype=attention_out_dtype,
+     )
+-    return result if out is None else (out, result)
++    if has_out_op:
++        return (out, result)
++    if out is not None:
++        out.copy_(result[0])
++        return (out, result[1])
++    return result
+
+
+ __all__ = [
+--- a/vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py
++++ b/vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py
+@@ -33,6 +33,7 @@
+     TABLE_BLOCK: tl.constexpr,
+     REQUEST_LAYOUT: tl.constexpr,
+     SORT_COMPLETE_GROUPS: tl.constexpr,
++    DENSE_ONLY: tl.constexpr,
+ ):
+     row = tl.program_id(0)
+     columns = tl.arange(0, GROUP_BLOCK)
+@@ -55,6 +56,8 @@
+     # sequence lengths advance. Keep that saved tail; when it is empty, keep
+     # only the complete-group boundary rather than synthesizing a new tail.
+     visible = tl.where(tl.sum(valid_tail.to(tl.int32), 0) > 0, tail_end, current_visible // 4 * 4)
++    if DENSE_ONLY:
++        visible = tl.where(position >= 2048, 0, visible)
+     group = tl.load(
+         indices + row * indices_row_stride + columns * indices_column_stride, columns < GROUPS, other=-1
+     ).to(tl.int32)
+@@ -112,6 +115,7 @@
+     query_start_loc: torch.Tensor | None = None,
+     *,
+     sort_complete_groups: bool = True,
++    dense_only: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Prepare full-group indices for GBSA implicit residual mode.
+
+@@ -170,6 +174,7 @@
+         TABLE_BLOCK=triton.next_power_of_2(columns),
+         REQUEST_LAYOUT=query_start_loc is not None,
+         SORT_COMPLETE_GROUPS=sort_complete_groups,
++        DENSE_ONLY=dense_only,
+         num_warps=1,
+     )
+     return sparse_idx, sparse_count, visible, cu_query, row_table
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -270,7 +270,12 @@
+         try:
+             if self.device_metadata is not None:
+                 self.device_metadata.begin_forward()
+-            return self.original_model(*args, **kwargs)
++            from q4_dense_decode import decode_scope
++            token = decode_scope.set({})
++            try:
++                return self.original_model(*args, **kwargs)
++            finally:
++                decode_scope.reset(token)
+         finally:
+             # Warmup and actual capture receive separate prepare_attn calls.
+             # Retire each submission, including unused producers, after its
+--- a/vllm_ascend/worker/worker.py
++++ b/vllm_ascend/worker/worker.py
+@@ -599,6 +599,10 @@
+         device = torch.device(f"{current_platform.device_type}:{visible_device_index}")
+
+         torch.npu.set_device(device)
++        import torch_npu as q4n
++        q4n.npu.set_deterministic_level(3)
++        assert q4n._C._npu_get_deterministic_level() == 3 and torch.are_deterministic_algorithms_enabled()
++        print('Q4_LEVEL', __file__, __import__('os').getpid(), torch.npu.current_device(), q4n._C._npu_get_deterministic_level(), flush=True)
+
+         if self.parallel_config.enable_fault_tolerance:
+             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
