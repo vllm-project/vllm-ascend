@@ -20,8 +20,6 @@ This document describes PCP execution and DCP cache sharding. See the [PCP/DCP R
 
 DCP stores tokens in an interleaved layout across ranks. The interleaving granularity is controlled by `cp_kv_cache_interleave_size`, whose declared default is `1`.
 
-SFA+DCP uses `block_size` as the effective interleave size. When KV transfer is enabled with DCP, omit `--cp-kv-cache-interleave-size` (and leave the legacy `--dcp-kv-cache-interleave-size` at its default) to resolve it automatically to the final KV cache block size, or set it explicitly to a supported value (see [KV-cache Transfer](../../user_guide/feature_guide/context_parallel.md#kv-cache-transfer)).
-
 For a DCP size of `dcp_size`, a virtual block contains `block_size * dcp_size` tokens. For token `x`:
 
 - `virtual_block_index = x // (block_size * dcp_size)`
