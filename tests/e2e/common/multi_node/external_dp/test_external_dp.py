@@ -371,6 +371,13 @@ def test_external_dp() -> None:
                 wait_ranks_ready(ranks, timeout=max_wait_seconds)
                 proxy_launcher.wait_ready()
 
+                if "kv_pool_hit" in config.test_content:
+                    from tests.e2e.common.multi_node.external_dp.pool_watch import (
+                        run_pool_hit_watch,
+                    )
+
+                    run_pool_hit_watch(config, ranks)
+
                 all_commands = build_all_server_commands(config, ranks)
                 first_server_cmd = _get_first_server_cmd(config, ranks, all_commands)
                 completion_server, tokenize_server, metrics_servers = _build_external_dp_servers(config, ranks)
