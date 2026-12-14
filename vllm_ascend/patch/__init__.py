@@ -1284,7 +1284,7 @@
 #    Why:
 #       After `prepare_dummy_attn`, upstream fills each group's block table
 #       from block zero for dummy context reads. This can redirect writes to the same
-#       page or let attention read a page being updated (e.g, C2 State groups of deepseek_v41).
+#       page or let attention read a page being updated (e.g., C2 State groups of deepseek_v41).
 #    How:
 #       Record ring group IDs during KV cache initialization. Pass zero-column
 #       views of their tables to the upstream helper to preserve the assigned

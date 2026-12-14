@@ -968,11 +968,8 @@ class AscendConfig:
                 or parallel.decode_context_parallel_size != 1
                 or vc.kv_transfer_config is not None
                 or self.kvpp_config.size > 1
-                or self.sparse_kv_offload_config.enabled
             ):
-                raise ValueError(
-                    "Layer-packed KV requires worker-local KV without PP, DCP, KV transfer, KVPP or sparse KV offload."
-                )
+                raise ValueError("Layer-packed KV requires worker-local KV without PP, DCP, KV transfer or KVPP.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
