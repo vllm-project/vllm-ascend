@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the import guard independently of the model's device dependencies."""
+"""Exercise the installed vLLM Mistral entry point without loading model dependencies."""
 
 import sys
-from importlib import import_module
+from importlib import import_module, invalidate_caches
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from runpy import run_path
-from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from types import ModuleType
+from unittest.mock import Mock, patch
 
 import pytest
+from vllm.models import mistral
 
 _PACKAGE = "vllm.models.mistral.mistral_large4"
 _HELPER = Path(__file__).resolve().parents[3] / "vllm_ascend/models/mistral_large4/upstream.py"
@@ -16,76 +17,73 @@ _HELPER = Path(__file__).resolve().parents[3] / "vllm_ascend/models/mistral_larg
 
 @pytest.fixture
 def upstream(tmp_path):
-    # Give the adapter a package with the same guard and absolute DSpARK import
-    # as vLLM 0.34. Keep the fixture independent of the installed vLLM revision.
-    root = tmp_path / "mistral_large4"
-    amd = root / "amd"
-    amd.mkdir(parents=True)
-    (root / "__init__.py").write_text(
-        'raise NotImplementedError("Mistral Large 4 is only supported on NVIDIA and AMD GPUs.")\n'
-    )
-    (amd / "__init__.py").touch()
-    (amd / "model.py").write_text("class MistralLarge4ForCausalLM: pass\n")
-    (amd / "dspark.py").write_text(
-        f"from {_PACKAGE}.amd.model import MistralLarge4ForCausalLM\nclass MistralLarge4DSparkForCausalLM: pass\n"
-    )
-    platform = SimpleNamespace(device_type="npu")
-    parent = ModuleType("vllm.models.mistral")
-    parent.__path__ = [str(tmp_path)]
-    with patch.dict(sys.modules):
+    # Keep the real platform guard. Only the AMD model files need stand-ins.
+    amd = ModuleType(f"{_PACKAGE}.amd")
+    amd.__path__ = [str(tmp_path)]
+
+    platform = Mock(device_type="npu")
+    platform.is_cuda.return_value = platform.is_rocm.return_value = False
+    with (
+        patch.dict(sys.modules, {"vllm.platforms": Mock(current_platform=platform)}),
+        patch.object(mistral, "mistral_large4", None, create=True),
+    ):
         for name in tuple(sys.modules):
             if name == _PACKAGE or name.startswith(f"{_PACKAGE}."):
                 del sys.modules[name]
-        sys.modules["vllm.models.mistral"] = parent
-        sys.modules["vllm.models"] = ModuleType("vllm.models")
-        sys.modules["vllm.models"].mistral = parent
-        sys.modules["vllm.platforms"] = ModuleType("vllm.platforms")
-        sys.modules["vllm.platforms"].current_platform = platform
-        yield run_path(str(_HELPER))["ensure_mistral_package"], platform, parent, root
+        sys.modules[amd.__name__] = amd
+
+        # A normal import would run the Ascend package initializer before the test.
+        spec = spec_from_file_location("ml4_upstream", _HELPER)
+        assert spec is not None and spec.loader is not None
+        helper = module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        yield helper
 
 
-def test_npu_target_and_draft_share_the_same_model(upstream):
-    ensure, _, parent, root = upstream
-    draft_file = root / "amd/dspark.py"
-    draft = draft_file.read_text()
-    draft_file.write_text('raise ImportError("draft dependency missing")\n')
-    with pytest.raises(ImportError, match="draft dependency missing"):
-        ensure()
+def test_retry_after_missing_draft_shares_decoder(upstream, tmp_path):
+    (tmp_path / "model.py").write_text("class MistralLarge4DecoderLayer: pass\nclass MistralLarge4ForCausalLM: pass\n")
+    with pytest.raises(ModuleNotFoundError, match=r"amd\.dspark"):
+        upstream.ensure_mistral_package()
     assert _PACKAGE not in sys.modules
     assert f"{_PACKAGE}.amd.model" not in sys.modules
 
-    draft_file.write_text(draft)
-    ensure()
+    # DSpARK imports the decoder by its absolute upstream path.
+    (tmp_path / "dspark.py").write_text(
+        f"from {_PACKAGE}.amd.model import MistralLarge4DecoderLayer\nclass MistralLarge4DSparkForCausalLM: pass\n"
+    )
+    invalidate_caches()
+    upstream.ensure_mistral_package()
     package = import_module(_PACKAGE)
-    assert parent.mistral_large4 is package
-    assert package.MistralLarge4ForCausalLM is package.amd.dspark.MistralLarge4ForCausalLM
+    assert mistral.mistral_large4 is package
+    assert package.amd.model.MistralLarge4DecoderLayer is package.amd.dspark.MistralLarge4DecoderLayer
+    assert package.MistralLarge4ForCausalLM is package.amd.model.MistralLarge4ForCausalLM
     assert package.MistralLarge4DSparkForCausalLM is package.amd.dspark.MistralLarge4DSparkForCausalLM
-    ensure()
+    upstream.ensure_mistral_package()
     assert import_module(_PACKAGE) is package
 
 
-def test_cpu_and_unrelated_errors_propagate(upstream):
-    ensure, platform, _, root = upstream
-    platform.device_type = "cpu"
+def test_cpu_guard_propagates(upstream):
+    upstream.current_platform.device_type = "cpu"
     with pytest.raises(NotImplementedError, match="only supported on NVIDIA and AMD"):
-        ensure()
-    platform.device_type = "npu"
-    (root / "__init__.py").write_text('raise NotImplementedError("unrelated error")\n')
+        upstream.ensure_mistral_package()
+
+
+def test_unrelated_npu_error_propagates(upstream):
+    upstream.current_platform.is_cuda.side_effect = NotImplementedError("unrelated error")
     with pytest.raises(NotImplementedError, match="unrelated error"):
-        ensure()
+        upstream.ensure_mistral_package()
 
 
-def test_preserve_package_cached_during_fallback(upstream, monkeypatch):
-    ensure, _, _, _ = upstream
+def test_preserve_package_cached_during_fallback(upstream):
     existing = ModuleType(_PACKAGE)
-    create_package = ensure.__globals__["module_from_spec"]
 
     def cache_competing_package(spec):
-        package = create_package(spec)
         sys.modules[_PACKAGE] = existing
-        return package
+        return module_from_spec(spec)
 
-    monkeypatch.setitem(ensure.__globals__, "module_from_spec", cache_competing_package)
-    with pytest.raises(ImportError, match="already cached"):
-        ensure()
+    with (
+        patch.object(upstream, "module_from_spec", cache_competing_package),
+        pytest.raises(ImportError, match="already cached"),
+    ):
+        upstream.ensure_mistral_package()
     assert sys.modules[_PACKAGE] is existing
