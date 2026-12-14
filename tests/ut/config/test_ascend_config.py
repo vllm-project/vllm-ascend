@@ -276,6 +276,40 @@ class TestAscendConfig(TestBase):
         config._sparse_li_layer_filter_enabled = AscendConfig._has_sparse_li_layer_config(quant_config)
         return config
 
+    @staticmethod
+    def _make_moe_ep_vllm_config(*, is_moe: bool = True, enable_expert_parallel: bool = True):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(is_moe=is_moe),
+            parallel_config=SimpleNamespace(enable_expert_parallel=enable_expert_parallel),
+        )
+
+    def _run_aiv_mc2_warning(self, vllm_config):
+        config = object.__new__(AscendConfig)  # only env/vllm_config are read
+        with patch("vllm_ascend.ascend_config.logger") as mock_logger:
+            config._warn_unverified_aiv_mc2_combination(vllm_config)
+        return mock_logger.warning_once
+
+    @patch.dict(os.environ, {"HCCL_OP_EXPANSION_MODE": "AIV"})
+    def test_warn_aiv_mc2_combination_fires_for_moe_ep(self):
+        warn_once = self._run_aiv_mc2_warning(self._make_moe_ep_vllm_config())
+        warn_once.assert_called_once()
+        self.assertIn("507034", warn_once.call_args[0][0])
+
+    @patch.dict(os.environ, {"HCCL_OP_EXPANSION_MODE": "AIV"})
+    def test_warn_aiv_mc2_combination_skips_dense_or_non_ep(self):
+        for vllm_config in (
+            self._make_moe_ep_vllm_config(is_moe=False),
+            self._make_moe_ep_vllm_config(enable_expert_parallel=False),
+        ):
+            with self.subTest(vllm_config=vllm_config):
+                warn_once = self._run_aiv_mc2_warning(vllm_config)
+                warn_once.assert_not_called()
+
+    @patch.dict(os.environ, {"HCCL_OP_EXPANSION_MODE": ""})
+    def test_warn_aiv_mc2_combination_skips_without_aiv(self):
+        warn_once = self._run_aiv_mc2_warning(self._make_moe_ep_vllm_config())
+        warn_once.assert_not_called()
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_oproj_recompute_scheduler_required_only_for_sharding(self, mock_fix_incompatible_config):

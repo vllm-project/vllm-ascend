@@ -1229,6 +1229,7 @@ class AscendConfig:
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
+        self._warn_unverified_aiv_mc2_combination(vc)
 
         # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
         if self.mega_moe_max_tokens < 0:
@@ -1381,6 +1382,30 @@ class AscendConfig:
                 "enable_fused_mc2=3 (MegaMoe shared-expert fusion) does not support latent-MoE models "
                 "such as Kimi K3. Set additional_config.enable_fused_mc2 to 0, 1, or 2."
             )
+
+    def _warn_unverified_aiv_mc2_combination(self, vllm_config: VllmConfig) -> None:
+        """Warn when HCCL_OP_EXPANSION_MODE=AIV is combined with MoE + EP.
+
+        AIV-driven MC2 dispatch/combine has been observed to hit vector-core
+        timeouts (507034) on some setups (#20051, #14928). AIV was not proven
+        to be the trigger (the same error string appears without it, and the
+        #20051 ALLGATHER workaround ran fine with AIV kept), so this only
+        warns and points at the first thing to try when debugging a hang:
+        remove the variable.
+        """
+        if os.environ.get("HCCL_OP_EXPANSION_MODE", "").strip().upper() != "AIV":
+            return
+        if not getattr(vllm_config.model_config, "is_moe", False):
+            return
+        if not vllm_config.parallel_config.enable_expert_parallel:
+            return
+        logger.warning_once(
+            "HCCL_OP_EXPANSION_MODE=AIV combined with MoE + expert parallel "
+            "is not systematically verified: MC2 dispatch/combine timeouts "
+            "(507034) were observed with AIV set on some topologies "
+            "(#20051, #14928). If you hit a vector core timeout during "
+            "capture or decode, try removing HCCL_OP_EXPANSION_MODE first."
+        )
 
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
         if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
