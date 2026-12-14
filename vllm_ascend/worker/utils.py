@@ -318,6 +318,15 @@ def _prepare_grouped_kv_cache_copies(
     # group-indexed block table. A reverse CoW may only preserve a cached
     # state, leaving no destination in the scheduled block tables.
     group_by_dst: dict[int, int] = {}
+    # Reverse copies preserve a block hash rather than installing the new
+    # block in the request table. Resolve those pages from the retained hash.
+    for src, dst, owner in getattr(scheduler_output, "_ascend_cow_owners", ()):
+        if dst not in destinations or not 0 <= owner < len(cache_groups):
+            return None
+        if not any(c.src_block_id == src and c.dst_block_id == dst for c in copies):
+            return None
+        if group_by_dst.setdefault(dst, owner) != owner:
+            return None
     for tables in chain(
         (request.block_ids for request in scheduler_output.scheduled_new_reqs),
         scheduler_output.scheduled_cached_reqs.new_block_ids,
