@@ -16,7 +16,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
-from tests.ut.kv_offload.utils import (
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
@@ -256,7 +256,8 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
     assert request not in candidates
-    assert request in scheduler._inflight_prefills
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert request not in scheduler._inflight_prefills
 
 
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():

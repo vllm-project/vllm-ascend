@@ -42,7 +42,11 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch.nn.parameter import Parameter
-from vllm.distributed import split_tensor_along_last_dim
+from vllm.distributed import (
+    split_tensor_along_last_dim,
+    tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
@@ -54,12 +58,39 @@ from vllm_ascend.distributed.parallel_state import (
     get_otp_group,
     get_shared_expert_tp_group,
 )
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     mlp_tp_enable,
     oproj_tp_enable,
     shared_expert_dp_enabled,
     shared_expert_tp_enable,
 )
+
+PrequantizedInput = tuple[torch.Tensor, torch.Tensor] | PreparedLinearInput
+
+
+def apply_prequantized_row(layer, activation: PrequantizedInput):
+    """Consume rank-local activations. Scale layouts are owned by the quantization scheme."""
+    if not layer.input_is_parallel and layer.tp_size > 1:
+        raise ValueError("Prequantized row-parallel input must be sharded before quantization")
+    bias = layer.bias if layer.tp_rank == 0 and not layer.skip_bias_add else None
+    output = layer.quant_method.apply(layer, activation, bias=bias)
+    if layer.reduce_results and layer.tp_size > 1:
+        output = tensor_model_parallel_all_reduce(output)
+    if layer.return_bias:
+        return output, layer.bias if layer.skip_bias_add else None
+    return output
+
+
+def apply_prequantized_column(layer, activation: PrequantizedInput):
+    """Pass packed activations directly to the quantizer with standard column-parallel output semantics."""
+    bias = None if layer.skip_bias_add else layer.bias
+    output = layer.quant_method.apply(layer, activation, bias=bias)
+    if layer.gather_output and layer.tp_size > 1:
+        output = tensor_model_parallel_all_gather(output)
+    if layer.return_bias:
+        return output, layer.bias if layer.skip_bias_add else None
+    return output
 
 
 class CustomLinearOp:
@@ -396,14 +427,27 @@ class OProjRowParallelOp(CustomRowParallelOp):
         # Prepare tensors for all-to-all communication
         local_batch_size = input_parallel.size(0)
         chunk_size = self.input_size_per_partition
-        total_batch_size = local_batch_size * self.tp_size
 
         # Reshape tensor for efficient cross-device transfer:
         # [batch, dim] -> [tp_size, batch, chunk] -> flattened
         send_buf = input_parallel.reshape(-1, self.tp_size, chunk_size).transpose(0, 1).contiguous().view(-1)
+        return self.apply_from_send_buf(send_buf, local_batch_size)
 
-        # Create receive buffer
-        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=input_parallel.dtype, device=input_parallel.device)
+    def apply_from_send_buf(
+        self,
+        send_buf: torch.Tensor,
+        local_batch_size: int,
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        # The caller supplies a flattened [tp, capacity, chunk] buffer.
+        chunk_size = self.input_size_per_partition
+        total_batch_size = local_batch_size * self.tp_size
+        expected_numel = total_batch_size * chunk_size
+        if send_buf.ndim != 1 or not send_buf.is_contiguous() or send_buf.numel() != expected_numel:
+            raise ValueError(
+                f"send_buf must be a contiguous 1-D tensor with {expected_numel} elements, "
+                f"got shape {tuple(send_buf.shape)} and stride {send_buf.stride()}"
+            )
+        recv_buf = torch.empty(expected_numel, dtype=send_buf.dtype, device=send_buf.device)
 
         # Perform all-to-all communication
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
@@ -416,7 +460,7 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # otp-specific: Combine partial results across devices
         output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
+        output = output.view(local_batch_size, self.layer.output_size)
 
         # Handle bias return based on configuration
         output_bias = self.bias if self.skip_bias_add else None

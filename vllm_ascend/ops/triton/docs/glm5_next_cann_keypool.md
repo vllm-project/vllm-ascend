@@ -8,7 +8,7 @@
 - **INT8 extension**: The backend quantizes each completed pooled key with an FP16 per-vector scale. The cache-write kernel stores INT8 keys and scales in the same transferable page. INT8 selection calls CANN `PoolKeyIndexer` with `quant_mode=2`.
 - **Algorithm flow**:
     1. `_build_keypool_metadata_kernel` has two modes, exposed by `build_keypool_metadata` and `build_tail_inputs`. They build compressed request boundaries/slots and raw-tail read/write addresses once per metadata build. The resulting buffers are reused across layers. Completed pools retain their compact output row even when their cache slot is evicted.
-    2. After CANN `KeyPool` has consumed the old tail, `_write_keypool_caches_kernel` writes the raw FP32 tail and completed pooled keys in one launch. FP8 keys are quantized in the kernel; INT8 keys and FP16 scales are prepared by the backend. Non-MTP reads updated CANN state; MTP writes retained projected key/gate rows so rejected candidates can be overwritten after logical rollback.
+    2. After CANN `KeyPool` has consumed the old tail, `_write_keypool_caches_kernel` writes the raw FP32 tail and completed pooled keys in one launch. FP8 keys are quantized in the kernel; INT8 keys and FP16 scales are prepared by the backend. Non-MTP reads updated CANN state; MTP writes retained projected key/gate rows so rejected candidates can be overwritten after logical rollback. Both projections may live in one fused buffer; the write follows their row strides instead of requiring two contiguous halves.
     3. BF16 and FP8 use the shared `pool_key_indexer_nonempty` adapter to append one sentinel request and clamp empty pooled histories before CANN selection. The GLM backend quantizes FP8 queries after padding. INT8 calls the CANN operator directly and requires a build that supports empty completed-pool history.
     4. `_pack_indices_kernel` preserves the selected history, appends the causal tail and clears padded rows/alignment columns in one launch. It can write directly into the SFA output buffer.
 - **Supported modes**: Eager execution and fixed-shape NPU graph capture/replay.
@@ -55,7 +55,7 @@
 | --- | --- | --- | --- | --- |
 | `tail` | Input/output | Request-owned raw key/gate ring, `[Ntail,C,2D]` | FP32 | ND; padded page stride supported |
 | `cache` | Input/output | Completed pooled keys, `[Ncache,B,1,D]` | BF16, FP8 E4M3FN or INT8 | ND; padded block stride supported |
-| `key`, `gate` | Input | MTP retained projections, each `[R*W,D]`; both `None` for non-MTP | FP32 or `None` | Contiguous ND |
+| `key`, `gate` | Input | MTP retained key/gate projections; both `None` for non-MTP. Accepts either one fused `[R*W,2D]` FP32 buffer (key = columns `[0,D)`, gate = columns `[D,2D)`, both row stride `2D`) or a contiguous `[R*W,D]` layer-normed key with a gate view whose row stride is `2D` | FP32 or `None` | ND; key/gate row stride supported |
 | `scale_cache` | Optional output | Managed per-pool descales, `[Ncache,B,1]`; absent for BF16 | FP32 for FP8; FP16 for INT8 | ND; padded block stride supported |
 | `pooled` | Input | Completed-pool vectors, `[Q,D]`; already quantized for INT8 | BF16 or INT8 | ND; row stride supported |
 | `pooled_scales` | Optional input | One FP16 scale per INT8 completed pooled row, `[Q]` | FP16 or `None` | ND, contiguous |
@@ -82,7 +82,7 @@
 - BF16 remains the default. INT8 requires Ascend A3, matching managed FP16 scale storage, and a CANN `PoolKeyIndexer` build that accepts an empty completed-pool history without a dummy request.
 - Queries are contiguous within each request and packed in request order. Normalize a negative query boundary to `A`, clamp boundaries to `A`, then require nondecreasing boundaries beginning at 0 and ending at `A`. Raw sequence lengths must cover the request's query length; actual positions are nonnegative and consistent with those lengths.
 - Tail blocks are request-local. Use `C=P` for non-MTP and `C=P+num_speculative_tokens` for speculative decoding; `0<retained_width<=C` when MTP is enabled. `page_rows>=C` and `page_rows*2D==tail.stride(0)` preserve shared page padding.
-- `tail` rows, `cache` tokens and vector columns must be contiguous. Only tail page, compressed block and pooled-vector row strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
+- `tail` rows, `cache` tokens and vector columns must be contiguous. Only tail page, compressed block, pooled-vector and key/gate row strides may include padding. `cache` has exactly one KV head. Metadata output buffers must not overlap unrelated tensors.
 - INT8 `scale_cache` must have shape `cache.shape[:-1]`, and `pooled_scales` must have one value per pooled row. Both must be supplied together; the FP16 scales use the managed cache page stride, so a P/D cache transfer carries keys and scales together. The kernel copies already quantized values and does not compute scales.
 - Invalid tail/pooled destinations are skipped. Valid destinations must be unique within their respective write set; duplicate destinations can race. CANN state and projections must be ready before cache writes. Reads of historical tail rows must finish before any overwrite.
 - Packing requires `R>0` for a nonempty launch, `I>=topk`, output capacity at least `T`, and `O>=topk+P-1`. In-place packing also requires `I>=topk+P-1`. Do not use partially overlapping input/output views. Raw positions and cache addresses use int64; final SFA token indices must fit int32.
@@ -94,7 +94,7 @@
 ## Origin and Differences
 
 - **Origin**: Developed for the CANN GLM-5.3-Flash pooled-indexer integration, with the same logical slot and tail contract as the existing GLM KPool path.
-- **Differences**: Replaces separate boundary conversions, compact-slot construction, tail/cache scatter and output padding operations with fused adapters. The metadata kernel runs in two modes per metadata build. BF16 and FP8 use a trailing sentinel request; INT8 calls CANN directly. Key pooling and TopK scoring remain CANN operations. Tail state remains FP32; completed keys can be BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
+- **Differences**: Replaces separate boundary conversions, compact-slot construction, tail/cache scatter and output padding operations with fused adapters. The metadata kernel runs in two modes per metadata build. BF16 and FP8 use a trailing sentinel request; INT8 calls CANN directly. Key pooling and TopK scoring remain CANN operations. The MTP tail key and gate are projected by one N-concatenated GEMM and written through their row strides. Tail state remains FP32; completed keys can be BF16, FP8 with FP32 descales, or INT8 with FP16 descales.
 
 ## Example
 

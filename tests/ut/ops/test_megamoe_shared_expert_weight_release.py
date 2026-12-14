@@ -43,7 +43,7 @@ def _make_runner(
     runner._megamoe_shared_weights_disposed = False
     runner._megamoe_shared_quant_type = QuantType.W8A8MXFP
     runner._megamoe_shared_weight_dtype = torch.float8_e4m3fn
-    runner._megamoe_shared_fusion_platform = "A5/MXFP"
+    runner._megamoe_shared_payload_family = "MXFP"
     runner._megamoe_shared_fusion = shared_experts_module.MegamoeSharedExpertFusion()
     gate_up = gate_up_proj or _make_mxfp8_linear(8, 16)
     down = down_proj or _make_mxfp8_linear(8, 8)
