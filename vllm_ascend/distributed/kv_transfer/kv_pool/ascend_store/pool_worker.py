@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import torch
 import vllm.envs as envs
+from packaging.version import InvalidVersion, Version
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pcp_group,
@@ -33,6 +34,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -99,6 +101,20 @@ from vllm_ascend.utils import vllm_version_is
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
+
+
+def _get_hdk_version() -> Version | None:
+    # The torch_npu DRIVER query can return an empty string on older drivers.
+    try:
+        with open("/usr/local/Ascend/driver/version.info", encoding="utf-8", errors="replace") as driver:
+            for line in driver:
+                key, _, value = line.partition("=")
+                if key.strip() == "Version":
+                    return Version(value.strip())
+    except (OSError, InvalidVersion):
+        pass
+    logger.warning("Cannot determine HDK version from driver/version.info. Keeping existing KV pool behavior.")
+    return None
 
 
 class BaseKVPoolWorker(ABC):
@@ -436,22 +452,23 @@ class BaseKVPoolWorker(ABC):
         real_backend = getattr(backend_module, backend_name)
 
         backend_kwargs = {}
-        # lazy_init is requested for compressed models and for sparse-indexer
-        # models that run the packed C8 cache path. The v0.26 trigger was
-        # fabric memory with c8_enable_reshape_optim; on main the packed path
-        # is the dtype-derived native default (sparse + fp8/int8), so the gate
-        # tracks that condition instead of the removed knob. Each backend owns
-        # the hardware/protocol checks that decide whether it can honor the
-        # request (Mooncake honors it under fabric memory, Memcache under
-        # device_sdma).
-        cache_dtype = self.vllm_config.cache_config.cache_dtype
-        packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
-        # Qwen3.8-Flash-Next also needs deferred setup without compress_ratios,
-        # including cache dtypes outside the packed C8 path.
-        architectures = getattr(self.hf_config, "architectures", None) or []
-        backend_kwargs["lazy_init"] = (
-            self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
-        )
+        # Backends still decide whether their transport supports lazy initialization.
+        is_a5 = is_950()
+        hdk_version = None if is_a5 else _get_hdk_version()
+        if is_a5 or (hdk_version is not None and hdk_version >= Version("26.1.0")):
+            backend_kwargs["lazy_init"] = False
+        else:
+            if hdk_version is not None:
+                assert self.kv_role != "kv_consumer", (
+                    "Decode KV pooling requires HDK 26.1.0 or later on non-A5 devices. "
+                    "Remove AscendStoreConnector from the decode node or upgrade HDK."
+                )
+            cache_dtype = self.vllm_config.cache_config.cache_dtype
+            packed_c8_path = self.use_sparse and cache_dtype in ("fp8", "int8")
+            architectures = getattr(self.hf_config, "architectures", None) or []
+            backend_kwargs["lazy_init"] = (
+                self.use_compress or packed_c8_path or "Qwen4ExpForConditionalGeneration" in architectures
+            )
         # The connector's extra_config (with MultiConnector the child's own
         # config, not the top-level one) carries the QoS the backends inject.
         backend_kwargs["extra_config"] = extra_config
@@ -1297,7 +1314,16 @@ class BaseKVPoolWorker(ABC):
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens
             )
-            hit = coordinator.find_partial_hit_tokens(hashes, token_len, pool, hbm_hit_tokens=hbm_hit_tokens)
+            # Match _skips_eagle_block_drop for dedicated Prefill so the GDN
+            # checkpoint stays recoverable. Under MultiConnector, HBM/GDN use
+            # the process-wide roles and this worker sees the AscendStore child role.
+            hit = coordinator.find_partial_hit_tokens(
+                hashes,
+                token_len,
+                pool,
+                hbm_hit_tokens=hbm_hit_tokens,
+                apply_eagle=self.kv_role != "kv_producer",
+            )
             if hit <= hbm_hit_tokens:
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
@@ -2025,7 +2051,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             len(missing_keys),
             missing_keys[:3],
         )
-        put_result = self.m_store.put(missing_keys, missing_addrs, missing_sizes)
+        put_result = self.m_store.put(
+            missing_keys, missing_addrs, missing_sizes, [req_meta.affinity_session_id] * len(missing_keys)
+        )
         if isinstance(put_result, list):
             if len(put_result) != len(missing_keys):
                 logger.error(

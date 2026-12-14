@@ -62,7 +62,7 @@ The software environment validated in this document is as follows:
 | NPU driver (npu-smi) | 26.0.rc1 |
 | Firmware | 9.0.0.0.205 |
 | CANN | 9.0.0 |
-| torch-npu | 2.10.0 |
+| TorchNPU | 2.10.0 |
 
 The driver and firmware are installed on the host and mounted into the container through paths such as `/usr/local/Ascend/driver/version.info` and `/usr/local/Ascend/driver/lib64/`. First run the following on the host:
 
@@ -96,10 +96,10 @@ This chapter provides a single installation method: use the official prebuilt im
 |---|---|---|
 | vLLM | 0.22.1 | Inference serving framework, provides OpenAI-compatible service (`vllm serve`) |
 | vLLM-Ascend (vllm-ascend) | 0.22.1rc1 | Community-maintained Ascend NPU hardware plugin that connects the NPU to vLLM through the vLLM hardware pluggable interface, aligned with the vLLM version |
-| torch-npu | 2.10.0 | PyTorch NPU operator library, paired with the torch version |
+| TorchNPU | 2.10.0 | PyTorch NPU operator library, paired with the torch version |
 | CANN | 9.0.0 | Ascend software stack (development kit + operator packages), in-container path `/usr/local/Ascend/cann-9.0.0` |
 
-> This document recommends the all-in-one image `quay.io/ascend/vllm-ascend:dots3-note-prev-a3-openeuler`. The image bundles vLLM, vLLM-Ascend, torch-npu, and CANN, so no separate installation is required.
+> This document recommends the all-in-one image `quay.io/ascend/vllm-ascend:dots3-note-prev-a3-openeuler`. The image bundles vLLM, vLLM-Ascend, TorchNPU, and CANN, so no separate installation is required.
 
 ### 4.2 Image Acquisition
 
@@ -107,7 +107,7 @@ This chapter provides a single installation method: use the official prebuilt im
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-The runtime uses the official vLLM-Ascend all-in-one image, which already contains vLLM, vLLM-Ascend, torch-npu, CANN, and NNAL. Choose the image matching your hardware series and OS:
+The runtime uses the official vLLM-Ascend all-in-one image, which already contains vLLM, vLLM-Ascend, TorchNPU, CANN, and NNAL. Choose the image matching your hardware series and OS:
 
 | Image | Hardware | OS |
 |---|---|---|
@@ -258,7 +258,7 @@ Keep this terminal running. After seeing the success log listed in Section 5.6, 
 
 ### 5.3 image Online Deployment
 
-The vision form disables MTP (Model Runner V1 limitation) and forces chunked vision prefill to avoid peak OOM. `MEDIA_DIR` must be an in-container path and must contain the test images in Section 6.2:
+The image form disables MTP (Model Runner V1 limitation) and forces chunked vision prefill to avoid peak OOM. `MEDIA_DIR` must be an in-container path and must contain the test images in Section 6.2:
 
 ```bash
 export MEDIA_DIR=/path/to/local-image-root   # Local image media root directory (whitelist)
@@ -364,7 +364,7 @@ The parameter classification and descriptions refer to the vLLM official [Engine
 | `--limit-mm-per-prompt` | — | `{"image":7,...}` | `{"audio":1,...}` | Upper limit of each modality input per request; when the corresponding modality is `0`, that encoder is not loaded (see §5.1). image uses 7 because up to 7 images per request are supported; for single-image scenarios, it can be tightened to 1 |
 | `--max-model-len` | 32768 | 32768 | 4096 | Model context length (prompt + output) |
 | `--max-num-batched-tokens` | 8192 | 1024 | 4096 | Maximum tokens per batch; image uses 1024 to chunk large-image prefill, avoiding FusedMC2 peak OOM |
-| `--allowed-local-media-path` | — | `MEDIA_DIR` | `MEDIA_ROOT` | Directory whitelist that allows the API to read local media files (security-sensitive; enable only in trusted environments) |
+| `--allowed-local-media-path` | — | `MEDIA_DIR` | `MEDIA_ROOT` | Directory allowlist that allows the API to read local media files (security-sensitive; enable only in trusted environments) |
 | `--mm-processor-cache-gb` | — | 0 | — | Multimodal processor cache size (GB) |
 | `--mm-encoder-tp-mode` | — | `data` | `data` | Tensor parallel mode of the multimodal encoder (data = replicate the encoder on each rank) |
 | `--skip-mm-profiling` | — | ✅ | — | Skip multimodal memory profiling |
@@ -437,7 +437,7 @@ Pass criteria: the HTTP request succeeds, the `model` in the response matches th
 
 ### 6.2 image
 
-First confirm that the test image is within the `MEDIA_DIR` whitelist configured in Section 5.3, and replace the path below with the actual file:
+First confirm that the test image is within the `MEDIA_DIR` allowlist configured in Section 5.3, and replace the path below with the actual file:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -458,7 +458,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 Pass criteria: the HTTP request succeeds, the response contains valid text related to the image content, and the service terminal shows no media path rejection, HTTP 400, or OOM.
 
-> The local path must be within the `--allowed-local-media-path` whitelist; base64 data URLs are submitted over HTTP and do not require the local path whitelist.
+> The local path must be within the `--allowed-local-media-path` allowlist; base64 data URLs are submitted over HTTP and do not require the local path whitelist.
 
 ### 6.3 audio
 
@@ -487,9 +487,9 @@ Pass criteria: the HTTP request succeeds, the response contains valid text relat
 
 > This chapter provides an accuracy evaluation guide for reference only. It covers the GSM8K dataset, which is used to evaluate text-only math reasoning. The evaluation commands in this chapter are for reference; the deployment and service startup procedures in Chapters 3-5 are the prerequisite for running them.
 
-GSM8K is used to evaluate pure text mathematical reasoning. The `gsm8k` dataset is built into evalscope, downloaded automatically from ModelScope, and includes a 4-shot template and `\boxed{}` answer extraction. Before evaluating, confirm the text-only service in Section 5.2 is running, and the model name in the client requests must be `dots3_note` (the default model name `default` returns 404).
+GSM8K is used to evaluate pure text mathematical reasoning. The `gsm8k` dataset is built into EvalScope, downloaded automatically from ModelScope, and includes a 4-shot template and `\boxed{}` answer extraction. Before evaluating, confirm the text-only service in Section 5.2 is running, and the model name in the client requests must be `dots3_note` (the default model name `default` returns 404).
 
-First install evalscope inside the container:
+First install EvalScope inside the container:
 
 ```bash
 # Install inside the container (for domestic networks, use the Tsinghua mirror)
@@ -537,7 +537,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 FAQ
 

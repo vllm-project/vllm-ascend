@@ -122,7 +122,7 @@ From the repository root, run the override contract tests:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/test_triton_kernel_overrides.py
 ```
 
-The override table must import without initializing the NPU;
+The override table must import without initializing the NPU.
 `tests/e2e/pull_request/one_card/test_kernel_override_table_import.py`
 enforces this in CI on a card. Single-card accuracy tests live under
 `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`, run with the

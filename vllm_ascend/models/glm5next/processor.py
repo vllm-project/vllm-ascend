@@ -196,7 +196,7 @@ def smart_resize(
     if min_pixels > max_pixels:
         raise ValueError("min_pixels must be less than or equal to max_pixels.")
 
-    t_bar = max(t_factor, round(t / t_factor) * t_factor)
+    t_bar = _ceil_to_factor(t, t_factor)
     h_bar = _ceil_to_factor(h, h_factor)
     w_bar = _ceil_to_factor(w, w_factor)
 
