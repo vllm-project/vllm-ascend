@@ -1,0 +1,5 @@
+pr: 25180
+entries:
+  - category: feature
+    text: New opt-in option fixed_swa_decode_config.enabled captures sliding-window attention layers in FULL decode graphs with a fixed KV length, so they need no host-side update at graph replay; with the head-major KV cache this shortens host-bound decode steps for hybrid models such as Gemma 4.
+    model: Gemma4
