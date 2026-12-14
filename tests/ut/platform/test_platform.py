@@ -59,10 +59,7 @@ def _dcp_kv_transfer_config(
         ]
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="deepseek_v3"),
-            enable_sleep_mode=False,
-            is_hybrid=False,
-            enforce_eager=True,
+            hf_config=SimpleNamespace(model_type="deepseek_v3"), enable_sleep_mode=False, is_hybrid=False
         ),
         cache_config=CacheConfig(block_size=block_size),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
@@ -475,7 +472,7 @@ def _layerwise_pd_transfer_config(
 
 @pytest.mark.parametrize(
     "pp,eager,speculation,valid",
-    [(1, True, False, True), (2, True, False, False), (1, False, False, False), (1, True, True, True)],
+    [(1, True, False, True), (2, True, False, False), (1, False, False, True), (1, True, True, True)],
 )
 def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
@@ -508,7 +505,7 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         _validate_deepseek_v41_adaptive_config(config)
         _validate_draft_decode_context_parallel_config(config)
     else:
-        with pytest.raises(ValueError, match="V4.1 producer DCP requires"):
+        with pytest.raises(ValueError, match="V4.1 producer DCP requires PP=1"):
             _validate_target_dcp_config(config)
 
 

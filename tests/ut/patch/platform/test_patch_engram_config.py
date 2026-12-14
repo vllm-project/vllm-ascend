@@ -122,7 +122,6 @@ def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch)
     engram_config.parallel_config.prefill_context_parallel_size = 2
     engram_config.parallel_config.decode_context_parallel_size = 2
     engram_config.model_config.use_mla = True
-    engram_config.model_config.enforce_eager = True
     engram_config.attention_config = SimpleNamespace(backend=None)
     engram_config.kv_transfer_config = (
         KVTransferConfig(
