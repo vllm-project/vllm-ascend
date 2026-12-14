@@ -21,7 +21,7 @@ def _load_patch(upstream):
     for parent, child in zip(names, names[1:]):
         setattr(modules[parent], child.rsplit(".", 1)[-1], modules[child])
     linear = modules[names[-1]]
-    linear.apply_flattened = upstream
+    vars(linear)["apply_flattened"] = upstream
     with patch.dict(sys.modules, modules):
         runpy.run_path(str(PATCH_PATH))
     return linear
