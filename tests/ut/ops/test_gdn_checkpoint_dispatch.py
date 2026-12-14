@@ -229,3 +229,19 @@ def test_fla_checkpoint_export(monkeypatch, chunk32):
 
     selected = layer._checkpoint_exporter.export.call_args.kwargs["recurrent_checkpoint"]
     torch.testing.assert_close(selected, h[:, 1].to(torch.float32))
+
+
+def test_prebuilt_chunk_selection_matches_fallback():
+    lens = [96, 64, 128]
+    offsets = [64, 64, 32]
+    sel = gdn_checkpoint.prepare_fla_checkpoint_selection(lens, offsets, 32, torch.device("cpu"))
+    args = (
+        torch.arange(9.0).view(1, 9, 1, 1, 1),
+        torch.full((3, 1, 1, 1), -1.0),
+        torch.tensor([0, 96, 160, 288]),
+        torch.tensor(offsets),
+        32,
+    )
+    got = gdn_checkpoint.select_fla_checkpoint_states(*args, selection=sel)
+    torch.testing.assert_close(got, gdn_checkpoint.select_fla_checkpoint_states(*args))
+    assert got.flatten().tolist() == [2.0, -1.0, 6.0]
