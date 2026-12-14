@@ -523,6 +523,38 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         torch.testing.assert_close(layer.weight.float(), expected_weight.float(), rtol=0, atol=0)
         torch.testing.assert_close(layer.weight_scale, expected_scale)
 
+    def test_wo_cold_load_does_not_write_back_to_checkpoint_storage(self):
+        self.scheme.o_lora_rank = 4
+        for name in ("wo_a", "wo_b"):
+            with self.subTest(name=name):
+                layer = nn.Module()
+                layer.prefix = f"model.layers.0.self_attn.{name}"
+                weight = torch.arange(8 * 128).reshape(8, 128).remainder(32).to(torch.float8_e4m3fn)
+                scale = torch.arange(32, dtype=torch.uint8).reshape(8, 4)
+                layer.weight = nn.Parameter(weight, requires_grad=False)
+                layer.weight_scale = nn.Parameter(scale, requires_grad=False)
+
+                self.scheme.process_weights_after_loading(layer)
+
+                # Both transposes require contiguous copies for these shapes.
+                self.assertNotEqual(layer.weight.data_ptr(), weight.data_ptr())
+                self.assertNotEqual(layer.weight_scale.data_ptr(), scale.data_ptr())
+
+    def test_wq_a_keeps_transposed_checkpoint_views(self):
+        layer = nn.Module()
+        layer.prefix = "model.layers.0.self_attn.wq_a"
+        weight = torch.zeros(8, 128, dtype=torch.float8_e4m3fn)
+        scale = torch.arange(32, dtype=torch.uint8).reshape(8, 4)
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scale, requires_grad=False)
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.weight.data_ptr(), weight.data_ptr())
+        self.assertEqual(layer.weight_scale.data_ptr(), scale.data_ptr())
+        torch.testing.assert_close(layer.weight.float(), weight.T.float())
+        torch.testing.assert_close(layer.weight_scale, scale.reshape(8, 2, 2).transpose(0, 1))
+
     @patch.dict("os.environ", {"VLLM_RELOAD_MODE": "direct"})
     def test_wo_a_direct_reload_reuses_captured_storage(self):
         for hidden in (64, 96, 128):
@@ -555,10 +587,14 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
 
     @patch.dict("os.environ", {"VLLM_RELOAD_MODE": "direct"})
     def test_wo_b_direct_reload_reuses_captured_storage(self):
+        for groups in (2, 3):
+            with self.subTest(groups=groups):
+                self._check_wo_b_direct_reload(groups)
+
+    def _check_wo_b_direct_reload(self, groups):
         layer = nn.Module()
         layer.prefix = "model.layers.0.self_attn.wo_b"
-        output_size, hidden = 8, 64
-        groups = hidden // self.scheme.group_size
+        output_size, hidden = 8, groups * self.scheme.group_size
         weight = torch.arange(output_size * hidden).reshape(output_size, hidden).remainder(32).to(torch.float8_e4m3fn)
         scale = torch.arange(output_size * groups, dtype=torch.uint8).reshape(output_size, groups)
         layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
@@ -572,13 +608,16 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         begin_direct_reload(layer)
         layer.weight.data.copy_(new_weight)
         layer.weight_scale.data.copy_(new_scale)
+        # finish_direct_reload clears this guard before rerunning post-load processing.
+        del layer._already_called_process_weights_after_loading
         self.scheme.process_weights_after_loading(layer)
 
         self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
         self.assertTrue(layer.weight.is_contiguous())
         self.assertTrue(layer.weight_scale.is_contiguous())
         torch.testing.assert_close(layer.weight.float(), new_weight.T.float())
-        torch.testing.assert_close(layer.weight_scale, new_scale.reshape(output_size, groups // 2, 2).transpose(0, 1))
+        padded = torch.nn.functional.pad(new_scale, (0, groups % 2))
+        torch.testing.assert_close(layer.weight_scale, padded.reshape(output_size, -1, 2).transpose(0, 1))
 
     def test_wo_b_prefetch_offload_releases_cold_start_storage(self):
         layer = nn.Module()
@@ -623,12 +662,50 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
                 layer.weight.data.copy_(new_weight)
                 layer.weight_scale.data.copy_(new_scale)
                 self.scheme.process_weights_after_loading(layer)
+                self.scheme.process_weights_after_loading(layer)
                 padded_scale = torch.nn.functional.pad(new_scale, (0, groups % 2))
                 self.assertFalse(hasattr(layer, "_mxfp8_restore_buffers"))
                 expected_weight = new_weight.float().reshape(2, 4, hidden).transpose(1, 2)
                 torch.testing.assert_close(layer.weight.float(), expected_weight)
                 torch.testing.assert_close(layer.weight_scale, padded_scale.reshape(2, 4, -1, 2).transpose(1, 2))
                 self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+
+    def test_wo_b_manual_reload_round_trip(self):
+        for groups in (3, 4):
+            with self.subTest(groups=groups):
+                self._check_wo_b_manual_reload(groups)
+
+    def _check_wo_b_manual_reload(self, groups):
+        layer = nn.Module()
+        layer.prefix = "model.layers.0.self_attn.wo_b"
+        hidden = groups * self.scheme.group_size
+        weight = torch.arange(8 * hidden).reshape(8, hidden).remainder(31).to(torch.float8_e4m3fn)
+        scale = torch.arange(8 * groups, dtype=torch.uint8).reshape(8, groups)
+        layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+        layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
+        self.scheme.process_weights_after_loading(layer)
+        pointers = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+
+        self.scheme.restore_weights_for_rl_loading(layer)
+        self.scheme.restore_weights_for_rl_loading(layer)
+        torch.testing.assert_close(layer.weight.float(), weight.float())
+        torch.testing.assert_close(layer.weight_scale, scale)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
+
+        new_weight = (-weight.float()).to(weight.dtype)
+        new_scale = scale + 1
+        layer.weight.data.copy_(new_weight)
+        layer.weight_scale.data.copy_(new_scale)
+        self.scheme.process_weights_after_loading(layer)
+        self.scheme.process_weights_after_loading(layer)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
+        self.assertFalse(hasattr(layer, "_mxfp8_restore_buffers"))
+        self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+        self.assertTrue(layer.weight.is_contiguous())
+        self.assertTrue(layer.weight_scale.is_contiguous())
+        torch.testing.assert_close(layer.weight.float(), new_weight.T.float())
+        padded = torch.nn.functional.pad(new_scale, (0, groups % 2))
+        torch.testing.assert_close(layer.weight_scale, padded.reshape(8, -1, 2).transpose(0, 1))
 
     def test_wo_a_reload_rejects_changed_scale_groups(self):
         self.scheme.o_lora_rank = 4
@@ -667,7 +744,8 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         captured_weight = layer.weight.detach()
 
         # Reject the mismatched scale before touching the original weight storage.
-        layer.weight.data = layer.weight.data.view_as(weight)
+        self.scheme.restore_weights_for_rl_loading(layer)
+        layer.weight.data.zero_()
         layer.weight_scale = nn.Parameter(torch.empty(8, 2, dtype=torch.uint8, device="meta"), requires_grad=False)
         original_shape = layer.weight.shape
         with self.assertRaisesRegex(RuntimeError, "must be on the same device"):
