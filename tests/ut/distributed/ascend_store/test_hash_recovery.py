@@ -627,6 +627,30 @@ def test_paired_cp_expands_only_physical_owner_keys(pp_size, cp_size):
         ]
 
 
+def test_paired_bulk_keys_isolate_resolved_partition_and_cp_layout(monkeypatch):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 16),
+        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16),
+    )
+
+    def keys(partition, cp=16):
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+        worker = _paired_worker(4, cp)
+        name = "model" + worker._paired_cp_namespace(config)
+        worker.token_database = metadata.ChunkedTokenDatabase(
+            [metadata.KeyMetadata(name, 0, 0, 0, 0)], [16], None, hash_block_size=4
+        )
+        return {prefix + "abc" for prefix in worker._paired_prefixes(0)}
+
+    stored = keys("4,4,4,4")
+    assert len(stored) == 64
+    assert stored == keys("4,4,4,4")
+    assert stored.isdisjoint(keys("3,4,5,4"))
+    assert stored.isdisjoint(keys("4,4,4,4", cp=8))
+    config.parallel_config.cp_kv_cache_interleave_size = 8
+    assert stored.isdisjoint(keys("4,4,4,4"))
+
+
 def test_paired_cp_requires_matching_ranks_and_excludes_layerwise():
     worker = _paired_layout()
     worker.pcp_rank = 1
