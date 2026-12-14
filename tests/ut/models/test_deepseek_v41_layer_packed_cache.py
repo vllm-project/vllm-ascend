@@ -161,6 +161,9 @@ def test_dummy_ring_clears_assigned_blocks_only(component_list):
 @pytest.mark.parametrize(
     "num_blocks,ring_ids",
     [
+        (1, None),
+        (2, None),
+        (4, None),
         (8, None),
         (9, ([5, 6, 7, 8], [1, 2, 3, 4])),
         (12, ([8, 9, 10, 11], [4, 5, 6, 7])),
@@ -195,7 +198,7 @@ def test_packed_dummy_ring_page_allocation(num_blocks, ring_ids):
     batch.num_tokens_after_padding = batch.num_tokens
     # Four requests in two ring groups need eight writable pages plus block zero.
     if ring_ids is None:
-        with pytest.raises(ValueError, match="Insufficient ring pages for dummy graph requests"):
+        with pytest.raises(ValueError, match="^Insufficient ring pages for dummy graph requests$"):
             runner.prepare_dummy_attn(batch, valid_state_slots=True)
         assert torch.all(raw == 1)
         return
@@ -211,8 +214,9 @@ def test_packed_dummy_ring_page_allocation(num_blocks, ring_ids):
         assert torch.all(tables[gid][:, 1:] == 0)
         for name in groups[gid].layer_names:
             assert torch.all(caches[name][ids] == 0)
-            assert torch.count_nonzero(caches[name][0]) == caches[name][0].numel()
     available_blocks_for_ring_groups = num_blocks - 8
+    # Neither ring group may clear any page in the attention read range.
+    assert torch.all(raw.view(2, num_blocks, -1)[:, :available_blocks_for_ring_groups] == 1)
     expected_reads = torch.arange(12).reshape(4, 3) % available_blocks_for_ring_groups
     assert all(torch.equal(table, expected_reads) for gid, table in enumerate(tables) if gid not in (1, 2))
     assert batch.seq_lens.tolist() == [257] * batch.num_reqs
