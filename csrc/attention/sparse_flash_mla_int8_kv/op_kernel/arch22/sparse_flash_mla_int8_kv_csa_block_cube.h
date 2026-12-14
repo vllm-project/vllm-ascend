@@ -9,20 +9,20 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_csa_block_cube.h
+ * \file sparse_flash_mla_int8_kv_csa_block_cube.h
  * \brief use 7 buffer for matmul l1, better pipeline
  */
-#ifndef SPARSE_FLASH_MLA_G64_CSA_BLOCK_CUBE_H
-#define SPARSE_FLASH_MLA_G64_CSA_BLOCK_CUBE_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_CSA_BLOCK_CUBE_H
+#define SPARSE_FLASH_MLA_INT8_KV_CSA_BLOCK_CUBE_H
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
-#include "sparse_flash_mla_g64_common_arch22.h"
+#include "sparse_flash_mla_int8_kv_common_arch22.h"
 
-namespace SMLAG64Kernel {
+namespace SMLAInt8KvKernel {
 template <typename SMLAT>
 class SMLACubeBlock {
 public:
@@ -864,5 +864,5 @@ __aicore__ inline void SMLACubeBlock<SMLAT>::ComputeMm2(const RunInfo &info, con
     }
     qpL1BufIter += mL1Loops;
 }
-} // namespace SMLAG64Kernel
-#endif // SPARSE_FLASH_MLA_G64_CSA_BLOCK_CUBE_H
+} // namespace SMLAInt8KvKernel
+#endif // SPARSE_FLASH_MLA_INT8_KV_CSA_BLOCK_CUBE_H

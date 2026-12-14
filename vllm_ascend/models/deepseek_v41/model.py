@@ -80,7 +80,10 @@ from vllm_ascend.ascend_config import (
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer, scatter_cache_sk
+from vllm_ascend.attention.dsa_v41 import (
+    DeepseekV41CacheLayer,
+    scatter_cache_sk,
+)
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile

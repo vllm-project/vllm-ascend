@@ -14,7 +14,7 @@ from vllm_ascend.core.kv_cache_compat import register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.models.deepseek_v41.long_kv import pack_long_kv_int8
+from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE, pack_long_kv_int8
 from vllm_ascend.utils import enable_custom_op
 
 PAGE, HEADS, DIM, WINDOW, TOPK = 128, 8, 512, 128, 512
@@ -86,14 +86,14 @@ def test_band_visible_lengths_require_one_row_per_query(band_attention_case):
 
 
 @pytest.mark.parametrize("mode", [-1, 0, 2, (1 << 32) + 1])
-def test_g64_rejects_invalid_topk_value_mode(band_attention_case, mode):
+def test_int8_kv_rejects_invalid_topk_value_mode(band_attention_case, mode):
     query, visible, kwargs = band_attention_case
     with pytest.raises(RuntimeError, match="Topk_value_mode must be 1"):
-        torch.ops._C_ascend.npu_sparse_flash_mla_g64(query, ori_topk_length=visible, topk_value_mode=mode, **kwargs)
+        torch.ops._C_ascend.npu_sparse_flash_mla_int8_kv(query, ori_topk_length=visible, topk_value_mode=mode, **kwargs)
         torch.npu.synchronize()
 
 
-def _g64_page_view(data, stride_bytes):
+def _page_view(data, stride_bytes):
     n, rows, width = data.shape
     stride = stride_bytes // data.element_size()
     backing = torch.empty(n, stride, dtype=data.dtype)
@@ -105,7 +105,7 @@ def _npu_indices(x):
     return x.to(torch.int32).npu()
 
 
-def _g64_sample_indices(batch, q, length, ratio, generator):
+def _sample_indices(batch, q, length, ratio, generator):
     selected = []
     for _ in range(batch):
         for j in range(q):
@@ -130,7 +130,7 @@ def _dequantize_g64_reference(packed):
     return (codes.float() * scales.unsqueeze(-1)).flatten(-2).to(torch.bfloat16)
 
 
-def _make_g64_reference_chain(batch, q, length):
+def _make_int8_kv_reference_chain(batch, q, length):
     """Build the packed and separate G64 cache paths and an independent CPU reference."""
     generator = torch.Generator().manual_seed(93)
     op = torch.ops._C_ascend
@@ -189,9 +189,9 @@ def _make_g64_reference_chain(batch, q, length):
                 coords[positions % 2 == 0] = -1
             slots = _npu_indices(coords)
             latent = torch.randn(tokens, DIM, dtype=torch.bfloat16, generator=generator).npu()
-            caches[owner] = (_g64_page_view(_pack_g64_reference_rows(prior), 131072), slots, latent)
+            caches[owner] = (_page_view(_pack_g64_reference_rows(prior), 131072), slots, latent)
         if layer in INDEX_SOURCES:
-            indices = _g64_sample_indices(batch, q, length, ratio, generator)
+            indices = _sample_indices(batch, q, length, ratio, generator)
         query = torch.randn(tokens, HEADS, DIM, dtype=torch.bfloat16, generator=generator).npu()
         sink = torch.randn(HEADS, generator=generator).npu()
         swa = torch.randn(batch * ring, PAGE, DIM, dtype=torch.bfloat16, generator=generator)
@@ -199,13 +199,14 @@ def _make_g64_reference_chain(batch, q, length):
             owner,
             query,
             sink,
-            _g64_page_view(swa, 131072),
+            _page_view(swa, 131072),
             dict(sources[ratio], cmp_sparse_indices=indices),
         )
 
     packed_sources, packed_long_table, packed_swa = pack_test_caches(
         caches, layers, device_table, swa_table, batch * ring
     )
+    int8_spec = SimpleNamespace(cache_dtype_str=DSV41_INT8_CACHE_DTYPE)
 
     def forward(packed_layout):
         outputs = []
@@ -248,10 +249,15 @@ def _make_g64_reference_chain(batch, q, length):
                     ),
                 )
                 result = AscendDSAV41Impl._forward_attention(
-                    impl, attn, query, meta, kwargs["cmp_sparse_indices"].squeeze(1), source_cache=cache
+                    impl,
+                    attn,
+                    query,
+                    meta,
+                    kwargs["cmp_sparse_indices"].squeeze(1),
+                    source_layer=SimpleNamespace(kv_cache=cache, spec=int8_spec),
                 )
             else:
-                result = op.npu_sparse_flash_mla_g64(query, ori_kv=swa, cmp_kv=cache, sinks=sink, **kwargs)[0]
+                result = op.npu_sparse_flash_mla_int8_kv(query, ori_kv=swa, cmp_kv=cache, sinks=sink, **kwargs)[0]
             outputs.append(result)
         return outputs
 
@@ -290,9 +296,9 @@ def _make_g64_reference_chain(batch, q, length):
 
 
 @pytest.fixture(scope="module")
-def g64_reference_runtime():
+def int8_kv_reference_runtime():
     if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
-        pytest.skip("G64 attention requires Ascend A2 or A3")
+        pytest.skip("INT8 KV attention requires Ascend A2 or A3")
     assert enable_custom_op(), "Build and enable the vLLM Ascend custom operators"
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
@@ -306,13 +312,13 @@ def g64_reference_runtime():
         torch.set_num_threads(previous_threads)
 
 
-@pytest.mark.usefixtures("g64_reference_runtime")
+@pytest.mark.usefixtures("int8_kv_reference_runtime")
 @pytest.mark.parametrize(
     ("batch", "query_length", "context"),
     [(1, 1, 32768), (1, 64, 32768), (8, 1, 8192)],
 )
-def test_g64_attention_matches_cpu_reference(batch, query_length, context):
-    run, cpu_reference = _make_g64_reference_chain(batch, query_length, context)
+def test_int8_kv_attention_matches_cpu_reference(batch, query_length, context):
+    run, cpu_reference = _make_int8_kv_reference_chain(batch, query_length, context)
     separate = run(packed_layout=False)
     packed = run(packed_layout=True)
     for layer, (expected, separate_out, packed_out) in enumerate(

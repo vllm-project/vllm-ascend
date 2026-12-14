@@ -178,7 +178,7 @@ def collect_specs(runtime, prefix="model"):
     return build_v41_cache_specs(runtime.model_config.hf_text_config, runtime, prefix)
 
 
-def test_g64_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime, monkeypatch):
+def test_batch_swa_slots_keep_group_addresses_across_capture_and_replay(runtime, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
@@ -391,7 +391,7 @@ def test_long_kv_page_allocation(config, runtime, monkeypatch, block_size, int8_
         if name.endswith(".long_kv_cache"):
             index_k, index_scale = views[name.removesuffix(".long_kv_cache") + ".indexer.k_cache"]
             physical_rows = block_size // specs[name].tokens_per_state
-            assert specs[name].layer_packed == int8_long_kv
+            assert specs[name].cache_dtype_str == ("dsv41_int8" if int8_long_kv else None)
             assert tensor.shape == (2, physical_rows, 1, 544 if int8_long_kv else 512)
             assert tensor.dtype == (torch.int8 if int8_long_kv else torch.bfloat16)
             assert index_k.data_ptr() - tensor.data_ptr() == physical_rows * tensor.shape[-1] * tensor.element_size()
@@ -1465,7 +1465,7 @@ def test_ring_source_reuses_prepared_store_coordinates(monkeypatch, num_tokens, 
     attn = SimpleNamespace(
         compressor=SimpleNamespace(wkv=lambda x: x, wgate=lambda x: x, pool_projected=pool),
         indexer=SimpleNamespace(update_keys=update_keys),
-        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0)),
+        long_kv_cache=SimpleNamespace(kv_cache=torch.empty(0), spec=SimpleNamespace(cache_dtype_str=None)),
         head_dim=8,
         nope_head_dim=6,
     )

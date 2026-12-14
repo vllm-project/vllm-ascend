@@ -820,7 +820,7 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     dsv41_int8_long_kv: bool = False
-    """Store G64 INT8 long KV in the V4.1 worker-local, layer-packed cache on A2/A3."""
+    """Store V4.1 long KV as INT8 with one FP32 scale per 64 channels on A2/A3."""
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
@@ -957,7 +957,7 @@ class AscendConfig:
                 raise ValueError("dsv41_int8_long_kv requires a DeepSeek V4.1 model.")
             if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
                 raise ValueError("dsv41_int8_long_kv requires an Ascend A2 or A3 device.")
-            # C2 halves the rows per page. G64 attention and QLI require 16-row alignment.
+            # C2 halves the rows per page. Sparse attention and QLI require 16-row alignment.
             # Above 128 tokens, BF16 SWA pages exceed the 128 KiB C2 ring page.
             block_size = vc.cache_config.block_size
             if block_size not in (32, 64, 96, 128):
@@ -968,8 +968,11 @@ class AscendConfig:
                 or parallel.decode_context_parallel_size != 1
                 or vc.kv_transfer_config is not None
                 or self.kvpp_config.size > 1
+                or self.sparse_kv_offload_config.enabled
             ):
-                raise ValueError("Layer-packed KV requires worker-local KV without PP, DCP, KV transfer or KVPP.")
+                raise ValueError(
+                    "Layer-packed KV requires worker-local KV without PP, DCP, KV transfer, KVPP or sparse KV offload."
+                )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

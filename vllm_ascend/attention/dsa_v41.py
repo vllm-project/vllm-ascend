@@ -51,7 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
-from vllm_ascend.models.deepseek_v41.long_kv import pack_long_kv_int8
+from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE, pack_long_kv_int8
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -728,11 +728,10 @@ class AscendDSAV41Impl:
                 kind="cmp",
             )
         else:
-            cache = attn.long_kv_cache.kv_cache
             rows = latent.squeeze(1)
-            if cache.dtype == torch.int8:
+            if attn.long_kv_cache.spec.cache_dtype_str == DSV41_INT8_CACHE_DTYPE:
                 rows = pack_long_kv_int8(rows)
-            scatter_cache_sk(cache, long_slots, rows)
+            scatter_cache_sk(attn.long_kv_cache.kv_cache, long_slots, rows)
 
     @staticmethod
     def _mqa_decode_batch(swa):
@@ -849,10 +848,11 @@ class AscendDSAV41Impl:
             shared.candidates[: candidates.shape[0]].copy_(candidates)
         return shared.topk_indices[:num_tokens]
 
-    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
+    def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_layer=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
-        if source_cache is None and self.role.has_long_context:
-            source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
+        if source_layer is None and self.role.has_long_context:
+            source_layer = get_forward_context().no_compile_layers[self.long_kv_source_prefix]
+        source_cache = source_layer.kv_cache if source_layer is not None else None
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             compressed_lengths = None
@@ -893,8 +893,8 @@ class AscendDSAV41Impl:
             DeviceMetadataStage.ATTENTION,
             id(op_metadata),
         )
-        if has_compressed and source_cache.dtype == torch.int8:
-            attention_op = torch.ops._C_ascend.npu_sparse_flash_mla_g64
+        if has_compressed and source_layer.spec.cache_dtype_str == DSV41_INT8_CACHE_DTYPE:
+            attention_op = torch.ops._C_ascend.npu_sparse_flash_mla_int8_kv
         else:
             attention_op = torch.ops._C_ascend.npu_sparse_flash_mla
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache

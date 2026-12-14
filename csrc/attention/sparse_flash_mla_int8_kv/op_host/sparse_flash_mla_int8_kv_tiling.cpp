@@ -9,12 +9,12 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_tiling.cpp
+ * \file sparse_flash_mla_int8_kv_tiling.cpp
  * \brief
  */
 
-#include "sparse_flash_mla_g64_tiling.h"
-#include "../op_kernel/sparse_flash_mla_g64_template_tiling_key.h"
+#include "sparse_flash_mla_int8_kv_tiling.h"
+#include "../op_kernel/sparse_flash_mla_int8_kv_template_tiling_key.h"
 #include "register/op_def_registry.h"
 
 using namespace ge;
@@ -24,7 +24,7 @@ using std::pair;
 using std::string;
 
 namespace optiling {
-namespace g64 {
+namespace int8_kv {
 
 static const std::string QUERY_NAME = "query";
 static const std::string ORI_KV_NAME = "ori_kv";
@@ -281,7 +281,7 @@ ge::graphStatus SMLAInfoParser::CheckUnrequiredParaExistence() const
 ge::graphStatus SMLAInfoParser::GetOpName()
 {
     if (context_->GetNodeName() == nullptr) {
-        OP_LOGE("SparseFlashMlaG64", "opName got from TilingContext is nullptr");
+        OP_LOGE("SparseFlashMlaInt8Kv", "opName got from TilingContext is nullptr");
         return ge::GRAPH_FAILED;
     }
     opName_ = context_->GetNodeName();
@@ -986,18 +986,18 @@ ge::graphStatus SMLAInfoParser::Parse(SMLATilingInfo &smlaInfo)
 
     // Match the model-facing template selection on both A2/A3 and A5.
     OP_CHECK_IF(qLayout_ != SMLALayout::TND || kvLayout_ != SMLALayout::PA_BBND,
-                OP_LOGE(opName_, "Aurora SparseFlashMlaG64 only compiles TND Q with PA_BBND KV."),
+                OP_LOGE(opName_, "Aurora SparseFlashMlaInt8Kv only compiles TND Q with PA_BBND KV."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(perfMode_ != SMLATemplateMode::SWA_TEMPLATE_MODE &&
                     perfMode_ != SMLATemplateMode::CSA_TEMPLATE_MODE,
-                OP_LOGE(opName_, "Aurora SparseFlashMlaG64 only compiles SWA and CSA templates."),
+                OP_LOGE(opName_, "Aurora SparseFlashMlaInt8Kv only compiles SWA and CSA templates."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(qType_ != ge::DT_BF16,
-                OP_LOGE(opName_, "Aurora SparseFlashMlaG64 only compiles BF16 Q/KV."), return ge::GRAPH_FAILED);
+                OP_LOGE(opName_, "Aurora SparseFlashMlaInt8Kv only compiles BF16 Q/KV."), return ge::GRAPH_FAILED);
 
     OP_CHECK_IF(cmpKvType_ != ge::DT_INT8 || perfMode_ != SMLATemplateMode::CSA_TEMPLATE_MODE ||
                     opParamInfo_.cmpKv.tensor == nullptr,
-                OP_LOGE(opName_, "G64 requires the A2/A3 CSA template and INT8 cmp_kv."), return ge::GRAPH_FAILED);
+                OP_LOGE(opName_, "SparseFlashMlaInt8Kv requires the A2/A3 CSA template and INT8 cmp_kv."), return ge::GRAPH_FAILED);
     SetSMLAShape();
     if (ge::GRAPH_SUCCESS != GetN1Size() || ge::GRAPH_SUCCESS != GetN2Size() || ge::GRAPH_SUCCESS != GetGSize() ||
         ge::GRAPH_SUCCESS != GetBatchSize() || ge::GRAPH_SUCCESS != GetQTSize() || ge::GRAPH_SUCCESS != GetS1Size() ||
@@ -2138,7 +2138,7 @@ ge::graphStatus SMLATilingCheck::Process()
     return ge::GRAPH_SUCCESS;
 }
 
-void SparseFlashMlaG64Tiling::CalcUbBmm(const SMLATilingInfo *tilingInfo)
+void SparseFlashMlaInt8KvTiling::CalcUbBmm(const SMLATilingInfo *tilingInfo)
 {
     uint32_t cubeMSize = tilingInfo->gSize * tilingInfo->s1Size;
     uint32_t maxMSize = mBaseSize_;
@@ -2149,7 +2149,7 @@ void SparseFlashMlaG64Tiling::CalcUbBmm(const SMLATilingInfo *tilingInfo)
     bmm2ResUbSize_ = headDimAlign_ * Align(cubeMSize, 16U); // kernel按照16对齐写出，tiling按照这个原则分配内存
 }
 
-void SparseFlashMlaG64Tiling::SplitBalanced(SMLATilingInfo *tilingInfo)
+void SparseFlashMlaInt8KvTiling::SplitBalanced(SMLATilingInfo *tilingInfo)
 {
     sInnerSizeAlign_ = Align(sInnerSize_, BYTE_BLOCK);
     if (tilingInfo->npuArch == NpuArch::DAV_2201) {
@@ -2170,7 +2170,7 @@ void SparseFlashMlaG64Tiling::SplitBalanced(SMLATilingInfo *tilingInfo)
     tilingData_.baseParams.set_bmm2ResUbSize(bmm2ResUbSize_);
 }
 
-uint32_t SparseFlashMlaG64Tiling::CalcFdLogicalSlotCount(const SMLATilingInfo *tilingInfo, uint32_t aicNum) const
+uint32_t SparseFlashMlaInt8KvTiling::CalcFdLogicalSlotCount(const SMLATilingInfo *tilingInfo, uint32_t aicNum) const
 {
     bool isSplitG = IsA5Arch(tilingInfo->npuArch) && tilingInfo->gSize > 64;
     if (isSplitG) {
@@ -2179,7 +2179,7 @@ uint32_t SparseFlashMlaG64Tiling::CalcFdLogicalSlotCount(const SMLATilingInfo *t
     return aicNum;
 }
 
-uint64_t SparseFlashMlaG64Tiling::CalcFdStagingWorkspaceSize(const SMLATilingInfo *tilingInfo, uint32_t aicNum) const
+uint64_t SparseFlashMlaInt8KvTiling::CalcFdStagingWorkspaceSize(const SMLATilingInfo *tilingInfo, uint32_t aicNum) const
 {
     if (!IsA5Arch(tilingInfo->npuArch) || aicNum == 0U) {
         return 0ULL;
@@ -2197,7 +2197,7 @@ uint64_t SparseFlashMlaG64Tiling::CalcFdStagingWorkspaceSize(const SMLATilingInf
     return logicalCoreSlots * FD_MAX_S2_SPLIT_NUM * bytesPerSlot;
 }
 
-uint64_t SparseFlashMlaG64Tiling::CalcVectorizeKvPhyAddrWorkspaceSize(const SMLATilingInfo *tilingInfo,
+uint64_t SparseFlashMlaInt8KvTiling::CalcVectorizeKvPhyAddrWorkspaceSize(const SMLATilingInfo *tilingInfo,
                                                                    uint32_t &vectorizeFlag) const
 {
     vectorizeFlag = 0U;
@@ -2249,8 +2249,8 @@ uint64_t SparseFlashMlaG64Tiling::CalcVectorizeKvPhyAddrWorkspaceSize(const SMLA
     return oriPhyAddrSize + cmpPhyAddrSize;
 }
 
-// --------------------------SparseFlashMlaG64Tiling类成员函数定义----------------------
-ge::graphStatus SparseFlashMlaG64Tiling::DoOpTiling(SMLATilingInfo *tilingInfo)
+// --------------------------SparseFlashMlaInt8KvTiling类成员函数定义----------------------
+ge::graphStatus SparseFlashMlaInt8KvTiling::DoOpTiling(SMLATilingInfo *tilingInfo)
 {
     auto ascendcPlatform = platform_ascendc::PlatformAscendC(tilingInfo->platformInfo);
     uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
@@ -2361,21 +2361,21 @@ ge::graphStatus SparseFlashMlaG64Tiling::DoOpTiling(SMLATilingInfo *tilingInfo)
     return ge::GRAPH_SUCCESS;
 }
 
-} // namespace g64
+} // namespace int8_kv
 } // namespace optiling
 
 namespace optiling {
-namespace g64 {
+namespace int8_kv {
 // --------------------------TilingPrepare函数定义-------------------------------------
-static ge::graphStatus TilingPrepareForSparseFlashMlaG64(gert::TilingParseContext * /* context */)
+static ge::graphStatus TilingPrepareForSparseFlashMlaInt8Kv(gert::TilingParseContext * /* context */)
 {
     return ge::GRAPH_SUCCESS;
 }
 
 // --------------------------Tiling函数定义---------------------------
-ge::graphStatus TilingForSparseFlashMlaG64(gert::TilingContext *context)
+ge::graphStatus TilingForSparseFlashMlaInt8Kv(gert::TilingContext *context)
 {
-    OP_CHECK_IF(context == nullptr, OPS_REPORT_VECTOR_INNER_ERR("SparseFlashMlaG64", "Tiling context is null."),
+    OP_CHECK_IF(context == nullptr, OPS_REPORT_VECTOR_INNER_ERR("SparseFlashMlaInt8Kv", "Tiling context is null."),
                 return ge::GRAPH_FAILED);
 
     SMLATilingInfo smlaInfo;
@@ -2389,12 +2389,12 @@ ge::graphStatus TilingForSparseFlashMlaG64(gert::TilingContext *context)
         return ge::GRAPH_FAILED;
     }
 
-    SparseFlashMlaG64Tiling tiling(context);
+    SparseFlashMlaInt8KvTiling tiling(context);
     return tiling.DoOpTiling(&smlaInfo);
 }
 // --------------------------Tiling函数及TilingPrepare函数注册--------
-IMPL_OP_OPTILING(SparseFlashMlaG64)
-    .Tiling(TilingForSparseFlashMlaG64)
-    .TilingParse<SMLACompileInfo>(TilingPrepareForSparseFlashMlaG64);
-} // namespace g64
+IMPL_OP_OPTILING(SparseFlashMlaInt8Kv)
+    .Tiling(TilingForSparseFlashMlaInt8Kv)
+    .TilingParse<SMLACompileInfo>(TilingPrepareForSparseFlashMlaInt8Kv);
+} // namespace int8_kv
 } // namespace optiling

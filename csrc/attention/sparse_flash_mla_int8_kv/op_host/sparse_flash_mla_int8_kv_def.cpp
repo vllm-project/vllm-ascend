@@ -9,16 +9,16 @@
  */
 
 /*!
-* \file sparse_flash_mla_g64_def.cpp
+* \file sparse_flash_mla_int8_kv_def.cpp
 * \brief
 */
 
 #include "register/op_def_registry.h"
 
 namespace ops {
-class SparseFlashMlaG64 : public OpDef {
+class SparseFlashMlaInt8Kv : public OpDef {
 public:
-    explicit SparseFlashMlaG64(const char *name) : OpDef(name)
+    explicit SparseFlashMlaInt8Kv(const char *name) : OpDef(name)
     {
         // A2/A3 CSA reads BF16 sliding-window KV and packed INT8 long KV.
         this->Input("q")
@@ -142,5 +142,5 @@ public:
         this->AICore().AddConfig("ascend910_93", aicore_config);
     }
 };
-OP_ADD(SparseFlashMlaG64);
+OP_ADD(SparseFlashMlaInt8Kv);
 } // namespace ops

@@ -641,7 +641,7 @@ class TestPCPMetadata:
         ],
     )
     @pytest.mark.parametrize("specialized", [True, False])
-    def test_g64_pcp_batch_swa_slots(self, builders, monkeypatch, world, tp, rank, scenario, sharded, specialized):
+    def test_pcp_batch_swa_slots(self, builders, monkeypatch, world, tp, rank, scenario, sharded, specialized):
         from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
         from vllm_ascend.models.deepseek_v41.cache_config import LayerPackedKVCacheConfig
         from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
@@ -1210,7 +1210,9 @@ class TestPCPBatchLifecycle:
             compressor=torch.nn.Identity(),
             rotary_emb=SimpleNamespace(layername=LAYER),
             indexer=SimpleNamespace(update_keys=lambda value, slots, cos, sin: check_rope(value, cos, sin)),
-            long_kv_cache=SimpleNamespace(kv_cache=torch.empty(1, 4, 1, 8, dtype=torch.bfloat16)),
+            long_kv_cache=SimpleNamespace(
+                kv_cache=torch.empty(1, 4, 1, 8, dtype=torch.bfloat16), spec=SimpleNamespace(cache_dtype_str=None)
+            ),
             head_dim=8,
         )
         monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_apply_rotary", lambda attn, *args: check_rope(*args))
@@ -1329,7 +1331,7 @@ class TestPCPBatchLifecycle:
         impl.compressor_state_prefix = PREFIXES["compressor_state"]
         impl.topology = SimpleNamespace(index_topk=3)
         attn.shared_state = SimpleNamespace(topk_indices=torch.zeros(64, 3, dtype=torch.int32), topk_lengths=None)
-        attn.long_kv_cache = SimpleNamespace(kv_cache=torch.zeros(256, 2))
+        attn.long_kv_cache = SimpleNamespace(kv_cache=torch.zeros(256, 2), spec=SimpleNamespace(cache_dtype_str=None))
         k_cache, scale_cache = torch.zeros(256, 2), torch.zeros(256, 1)
         indexer = DeepseekV41Indexer.__new__(DeepseekV41Indexer)
         torch.nn.Module.__init__(indexer)
@@ -1677,7 +1679,7 @@ class TestSparseLayerReuse:
         state.context.no_compile_layers = {
             PREFIXES["index_k"]: SimpleNamespace(kv_cache=index_cache),
             PREFIXES["index_k"] + "_folded": SimpleNamespace(kv_cache=folded_cache),
-            PREFIXES["long_kv"]: SimpleNamespace(kv_cache=long_cache),
+            PREFIXES["long_kv"]: SimpleNamespace(kv_cache=long_cache, spec=SimpleNamespace(cache_dtype_str=None)),
         }
 
         def select(query, values, positions, source_cache, cache_metadata, **kwargs):

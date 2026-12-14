@@ -8,12 +8,12 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef SPARSE_FLASH_MLA_G64_TORCH_ADPT_H
-#define SPARSE_FLASH_MLA_G64_TORCH_ADPT_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_TORCH_ADPT_H
+#define SPARSE_FLASH_MLA_INT8_KV_TORCH_ADPT_H
 
 namespace vllm_ascend {
 
-std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_g64(
+std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_int8_kv(
     const at::Tensor &q, const c10::optional<at::Tensor> &oriKv, const c10::optional<at::Tensor> &cmpKv,
     const c10::optional<at::Tensor> &oriSparseIndices, const c10::optional<at::Tensor> &cmpSparseIndices,
     const c10::optional<at::Tensor> &oriBlockTable, const c10::optional<at::Tensor> &cmpBlockTable,
@@ -26,8 +26,8 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_g64(
     int64_t cmpMaskMode, int64_t oriWinLeft, int64_t oriWinRight, c10::string_view layoutQ, c10::string_view layoutKv,
     int64_t topkValueMode, bool returnSoftmaxLse)
 {
-    TORCH_CHECK(topkValueMode == 1, "Topk_value_mode must be 1 for G64.");
-    TORCH_CHECK(layoutQ == "TND" && layoutKv == "PA_BBND", "G64 requires TND query and PA_BBND KV.");
+    TORCH_CHECK(topkValueMode == 1, "Topk_value_mode must be 1 for SparseFlashMlaInt8Kv.");
+    TORCH_CHECK(layoutQ == "TND" && layoutKv == "PA_BBND", "SparseFlashMlaInt8Kv requires TND query and PA_BBND KV.");
     std::string layoutQStr(layoutQ);
     std::string layoutKvStr(layoutKv);
     char *layoutQPtr = layoutQStr.data();
@@ -35,7 +35,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_g64(
     auto attnOut = at::empty_like(q, q.options(), at::MemoryFormat::Contiguous);
     auto lseOptions = q.options().dtype(at::kFloat);
     auto softmaxLse = returnSoftmaxLse ? at::empty({1, q.size(0), q.size(1)}, lseOptions) : at::empty({0}, lseOptions);
-    EXEC_NPU_CMD(aclnnSparseFlashMlaG64, q, oriKv, cmpKv, oriSparseIndices, cmpSparseIndices, oriBlockTable,
+    EXEC_NPU_CMD(aclnnSparseFlashMlaInt8Kv, q, oriKv, cmpKv, oriSparseIndices, cmpSparseIndices, oriBlockTable,
                  cmpBlockTable, cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, sequsedQ, sequsedOriKv, sequsedCmpKv,
                  cmpResidualKv, oriTopkLength, cmpTopkLength, sinks, metadata, softmaxScale, cmpRatio,
                  oriMaskMode, cmpMaskMode, oriWinLeft, oriWinRight, layoutQPtr, layoutKvPtr,

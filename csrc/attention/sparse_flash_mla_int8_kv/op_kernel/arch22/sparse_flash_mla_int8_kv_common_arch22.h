@@ -9,18 +9,18 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_common_arch22.h
+ * \file sparse_flash_mla_int8_kv_common_arch22.h
  * \brief
  */
 
-#ifndef SPARSE_FLASH_MLA_G64_COMMON_ARCH22_H
-#define SPARSE_FLASH_MLA_G64_COMMON_ARCH22_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_COMMON_ARCH22_H
+#define SPARSE_FLASH_MLA_INT8_KV_COMMON_ARCH22_H
 
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
 
-namespace SMLAG64Kernel {
+namespace SMLAInt8KvKernel {
 using namespace AscendC;
 // 将isCheckTiling设置为false, 输入输出的max&sum&exp的shape为(m, 1)
 constexpr SoftmaxConfig SMLA_SOFTMAX_FLASHV2_CFG_WITHOUT_BRC = {false, 0, 0, SoftmaxMode::SOFTMAX_OUTPUT_WITHOUT_BRC};
@@ -377,5 +377,5 @@ struct MSplitInfo {
     uint32_t vecStartM = 0U;
     uint32_t vecDealM = 0U;
 };
-} // namespace SMLAG64Kernel
-#endif // SPARSE_FLASH_MLA_G64_COMMON_ARCH22_H
+} // namespace SMLAInt8KvKernel
+#endif // SPARSE_FLASH_MLA_INT8_KV_COMMON_ARCH22_H

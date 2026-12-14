@@ -349,7 +349,7 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
     return {output, lse};
 }
 
-std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_g64_meta(
+std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_int8_kv_meta(
     const at::Tensor &q,
     const c10::optional<at::Tensor> &ori_kv,
     const c10::optional<at::Tensor> &cmp_kv,
@@ -1730,7 +1730,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
-    ops.impl("npu_sparse_flash_mla_g64", &vllm_ascend::meta::npu_sparse_flash_mla_g64_meta);
+    ops.impl("npu_sparse_flash_mla_int8_kv", &vllm_ascend::meta::npu_sparse_flash_mla_int8_kv_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap

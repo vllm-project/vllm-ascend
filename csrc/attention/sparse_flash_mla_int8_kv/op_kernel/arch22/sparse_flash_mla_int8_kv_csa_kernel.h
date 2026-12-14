@@ -9,24 +9,24 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_csa_kernel.h
+ * \file sparse_flash_mla_int8_kv_csa_kernel.h
  * \brief
  */
 
-#ifndef SPARSE_FLASH_MLA_G64_CSA_KERNEL_H
-#define SPARSE_FLASH_MLA_G64_CSA_KERNEL_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_CSA_KERNEL_H
+#define SPARSE_FLASH_MLA_INT8_KV_CSA_KERNEL_H
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
-#include "sparse_flash_mla_g64_common_arch22.h"
-#include "sparse_flash_mla_g64_csa_block_cube.h"
-#include "sparse_flash_mla_g64_csa_block_vector.h"
-#include "sparse_flash_mla_g64_arch22_metadata.h"
+#include "sparse_flash_mla_int8_kv_common_arch22.h"
+#include "sparse_flash_mla_int8_kv_csa_block_cube.h"
+#include "sparse_flash_mla_int8_kv_csa_block_vector.h"
+#include "sparse_flash_mla_int8_kv_arch22_metadata.h"
 
-namespace SMLAG64Kernel {
+namespace SMLAInt8KvKernel {
 using namespace matmul;
 using namespace optiling;
 using AscendC::CrossCoreSetFlag;
@@ -70,7 +70,7 @@ struct TempLoopInfo {
 };
 
 template <typename SMLAT>
-class SparseFlashMlaG64Csa {
+class SparseFlashMlaInt8KvCsa {
 public:
     // 中间计算数据类型为float，高精度模式
     using T = float;
@@ -82,7 +82,7 @@ public:
     using MM1_OUT_T = T;
     using MM2_OUT_T = T;
 
-    __aicore__ inline SparseFlashMlaG64Csa(){};
+    __aicore__ inline SparseFlashMlaInt8KvCsa(){};
     __aicore__ inline void Init(__gm__ uint8_t *query, __gm__ uint8_t *oriKV, __gm__ uint8_t *cmpKV,
                                 __gm__ uint8_t *oriSparseIndices, __gm__ uint8_t *cmpSparseIndices,
                                 __gm__ uint8_t *oriBlockTable, __gm__ uint8_t *cmpBlockTable,
@@ -91,7 +91,7 @@ public:
                                 __gm__ uint8_t *cmpResidualKV, __gm__ uint8_t *oriTopkLength,
                                 __gm__ uint8_t *cmpTopkLength, __gm__ uint8_t *sinks, __gm__ uint8_t *metadata,
                                 __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxLse, __gm__ uint8_t *workspace,
-                                const SparseFlashMlaG64TilingData *__restrict tiling, __gm__ uint8_t *gmTiling,
+                                const SparseFlashMlaInt8KvTilingData *__restrict tiling, __gm__ uint8_t *gmTiling,
                                 TPipe *tPipe);
 
     __aicore__ inline void Process();
@@ -117,7 +117,7 @@ private:
 
     static constexpr uint32_t dbWorkspaceRatio = PRELOAD_NUM;
 
-    const SparseFlashMlaG64TilingData *__restrict tilingData = nullptr;
+    const SparseFlashMlaInt8KvTilingData *__restrict tilingData = nullptr;
 
     TPipe *pipe = nullptr;
     GlobalTensor<uint32_t> metadataGm;
@@ -197,7 +197,7 @@ private:
 };
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitTilingData()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitTilingData()
 {
     // singleCoreParams
     // singleCoreTensorSize
@@ -249,7 +249,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitTilingData()
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitBuffers()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitBuffers()
 {
     if ASCEND_IS_AIV {
         vectorBlock.InitBuffers(pipe);
@@ -259,7 +259,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitBuffers()
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
                                                                   __gm__ uint8_t *actualSeqLengthsKV)
 {
     if (constInfo.actualLenDimsKV != 0) {
@@ -271,7 +271,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitActualSeqLen(__gm__ uint
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitActualSeqLen(__gm__ uint8_t *actualSeqLengthsQ,
                                                                   __gm__ uint8_t *actualSeqLengthsKV,
                                                                   __gm__ uint8_t *actualSeqLengthsCmpKV)
 {
@@ -287,7 +287,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitActualSeqLen(__gm__ uint
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitAllZeroOutput(uint32_t bIdx, uint32_t s1Idx, uint32_t n2Idx)
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitAllZeroOutput(uint32_t bIdx, uint32_t s1Idx, uint32_t n2Idx)
 {
     if (constInfo.outputLayout == SMLA_LAYOUT::TND) {
         if (tempLoopInfo.actS1Size == 0) {
@@ -320,7 +320,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitAllZeroOutput(uint32_t b
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitOutputSingleCore()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitOutputSingleCore()
 {
     uint32_t coreNum = GetBlockNum();
     if (coreNum != 0) {
@@ -336,7 +336,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitOutputSingleCore()
 }
 
 template <typename SMLAT>
-__aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetActualSeqLenQ(uint32_t bIdx)
+__aicore__ inline int32_t SparseFlashMlaInt8KvCsa<SMLAT>::GetActualSeqLenQ(uint32_t bIdx)
 {
     if constexpr (LAYOUT_T == SMLA_LAYOUT::TND) {
         int32_t actualSeqQPrefixSum = actualSeqLengthsQGm.GetValue(bIdx);
@@ -354,7 +354,7 @@ __aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetActualSeqLenQ(uint32_t
 }
 
 template <typename SMLAT>
-__aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetActualSeqLenKV(uint32_t bIdx)
+__aicore__ inline int32_t SparseFlashMlaInt8KvCsa<SMLAT>::GetActualSeqLenKV(uint32_t bIdx)
 {
     if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
         tempLoopInfo.actualSeqKVPrefixSum = static_cast<uint64_t>(bIdx * constInfo.kvSeqSize);
@@ -377,7 +377,7 @@ __aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetActualSeqLenKV(uint32_
 }
 
 template <typename SMLAT>
-__aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetActualSeqLenCmpKV(uint32_t bIdx, int32_t actualOriS2Size)
+__aicore__ inline int32_t SparseFlashMlaInt8KvCsa<SMLAT>::GetActualSeqLenCmpKV(uint32_t bIdx, int32_t actualOriS2Size)
 {
     (void)actualOriS2Size;
     if constexpr (KV_LAYOUT_T == SMLA_LAYOUT::TND) {
@@ -402,7 +402,7 @@ __aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetActualSeqLenCmpKV(uint
 }
 
 template <typename SMLAT>
-__aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetCmpMaskS2Size(uint32_t bIdx, int32_t actualOriS2Size,
+__aicore__ inline int32_t SparseFlashMlaInt8KvCsa<SMLAT>::GetCmpMaskS2Size(uint32_t bIdx, int32_t actualOriS2Size,
                                                                      int32_t actualCmpS2Size)
 {
     (void)actualOriS2Size;
@@ -414,7 +414,7 @@ __aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::GetCmpMaskS2Size(uint32_t
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::GetSparseActualSeqLen()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::GetSparseActualSeqLen()
 {
     // 行无效通过ori部分判断, ori部分如果有行无效那么ori和cmp都有
     if (static_cast<int32_t>(tempLoopInfo.s1EndIdx) < -(tempLoopInfo.actOriS2Size - tempLoopInfo.actS1Size)) {
@@ -433,7 +433,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::GetSparseActualSeqLen()
 }
 
 template <typename SMLAT>
-__aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::CountValidCmpSparseLen(int32_t maxLen)
+__aicore__ inline int32_t SparseFlashMlaInt8KvCsa<SMLAT>::CountValidCmpSparseLen(int32_t maxLen)
 {
     if (maxLen <= 0) {
         return 0;
@@ -462,7 +462,7 @@ __aicore__ inline int32_t SparseFlashMlaG64Csa<SMLAT>::CountValidCmpSparseLen(in
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::UpdateInnerLoopCond()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::UpdateInnerLoopCond()
 {
     if ((tempLoopInfo.actCmpS2Size == 0 && tempLoopInfo.actOriS2Size == 0) || (tempLoopInfo.actS1Size == 0)) {
         tempLoopInfo.curActSeqLenIsZero = true;
@@ -475,14 +475,14 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::UpdateInnerLoopCond()
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::Init(
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::Init(
     __gm__ uint8_t *query, __gm__ uint8_t *oriKV, __gm__ uint8_t *cmpKV, __gm__ uint8_t *oriSparseIndices,
     __gm__ uint8_t *cmpSparseIndices, __gm__ uint8_t *oriBlockTable, __gm__ uint8_t *cmpBlockTable,
     __gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *cuSeqlensKV, __gm__ uint8_t *cuSeqlensCmpKV, __gm__ uint8_t *seqUsedQ,
     __gm__ uint8_t *seqUsedKV, __gm__ uint8_t *seqUsedCmpKV, __gm__ uint8_t *cmpResidualKV,
     __gm__ uint8_t *oriTopkLength, __gm__ uint8_t *cmpTopkLength, __gm__ uint8_t *sinks, __gm__ uint8_t *metadata,
     __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxLse, __gm__ uint8_t *workspace,
-    const SparseFlashMlaG64TilingData *__restrict tiling, __gm__ uint8_t *gmTiling, TPipe *tPipe)
+    const SparseFlashMlaInt8KvTilingData *__restrict tiling, __gm__ uint8_t *gmTiling, TPipe *tPipe)
 {
     if ASCEND_IS_AIV {
         tmpBlockIdx = GetBlockIdx(); // vec:0-47
@@ -592,7 +592,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::Init(
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitCalcParamsEach()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::InitCalcParamsEach()
 {
     if (aiCoreIdx != 0) {
         constInfo.bN2Start = metadataGm.GetValue(GetAttrAbsIndex(aiCoreIdx, FA_BN2_START_INDEX, false));
@@ -605,7 +605,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::InitCalcParamsEach()
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::CalcParams(uint32_t loop, uint32_t cmpLoop, uint64_t s2Start,
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::CalcParams(uint32_t loop, uint32_t cmpLoop, uint64_t s2Start,
                                                             uint32_t s2LoopIdx, RunInfo &info)
 {
     info.isValid = s2LoopIdx < tempLoopInfo.s2LoopTimes;
@@ -716,7 +716,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::CalcParams(uint32_t loop, ui
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::ComputeMm1(const RunInfo &info)
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::ComputeMm1(const RunInfo &info)
 {
     uint32_t nBufferLoopTimes = CeilDiv(info.actMBaseSize, constInfo.nBufferMBaseSize);
     uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1) * constInfo.nBufferMBaseSize;
@@ -735,7 +735,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::ComputeMm1(const RunInfo &in
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::ComputeMm2(const RunInfo &info)
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::ComputeMm2(const RunInfo &info)
 {
     uint32_t nBufferLoopTimes = (info.actMBaseSize + constInfo.nBufferMBaseSize - 1) / constInfo.nBufferMBaseSize;
     uint32_t nBufferTail = info.actMBaseSize - (nBufferLoopTimes - 1) * constInfo.nBufferMBaseSize;
@@ -759,7 +759,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::ComputeMm2(const RunInfo &in
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::Process()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::Process()
 {
     uint32_t hasLoad = metadataGm.GetValue(GetAttrAbsIndex(aiCoreIdx, FA_CORE_ENABLE_INDEX, false));
     if (hasLoad == 0) {
@@ -780,14 +780,14 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::Process()
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::GetBN2Idx(uint32_t bN2Idx, uint32_t &bIdx, uint32_t &n2Idx)
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::GetBN2Idx(uint32_t bN2Idx, uint32_t &bIdx, uint32_t &n2Idx)
 {
     bIdx = bN2Idx / constInfo.kvHeadNum;
     n2Idx = bN2Idx % constInfo.kvHeadNum;
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::ProcessBalance()
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::ProcessBalance()
 {
     RunInfo extraInfo[SMLA_PRELOAD_TASK_CACHE_SIZE];
     uint32_t gloop = 0;
@@ -918,7 +918,7 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::ProcessBalance()
 }
 
 template <typename SMLAT>
-__aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::PreloadPipeline(uint32_t loop, uint32_t cmpLoop, uint64_t s2Start,
+__aicore__ inline void SparseFlashMlaInt8KvCsa<SMLAT>::PreloadPipeline(uint32_t loop, uint32_t cmpLoop, uint64_t s2Start,
                                                                  uint64_t s2LoopIdx,
                                                                  RunInfo extraInfo[SMLA_PRELOAD_TASK_CACHE_SIZE])
 {
@@ -1002,5 +1002,5 @@ __aicore__ inline void SparseFlashMlaG64Csa<SMLAT>::PreloadPipeline(uint32_t loo
     }
 }
 
-} // namespace SMLAG64Kernel
-#endif // SPARSE_FLASH_MLA_G64_CSA_KERNEL_H
+} // namespace SMLAInt8KvKernel
+#endif // SPARSE_FLASH_MLA_INT8_KV_CSA_KERNEL_H

@@ -27,6 +27,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     group_layer_configs,
     make_cache_groups,
 )
+from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -49,7 +50,11 @@ def _cache_specs(layer_packed=False):
         ratio = 1 if layer == 20 else 2
         common = dict(block_size=128, num_kv_heads=1, tokens_per_state=ratio, model_version="deepseek_v41")
         specs[prefix + ".long_kv_cache"] = AscendMLAAttentionSpec(
-            **common, head_size=544, dtype=torch.int8, scale_dtype=torch.float32, layer_packed=layer_packed
+            **common,
+            head_size=544,
+            dtype=torch.int8,
+            scale_dtype=torch.float32,
+            cache_dtype_str=DSV41_INT8_CACHE_DTYPE if layer_packed else None,
         )
         specs[prefix + ".indexer.k_cache"] = AscendMLAAttentionSpec(
             **common, head_size=128, dtype=torch.int8, scale_dim=1, scale_dtype=torch.float16
@@ -214,15 +219,15 @@ def test_packed_dummy_ring_page_allocation(num_blocks, ring_ids):
         assert torch.all(tables[gid][:, 1:] == 0)
         for name in groups[gid].layer_names:
             assert torch.all(caches[name][ids] == 0)
-    available_blocks_for_ring_groups = num_blocks - 8
+    available_blocks_for_non_ring_groups = num_blocks - 8
     # Neither ring group may clear any page in the attention read range.
-    assert torch.all(raw.view(2, num_blocks, -1)[:, :available_blocks_for_ring_groups] == 1)
-    expected_reads = torch.arange(12).reshape(4, 3) % available_blocks_for_ring_groups
+    assert torch.all(raw.view(2, num_blocks, -1)[:, :available_blocks_for_non_ring_groups] == 1)
+    expected_reads = torch.arange(12).reshape(4, 3) % available_blocks_for_non_ring_groups
     assert all(torch.equal(table, expected_reads) for gid, table in enumerate(tables) if gid not in (1, 2))
     assert batch.seq_lens.tolist() == [257] * batch.num_reqs
 
 
-@pytest.mark.parametrize("bf16", [True, False], ids=["bf16", "g64"])
+@pytest.mark.parametrize("bf16", [True, False], ids=["bf16", "int8"])
 def test_shared_unpacked_dummy_context_preserves_ring_pages(bf16):
     from dataclasses import replace
 
@@ -359,12 +364,13 @@ def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks, 
 
 
 @pytest.mark.parametrize("owner,ratio", [(20, 1), (2, 2)])
-def test_four_pcp_replicas_restore_and_store_g64_in_their_packed_slots(monkeypatch, owner, ratio):
+def test_four_pcp_replicas_restore_and_store_int8_kv_in_their_packed_slots(monkeypatch, owner, ratio):
     from tests.deepseek_v41_utils import allocate_cache_views
     from vllm_ascend.attention import dsa_v41
     from vllm_ascend.attention.context_parallel import dsa_v41_cp
 
-    groups = make_cache_groups(group_cache_specs(_cache_specs(layer_packed=True)))
+    specs = _cache_specs(layer_packed=True)
+    groups = make_cache_groups(group_cache_specs(specs))
     cfg = get_deepseek_v41_kv_cache_config(NS(cache_config=CacheConfig()), groups, num_blocks=6)
     # Each PCP peer owns the front and back chunk of a prefill. Two physical
     # blocks in reverse order catch any accidental use of a local position.
@@ -408,7 +414,8 @@ def test_four_pcp_replicas_restore_and_store_g64_in_their_packed_slots(monkeypat
     for rank_rows in ranks:
         (backing,), views = allocate_cache_views(cfg)
         backing.fill_(29)
-        view = views[f"model.layers.{owner}.self_attn.long_kv_cache"]
+        name = f"model.layers.{owner}.self_attn.long_kv_cache"
+        view = views[name]
 
         def all_gather(local, dim, rank_rows=rank_rows):
             assert dim == 0 and torch.equal(local, latent[rank_rows])
@@ -421,7 +428,7 @@ def test_four_pcp_replicas_restore_and_store_g64_in_their_packed_slots(monkeypat
             rotary_emb=NS(layername="rope"),
             compressor=torch.nn.Identity(),
             indexer=NS(update_keys=lambda *_: None),
-            long_kv_cache=NS(kv_cache=view),
+            long_kv_cache=NS(kv_cache=view, spec=specs[name]),
         )
         impl._compress_and_write_caches(attn, latent[rank_rows], None, None, NS(swa=local_swa), meta)
         expected = torch.full_like(backing, 29)

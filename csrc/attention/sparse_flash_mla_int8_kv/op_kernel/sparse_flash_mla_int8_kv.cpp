@@ -10,14 +10,14 @@
 
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
-#include "sparse_flash_mla_g64_template_tiling_key.h"
-#include "arch22/sparse_flash_mla_g64_csa_kernel.h"
+#include "sparse_flash_mla_int8_kv_template_tiling_key.h"
+#include "arch22/sparse_flash_mla_int8_kv_csa_kernel.h"
 
 using namespace AscendC;
-using namespace SMLAG64Kernel;
+using namespace SMLAInt8KvKernel;
 
 template <int HEAD_RATIO_ONE, int BATCH_CONSISTENCY>
-__global__ __aicore__ void sparse_flash_mla_g64(
+__global__ __aicore__ void sparse_flash_mla_int8_kv(
     __gm__ uint8_t *query, __gm__ uint8_t *oriKV, __gm__ uint8_t *cmpKV, __gm__ uint8_t *oriSparseIndices,
     __gm__ uint8_t *cmpSparseIndices, __gm__ uint8_t *oriBlockTable, __gm__ uint8_t *cmpBlockTable,
     __gm__ uint8_t *cuSeqlensQ, __gm__ uint8_t *cuSeqlensOriKv, __gm__ uint8_t *cuSeqlensCmpKv,
@@ -29,8 +29,8 @@ __global__ __aicore__ void sparse_flash_mla_g64(
     TPipe pipe;
     using G64 = SMLAType<bfloat16_t, bfloat16_t, bfloat16_t, false, SMLA_LAYOUT::TND, SMLA_LAYOUT::PA_BBND,
                          2, static_cast<bool>(HEAD_RATIO_ONE), false>;
-    SparseFlashMlaG64Csa<G64> op;
-    GET_TILING_DATA_WITH_STRUCT(SparseFlashMlaG64TilingData, tilingData, tiling);
+    SparseFlashMlaInt8KvCsa<G64> op;
+    GET_TILING_DATA_WITH_STRUCT(SparseFlashMlaInt8KvTilingData, tilingData, tiling);
     op.Init(query, oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable, cuSeqlensQ,
             cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedQ, seqUsedOriKV, seqUsedCmpKV, cmpResidualKV, oriTopkLength,
             cmpTopkLength, sinks, metadata, attentionOut, softmaxLse,

@@ -12,7 +12,7 @@
 
 namespace ops {
 
-static ge::graphStatus InferShapeSparseFlashMlaG64(gert::InferShapeContext *context)
+static ge::graphStatus InferShapeSparseFlashMlaInt8Kv(gert::InferShapeContext *context)
 {
     const auto &query = *context->GetInputShape(0);
     *context->GetOutputShape(0) = query;
@@ -24,14 +24,14 @@ static ge::graphStatus InferShapeSparseFlashMlaG64(gert::InferShapeContext *cont
     return ge::GRAPH_SUCCESS;
 }
 
-static ge::graphStatus InferDataTypeSparseFlashMlaG64(gert::InferDataTypeContext *context)
+static ge::graphStatus InferDataTypeSparseFlashMlaInt8Kv(gert::InferDataTypeContext *context)
 {
     context->SetOutputDataType(0, context->GetInputDataType(0));
     context->SetOutputDataType(1, ge::DT_FLOAT);
     return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_INFERSHAPE(SparseFlashMlaG64)
-    .InferShape(InferShapeSparseFlashMlaG64)
-    .InferDataType(InferDataTypeSparseFlashMlaG64);
+IMPL_OP_INFERSHAPE(SparseFlashMlaInt8Kv)
+    .InferShape(InferShapeSparseFlashMlaInt8Kv)
+    .InferDataType(InferDataTypeSparseFlashMlaInt8Kv);
 } // namespace ops

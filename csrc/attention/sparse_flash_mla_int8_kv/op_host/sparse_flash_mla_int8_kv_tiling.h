@@ -9,11 +9,11 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_tiling.h
+ * \file sparse_flash_mla_int8_kv_tiling.h
  * \brief
  */
-#ifndef SPARSE_FLASH_MLA_G64_TILING_H
-#define SPARSE_FLASH_MLA_G64_TILING_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_TILING_H
+#define SPARSE_FLASH_MLA_INT8_KV_TILING_H
 
 #include <exe_graph/runtime/tiling_context.h>
 #include <tiling/platform/platform_ascendc.h>
@@ -23,7 +23,7 @@
 #include "platform/soc_spec.h"
 
 namespace optiling {
-namespace g64 {
+namespace int8_kv {
 // ------------------公共定义--------------------------
 struct SMLATilingRequiredParaInfo {
     const gert::CompileTimeTensorDesc *desc;
@@ -121,7 +121,7 @@ constexpr uint32_t DIM_LIMIT = 512;
 constexpr uint32_t BLOCK_SIZE_LIMIT = 1024;
 
 // -----------算子TilingData定义（A2/A3字段顺序 + A5追加字段）---------------
-BEGIN_TILING_DATA_DEF(SparseFlashMlaG64SwaParams)
+BEGIN_TILING_DATA_DEF(SparseFlashMlaInt8KvSwaParams)
 TILING_DATA_FIELD_DEF(uint32_t, batchSize)
 TILING_DATA_FIELD_DEF(uint32_t, qSeqSize)
 TILING_DATA_FIELD_DEF(uint32_t, kvSeqSize)
@@ -158,9 +158,9 @@ TILING_DATA_FIELD_DEF(uint32_t, oriKeyStride0) // A5
 TILING_DATA_FIELD_DEF(uint32_t, hasOriSparseIndices)
 TILING_DATA_FIELD_DEF(uint32_t, oriSparseIndexWidth)
 END_TILING_DATA_DEF
-REGISTER_TILING_DATA_CLASS(SparseFlashMlaG64SwaParamsOp, SparseFlashMlaG64SwaParams)
+REGISTER_TILING_DATA_CLASS(SparseFlashMlaInt8KvSwaParamsOp, SparseFlashMlaInt8KvSwaParams)
 
-BEGIN_TILING_DATA_DEF(SparseFlashMlaG64CmpParams)
+BEGIN_TILING_DATA_DEF(SparseFlashMlaInt8KvCmpParams)
 TILING_DATA_FIELD_DEF(uint32_t, cmpMaxBlockNumPerBatch)
 TILING_DATA_FIELD_DEF(uint32_t, sparseBlockCount) // A2/A3
 TILING_DATA_FIELD_DEF(int64_t, cmpRatio)
@@ -171,13 +171,13 @@ TILING_DATA_FIELD_DEF(uint32_t, cmpKvSeqSize)        // A5
 TILING_DATA_FIELD_DEF(uint32_t, cmpKeyStride0)       // A5
 TILING_DATA_FIELD_DEF(uint32_t, cmpPackedInt8)       // A2/A3 CSA
 END_TILING_DATA_DEF
-REGISTER_TILING_DATA_CLASS(SparseFlashMlaG64CmpParamsOp, SparseFlashMlaG64CmpParams)
+REGISTER_TILING_DATA_CLASS(SparseFlashMlaInt8KvCmpParamsOp, SparseFlashMlaInt8KvCmpParams)
 
-BEGIN_TILING_DATA_DEF(SparseFlashMlaG64TilingData)
-TILING_DATA_FIELD_DEF_STRUCT(SparseFlashMlaG64SwaParams, baseParams);
-TILING_DATA_FIELD_DEF_STRUCT(SparseFlashMlaG64CmpParams, cmpParams);
+BEGIN_TILING_DATA_DEF(SparseFlashMlaInt8KvTilingData)
+TILING_DATA_FIELD_DEF_STRUCT(SparseFlashMlaInt8KvSwaParams, baseParams);
+TILING_DATA_FIELD_DEF_STRUCT(SparseFlashMlaInt8KvCmpParams, cmpParams);
 END_TILING_DATA_DEF
-REGISTER_TILING_DATA_CLASS(SparseFlashMlaG64, SparseFlashMlaG64TilingData)
+REGISTER_TILING_DATA_CLASS(SparseFlashMlaInt8Kv, SparseFlashMlaInt8KvTilingData)
 
 struct SMLAParaInfo {
     SMLATilingRequiredParaInfo q = {nullptr, nullptr};
@@ -541,9 +541,9 @@ public:
 };
 
 // ---------------算子Tiling类---------------
-class SparseFlashMlaG64Tiling {
+class SparseFlashMlaInt8KvTiling {
 public:
-    explicit SparseFlashMlaG64Tiling(gert::TilingContext *context)
+    explicit SparseFlashMlaInt8KvTiling(gert::TilingContext *context)
         : context_(context) {};
     ge::graphStatus DoOpTiling(SMLATilingInfo *tilingInfo);
 
@@ -555,7 +555,7 @@ private:
     uint64_t CalcVectorizeKvPhyAddrWorkspaceSize(const SMLATilingInfo *tilingInfo, uint32_t &vectorizeFlag) const;
     gert::TilingContext *context_ = nullptr;
     SMLATemplateMode perfMode_ = SMLATemplateMode::SWA_TEMPLATE_MODE;
-    SparseFlashMlaG64TilingData tilingData_;
+    SparseFlashMlaInt8KvTilingData tilingData_;
     uint32_t blockDim_{0};
     uint64_t workspaceSize_{0};
     uint64_t tilingKey_{0};
@@ -573,6 +573,6 @@ private:
     uint32_t mBaseSize_ = 64;
 };
 
-} // namespace g64
+} // namespace int8_kv
 } // namespace optiling
 #endif

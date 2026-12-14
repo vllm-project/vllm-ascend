@@ -1,9 +1,9 @@
-# SparseFlashMlaG64
+# SparseFlashMlaInt8Kv
 
-SparseFlashMlaG64 runs compressed sparse attention on Atlas A2/A3. It uses BF16
+SparseFlashMlaInt8Kv runs compressed sparse attention on Atlas A2/A3. It uses BF16
 query, sliding-window KV and output, TND query layout, PA_BBND cache layout
 and one KV head. The compressed cache contains 544 bytes per row.
-The 512 signed INT8 values precede eight FP32 scales, one per 64 channels.
+Each G64 row stores 512 signed INT8 values followed by eight FP32 scales, one per 64 channels.
 Paged KV views supply the actual axis-0 stride.
 
 TopK indices are left-aligned and below the query's causal compressed length.

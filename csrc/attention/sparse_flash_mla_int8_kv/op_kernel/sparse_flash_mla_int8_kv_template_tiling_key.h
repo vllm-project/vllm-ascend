@@ -8,12 +8,12 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef SPARSE_FLASH_MLA_G64_TEMPLATE_TILING_KEY_H
-#define SPARSE_FLASH_MLA_G64_TEMPLATE_TILING_KEY_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_TEMPLATE_TILING_KEY_H
+#define SPARSE_FLASH_MLA_INT8_KV_TEMPLATE_TILING_KEY_H
 
 #include "ascendc/host_api/tiling/template_argument.h"
 
-ASCENDC_TPL_ARGS_DECL(SparseFlashMlaG64,
+ASCENDC_TPL_ARGS_DECL(SparseFlashMlaInt8Kv,
                       ASCENDC_TPL_BOOL_DECL(HEAD_RATIO_ONE, 0, 1),
                       ASCENDC_TPL_BOOL_DECL(BATCH_CONSISTENCY, 0, 1));
 

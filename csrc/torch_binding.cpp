@@ -38,7 +38,7 @@
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
-#include "attention/sparse_flash_mla_g64/sparse_flash_mla_g64_torch_adpt.h"
+#include "attention/sparse_flash_mla_int8_kv/sparse_flash_mla_int8_kv_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
@@ -3196,7 +3196,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::npu_sparse_flash_mla);
 
     ops.def(
-        "npu_sparse_flash_mla_g64(Tensor q, *, Tensor? ori_kv=None, Tensor? cmp_kv=None, "
+        "npu_sparse_flash_mla_int8_kv(Tensor q, *, Tensor? ori_kv=None, Tensor? cmp_kv=None, "
         "Tensor? ori_sparse_indices=None, Tensor? cmp_sparse_indices=None, "
         "Tensor? ori_block_table=None, Tensor? cmp_block_table=None, "
         "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? cu_seqlens_cmp_kv=None, "
@@ -3207,8 +3207,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "str layout_q='TND', str layout_kv='PA_BBND', int topk_value_mode=1, "
         "bool return_softmax_lse=False) -> (Tensor, Tensor)"
     );
-    ops.impl("npu_sparse_flash_mla_g64", torch::kPrivateUse1,
-             &vllm_ascend::npu_sparse_flash_mla_g64);
+    ops.impl("npu_sparse_flash_mla_int8_kv", torch::kPrivateUse1,
+             &vllm_ascend::npu_sparse_flash_mla_int8_kv);
 
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"

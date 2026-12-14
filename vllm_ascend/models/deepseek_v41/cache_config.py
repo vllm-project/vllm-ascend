@@ -30,7 +30,7 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.models.deepseek_v41.long_kv import LONG_KV_INT8_GROUP
+from vllm_ascend.models.deepseek_v41.long_kv import DSV41_INT8_CACHE_DTYPE, LONG_KV_INT8_QUANT_GROUP_SIZE
 from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -82,9 +82,7 @@ def make_swa_cache_spec(
 
 def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=False, use_flashmla=False):
     if int8_long_kv:
-        if uses_a5_packed_cache() or head_size != MLA_HEAD_DIM:
-            raise ValueError("INT8 G64 long KV requires A2/A3 and a 512-channel V4.1 head")
-        head_size += (head_size // LONG_KV_INT8_GROUP) * torch.float32.itemsize
+        head_size += (head_size // LONG_KV_INT8_QUANT_GROUP_SIZE) * torch.float32.itemsize
         dtype = torch.int8
         # The FP32 scales occupy the last 32 bytes of the same row.
         scale_dtype = torch.float32
@@ -109,7 +107,7 @@ def make_mla_cache_spec(*, block_size, head_size, compress_ratio, int8_long_kv=F
         tokens_per_state=compress_ratio,
         model_version="deepseek_v41",
         scale_dtype=scale_dtype,
-        layer_packed=int8_long_kv,
+        cache_dtype_str=DSV41_INT8_CACHE_DTYPE if int8_long_kv else None,
     )
 
 
@@ -226,7 +224,10 @@ class LayerPackedKVCacheConfig(KVCacheConfig):
 
 
 def _is_layer_packed(specs):
-    return any(isinstance(spec, AscendMLAAttentionSpec) and spec.layer_packed for spec in specs.values())
+    return any(
+        isinstance(spec, AscendMLAAttentionSpec) and spec.cache_dtype_str == DSV41_INT8_CACHE_DTYPE
+        for spec in specs.values()
+    )
 
 
 def _long_index_pairs(specs):

@@ -9,20 +9,20 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_csa_block_vector.h
+ * \file sparse_flash_mla_int8_kv_csa_block_vector.h
  * \brief
  */
-#ifndef SPARSE_FLASH_MLA_G64_CSA_BLOCK_VECTOR_H
-#define SPARSE_FLASH_MLA_G64_CSA_BLOCK_VECTOR_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_CSA_BLOCK_VECTOR_H
+#define SPARSE_FLASH_MLA_INT8_KV_CSA_BLOCK_VECTOR_H
 
 #include "kernel_operator.h"
 #include "kernel_operator_list_tensor_intf.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
-#include "sparse_flash_mla_g64_common_arch22.h"
+#include "sparse_flash_mla_int8_kv_common_arch22.h"
 
-namespace SMLAG64Kernel {
+namespace SMLAInt8KvKernel {
 using AscendC::CrossCoreSetFlag;
 using AscendC::CrossCoreWaitFlag;
 
@@ -44,7 +44,7 @@ public:
     __aicore__ inline void ProcessVec2L(const RunInfo &info);
     __aicore__ inline void InitBuffers(TPipe *pipe);
     __aicore__ inline void InitParams(const struct ConstInfo &constInfo,
-                                      const SparseFlashMlaG64TilingData *__restrict tilingData);
+                                      const SparseFlashMlaInt8KvTilingData *__restrict tilingData);
     __aicore__ inline void InitVec0GlobalTensor(const GlobalTensor<KV_T> &kvMergeGm, const GlobalTensor<KV_T> &oriKvGm,
                                                 const GlobalTensor<KV_T> &cmpKvGm,
                                                 const GlobalTensor<int32_t> &oriBlockTableGm,
@@ -172,7 +172,7 @@ private:
     static constexpr T SOFTMAX_MIN_NUM = -2e38;
     static constexpr SINKS_T R0 = 1.0f;
 
-    const SparseFlashMlaG64TilingData *__restrict tilingData;
+    const SparseFlashMlaInt8KvTilingData *__restrict tilingData;
 
     bool packedInt8 = false;
     uint32_t pingpongFlag = 0U;
@@ -291,7 +291,7 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::InitBuffers(TPipe *pipe)
 
 template <typename SMLAT>
 __aicore__ inline void SMLAVectorBlock<SMLAT>::InitParams(const struct ConstInfo &constInfo,
-                                                          const SparseFlashMlaG64TilingData *__restrict tilingData)
+                                                          const SparseFlashMlaInt8KvTilingData *__restrict tilingData)
 {
     this->constInfo = constInfo;
     this->tilingData = tilingData;
@@ -1464,5 +1464,5 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::RowMuls(LocalTensor<T> dstUb, Loc
         }
     }
 }
-} // namespace SMLAG64Kernel
-#endif // SPARSE_FLASH_MLA_G64_CSA_BLOCK_VECTOR_H
+} // namespace SMLAInt8KvKernel
+#endif // SPARSE_FLASH_MLA_INT8_KV_CSA_BLOCK_VECTOR_H

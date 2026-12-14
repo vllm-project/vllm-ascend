@@ -9,12 +9,12 @@
  */
 
 /*!
- * \file sparse_flash_mla_g64_arch22_metadata.h
+ * \file sparse_flash_mla_int8_kv_arch22_metadata.h
  * \brief
  */
 
-#ifndef SPARSE_FLASH_MLA_G64_ARCH22_METADATA_H
-#define SPARSE_FLASH_MLA_G64_ARCH22_METADATA_H
+#ifndef SPARSE_FLASH_MLA_INT8_KV_ARCH22_METADATA_H
+#define SPARSE_FLASH_MLA_INT8_KV_ARCH22_METADATA_H
 
 #include <cstdint>
 
@@ -77,4 +77,4 @@ struct SasMetadata {
 static_assert(SMLA_META_SIZE * sizeof(SMLA_METADATA_T) >= sizeof(detail::SasMetadata));
 } // namespace optiling
 
-#endif // SPARSE_FLASH_MLA_G64_ARCH22_METADATA_H
+#endif // SPARSE_FLASH_MLA_INT8_KV_ARCH22_METADATA_H

@@ -10,21 +10,21 @@
 add_op_to_compiled_list()
 
 if (BUILD_OPEN_PROJECT)
-    set(sparse_flash_mla_g64_depends attention/common CACHE INTERNAL "Dependencies for sparse_flash_mla_g64")
+    set(sparse_flash_mla_int8_kv_depends attention/common CACHE INTERNAL "Dependencies for sparse_flash_mla_int8_kv")
     target_sources(op_host_aclnn PRIVATE
-        sparse_flash_mla_g64_def.cpp
+        sparse_flash_mla_int8_kv_def.cpp
     )
 endif()
 
 add_ops_compile_options(
-    OP_NAME SparseFlashMlaG64
+    OP_NAME SparseFlashMlaInt8Kv
     OPTIONS --cce-auto-sync=off
             -Wno-deprecated-declarations
             -mllvm -cce-vf-remove-membar=false
             -mllvm -cce-aicore-hoist-movemask=false
 )
 
-add_modules_sources(OPTYPE sparse_flash_mla_g64 ACLNNTYPE aclnn)
+add_modules_sources(OPTYPE sparse_flash_mla_int8_kv ACLNNTYPE aclnn)
 
 add_tiling_modules()
-target_sources(${OPHOST_NAME}_tiling_obj PRIVATE sparse_flash_mla_g64_tiling.cpp)
+target_sources(${OPHOST_NAME}_tiling_obj PRIVATE sparse_flash_mla_int8_kv_tiling.cpp)
