@@ -225,13 +225,6 @@ class LayerPackedKVCacheConfig(KVCacheConfig):
     use_pcp_local_dummy_tables: ClassVar[bool] = True
 
 
-def dummy_ring_pages_per_group(num_blocks: int, num_reqs: int, num_ring_groups: int) -> int:
-    """Budget disjoint writable IDs across packed ring groups, reserving block 0."""
-    if num_blocks < 1:
-        raise ValueError("Layer-packed dummy attention requires at least the null block")
-    return min(num_reqs, (num_blocks - 1) // num_ring_groups)
-
-
 def _is_layer_packed(specs):
     return any(isinstance(spec, AscendMLAAttentionSpec) and spec.layer_packed for spec in specs.values())
 

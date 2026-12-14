@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -160,14 +161,12 @@ def test_dummy_ring_clears_assigned_blocks_only(component_list):
 @pytest.mark.parametrize(
     "num_blocks,ring_ids",
     [
-        (1, ([], [])),  # Only the null block exists.
-        (2, ([], [])),
-        (4, ([3], [2])),  # Upstream profiling can allocate just one block per request.
-        (8, ([5, 6, 7], [2, 3, 4])),
+        (8, None),
         (9, ([5, 6, 7, 8], [1, 2, 3, 4])),
+        (12, ([8, 9, 10, 11], [4, 5, 6, 7])),
     ],
 )
-def test_small_packed_dummy_pool_separates_ring_writes_and_attention_reads(num_blocks, ring_ids):
+def test_packed_dummy_ring_page_allocation(num_blocks, ring_ids):
     from vllm.v1.worker.gpu.block_table import BlockTables
 
     from tests.deepseek_v41_utils import allocate_cache_views
@@ -194,20 +193,27 @@ def test_small_packed_dummy_pool_separates_ring_writes_and_attention_reads(num_b
     runner.block_tables = provider
     runner.compilation_config = NS(static_forward_context={n: NS(kv_cache=v) for n, v in caches.items()})
     batch.num_tokens_after_padding = batch.num_tokens
-    # Adaptive profiling asks for valid state slots. With zero history the
-    # parent must not install 1..N into attention tables of a tiny pool.
+    # Four requests in two ring groups need eight writable pages plus block zero.
+    if ring_ids is None:
+        with pytest.raises(ValueError, match="Insufficient ring pages for dummy graph requests"):
+            runner.prepare_dummy_attn(batch, valid_state_slots=True)
+        assert torch.all(raw == 1)
+        return
+
     prepared, slots = runner.prepare_dummy_attn(batch, valid_state_slots=True)
+    for gid, ids in zip(provider.v41_shared_ring_groups, ring_ids):
+        assert prepared[gid][:, 0].tolist() == ids
     assert all(torch.count_nonzero(t) == 0 for gid, t in enumerate(prepared) if gid not in (1, 2))
     assert torch.all(slots == -1)
     set_dummy_context(batch, provider, 256, _dummy_context_block_counts(cfg), 1024, prepared)
     for gid, ids in zip(provider.v41_shared_ring_groups, ring_ids):
-        assert tables[gid][:, 0].tolist() == ids + [0] * (batch.num_reqs - len(ids))
+        assert tables[gid][:, 0].tolist() == ids
         assert torch.all(tables[gid][:, 1:] == 0)
         for name in groups[gid].layer_names:
             assert torch.all(caches[name][ids] == 0)
             assert torch.count_nonzero(caches[name][0]) == caches[name][0].numel()
-    read_blocks = num_blocks - sum(map(len, ring_ids))
-    expected_reads = torch.arange(12).reshape(4, 3) % read_blocks
+    available_blocks_for_ring_groups = num_blocks - 8
+    expected_reads = torch.arange(12).reshape(4, 3) % available_blocks_for_ring_groups
     assert all(torch.equal(table, expected_reads) for gid, table in enumerate(tables) if gid not in (1, 2))
     assert batch.seq_lens.tolist() == [257] * batch.num_reqs
 
@@ -298,8 +304,11 @@ def test_layer_packed_ring_dummy_and_block_copy():
     assert torch.all(slots[:, 0] == 1)
 
 
-@pytest.mark.parametrize("num_blocks", [1, 9])
-def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks):
+@pytest.mark.parametrize(
+    "num_blocks,expectation",
+    [(1, pytest.raises(ValueError, match="Insufficient ring pages for dummy graph requests")), (9, nullcontext())],
+)
+def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks, expectation):
     from tests.deepseek_v41_utils import allocate_cache_views
     from vllm_ascend.patch.worker.patch_model_runner import set_dummy_context
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -333,7 +342,8 @@ def test_pcp_padded_dummy_preserves_live_pages_and_rank_major_slots(num_blocks):
     tables, slots = runner.prepare_dummy_attn(batch, valid_state_slots=True)
     assert slots.shape == (len(groups), 4 * 6) and torch.all(slots == -1)
     assert slots.data_ptr() == pcp._gathered_kv_slot_mappings.data_ptr()
-    set_dummy_context(batch, runner.block_tables, 128, _dummy_context_block_counts(cfg), 1024, tables)
+    with expectation:
+        set_dummy_context(batch, runner.block_tables, 128, _dummy_context_block_counts(cfg), 1024, tables)
     ctx = pcp.build_attention_context(batch, tables, slots)
     assert ctx.global_slot_mappings.shape == (len(groups), 6)
     assert torch.all(ctx.global_slot_mappings == -1)

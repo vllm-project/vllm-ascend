@@ -12,10 +12,7 @@ from vllm.v1.worker.gpu.input_batch import set_dummy_context as _set_dummy_conte
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
-from vllm_ascend.models.deepseek_v41.cache_config import (
-    dummy_ring_pages_per_group,
-    is_deepseek_v41_cache,
-)
+from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
@@ -42,17 +39,23 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
+# Upstream reuses block IDs across groups for dummy reads.
+# In DeepSeek-V4.1, this can make two ring groups write to the same page.
 def set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables=None):
     ring_groups = getattr(block_tables, "v41_shared_ring_groups", ())
     if ring_groups:
         tables = block_tables.input_block_tables if input_block_tables is None else input_block_tables
-        attention_tables = [t[:, :0] if gid in ring_groups else t for gid, t in enumerate(tables)]
-        is_release = vllm_version_is("0.34.0")
-        pool_blocks = num_kv_blocks if is_release else num_kv_blocks[ring_groups[0]]
-        live = dummy_ring_pages_per_group(pool_blocks, input_batch.num_reqs, len(ring_groups))
-        read_blocks = pool_blocks - live * len(ring_groups)
-        num_kv_blocks = read_blocks if is_release else [read_blocks] * len(tables)
-        input_block_tables = attention_tables
+        # Zero-column views preserve the ring IDs assigned by prepare_dummy_attn.
+        input_block_tables = [t[:, :0] if gid in ring_groups else t for gid, t in enumerate(tables)]
+        is_scalar = isinstance(num_kv_blocks, int)
+        total_blocks = num_kv_blocks if is_scalar else num_kv_blocks[ring_groups[0]]
+        # Ring groups occupy the tail of the pool. Attention reads only IDs below this boundary.
+        available_blocks_for_ring_groups = total_blocks - input_batch.num_reqs * len(ring_groups)
+        if available_blocks_for_ring_groups <= 0:
+            raise ValueError("Insufficient ring pages for dummy graph requests")
+        num_kv_blocks = (
+            available_blocks_for_ring_groups if is_scalar else [available_blocks_for_ring_groups] * len(tables)
+        )
     return _set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables)
 
 

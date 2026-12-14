@@ -20,7 +20,6 @@ from vllm_ascend.compilation.acl_graph import (
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.models.deepseek_v41.cache_config import dummy_ring_pages_per_group
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
@@ -311,7 +310,7 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
 
 
 def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Assign live ring pages to dummy requests for V4.1 graph runs."""
+    """Assign a writable ring page to every dummy request in each ring group."""
     if ring_state_update_skipped():
         return
     config = runner.kv_cache_config
@@ -319,20 +318,14 @@ def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> Non
     for gid, group in enumerate(config.kv_cache_groups):
         if not is_circular_kv_cache_spec(get_group_layout(group)):
             continue
-        if shared_groups:
-            live = dummy_ring_pages_per_group(config.num_blocks, num_reqs, len(shared_groups))
-            stop = config.num_blocks - shared_groups.index(gid) * live
-            start = stop - live
-        else:
-            live = num_reqs
-            start, stop = 1, 1 + live
-            if stop > config.num_blocks:
-                raise ValueError("Insufficient ring pages for dummy graph requests")
+        # Shared groups need disjoint pages, and block zero is reserved.
+        required_pages = num_reqs * len(shared_groups) if shared_groups else num_reqs
+        if required_pages >= config.num_blocks:
+            raise ValueError("Insufficient ring pages for dummy graph requests")
+        start = config.num_blocks - (shared_groups.index(gid) + 1) * num_reqs if shared_groups else 1
+        stop = start + num_reqs
         table = runner.block_tables.input_block_tables[gid]
-        table[:live, 0] = torch.arange(start, stop, dtype=table.dtype, device=table.device)
-        # C2 masks reads and writes to block zero. Clear stale IDs for excess rows.
-        if live < num_reqs:
-            table[live:num_reqs, 0].zero_()
+        table[:num_reqs, 0] = torch.arange(start, stop, dtype=table.dtype, device=table.device)
         for name in group.layer_names:
             cache = runner.compilation_config.static_forward_context[name].kv_cache
             # V4.1 binds the ring tensor directly; GLM-Next KPool binds a list.

@@ -1280,6 +1280,23 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
+#   4. `vllm.v1.worker.gpu.model_runner.set_dummy_context`
+#    Why:
+#       After `prepare_dummy_attn`, upstream fills each group's block table
+#       from block zero for dummy context reads. DeepSeek V4.1 shares physical
+#       pages across groups, so this can redirect C2 ring writes to the same
+#       page or let attention read a page being updated.
+#    How:
+#       Record ring group IDs during KV cache initialization. Pass zero-column
+#       views of their tables to the upstream helper to preserve the assigned
+#       IDs. Limit attention reads to the blocks below the reserved ring pages
+#       and reject pools too small for all ring writes and the null block.
+#    Related PR:
+#       https://github.com/vllm-project/vllm-ascend/pull/23515
+#    Future Plan:
+#       Remove the wrapper when upstream dummy context setup preserves writable
+#       state tables and excludes their pages from attention reads.
+#
 # ** 34. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.profiler.wrapper.validate_worker_profiler_config`
