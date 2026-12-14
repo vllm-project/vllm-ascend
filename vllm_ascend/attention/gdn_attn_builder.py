@@ -408,6 +408,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
 
+    def _supports_block_table_update(self) -> bool:
+        # Derived builders can own additional per-group state (e.g. RecoverSSM).
+        # Require them to opt in explicitly.
+        return type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+
+    def can_reuse_metadata(self, block_table: torch.Tensor, full_decode_rows: int | None) -> bool:
+        """Check reuse for this batch before the runner skips a group's build."""
+        return self.supports_update_block_table
+
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
@@ -446,7 +455,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) and not self._ascend_gdn_checkpoints:
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
-            type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+            self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
@@ -912,6 +921,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             actual_request_count,
             graph_request_count,
         )
+        # Idle steps skip the decode descriptor, but a captured graph still
+        # references the lengths from its last live batch.
+        if actual_request_count == 0 and self.non_spec_actual_seq_lengths is not None:
+            self.non_spec_actual_seq_lengths[: graph_request_count + 1].zero_()
 
     def _build_fused_metadata(
         self,
@@ -1392,13 +1405,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     def _finalize_metadata(self, metadata: GDNAttentionMetadata, fused: bool = False) -> GDNAttentionMetadata:
         return metadata
 
-    def _requires_post_update_finalize(self) -> bool:
-        """Whether update_block_table() must rebuild caller-visible descriptors."""
-        return False
-
-    def _finalize_updated_metadata(self, metadata: GDNAttentionMetadata) -> GDNAttentionMetadata:
-        if self._requires_post_update_finalize():
-            return self._finalize_metadata(metadata)
+    def _finalize_updated_metadata(
+        self, metadata: GDNAttentionMetadata, graph_state_updates: list | None
+    ) -> GDNAttentionMetadata:
+        """Let builders refresh group-local descriptors after state writes."""
         return metadata
 
     def update_block_table(
@@ -1467,11 +1477,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     spec,
                     spec_causal_conv1d=replace(spec.spec_causal_conv1d, cache_indices=view),
                 )
-            if self._requires_post_update_finalize():
-                # Indices must be refreshed only after the batched state writes
-                # below reach the captured destination buffer.
-                graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
-            return result
+            return self._finalize_updated_metadata(result, graph_state_updates)
         block_table = blk_table[: m.gdn_num_reqs]
         # vLLM #58737 derives num_reqs from the block table and asserts that
         # seq_lens has the same number of rows. Ascend's unpadded() keeps the
@@ -1603,11 +1609,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     decode.causal_conv1d, cache_indices=conv_cache_indices[: m.non_spec_query_start_loc.size(0) - 1]
                 ),
             )
-        if graph_state_updates is not None:
-            if self._requires_post_update_finalize():
-                graph_state_updates.append(lambda result=result: self._finalize_updated_metadata(result))
-            return result
-        return self._finalize_updated_metadata(result)
+        return self._finalize_updated_metadata(result, graph_state_updates)
 
     def _build_prefill_has_initial_state(
         self,
@@ -1896,8 +1898,25 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
 
-    def _requires_post_update_finalize(self) -> bool:
-        return self._conv_output_buffer is not None or self._spec_conv_indices is not None
+    def _finalize_updated_metadata(
+        self, metadata: GDNAttentionMetadata, graph_state_updates: list | None
+    ) -> GDNAttentionMetadata:
+        if self._conv_output_buffer is None and self._spec_conv_indices is None:
+            return metadata
+        # Ordinary graph decode already binds a contiguous state vector to
+        # both consumers. Avoid scheduling a no-op callback for every group.
+        if self._conv_output_buffer is None and metadata.num_prefills == 0 and metadata.num_spec_decodes == 0:
+            decode = metadata.non_spec_decode_metadata
+            if decode is None:
+                return metadata
+            indices = decode.causal_conv1d.cache_indices
+            if indices.ndim == 1 and indices.is_contiguous():
+                return metadata
+        if graph_state_updates is None:
+            return self._finalize_metadata(metadata)
+        # Convolution indices may read the captured destination of a queued write.
+        graph_state_updates.append(lambda: self._finalize_metadata(metadata))
+        return metadata
 
     def update_block_table(
         self,

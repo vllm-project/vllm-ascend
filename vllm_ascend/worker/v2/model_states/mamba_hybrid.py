@@ -68,7 +68,9 @@ _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
-def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
+def _partition_gdn_groups(
+    attn_groups: list[list[AttentionGroup]], block_tables: tuple[torch.Tensor, ...], *, full_decode_rows: int | None
+):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
     leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
     followers = []
@@ -80,7 +82,7 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
             # Hook owners must stay in the build loop so their hooks are collected.
             if (
                 isinstance(builder, AscendGDNAttentionMetadataBuilder)
-                and builder.supports_update_block_table
+                and builder.can_reuse_metadata(block_tables[group_id], full_decode_rows)
                 and not callable(getattr(builder, "prepare_step_metadata", None))
             ):
                 key = (group.kv_cache_spec, type(builder))
@@ -614,7 +616,17 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_groups, followers = attn_groups, []
         if pcp_context is None and len(attn_groups) > 1:
-            build_groups, followers = _partition_gdn_groups(attn_groups)
+            # Capture runs with runtime mode NONE. Keep the same request
+            # buffer ownership for capture, padded replay and idle DP steps.
+            full_decode = (
+                (for_capture or cudagraph_mode == CUDAGraphMode.FULL)
+                and max_query_len <= 1
+                and input_batch.num_tokens == input_batch.num_reqs
+                and not is_prefilling_np.any()
+            )
+            build_groups, followers = _partition_gdn_groups(
+                attn_groups, block_tables, full_decode_rows=num_reqs if full_decode else None
+            )
 
         pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None
         if followers:
