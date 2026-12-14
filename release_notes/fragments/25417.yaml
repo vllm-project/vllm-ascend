@@ -18,3 +18,9 @@ entries:
       to send each quantized token once before expanding its expert routes.
       Expert results still return through AllToAllV for the original weighted
       sum. The option is disabled by default.
+  - category: performance
+    text: >-
+      The disaggregated encoder example proxy can distribute inline images
+      by estimated Qwen patch count with --encoder-dispatch-mode patch-balanced.
+      Requests with unsupported items fall back to round-robin fanout.
+      The default remains single.

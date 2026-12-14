@@ -15,16 +15,24 @@ For MM input we:
        (one request per item, with **all text removed**).
     3. Wait for all of them to succeed.
     4. Forward the *original* request to a decode server.
+
+Use --encoder-dispatch-mode patch-balanced for inline images with Qwen's
+16-pixel patch / 2x merge geometry. It preserves the per-item HTTP requests
+of fanout and selects their destinations by estimated patch count.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import copy
 import logging
+import math
 import os
 import random
+import struct
 import uuid
 from collections.abc import AsyncIterator
 from enum import Enum
@@ -58,6 +66,112 @@ MM_TYPES = {"image_url", "audio_url", "input_audio"}
 class EncoderDispatchMode(str, Enum):
     SINGLE = "single"
     FANOUT = "fanout"
+    PATCH_BALANCED = "patch-balanced"
+
+
+_HEADER_LIMITS = (1024, 4096, 16384, 65536)  # base64 characters
+_JPEG_SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+_PATCH_SIZE = 16
+_RESIZE_FACTOR = _PATCH_SIZE * 2
+_MIN_PIXELS = 65536
+_MAX_PIXELS = 16777216
+
+
+def _image_size(data: bytes) -> tuple[int, int] | None:
+    """Read width and height from an image prefix without decoding pixels."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and len(data) >= 24:
+        return struct.unpack_from(">II", data, 16)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        if data[12:16] == b"VP8X":
+            return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+        if data[12:16] == b"VP8L" and data[20] == 0x2F:
+            size = int.from_bytes(data[21:25], "little")
+            return 1 + (size & 0x3FFF), 1 + ((size >> 14) & 0x3FFF)
+        if data[12:16] == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            width, height = struct.unpack_from("<HH", data, 26)
+            return width & 0x3FFF, height & 0x3FFF
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    # Skip JPEG metadata up to the first start-of-frame marker.
+    pos = 2
+    while pos + 4 <= len(data) and data[pos] == 0xFF:
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos + 3 > len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        length = int.from_bytes(data[pos : pos + 2], "big")
+        if length < 2 or marker in (0xDA, 0xD9):
+            break
+        if marker in _JPEG_SOF:
+            if length < 8 or pos + 7 > len(data):
+                break
+            height, width = struct.unpack_from(">HH", data, pos + 3)
+            return width, height
+        pos += length
+    return None
+
+
+def _estimate_patches(item: dict) -> int | None:
+    if item.get("type") != "image_url":
+        return None
+    url = item.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    if not isinstance(url, str) or not url.startswith("data:image/"):
+        return None
+    start = url.find(",", 0, 128) + 1
+    if not url[:start].endswith(";base64,"):
+        return None
+    for limit in _HEADER_LIMITS:
+        try:
+            data = base64.b64decode(url[start : start + limit], validate=True)
+        except (ValueError, binascii.Error):
+            return None
+        size = _image_size(data)
+        if size:
+            break
+        if len(url) <= start + limit or not data.startswith(b"\xff\xd8"):
+            return None
+    else:
+        return None
+    width, height = size
+    if min(size) <= 0 or max(size) > 200 * min(size):
+        return None
+    # Estimate pre-merge patches after Qwen smart resize. The encoder still
+    # validates the image and applies its actual preprocessing configuration.
+    factor = _RESIZE_FACTOR
+    w, h = round(width / factor) * factor, round(height / factor) * factor
+    if w * h > _MAX_PIXELS:
+        scale = math.sqrt(width * height / _MAX_PIXELS)
+        w, h = (max(factor, math.floor(x / scale / factor) * factor) for x in size)
+    elif w * h < _MIN_PIXELS:
+        scale = math.sqrt(_MIN_PIXELS / (width * height))
+        w, h = (math.ceil(x * scale / factor) * factor for x in size)
+    return (w // _PATCH_SIZE) * (h // _PATCH_SIZE)
+
+
+def _patch_targets(items: list[dict], urls: list[str], start: int) -> list[str]:
+    """Place large images first and return destinations in the original item order."""
+    weights = []
+    for item in items:
+        weight = _estimate_patches(item)
+        if weight is None:
+            return [urls[i % len(urls)] for i in range(len(items))]
+        weights.append(weight)
+    n = len(urls)
+    cap = (len(items) + n - 1) // n
+    loads = [0] * n
+    counts = [0] * n
+    order = [(start + i) % n for i in range(n)]
+    targets = [""] * len(items)
+    for idx in sorted(range(len(items)), key=weights.__getitem__, reverse=True):
+        rank = min((i for i in order if counts[i] < cap), key=loads.__getitem__)
+        counts[rank] += 1
+        loads[rank] += weights[idx]
+        targets[idx] = urls[rank]
+    return targets
 
 
 def extract_mm_items(request_data: dict) -> list[dict]:
@@ -83,6 +197,8 @@ async def _encode_fanout(
     orig_request: dict,
     e_urls: list[str],
     req_id: str,
+    *,
+    patch_balanced: bool = False,
 ):
     logger.info("[%s] Processing multimodal items...", req_id)
 
@@ -95,8 +211,15 @@ async def _encode_fanout(
 
     tasks = []
 
-    # Round-robin over encode servers to distribute load a bit
-    url_cycle = (e_urls[i % len(e_urls)] for i in range(len(mm_items)))
+    if not e_urls:
+        raise HTTPException(status_code=503, detail="No encoder servers available")
+    if patch_balanced:
+        # Per-proxy tie breaker. No await between reading and updating the cursor.
+        start = getattr(app.state, "patch_cursor", 0)
+        url_cycle = _patch_targets(mm_items, e_urls, start)
+        app.state.patch_cursor = (start + len(mm_items)) % len(e_urls)
+    else:
+        url_cycle = [e_urls[i % len(e_urls)] for i in range(len(mm_items))]
 
     for idx, (item, target_url) in enumerate(zip(mm_items, url_cycle)):
         # Derive a *child* request id:  <parent>:<index>:<random-short>
@@ -221,6 +344,8 @@ async def fanout_encoder_primer(
 
     elif mode == EncoderDispatchMode.FANOUT:
         await _encode_fanout(orig_request, app.state.e_urls, req_id)
+    elif mode == EncoderDispatchMode.PATCH_BALANCED:
+        await _encode_fanout(orig_request, app.state.e_urls, req_id, patch_balanced=True)
 
     else:
         raise RuntimeError(f"Unknown encoder dispatch mode: {mode}")
@@ -716,9 +841,10 @@ if __name__ == "__main__":
 
     parser.add_argument(
         "--encoder-dispatch-mode",
-        choices=["single", "fanout"],
+        choices=[mode.value for mode in EncoderDispatchMode],
         default="single",
-        help="Encoder dispatch mode: single (one request) or fanout (per-MM-item)",
+        help="single (one request), fanout (round-robin per item), or patch-balanced "
+        "(per item by estimated Qwen image patches, falling back to fanout)",
     )
 
     args = parser.parse_args()
