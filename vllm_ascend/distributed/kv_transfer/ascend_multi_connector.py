@@ -177,11 +177,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 impl.delay_free = False
 
         if "HiSparseConnector" in names and "MooncakeConnectorV2" in names:
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparseMooncakePullConnector
             from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
             from vllm_ascend.hisparse.connector import HiSparseConnector
             from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
-            if uses_memfabric_pd(transfer) and any(isinstance(c, MooncakePushConnector) for c in self._connectors):
+            pd_types = (MooncakePushConnector, _HiSparseMooncakePullConnector)
+            if uses_memfabric_pd(transfer) and any(isinstance(c, pd_types) for c in self._connectors):
                 for child in self._connectors:
                     if isinstance(child, HiSparseConnector):
                         child.enable_async_restore()
