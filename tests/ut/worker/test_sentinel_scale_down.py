@@ -13,14 +13,14 @@ from vllm_ascend.worker.sentinel import npu_worker_sentinel as sentinel_module
 
 
 @pytest.mark.parametrize(
-    ("draft_ep_size", "draft_key", "error"),
+    ("draft_num_physical_experts", "draft_key", "error"),
     [
-        (2, "model.layers.0.mlp.experts.gate_up_proj", "per-expert checkpoints"),
-        (1, "model.layers.0.mlp.experts.0.gate_proj.weight", "drafter's EP size"),
-        (2, "model.layers.0.mlp.experts.0.gate_proj.weight", None),
+        (8, "model.layers.0.mlp.experts.gate_up_proj", "per-expert checkpoints"),
+        (6, "model.layers.0.mlp.experts.0.gate_proj.weight", "drafter's physical expert count"),
+        (8, "model.layers.0.mlp.experts.0.gate_proj.weight", None),
     ],
 )
-def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_ep_size, draft_key, error):
+def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_num_physical_experts, draft_key, error):
     main_path = tmp_path / "main"
     draft_path = tmp_path / "draft"
     main_path.mkdir()
@@ -30,10 +30,12 @@ def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_ep
 
     main_model = torch.nn.Module()
     main_model.moe_layers = []
-    main_state = SimpleNamespace(model=main_model)
+    main_state = SimpleNamespace(model=main_model, physical_to_logical_map=torch.empty((2, 8), dtype=torch.long))
     draft_model = torch.nn.Module()
-    draft_model.moe_layers = [SimpleNamespace(moe_config=SimpleNamespace(ep_size=draft_ep_size))]
-    draft_state = SimpleNamespace(model=draft_model)
+    draft_model.moe_layers = [SimpleNamespace(moe_config=SimpleNamespace(ep_size=2))]
+    draft_state = SimpleNamespace(
+        model=draft_model, physical_to_logical_map=torch.empty((1, draft_num_physical_experts), dtype=torch.long)
+    )
     parallel_config = SimpleNamespace(
         prefill_context_parallel_size=1,
         data_parallel_size=1,
@@ -60,7 +62,7 @@ def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_ep
     monkeypatch.setattr(sentinel_module, "_sentinel", None)
     monkeypatch.setattr(sentinel_module, "is_950", lambda: False)
     monkeypatch.setattr(sentinel_module, "use_cann_megamoe", lambda config: False)
-    # The fixture exercises checkpoint layout and EP size, without a real quantized MoE layer.
+    # Exercise checkpoint layout and physical expert counts with a shared EP size of two.
     monkeypatch.setattr(sentinel_module, "validate_expert_reload_methods", Mock())
     monkeypatch.setattr(sentinel_module, "get_mixture_of_experts_model", lambda model: model)
     monkeypatch.setattr(sentinel_module, "get_ep_group", lambda: SimpleNamespace(world_size=2))
