@@ -904,3 +904,31 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
         ):
             expected = 8230 if use_sparse or use_compress else 12345
             assert worker._scale_kv_cache_memory_for_multi_group(12345) == expected
+
+
+def test_minimax_prefill_waits_before_reusing_private_send_buffer():
+    from vllm_ascend.worker.minimax_m3_prefill import MiniMaxM3PrefillWorker
+    from vllm_ascend.worker.worker import NPUWorker
+
+    worker = object.__new__(MiniMaxM3PrefillWorker)
+    worker.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(async_scheduling=True))
+    worker.model_runner = MagicMock()
+    worker.model_runner.get_model.return_value.model.pp_sharded = True
+    with patch.object(NPUWorker, "load_model"), patch("vllm_ascend.worker.minimax_m3_prefill.get_pp_group") as group:
+        group.return_value.is_last_rank = False
+        worker.load_model()
+
+    step = SimpleNamespace(total_num_scheduled_tokens=2)
+    source = torch.arange(4)[::2]
+    forward = MagicMock(return_value=IntermediateTensors({"aux": source}))
+    worker._receive_and_forward = forward
+    worker._pp_send_work = []
+    sent = worker._forward_with_pp(step).tensors["aux"]
+    source.add_(1)
+    handle = MagicMock()
+    observed = []
+    handle.wait.side_effect = lambda: observed.append((forward.call_count, sent.tolist()))
+    worker._pp_send_work = [handle]
+    reused = worker._forward_with_pp(step).tensors["aux"]
+    assert observed == [(2, [0, 2])]
+    assert reused is sent and reused.tolist() == [1, 3] and reused.is_contiguous()

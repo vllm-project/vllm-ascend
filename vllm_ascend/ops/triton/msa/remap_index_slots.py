@@ -18,9 +18,14 @@ def _remap_index_slots_kernel(
 ):
     offset = tl.program_id(0) * TILE + tl.arange(0, TILE)
     slot = tl.load(source_ptr + offset, offset < num_slots, other=-1).to(tl.int64)
-    page = slot // PAGE_SIZE
-    owned = (slot >= 0) & (page % SHARDS == rank)
-    local = page // SHARDS * PAGE_SIZE + slot % PAGE_SIZE
+    if SHARDS == 4 and PAGE_SIZE == 128:
+        # Bits 7 and 8 select the owner. Keep the high bits of the local slot in INT64.
+        owned = (slot >= 0) & (((slot.to(tl.int32) >> 7) & 3) == rank)
+        local = ((slot >> 9) << 7) | (slot & 127)
+    else:
+        page = slot // PAGE_SIZE
+        owned = (slot >= 0) & (page % SHARDS == rank)
+        local = page // SHARDS * PAGE_SIZE + slot % PAGE_SIZE
     tl.store(output_ptr + offset, tl.where(owned, local, -1), offset < num_slots)
 
 

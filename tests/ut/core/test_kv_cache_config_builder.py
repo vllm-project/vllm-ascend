@@ -38,6 +38,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     get_group_layout,
@@ -45,10 +46,13 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
@@ -127,6 +131,48 @@ def generic_specs():
 
 def builder_inputs(specs):
     return specs if vllm_version_is("0.34.0") else make_layer_cache_configs(specs)
+
+
+@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="release KV cache groups")
+def test_minimax_m3_dspark_shares_local_bf16_pages(monkeypatch):
+    monkeypatch.setattr(
+        builder_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    runtime = make_runtime()
+    runtime.model_config.hf_config.model_type = "minimax_m3"
+    runtime.speculative_config = SimpleNamespace(method="dspark")
+    runtime.kv_transfer_config = None
+    runtime.additional_config = {}
+    runtime.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runtime.cache_config = SimpleNamespace(
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
+        num_gpu_blocks_override=None,
+        prefix_cache_retention_interval=None,
+    )
+    args = dict(block_size=128, num_kv_heads=1, head_size=128)
+    specs = {
+        "indexer": AscendSFAIndexerCacheSpec(
+            block_size=256, indexer_cp_size=2, num_kv_heads=1, head_size=64, dtype=torch.int8
+        ),
+        "c8": AscendMiniMaxM3Int8CacheSpec(**args, dtype=torch.int8),
+        "bf16": FullAttentionSpec(**args, dtype=torch.bfloat16),
+        "draft": SlidingWindowSpec(**args, dtype=torch.bfloat16, sliding_window=4096, is_draft=True),
+    }
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(runtime, specs, resolve_dcp_interleave=False)
+    config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
+    assert groups[1].backing_layers == {"draft": "bf16"}
+    assert groups[0].kv_cache_spec.block_size == groups[1].kv_cache_spec.block_size == 256
+    owner, indexer, _, draft = config.kv_cache_tensors
+    assert draft == replace(owner, layers=["draft"])
+    assert indexer.block_stride == specs["indexer"].page_size_bytes
+    assert owner.size == 3 * sum(s.page_size_bytes for s in get_group_layer_layouts(groups[0]).values())
+
+    specs["draft"] = replace(specs["draft"], dtype=torch.float16)
+    assert builder_module._minimax_m3_dspark_groups(runtime, specs) is None
+    specs["draft"] = replace(specs["draft"], dtype=torch.bfloat16)
+    runtime.kv_transfer_config = object()
+    assert builder_module._minimax_m3_dspark_groups(runtime, specs) is None
 
 
 def test_kimi_k31_grouping_precedes_generic_hybrid_promotion(monkeypatch):

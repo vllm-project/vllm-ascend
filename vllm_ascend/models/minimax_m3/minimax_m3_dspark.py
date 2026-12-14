@@ -5,17 +5,20 @@
 
 Only draft model differences are implemented here: Flash norms, MLP,
 BF16/MXFP8 weight validation and NPU context KV preparation.
-Target verification, Markov drafting, confidence, batching and cache
+Target verification, confidence, batching and cache
 metadata use the supplied vLLM/vLLM-Ascend implementations unchanged.
 
 Draft configuration and quantization metadata use upstream normalization.
 """
 
 from copy import copy
+from typing import cast
 
+import torch
 import torch.nn.functional as F
-from torch import nn
+from torch import Tensor, nn
 from vllm.config import set_current_vllm_config
+from vllm.distributed import get_pp_group, get_tp_group
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
@@ -26,8 +29,17 @@ from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkModel
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.ops.triton.spec_decode.dspark_tp_argmax import dspark_tp_argmax
+from vllm_ascend.ops.vocab_parallel_embedding import (
+    AscendLogitsProcessor,
+    AscendParallelLMHead,
+    VocabParallelMode,
+    gather_lm_head_hidden_states,
+    gather_lm_head_outputs,
+)
 
 PREFIX = "language_model.model.dspark."
 MXFP8_GROUP_SIZE = 32
@@ -227,6 +239,25 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
 class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     model_cls = MiniMaxFlashDSparkModel
 
+    def combine_sharded_hidden_states(self, local: torch.Tensor) -> torch.Tensor:
+        return get_tp_group().all_gather(super().combine_hidden_states(local), dim=0)
+
+    def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # PP delivers the same auxiliary rows to each TP rank. The FC is replicated.
+        if (
+            self.model.use_aux_hidden_state
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] >= 1024
+            and hidden_states.shape[0] % 4 == 0
+            and get_pp_group().world_size > 1
+        ):
+            group = get_tp_group()
+            if group.world_size == 4:
+                local = hidden_states.chunk(group.world_size)[group.rank_in_group]
+                return self.combine_sharded_hidden_states(local)
+        return super().combine_hidden_states(hidden_states)
+
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.speculative_config.draft_model_config.hf_config
         if not config.use_gemma_norm:
@@ -240,3 +271,85 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
     def load_weights(self, weights):
         normalized = iter_draft_weights(weights, self.config.to_dict())
         return super().load_weights(normalized)
+
+    def post_process(self, vllm_config):
+        super().post_process(vllm_config)
+        if (
+            get_ascend_config().enable_a3_fused_prefill
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.model_config.enforce_eager
+            and get_tp_group().world_size == get_pp_group().world_size == 4
+            and get_pp_group().rank_in_group == 3
+        ):
+            fc = self.model.fc
+            if fc.weight.shape == (6144, 30720) and fc.weight.dtype == torch.bfloat16 and fc.bias is None:
+                # Keep combine_hidden_states, including its norms, bias policy and TP gather.
+                original = fc.quant_method.apply
+
+                def project(layer, x, bias=None):
+                    if bias is None and x.shape == (4096, 30720) and x.dtype == torch.bfloat16:
+                        return F.linear(layer.weight, x).T.contiguous()
+                    return original(layer, x, bias)
+
+                fc.quant_method = copy(fc.quant_method)
+                fc.quant_method.apply = project
+                if getattr(fc, "custom_op", None) is not None:
+                    fc.custom_op.update_attrs()
+        if not get_ascend_config().enable_dspark_tp_markov:
+            return
+        head = self.lm_head
+        markov = self.model.markov_head
+        processor = self.logits_processor
+        if (
+            vllm_config.speculative_config.draft_sample_method == "greedy"
+            and head.parallel_mode is VocabParallelMode.FINE_GRAINED
+            and head.output_gather_group is not None
+            and head.output_gather_group.world_size == 4
+            and head.num_embeddings_padded == processor.org_vocab_size == self.target_vocab_size
+            and getattr(markov.markov_w2, "projection_hook", None) is None
+            and processor.scale == 1.0
+            and processor.soft_cap is None
+            and processor.head_dtype in (None, torch.bfloat16)
+            and self.draft_id_to_target_id is None
+            and markov.markov_w1.weight.dtype == markov.markov_w2.weight.dtype == torch.bfloat16
+            and markov.markov_w2.weight.shape[0] == self.target_vocab_size
+        ):
+            # Register the upstream model hook only for the supported greedy configuration.
+            self.sample_sequential = self._sample_tp_markov
+
+    def _sample_tp_markov(self, speculator, num_reqs: int, head_hidden: Tensor) -> bool:
+        """Keep the Markov projection on the same TP vocabulary shard as the LM head."""
+        if speculator.draft_logits is not None or speculator.use_acceptance_estimator:
+            return False
+
+        steps = speculator.num_speculative_steps
+        rows = num_reqs * steps
+        hidden = head_hidden[speculator.sample_indices[:rows]]
+        # Keep the DP exchange fixed even when this owner has no requests.
+        gathered = gather_lm_head_hidden_states(hidden, capacity=speculator.max_num_reqs * steps)
+        logits = self.compute_draft_logits_local(gathered)
+        base = gather_lm_head_outputs(logits, self.lm_head.parallel_mode, owner_rows=rows)
+        if not num_reqs:
+            return True
+
+        group = self.lm_head.output_gather_group
+        weight = self.model.markov_head.markov_w2.weight.chunk(group.world_size)[group.rank_in_group]
+        base = base.view(num_reqs, steps, -1)
+        prev = speculator.input_buffers.input_ids[speculator._anchor_idx[:num_reqs]]
+        embeds = []
+        for step in range(steps):
+            embed = self.markov_embed(prev)
+            if speculator.use_confidence_head:
+                embeds.append(embed)
+            local = base[:, step] + F.linear(embed, weight)
+            prev = dspark_tp_argmax(local, group)
+            speculator.draft_tokens[:num_reqs, step] = prev
+        if speculator.use_confidence_head:
+            confidence = self.compute_confidence(hidden, torch.stack(embeds, dim=1).flatten(0, 1))
+            speculator.draft_token_confidence_probs[:num_reqs] = confidence.view(num_reqs, steps)
+        return True
+
+    def compute_draft_logits_for_owner_rows(self, padded_hidden_states: Tensor, owner_rows: int) -> Tensor:
+        processor = cast(AscendLogitsProcessor, self.logits_processor)
+        lm_head = cast(AscendParallelLMHead, self.lm_head)
+        return processor.forward_for_owner_rows(lm_head, padded_hidden_states, owner_rows)

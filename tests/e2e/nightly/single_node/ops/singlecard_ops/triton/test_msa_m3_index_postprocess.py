@@ -19,8 +19,76 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerMetadataBuilder
 from vllm_ascend.models.minimax_m3.ops import msa_m3_npu
 from vllm_ascend.ops.triton.msa.msa_m3_index_postprocess import index_decode_topk_fused
+from vllm_ascend.ops.triton.msa.msa_m3_index_topk import _decode_index_postprocess_sorted, merge_index_decode_topk16
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
-from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
+from vllm_ascend.ops.triton.sharded_indexer import (
+    build_local_key_lengths,
+    merge_packed_candidates,
+    pack_local_msa_candidates,
+)
+
+
+@pytest.mark.parametrize("world_size,rank,init_blocks", [(2, 1, 0), (4, 2, 4)])
+def test_msa_topk_pack_masks_invisible_and_forced_prefix_pages(world_size, rank, init_blocks):
+    indices = torch.arange(-1, 15, dtype=torch.int32).repeat(4, 5, 1)
+    scores = torch.randn(indices.shape, generator=torch.Generator().manual_seed(9))
+    scores[..., 2:7] = torch.tensor([float("nan"), float("inf"), -float("inf"), 0.0, -0.0])
+    limits = torch.tensor([0, 1, 4, 10, 15], dtype=torch.int32)
+    global_ids = indices * world_size + rank
+    valid = (indices >= 0) & (indices < limits[:, None]) & (global_ids >= init_blocks) & scores.isfinite()
+    expected = torch.stack(
+        (global_ids.masked_fill(~valid, -1), scores.masked_fill(~valid, -float("inf")).view(torch.int32)), dim=-1
+    ).flatten(0, 1)
+
+    packed = pack_local_msa_candidates(indices.npu(), scores.npu(), limits.npu(), world_size, rank, init_blocks)
+
+    torch.testing.assert_close(packed.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("world,query_len,init_blocks,local_blocks", [(2, 1, 0, 0), (4, 8, 2, 2)])
+def test_msa_topk16_fused_merge_matches_split(world, query_len, init_blocks, local_blocks):
+    heads, tokens, topk = 4, 3 * query_len, 16
+    shape = (world, heads, tokens, topk)
+    rng = torch.Generator().manual_seed(64)
+    offset = torch.randint(0, 16, shape[:-1] + (1,), generator=rng, dtype=torch.int32)
+    ids = (offset + torch.arange(topk, dtype=torch.int32)) * world + torch.arange(world)[:, None, None, None]
+    scores = torch.randint(-3, 4, shape, generator=rng).float()
+    scores[..., 0] = float("nan")
+    scores[..., 1] = -float("inf")
+    packed = torch.stack((ids.to(torch.int32), scores.view(torch.int32)), dim=-1).npu()
+    seq_lens = torch.tensor([0, 129, 16771], device="npu", dtype=torch.int32)
+    local_heads = heads // world
+    owned = packed[:, local_heads : 2 * local_heads]
+    winners = merge_packed_candidates(owned.contiguous().view(-1, topk, 2), local_heads * tokens, world, topk).view(
+        local_heads, tokens, topk
+    )
+    expected_ids = torch.empty_like(winners)
+    expected_counts = torch.empty((local_heads, tokens), dtype=torch.int32, device="npu")
+    _decode_index_postprocess_sorted(
+        winners, seq_lens, expected_ids, expected_counts, query_len, init_blocks=init_blocks, local_blocks=local_blocks
+    )
+
+    indices, counts = merge_index_decode_topk16(
+        owned, seq_lens, query_len, init_blocks=init_blocks, local_blocks=local_blocks
+    )
+
+    torch.testing.assert_close(indices.cpu(), expected_ids.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(counts.cpu(), expected_counts.cpu(), rtol=0, atol=0)
+
+
+def test_msa_topk_short_query_matches_strided_merge():
+    lengths = torch.tensor([0, 1, 129, 2049, 4096, 4097, 8192, 8193] * 6, device="npu", dtype=torch.int32)
+    scores = torch.randint(-2, 3, (4, 1, 384, 16), generator=torch.Generator().manual_seed(7)).float()
+    scores[..., :3] = torch.tensor([float("nan"), float("inf"), -float("inf")])
+    scores = scores.npu()
+
+    def merge(seq_lens):
+        return merge_index_decode_topk16(scores, seq_lens, 8, init_blocks=0, local_blocks=1)
+
+    # A non-unit sequence stride selects the original per-row kernel.
+    expected = merge(lengths.repeat_interleave(2)[::2])
+    for out, ref in zip(merge(lengths), expected):
+        torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("shards,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
@@ -116,8 +184,10 @@ def native_tp_group():
 def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_group, dtype, local_blocks):
     """Check CANN/HCCL against a dense oracle, including ties and live graphs."""
     world, rank = native_tp_group
-    page, heads, topk, requests = 128, 4, 16, 6
-    manager_width = (72 + world * pages_per_block - 1) // (world * pages_per_block)
+    page, heads, topk = 128, 4, 16
+    # TP4 sees 14 or 36 local columns. Only prequantized queries use scores for both.
+    capacity = 56 if pages_per_block == 1 else 144
+    manager_width = (capacity + world * pages_per_block - 1) // (world * pages_per_block)
     width = manager_width * pages_per_block
 
     def gather(tensor, dim):
@@ -125,13 +195,16 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
         torch.distributed.all_gather_into_tensor(output, tensor.contiguous())
         return output
 
-    group = SimpleNamespace(world_size=world, rank_in_group=rank, all_gather=gather)
+    group = SimpleNamespace(
+        world_size=world, rank_in_group=rank, all_gather=gather, device_group=torch.distributed.group.WORLD
+    )
     monkeypatch.setattr(msa_m3_npu, "get_tp_group", lambda: group)
 
     def make_state(query_len):
-        seqs = torch.tensor([0, 128, 129, 3 * page - 3, 3 * page + 5, 68 * page + 5], dtype=torch.int32)
-        if not local_blocks:
-            seqs[-1] = topk * page + 4
+        # Q=1 exercises AllGather, Q=8 reaches the 320-row AllToAll threshold.
+        seqs = torch.tensor([0, 128, 129, 3 * page - 3, 3 * page + 5] * 8, dtype=torch.int32)
+        requests = seqs.numel()
+        seqs[-1] = (capacity - 4) * page + 5 if local_blocks else topk * page + 4
         ids = torch.arange(1, requests * manager_width + 1, dtype=torch.int32).view(requests, -1).flip(-1)
         ids[0], ids[4, 0] = -1, ids[3, 0]  # Empty row and a shared prefix.
         builder = object.__new__(AscendMiniMaxM3IndexerMetadataBuilder)
@@ -196,7 +269,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             )
             limits.copy_(((history + world - 1 - rank).clamp_min(0) // world).int().npu())
             # Local columns are unique; equal scores occur only across owners.
-            pages = torch.arange(72).expand(heads, len(ends), -1)
+            pages = torch.arange(capacity).expand(heads, len(ends), -1)
             scores = (pages // world) * coefficients[:, None, None] if local_blocks else pages.float()
             if not local_blocks:
                 scores[..., 0] = 0.5
@@ -229,8 +302,9 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
             else:
                 local_lens.copy_(seq)
             build_local_key_lengths(local_lens, local_lens, world, rank, page)
+            q, scale = msa_m3_npu._quantize_index_int8(query) if scales is not None and local_blocks else (query, None)
             return msa_m3_npu.minimax_m3_index_decode_sharded(
-                query,
+                q,
                 (cache, scales) if scales is not None else cache,
                 table,
                 local_lens,
@@ -242,6 +316,7 @@ def test_native_sharded_tp_graph_replay(monkeypatch, pages_per_block, native_tp_
                 local_blocks=local_blocks,
                 local_page_limits=limits,
                 local_start_loc=start_loc,
+                query_scale=scale,
             )
 
         expected = update(0)

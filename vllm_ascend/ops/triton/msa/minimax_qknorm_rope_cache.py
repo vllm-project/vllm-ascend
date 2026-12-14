@@ -46,6 +46,20 @@ def _norm_rope_with_scale(
     return x
 
 
+@triton.jit
+def _quantize_query(x, scales, token, HEADS: tl.constexpr, INDEX: tl.constexpr):
+    # The separate path materializes BF16 before per-head dynamic quantization.
+    x = x.to(tl.bfloat16).to(tl.float32)
+    peak = tl.max(tl.abs(x), axis=1)
+    multiplier = tl.div_rn(127.0, tl.where(peak > 0, peak, 1.0))
+    quantized = tl.extra.cann.libdevice.nearbyint(x * multiplier[:, None])
+    scale = peak * (1.0 / 127.0)
+    if INDEX:
+        scale = tl.where(peak > 0, scale, 1.0)
+    tl.store(scales + token * HEADS + tl.arange(0, HEADS), scale)
+    return tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
+
+
 # Request-dependent bounds must not specialize on their value or alignment.
 # Head dimensions and layout strides below are fixed for a warmed deployment.
 @triton.jit(do_not_specialize=["NUM_SLOTS", "NUM_TOKENS"])
@@ -60,6 +74,8 @@ def _minimax_qknorm_rope_cache_kernel(
     ik_weight,
     query,
     index_query,
+    query_scale,
+    index_query_scale,
     key_cache,
     value_cache,
     index_cache,
@@ -107,24 +123,33 @@ def _minimax_qknorm_rope_cache_kernel(
     k_weight_value = tl.load(k_weight + weight_dim).to(tl.float32)
     iq_weight_value = tl.load(iq_weight + weight_dim).to(tl.float32)
     ik_weight_value = tl.load(ik_weight + weight_dim).to(tl.float32)
-    qk_weight = tl.where(
-        tl.arange(0, Q_HEADS + KV_HEADS)[:, None] < Q_HEADS,
-        q_weight_value[None, :],
-        k_weight_value[None, :],
-    )
-    iqk_weight = tl.where(
-        tl.arange(0, IQ_HEADS + 1)[:, None] < IQ_HEADS,
-        iq_weight_value[None, :],
-        ik_weight_value[None, :],
-    )
-    qk_scale = 1.0 + qk_weight
-    iqk_scale = 1.0 + iqk_weight
+    if query_scale is not None:
+        # Packed layout is Q, K, V, index Q, index K. Keep the raw V cache write.
+        HEADS: tl.constexpr = Q_HEADS + 2 * KV_HEADS + IQ_HEADS + 1
+        group = tl.arange(0, HEADS)[:, None]
+        main = tl.where(group < Q_HEADS, q_weight_value[None, :], k_weight_value[None, :])
+        index = tl.where(group < HEADS - 1, iq_weight_value[None, :], ik_weight_value[None, :])
+        qk_scale = 1.0 + tl.where(group < Q_HEADS + 2 * KV_HEADS, main, index)
+    else:
+        HEADS: tl.constexpr = Q_HEADS + KV_HEADS
+        qk_weight = tl.where(
+            tl.arange(0, Q_HEADS + KV_HEADS)[:, None] < Q_HEADS,
+            q_weight_value[None, :],
+            k_weight_value[None, :],
+        )
+        iqk_weight = tl.where(
+            tl.arange(0, IQ_HEADS + 1)[:, None] < IQ_HEADS,
+            iq_weight_value[None, :],
+            ik_weight_value[None, :],
+        )
+        qk_scale = 1.0 + qk_weight
+        iqk_scale = 1.0 + iqk_weight
     for token in range(program, NUM_TOKENS, programs):
         position = tl.load(positions + token * POSITION_STRIDE).to(tl.int64)
         cs = cos_sin + position * COS_SIN_STRIDE
         dim = tl.arange(0, HEAD_DIM)
         row = packed + token * INPUT_STRIDE
-        qk = _norm_rope_with_scale(row, qk_scale, cs, Q_HEADS + KV_HEADS, HEAD_DIM, ROTARY_DIM, EPS)
+        qk = _norm_rope_with_scale(row, qk_scale, cs, HEADS, HEAD_DIM, ROTARY_DIM, EPS)
         q = extract_slice(qk, (0, 0), (Q_HEADS, HEAD_DIM), (1, 1))
         offsets = token * Q_HEADS * HEAD_DIM + tl.arange(0, Q_HEADS)[:, None] * HEAD_DIM + dim[None, :]
         if QUERY_FP8:
@@ -133,6 +158,8 @@ def _minimax_qknorm_rope_cache_kernel(
             # Native clamp preserves NaNs; Triton's default min/max does not.
             q = tl.maximum(q, -FP8_E4M3_MAX, propagate_nan=tl.PropagateNan.ALL)
             q = tl.minimum(q, FP8_E4M3_MAX, propagate_nan=tl.PropagateNan.ALL)
+        if query_scale is not None:
+            q = _quantize_query(q, query_scale, token, Q_HEADS, False)
         tl.store(query + offsets, q)
         slot = tl.load(slots + token, token < NUM_SLOTS, other=-1).to(tl.int64)
         if slot >= 0:
@@ -177,12 +204,17 @@ def _minimax_qknorm_rope_cache_kernel(
                     k_scale + slot // BLOCK_SIZE * KS_STRIDE + tl.arange(0, KV_HEADS) * BLOCK_SIZE + slot % BLOCK_SIZE,
                     k_s,
                 )
-        row = index_packed + token * INDEX_INPUT_STRIDE + INDEX_OFFSET
-        iqk = _norm_rope_with_scale(row, iqk_scale, cs, IQ_HEADS + 1, HEAD_DIM, ROTARY_DIM, EPS)
+        if query_scale is not None:
+            iqk = extract_slice(qk, (Q_HEADS + 2 * KV_HEADS, 0), (IQ_HEADS + 1, HEAD_DIM), (1, 1))
+        else:
+            row = index_packed + token * INDEX_INPUT_STRIDE + INDEX_OFFSET
+            iqk = _norm_rope_with_scale(row, iqk_scale, cs, IQ_HEADS + 1, HEAD_DIM, ROTARY_DIM, EPS)
         if INDEX_FP8:
             iqk = tl.minimum(tl.maximum(iqk, -FP8_E4M3_MAX), FP8_E4M3_MAX)
         iq = extract_slice(iqk, (0, 0), (IQ_HEADS, HEAD_DIM), (1, 1))
         offsets = token * IQ_HEADS * HEAD_DIM + tl.arange(0, IQ_HEADS)[:, None] * HEAD_DIM + dim[None, :]
+        if index_query_scale is not None:
+            iq = _quantize_query(iq, index_query_scale, token, IQ_HEADS, True)
         tl.store(index_query + offsets, iq)
         ik = extract_slice(iqk, (IQ_HEADS, 0), (1, HEAD_DIM), (1, 1))
         if MATERIALIZE_INDEX_KEY:
@@ -207,6 +239,274 @@ def _minimax_qknorm_rope_cache_kernel(
                     tl.store(index_scale + slot, scale)
                 else:
                     tl.store(index_cache + offset + dim, ik.reshape(HEAD_DIM))
+
+
+@triton.jit
+def _rotate(x, weight, cosine, sine, ROWS: tl.constexpr, EPS: tl.constexpr):
+    y = x.to(tl.float32)
+    y = y * tl.rsqrt(tl.sum(y * y, 1) / 128 + EPS)[:, None] * weight[None, :]
+    y = y.to(tl.bfloat16).to(tl.float32)
+    a = extract_slice(y, (0, 0), (ROWS, 32), (1, 1))
+    b = extract_slice(y, (0, 32), (ROWS, 32), (1, 1))
+    y = insert_slice(y, a * cosine - b * sine, (0, 0), (ROWS, 32), (1, 1))
+    y = insert_slice(y, b * cosine + a * sine, (0, 32), (ROWS, 32), (1, 1))
+    return y.to(tl.bfloat16)
+
+
+@triton.jit
+def _int8(x, scale):
+    q = tl.extra.cann.libdevice.nearbyint(tl.div_rn(x, scale))
+    return tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+
+
+@triton.jit
+def _dynamic(y):
+    x = y.to(tl.float32)
+    peak = tl.max(tl.abs(x), axis=1)
+    scale = tl.where(peak > 0.0, peak * (1.0 / 127.0), 1.0)
+    return _int8(x, scale[:, None]), scale
+
+
+@triton.jit(do_not_specialize=["tokens"])
+def _q16(packed, cs, positions, qw, query, tokens, EPS: tl.constexpr):
+    dim = tl.arange(0, 128)
+    h = tl.arange(0, 16)
+    w = 1.0 + tl.load(qw + dim).to(tl.float32)
+    for token in range(tl.program_id(0), tokens, tl.num_programs(0)):
+        pos = tl.load(positions + token).to(tl.int32)
+        c = tl.load(cs + pos * 64 + tl.arange(0, 32)).to(tl.float32)
+        s = tl.load(cs + pos * 64 + 32 + tl.arange(0, 32)).to(tl.float32)
+        off = h[:, None] * 128 + dim[None, :]
+        x = tl.load(packed + token * 2560 + off)
+        y = _rotate(x, w, c[None, :], s[None, :], 16, EPS)
+        tl.store(query + token * 2048 + off, y)
+
+
+@triton.jit
+def _write_rows(
+    cache,
+    values,
+    scales,
+    slots,
+    base,
+    actual,
+    key,
+    value,
+    scale,
+    ROWS: tl.constexpr,
+    MAIN: tl.constexpr,
+):
+    r = tl.arange(0, ROWS)
+    d = tl.arange(0, 128)
+    row = base + r
+    slot = tl.load(slots + row, row < actual, other=-1).to(tl.int32)
+    # The host bounds-checks page count against i32 addressing. Inactive rows are masked.
+    STRIDE: tl.constexpr = 33280 if MAIN else 16384
+    KS: tl.constexpr = 8320 if MAIN else 128
+    first = tl.load(slots + base, base < actual, other=-1).to(tl.int32)
+    fast = (first >= 0) & ((first % 128 + ROWS) <= 128) & (tl.sum((slot != first + r).to(tl.int32), 0) == 0)
+    if fast:
+        start = first // 128 * STRIDE + first % 128 * 128
+        offs = start + r[:, None] * 128 + d[None, :]
+        tl.store(cache + offs, key)
+        if MAIN:
+            tl.store(values + offs, value)
+        tl.store(scales + first // 128 * KS + first % 128 + r, scale)
+    else:
+        safe = tl.maximum(slot, 0)
+        offsets = safe // 128 * STRIDE + safe % 128 * 128
+        dest = offsets[:, None] + d[None, :]
+        tl.store(cache + dest, key, (slot >= 0)[:, None])
+        if MAIN:
+            tl.store(values + dest, value, (slot >= 0)[:, None])
+        tl.store(scales + safe // 128 * KS + safe % 128, scale, slot >= 0)
+
+
+@triton.jit
+def _prefill_cos_sin(cs, positions, base, ROWS: tl.constexpr, SCALAR: tl.constexpr):
+    lane = tl.arange(0, 64)
+    if SCALAR:
+        block = tl.full((ROWS, 64), 0.0, tl.bfloat16)
+        for j in tl.static_range(0, ROWS):
+            pos = tl.load(positions + base + j).to(tl.int32)
+            part = tl.load(cs + pos * 64 + lane)
+            block = insert_slice(block, part[None, :], (j, 0), (1, 64), (1, 1))
+    else:
+        row = tl.arange(0, ROWS)
+        pos = tl.load(positions + base + row).to(tl.int32)
+        first = tl.load(positions + base).to(tl.int32)
+        if tl.sum((pos != first + row).to(tl.int32), 0) == 0:
+            block = tl.load(cs + (first + row[:, None]) * 64 + lane[None, :])
+        else:
+            block = tl.load(cs + pos[:, None] * 64 + lane[None, :])
+    z = block.to(tl.float32)
+    c = extract_slice(z, (0, 0), (ROWS, 32), (1, 1))
+    s = extract_slice(z, (0, 32), (ROWS, 32), (1, 1))
+    return c, s
+
+
+@triton.jit(do_not_specialize=["tokens", "actual"])
+def _small_heads(
+    packed,
+    cs,
+    positions,
+    kw,
+    iw,
+    fw,
+    vs,
+    key,
+    value,
+    ks,
+    iq,
+    idx,
+    isc,
+    slots,
+    islots,
+    actual,
+    tokens,
+    ROWS: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    d = tl.arange(0, 128)
+    r = tl.arange(0, ROWS)
+    km = 1.0 + tl.load(kw + d).to(tl.float32)
+    vm = tl.load(vs + d).to(tl.float32)
+    im = 1.0 + tl.load(iw + d).to(tl.float32)
+    fm = 1.0 + tl.load(fw + d).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
+        base = group * ROWS
+        row = base + r
+        c, s = _prefill_cos_sin(cs, positions, base, ROWS, False)
+        off = row[:, None] * 2560 + d[None, :]
+        k = tl.load(packed + off + 2048)
+        z = _rotate(k, km, c, s, ROWS, EPS)
+        kq, k_s = _dynamic(z)
+        v = tl.load(packed + off + 2176).to(tl.float32)
+        vq = _int8(v, vm[None, :])
+        _write_rows(key, value, ks, slots, base, actual, kq, vq, k_s, ROWS, True)
+        q = tl.load(packed + off + 2304)
+        qn = _rotate(q, im, c, s, ROWS, EPS)
+        tl.store(iq + row[:, None] * 128 + d[None, :], qn)
+        ik = tl.load(packed + off + 2432)
+        zn = _rotate(ik, fm, c, s, ROWS, EPS)
+        ikq, i_s = _dynamic(zn)
+        _write_rows(idx, idx, isc, islots, base, actual, ikq, ikq, i_s, ROWS, False)
+
+
+@triton.jit
+def _bf16_norm(x, weight, EPS: tl.constexpr):
+    y = x.to(tl.float32)
+    y = y * tl.rsqrt(tl.sum(y * y, 1) / 128 + EPS)[:, None] * weight
+    return y.to(tl.bfloat16)
+
+
+@triton.jit
+def _bf16_rot64(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
+    # Keep the two exact BF16 rounding points around the FP32 rotation.
+    size: tl.constexpr = ROWS * HEADS
+    a = extract_slice(y, (0, 0), (size, 32), (1, 1)).to(tl.float32)
+    b = extract_slice(y, (0, 32), (size, 32), (1, 1)).to(tl.float32)
+    if HEADS == 1:
+        lo = a * c - b * s
+        hi = b * c + a * s
+    else:
+        a3 = tl.reshape(a, (ROWS, HEADS, 32))
+        b3 = tl.reshape(b, (ROWS, HEADS, 32))
+        lo = tl.reshape(a3 * c[:, None, :] - b3 * s[:, None, :], (size, 32))
+        hi = tl.reshape(b3 * c[:, None, :] + a3 * s[:, None, :], (size, 32))
+    return lo.to(tl.bfloat16), hi.to(tl.bfloat16)
+
+
+@triton.jit
+def _bf16_rope(y, c, s, ROWS: tl.constexpr, HEADS: tl.constexpr):
+    lo, hi = _bf16_rot64(y, c, s, ROWS, HEADS)
+    y = insert_slice(y, lo, (0, 0), (ROWS * HEADS, 32), (1, 1))
+    return insert_slice(y, hi, (0, 32), (ROWS * HEADS, 32), (1, 1))
+
+
+@triton.jit(do_not_specialize=["tokens"])
+def _bf16_prefill_q(
+    packed,
+    cs,
+    positions,
+    qw,
+    query,
+    tokens,
+    ROWS: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    d = tl.arange(0, 128)
+    w = 1.0 + tl.load(qw + d).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
+        base = group * ROWS
+        c, s = _prefill_cos_sin(cs, positions, base, ROWS, True)
+        x = tl.load(packed + (base + tl.arange(0, ROWS)[:, None]) * 2560 + tl.arange(0, 2048)[None, :])
+        y = _bf16_norm(tl.reshape(x, (ROWS * 16, 128)), w[None, :], EPS)
+        dest = query + base * 2048
+        lo, hi = _bf16_rot64(y, c, s, ROWS, 16)
+        tail = extract_slice(y, (0, 64), (ROWS * 16, 64), (1, 1))
+        ptr = dest + tl.arange(0, ROWS * 16)[:, None] * 128
+        tl.store(ptr + tl.arange(0, 32)[None, :], lo)
+        tl.store(ptr + 32 + tl.arange(0, 32)[None, :], hi)
+        tl.store(ptr + 64 + tl.arange(0, 64)[None, :], tail)
+
+
+@triton.jit
+def _store_bf16_rows(cache, value_cache, slots, base, actual, key, value, ROWS: tl.constexpr, MAIN: tl.constexpr):
+    # BF16 K, V and IK are separate, contiguous tensors. Check every lane before
+    # replacing the scatter by a single contiguous write.
+    row = tl.arange(0, ROWS)
+    d = tl.arange(0, 128)
+    slot = tl.load(slots + base + row, base + row < actual, other=-1).to(tl.int32)
+    first = tl.load(slots + base, base < actual, other=-1).to(tl.int32)
+    if (first >= 0) & (tl.sum((slot != first + row).to(tl.int32), 0) == 0):
+        off = (first + row[:, None]) * 128 + d[None, :]
+        tl.store(cache + off, key)
+        if MAIN:
+            tl.store(value_cache + off, value)
+    else:
+        off2 = tl.maximum(slot, 0)[:, None] * 128 + d[None, :]
+        tl.store(cache + off2, key, (slot >= 0)[:, None])
+        if MAIN:
+            tl.store(value_cache + off2, value, (slot >= 0)[:, None])
+
+
+@triton.jit(do_not_specialize=["actual", "tokens"])
+def _bf16_prefill_kv(
+    packed,
+    cs,
+    positions,
+    kw,
+    iw,
+    fw,
+    key,
+    value,
+    iq,
+    idx,
+    slots,
+    islots,
+    actual,
+    tokens,
+    ROWS: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    d = tl.arange(0, 128)
+    r = tl.arange(0, ROWS)
+    km = 1.0 + tl.load(kw + d).to(tl.float32)
+    im = 1.0 + tl.load(iw + d).to(tl.float32)
+    fm = 1.0 + tl.load(fw + d).to(tl.float32)
+    for group in range(tl.program_id(0), tokens // ROWS, tl.num_programs(0)):
+        base = group * ROWS
+        c, s = _prefill_cos_sin(cs, positions, base, ROWS, False)
+        src = packed + (base + r[:, None]) * 2560 + 2048
+        off = src + d[None, :]
+        k = _bf16_rope(_bf16_norm(tl.load(off), km[None, :], EPS), c, s, ROWS, 1)
+        v = tl.load(off + 128)
+        q = _bf16_rope(_bf16_norm(tl.load(off + 256), im[None, :], EPS), c, s, ROWS, 1)
+        ik = _bf16_rope(_bf16_norm(tl.load(off + 384), fm[None, :], EPS), c, s, ROWS, 1)
+        tl.store(iq + (base + r[:, None]) * 128 + d[None, :], q)
+        _store_bf16_rows(key, value, slots, base, actual, k, v, ROWS, True)
+        _store_bf16_rows(idx, idx, islots, base, actual, ik, ik, ROWS, False)
 
 
 def minimax_qknorm_rope_cache(
@@ -236,6 +536,9 @@ def minimax_qknorm_rope_cache(
     index_key_out: torch.Tensor | None = None,
     index_query_out: torch.Tensor | None = None,
     query_dtype: torch.dtype | None = None,
+    query_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
+    c8_prefill: bool = False,
+    bf16_prefill: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return Q/index Q and insert K/V/index K, with no intermediate KV tensors.
 
@@ -248,6 +551,13 @@ def minimax_qknorm_rope_cache(
     For quantized index caches, index_key_out receives normalized/rotated
     BF16 keys for the caller's existing quantization and insertion path.
     """
+    query_scale, index_query_scale = query_scales if query_scales is not None else (None, None)
+    if query_scales is not None:
+        assert index_packed is None and index_scale is not None and k_scale is not None
+        assert query_dtype is None and index_query_out is None
+        for scale, heads in zip(query_scales, (num_q_heads, num_index_heads)):
+            assert scale.shape == (packed.shape[0], heads) and scale.is_contiguous()
+            assert scale.dtype == torch.float32 and scale.device == packed.device
     head_dim = q_weight.numel()
     rotary_dim = cos_sin_cache.shape[-1]
     assert head_dim == k_weight.numel() == index_q_weight.numel() == index_k_weight.numel()
@@ -316,12 +626,14 @@ def minimax_qknorm_rope_cache(
     query = torch.empty(
         (num_tokens, num_q_heads * head_dim),
         device=packed.device,
-        dtype=torch.float8_e4m3fn if query_fp8 else (query_dtype or packed.dtype),
+        dtype=torch.int8
+        if query_scales is not None
+        else (torch.float8_e4m3fn if query_fp8 else (query_dtype or packed.dtype)),
     )
     if index_query_out is None:
-        # FP8 caches carry FP8 index queries into the scoring op; INT8 C8 caches
-        # keep the query in BF16 (it is quantized per token/head at score entry).
-        iq_dtype = index_cache.dtype if index_cache.dtype == torch.float8_e4m3fn else packed.dtype
+        iq_dtype = (
+            index_cache.dtype if query_scales is not None or index_cache.dtype == torch.float8_e4m3fn else packed.dtype
+        )
         index_query = torch.empty((num_tokens, num_index_heads * head_dim), device=packed.device, dtype=iq_dtype)
     else:
         # Allow Q and K to occupy separate contiguous regions of one buffer,
@@ -336,6 +648,105 @@ def minimax_qknorm_rope_cache(
     init_device_properties_triton()
     # Each program owns tokens congruent to its id modulo this grid.
     num_programs = min(num_tokens, get_vectorcore_num())
+    # This specialization uses packed offsets and signed int32 page arithmetic.
+    packed_prefill = (
+        (c8_prefill or bf16_prefill)
+        and num_tokens == num_actual_tokens == 16384
+        and index_packed is packed
+        and (num_q_heads, num_kv_heads, num_index_heads, head_dim, rotary_dim) == (16, 1, 1, 128, 64)
+        and query.dtype == index_query.dtype == torch.bfloat16
+        and packed.is_contiguous()
+        and cos_sin_cache.dtype == torch.bfloat16
+        and cos_sin_cache.is_contiguous()
+        and cos_sin_cache.numel() <= 2**31
+        and positions.is_contiguous()
+        and all(t.dtype in (torch.int32, torch.int64) for t in (positions, slot_mapping, index_slot_mapping))
+        and all(w.dtype == torch.bfloat16 for w in (q_weight, k_weight, index_q_weight, index_k_weight))
+        and key_cache.shape[1:] == (128, 1, 128)
+        and index_cache.shape[1:] == (128, 128)
+        and index_cache.is_contiguous()
+        and index_cache.numel() < 2**31
+    )
+    if (
+        packed_prefill
+        and bf16_prefill
+        and key_cache.dtype == index_cache.dtype == torch.bfloat16
+        and key_cache.is_contiguous()
+        and value_cache.is_contiguous()
+        and key_cache.numel() < 2**31
+        and cos_sin_cache.device == positions.device == packed.device
+        and slot_mapping.device == index_slot_mapping.device == packed.device
+    ):
+        # Four contiguous Q rows per program. Single-head K/V and index Q/K use 32 rows.
+        _bf16_prefill_q[(num_programs,)](
+            packed,
+            cos_sin_cache,
+            positions,
+            q_weight,
+            query,
+            num_tokens,
+            4,
+            eps,
+            enable_fp_fusion=False,
+            multibuffer=False,
+        )
+        _bf16_prefill_kv[(num_programs,)](
+            packed,
+            cos_sin_cache,
+            positions,
+            k_weight,
+            index_q_weight,
+            index_k_weight,
+            key_cache,
+            value_cache,
+            index_query,
+            index_cache,
+            slot_mapping,
+            index_slot_mapping,
+            num_actual_tokens,
+            num_tokens,
+            32,
+            eps,
+            enable_fp_fusion=False,
+            multibuffer=False,
+        )
+        return query, index_query
+    if (
+        packed_prefill
+        and c8_prefill
+        and key_cache.dtype == index_cache.dtype == torch.int8
+        and key_cache.stride() == value_cache.stride() == (33280, 128, 128, 1)
+        and key_cache.shape[0] * 33280 < 2**31
+        and k_scale is not None
+        and k_scale.stride(0) == 8320
+    ):
+        _q16[(num_programs,)](
+            packed, cos_sin_cache, positions, q_weight, query, num_tokens, eps, enable_fp_fusion=False
+        )
+        _small_heads[(min(num_programs, num_tokens // 16),)](
+            packed,
+            cos_sin_cache,
+            positions,
+            k_weight,
+            index_q_weight,
+            index_k_weight,
+            v_scale,
+            key_cache,
+            value_cache,
+            k_scale,
+            index_query,
+            index_cache,
+            index_scale,
+            slot_mapping,
+            index_slot_mapping,
+            num_actual_tokens,
+            num_tokens,
+            16,
+            eps,
+            enable_fp_fusion=False,
+            multibuffer=False,
+        )
+        return query, index_query
     _minimax_qknorm_rope_cache_kernel[(num_programs,)](
         packed,
         index_packed,
@@ -347,6 +758,8 @@ def minimax_qknorm_rope_cache(
         index_k_weight,
         query,
         index_query,
+        query_scale,
+        index_query_scale,
         key_cache,
         value_cache,
         index_cache,
@@ -376,7 +789,7 @@ def minimax_qknorm_rope_cache(
         key_cache.dtype == torch.float8_e4m3fn,
         index_cache.dtype == torch.float8_e4m3fn,
         query_fp8,
-        materialize_index_key,
+        MATERIALIZE_INDEX_KEY=materialize_index_key,
         FP8_E4M3_MAX=FP8_E4M3_MAX,
         INDEX_INT8=index_scale is not None,
         KV_INT8=k_scale is not None and v_scale is not None,

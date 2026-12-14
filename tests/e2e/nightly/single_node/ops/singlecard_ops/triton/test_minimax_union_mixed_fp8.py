@@ -148,7 +148,9 @@ def test_fp8_producer_and_union_dispatch_match_original_path(heads, mixed):
             patch.object(attention_module, "get_forward_context", return_value=context),
             patch.object(producer_module, "minimax_qknorm_rope_cache", side_effect=prepare),
         ):
-            model_module.MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, main, positions, output, index)
+            output = model_module.MiniMaxM3SparseAttention._run_fused_sparse_attention(
+                layer, main, positions, output, index
+            )
         torch.npu.synchronize()
         assert torch.isfinite(output).all().item()
         results.append(output.clone())

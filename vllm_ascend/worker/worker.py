@@ -910,6 +910,8 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
+        from vllm_ascend.core.kv_cache_config_builder import MiniMaxM3DraftGroup
+
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
@@ -927,7 +929,7 @@ class NPUWorker(GPUWorker):
             if not configs:
                 return available_memory
             kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
-        if not kv_cache_groups:
+        if not kv_cache_groups or isinstance(kv_cache_groups[-1], MiniMaxM3DraftGroup):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
@@ -1005,21 +1007,17 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
-    @fault_barrier_wrapper
-    def execute_model(
-        self,
-        scheduler_output: "SchedulerOutput",
-    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        self.log_memory_stats()
-        # enable msMonitor to monitor the performance of vllm-ascend
-        if get_ascend_config().msmonitor_use_daemon:
-            dp.step()
+    def _wait_for_pp_send(self) -> None:
+        for handle in self._pp_send_work:
+            handle.wait()
+        self._pp_send_work = []
 
+    def _forward_with_pp(self, scheduler_output: SchedulerOutput):
         if self._pp_send_work:
-            for handle in self._pp_send_work:
-                handle.wait()
-            self._pp_send_work = []
+            self._wait_for_pp_send()
+        return self._receive_and_forward(scheduler_output)
 
+    def _receive_and_forward(self, scheduler_output: SchedulerOutput):
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
@@ -1040,7 +1038,19 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
 
-        output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        return self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+
+    @fault_barrier_wrapper
+    def execute_model(
+        self,
+        scheduler_output: "SchedulerOutput",
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        self.log_memory_stats()
+        # enable msMonitor to monitor the performance of vllm-ascend
+        if get_ascend_config().msmonitor_use_daemon:
+            dp.step()
+
+        output = self._forward_with_pp(scheduler_output)
         if self.model_runner.is_pooling_model and output is None:
             output = self.model_runner.pool()  # type: ignore
         if isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput, NoneType)):

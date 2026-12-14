@@ -53,6 +53,7 @@ def _run(
     index_scale=None,
     k_scale=None,
     v_scale=None,
+    query_scales=None,
 ):
     """One kernel call with fixed, reproducible inputs.
 
@@ -81,7 +82,7 @@ def _run(
     vc = torch.zeros(num_blocks, block_size, nkv, head_dim, dtype=kv_dtype, device="npu")
     ic = torch.zeros(num_blocks, block_size, head_dim, dtype=index_dtype, device="npu")
     q, iq = minimax_qknorm_rope_cache(
-        dev(packed),
+        dev(packed if query_scales is None else torch.cat([packed, idx_packed], dim=1)),
         dev(cos_sin),
         dev(pos),
         dev(w),
@@ -98,7 +99,8 @@ def _run(
         nkv,
         nih,
         EPS,
-        index_packed=dev(idx_packed),
+        index_packed=dev(idx_packed) if query_scales is None else None,
+        query_scales=query_scales,
         index_scale=index_scale,
         k_scale=k_scale,
         v_scale=v_scale,
@@ -324,3 +326,31 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
         "fused V quantization must divide in FP32 against the unrounded table "
         f"(expected all {expected.flatten()[0].item()}, got {got.flatten()[0].item()} for the review pair)"
     )
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 Indexer CP decode")
+def test_packed_int8_query_scales():
+    import torch_npu
+
+    n = 128
+    scales = tuple(torch.empty((n, h), device="npu", dtype=torch.float32) for h in (16, 4))
+    args = (n, 16, 1, 4, torch.int8, torch.int8)
+
+    def run(buffers):
+        return _run(
+            *args,
+            index_scale=torch.ones((64, 128), device="npu"),
+            k_scale=torch.ones((64, 1, 128), device="npu"),
+            v_scale=torch.ones((1, 128), device="npu"),
+            query_scales=buffers,
+        )
+
+    ref, actual = run(None), run(scales)
+    for i in range(2):
+        q, scale = torch_npu.npu_dynamic_quant(ref[i].view(-1, 128))
+        if i == 1:
+            scale = torch.where(scale > 0, scale, 1.0)
+        torch.testing.assert_close(actual[i], q.view_as(actual[i]), rtol=0, atol=0)
+        torch.testing.assert_close(scales[i], scale.view_as(scales[i]), rtol=1e-6, atol=0)
+    for i in range(2, 5):
+        torch.testing.assert_close(actual[i], ref[i], rtol=0, atol=0)

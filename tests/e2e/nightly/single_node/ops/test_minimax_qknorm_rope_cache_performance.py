@@ -39,7 +39,7 @@ def constexpr_reference(tmp_path_factory):
         "from vllm.triton_utils import tl, triton\n"
         "from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice\n"
         "from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import (\n"
-        "    FP8_E4M3_MAX, _norm_rope_with_scale,\n"
+        "    FP8_E4M3_MAX, _norm_rope_with_scale, _quantize_query,\n"
         ")\n" + ast.unparse(tree),
         encoding="utf-8",
     )
