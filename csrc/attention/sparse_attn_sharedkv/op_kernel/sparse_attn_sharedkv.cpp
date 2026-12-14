@@ -28,7 +28,8 @@ using namespace SASKernel;
 #define SAS_OP_IMPL(templateClass, tilingdataClass, ...)                                                               \
     do {                                                                                                               \
         templateClass<SASType<__VA_ARGS__>> op;                                                                        \
-        GET_TILING_DATA_WITH_STRUCT(tilingdataClass, tiling_data_in, tiling);                                          \
+        REGISTER_TILING_DEFAULT(tilingdataClass); \
+        GET_TILING_DATA(tiling_data_in, tiling);                                          \
         const tilingdataClass *__restrict tiling_data = &tiling_data_in;                                               \
         op.Init(query, oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable, cuSeqlensQ,     \
                 cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedQ, seqUsedKV,                                                   \
