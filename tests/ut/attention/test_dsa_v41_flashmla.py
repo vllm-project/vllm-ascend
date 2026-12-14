@@ -72,6 +72,58 @@ def test_flashmla_prefill_qkv_uses_the_prefill_quantizer(monkeypatch):
     project.assert_not_called()
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_native_draft_decode_write_uses_published_rows(published):
+    """The fused writer must take its coordinates from the published decode rows."""
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    calls = []
+    impl.kv_ops = SimpleNamespace(
+        idle_dp_step=lambda: False,
+        fused_norm_rope_write=lambda *args: calls.append(args),
+    )
+    decode_rows = None
+    write_slots = None
+    if published:
+        decode_rows = (
+            torch.zeros(2, 2, dtype=torch.int32),
+            torch.tensor([5, 6], dtype=torch.int32),
+            torch.zeros(2, dtype=torch.bool),
+            torch.zeros(2, dtype=torch.int32),
+        )
+        write_slots = torch.tensor([7, 8], dtype=torch.int32)
+    attn = SimpleNamespace(
+        is_native_flashmla_draft=True,
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=torch.empty(1))),
+        kv_norm=SimpleNamespace(weight=torch.ones(4)),
+        rotary_emb=SimpleNamespace(flashmla_rope_table=torch.zeros(16, 64)),
+    )
+    metadata = SimpleNamespace(
+        flashmla_decode_rows=decode_rows,
+        flashmla_write_slots=write_slots,
+        flat_slot_mapping=torch.tensor([11, 12], dtype=torch.int64),
+    )
+    latent = torch.zeros(2, 4, dtype=torch.bfloat16)
+    stale_positions = torch.tensor([99, 100], dtype=torch.int64)
+
+    if not published:
+        # Falling back to the per-step tensors would resurrect the stale-pointer bug.
+        with pytest.raises(RuntimeError, match="must publish flashmla_decode_rows"):
+            impl._write_decode_swa(attn, metadata, latent, stale_positions)
+        assert calls == []
+        return
+
+    impl._write_decode_swa(attn, metadata, latent, stale_positions)
+
+    assert len(calls) == 1
+    cache, slots, values, norm, positions, rope_table = calls[0]
+    assert cache is attn.dsa_attn.swa_cache_layer.kv_cache
+    assert slots.data_ptr() == write_slots.data_ptr()
+    assert positions.data_ptr() == decode_rows[1].data_ptr()
+    assert values is latent
+    assert norm is attn.kv_norm
+    assert rope_table is attn.rotary_emb.flashmla_rope_table
+
+
 @pytest.mark.parametrize(
     ("has_weights", "prefills", "eligible"), [(True, 0, True), (True, 1, False), (False, 0, False)]
 )
