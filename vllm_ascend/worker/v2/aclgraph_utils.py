@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import gc
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -27,6 +28,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.logger import logger
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -40,6 +42,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -214,6 +217,51 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
+
+    def release_graphs(self) -> None:
+        """Release captured decoder graphs and drop stale graph-pool output aliases."""
+        super().release_graphs()
+        self.hidden_states = None
+        self.aux_hidden_states = []
+        self.intermediate_tensors = None
+
+    @staticmethod
+    def _collect_released_graphs() -> None:
+        """Collect released NPUGraph cycles even when GC heap freeze is enabled."""
+        was_frozen = hasattr(gc, "get_freeze_count") and gc.get_freeze_count() > 0
+        if was_frozen and hasattr(gc, "unfreeze"):
+            gc.unfreeze()
+        try:
+            gc.collect()
+        finally:
+            if was_frozen and hasattr(gc, "freeze"):
+                gc.freeze()
+
+    def reset_graph_pool(self) -> Any:
+        """Reset and rebind the global graph pool without moving weights or KV cache."""
+        current_platform.reset_global_graph_pool()
+        fresh_pool = current_platform.get_global_graph_pool()
+        self.pool = fresh_pool
+        ACLGraphWrapper.rebind_global_graph_pool(fresh_pool)
+        for wrapper in list(getattr(BreakableACLGraphWrapper, "_all_instances", ())):
+            wrapper.graph_pool = fresh_pool
+        return fresh_pool
+
+    def validate_main_model_recapture(self) -> list[BatchExecutionDescriptor]:
+        """Validate narrow PR #1 scope: main-model FULL_DECODE_ONLY recapture."""
+        if self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+            raise NotImplementedError(
+                f"Main-model ACLGraph recapture currently supports FULL_DECODE_ONLY only, got {self.cudagraph_mode}."
+            )
+        descriptors = [desc for descs in self._capture_descs.values() for desc in descs]
+        if not descriptors:
+            raise RuntimeError("No captured graph descriptors configured for main-model recapture.")
+        non_full = [desc for desc in descriptors if desc.cg_mode != CUDAGraphMode.FULL]
+        if non_full:
+            raise NotImplementedError(
+                "Main-model ACLGraph recapture only supports FULL decode descriptors in this initial PR."
+            )
+        return descriptors
 
 
 class ModelWithContext(nn.Module):

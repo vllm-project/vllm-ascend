@@ -1636,6 +1636,26 @@ class NPUWorker(GPUWorker):
             **manager.get_cumulative_stats(),
         }
 
+    def release_acl_graphs(self, *, reset_global_pool: bool = True) -> dict[str, Any]:
+        """Release main-model ACLGraphs on a live worker without disturbing weights or HCCL."""
+        if self._kv_cache_suspended or self._extra_cleanup_pending:
+            raise RuntimeError("Cannot release ACL graphs while the worker is in sleep mode.")
+        runner = getattr(self, "model_runner", None)
+        if runner is None or not hasattr(runner, "release_main_model_aclgraphs"):
+            raise NotImplementedError("Main-model ACLGraph release requires V2 NPUModelRunner.")
+        return runner.release_main_model_aclgraphs(reset_global_pool=reset_global_pool)
+
+    def recapture_acl_graphs(self, *, reset_global_pool: bool = True) -> dict[str, Any]:
+        """Release and recapture FULL_DECODE_ONLY main-model ACLGraphs on a fresh graph pool."""
+        if self._kv_cache_suspended or self._extra_cleanup_pending:
+            raise RuntimeError("Cannot recapture ACL graphs while the worker is in sleep mode.")
+        runner = getattr(self, "model_runner", None)
+        if runner is None or not hasattr(runner, "recapture_main_model_aclgraphs"):
+            raise NotImplementedError("Main-model ACLGraph recapture requires V2 NPUModelRunner.")
+        result = runner.recapture_main_model_aclgraphs(reset_global_pool=reset_global_pool)
+        self.npugraph_memory_bytes = int(result["graph_memory_bytes"])
+        return result
+
     # Lockstep wave sync for idle DP ranks (never burns manual_dump);
     # lives in the runtime_guard hook, see runtime_guard_idle_step.
     @runtime_guard_idle_step
