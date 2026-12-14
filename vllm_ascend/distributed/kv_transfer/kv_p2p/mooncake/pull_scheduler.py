@@ -437,7 +437,10 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             self._kv_lease_duration // 6,
         )
 
-        if self.kv_transfer_config.is_kv_consumer:
+        self._local_decode_benchmark = bool(
+            self.kv_transfer_config.get_from_extra_config("local_decode_benchmark", False)
+        )
+        if self.kv_transfer_config.is_kv_consumer and not self._local_decode_benchmark:
             recving_ready_event = threading.Event()
             self._recving_thread = MooncakeSchedulerRecvingThread(recving_ready_event)
             self._recving_thread.start()
@@ -561,6 +564,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                     params["remote_port"],
                     params["remote_request_id"],
                 )
+                is_local_only = self._local_decode_benchmark or params.get("do_virtual", False)
                 if num_external_tokens > 0:
                     self._reqs_need_recv[request.request_id] = (
                         request,
@@ -568,9 +572,9 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                         blocks.get_block_ids(),
                         num_external_tokens,
                     )
-                    if not params.get("do_virtual", False):
+                    if not is_local_only:
                         self._reqs_recv_info[request.request_id] = remote
-                elif not params.get("do_virtual", False):
+                elif not is_local_only:
                     if self._recving_thread is None:
                         raise RuntimeError("Producer Mooncake scheduler cannot acknowledge a receive request")
                     self._recving_thread.add_request(*remote)
@@ -613,7 +617,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     ) -> tuple[bool, dict[str, Any] | None]:
         """Release unstarted consumer transfers or expose completed producer blocks."""
         params = request.kv_transfer_params
-        if params is not None and params.get("do_virtual", False) and self.kv_transfer_config.is_kv_consumer:
+        if (
+            params is not None
+            and (self._local_decode_benchmark or params.get("do_virtual", False))
+            and self.kv_transfer_config.is_kv_consumer
+        ):
             # Health probes never own remote KV blocks or a producer lease.
             self._reqs_need_recv.pop(request.request_id, None)
             self._reqs_recv_info.pop(request.request_id, None)
