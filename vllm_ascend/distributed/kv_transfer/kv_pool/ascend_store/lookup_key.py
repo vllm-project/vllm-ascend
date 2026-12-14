@@ -18,6 +18,9 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.circuit_breaker import (
+    parse_rpc_timeout_ms,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
 
 if TYPE_CHECKING:
@@ -26,6 +29,7 @@ if TYPE_CHECKING:
 
 # Request token counts are unsigned 32-bit values.
 _LOOKUP_INT_BYTES_LEN = 4
+DEFAULT_LOOKUP_RPC_TIMEOUT_MS = 1000
 SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
 
 
@@ -85,6 +89,15 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
     return f"ipc://{base_url}/lookup_rpc_port_{rpc_port}_dp_rank{dp_index}"
 
 
+def _get_lookup_rpc_timeout_ms(vllm_config: VllmConfig | None) -> int:
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None)
+    if not isinstance(extra_config, dict):
+        return DEFAULT_LOOKUP_RPC_TIMEOUT_MS
+    timeout_ms = parse_rpc_timeout_ms(extra_config)
+    return DEFAULT_LOOKUP_RPC_TIMEOUT_MS if timeout_ms is None else timeout_ms
+
+
 class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
         self.encoder = MsgpackEncoder()
@@ -97,7 +110,7 @@ class LookupKeyClient:
             zmq.REQ,  # type: ignore[attr-defined]
             bind=False,
         )
-        self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        self.socket.setsockopt(zmq.RCVTIMEO, _get_lookup_rpc_timeout_ms(vllm_config))  # type: ignore[attr-defined]
         self._closed = False
 
     def lookup(

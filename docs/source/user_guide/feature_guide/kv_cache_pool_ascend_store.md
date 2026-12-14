@@ -1726,6 +1726,31 @@ An explicit `qos_priority` overrides a different backend value and logs a warnin
 - **Mooncake** uses the literal key `comm_resource_config.qos` inside the `store` object of `ASCEND_GLOBAL_RESOURCE_CONFIG`. The worker creates the object if needed and preserves the top-level P/D priority and other settings.
 - **Memcache** uses `MF_DEVICE_UB_QOS`.
 
+### Store Fast-Fail Circuit Breaker and RPC Timeout
+
+For the Mooncake backend, AscendStore includes a circuit breaker that short-circuits external KV pool `exists`, `get`, `put`, and layerwise data-plane calls during sustained store outages (for example, when `mooncake_master` or a standalone `mooncake_client` becomes unreachable before `client_ttl` expires) instead of blocking every request on an RPC or transfer timeout. After the cooldown window elapses, a single probe checks whether the store has recovered and automatically resumes external KV pooling once healthy.
+
+You can tune the circuit breaker and RPC timeout through `kv_connector_extra_config`:
+
+```json
+{
+    "kv_connector": "AscendStoreConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+        "backend": "mooncake",
+        "circuit_breaker_failure_threshold": 3,
+        "circuit_breaker_cooldown_s": 10.0,
+        "rpc_timeout_ms": 2000
+    }
+}
+```
+
+| Parameter | Type | Default | Required | Value Range | Description |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `circuit_breaker_failure_threshold` | int | `3` | No | `>= 0` (`0` disables) | Consecutive connectivity/transfer failures before opening the circuit breaker and fast-failing subsequent store calls. Per-key misses and pool-full (`-200`) responses do not trip the breaker. |
+| `circuit_breaker_cooldown_s` | float | `10.0` | No | `> 0` (seconds) | Cooldown duration while the circuit is open before allowing a single recovery probe. |
+| `rpc_timeout_ms` | int | Unset | No | `> 0` (milliseconds) | Overrides the scheduler-to-worker lookup ZMQ `RCVTIMEO` (default `1000` ms) and injects Mooncake's `MC_RPC_TIMEOUT_MS` / `MC_RPC_CONNECT_TIMEOUT_MS` (taking precedence over existing environment variables with a WARN log). |
+
 ## FAQ
 
 For fault isolation, log sources, error codes, and performance checks across Memcache and Mooncake stacks, see [KV Cache Pool Troubleshooting](../../developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md).
