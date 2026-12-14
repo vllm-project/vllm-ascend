@@ -50,12 +50,14 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedCacheSlotMapping, build_packed_cache_slot_mapping
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -1042,6 +1044,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             raise TypeError(f"Unsupported V4.1 cache spec: {type(kv_cache_spec).__name__}")
         self._device_backend = DeviceOperator.get_dsv41_packed_cache_ops()
         self._uses_a5_packed_cache = self._device_backend is not None
+        self._use_fused_legacy_cache_slots = get_current_hardware_profile().supports(
+            HardwareCapability.DSV41_FUSED_LEGACY_CACHE_SLOTS
+        )
         text_config = vllm_config.model_config.hf_text_config
         window_size = int(get_config_value(text_config, "sliding_window", 0))
         self._window_size = window_size
@@ -1326,12 +1331,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             prepared_flat_slots = self.common_v41_metadata.get(flat_slot_key)
             if prepared_slots is None or prepared_flat_slots is None:
                 active_slots = common.slot_mapping[: req.num_input_tokens]
-                if self._uses_a5_packed_cache and active_slots.device.type == "npu":
-                    assert self._device_backend is not None
+                if active_slots.device.type == "npu" and (
+                    self._uses_a5_packed_cache or self._use_fused_legacy_cache_slots
+                ):
+                    if self._uses_a5_packed_cache:
+                        assert self._device_backend is not None
+                        launch = self._device_backend.build_packed_cache_slot_mapping
+                    else:
+                        launch = build_packed_cache_slot_mapping
                     prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
                     prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                     packed_slot_groups = kwargs.get("packed_slot_groups")
-                    launch = self._device_backend.build_packed_cache_slot_mapping
                     args = (
                         active_slots,
                         req.positions,
@@ -1343,25 +1353,38 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         req.compress_ratio if compressed else 1,
                     )
                     skip_update = kwargs.get("skip_ring_state_update", False)
-                    if packed_slot_groups is not None and req.causal and req.num_prefills == 0:
-                        from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
-                            PackedCacheSlotMapping,
-                            build_packed_cache_slot_mapping,
+                    # The V2 runner flushes the queue before dependent metadata work.
+                    # Replacement backends retain their own launch and padding contract.
+                    if (
+                        packed_slot_groups is not None
+                        and req.causal
+                        and req.num_prefills == 0
+                        and req.positions is not None
+                        and launch is build_packed_cache_slot_mapping
+                    ):
+                        job = PackedCacheSlotMapping(
+                            *args,
+                            skip_update,
+                            prepared_slots,
+                            prepared_flat_slots,
+                            mask_all_padded_rows=self._uses_a5_packed_cache,
                         )
-
-                        if launch is build_packed_cache_slot_mapping:
-                            packed_slot_groups.append(
-                                (self, PackedCacheSlotMapping(*args, skip_update, prepared_slots, prepared_flat_slots))
-                            )
-                            self.common_v41_metadata[slot_key] = req.slot_mapping = prepared_slots
-                            self.common_v41_metadata[flat_slot_key] = req.flat_slot_mapping = prepared_flat_slots
-                            return
-                    prepared_slots, prepared_flat_slots = launch(
-                        *args,
-                        skip_update=skip_update,
-                        coordinates_output=prepared_slots,
-                        flat_output=prepared_flat_slots,
-                    )
+                        packed_slot_groups.append((self, job))
+                    elif self._uses_a5_packed_cache:
+                        prepared_slots, prepared_flat_slots = launch(
+                            *args,
+                            skip_update=skip_update,
+                            coordinates_output=prepared_slots,
+                            flat_output=prepared_flat_slots,
+                        )
+                    else:
+                        prepared_slots, prepared_flat_slots = build_packed_cache_slot_mapping(
+                            *args,
+                            skip_update=skip_update,
+                            mask_all_padded_rows=False,
+                            coordinates_output=prepared_slots,
+                            flat_output=prepared_flat_slots,
+                        )
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)

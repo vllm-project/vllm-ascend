@@ -1,0 +1,6 @@
+pr: 25936
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 on Atlas A3 batches compatible cache slot updates across KV
+      groups during full-graph decode replay to reduce metadata kernel launches.

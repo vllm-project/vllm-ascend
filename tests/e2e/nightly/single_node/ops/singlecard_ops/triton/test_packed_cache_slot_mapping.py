@@ -13,7 +13,9 @@ from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
 )
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5), reason="Requires Ascend A3 or A5"
+)
 
 
 def _strided(values: torch.Tensor) -> torch.Tensor:
@@ -30,8 +32,11 @@ def _expected(
     page_size: int,
     ratio: int,
     skip: bool,
+    packed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    valid = (torch.arange(slots.numel()) < valid_end) & (slots >= 0)
+    valid = slots >= 0
+    if packed or ratio == 2:
+        valid &= torch.arange(slots.numel()) < valid_end
     if ratio == 2:
         valid &= (slots.remainder(2) == 1) & (positions.remainder(2) == 1) & (not skip)
     physical = slots // ratio
@@ -64,9 +69,11 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
     expected = []
     # Mix SWA with C2 and ensure each policy contains multiple independent
     # groups. Nonnegative tail slots emulate data left by a larger graph step.
-    for index in range(13):
+    for index in range(17):
+        # Identical layouts with different padding policies must never share a launch.
+        packed = index < 13
         page_size = 64 if index in (11, 12) else 128
-        ratio = 1 if index < 7 else 2
+        ratio = 1 if index < 7 or index in (13, 14) else 2
         skip = index in (9, 10)
         page_table = 4099 + 917 * torch.arange(1 + (tokens + 119) // page_size).flip(0)
         page_table = _strided(page_table + 13 * index)
@@ -89,9 +96,12 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
             skip,
             coordinates[:tokens],
             flat[:tokens],
+            mask_all_padded_rows=packed,
         )
         job.run()
-        gold_coordinates, gold_flat = _expected(slots, positions, min(actual_tokens, query_end), page_size, ratio, skip)
+        gold_coordinates, gold_flat = _expected(
+            slots, positions, min(actual_tokens, query_end), page_size, ratio, skip, packed
+        )
         assert torch.equal(job.coordinates.cpu(), gold_coordinates)
         assert torch.equal(job.flat_slots.cpu(), gold_flat)
         coordinates.fill_(-77)
@@ -111,7 +121,13 @@ def test_packed_cache_slots_batch_matches_single(tokens, actual_tokens, query_en
         assert not queued
         for (_, job), (coordinates, flat, slots) in zip(entries, expected):
             gold_coordinates, gold_flat = _expected(
-                slots, positions, min(actual_tokens, query_end), job.page_size, job.compress_ratio, job.skip_update
+                slots,
+                positions,
+                min(actual_tokens, query_end),
+                job.page_size,
+                job.compress_ratio,
+                job.skip_update,
+                job.mask_all_padded_rows,
             )
             assert torch.equal(coordinates[:tokens].cpu(), gold_coordinates)
             assert torch.equal(flat[:tokens].cpu(), gold_flat)
@@ -270,3 +286,36 @@ def test_packed_cache_slots_respect_replaced_device_backend():
     assert not queued
     assert torch.all(request.slot_mapping.cpu() == 11)
     assert torch.all(request.flat_slot_mapping.cpu() == 14)
+
+
+@pytest.mark.parametrize(
+    "ratio,with_positions,skip",
+    [(1, False, False), (2, False, False), (2, True, False), (2, True, True), (4, False, False)],
+)
+def test_nonpacked_slots_preserve_plane_padding(ratio, with_positions, skip):
+    slots = torch.tensor([-1, 0, 1, 3, 95, 191, 193, 195], dtype=torch.int64)
+    positions = torch.tensor([0, 1, 2, 3, 5, 7, 9, 11]) if with_positions else None
+    tokens = slots.numel()
+    coordinates, flat = packed_cache_slot_mapping.build_packed_cache_slot_mapping(
+        _strided(slots.npu()),
+        positions.npu() if positions is not None else None,
+        torch.tensor([0, 6, 8], dtype=torch.int32, device="npu"),
+        tokens,
+        1,
+        7,
+        48,
+        ratio,
+        skip_update=skip,
+        mask_all_padded_rows=False,
+        coordinates_output=torch.empty((tokens, 2), device="npu", dtype=torch.int32),
+        flat_output=torch.empty(tokens, device="npu", dtype=torch.int64),
+    )
+    valid = (slots >= 0) & ((slots + 1).remainder(ratio) == 0)
+    if ratio == 2:
+        valid &= (torch.arange(tokens) < 6) & (not skip)
+        if positions is not None:
+            valid &= positions.remainder(2) == 1
+    physical = slots // ratio
+    expected = torch.stack([physical // 48, physical % 48], dim=1)
+    torch.testing.assert_close(flat.cpu(), torch.where(valid, physical, -1))
+    torch.testing.assert_close(coordinates.cpu(), torch.where(valid[:, None], expected, -1).int())
