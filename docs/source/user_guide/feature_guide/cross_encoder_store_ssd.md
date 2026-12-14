@@ -22,6 +22,11 @@ the existing registered NPU staging pool. There is no CPU embedding receive slab
 slab on this path.
 
 A single FIFO GET thread waits for pool leases before taking the native I/O lock.
+Consecutive images from each dispatch share a batch GET when their object headers,
+payloads and pool alignment fit within the read limit and total pool capacity.
+Each image retains its own load ID and hit/miss result; a shared batch completes
+after its cache copies are ready. Temporary pool pressure waits without allowing
+later images to overtake the batch.
 The existing payload callback sends P2P directly from those registered addresses.
 A private NPU stream copies the payload into an independently owned cache tensor;
 only confirmed completion publishes that tensor into the encoder cache. A pool

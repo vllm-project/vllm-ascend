@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
@@ -148,6 +148,34 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             return loaded
         finally:
             self._get_local.wait_for_pool = False
+
+    def iter_get_batches(self, expected: Mapping[str, TensorSpec]) -> Iterator[dict[str, TensorSpec]]:
+        """Pack consecutive objects within both the read limit and aligned pool capacity.
+
+        Use total capacity, rather than a snapshot of free space: temporary
+        pressure is handled by the FIFO worker's lease wait. An oversized
+        object stays in order as a singleton and follows the existing safe
+        rejection path, without preventing subsequent objects from loading.
+        """
+        batch: dict[str, TensorSpec] = {}
+        read_bytes = pool_bytes = 0
+        for key, spec in expected.items():
+            size = _MOONCAKE_TENSOR_HEADER.size + spec.nbytes
+            aligned = round_up(size, self._staging_pool._allocator.alignment)
+            if batch and (
+                read_bytes + size > self._read_buffer_bytes or pool_bytes + aligned > self._staging_pool.capacity
+            ):
+                yield batch
+                batch = {}
+                read_bytes = pool_bytes = 0
+            if size > self._read_buffer_bytes or aligned > self._staging_pool.capacity:
+                yield {key: spec}
+                continue
+            batch[key] = spec
+            read_bytes += size
+            pool_bytes += aligned
+        if batch:
+            yield batch
 
     def _check_healthy(self) -> None:
         """Reject operations on a poisoned or closed Store client."""

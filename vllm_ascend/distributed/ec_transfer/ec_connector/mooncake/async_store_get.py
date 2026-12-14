@@ -90,27 +90,38 @@ class AsyncStoreGetExecutor:
         on_payloads: _GetPayloadCallback | None = None,
         lookup_hints: Mapping[str, bool] | None = None,
     ) -> None:
-        """Submit each unique admitted image in input order, retaining its load ID."""
+        """Submit capacity-bounded FIFO batches while retaining per-image load IDs."""
         if not loads:
             return
         if self._closed or self._executor is None:
             raise RuntimeError("Store GET executor is closed or disabled")
-        self._store_client = store.store_client
+        client = store.store_client
+        self._store_client = client
+        fresh: dict[str, tuple[str, StoreLoadSpec]] = {}
         for load_id, spec in loads.items():
             if load_id in self._pending:
                 if self._pending[load_id][0] != spec:
                     raise ValueError("Conflicting Store load ID")
                 continue
+            if spec.identifier in fresh:
+                raise ValueError("Duplicate Store image in dispatched loads")
+            fresh[spec.identifier] = load_id, spec
+        expected = {identifier: spec.output for identifier, (_, spec) in fresh.items()}
+        for batch in client.iter_get_batches(expected):
             future = self._executor.submit(
                 self._load_batch,
                 store,
-                {spec.identifier: spec.output},
+                batch,
                 on_payloads=on_payloads,
-                lookup_hints={spec.identifier: lookup_hints[spec.identifier]}
-                if lookup_hints and spec.identifier in lookup_hints
+                lookup_hints={
+                    identifier: lookup_hints[identifier] for identifier in batch if identifier in lookup_hints
+                }
+                if lookup_hints
                 else None,
             )
-            self._pending[load_id] = spec, future
+            for identifier in batch:
+                load_id, spec = fresh[identifier]
+                self._pending[load_id] = spec, future
 
     def poll(
         self,
