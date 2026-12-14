@@ -60,10 +60,14 @@ the regular path on all four ranks.
 
 Leave the flag off for decode, mixed batches and deployments with KV transfer.
 Add `"enable_a3_fused_prefill": true` to the existing `--additional-config` object.
-Use eager TP4 × PP4, DP1, EP4, FC3 and static placement with 33 routed slots per
-rank and one shared expert. Use 16,384-token chunks, a maximum context of 131,072
-tokens, and no context parallelism. The tested C8 configuration keeps layers
-0, 1, 2, 57, 58 and 59 in BF16.
+Use eager TP4 × PP4, DP1, EP4, FC3, 16,384-token chunks, a maximum context
+of 131,072 tokens and no context parallelism. The tested C8 configuration
+keeps layers 0, 1, 2, 57, 58 and 59 in BF16.
+
+Dynamic EPLB can use the MSA and GBSA kernels. Expert dispatch stays on
+native FC3 so the load balancer can move weights between ranks. The custom
+MegaMoE kernels require static EPLB with 33 routed slots per rank and one
+shared expert.
 
 The W4 path keeps transposed weights and workspace addresses for the worker's
 lifetime. Use at most 4,096 rows per rank. Restart the worker before changing the

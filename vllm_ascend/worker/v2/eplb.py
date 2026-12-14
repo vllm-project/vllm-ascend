@@ -174,7 +174,7 @@ class AscendEPLBController(EPLBController):
                 return
             if self._snapshot is None:
                 raise RuntimeError("Static EPLB draft model cannot load before the target snapshot")
-            rows, source_routes = slice_static_role_rows(self._snapshot, "draft", moe_model, ep_group.cpu_group)
+            rows = slice_static_role_rows(self._snapshot, "draft", moe_model, ep_group.cpu_group)
             model_name: str | None = eplb_draft_model_name(model_config)
             self._draft_bound = True
         else:
@@ -187,9 +187,7 @@ class AscendEPLBController(EPLBController):
             self._snapshot = read_static_placement_snapshot(
                 self.expert_placement_path, ep_group.cpu_group, pp_group, pp_rank
             )
-            rows, source_routes = slice_static_role_rows(
-                self._snapshot, "target", moe_model, ep_group.cpu_group, pp_group, pp_rank
-            )
+            rows = slice_static_role_rows(self._snapshot, "target", moe_model, ep_group.cpu_group, pp_group, pp_rank)
             model_name = None
         if rows:
             if getattr(self.parallel_config.eplb_config, "log_balancedness", False) and self.state is None:
@@ -203,7 +201,6 @@ class AscendEPLBController(EPLBController):
                 ep_group.rank_in_group,
                 self.device,
                 num_ubatches=ubatches,
-                source_routes=source_routes,
                 log_state=self.state,
                 model_config=model_config,
                 model_name=model_name,

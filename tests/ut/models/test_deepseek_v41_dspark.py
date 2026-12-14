@@ -91,7 +91,7 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
             num_logical_experts=layer.n_logical_experts,
             num_redundant_experts=layer.n_redundant_experts,
         )
-        assert slice_static_role_rows(snapshot, "draft", moe_model, group) == ([row], None)
+        assert slice_static_role_rows(snapshot, "draft", moe_model, group) == [row]
 
 
 def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch):

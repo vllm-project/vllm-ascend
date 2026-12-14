@@ -35,6 +35,9 @@ def for_prefill(comm):
     if (
         cfg.model_config.hf_config.architectures == ["MiniMaxM3SparseForCausalLM"]
         and (p.tensor_parallel_size, p.pipeline_parallel_size, p.data_parallel_size) == (4, 4, 1)
+        # This kernel caches packed weight pointers. Dynamic EPLB moves experts.
+        and p.enable_eplb
+        and get_ascend_config().eplb_config.mode == "static"
         and cfg.model_config.enforce_eager
         and cfg.kv_transfer_config is None
         and get_ascend_config().megamoe_shared_expert_fusion
