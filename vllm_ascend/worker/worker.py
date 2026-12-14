@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import torch
+import torch.distributed
 import torch_npu
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
@@ -186,6 +187,40 @@ def allow_v2_model_runner_without_triton() -> Iterator[None]:
             yield
         finally:
             gpu_worker.HAS_TRITON = has_triton
+
+
+def _min_free_bytes_across_ranks(free_bytes: int) -> int:
+    """Return the smallest warmup memory budget among the ranks running the batch.
+
+    The V2 warmup builds synthetic batches and runs them through the model on every
+    rank. Shapes must match across TP/PP/DP ranks because the forwards contain
+    collectives, so the batch may only be scaled by a budget that all ranks agree
+    on. A rank-local reading makes ``max_num_tokens`` rank-dependent (observed on
+    A2: 147 vs 151 tokens -> 29 vs 30 warmup requests), which deadlocks the
+    collectives inside the warmup and leaves the device idle until the sync
+    watchdog fires (507034).
+
+    The reduction must stay on the existing gloo CPU group: issuing the first
+    collective on the default/NPU HCCL group at this point lazily allocates a
+    multi-GiB HCCL buffer while the device is already nearly full, which OOMs
+    engine startup.
+    """
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return free_bytes
+    world = get_world_group()
+    if world.world_size <= 1:
+        return free_bytes
+    budget = torch.tensor([free_bytes], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(budget, op=torch.distributed.ReduceOp.MIN, group=world.cpu_group)
+    return int(budget.item())
+
+
+def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) -> int:
+    """Scale the warmup token budget down when free memory is below ``headroom``."""
+    if free_bytes >= headroom:
+        return max_num_tokens
+    scale = max(free_bytes, 0) / float(headroom)
+    return max(1, int(max_num_tokens * scale))
 
 
 class NPUWorker(GPUWorker):
@@ -1183,11 +1218,13 @@ class NPUWorker(GPUWorker):
                 # equal it: a free-memory reading just below the requirement has to
                 # scale the batch down too.
                 warmup_headroom = 16 << 30  # bytes; transient plus a margin
-                free_bytes = torch.npu.mem_get_info()[0]
+                # Use one budget for all ranks: the synthetic forwards below run
+                # collectives, so a rank that scales differently would hang them.
+                free_bytes = _min_free_bytes_across_ranks(torch.npu.mem_get_info()[0])
                 original_max_num_tokens = self.model_runner.max_num_tokens
-                if free_bytes < warmup_headroom:
-                    scale = max(free_bytes, 0) / float(warmup_headroom)
-                    self.model_runner.max_num_tokens = max(1, int(original_max_num_tokens * scale))
+                scaled_max_num_tokens = _warmup_token_budget(free_bytes, warmup_headroom, original_max_num_tokens)
+                if scaled_max_num_tokens != original_max_num_tokens:
+                    self.model_runner.max_num_tokens = scaled_max_num_tokens
                     logger.info(
                         "V2 warmup: %.1f GiB free, scaling the warmup batch to %d of %d tokens.",
                         free_bytes / (1 << 30),
