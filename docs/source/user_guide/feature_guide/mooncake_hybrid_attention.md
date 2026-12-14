@@ -30,13 +30,15 @@ configuration in the
 
 The common Mooncake dependency and deployment requirements are listed in the
 [layerwise pooling guide](mooncake_layerwise_adaptation_and_optimization.md#constraints-and-limitations).
+For the cross-backend contract, see the
+[single authoritative five-dimension binary support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix).
 
 | Category | Constraint |
 | --- | --- |
 | Attention backend | Compute/transfer overlap is integrated with Ascend FA, SFA, and DSA paths. Other attention backends need their own integration. |
 | Execution mode | Eager and graph-mode compatibility follows the selected model and attention backend. |
 | Recurrent state | Recurrent and linear-attention groups, including GDN and KDA state, require `mamba_cache_mode="align"`. |
-| Parallelism | Use matching TP, PP, PCP, and DCP sizes and the same PP layer partitions on sharing instances. For supported PCP and DCP layouts, see [Decode Context Parallelism](#decode-context-parallelism-dcp). Sharing instances with stacked PCP and DCP must also use the same KV interleave size. |
+| Parallelism | Use matching TP, PP, PCP, and DCP sizes and the same PP layer partitions on sharing instances. TP mismatch is not supported. For supported PCP and DCP layouts, see [Decode Context Parallelism](#decode-context-parallelism-dcp). Sharing instances with stacked PCP and DCP must also use the same KV interleave size. Mooncake/`block_key` supports SFA + PCP/DCP when `use_mla=True` and rejects DSA + PCP/DCP; stacked PCP+DCP requires `use_mla=True` and `DCP = PCP` or `DCP = PCP × TP`. |
 | PP | Uneven partitions and stage-local groups are supported only when every stage owns layers in every required group. Empty stage-local groups are not supported. |
 | PCP | Replicated cache groups share Store objects and only one PCP rank saves them. PCP-sharded Mamba groups retain a distinct state shard per PCP rank. |
 | KVPP | Hybrid layerwise pooling does not support KVPP. Mooncake layerwise DCP also cannot be combined with `enable_kvpp`. |
@@ -121,7 +123,7 @@ Use these Store connector configurations for hybrid models.
         "lookup_rpc_port": "0",
         "backend": "mooncake",
         "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "layerwise_prefetch_layers": 1
     }
 }
 ```
@@ -137,7 +139,7 @@ Use these Store connector configurations for hybrid models.
         "lookup_rpc_port": "0",
         "backend": "mooncake",
         "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "layerwise_prefetch_layers": 1
     }
 }
 ```
@@ -206,14 +208,14 @@ model's cache configuration.
 | --- | --- |
 | `kv_connector_extra_config.backend` | Set to `"mooncake"`. |
 | `kv_connector_extra_config.use_layerwise` | Set to `true`. |
-| `kv_connector_extra_config.layerwise_prefetch_layers` | Positive integer, default `2`; controls future-layer load distance. |
+| `kv_connector_extra_config.layerwise_prefetch_layers` | Strict positive integer or trimmed ASCII decimal string, default `1`; controls future-layer load distance. Invalid values fail during initialization. See the [runtime contract](kv_cache_pool_ascend_store.md#layerwise-support-matrix). |
 | `mamba_cache_mode` | Use `"align"` for models with recurrent-state groups. |
 | `decode_context_parallel_size` | Default `1`. Sharing instances must use the same value. See the [supported DCP layouts](#decode-context-parallelism-dcp). |
 | `prefill_context_parallel_size` | Default `1`; sharing instances must use the same value. |
 
 ## Tuning Suggestions
 
-- Start with a prefetch distance of `2` and adjust it to the model's attention
+- Start with a prefetch distance of `1` and adjust it to the model's attention
   time and transfer bandwidth. A larger distance can hide loads but can also
   increase contention with HCCL or expert-parallel communication.
 - Size the Store for unique objects across all cache groups, including indexer
