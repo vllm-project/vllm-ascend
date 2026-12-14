@@ -65,28 +65,32 @@ def test_topk_topp_custom_mask_value_kept_vs_masked_input_neginf(monkeypatch):
             [4.0, 1.0, float("-inf"), 3.0],
             [4.0, 1.0, 3.0, 2.0],
             [4.0, 1.0, float("-inf"), 3.0],
+            # The smallest finite logit outranks -inf even at the top-k boundary.
+            [4.0, torch.finfo(torch.float32).min, float("-inf"), 3.0],
         ]
     )
-    k = torch.tensor([4, 2, 3], dtype=torch.int32)
+    k = torch.tensor([4, 2, 3, 3], dtype=torch.int32)
     impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
-    out = impl(logits.clone(), k, None, mask_value=-100.0)
+    original = logits.clone()
+    out = impl(logits, k, None, mask_value=-100.0)
+    assert torch.equal(logits, original)
     assert out.tolist() == [
         [4.0, 1.0, float("-inf"), 3.0],
         [4.0, -100.0, 3.0, -100.0],
         [4.0, 1.0, -100.0, 3.0],
+        [4.0, torch.finfo(torch.float32).min, -100.0, 3.0],
     ]
 
 
 def test_topk_topp_custom_mask_value_top_p_masks_input_neginf(monkeypatch):
     _disable_npu_top_k_top_p(monkeypatch)
-    # Top-p alone: the sentinel standing in for the input -inf carries
-    # zero probability, so the filter masks it like any other tail
-    # token and it takes the fill value; only the top logit survives.
-    logits = torch.tensor([[4.0, 1.0, float("-inf"), 3.0]])
-    p = torch.tensor([0.5], dtype=torch.float32)
+    logits = torch.tensor([[4.0, 1.0, float("-inf"), 3.0], [float("-inf")] * 4])
+    p = torch.tensor([0.5, 0.5], dtype=torch.float32)
     impl = TRITON_KERNEL_OVERRIDES[_TOPK_TOPP_KEY]
-    out = impl(logits.clone(), None, p, mask_value=-100.0)
-    assert out.tolist() == [[4.0, -100.0, -100.0, -100.0]]
+    out = impl(logits, None, p, mask_value=-100.0)
+    assert out[0].tolist() == [4.0, -100.0, -100.0, -100.0]
+    # All inputs tie in the second row. Retain half without assuming a tie order.
+    assert sorted(out[1].tolist()) == [float("-inf"), float("-inf"), -100.0, -100.0]
 
 
 def test_topk_topp_default_mask_value_forwards_to_npu_operator(monkeypatch):

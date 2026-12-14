@@ -40,44 +40,22 @@ def apply_top_k_top_p(
     mask_value: float = float("-inf"),
     has_topp_only_rows: bool = True,
 ) -> torch.Tensor:
-    """Registered entry: mirror upstream's signature, honor ``mask_value``.
-
-    The registered name sits on upstream's defining module, so callers
-    following upstream's documented signature must bind correctly: both
-    positional and keyword ``mask_value`` calls work. The fused NPU
-    operator has no fill-value parameter, so a non-default
-    ``mask_value`` bypasses it and runs upstream's reference
-    implementation on a sanitized copy. Input ``-inf`` entries are
-    swapped for a finite sentinel first, so ``-inf`` in the reference's
-    output marks exactly the positions the filter masked. Those
-    positions take the requested value -- upstream's Triton kernel
-    fills masked positions on the same rule -- and every kept position
-    keeps its original logit, including a kept ``-inf``. The honor path
-    sorts (slower than the fused operator) and leaves the caller's
-    tensor untouched; the reference itself scatters in-place, and the
-    sanitized copy absorbs that.
-    """
+    """Use the reference filter when the caller needs a custom fill value."""
     if mask_value != float("-inf"):
-        # Without top-k or top-p there are no masked positions, and the
-        # rewrite below would clobber legitimate -inf entries instead.
         if k is None and p is None:
             return logits
-        # The reference marks masked positions by writing -inf, but a
-        # position that already held -inf and survived the filter is
-        # also -inf afterwards, so its output alone cannot tell kept
-        # -inf from masked. Swap input -inf for a finite sentinel
-        # first: afterwards -inf means "masked by the filter", full
-        # stop. Fill exactly those positions -- upstream's Triton
-        # kernel writes its fill value on the same rule, including on
-        # positions that entered as -inf -- then restore the -inf
-        # entries the filter kept.
-        input_neginf = torch.isneginf(logits)
-        sentinel = torch.finfo(logits.dtype).min
-        sanitized = torch.where(input_neginf, sentinel, logits)
-        out = apply_top_k_top_p_pytorch(sanitized, k=k, p=p)
-        masked = torch.isneginf(out)
-        out = torch.where(masked, mask_value, out)
-        return torch.where(input_neginf & ~masked, float("-inf"), out)
+
+        # The reference scatters in place. Work on a copy and give fully
+        # suppressed rows equal scores so top-p never softmaxes all -inf.
+        num_available = (logits != float("-inf")).sum(dim=1, keepdim=True)
+        scores = logits.masked_fill(num_available == 0, 0.0)
+        filtered = apply_top_k_top_p_pytorch(scores, k=k, p=p)
+        masked = torch.isneginf(filtered)
+        if p is None and k is not None:
+            # Top-k masks strictly below the kth score. When that score
+            # is -inf the entire row survives, including the original -inf.
+            masked &= num_available >= k.unsqueeze(1)
+        return logits.masked_fill(masked, mask_value)
     if _USE_NPU_TOP_K_TOP_P:
         return _apply_top_k_top_p_npu(logits, k, p, has_topp_only_rows=has_topp_only_rows)
     return _apply_top_k_top_p_pytorch(logits, k, p, has_topp_only_rows=has_topp_only_rows)
