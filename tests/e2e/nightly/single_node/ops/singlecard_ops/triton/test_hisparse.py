@@ -300,6 +300,11 @@ def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, capture)
         # Put the tail first so the boundary tags also cover the gap at block 1023.
         (14336, [1024, 1025, 1026, *range(1, 1023)], 128),
         (2049, list(range(64, -1, -2)), 128),
+        (2049, list(range(1, 65, 2)), 128),
+        # Two flag windows and a scalar tail on the same stream.
+        (2049, [*range(1, 513, 2), *range(4097, 4865, 3), 8193], 128),
+        (2049, [*range(1, 513, 2), 585], 1792),
+        (2049, list(range(2**24 - 1, 2**24 - 513, -2)), 128),
         (2049, [2**24 - 1, 0], 128),
         (2049, [0, 2, 7], 1792),
         (14336, [2**24 - 1], 128),
@@ -311,9 +316,15 @@ def test_recycled_groups(monkeypatch, hot, blocks, page_rows):
     monkeypatch.setattr(recycled, "get_tensor_model_parallel_rank", lambda: 0)
     tags = torch.arange(22 * 3 * hot, dtype=torch.int32).view(22, 3, hot) % (19 * page_rows)
     tags[:, :, :6] = torch.tensor([-1, 0, 383, 384, 511, 512])
+    # Equal offsets in successive flag windows must select different slots.
+    tags[:, :, 15:19] = torch.tensor([3, 4, 4099, 4100]) * page_rows
     tags[:, :, -3] = blocks[0] * page_rows - 1
     tags[:, :, -2] = blocks[0] * page_rows
     tags[:, :, -1] = blocks[0] * page_rows + (page_rows - 1)
+    for i, block in enumerate((min(blocks), max(blocks), blocks[len(blocks) // 2])):
+        tags[:, :, 6 + 3 * i : 9 + 3 * i] = torch.tensor(
+            [block * page_rows - 1, block * page_rows, (block + 1) * page_rows - 1]
+        )
     tables = [row.npu() for row in tags]
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(),

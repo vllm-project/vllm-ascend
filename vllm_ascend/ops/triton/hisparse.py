@@ -401,20 +401,18 @@ def _invalidate_recycled_range(
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
 
 
-# Keep IDs dynamic across warmup and serving. Fixed comparisons avoid
-# the binary search that fails TritonToUnstructure on A3.
-_BLOCK_ARGS = [f"b{i}" for i in range(32)]
+# The tuple length is fixed at warmup. Its elements are runtime block IDs.
+RECYCLED_BLOCK_BUCKET = 32
+_RECYCLED_BLOCK_BUCKET = tl.constexpr(RECYCLED_BLOCK_BUCKET)
+RECYCLED_FLAG_COUNT = 4096
+_FLAG_COUNT = tl.constexpr(RECYCLED_FLAG_COUNT)
 
 
-# fmt: off
-@triton.jit(do_not_specialize=_BLOCK_ARGS, do_not_specialize_on_alignment=_BLOCK_ARGS)
+@triton.jit(do_not_specialize=["blocks"], do_not_specialize_on_alignment=["blocks"])
 def _invalidate_recycled_groups(
     tables,
     state_indices,
-    b0, b1, b2, b3, b4, b5, b6, b7,
-    b8, b9, b10, b11, b12, b13, b14, b15,
-    b16, b17, b18, b19, b20, b21, b22, b23,
-    b24, b25, b26, b27, b28, b29, b30, b31,
+    blocks,
     STATES: tl.constexpr,
     HOT: tl.constexpr,
     PAGE_ROWS: tl.constexpr,
@@ -422,20 +420,34 @@ def _invalidate_recycled_groups(
 ):
     ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
     # Integer page starts stay exact at INT32_MAX on A3, unlike division.
-    blocks = (
-        b0, b1, b2, b3, b4, b5, b6, b7,
-        b8, b9, b10, b11, b12, b13, b14, b15,
-        b16, b17, b18, b19, b20, b21, b22, b23,
-        b24, b25, b26, b27, b28, b29, b30, b31,
-    )
     hit = tl.full((TILE,), False, tl.int1)
     if (PAGE_ROWS & (PAGE_ROWS - 1)) == 0:
         page_start = value & (-PAGE_ROWS)
-        for i in tl.static_range(32):
+        for i in tl.static_range(_RECYCLED_BLOCK_BUCKET):
             hit = hit | (page_start == blocks[i] * PAGE_ROWS)
     else:
-        for i in tl.static_range(32):
+        for i in tl.static_range(_RECYCLED_BLOCK_BUCKET):
             first = blocks[i] * PAGE_ROWS
             hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
-# fmt: on
+
+
+@triton.jit(do_not_specialize=["base"], do_not_specialize_on_alignment=["base"])
+def _invalidate_recycled_flags(
+    tables,
+    state_indices,
+    flags,
+    base,
+    STATES: tl.constexpr,
+    HOT: tl.constexpr,
+    SHIFT: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    ptr, mask, value = _load_recycled_tile(tables, state_indices, STATES, HOT, TILE)
+    relative = (tl.maximum(value, 0) >> SHIFT) - base
+    # Load a contiguous window once per tile. Mask the gather index, then reject
+    # out-of-window tags so wrapping never invalidates an unrelated page.
+    keys = tl.load(flags + tl.arange(0, _FLAG_COUNT)).to(tl.float32)
+    flag = tl.gather(keys, relative & (_FLAG_COUNT - 1), axis=0)
+    hit = (value >= 0) & (relative >= 0) & (relative < _FLAG_COUNT) & (flag != 0)
+    tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)

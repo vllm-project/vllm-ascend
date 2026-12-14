@@ -153,7 +153,7 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `SOURCE_STRIDE`, `DEST_STRIDE` | Attribute | Physical page strides in bytes | Integer | Scalar |
 | `ROW_BYTES`, `BLOCK_ROWS`, `BLOCK_BYTES` | Attribute | Payload bytes and launch tiles | Integer | Scalar |
 
-### `_invalidate_recycled_range` and `_invalidate_recycled_groups`
+### `_invalidate_recycled_range`, `_invalidate_recycled_groups` and `_invalidate_recycled_flags`
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -163,7 +163,10 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `STATES`, `HOT`, `PAGE_ROWS` | Attribute | State count, Hot capacity and Host block rows | Integer | Scalar |
 | `TILE` | Attribute | Number of tags per program | Integer | Scalar |
 | `first`, `last` | Input | Inclusive Host block bounds for a consecutive range | INT32 | Scalars |
-| `b0` through `b31` | Input | 32 recycled Host block IDs for a sparse batch | INT32 | Scalars |
+| `blocks` | Input | Recycled Host block IDs for a sparse batch | INT32 | Fixed-length tuple of runtime scalars |
+| `flags` | Input | Membership of each subpage in the current window | UINT8 | Contiguous 4096 entries |
+| `base` | Input | First subpage in the current window | INT32 | Scalar |
+| `SHIFT` | Attribute | Number of low slot bits to remove to obtain a subpage ID | Integer | Scalar |
 
 ## Constraints
 
@@ -190,12 +193,19 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   For more than 64 distinct IDs in exactly two consecutive runs, the worker
   finds the gap by binary search and launches one scan per run. This leaves
   tags in the gap intact and saves at least one launch.
-  Other sparse inputs use 32 IDs per launch and repeat the last ID to fill
-  unused arguments. Both kernels are precompiled with a negative
-  state sentinel. Neither path uploads a block-ID tensor.
-  For sparse batches with power-of-two page sizes, a bit mask recovers
-  the page start from each tag. Other page sizes use inclusive integer slot bounds. Both comparisons
-  stay exact at the largest supported slot.
+  For other sparse inputs, a window of 4096 subpages uses one scan if it
+  contains at least 256 recycled blocks, or at least 65 blocks with eight or
+  more active states. A subpage is the largest power of two dividing the
+  page size. A 128-row page uses one flag and a 1792-row page uses seven.
+  Each such scan uploads 4 KiB from fresh pinned memory and reuses the device
+  buffer on the bound stream. Tags outside the window stay intact.
+  Smaller batches pass 32 scalar IDs directly, repeating the last ID to fill
+  unused entries. Power-of-two pages use a bit mask and other page sizes
+  use inclusive integer slot bounds. Both stay exact at the largest supported slot.
+  All three kernels are prewarmed with a negative state sentinel. The worker
+  compiles the tuple signature once and passes its elements individually to
+  the compiled Ascend launcher. Changing IDs or the number of active states
+  changes runtime arguments or the launch grid.
   Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
@@ -216,7 +226,8 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
 The operator suite covers compact and masked refill, page gaps, padding, changing
 Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
-Resident BF16-576 and C8-656 rows, and recycled-block bucket boundaries.
+Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
+successive flag windows with different membership at the same offsets.
 Native resolver/DMA and direct-mirror integration cases remain separately in
 `tests/e2e/pull_request/one_card/test_hisparse_integration.py`; they are not Triton-only
 operator tests.
