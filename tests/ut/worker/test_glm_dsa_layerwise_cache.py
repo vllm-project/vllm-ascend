@@ -7,6 +7,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 from vllm.config import KVTransferConfig
@@ -197,17 +198,19 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     remote: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
         handshake.encoded_metadata, type=MooncakeTransferMetadataGroups
     )
-    request = push_worker.LayerTransferRequest("request", (1, 2), (2, 4), 0, 2 * main.block_size)
+    request = push_worker.LayerTransferRequest(
+        "request", np.array([1, 2], dtype=np.uint64), np.array([2, 4], dtype=np.uint64), 0, 2 * main.block_size
+    )
     ready = SimpleNamespace(synchronize=lambda: None)
 
     def copy(_session, sources, destinations, sizes):
         writes = list(zip(sources, destinations, sizes, strict=True))
         assert writes == expected_writes
         for source, destination, size in writes:
-            ctypes.memmove(destination, source, size)
+            ctypes.memmove(int(destination), int(source), int(size))
         return 0
 
-    producer.engine = SimpleNamespace(batch_transfer_sync_write=copy)
+    producer.engine = SimpleNamespace(batch_transfer_sync_write_arrays=copy)
     for name in (main_entries[10], indexer_entries[10]):
         pairs = [
             (source[p_block], destination[d_block])
@@ -217,7 +220,8 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         for value, (source, _) in enumerate(pairs, start=1):
             source.view(torch.uint8).fill_(value)
         expected_writes = [(source.data_ptr(), destination.data_ptr(), source.nbytes) for source, destination in pairs]
-        batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, (request,), ready)
+        partition = producer._get_transfer_partitions(remote, (0, 0, 0))[name]
+        batch = push_worker.LayerTransferBatch(name, (0, 0, 0), remote, (request,), ready, partition)
         assert producer._execute_layer_transfer(batch) is None
         for source, destination in pairs:
             torch.testing.assert_close(source.view(torch.uint8), destination.view(torch.uint8))
@@ -234,6 +238,8 @@ def _register_push_worker(runtime, config, caches, engine_id):
     worker.engine_id = engine_id
     worker.te_rpc_port = worker.handshake_port = 1
     worker.side_channel_host = "127.0.0.1"
+    worker._transfer_partition_cache = {}
+    worker._supports_write_arrays = True
     # Use the real metadata builder without starting NPU and network workers.
     base_worker.MooncakeBaseConnectorWorker.register_kv_caches(worker, caches)
     worker._layer_indices = {name: index for index, name in enumerate(worker.transfer_metadata.layer_names)}

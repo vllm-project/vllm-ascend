@@ -1,3 +1,9 @@
+"""[Role] Compose Ascend KV connectors for one engine.
+[Invariants] Only children eligible to load KV can complete a divergent local hit.
+[Timeouts & Locks] Child connectors own transfer synchronization.
+[Side-Effect Policy] Delegate KV movement to the configured children.
+"""
+
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -34,6 +40,26 @@ if TYPE_CHECKING:
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        if self._kv_transfer_config.kv_role != "kv_consumer":
+            return super().supports_divergent_local_hybrid_hits
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+        # A lookup-disabled Decode store cannot be selected to supply missing hybrid state.
+        providers = [
+            child
+            for child in self._connectors
+            if not (
+                isinstance(child, AscendStoreConnector)
+                and child.kv_role == "kv_consumer"
+                and child.connector_scheduler is not None
+                and not child.connector_scheduler.enable_lookup
+            )
+        ]
+        return bool(providers) and all(child.supports_divergent_local_hybrid_hits for child in providers)
+
     @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"
@@ -95,6 +121,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         return stats
 
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
@@ -139,6 +168,13 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # Only standalone Push can keep WRITEs in flight across the step boundary.
+        for child in self._connectors:
+            impl = getattr(
+                child, "connector_scheduler" if role == KVConnectorRole.SCHEDULER else "connector_worker", None
+            )
+            if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
+                impl.delay_free = False
 
         self._requires_full_dspark_prompt = (
             uses_sfa_dspark_kv_transfer(vllm_config) and transfer.is_kv_producer and not transfer.is_kv_consumer

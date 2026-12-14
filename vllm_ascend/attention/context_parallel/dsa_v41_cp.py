@@ -3,6 +3,7 @@
 """V4.1 replicated-cache adapters for MRV2 PCP."""
 
 import dataclasses
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
@@ -32,6 +33,7 @@ from vllm_ascend.attention.utils import (
     uses_pcp_sharded_layout,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
+from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
@@ -651,20 +653,61 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
     supports_pcp: ClassVar[bool] = True
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
-        if not isinstance(metadata.swa, AscendDSAV41PCPMetadata):
+        swa = metadata.swa
+        if not isinstance(swa, AscendDSAV41PCPMetadata):
             return super()._prepare_inputs_and_caches(attn, hidden_states, metadata, metadata_by_prefix)
         projector = attn.dsa_attn.dsa_attn.impl
         global_metadata = self._global_layer_metadata(metadata_by_prefix)
-        prepared = self._preprocess(attn, hidden_states, metadata, global_metadata)
+        start_swa_cache_write = None
+        if (
+            global_metadata.swa.num_prefills
+            and self.multistream_dsv4_dsa_overlap
+            and getattr(attn, "packed_cache_ops", None) is None
+        ):
+
+            def start_write(kv: torch.Tensor) -> Callable[[], None]:
+                restore_rows = self._start_swa_rows_gather(kv, swa)
+
+                def finish():
+                    AscendDSAV41Impl._write_swa_cache(attn, global_metadata.swa, restore_rows())
+
+                return finish
+
+            start_swa_cache_write = start_write
+        prepared = self._preprocess(
+            attn, hidden_states, metadata, global_metadata, start_swa_cache_write=start_swa_cache_write
+        )
         projector._parallel_o_proj.all_gather_weights()
         return prepared
 
     @staticmethod
-    def _gather_cache_rows(rows, metadata):
+    def _pack_cache_rows(rows, metadata):
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            return rows.contiguous()
         padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
         padded[: rows.shape[0]].copy_(rows)
+        return padded
+
+    @classmethod
+    def _gather_cache_rows(cls, rows, metadata):
+        padded = cls._pack_cache_rows(rows, metadata)
         gathered = get_pcp_group().all_gather(padded, dim=0)
         return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
+
+    @classmethod
+    def _start_swa_rows_gather(cls, rows, metadata) -> Callable[[], torch.Tensor]:
+        send = cls._pack_cache_rows(rows, metadata)
+        gathered, work = all_gather_async(send, get_pcp_group())
+
+        def finish():
+            # Keep the send alive and register the consumer of an aux-stream allocation.
+            _ = send
+            if work is not None:
+                work.wait()
+            gathered.record_stream(torch.npu.current_stream())
+            return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
+
+        return finish
 
     def _compress_local_c2(self, attn, hidden_states, local_metadata, global_metadata):
         """Pool each local chunk with its predecessor, then update the persistent request rings."""

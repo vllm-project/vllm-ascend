@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 
 import torch
@@ -35,6 +36,7 @@ class AttentionLoadGate:
     def __init__(self) -> None:
         self._condition = threading.Condition()
         self._event: torch.npu.Event | None = None
+        self.on_attention_enter: Callable[[], None] | None = None
 
     def record(
         self,
@@ -89,9 +91,13 @@ def record_attention_load_kv() -> None:
 
 @contextmanager
 def attention_transfer_window():
-    """Release future-layer prefetches at the attention boundary."""
+    """Allow transfers that can overlap attention."""
     with _lock:
         load_gate = _attention_load_gate
     if load_gate is not None:
         load_gate.record()
+        on_attention_enter = load_gate.on_attention_enter
+        if on_attention_enter is not None:
+            load_gate.on_attention_enter = None
+            on_attention_enter()
     yield

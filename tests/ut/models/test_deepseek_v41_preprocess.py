@@ -44,7 +44,8 @@ def test_indexer_qw_selection(monkeypatch, case):
     module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
     monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
 
-    layer = indexer.DeepseekV41Indexer(config, False, None, "indexer", 4, main_q_projection=main_q)
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
+    layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
 
 
