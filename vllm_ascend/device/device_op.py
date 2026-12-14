@@ -15,15 +15,18 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import ctypes
 import os
-from functools import lru_cache
+from functools import cache, lru_cache
 from importlib import import_module
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import round_up
 
 from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
@@ -47,6 +50,49 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+DSA_QLI_METADATA_ALIGNMENT = 1024
+_DSA_QLI_METADATA_ITEMS_PER_CORE = 8
+
+
+def _has_legacy_qli_symbols() -> bool:
+    """Check whether a legacy OPP can override either public CANN symbol."""
+    custom_opp = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "")
+    library_path = os.environ.get("LD_LIBRARY_PATH", "")
+    libraries = [Path(path) / "op_api/lib/libcust_opapi.so" for path in custom_opp.split(os.pathsep) if path]
+    libraries.extend(Path(path) / "libcust_opapi.so" for path in library_path.split(os.pathsep) if path)
+    opp = os.environ.get("ASCEND_OPP_PATH")
+    if opp:
+        vendors = Path(opp) / "vendors"
+        try:
+            lines = (vendors / "config.ini").read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = ()
+        except (OSError, UnicodeError):
+            return True
+        priority = next((line.partition("=")[2] for line in lines if line.startswith("load_priority=")), "")
+        libraries.extend(
+            vendors / name.strip() / "op_api/lib/libcust_opapi.so" for name in priority.split(",") if name.strip()
+        )
+    symbols = (
+        "aclnnQuantLightningIndexerV2",
+        "aclnnQuantLightningIndexerV2GetWorkspaceSize",
+        "aclnnQuantLightningIndexerV2Metadata",
+        "aclnnQuantLightningIndexerV2MetadataGetWorkspaceSize",
+    )
+    for path in (*dict.fromkeys(libraries), "libcust_opapi.so"):
+        try:
+            if isinstance(path, Path):
+                path.stat()
+            library = ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if isinstance(path, Path):
+                return True
+            continue
+        if any(hasattr(library, symbol) for symbol in symbols):
+            return True
+    return False
 
 
 if HAS_TRITON:
@@ -57,6 +103,61 @@ else:
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_cann_quant_lightning_indexer_ops():
+        ops = import_module("cann_ops_transformer.ops")
+        return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @classmethod
+    @cache
+    def _get_dsa_cann_qli_ops(cls):
+        """Select one compatible producer and consumer for DeepSeek V4."""
+        ascend_home = os.environ.get("ASCEND_HOME_PATH")
+        if not ascend_home or not torch.npu.is_available():
+            return None
+        manifest = Path(ascend_home) / "aarch64-linux/ascend_ops_install.info"
+        try:
+            lines = manifest.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            return None
+        version = next((line.partition("=")[2] for line in lines if line.startswith("version=")), "")
+        release, patch_marker, patch = version.partition(".P")
+        if release != "9.3.0" or (patch_marker and not patch.isdecimal()) or _has_legacy_qli_symbols():
+            return None
+        try:
+            metadata, indexer = cls._load_cann_quant_lightning_indexer_ops()
+        except (AttributeError, ImportError, OSError, RuntimeError):
+            return None
+        if callable(metadata) and callable(indexer):
+            return metadata, indexer
+        return None
+
+    @classmethod
+    def get_dsa_qli_metadata_size(cls, device: torch.device) -> int:
+        if device.type != "npu" or cls._get_dsa_cann_qli_ops() is None:
+            return DSA_QLI_METADATA_ALIGNMENT
+        properties = torch.npu.get_device_properties(device)
+        # The CANN V2 plan reserves eight int32 entries for each Cube or Vector core.
+        cores = properties.cube_core_num + properties.vector_core_num
+        return round_up(_DSA_QLI_METADATA_ITEMS_PER_CORE * cores, DSA_QLI_METADATA_ALIGNMENT)
+
+    @classmethod
+    def dsa_quant_lightning_indexer_metadata(cls, *, device, **kwargs):
+        ops = cls._get_dsa_cann_qli_ops()
+        if ops is not None:
+            metadata, _ = ops
+            return metadata(**kwargs)
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(device=device, **kwargs)
+
+    @classmethod
+    def dsa_quant_lightning_indexer(cls, **kwargs):
+        ops = cls._get_dsa_cann_qli_ops()
+        if ops is not None:
+            _, indexer = ops
+            return indexer(**kwargs)
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(**kwargs)
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -1204,12 +1305,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_cache=var.view(var.shape[0], 1, 1, width),
         )
         return True
-
-    @staticmethod
-    @lru_cache(maxsize=1)
-    def _load_cann_quant_lightning_indexer_ops():
-        ops = import_module("cann_ops_transformer.ops")
-        return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
