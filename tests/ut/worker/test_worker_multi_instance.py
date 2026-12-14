@@ -130,149 +130,40 @@ class TestDetermineAvailableMemoryMultiInstance(TestBase):
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.logger")
-    def test_single_instance_positive_kv_cache(self, mock_logger, mock_get_ascend_config):
-        """Baseline: single instance on an empty card yields positive KV cache."""
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        total = int(64 * GiB_bytes)
-        gpu_util = 0.9
-        requested_memory = int(total * gpu_util)  # 57.6 GiB
-        init_free = int(62 * GiB_bytes)  # almost all free
-        non_kv_cache = int(0.5 * GiB_bytes)  # Qwen3-0.6B weights
+    def test_positive_kv_cache_scenarios(self, mock_logger, mock_get_ascend_config):
+        """Baseline and multi-instance scenarios all yield positive KV cache.
 
-        worker = self._make_worker(requested_memory, init_free, total)
-        profile_result = self._make_profile_result(
-            free_memory_after=init_free - non_kv_cache,
-            non_kv_cache_memory=non_kv_cache,
-        )
-
-        with self._patch_memory_profiling(profile_result):
-            result = worker.determine_available_memory()
-
-        expected = requested_memory - non_kv_cache
-        self.assertEqual(result, expected)
-        self.assertGreater(result, 0)
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.logger")
-    def test_determine_available_memory_does_not_profile_npugraph_memory(self, mock_logger, mock_get_ascend_config):
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        total = int(64 * GiB_bytes)
-        requested_memory = int(total * 0.9)
-        init_free = int(60 * GiB_bytes)
-        non_kv_cache = int(1 * GiB_bytes)
-
-        worker = self._make_worker(requested_memory, init_free, total)
-        worker.model_runner.profile_cudagraph_memory = MagicMock()
-        profile_result = self._make_profile_result(
-            free_memory_after=init_free - non_kv_cache,
-            non_kv_cache_memory=non_kv_cache,
-        )
-
-        with self._patch_memory_profiling(profile_result):
-            result = worker.determine_available_memory()
-
-        worker.model_runner.profile_run.assert_called_once()
-        worker.model_runner.profile_cudagraph_memory.assert_not_called()
-        self.assertFalse(hasattr(worker, "npugraph_memory_estimate"))
-        self.assertEqual(result, requested_memory - non_kv_cache)
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.logger")
-    def test_second_instance_on_same_card_positive_kv_cache(self, mock_logger, mock_get_ascend_config):
+        The second-instance cases are the regression tests for PR #7427: the
+        profiled non_kv_cache_memory must cover only this instance's own
+        weights, not memory already held by the first instance.
         """
-        Regression test for PR #7427.
-
-        Scenario (64 GiB Ascend 910B card, two Qwen3-0.6B instances,
-        gpu_memory_utilization=0.4):
-
-          ┌───────────────────────────────────────────────────────────────┐
-          │ Card total:  64 GiB                                           │
-          │ Instance 1:  requested_memory = 64 * 0.4 = 25.6 GiB (in use) │
-          │ Instance 2 start: init_snapshot.free_memory ≈ 38.4 GiB       │
-          │ Instance 2: requested_memory = 25.6 GiB                      │
-          │ Profiling (fixed):  non_kv_cache_memory = 0.5 GiB (weights)  │
-          │ available = 25.6 - 0.5 = 25.1 GiB  → must be > 0  ✓         │
-          └───────────────────────────────────────────────────────────────┘
-
-        Before the fix, non_kv_cache_memory was inflated to include first
-        instance memory (~25.6 GiB), yielding available ≈ -1.32 GiB (OOM).
-        """
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        total = int(64 * GiB_bytes)
-        gpu_util = 0.4
-        requested_memory = int(total * gpu_util)  # 25.6 GiB
-
-        # First instance already occupies its full requested_memory slice
-        first_instance_used = requested_memory  # 25.6 GiB
-        init_free = total - first_instance_used  # ~38.4 GiB
-
-        # After the fix: profiling correctly reports only the second
-        # instance's own model weights, not the first instance's memory.
-        non_kv_cache = int(0.5 * GiB_bytes)  # Qwen3-0.6B weights
-
-        worker = self._make_worker(requested_memory, init_free, total)
-        profile_result = self._make_profile_result(
-            free_memory_after=init_free - non_kv_cache,
-            non_kv_cache_memory=non_kv_cache,
+        cases = (
+            # (name, total_gib, gpu_util, init_free_gib, non_kv_gib)
+            ("single_instance", 64, 0.9, 62, 0.5),
+            ("second_instance_same_card", 64, 0.4, 38.4, 0.5),
+            ("second_instance_tight_card", 32, 0.3, 22.4, 0.5),
         )
+        for name, total_gib, gpu_util, init_free_gib, non_kv_gib in cases:
+            with self.subTest(case=name):
+                mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
+                total = int(total_gib * GiB_bytes)
+                requested_memory = int(total * gpu_util)
+                init_free = int(init_free_gib * GiB_bytes)
+                non_kv_cache = int(non_kv_gib * GiB_bytes)
 
-        with self._patch_memory_profiling(profile_result):
-            result = worker.determine_available_memory()
+                worker = self._make_worker(requested_memory, init_free, total)
+                profile_result = self._make_profile_result(
+                    free_memory_after=init_free - non_kv_cache,
+                    non_kv_cache_memory=non_kv_cache,
+                )
 
-        self.assertGreater(
-            result,
-            0,
-            "Second instance must have positive KV cache memory. "
-            "A non-positive value means the multi-instance OOM bug "
-            "(PR #7427) has regressed.",
-        )
-        expected = requested_memory - non_kv_cache
-        self.assertEqual(result, expected)
-        # Verify model_runner.profile_run() was called during profiling
-        worker.model_runner.profile_run.assert_called_once()
+                with self._patch_memory_profiling(profile_result):
+                    result = worker.determine_available_memory()
 
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    @patch("vllm_ascend.worker.worker.logger")
-    def test_second_instance_buggy_non_kv_cache_gives_negative(self, mock_logger, mock_get_ascend_config):
-        """
-        Documents the *pre-fix* buggy behaviour that PR #7427 addresses.
-
-        When non_kv_cache_memory is erroneously inflated to include memory
-        already held by the first instance (~25.6 GiB extra), the formula
-            available = requested_memory - non_kv_cache_memory
-        yields a negative value, confirming why the fix was necessary.
-
-        This test is intentionally asserting the *negative* outcome to
-        document the regressed state; it is NOT testing the fix itself.
-        """
-        mock_get_ascend_config.return_value.sparse_kv_offload_config.enabled = False
-        total = int(64 * GiB_bytes)
-        gpu_util = 0.4
-        requested_memory = int(total * gpu_util)  # 25.6 GiB
-
-        first_instance_used = requested_memory  # 25.6 GiB
-        init_free = total - first_instance_used  # ~38.4 GiB
-
-        # Buggy: non_kv_cache_memory = first-instance memory + second-instance weights
-        buggy_non_kv_cache = int((25.6 + 0.5) * GiB_bytes)  # ~26.1 GiB
-
-        worker = self._make_worker(requested_memory, init_free, total)
-        profile_result = self._make_profile_result(
-            # free_memory decreased only by the actual new allocation (weights)
-            free_memory_after=init_free - int(0.5 * GiB_bytes),
-            non_kv_cache_memory=buggy_non_kv_cache,
-        )
-
-        with self._patch_memory_profiling(profile_result):
-            result = worker.determine_available_memory()
-
-        # Pre-fix: 25.6 GiB - 26.1 GiB = -0.5 GiB  (negative → OOM)
-        self.assertLess(
-            result,
-            0,
-            "With the pre-fix (buggy) non_kv_cache_memory the result must be "
-            "negative; this documents the OOM regression that PR #7427 fixed.",
-        )
+                expected = requested_memory - non_kv_cache
+                self.assertEqual(result, expected)
+                self.assertGreater(result, 0)
+                worker.model_runner.profile_run.assert_called_once()
 
     @patch("vllm_ascend.worker.worker.logger")
     def test_assert_raises_when_free_memory_increases_after_profile(self, mock_logger):

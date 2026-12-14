@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -64,44 +65,28 @@ class TestFlatGatherEquivalence:
     def _gather(self, positions):
         return rope.get_cos_and_sin_mla(positions)
 
-    def test_bitwise_equal_with_duplicates(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("positions", "desc"),
+        [
+            (torch.tensor([0, 5, 5, 63, 7, 0], dtype=torch.int64), "duplicate positions"),
+            (torch.arange(NUM_POSITIONS, dtype=torch.int64), "all positions"),
+            (torch.empty(0, dtype=torch.int64), "empty positions"),
+            (torch.tensor([NUM_POSITIONS - 1], dtype=torch.int64), "boundary position"),
+        ],
+        ids=["duplicates", "all", "empty", "boundary"],
+    )
+    def test_bitwise_equal_legacy_gather(self, monkeypatch, positions, desc):
         _register_interleaved(monkeypatch, _make_cache())
-        positions = torch.tensor([0, 5, 5, 63, 7, 0], dtype=torch.int64)
         cos_fast, sin_fast = self._gather(positions)
         monkeypatch.setattr(rope, "_cos_sin_flat", None)
         cos_base, sin_base = self._gather(positions)
         assert torch.equal(cos_fast, cos_base)
         assert torch.equal(sin_fast, sin_base)
-        assert cos_fast.shape == (6, 1, 1, ROTARY_DIM)
-        assert cos_fast.dtype == torch.bfloat16
-
-    def test_bitwise_equal_all_positions(self, monkeypatch):
-        _register_interleaved(monkeypatch, _make_cache())
-        positions = torch.arange(NUM_POSITIONS, dtype=torch.int64)
-        cos_fast, sin_fast = self._gather(positions)
-        monkeypatch.setattr(rope, "_cos_sin_flat", None)
-        cos_base, sin_base = self._gather(positions)
-        assert torch.equal(cos_fast, cos_base)
-        assert torch.equal(sin_fast, sin_base)
-
-    def test_bitwise_equal_empty_positions(self, monkeypatch):
-        _register_interleaved(monkeypatch, _make_cache())
-        positions = torch.empty(0, dtype=torch.int64)
-        cos_fast, sin_fast = self._gather(positions)
-        monkeypatch.setattr(rope, "_cos_sin_flat", None)
-        cos_base, sin_base = self._gather(positions)
-        assert cos_fast.shape == (0, 1, 1, ROTARY_DIM)
-        assert torch.equal(cos_fast, cos_base)
-        assert torch.equal(sin_fast, sin_base)
-
-    def test_bitwise_equal_boundary_position(self, monkeypatch):
-        _register_interleaved(monkeypatch, _make_cache())
-        positions = torch.tensor([NUM_POSITIONS - 1], dtype=torch.int64)
-        cos_fast, sin_fast = self._gather(positions)
-        monkeypatch.setattr(rope, "_cos_sin_flat", None)
-        cos_base, sin_base = self._gather(positions)
-        assert torch.equal(cos_fast, cos_base)
-        assert torch.equal(sin_fast, sin_base)
+        if len(positions) == 0:
+            assert cos_fast.shape == (0, 1, 1, ROTARY_DIM)
+        if len(positions) > 0:
+            assert cos_fast.shape == (len(positions), 1, 1, ROTARY_DIM)
+            assert cos_fast.dtype == torch.bfloat16
 
     def test_use_cache_path_bitwise_equal(self, monkeypatch):
         _register_interleaved(monkeypatch, _make_cache())
