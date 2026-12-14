@@ -795,7 +795,7 @@ class NPUPlatform(Platform):
                 (vllm_config.additional_config or {}).get("disable_heterogeneous_kv_align", False),
                 "additional_config.disable_heterogeneous_kv_align",
             )
-            and cache_config.kv_cache_dtype_skip_layers
+            and getattr(cache_config, "kv_cache_dtype_skip_layers", None)
         ):
             logger.info_once(
                 "additional_config.disable_heterogeneous_kv_align=true: skipping "
