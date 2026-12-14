@@ -24,6 +24,7 @@ import torch_npu
 import vllm.envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (  # type: ignore
@@ -634,12 +635,28 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.enable_c8_quant = self.vllm_config.quant_config is not None and getattr(
             self.vllm_config.quant_config, "enable_c8_quant", False
         )
+        from vllm_ascend.utils import (
+            is_c8_mxfp_kv_quant,
+            is_qfa_int8_kv_quant,
+            resolve_kv_cache_int8_mode,
+        )
+
+        # RFC #21732: how ``--kv-cache-dtype int8`` is honored for this checkpoint.
+        # "static"   -> the checkpoint carries recipe-calibrated C8 scales; the
+        #               existing AscendC8AttentionBackendImpl path is unchanged.
+        # "qfa_int8" -> the checkpoint declares QK_INT8_DYNAMIC_V_INT8 per layer;
+        #               served by AscendQFA3Int8Impl (attention_int8_gqa.py).
+        # "dynamic"  -> plain checkpoint; K/V are quantized at runtime with
+        #               per-token scales and no checkpoint regeneration.
+        # None       -> the cache dtype is not int8 (or fp16/bf16/fp32 passthrough).
+        self.kv_int8_mode = resolve_kv_cache_int8_mode(self.vllm_config)
+        self.kv_cache_dtype_skip_layers = {
+            str(layer) for layer in (getattr(self.vllm_config.cache_config, "kv_cache_dtype_skip_layers", None) or [])
+        }
         # Note: Some embedding model weights are in float32 format.
         if self.kv_cache_dtype in [torch.float16, torch.bfloat16, torch.float32]:
             self.enable_c8_quant = False
         else:
-            from vllm_ascend.utils import is_c8_mxfp_kv_quant
-
             # MXFP8 / QFA-INT8 are switched on by --kv-cache-dtype itself, so
             # they must not be gated by the recipe-derived C8 flag.
             if (
@@ -647,6 +664,23 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 and not is_c8_mxfp_kv_quant(self.vllm_config)
                 and not is_qfa_int8_kv_quant(self.vllm_config)
             ):
+                # A plain checkpoint carries no C8 scales and no per-layer
+                # quant_type, yet --kv-cache-dtype int8 still has a meaning for
+                # it: dynamic (runtime per-token K/V) mode. Report that mode by
+                # name instead of calling the run a misconfigured static one.
+                if self.kv_int8_mode == "dynamic":
+                    logger.info_once(
+                        "KV cache dtype int8 with no recipe C8 scales: resolved to dynamic mode "
+                        "(runtime K/V quantization, no checkpoint regeneration). Effective skip "
+                        "layers: %s.",
+                        sorted(self.kv_cache_dtype_skip_layers) or "none",
+                    )
+                    raise NotImplementedError(
+                        "Dynamic INT8 KV cache enablement is landing under RFC "
+                        "https://github.com/vllm-project/vllm-ascend/issues/21732. Mode "
+                        "resolution and skip-layer plumbing are in place; the runtime "
+                        "quantization path is not enabled in this build yet."
+                    )
                 raise ValueError(
                     "The current GQA-related models adopt static quantization. "
                     "KV quantization is configured via `--kv-cache-dtype` upon service startup, "
