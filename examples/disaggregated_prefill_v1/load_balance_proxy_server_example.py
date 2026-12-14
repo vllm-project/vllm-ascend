@@ -1301,7 +1301,9 @@ async def handle_completions_impl(api: str, request: Request):
             decode_data = decode_payload(req_data, instance_info.pd_image_grids)
         if decode_data is not req_data:
             logger.info(
-                "D metadata-only request %s, %d images", instance_info.request_id, len(instance_info.pd_image_grids)
+                "D metadata-only request %s, %d images",
+                instance_info.request_id,
+                len(instance_info.pd_image_grids or []),
             )
         preopened_gen = stream_service_response(
             decoder_client,
