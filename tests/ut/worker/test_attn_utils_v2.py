@@ -3146,6 +3146,41 @@ def test_get_kv_cache_spec_rewrites_c8_mxfp_spec(monkeypatch, head_size_v):
     assert spec.block_size == 512
 
 
+@pytest.mark.parametrize("draft_dtype", ["auto", "mxfp8", None])
+def test_mxfp_target_respects_draft_cache_dtype(monkeypatch, draft_dtype):
+    config = _c8_mxfp_vllm_config()
+    config.speculative_config = SimpleNamespace(kv_cache_dtype=draft_dtype)
+    layers = {
+        name: SimpleNamespace(
+            is_draft_layer=is_draft,
+            get_attn_backend=lambda: AscendAttentionBackend,
+            **_mock_full_cache(_plain_full_attention_spec(), is_draft=is_draft),
+        )
+        for name, is_draft in (("target", False), ("draft", True))
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
+
+    specs = attn_utils.get_kv_cache_spec(config)
+    assert specs["target"].dtype == torch.float8_e4m3fn
+    assert specs["draft"].dtype == (torch.bfloat16 if draft_dtype == "auto" else torch.float8_e4m3fn)
+    assert (specs["draft"].state_content_bytes is None) == (draft_dtype == "auto")
+
+
+def test_mxfp_restores_draft_ownership_after_group_merge(monkeypatch):
+    config = _c8_mxfp_vllm_config()
+    config.speculative_config = SimpleNamespace(kv_cache_dtype="auto")
+    merged = FullAttentionSpec(block_size=512, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    group = SimpleNamespace(layer_names=["target", "draft"], kv_cache_spec=merged)
+    layers = {"target": SimpleNamespace(is_draft_layer=False), "draft": SimpleNamespace(is_draft_layer=True)}
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
+
+    specs = attn_utils._get_layer_kv_cache_specs(SimpleNamespace(kv_cache_groups=[group]), config)
+    assert specs["target"] is merged
+    assert not merged.is_draft
+    assert specs["draft"].is_draft
+    assert specs["draft"].dtype == torch.bfloat16
+
+
 def test_get_kv_cache_spec_keeps_plain_spec_without_mxfp8(monkeypatch):
     spec = _run_get_kv_cache_spec(monkeypatch, _c8_mxfp_vllm_config(cache_dtype="auto"), _plain_full_attention_spec())[
         "attn"
