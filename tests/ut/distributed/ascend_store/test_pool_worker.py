@@ -3632,6 +3632,51 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                         first.shared_block_data.block_gvas_arr, [100] if case == "partial" else [100, 200]
                     )
 
+    def test_pcp_stagger_rotates_only_paired_shared_reads(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
+            KVCacheStoreLayerRecvingThread,
+        )
+
+        worker = make_worker(
+            self,
+            use_layerwise=True,
+            pcp_size=3,
+            pcp_rank=2,
+            extra_config={"backend": "memcache", "pcp_stagger_gva_reads": True},
+        )
+        worker._uses_scheduler_lease = True
+        worker.kv_recv_thread = object.__new__(KVCacheStoreLayerRecvingThread)
+        ids = np.array([7, 3, 1, 4, 6])
+        gvas = ids * 100 + 42
+        shared = SharedBlockData(ids, gvas, ["r1"], [True], load_keys=["lease"])
+        worker.kv_recv_thread.build_shared_data = MagicMock(return_value=shared)
+        worker.layer_load_tasks = [[LayerTransferTask(i, [])] for i in range(worker.num_layers)]
+
+        worker._build_shared_load_data()
+
+        worker.kv_recv_thread.build_shared_data.assert_called_once()
+        for tasks in worker.layer_load_tasks:
+            self.assertIs(tasks[0].shared_block_data, shared)
+        np.testing.assert_array_equal(shared.block_ids_arr, [4, 6, 7, 3, 1])
+        np.testing.assert_array_equal(shared.block_gvas_arr, shared.block_ids_arr * 100 + 42)
+        np.testing.assert_array_equal(ids, [7, 3, 1, 4, 6])
+        self.assertEqual(shared.load_keys, ["lease"])
+
+    def test_pcp_stagger_preserves_unsupported_reads(self):
+        worker = self._make_worker()
+        self.assertFalse(worker._stagger_gva_reads)
+        worker.pcp_size = 2
+        for rank, leased, blocks in [(0, True, [1, 2]), (1, False, [1, 2]), (1, True, [2]), (1, True, [2, 1, 2])]:
+            with self.subTest(rank=rank, leased=leased, blocks=blocks):
+                worker.pcp_rank = rank
+                worker._uses_scheduler_lease = leased
+                ids = np.array(blocks)
+                gvas = np.arange(len(ids))
+                shared = SharedBlockData(ids, gvas, ["r1"], [True])
+                worker._stagger_shared_read(shared)
+                self.assertIs(shared.block_ids_arr, ids)
+                self.assertIs(shared.block_gvas_arr, gvas)
+
     def test_shared_load_data_without_reuse_keeps_single_build_per_group(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
             KVCacheStoreLayerRecvingThread,
