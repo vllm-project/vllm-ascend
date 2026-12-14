@@ -71,8 +71,7 @@ class BaseDeviceAdaptor:
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        # The caller uses native RoPE and SSMax when this fusion is unavailable.
-        return None
+        raise NotImplementedError("Mistral Large 4 MLA query fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
     def try_mistral_mla_key_rope(
@@ -1197,10 +1196,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not HAS_TRITON:
-            # The caller uses the same native fallback as on other devices.
-            return None
-
         from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
         return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)

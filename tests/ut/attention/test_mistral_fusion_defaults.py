@@ -207,6 +207,28 @@ def test_indexer_falls_back_when_device_declines_fusion():
     assert actual_weights is weights
 
 
+@pytest.mark.parametrize("adaptor", [device_op.BaseDeviceAdaptor, device_op.Ascend310PDeviceAdaptor])
+def test_mistral_mla_query_requires_a5(adaptor):
+    tensor = torch.empty(0)
+    with pytest.raises(NotImplementedError, match="requires an Ascend 950"):
+        adaptor.try_mistral_mla_query(tensor, tensor, tensor, tensor, None, None)
+
+
+def test_a5_mistral_mla_query_uses_wrapper_fallback(monkeypatch):
+    tensor = torch.empty(0)
+    args = (tensor, tensor, tensor, tensor, None, None)
+    fused = (tensor, tensor)
+    wrapper = Mock(side_effect=[fused, None])
+    monkeypatch.setattr(device_op, "HAS_TRITON", False)
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.triton.mistral.mla_q", SimpleNamespace(try_ssmax_split_rope=wrapper)
+    )
+
+    assert device_op.A5DeviceAdaptor.try_mistral_mla_query(*args) is fused
+    wrapper.assert_called_once_with(*args)
+    assert device_op.A5DeviceAdaptor.try_mistral_mla_query(*args) is None
+
+
 @pytest.mark.parametrize(
     "adaptor_name,has_triton,expected",
     [
@@ -218,7 +240,6 @@ def test_indexer_falls_back_when_device_declines_fusion():
 )
 def test_mistral_device_operator_dispatch(monkeypatch, adaptor_name, has_triton, expected):
     wrappers = {
-        "try_mistral_mla_query": ("mla_q", "try_ssmax_split_rope", 6),
         "try_mistral_mla_key_rope": ("mla_k_rope", "try_slice_k_rope", 3),
         "try_mistral_indexer_query": ("indexer_q", "try_fused_indexer_query", 7),
     }
