@@ -318,19 +318,16 @@ def test_v41_draft_sequence_parallel_shards_inputs_and_restores_output(monkeypat
     torch.testing.assert_close(output, gathered[:4])
 
 
-@pytest.mark.parametrize("sequence_parallel", [False, True])
-@pytest.mark.parametrize(
-    "num_tokens,tp_size,rank",
-    [
-        (tokens, size, rank)
-        for tokens, size in [(0, 4), (1, 8), (3, 4), (8, 1), (8, 2), (8, 8), (10, 4)]
-        for rank in range(size)
-    ],
-)
-@pytest.mark.parametrize("hc_mult", [1, 4])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("padding_kind", ["none", "mixed", "all"])
-def test_v41_draft_shard_before_hc_expansion(
+# The original suite cross-multiplied sequence_parallel (2) x
+# (num_tokens, tp_size) x every rank (31 pairs) x hc_mult (2) x dtype (2) x
+# padding (3) into 744 identical-body cases. The shard math is rank-generic,
+# so each axis now gets its own sweep over a fixed baseline instead of the
+# full cross product: shape edges, the full rank mapping of one topology,
+# hc/padding interactions, and the flag/dtype flips.
+_BASE_SHAPE = (8, 4, 1)
+
+
+def _run_shard_before_hc_expansion(
     monkeypatch, sequence_parallel, num_tokens, tp_size, rank, hc_mult, dtype, padding_kind
 ):
     hidden_size = 8
@@ -432,6 +429,36 @@ def test_v41_draft_shard_before_hc_expansion(
     assert shard_mock.call_count == (2 if sequence_parallel else 0)
     assert gather_mock.call_count == int(sequence_parallel)
     assert mask_mock.call_count == int(sequence_parallel)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,tp_size,rank",
+    [(8, 4, 1), (0, 4, 0), (1, 8, 0), (3, 4, 0), (8, 1, 0), (8, 8, 0), (10, 4, 0)],
+)
+def test_v41_draft_shard_shape_edges(monkeypatch, num_tokens, tp_size, rank):
+    _run_shard_before_hc_expansion(monkeypatch, True, num_tokens, tp_size, rank, 4, torch.bfloat16, "mixed")
+
+
+@pytest.mark.parametrize("rank", range(8))
+def test_v41_draft_shard_covers_every_rank_of_one_topology(monkeypatch, rank):
+    _run_shard_before_hc_expansion(monkeypatch, True, 8, 8, rank, 4, torch.bfloat16, "mixed")
+
+
+@pytest.mark.parametrize("padding_kind", ["none", "mixed", "all"])
+@pytest.mark.parametrize("hc_mult", [1, 4])
+def test_v41_draft_shard_hc_and_padding_matrix(monkeypatch, hc_mult, padding_kind):
+    num_tokens, tp_size, rank = _BASE_SHAPE
+    _run_shard_before_hc_expansion(monkeypatch, True, num_tokens, tp_size, rank, hc_mult, torch.bfloat16, padding_kind)
+
+
+def test_v41_draft_shard_without_sequence_parallel(monkeypatch):
+    num_tokens, tp_size, rank = _BASE_SHAPE
+    _run_shard_before_hc_expansion(monkeypatch, False, num_tokens, tp_size, rank, 4, torch.bfloat16, "mixed")
+
+
+def test_v41_draft_shard_keeps_fp32_bits(monkeypatch):
+    num_tokens, tp_size, rank = _BASE_SHAPE
+    _run_shard_before_hc_expansion(monkeypatch, True, num_tokens, tp_size, rank, 4, torch.float32, "mixed")
 
 
 def test_v41_draft_context_store_uses_physical_pairs_and_preserves_padding():

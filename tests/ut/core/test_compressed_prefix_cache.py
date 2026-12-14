@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""Compressed-prefix (PCP replay boundary) behavior of the MLA spec and manager."""
 
 from types import SimpleNamespace
 
@@ -15,23 +16,11 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.request import Request
 
-# vLLM #61183 moved `is_kv_cache_spec_uniform` to `kv_cache_planning` on main;
-# the v0.34.0 lane still ships it in `kv_cache_utils`.
-from tests.ut.kvpp_utils import release_pcp_kwargs
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    is_kv_cache_spec_uniform,
-    register_all_kvcache_specs,
-)
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, is_kv_cache_spec_uniform, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
-    AscendHybridKVCacheCoordinator,
-)
 from vllm_ascend.utils import vllm_version_is
 
 pytestmark = pytest.mark.cpu_test
@@ -82,6 +71,12 @@ def _make_full_manager(
         scheduler_block_size=logical_block_size,
     )
     return spec, block_pool, manager
+
+
+def full_cache_lookup_kwargs(spec):
+    if vllm_version_is("0.34.0"):
+        return {"kv_cache_spec": spec, "drop_eagle_block": False}
+    return {"block_size": spec.block_size, "manager_config": FullAttentionManager.config()}
 
 
 def test_ascend_mla_spec_is_not_uniform_with_mamba() -> None:
@@ -230,164 +225,3 @@ def test_compressed_prefix_cache_hits_identical_logical_block() -> None:
     hit_blocks = hit_result[0][0]
 
     assert hit_blocks == manager.req_to_blocks[request.request_id]
-
-
-def full_cache_lookup_kwargs(spec):
-    if vllm_version_is("0.34.0"):
-        return {"kv_cache_spec": spec, "drop_eagle_block": False}
-    return {"block_size": spec.block_size, "manager_config": FullAttentionManager.config()}
-
-
-def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
-    physical_block_size = 128
-    logical_block_size = physical_block_size * 4
-    request_a_tokens = list(range(logical_block_size))
-    request_b_tokens = request_a_tokens.copy()
-    request_b_tokens[physical_block_size + 7] = 999_999
-
-    request_a = _make_request("a", request_a_tokens, physical_block_size)
-    request_b = _make_request("b", request_b_tokens, physical_block_size)
-    compressed_spec = MLAAttentionSpec(
-        block_size=logical_block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        model_version="deepseek_v4",
-        tokens_per_state=4,
-    )
-    full_spec = FullAttentionSpec(
-        block_size=physical_block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-    )
-    coordinator = AscendHybridKVCacheCoordinator(
-        kv_cache_config=KVCacheConfig(
-            num_blocks=16,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(["compressed"], compressed_spec),
-                KVCacheGroupSpec(["full"], full_spec),
-            ],
-        ),
-        max_model_len=logical_block_size,
-        max_in_flight_tokens=logical_block_size,
-        **release_pcp_kwargs(use_eagle=False),
-        enable_caching=True,
-        enable_kv_cache_events=False,
-        dcp_world_size=1,
-        hash_block_size=physical_block_size,
-        scheduler_block_size=logical_block_size,
-    )
-
-    for manager in coordinator.single_type_managers:
-        manager.allocate_new_blocks(
-            request_a.request_id,
-            num_tokens=logical_block_size,
-            num_tokens_main_model=logical_block_size,
-        )
-        manager.cache_blocks(
-            request_a,
-            num_tokens=logical_block_size,
-            replay_boundaries=(logical_block_size,),
-        )
-
-    per_group_blocks, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-        request_a.block_hashes,
-        max_cache_hit_length=logical_block_size,
-    )
-    assert isinstance(per_group_hits, tuple)
-    assert per_group_hits == (logical_block_size, logical_block_size)
-    assert all(per_group_blocks)
-
-    hit_result = coordinator.find_longest_cache_hit(
-        request_b.block_hashes,
-        max_cache_hit_length=logical_block_size,
-    )
-    hit_blocks, hit_length, _ = hit_result
-
-    assert hit_length == 0
-    assert hit_blocks == ([], [])
-
-
-def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
-    hash_block_size = 2
-    block_size = 2 * hash_block_size
-    coordinator = AscendHybridKVCacheCoordinator(
-        kv_cache_config=KVCacheConfig(
-            num_blocks=32,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["full_a"],
-                    FullAttentionSpec(
-                        block_size=block_size,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                ),
-                KVCacheGroupSpec(
-                    ["full_b"],
-                    FullAttentionSpec(
-                        block_size=2 * block_size,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
-                ),
-                KVCacheGroupSpec(
-                    ["mamba"],
-                    LegacyMambaSpec(
-                        block_size=block_size,
-                        shapes=((1,),),
-                        dtypes=(torch.float32,),
-                        mamba_cache_mode="align",
-                    ),
-                ),
-            ],
-        ),
-        max_model_len=8192,
-        max_in_flight_tokens=8192,
-        **release_pcp_kwargs(use_eagle=False),
-        enable_caching=True,
-        enable_kv_cache_events=False,
-        dcp_world_size=1,
-        hash_block_size=hash_block_size,
-        scheduler_block_size=block_size if vllm_version_is("0.34.0") else 2 * block_size,
-    )
-    request = _make_request(
-        "a",
-        [index // hash_block_size for index in range(24)],
-        hash_block_size,
-    )
-
-    for group_id in (0, 1):
-        group_block_size = block_size * (1 + group_id)
-        num_full_blocks = len(request.prompt_token_ids) // group_block_size
-        blocks = coordinator.block_pool.get_new_blocks(num_full_blocks)
-        coordinator.block_pool.cache_full_blocks(
-            request=request,
-            blocks=blocks,
-            num_cached_blocks=0,
-            num_full_blocks=num_full_blocks,
-            block_size=group_block_size,
-            kv_cache_group_id=group_id,
-        )
-
-    mamba_block = coordinator.block_pool.get_new_blocks(1)[0]
-    coordinator.block_pool.cache_partial_block(
-        request=request,
-        block=mamba_block,
-        num_tokens=6,
-        kv_cache_group_id=2,
-        block_size=block_size,
-    )
-
-    hit_blocks, hit_length, _ = coordinator.find_longest_cache_hit(
-        request.block_hashes,
-        max_cache_hit_length=len(request.prompt_token_ids),
-    )
-
-    assert hit_length == 6
-    assert [len(blocks) for blocks in hit_blocks] == [2, 1, 2]

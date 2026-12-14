@@ -325,6 +325,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
             key_gate=torch.zeros(1, 1, 2, 256, dtype=torch.bfloat16),
             decay_cache=None,
             normalized_key_cache=None,
+            chunked_workspace=None,
         )
         if recover
         else None

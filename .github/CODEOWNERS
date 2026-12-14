@@ -41,7 +41,7 @@
 /.github/workflows/_schedule_ai_review_image_build.yaml @wangxiyuan
 /.github/workflows/dockerfiles/Dockerfile.ai-review @wangxiyuan
 /.github/workflows/scripts/ai_review.py @wangxiyuan
-/.github/workflows/scripts/test_ai_review.py @wangxiyuan
+/.github/workflows/scripts/tests/test_ai_review.py @wangxiyuan
 /.github/agent-review/L1/ @wangxiyuan
 /.github/agent-review/L2/ci/ @zhangxinyuehfad
 /.github/agent-review/L2/doc-quality/ @liqian79
@@ -201,7 +201,6 @@
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
-/vllm_ascend/patch/worker/patch_kimi_k25.py @Dawn952 @hust17yixuan
 /vllm_ascend/patch/worker/patch_minimax_m2.py @CXY-Katrina
 /vllm_ascend/patch/worker/patch_step3p5.py @earthmanylf
 
@@ -215,8 +214,12 @@
 /vllm_ascend/worker/spec_decode_utils.py @wxsIcey @slippersss @lilinsiman @zhenwenqi2024 @jiajinzhu2
 /vllm_ascend/worker/utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 
+# Worker sentinel
+/vllm_ascend/worker/sentinel/ @fangyuchu @zWaNg3
+
 # Worker V2
 /vllm_ascend/worker/v2/model_states @zzzzwwjj
+/vllm_ascend/worker/v2/model_states/diffusion_gemma.py @zzzzwwjj @do420
 /vllm_ascend/worker/v2/aclgraph_utils.py @yiz-liu @drslark
 /vllm_ascend/worker/v2/attn_utils.py @Angazenn @zzzzwwjj @zhenwenqi2024 @drslark
 /vllm_ascend/worker/v2/block_table.py @Tflowers-0129 @zzzzwwjj
@@ -266,8 +269,10 @@
 /vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
 /vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
-# /vllm_ascend/models/d3.py
+/vllm_ascend/models/clef_flash.py @do420
+/vllm_ascend/models/d3.py @do420
 # /vllm_ascend/models/gemma4_mm.py
+/vllm_ascend/models/lfm2_vl.py @do420
 /vllm_ascend/models/llama_eagle3.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/llama_eagle3_vwn.py @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 # /vllm_ascend/models/qwen3_5_vl.py
@@ -316,6 +321,7 @@
 
 # observability
 /vllm_ascend/observability @wenjinhust @djh95
+/vllm_ascend/observability/ms_metrics @wenjinhust @djh95 @ChaseChe77
 
 # profiler
 # /vllm_ascend/profiler

@@ -202,6 +202,8 @@ variants:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:v0.23.0-950DT
 meta:
+  default_variant:
+    ascend_910b: ascend_w4a8_mtp
   hardware:
     ascend_950dt: verified
     ascend_910b: verified
