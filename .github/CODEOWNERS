@@ -214,6 +214,9 @@
 /vllm_ascend/worker/spec_decode_utils.py @wxsIcey @slippersss @lilinsiman @zhenwenqi2024 @jiajinzhu2
 /vllm_ascend/worker/utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 
+# Worker sentinel
+/vllm_ascend/worker/sentinel/ @fangyuchu @zWaNg3
+
 # Worker V2
 /vllm_ascend/worker/v2/model_states @zzzzwwjj
 /vllm_ascend/worker/v2/aclgraph_utils.py @yiz-liu @drslark
