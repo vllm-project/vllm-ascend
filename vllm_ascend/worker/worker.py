@@ -1079,10 +1079,11 @@ class NPUWorker(GPUWorker):
         return output
 
     def load_model(self) -> None:
+        model_load_context: AbstractContextManager[Any] = nullcontext()
         if is_inkling2_mini(self.vllm_config):
-            from vllm_ascend.patch.worker.inkling2_mini import install
+            from vllm_ascend.patch.worker.inkling2_mini import model_load_scope
 
-            install(with_dspark=self.vllm_config.speculative_config is not None)
+            model_load_context = model_load_scope(with_dspark=self.vllm_config.speculative_config is not None)
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
@@ -1101,7 +1102,7 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
-        with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
+        with context, empty_cache_context, set_current_vllm_config(self.vllm_config), model_load_context:
             self.model_runner.load_model()
 
         if shared_expert_tp_enable():

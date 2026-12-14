@@ -7,6 +7,7 @@ import torch_npu  # noqa: F401
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import get_device_config
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.patch.worker.inkling2_mini.eager import short_conv
 from vllm_ascend.patch.worker.inkling2_mini.sconv import _short_conv_prefill_kernel
@@ -118,3 +119,87 @@ def test_inkling2_prefill_short_conv_replay(rows, dynamic):
     storage.copy_(initial_storage)
     graph.replay()
     check()
+
+
+@pytest.mark.parametrize("rows", [16, 17])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_inkling2_short_conv_dispatch(rows, dynamic):
+    if get_device_config()._device_type != AscendDeviceType.A5:
+        pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
+
+    make_short_conv = DeviceOperator.get_inkling2_short_conv()
+    assert make_short_conv is not None
+    device = torch.device("npu", torch.npu.current_device())
+    generator = torch.Generator().manual_seed(42)
+    heads, width, taps, offset, page_size = 5, 128, 4, 8, 16
+    channels = heads * width
+
+    def values(shape):
+        return (torch.randint(-8, 9, shape, generator=generator).float() / 16).to(device, torch.bfloat16)
+
+    reference_calls = []
+
+    def eager_reference(*args, **kwargs):
+        reference_calls.append(1)
+        return short_conv(*args, **kwargs)
+
+    candidate = make_short_conv(eager_reference)
+    req = torch.arange(rows, dtype=torch.int32) // 2
+    pages = torch.arange(2 * ((rows + 1) // 2), dtype=torch.int32).reshape(-1, 2)
+    initial_cache = values((pages.numel(), heads, page_size, offset + width + 8))
+    positions = (torch.arange(rows, dtype=torch.int64) % 2 + page_size).to(device)
+    table = pages.to(device)
+    requests = req.to(device)
+    starts = requests * 2
+    slots = table[requests.long(), positions // page_size].long() * page_size + positions % page_size
+    x, addend, residual = (values((rows, channels)) for _ in range(3))
+    weights = values((taps, channels) if dynamic else (channels, taps))
+    deltas = values((rows, heads * taps)) if dynamic else None
+    cache = initial_cache.clone()
+    out = torch.empty_like(x)
+
+    def run(op, cache, out=None):
+        return op(
+            x,
+            weights,
+            cache,
+            positions,
+            table,
+            requests,
+            slots,
+            starts,
+            offset,
+            width,
+            addend=addend,
+            residual=residual,
+            out=out,
+            dynamic=deltas,
+        )
+
+    def check():
+        expected_cache = initial_cache.clone()
+        expected = run(short_conv, expected_cache)
+        torch.testing.assert_close(out, expected, rtol=0.008, atol=0.002)
+        assert torch.equal(cache, expected_cache)
+
+    run(candidate, cache, out)
+    check()
+    assert len(reference_calls) == int(rows == 17)
+    if rows == 17:
+        return
+
+    cache.copy_(initial_cache)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        run(candidate, cache, out)
+
+    table.copy_(pages.flip(1))
+    for _ in range(2):
+        x.copy_(values(x.shape))
+        positions.sub_(1)
+        slots.copy_(table[requests.long(), positions // page_size].long() * page_size + positions % page_size)
+        slots[-1] = -1
+        cache.copy_(initial_cache)
+        graph.replay()
+        check()
+    assert not reference_calls

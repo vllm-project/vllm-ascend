@@ -13,9 +13,11 @@ from torch import nn
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
-from .paged import decode as paged_decode
+from vllm_ascend.device.device_op import DeviceOperator
+
 from .paged import write_kv
 
+_paged_decode = DeviceOperator.get_inkling2_paged_decode()
 _host_metadata = ContextVar("mistral_host_metadata", default=None)
 
 
@@ -245,12 +247,13 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, ta
     window = self.sliding_window if self.is_local else 0
     context = max(md.upper_bound, default=0)
     if (
-        q.shape[0] <= 16
+        _paged_decode is not None
+        and q.shape[0] <= 16
         and self.head_dim == 128
         and 0 < (min(context, window) if window else context) <= 8192
         and all(end - start <= 8 for start, end in zip(md.starts, md.starts[1:]))
     ):
-        paged_decode(
+        _paged_decode(
             q,
             rel,
             gate,

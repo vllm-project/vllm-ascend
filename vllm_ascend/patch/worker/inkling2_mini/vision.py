@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Torch Ascend adapters for the upstream vision encoder's CUDA operations."""
 
+from contextlib import contextmanager
+from unittest.mock import patch
+
 import torch
 import torch.nn.functional as F
 
@@ -84,16 +87,24 @@ def vision_attention(self, hidden, metadata):
 def install():
     from vllm.models.inkling2.nvidia import vision
 
-    from vllm_ascend.ops.mm_encoder_attention import AscendMMEncoderAttention
-
-    original_init = vision.Inkling2VisionAttention.__init__
-
-    def init(self, width, num_heads):
-        original_init(self, width, num_heads)
-        self.mm_attention = AscendMMEncoderAttention(num_heads, self.head_dim)
-
-    vision.Inkling2VisionAttention.__init__ = init
     vision.gather_patches = gather_patches
     vision.embed_tokens = embed_tokens
     vision.scaled_residual_norm_ = residual_norm
-    vision.Inkling2VisionAttention.forward = vision_attention
+
+
+@contextmanager
+def attention_load_scope():
+    """Substitute vision attention while the upstream encoder is constructed."""
+    from vllm.models.inkling2.nvidia import vision
+
+    from vllm_ascend.ops.mm_encoder_attention import AscendMMEncoderAttention
+
+    class AscendInkling2VisionAttention(vision.Inkling2VisionAttention):
+        def __init__(self, width, num_heads):
+            super().__init__(width, num_heads)
+            self.mm_attention = AscendMMEncoderAttention(num_heads, self.head_dim)
+
+        forward = vision_attention
+
+    with patch.object(vision, "Inkling2VisionAttention", AscendInkling2VisionAttention):
+        yield

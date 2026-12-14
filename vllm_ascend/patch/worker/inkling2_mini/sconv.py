@@ -162,14 +162,7 @@ def _short_conv_prefill_kernel(
     tl.store(output_ptr + row * C + col, value, valid_col)
 
 
-def install():
-    from vllm.models.inkling2.nvidia import sconv
-    from vllm.models.inkling2.nvidia.ops import conv_mix
-
-    from . import eager
-
-    reference = eager.short_conv
-
+def make_short_conv(reference):
     def short_conv(
         x,
         weight,
@@ -260,6 +253,4 @@ def install():
             )
         return out
 
-    eager.short_conv = short_conv
-    sconv.short_conv = short_conv
-    conv_mix.short_conv = short_conv
+    return short_conv

@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,14 @@ else:
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+
+    @staticmethod
+    def get_inkling2_paged_decode() -> Callable[..., None] | None:
+        return None
+
+    @staticmethod
+    def get_inkling2_short_conv() -> Callable[..., Callable[..., torch.Tensor]] | None:
+        return None
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -1157,6 +1166,22 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
+
+    @staticmethod
+    def get_inkling2_paged_decode() -> Callable[..., None] | None:
+        if not HAS_TRITON:
+            return None
+        from vllm_ascend.patch.worker.inkling2_mini.paged import decode
+
+        return decode
+
+    @staticmethod
+    def get_inkling2_short_conv() -> Callable[..., Callable[..., torch.Tensor]] | None:
+        if not HAS_TRITON:
+            return None
+        from vllm_ascend.patch.worker.inkling2_mini.sconv import make_short_conv
+
+        return make_short_conv
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

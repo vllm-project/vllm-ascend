@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ascend eager implementations of the upstream DSpark draft operators."""
 
+from unittest.mock import patch
+
 import torch
 import torch.nn.functional as F
 from vllm.models.inkling2.speculator import Inkling2DSparkSpeculator
@@ -157,7 +159,6 @@ def draft_attention(self, positions, x, rotary_cache):
 def install():
     from vllm.models.inkling2.nvidia import dspark
 
-    dspark.FlashAttentionBackend = DraftCacheBackend
     dspark._RMSNorm.forward = draft_norm
     dspark.linear = linear
     dspark.rope_ = rope
@@ -175,3 +176,10 @@ def install():
     dspark.Inkling2MarkovHead.fold = markov_fold
     dspark.Inkling2MarkovHead.context = markov_context
     dspark.Inkling2MarkovHead.step = markov_step
+
+
+def cache_backend_load_scope():
+    """Select Ascend draft metadata while the upstream draft is constructed."""
+    from vllm.models.inkling2.nvidia import dspark
+
+    return patch.object(dspark, "FlashAttentionBackend", DraftCacheBackend)

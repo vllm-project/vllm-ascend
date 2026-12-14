@@ -1508,3 +1508,20 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** Directory: worker/inkling2_mini/ **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#    Target:
+#       vllm.models.inkling2.nvidia target, vision, and DSpark operations.
+#    Why:
+#       The upstream execution path uses CUDA kernels or backends that are
+#       unavailable on Ascend, while its model and packed cache layout are reusable.
+#    How:
+#       Install the operation overrides only in Inkling 2 Mini workers. Scope the
+#       vision attention class and draft backend substitutions to model loading.
+#       The A5 device adapter selects Triton decode and convolution paths.
+#    Related PR:
+#       https://github.com/vllm-project/vllm-ascend/pull/25379
+#    Future Plan:
+#       Remove the overrides as upstream exposes equivalent replaceable
+#       attention, convolution, MoE, vision, and draft operations.
