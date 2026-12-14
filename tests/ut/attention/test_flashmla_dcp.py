@@ -908,7 +908,7 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
 
     def provider(q, *args, **kwargs):
         tokens, heads = q.shape[:2]
-        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens), None, None
+        return torch.ones(tokens, heads, 512, dtype=q.dtype), torch.zeros(heads, tokens)
 
     adapter = a3.A3MLAAdapter(
         a3.A3MLAConfig(8, 0.125, dtype=torch.bfloat16),

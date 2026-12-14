@@ -14,16 +14,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionS
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
-
-    _SYNTHETIC_PAGE_SPECS: tuple[type[KVCacheSpec], ...] = (HiSparseHotSpec, HiSparseResidentSpec)
-else:
-    from vllm.v1.kv_cache_interface import HiSparsePageSpec
-
-    _SYNTHETIC_PAGE_SPECS = (HiSparsePageSpec,)
+from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -147,7 +138,7 @@ def align_hisparse_indexer_specs(
                 alignment = math.lcm(alignment, spec.head_size, torch.float32.itemsize)
             else:
                 alignment = math.lcm(alignment, spec.page_size_bytes)
-        elif packed_row_bytes is not None and isinstance(spec, _SYNTHETIC_PAGE_SPECS):
+        elif packed_row_bytes is not None and isinstance(spec, HISPARSE_PAGE_TYPES):
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
             alignment = math.lcm(alignment, packed_row_bytes)
@@ -171,26 +162,17 @@ def resolve_ascend_hisparse_specs(
     configs: dict[str, Any] | None = None,
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
-    from vllm.v1.hisparse.binding import resolve_hisparse_specs
-
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
-    packed_row_bytes = (
-        C8_ROW_BYTES if any(is_hisparse_c8_source_spec(spec) for spec in kv_cache_spec.values()) else None
+    layout = get_hisparse_layout(kv_cache_spec.values())
+    c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
+    resolved_specs, resolved_configs = layout.resolve_specs(
+        vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
     )
-    resolved_configs = configs or {}
-    if vllm_version_is("0.34.0"):
-        resolved_specs = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
-        return align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes), resolved_configs
-    resolved_configs = resolve_hisparse_specs(
-        vllm_config,
-        {name: replace(resolved_configs[name], spec=spec) for name, spec in kv_cache_spec.items()},
-        attn_layers,
-    )
-    resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
-    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=packed_row_bytes)
-    resolved_configs = {name: replace(config, spec=aligned_specs[name]) for name, config in resolved_configs.items()}
-    return aligned_specs, resolved_configs
+    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
+    final_specs = layout.finalize_specs(vllm_config, aligned_specs)
+    resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
+    return final_specs, resolved_configs
 
 
 def get_hisparse_indexer_specs(

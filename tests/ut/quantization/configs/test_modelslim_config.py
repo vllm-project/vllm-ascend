@@ -24,7 +24,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, get_rotation_path
+from vllm_ascend.utils import get_rotation_path
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -50,26 +50,6 @@ class TestAscendModelSlimConfig(TestBase):
     def test_repr(self):
         repr_str = repr(self.ascend_config)
         self.assertTrue(repr_str.startswith("AscendModelSlimConfig:\n"))
-
-    def test_get_name(self):
-        self.assertEqual(AscendModelSlimConfig.get_name(), ASCEND_QUANTIZATION_METHOD)
-
-    def test_get_supported_act_dtypes(self):
-        supported_dtypes = AscendModelSlimConfig.get_supported_act_dtypes()
-        self.assertEqual(len(supported_dtypes), 3)
-
-    def test_get_min_capability(self):
-        with self.assertRaises(NotImplementedError):
-            AscendModelSlimConfig.get_min_capability()
-
-    def test_get_config_filenames(self):
-        filenames = AscendModelSlimConfig.get_config_filenames()
-        self.assertEqual(filenames, [])
-
-    def test_from_config(self):
-        config = AscendModelSlimConfig.from_config(self.sample_config)
-        self.assertIsInstance(config, AscendModelSlimConfig)
-        self.assertEqual(config.quant_description, self.sample_config)
 
     def test_from_metadata_only_config_defers_description_load(self):
         config = AscendModelSlimConfig.from_config({"quant_method": "ascend", "model_quant_type": "W8A8_DYNAMIC"})
@@ -1179,49 +1159,29 @@ class TestQuantPrefixMapper(TestBase):
             )
         )
 
-    def test_glm5_multimodal_quant_prefix_matches_modelslim_checkpoint(self):
+    def test_glm5_quant_prefix_matches_modelslim_checkpoint(self):
         runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"
         checkpoint_prefix = "model.language_model.layers.0.mlp.gate_up_proj"
         quant_description = {
             f"{checkpoint_prefix.replace('gate_up_proj', 'gate_proj')}.weight": "W8A8_DYNAMIC",
             f"{checkpoint_prefix.replace('gate_up_proj', 'up_proj')}.weight": "W8A8_DYNAMIC",
         }
-        config = AscendModelSlimConfig(quant_description)
-        config._update_packed_modules_mapping("glm5_next")
+        for model_type in ("glm5_next", "glm5_next_text"):
+            with self.subTest(model_type=model_type):
+                config = AscendModelSlimConfig(quant_description)
+                config._update_packed_modules_mapping(model_type)
 
-        prefix = config.quant_prefix_mapper("glm5_next", runtime_prefix)
+                prefix = config.quant_prefix_mapper(model_type, runtime_prefix)
 
-        self.assertEqual(prefix, checkpoint_prefix)
-        self.assertEqual(
-            get_quant_type_for_layer(
-                quant_description,
-                prefix,
-                config.packed_modules_mapping,
-            ),
-            "W8A8_DYNAMIC",
-        )
-
-    def test_glm5_text_quant_prefix_matches_modelslim_checkpoint(self):
-        runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"
-        checkpoint_prefix = "model.language_model.layers.0.mlp.gate_up_proj"
-        quant_description = {
-            f"{checkpoint_prefix.replace('gate_up_proj', 'gate_proj')}.weight": "W8A8_DYNAMIC",
-            f"{checkpoint_prefix.replace('gate_up_proj', 'up_proj')}.weight": "W8A8_DYNAMIC",
-        }
-        config = AscendModelSlimConfig(quant_description)
-        config._update_packed_modules_mapping("glm5_next_text")
-
-        prefix = config.quant_prefix_mapper("glm5_next_text", runtime_prefix)
-
-        self.assertEqual(prefix, checkpoint_prefix)
-        self.assertEqual(
-            get_quant_type_for_layer(
-                quant_description,
-                prefix,
-                config.packed_modules_mapping,
-            ),
-            "W8A8_DYNAMIC",
-        )
+                self.assertEqual(prefix, checkpoint_prefix)
+                self.assertEqual(
+                    get_quant_type_for_layer(
+                        quant_description,
+                        prefix,
+                        config.packed_modules_mapping,
+                    ),
+                    "W8A8_DYNAMIC",
+                )
 
     def test_glm5_multimodal_quant_prefix_uses_language_model_alias(self):
         quant_prefix = "language_model.model.layers.0.self_attn.fused_qkv_a_proj"

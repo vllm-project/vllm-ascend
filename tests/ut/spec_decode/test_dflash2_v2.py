@@ -83,8 +83,21 @@ def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expec
     assert dflash_module.detect_draft_attn_architecture([groups]) == ("MLA", *expected)
 
 
+@pytest.mark.parametrize(
+    "target_model_type,device,fa3_installed,expected_backend",
+    [
+        ("glm_moe_dsa", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
+        ("glm5_next_text", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
+        ("qwen4_exp", "A5", False, "fa_v1.AscendFlashAttentionBackend"),
+        # Exercise FA3 routing by architecture when the text config has no model type.
+        (None, "A3", True, "flash_attention_v3.AscendFlashAttentionBackend"),
+        ("qwen4_exp", "A3", False, "attention_v1.AscendAttentionBackend"),
+    ],
+)
 @pytest.mark.parametrize("causal", [False, True])
-def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, causal):
+def test_v2_loader_selects_flash_attn_and_restores_target_context(
+    monkeypatch, causal, target_model_type, device, fa3_installed, expected_backend
+):
     from vllm.compilation import backends
     from vllm.config import AttentionConfig, CacheConfig, set_current_vllm_config
     from vllm.v1.attention import selector as selector_module
@@ -92,9 +105,14 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
 
     from vllm_ascend import platform
-    from vllm_ascend.device.hardware_profile import AttentionBackendFamily
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
 
-    target_config = SimpleNamespace(runner_type="generate", hf_text_config=SimpleNamespace(model_type="glm_moe_dsa"))
+    target_config = SimpleNamespace(
+        runner_type="generate",
+        hf_text_config=SimpleNamespace(model_type=target_model_type),
+        hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"] if device == "A3" else []),
+    )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
@@ -115,7 +133,8 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
         "attention_config": AttentionConfig(),
         "cache_config": CacheConfig(cache_dtype="fp8"),
         "load_config": object(),
-        "parallel_config": SimpleNamespace(pipeline_parallel_size=1),
+        "parallel_config": SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        "quant_config": None,
     }
     config_cls = make_dataclass("LoaderConfig", [(name, object) for name in fields])
     config = config_cls(**fields)
@@ -130,11 +149,9 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
     )
     monkeypatch.setattr(loader, "maybe_share_target_embed", lambda *_: None)
     monkeypatch.setattr(loader, "get_target_lm_head", lambda *_: None)
-    monkeypatch.setattr(
-        platform,
-        "get_current_hardware_profile",
-        lambda: SimpleNamespace(supports=lambda _: True, attention_backend_family=AttentionBackendFamily.STANDARD),
-    )
+    profile = get_hardware_profile(AscendDeviceType[device])
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None))
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr("vllm.platforms.current_platform", platform.NPUPlatform)
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
@@ -154,7 +171,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(monkeypatch, c
             use_mla=False, use_sparse=False, kv_cache_dtype="auto", use_non_causal=not causal
         )
         with set_current_vllm_config(vllm_config):
-            assert select(None, selector) == "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
+            assert select(None, selector) == f"vllm_ascend.attention.{expected_backend}"
         return draft_model
 
     monkeypatch.setattr(loader, "get_model", get_model)

@@ -6,15 +6,15 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2) uses a Mixture-of-Experts (MoE) architecture and targets complex systems engineering and long-horizon agentic tasks. [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) shares its base model with GLM-5.2 but has different post-training. This page covers both models; commands and validation results are version-specific unless explicitly stated otherwise.
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, PP2 Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-GLM-5.2 and GLM-5.3 are officially supported in vLLM-Ascend v0.30.0.
-This guide follows the `releases/v0.30.0` deployment configurations;
-use a build containing the maintenance updates required by the selected scenario.
+GLM-5.2 and GLM-5.3 are officially supported in vLLM Ascend v0.30.0.
+This guide follows the `releases/v0.30.0` deployment configurations.
+Use a build containing the maintenance updates required by the selected scenario.
 
 ## 2 Supported Features
 
@@ -45,7 +45,7 @@ Download the checkpoint from ModelScope for the hardware shown below. A3 and 950
     completed in the next release.
 
 - `GLM-5.2-w8a8c8`: The weights have been verified and are recommended for use on A3. For GLM-5.3, use its own checkpoint and the version-specific commands below; do not apply the GLM-5.2 accuracy or performance results to GLM-5.3.
-- You can use [msmodelslim](https://gitcode.com/Ascend/msmodelslim) to quantize the model directly.
+- You can use [msModelSlim](https://gitcode.com/Ascend/msmodelslim) to quantize the model directly.
 - `GLM-5.2-w4a4c8-mxfp4` (950PR&950DT products, W4A4 MXFP4 mixed-precision quantization): For how the ultra-low-bit quantization preserves accuracy, see the [W4A4C8 FAQ](#q-how-do-the-w4a4c8-ultra-low-bit-quantized-weights-preserve-accuracy).
 
 The checkpoints linked above are already quantized and can be served directly. For self-quantization, follow the installation and command examples in the [msModelSlim quantization guide](https://www.hiascend.com/document/detail/en/mindstudio/2610/TITools/msModelSlim/docs/en/user_guide/feature_guide/quick_quantization_v1/usage.md) and select the configuration for the exact model and target hardware from the [model recipes](https://gitcode.com/Ascend/msmodelslim/tree/master/lab_practice). Do not reuse a different model's YAML file.
@@ -166,7 +166,7 @@ are not interchangeable.
 | `--max-model-len` | Maximum total sequence length in tokens, including input and generated output. Requests must fit this limit and the available KV cache capacity. |
 | `--max-num-seqs`, `--max-num-batched-tokens` | Scheduler limits for sequences and tokens processed in an iteration, respectively. These are per engine, not aggregate proxy limits; tune them together with context length and memory capacity. |
 | `--gpu-memory-utilization` | Fraction of device memory budgeted to the model executor. Despite the flag name, it also applies to the NPU backend. Leave room for communication buffers and other device allocations. |
-| `--quantization ascend` | Selects the Ascend quantization loader for ModelSlim checkpoints. Use weights matching the selected hardware and quantization format. |
+| `--quantization ascend` | Selects the Ascend quantization loader for msModelSlim checkpoints. Use weights matching the selected hardware and quantization format. |
 | `--kv-cache-dtype`, `--attention_config.indexer_kv_dtype` | Select the attention and indexer KV cache formats. Follow the selected checkpoint and hardware example; the supported formats differ across platforms. |
 | `--tool-call-parser glm47`, `--enable-auto-tool-choice` | Parse tool calls and allow automatic tool selection. Configure them on both API-serving roles in a PD deployment. |
 | `--reasoning-parser` | Separates reasoning from the final answer. Use the parser in the selected example (`glm47` or `glm45`); do not infer it from the tool-call parser name. |
@@ -869,8 +869,8 @@ Topology, role-specific limits and connector settings are explained in each
 hardware tab; apply only the settings for the selected platform.
 
 The proxy commands below use the source tree bundled in the official
-vLLM-Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
-host, run them inside a vLLM-Ascend container. For a source installation,
+vLLM Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
+host, run them inside a vLLM Ascend container. For a source installation,
 replace that prefix with the actual checkout directory.
 
 Select the hardware tab below for the prefill and decode topology. Prefill and decode run on separate node groups and exchange KV cache through Mooncake.
@@ -1367,16 +1367,16 @@ layerwise setting and topology.
       `--prefill-context-parallel-size 8` define
       each Prefill instance, with `VLLM_PP_LAYER_PARTITION="42,36"` across
       two nodes. Two instances use four Prefill nodes in total.
-      `PP_MASTER_IP` is P0 for the first instance and P2 for the second;
-      only PP rank 0 in each instance exposes its Prefill API.
+      `PP_MASTER_IP` is P0 for the first instance and P2 for the second.
+      Only PP rank 0 in each instance exposes its Prefill API.
     - The Decode launcher uses `--dp-size 16`, `--tp-size 1`, and
       `--dp-size-local 8`: eight local ranks on each of two nodes.
-      `--dp-address` and `--dp-rpc-port` must match across Decode nodes;
+      `--dp-address` and `--dp-rpc-port` must match across Decode nodes.
       `--dp-rank-start` assigns their disjoint global rank ranges.
     - `--vllm-start-port 8000` assigns Decode API ports `8000-8007` on
       each node. Register all 16 endpoints with the proxy.
     - Both roles use `--max-model-len 135000`. Prefill sets
-      `--max-num-seqs 500` and `--max-num-batched-tokens 16384`;
+      `--max-num-seqs 500` and `--max-num-batched-tokens 16384`.
       Decode sets `60` and `360`, respectively, per engine.
     - Both roles use FP8 attention and indexer KV caches. Prefill uses
       `deepseek_mtp` with one speculative token and `--enforce-eager`.
@@ -2068,7 +2068,7 @@ layerwise setting and topology.
 
     If the installed Mooncake worker rejects a missing local DP rank, see
     [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility)
-    and check the active vLLM-Ascend installation on every Prefill node
+    and check the active vLLM Ascend installation on every Prefill node
     before starting the group.
 
     ```shell
@@ -2295,8 +2295,8 @@ layerwise setting and topology.
     ###### Start the Proxy
 
     Wait for P0:8077 and all sixteen Decode APIs on ports 10010-10013 to
-    answer `GET /v1/models`. Confirm in the logs that P1-P3 have joined;
-    headless nodes do not expose HTTP APIs. When HTTP proxy variables are
+    answer `GET /v1/models`. Confirm in the logs that P1-P3 have joined.
+    Headless nodes do not expose HTTP APIs. When HTTP proxy variables are
     set, use `curl --noproxy '*'` for business-IP checks to avoid proxy
     interception and HTTP 403 responses. For example, check P0 as follows,
     then check each Decode endpoint in the same way:
@@ -2365,7 +2365,7 @@ layerwise setting and topology.
     If the installed worker still contains the unconditional `None` check
     shown below, apply the following change to
     `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py`
-    in the vLLM-Ascend installation used by **every Prefill node** before
+    in the vLLM Ascend installation used by **every Prefill node** before
     launching the scripts. It infers local rank 0 only when
     `data_parallel_size_local == 1`; multiple-local-rank configurations
     still require an explicit local rank.
@@ -3653,7 +3653,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     The check must print:
 
-    ```text
+    ```output
     200000
     ```
 
@@ -5040,7 +5040,7 @@ request; reserve output tokens within the 1,048,576-token context limit.
 
 ### 9.3 TurboQuant KV Cache for GLM-5.2 and GLM-5.3
 
-Use a build of the selected vLLM-Ascend version containing packed
+Use a build of the selected vLLM Ascend version containing packed
 SFA TurboQuant support for Model Runner V2. Keep
 `VLLM_USE_V2_MODEL_RUNNER=1` when enabling this cache format.
 Use `--dtype bfloat16` on A2/A3 and disable xLite graph mode.
@@ -5056,7 +5056,7 @@ This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How to enable function calling for GLM-5.2 and GLM-5.3?
 
@@ -5072,7 +5072,7 @@ parsing, and automatic tool selection, respectively:
 
 ### Q: How do the W4A4C8 ultra-low-bit quantized weights preserve accuracy?
 
-A: For 950PR&950DT products, the W4A4C8 weights of GLM-5.2 are quantized with [msmodelslim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/glm_5_2/glm_5_2_w4a4c8_mxfp4.yaml). The quantization pipeline first applies QuaRot rotation and FlexSmoothQuant smoothing to suppress activation outliers, and then quantizes the model with a mixed-precision strategy: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
+A: For 950PR&950DT products, the W4A4C8 weights of GLM-5.2 are quantized with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/glm_5_2/glm_5_2_w4a4c8_mxfp4.yaml). The quantization pipeline first applies QuaRot rotation and FlexSmoothQuant smoothing to suppress activation outliers, and then quantizes the model with a mixed-precision strategy: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
 
 | Module | Quantization configuration |
 | ------ | -------------------------- |
@@ -5093,8 +5093,8 @@ For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 
 No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is disabled for GLM-5.3,
 the model still generates reasoning text. vLLM returns this text in the
-`content` field, while vLLM-Ascend returns it in the `reasoning` field.
+`content` field, while vLLM Ascend returns it in the `reasoning` field.
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

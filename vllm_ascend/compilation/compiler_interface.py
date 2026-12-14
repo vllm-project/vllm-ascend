@@ -143,9 +143,6 @@ def _configure_backend(
                 options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
-                options["super_kernel_optimize_options"] = {
-                    "dcci_after_kernel_end": [".*"],
-                }
         process_kwargs_options(config, {"options": options})
     else:
         # torchair (reduce-overhead): use nested config structure directly.
