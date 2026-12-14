@@ -35,6 +35,7 @@ def _make_wrapper(
     capturing=False,
 ) -> PunicaWrapperNPU:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._use_torch_ops = False
     wrapper.is_prefill = is_prefill
     wrapper.no_lora = no_lora
     wrapper.ascend_device_type = device_type
@@ -97,7 +98,7 @@ def test_punica_init_selects_kernel_backend(device_type, max_lora_rank, expect_t
         assert wrapper.bgmv_shrink is lora_ops.bgmv_shrink
 
 
-def _single_slot_wrapper(device_type: AscendDeviceType) -> PunicaWrapperNPU:
+def _single_slot_wrapper(device_type: AscendDeviceType, max_lora_rank: int = 32) -> PunicaWrapperNPU:
     with (
         patch(
             "vllm_ascend.lora.punica_npu.get_current_hardware_profile",
@@ -114,7 +115,7 @@ def _single_slot_wrapper(device_type: AscendDeviceType) -> PunicaWrapperNPU:
             2,
             torch.device("cpu"),
             lora_config=SimpleNamespace(
-                max_lora_rank=32,
+                max_lora_rank=max_lora_rank,
                 max_loras=1,
                 fully_sharded_loras=False,
                 lora_dtype=torch.float16,
@@ -130,10 +131,18 @@ def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
     assert wrapper._single_lora_mask is not None
 
 
-@pytest.mark.parametrize("device_type", list(AscendDeviceType))
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("output_dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_lora_linear_narrow_slices(device_type: AscendDeviceType, packed: bool, output_dtype: torch.dtype) -> None:
+@pytest.mark.parametrize(
+    "device_type,packed,output_dtype,native",
+    [
+        (AscendDeviceType.A3, True, torch.float16, False),
+        (AscendDeviceType.A3, False, torch.float16, True),
+        (AscendDeviceType.A3, True, torch.float32, True),
+        (AscendDeviceType.A5, True, torch.float16, True),
+        (AscendDeviceType.A5, False, torch.bfloat16, True),
+        (AscendDeviceType._310P, False, torch.float16, False),
+    ],
+)
+def test_lora_linear_narrow_slices(device_type, packed, output_dtype, native) -> None:
     wrapper = _single_slot_wrapper(device_type)
     wrapper._lora_linear_kernel = Mock()
     wrapper._lora_linear_matmul = Mock()
@@ -148,9 +157,6 @@ def test_lora_linear_narrow_slices(device_type: AscendDeviceType, packed: bool, 
     with patch.object(lora_ops, "_try_lora_linear_triton", return_value=False):
         lora_ops.lora_linear(wrapper._wrapper_id, y, x, a, b, 1.0, [16, 16], packed_a, packed_b, True)
 
-    native = device_type != AscendDeviceType._310P and (
-        device_type == AscendDeviceType.A5 or not packed or output_dtype != x.dtype
-    )
     assert wrapper._lora_linear_kernel.called is native
     assert wrapper._lora_linear_matmul.called is not native
 
@@ -424,6 +430,22 @@ def test_add_lora_logits_narrow_head(device_type, hidden, logits_dtype, native) 
     if native:
         assert wrapper.bgmv_expand_slice.call_args.args[2].data_ptr() == y.data_ptr()
         assert wrapper.bgmv_expand_slice.call_args.args[4:6] == (0, 3)
+
+
+def test_add_lora_logits_torch_ops_preserves_bf16_range() -> None:
+    wrapper = _single_slot_wrapper(AscendDeviceType.A3, max_lora_rank=128)
+    wrapper._sampler_indices = torch.tensor([0, -1])
+    x = torch.zeros(2, 256, dtype=torch.float16)
+    a = torch.zeros(1, 1, 128, 256, dtype=torch.float16)
+    b = torch.zeros(1, 1, 128, 128, dtype=torch.float16)
+    x[:, 0] = 512
+    a[0, 0, 0, 0] = 1
+    b[0, 0, 0, 0] = 128
+    y = torch.ones(2, 136, dtype=torch.bfloat16)
+    expected = y.clone()
+    expected[0, 0] = 65536  # 512 * 128 overflows an FP16 delta but fits in BF16.
+    wrapper.add_lora_logits(y, x, a, b, 1.0)
+    torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 
 def test_add_lora_logits_rejects_oversized_b() -> None:

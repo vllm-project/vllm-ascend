@@ -29,13 +29,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
+        self._use_torch_ops = not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
         )
-        # TODO(310P): Remove the device check once BGMV/SGMV expand handle
-        # unaligned addresses and partial 32-byte blocks correctly.
-        self._supports_extended_expand = not use_torch_ops and ascend_device_type != AscendDeviceType._310P
-        if use_torch_ops:
+        if self._use_torch_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -409,8 +406,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         )
 
     def _can_expand_into(self, y: torch.Tensor) -> bool:
+        # TODO(310P): Remove the device check once BGMV/SGMV expand handle
+        # unaligned addresses and partial 32-byte blocks correctly.
         return (
-            self._supports_extended_expand
+            not self._use_torch_ops
+            and self.ascend_device_type != AscendDeviceType._310P
             and y.is_contiguous()
             and y.dtype in (torch.float16, torch.bfloat16, torch.float32)
         )
@@ -651,8 +651,11 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
 
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
-        if y.dtype != lora_b_stacked.dtype and not self._can_expand_into(y):
-            # Keep a separate delta for backends or layouts without mixed-output support.
+        if self._use_torch_ops:
+            # Upstream handles padding and computes in y.dtype. A weight-dtype delta can overflow.
+            self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)
+        elif y.dtype != lora_b_stacked.dtype and not self._can_expand_into(y):
+            # Keep a separate delta for layouts or devices without mixed-output support.
             delta = torch.zeros((y.size(0), width), dtype=lora_b_stacked.dtype, device=y.device)
             self.bgmv_expand(buffer, lora_b_stacked, delta, indices, add_inputs=True)
             y[:, :width].add_(delta.to(y.dtype))
