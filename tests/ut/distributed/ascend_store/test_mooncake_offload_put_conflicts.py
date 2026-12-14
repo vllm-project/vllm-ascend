@@ -23,6 +23,15 @@ def put_worker():
     )
 
 
+def test_offload_skips_groups_without_local_layers():
+    worker = NS(cacheable_group_ids=[0, 1], group_num_layers={0: 2, 1: 0})
+    assert list(block_key_offload._local_cache_groups(worker)) == [0]
+
+    worker.group_num_layers = {0: 2}
+    with pytest.raises(RuntimeError, match="missing group_num_layers"):
+        list(block_key_offload._local_cache_groups(worker))
+
+
 def test_private_put_conflict_leaves_key_unowned(put_worker):
     worker = put_worker
     key = "offload_v1:private"
