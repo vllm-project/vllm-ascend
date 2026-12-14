@@ -309,7 +309,7 @@ Before starting the service:
     # Use the flashinfer pre-compiled AOT kernels (required for INT8 KV cache)
     export FLASHINFER_NPU_JIT_DISABLE=1
     # Register the flashinfer QFA operator vendors; see the note below for the path
-    export ASCEND_CUSTOM_OPP_PATH=<flashinfer_vendor_path>
+    export ASCEND_CUSTOM_OPP_PATH=<FLASHINFER_VENDOR_PATH>
     sysctl -w vm.swappiness=0 || true
     sysctl -w kernel.numa_balancing=0 || true
     sysctl -w kernel.sched_migration_cost_ns=50000 || true  # no-op on EEVDF (Linux 6.6+), which removed this parameter
@@ -365,7 +365,7 @@ Before starting the service:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
     - `HCCL_OP_EXPANSION_MODE="AIV"` accelerates decode-side small-message collectives; unset it for long-input prefill-heavy workloads, where AIV slows down prefill.
     - `--kv-cache-dtype int8` enables the C8 INT8 KV cache on Atlas 800I A3 / Atlas 800I A2. It stores the full-attention layers' KV cache as INT8 instead of BF16, roughly doubling the KV cache capacity and halving decode attention read bandwidth. This option requires the `Qwen3.8-27B-w8a8c8` weight. Using it with a weight that does not declare the `QK_INT8_DYNAMIC_V_INT8` quant type raises a `ValueError` at startup naming the expected values. For short-sequence scenarios, the plain `Qwen3.8-27B-w8a8` weight without this option is recommended. After startup, verify the C8 path is active by checking the log for `A3 QFA INT8 KV cache attention enabled`.
-    - `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` configure the `flashinfer` operator package used by the INT8 KV cache path for its attention kernels. `FLASHINFER_NPU_JIT_DISABLE=1` selects the pre-compiled AOT kernels (the JIT path currently fails to register the main operator's tiling function); `ASCEND_CUSTOM_OPP_PATH` registers the QFA operator vendor directories. Both must be set **before** the service starts — CANN reads `ASCEND_CUSTOM_OPP_PATH` only once, at the first NPU call in the process. The vendor path contains a build hash that changes with every flashinfer wheel release; see the note below for a script that resolves it automatically. If these variables are missing, the service fails with error 561002 or 107000/161001 — see the [FAQ](#flashinfer-env-FAQ).
+    - `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` configure the `flashinfer` operator package used by the INT8 KV cache path for its attention kernels. `FLASHINFER_NPU_JIT_DISABLE=1` selects the pre-compiled AOT kernels (the JIT path currently fails to register the main operator's tiling function); `ASCEND_CUSTOM_OPP_PATH` registers the QFA operator vendor directories. Both must be set **before** the service starts — CANN reads `ASCEND_CUSTOM_OPP_PATH` only once, at the first NPU call in the process. The vendor path contains a build hash that changes with every flashinfer wheel release; see the note below for a script that resolves it automatically. If these variables are missing or stale, the service fails with error 561002 or 107000/161001 — see the [FAQ](#flashinfer-env-faq).
 
     ???+ note "Flashinfer operator vendor path setup"
 
@@ -921,7 +921,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -977,7 +977,7 @@ For common environment, installation, and general parameter issues, refer to the
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
-### Why Do I Need to Set `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` for the INT8 KV Cache? {: #flashinfer-env-FAQ }
+### Why Do I Need to Set `FLASHINFER_NPU_JIT_DISABLE` and `ASCEND_CUSTOM_OPP_PATH` for the INT8 KV Cache? {: #flashinfer-env-faq }
 
 The INT8 KV cache path (QFA, quant_mode=12) uses the `flashinfer` operator package for its attention kernels. This package ships as a pip wheel with pre-compiled AOT (ahead-of-time) operator binaries, but CANN only loads custom operators from directories registered in `ASCEND_CUSTOM_OPP_PATH`, and it reads this variable exactly once — at the first NPU call in the process. Setting the variables after the service has started has no effect.
 
