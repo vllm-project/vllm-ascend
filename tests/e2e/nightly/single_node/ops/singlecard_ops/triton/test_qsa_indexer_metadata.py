@@ -17,6 +17,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 def make_builder(ring, ratio, capacity):
     builder_cls = QSAIndexerBackend.get_builder_cls()
     assert builder_cls is AscendQSAStateMetadataBuilder
+    assert not builder_cls.supports_draft_decode_metadata_update
     builder = builder_cls.__new__(builder_cls)
     builder.reorder_batch_threshold = 1
     builder.is_circular_buffer = bool(ring)
@@ -109,6 +110,8 @@ def test_paired_build_matches_torch(query_lens, lengths, padding, ring, ratio):
         ):
             torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
         assert actual.visible_blocks.numel() == actual.k_work_metadata.numel() == 0
+        if hasattr(actual, "common_slot_mapping"):
+            assert actual.common_slot_mapping is tensors.slot_mapping
         for unused in (builder.visible_blocks_buffer, builder.k_work_metadata_buffer):
             assert (unused.cpu() == -99).all()
         for buffer in (builder.token_to_req_buffer, builder.logical_positions_buffer, builder.slot_mapping_buffer):

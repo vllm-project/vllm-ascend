@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -1599,8 +1599,15 @@ QSAIndexerBackend.uses_descriptor_cache_view = True
 # CUDA PDL intrinsics, so use Torch when the Ascend builder falls back to it.
 qsa_indexer.build_qsa_metadata = qsa_indexer._build_qsa_metadata_torch
 
+_QSA_METADATA_HAS_COMMON_SLOT_MAPPING = any(
+    field.name == "common_slot_mapping" for field in fields(qsa_indexer.QSAIndexerMetadata)
+)
+
 
 class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
+    # The upstream in-place draft updater uses CUDA Triton intrinsics.
+    supports_draft_decode_metadata_update = False
+
     def build(
         self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
     ) -> qsa_indexer.QSAIndexerMetadata:
@@ -1656,6 +1663,10 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
 
         # Ascend uses per-request LightningIndexer lengths and computes
         # compression directly from the coordinates and cache slots.
+        # The release metadata ABI predates the common slot mapping field.
+        upstream_fields: dict[str, Any] = (
+            {"common_slot_mapping": common.slot_mapping} if _QSA_METADATA_HAS_COMMON_SLOT_MAPPING else {}
+        )
         return qsa_indexer.QSAIndexerMetadata(
             block_table=common.block_table_tensor,
             slot_mapping=slot_mapping,
@@ -1675,6 +1686,7 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
             max_seq_len=common.max_seq_len,
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
+            **upstream_fields,
         )
 
 
