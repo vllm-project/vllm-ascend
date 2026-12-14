@@ -128,7 +128,7 @@ def make_speculator(capacity=3):
     spec.target.model.layers = [SimpleNamespace(self_attn=source)]
     spec._init_query_buffers()
     spec.reuse = target_reuse.AscendDFlyTargetReuse(
-        spec.target, spec.model, spec.vllm_config, spec.max_num_tokens, spec.query_capacity, spec.device
+        spec.target, spec.model, spec.max_num_tokens, spec.query_capacity, spec.device
     )
     spec.set_attn(
         spec.model_state,
@@ -149,9 +149,7 @@ def test_auto_fit_uses_finalized_target_table_width():
     source.kv_cache = torch.zeros(1, 1, 128, 576)
     spec.vllm_config.model_config.max_model_len = 131072
     # Loading sees 128K; set_attn receives the finalized 32K target table.
-    spec.reuse = target_reuse.AscendDFlyTargetReuse(
-        spec.target, spec.model, spec.vllm_config, spec.max_num_tokens, 1, spec.device
-    )
+    spec.reuse = target_reuse.AscendDFlyTargetReuse(spec.target, spec.model, spec.max_num_tokens, 1, spec.device)
     spec.vllm_config.model_config.max_model_len = 32768
     final_table = torch.arange(32768 // 128, dtype=torch.int32)[None]
     spec.set_attn(
@@ -161,9 +159,15 @@ def test_auto_fit_uses_finalized_target_table_width():
         None,
         [],
     )
-    spec.reuse.prepare_query(1, torch.arange(6))
-    with spec.reuse.use_target_metadata({source.layer_name: SimpleNamespace(block_table_tensor=final_table)}):
-        spec.reuse.update_indices(torch.tensor([True]), torch.tensor([0]), torch.tensor([10]), 1)
+    spec.reuse.build_metadata(
+        torch.arange(6),
+        {source.layer_name: SimpleNamespace(block_table_tensor=final_table)},
+        torch.tensor([True]),
+        torch.tensor([0]),
+        torch.tensor([10]),
+        num_reqs=1,
+        batch=1,
+    )
     metadata = spec.reuse.metadata["draft.0"]
     assert metadata.block_table.shape == final_table.shape
     torch.testing.assert_close(metadata.block_table, final_table)
