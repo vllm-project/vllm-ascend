@@ -1,7 +1,7 @@
-// 310P only supports whole blocks here. check_lora validates lengths and
-// addresses before launch. Other platforms can use DataCopyPad for tails.
 #pragma once
 namespace vllm_ascend {
+// TODO(310P): Handle unaligned addresses and partial 32-byte blocks. Plain DataCopy
+// can silently drop FP16 tail elements or skip an entire short FP32 shrink row.
 template<class T> __aicore__ inline void LoraCopyIn(AscendC::LocalTensor<T> dst, AscendC::GlobalTensor<T> src, uint32_t count) {
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 200
     AscendC::DataCopy(dst, src, count);

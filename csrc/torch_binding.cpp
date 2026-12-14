@@ -551,7 +551,7 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
 #if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
 
 static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tensor& ids, const at::Tensor* lens,
-                       const at::Tensor& y, bool shrink, int64_t offset, int64_t width)
+                       const at::Tensor& y, bool shrink, int64_t width)
 {
     // The kernels read indices and sequence lengths through int64_t pointers.
     TORCH_CHECK(x.device() == w.device() && x.device() == y.device() && x.device() == ids.device(),
@@ -568,30 +568,14 @@ static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tenso
     TORCH_CHECK((shrink ? x : y).scalar_type() == w.scalar_type() && (shrink ? y : x).scalar_type() == at::kFloat,
                 "LoRA dtype mismatch");
     const int64_t r = shrink ? y.size(1) : x.size(1);
-    bool supported = r == 8 || r == 16 || r == 32 || r == 64;
-#ifndef ASCEND_PLATFORM_310P
     // Only shrink can write a TP-local rank before all-gather.
-    supported = supported || (shrink && (r == 1 || r == 2 || r == 4));
-#endif
-    TORCH_CHECK(supported, "LoRA rank unsupported for ", shrink ? "shrink" : "expand", ": ", r);
+    const bool full_rank = r == 8 || r == 16 || r == 32 || r == 64;
+    const bool local_rank = shrink && (r == 1 || r == 2 || r == 4);
+    TORCH_CHECK(full_rank || local_rank, "LoRA rank unsupported for ", shrink ? "shrink" : "expand", ": ", r);
     TORCH_CHECK(w.size(0) > 0 && (w.dim() == 3 || w.size(1) == 1) && w.size(-2) == (shrink ? r : width) &&
                 w.size(-1) == x.size(1), "LoRA weight dimensions");
-#ifdef ASCEND_PLATFORM_310P
-    if (x.size(0) == 0 || (!shrink && width == 0)) return;
-    TORCH_CHECK(w.scalar_type() == at::kHalf, "LoRA on 310P requires FP16 weights");
-    // Plain DataCopy requires whole 32-byte blocks, including for sliced views.
-    constexpr int64_t block = 32;
-    const auto aligned = [](const at::Tensor& t, int64_t start) {
-        return (reinterpret_cast<uintptr_t>(t.data_ptr()) + start * t.element_size()) % block == 0;
-    };
-    const int64_t count = shrink ? x.size(1) : width;
-    const int64_t stride = shrink ? x.stride(0) : y.stride(0);
-    TORCH_CHECK(count % (block / sizeof(at::Half)) == 0 &&
-                (x.size(0) == 1 || stride % (block / sizeof(at::Half)) == 0) &&
-                aligned(x, 0) && aligned(w, 0) && aligned(y, offset),
-                "LoRA on 310P requires 32-byte aligned transfers");
-#endif
 }
+
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
     if (scalarType == at::ScalarType::Float) {
@@ -615,7 +599,7 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
                 "the first dimension of x, y, indices should be same");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
-    check_lora(x, weight, indices, nullptr, y, true, 0, 0);
+    check_lora(x, weight, indices, nullptr, y, true, 0);
     if (x.size(0) == 0) return;
     uint64_t row_stride = x.stride(0);
     void* x_ptr = x.data_ptr();
@@ -660,7 +644,7 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
                 "the first dimension of x, y, indices should be same");
     TORCH_CHECK(slice_offset >= 0 && slice_offset <= y.size(1) && slice_size >= 0 &&
                 slice_size <= y.size(1) - slice_offset, "LoRA slice out of bounds");
-    check_lora(x, weight, indices, nullptr, y, false, slice_offset, slice_size);
+    check_lora(x, weight, indices, nullptr, y, false, slice_size);
     if (x.size(0) == 0 || slice_size == 0) return;
 
     void* x_ptr = x.data_ptr();
@@ -699,7 +683,7 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
                 "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
     TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
-    check_lora(x, weight, lora_indices, &seq_len, y, true, 0, 0);
+    check_lora(x, weight, lora_indices, &seq_len, y, true, 0);
     if (x.size(0) == 0) return;
     uint64_t row_stride = x.stride(0);
     void* x_ptr = x.data_ptr();
@@ -745,7 +729,7 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
     TORCH_CHECK(slice_offset >= 0 && slice_offset <= y.size(1) && slice_size >= 0 &&
                 slice_size <= y.size(1) - slice_offset, "LoRA slice out of bounds");
-    check_lora(x, weight, lora_indices, &seq_len, y, false, slice_offset, slice_size);
+    check_lora(x, weight, lora_indices, &seq_len, y, false, slice_size);
     if (x.size(0) == 0 || slice_size == 0) return;
 
     void* x_ptr = x.data_ptr();
