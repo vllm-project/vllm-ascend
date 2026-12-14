@@ -16,6 +16,7 @@ This page is the starting point. It shows where each kind of work is documented 
 | Run a nightly or weekly test case | [Nightly and weekly CI tests](./nightly_ci_test.md) |
 | Add or debug a multi-node test | [Multi-node CI tests](./multi_node_test.md) |
 | Collect a performance profile from a pull request | [Profile from a PR comment](./ci_profiling.md) |
+| Organize or retire a Triton operator | [Triton operator organization](./triton_organization.md) |
 | Add a Triton or TileLang operator | [Operator contribution quality bar](./operator_quality_bar.md), then [Triton operators](./triton_operators.md) or [TileLang operators](./contributing_tilelang_operators.md) |
 | Add support for a model | The [model adapter skill](https://github.com/vllm-project/vllm-ascend/tree/main/.agents/skills/vllm-ascend-model-adapter). The model registry is [`vllm_ascend/models/__init__.py`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/models/__init__.py). |
 | Change a vLLM behavior from the plugin | [Patch](../Design_Documents/patch.md) |
