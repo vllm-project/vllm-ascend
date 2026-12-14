@@ -33,30 +33,30 @@ class UrmaDescriptorFrame:
         )
 
 
+def allocate_descriptor_bank(device, capacity: int) -> torch.Tensor:
+    """Allocate one aligned packet per follower, independently of the Host KV pool."""
+    if capacity <= 0:
+        raise ValueError("Captured follower plan must have positive capacity")
+    bins = (capacity + MAX_BATCH - 1) // MAX_BATCH
+    packet_bytes = 20 * capacity + 4 * bins
+    packet_stride = (packet_bytes + 63) // 64 * 64
+    return torch.empty((3, packet_stride), dtype=torch.uint8, device=device)
+
+
 class UrmaPrefetchResources:
-    """Keep a rank's URMA prefetch stream and device descriptor banks alive."""
+    """Own the pool's prefetch stream. WorkspaceManager owns the descriptor banks."""
 
     def __init__(self, device):
         # Use the priority stream pool so prefetch never aliases the plan producer.
         self.stream = torch.npu.Stream(device=device, priority=-1)
         sync._pointer(self.stream)
-        self.device_banks = {}
         self.device = device
+        self._closed = False
 
     def close(self):
-        if self.device_banks:
+        if not self._closed:
             torch.npu.synchronize(self.device)
-            self.device_banks.clear()
-
-    def device_bank(self, stream, capacity):
-        if capacity <= 0:
-            raise ValueError("Captured follower plan must have positive capacity")
-        key = (sync._pointer(stream), capacity)
-        if key not in self.device_banks:
-            packet_bytes = 20 * capacity + 4 * ((capacity + MAX_BATCH - 1) // MAX_BATCH)
-            packet_stride = (packet_bytes + 63) // 64 * 64
-            self.device_banks[key] = torch.empty((3, packet_stride), dtype=torch.uint8, device=self.device)
-        return self.device_banks[key]
+            self._closed = True
 
 
 def capture_device(ws, rows, topk, bindings, stream, build):
