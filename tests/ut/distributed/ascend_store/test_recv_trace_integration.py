@@ -35,10 +35,12 @@ def test_trace_close_failure_does_not_skip_lease_cleanup(error):
     assert not worker._step_load_keys
 
 
-def test_prefetch_submits_layer_load_task():
+@pytest.mark.parametrize("uses_scheduler_lease", [False, True])
+def test_prefetch_submits_layer_load_task(uses_scheduler_lease):
     receiver = MagicMock()
     worker = SimpleNamespace(
         kv_recv_thread=receiver,
+        _uses_scheduler_lease=uses_scheduler_lease,
         layer_load_tasks=[[SimpleNamespace(group_id=0)]],
         prefetch_layer_map={},
         current_layer=0,
@@ -49,6 +51,7 @@ def test_prefetch_submits_layer_load_task():
     LayerwiseKVPoolWorker._submit_ready_layer_loads(worker)
     task = receiver.add_request.call_args.args[0]
     assert task.layer_id == 0
+    assert task.uses_scheduler_lease is uses_scheduler_lease
     assert task.transfer_tasks == worker.layer_load_tasks[0]
     assert task.wait_for_save_layers == ()
     assert task.load_gate is None
