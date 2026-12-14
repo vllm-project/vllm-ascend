@@ -123,9 +123,9 @@ presets:
       serves the API and node 1 joins headless at DP rank 2.
     source:
       label: vLLM Ascend Step-5-Preview tutorial, multi-node co-located deployment
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L162-L305
+      href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L162-L305
       key: step-5-preview-950dt-colocated
-      revision: 'a201a3291b3fb925d58f099c480f2f969a763f9a'
+      revision: '008fe959a4f34777dcf78036f4b2ea72c7793102'
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
     select:
@@ -156,6 +156,10 @@ presets:
 
       ## Environment
 
+      Use the same image on both hosts. If you load local weights, mount them
+      at the same absolute path in both containers. Reserve host RAM and
+      shared memory for the two local DP ranks on each host.
+
       Set `LOCAL_IP` to this node's service IP and `HEAD_IP` to node 0's
       service IP. Set `NODE_IP` to this node's communication IP and
       `IFACE_NAME` to the NIC that owns it. Before launching, unset the proxy
@@ -176,7 +180,7 @@ presets:
     router_port: 9000
     source:
       label: Step-5-Preview 2P4D on six 950DT hosts
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L309-L585
+      href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L309-L585
     select: &step_pd_select
       frontend: python
       pd_router: ascend
@@ -228,6 +232,9 @@ presets:
       Only P0 and D0 serve HTTP on port 7778. Confirm both /health checks
       return 200. Add `--workers 1 --max-retries 1` to the proxy command to
       match the tutorial. Set `ROUTER_PORT` to a free port (9000 here).
+
+      For tools or separate reasoning, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5`
+      to the P0 and D0 commands. D0 parses the response.
   ascend_950dt_w8a8_mxfp8_pd_memcache:
     label: 950DT 2P4D with MemCache (DRAM)
     hardware: ascend_950dt_8x
@@ -236,7 +243,7 @@ presets:
     router_port: 9000
     source:
       label: Step-5-Preview 2P4D with an embedded MemCache client on each host
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L587-L936
+      href: https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L587-L936
     select:
       <<: *step_pd_select
       kv_offload: ascend_store_memcache
@@ -435,6 +442,9 @@ presets:
       launch shell as described in the Ascend guide. On P0, run MetaService
       in a separate shell and wait for the metrics endpoint before launching
       the engines. Prefill and Decode must both have local prefix caching on.
+
+      As in direct PD, add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5`
+      to P0 and D0 if clients need tools or separate reasoning.
 hardware_notes:
   ascend_950dt_8x:
     title: Atlas 950DT runs W8A8-MXFP8 on two or six nodes
@@ -477,7 +487,7 @@ guide_sections:
     | PD separation (2P4D) | 6 | Prefill DP1 x TP4 x PP4, Decode DP8 x TP4 | Preset `ascend_950dt_w8a8_mxfp8_pd` |
     | PD separation with KV cache pool | 6 | 2P4D plus `AscendStoreConnector` | Preset `ascend_950dt_w8a8_mxfp8_pd_memcache` |
 
-    **Before launch.** The [versioned tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Step-5-Preview.md#L75-L148)
+    **Before launch.** The [versioned tutorial](https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L75-L148)
     names a nightly image. This recipe uses the published 950DT RC1 tag.
     In each container, verify `fastokens>=0.2.0` with `python -m pip show fastokens`
     and `python -c "import fastokens"` before enabling `VLLM_USE_FASTOKENS=1`.
@@ -492,7 +502,12 @@ guide_sections:
     On each host, set `NODE_IP` to its own communication IP and `IFACE_NAME`
     to the network interface that owns it. Unset `http_proxy`, `https_proxy`,
     `ftp_proxy`, `all_proxy` and their upper-case forms before launching.
-    Requests use `"model": "step"`, the recipe's `--served-model-name`.
+    **Check the response.** Send [text or image requests](https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L940-L998)
+    with `"model": "step"` to `/v1/chat/completions` on node 0 (port 7778)
+    or the PD proxy (port 9000 by default). With `--reasoning-parser step5`,
+    read the final answer from `choices[0].message.content` and any reasoning
+    from `choices[0].message.reasoning` for non-streaming requests. For streaming,
+    read the corresponding `delta.content` and `delta.reasoning` fields.
 
     **Two-node co-located deployment.** Set `LOCAL_IP` to this host's service
     IP and `HEAD_IP` to node 0's service IP on both hosts.
@@ -509,6 +524,12 @@ guide_sections:
     Mooncake. Start P0 and P1 together, then D0 and D1–D3. Wait for HTTP 200
     from `/health` on port 7778 on P0 and D0 before starting the proxy.
     The other four hosts are headless.
+
+    Both PD presets leave tool calling and reasoning parsing off by default.
+    Enabling these features in Recipes adds the flags to all six workers.
+    To match the [optional parser setup](https://github.com/vllm-project/vllm-ascend/blob/008fe959a4f34777dcf78036f4b2ea72c7793102/docs/source/tutorials/models/Step-5-Preview.md#L585)
+    exactly, leave the toggles off and add the flags only on P0 and D0 as
+    shown in the runbook.
 
     For [direct transfer](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Step-5-Preview.html#52-multi-node-pd-separation-deployment-2p4d),
     set `PREFILL_NODE_1` through `PREFILL_NODE_2` and `DECODE_NODE_1`
