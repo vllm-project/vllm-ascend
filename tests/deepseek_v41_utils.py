@@ -7,8 +7,8 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from vllm.v1.kv_cache_interface import CircularBufferSpec
 
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -16,7 +16,6 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     get_deepseek_v41_kv_cache_config,
-    get_deepseek_v41_pool_bytes_per_block,
     group_cache_specs,
     make_cache_groups,
 )
@@ -301,11 +300,7 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
             model_version="deepseek_v41",
         )
     groups = make_cache_groups(group_cache_specs(specs))
-    return get_deepseek_v41_kv_cache_config(
-        runtime,
-        groups,
-        num_blocks * get_deepseek_v41_pool_bytes_per_block(groups),
-    )
+    return get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
 
 
 def allocate_cache_views(config, device="cpu"):
@@ -315,7 +310,7 @@ def allocate_cache_views(config, device="cpu"):
         create_kv_cache_runtime_views,
     )
 
-    specs = {n: g.kv_cache_spec.kv_cache_specs[n] for g in config.kv_cache_groups for n in g.layer_names}
+    specs = {name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
     context = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     layers = {name: DeepseekV41CacheLayer(context, name, spec) for name, spec in specs.items()}
     raw = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8, device=device)
@@ -323,7 +318,7 @@ def allocate_cache_views(config, device="cpu"):
         config,
         raw,
         _get_cache_attention_groups(config, layers, {}),
-        [group.kv_cache_spec.block_size for group in config.kv_cache_groups],
+        [get_group_layout(group).block_size for group in config.kv_cache_groups],
         {},
     )
     for name, cache in caches.items():

@@ -8,7 +8,6 @@ import ast
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
@@ -143,7 +142,7 @@ def selection(monkeypatch, profiles):
         "_MINIMAX_M3_ARCHITECTURES": frozenset(
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
-        "_uses_qwen_fa3": lambda _: False,
+        "QWEN_FA3_TARGETS": frozenset(),
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
@@ -156,6 +155,7 @@ def selection(monkeypatch, profiles):
             "_validate_fa3_global_constraints",
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
+            "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
         },
         namespace,
@@ -193,6 +193,19 @@ def test_hardware_and_model_routing(selection, device, installed, arch):
         assert "flash_attention_v3" not in actual
 
 
+@pytest.mark.parametrize("tag", [None, "backbone", "dspark_head", "other"])
+def test_minimax_routing_uses_explicit_model_config(selection, monkeypatch, tag):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    backends = NS() if tag is None else NS(model_tag=tag)
+    monkeypatch.setitem(sys.modules, "vllm.compilation", NS(backends=backends))
+    target = r.config.speculative_config.target_model_config
+    draft = NS(hf_config=NS(architectures=["DSparkMiniMaxDraftModel"]))
+    for model in (target, draft, target):
+        r.config.model_config = model
+        assert ("flash_attention_v3" in r.select()) == (model is draft)
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -209,7 +222,6 @@ def test_hardware_and_model_routing(selection, device, installed, arch):
         "use_mla",
         "use_compress",
         "has_sink",
-        "use_pcp",
         "use_dcp",
         "use_mm_prefix",
         "use_per_head_quant_scales",
@@ -217,7 +229,6 @@ def test_hardware_and_model_routing(selection, device, installed, arch):
         "use_adaptive_verification",
         "use_rswa",
         "pipeline_parallel_size",
-        "prefill_context_parallel_size",
         "decode_context_parallel_size",
     ],
 )
@@ -269,7 +280,6 @@ def fa3(monkeypatch):
         "torch": torch,
         "dataclass": dataclass,
         "field": field,
-        "Enum": Enum,
         "AttentionBackend": Base,
         "AttentionMetadata": Base,
         "AttentionMetadataBuilder": Base,
@@ -284,6 +294,10 @@ def fa3(monkeypatch):
         "envs_vllm": NS(VLLM_KV_CACHE_LAYOUT="NHD"),
         "DeviceOperator": NS(reshape_and_cache=Mock()),
         "notify_kv_cache_written": Mock(),
+        "uses_pcp_sharded_layout": lambda common, enabled: enabled and common.pcp_context is not None,
+        "split_decodes_and_prefills": Mock(return_value=(1, 1, 1, 2)),
+        "get_pcp_num_replicated_tokens": lambda tokens, sharded: 0 if sharded else tokens,
+        "_gather_prefill_cache_inputs": Mock(),
     }
 
     @contextmanager
@@ -300,6 +314,7 @@ def fa3(monkeypatch):
         "AscendFlashAttentionMetadataBuilder",
         "AscendFlashAttentionImpl",
     }
+    execute_nodes(ROOT / "vllm_ascend/attention/context_parallel/common_cp.py", {"get_cp_max_num_reqs"}, namespace)
     execute_nodes(ROOT / "vllm_ascend/attention/flash_attention_v3.py", names, namespace)
 
     # A module proxy keeps patched operator callables in the production globals.
@@ -317,6 +332,86 @@ def fa3(monkeypatch):
             del namespace[name]
 
     return Proxy()
+
+
+@pytest.mark.parametrize("pcp_size, expected", [(1, None), (2, 5)])
+def test_fa3_pcp_reorder_threshold(fa3, monkeypatch, pcp_size, expected):
+    from vllm.v1.attention.backend import AttentionBackend, AttentionMetadataBuilder
+
+    assert AttentionBackend.supports_pcp.__func__(fa3.AscendFlashAttentionBackend)
+
+    cls = fa3.AscendFlashAttentionMetadataBuilder
+    base = cls.__base__
+    monkeypatch.setattr(base, "__init__", AttentionMetadataBuilder.__init__)
+    monkeypatch.setattr(
+        base, "_init_reorder_batch_threshold", AttentionMetadataBuilder._init_reorder_batch_threshold, raising=False
+    )
+    config = NS(
+        parallel_config=NS(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=1),
+        speculative_config=NS(num_speculative_tokens=3, max_num_new_slots_for_drafting=1),
+        scheduler_config=NS(max_num_seqs=4),
+        compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None),
+    )
+    builder = cls(NS(block_size=128), [], config, torch.device("cpu"))
+    assert builder.use_pcp == (pcp_size > 1)
+    assert builder.reorder_batch_threshold == expected
+
+
+@pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
+def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replicated):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.vllm_config = NS(
+        parallel_config=NS(prefill_context_parallel_size=2, pcp_shard_decode_requests=sharded), cache_config=NS()
+    )
+    builder.use_pcp = True
+    builder.reorder_batch_threshold = 1
+    builder.capture_sizes, builder.capture_query_len = set(), None
+    builder.scheduler_specs = {(4, 1, 128, torch.bfloat16, 0.1, 0.0, None)}
+    builder.block_size = 128
+    offsets = torch.tensor([0, 1, 3], dtype=torch.int32)
+    slots = torch.tensor([5, 10, 11, -1, -1, 20, 21, -1])
+    common = NS(
+        num_reqs=2,
+        num_actual_tokens=3,
+        num_input_tokens=4,
+        max_query_len=2,
+        pcp_context=object(),
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.tensor([6, 12]),
+        block_table_tensor=torch.tensor([[0], [1]]),
+        slot_mapping=slots,
+        causal=True,
+    )
+    fa3.get_scheduler_metadata.return_value = torch.zeros(8, dtype=torch.uint8)
+    metadata = builder.build(0, common)
+    assert metadata.uses_pcp_sharded_layout
+    assert metadata.num_input_tokens == 4 and metadata.num_decode_tokens == 1
+    assert metadata.slot_mapping is slots
+    assert metadata.query_start_loc.data_ptr() == offsets.data_ptr()
+    query = torch.ones(4, 4, 128, dtype=torch.bfloat16)
+    gathered = torch.ones(8 - replicated, 1, 128, dtype=torch.bfloat16)
+    fa3._gather_prefill_cache_inputs.return_value = ((gathered, gathered), slots[replicated:])
+    fa3.flash_attn_with_kvcache.return_value = query
+    impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1)
+    impl.vllm_config = builder.vllm_config
+    layer = NS(layer_name="draft", _k_scale_float=1.0, _v_scale_float=1.0)
+    cache = torch.zeros(2, 1, 128, 1, 128, dtype=torch.bfloat16)
+    impl.forward(layer, query, query[:, :1], query[:, :1], cache, metadata, torch.empty_like(query))
+    inputs, mapping, prefix = fa3._gather_prefill_cache_inputs.call_args.args
+    assert inputs[0].shape[0] == 4 and mapping is slots and prefix == replicated
+    assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"] is gathered
+    assert fa3.flash_attn_with_kvcache.call_args.args[0] is query
+
+    # A replicated draft on the same worker keeps a local, padded mapping.
+    common.pcp_context = None
+    common.slot_mapping = slots[:4]
+    local = builder.build(0, common)
+    assert not local.uses_pcp_sharded_layout
+    fa3._gather_prefill_cache_inputs.reset_mock()
+    impl.forward(layer, query, query[:, :1], query[:, :1], cache, local, torch.empty_like(query))
+    fa3._gather_prefill_cache_inputs.assert_not_called()
+    assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"].shape[0] == 3
 
 
 def test_cache_write_precedes_attention_and_transfer_completion(fa3):
@@ -340,6 +435,7 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
     fa3.flash_attn_with_kvcache.side_effect = record_attention
     impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1, sliding_window=8)
     metadata = NS(
+        uses_pcp_sharded_layout=False,
         num_actual_tokens=2,
         slot_mapping=torch.arange(2),
         seq_lens=torch.tensor([3]),
@@ -455,6 +551,8 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
     # Model construction precedes the layout RPC/cache initialization.
     from vllm.config import CacheConfig, replace
 
+    if hasattr(torch, "npu"):
+        monkeypatch.setattr(torch.npu, "is_available", lambda: False)
     config = NS(cache_config=CacheConfig(), speculative_config=None)
     # Match load_dflash_model: even "auto" creates an independent cache config.
     draft_cache_config = (
@@ -480,6 +578,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
         connector_layout.assert_called_once_with(config)
     if draft_kv_dtype is not None:
         assert draft_config.cache_config.kv_cache_layout is None
+    config.parallel_config = NS(prefill_context_parallel_size=1)
     config.scheduler_config = NS(max_num_seqs=2)
     config.compilation_config = NS(
         cudagraph_capture_sizes=[], cudagraph_mode=None, static_forward_context={"draft": NS(impl=impl)}
@@ -525,6 +624,7 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
     fa3.DeviceOperator.reshape_and_cache.side_effect = write_cache
     fa3.flash_attn_with_kvcache.side_effect = attention
     metadata = NS(
+        uses_pcp_sharded_layout=False,
         num_actual_tokens=2,
         slot_mapping=slots,
         seq_lens=torch.tensor([4, 2]),
@@ -585,6 +685,7 @@ def test_graph_fusion_pass_registration(monkeypatch, method, enabled):
 
 def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.capture_sizes, builder.capture_query_len = {16}, 8
     builder.max_num_reqs, builder.block_size = 2, 128
     spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
@@ -625,6 +726,7 @@ def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
 @pytest.mark.parametrize("softcap", [0.0, 30.0])
 def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.device = torch.device("cpu")
     builder.capture_sizes = set()
     builder.capture_query_len = None
@@ -679,8 +781,49 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
 
 
+def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
+    builder.device = torch.device("cpu")
+    # DSpark uses seven query tokens; four requests capture 28 tokens even
+    # though the target's configured token buckets do not include 28.
+    builder.capture_sizes = {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64}
+    builder.capture_query_len = 8
+    builder.max_num_reqs, builder.block_size = 4, 128
+    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, 4096)
+    builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
+    offsets = torch.arange(5, dtype=torch.int32) * 7
+    common = NS(
+        num_reqs=4,
+        num_actual_tokens=28,
+        num_input_tokens=28,
+        max_query_len=7,
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets,
+        seq_lens=torch.full((4,), 7, dtype=torch.int32),
+        block_table_tensor=torch.zeros(4, 1026, dtype=torch.int32),
+        slot_mapping=torch.arange(28),
+        causal=False,
+    )
+
+    def scheduler(**kwargs):
+        return torch.full((64,), int(kwargs["cache_seqlens"][0]), dtype=torch.int32)
+
+    with patch.object(fa3, "get_scheduler_metadata", side_effect=scheduler):
+        captured = builder.build_for_cudagraph_capture(common)
+        captured_tiling = captured.scheduler_metadata[spec]
+        captured_address = captured_tiling.data_ptr()
+        for live_length in (131071, 131078, 4097):
+            common.seq_lens.fill_(live_length)
+            replay = builder.build(0, common)
+            assert replay.scheduler_metadata[spec].data_ptr() == captured_address
+            assert torch.all(captured_tiling == live_length)
+    assert 28 in builder.capture_sizes
+
+
 def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.use_pcp = False
     builder.device = torch.device("cpu")
     builder.capture_sizes = {16, 24}
     builder.capture_query_len = 8
@@ -753,6 +896,7 @@ def test_scheduler_warmup_precedes_metadata_builder(
         speculative_config=NS(method=method, enforce_eager=eager) if method else None,
         model_config=NS(dtype=torch.float16),
         cache_config=NS(block_size=block_size),
+        parallel_config=NS(prefill_context_parallel_size=1),
         scheduler_config=NS(max_num_seqs=4),
         compilation_config=NS(
             cudagraph_capture_sizes=[],
@@ -792,3 +936,25 @@ def test_glm_dflash_missing_loader_tag_falls_back(selection):
     r.config.speculative_config.draft_model_config = NS(hf_config=NS(architectures=["DFlash2DraftModel"]))
     del backends.model_tag
     assert "flash_attention_v3" not in r.select()
+
+
+@pytest.mark.parametrize(
+    "method,arch,head",
+    [
+        ("dflash", "DFlashDraftModel", "dflash_head"),
+        ("dspark", "Qwen3DSparkModel", "dspark_head"),
+        ("draft_model", "OtherDraftModel", "other"),
+    ],
+)
+def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arch, head):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    target = NS(hf_config=NS(architectures=["Qwen3ForCausalLM"]))
+    r.config.model_config = r.config.speculative_config.target_model_config = target
+    r.config.speculative_config.method = method
+    r.config.speculative_config.draft_model_config.architectures = [arch]
+    for tag, pcp in [("backbone", 2), (head, 1)]:
+        sys.modules["vllm.compilation"].backends.model_tag = tag
+        r.config.parallel_config.prefill_context_parallel_size = pcp
+        r.selector.use_pcp = pcp > 1
+        assert "flash_attention_v3" in r.select()

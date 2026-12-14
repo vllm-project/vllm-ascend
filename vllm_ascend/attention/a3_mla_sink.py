@@ -41,6 +41,17 @@ def get_a3_mla_ops():
         if exc.name == OPERATOR_MODULE:
             return None
         raise
+    except ImportError as exc:
+        from vllm_ascend.logger import init_logger_ascend
+
+        init_logger_ascend(__name__).warning_once(
+            "flash-attn-npu is installed but its native module failed to "
+            "import (%s); falling back to the default MLA attention path. "
+            "Rebuild flash-attn-npu against the installed torch-npu to "
+            "restore the A3 split-Q MLA fast path.",
+            exc,
+        )
+        return None
     attention = getattr(module, "flash_attn_with_kvcache", None)
     metadata = getattr(module, "get_scheduler_metadata", None)
     if callable(attention) and callable(metadata):
@@ -90,7 +101,7 @@ def supports_a3_mla(
     if cfg.model_config.hf_config.model_type != "kimi_k31":
         return False
     spec = cfg.speculative_config
-    if not getattr(cfg, "use_v2_model_runner", False) or spec is None:
+    if spec is None:
         return False
     if spec.method == "dflash":
         if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
@@ -280,9 +291,9 @@ class A3MLAAdapter:
             return_softmax_lse=return_softmax_lse,
         )
         if return_softmax_lse:
-            if not isinstance(result, (tuple, list)) or len(result) != 4:
-                raise ValueError("A3 MLA must return (out, lse, out_accum, lse_accum)")
-            output, lse, _, _ = result
+            if not isinstance(result, (tuple, list)) or len(result) != 2:
+                raise ValueError("A3 MLA must return (out, lse)")
+            output, lse = result
             if lse.shape != (cfg.num_heads, tokens) or lse.dtype != torch.float32 or lse.device != device:
                 raise ValueError("A3 provider LSE must be FP32 [H,T] on the Query device")
         else:

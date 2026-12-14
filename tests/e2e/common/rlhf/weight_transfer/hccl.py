@@ -4,9 +4,11 @@
 """HCCL transactions with a TP1 rollout server and a separate trainer NPU.
 
 Direct reload alternates two checkpoints and checks each round against cold loading.
+Draft coverage updates D1 and restores the initial D0 weights.
 """
 
 import os
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -15,8 +17,16 @@ from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
 from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 from vllm.utils.network_utils import get_ip, get_open_port
 
-from tests.e2e.common.rlhf.common import post_control, register_engines_once, server_visible_devices
+from tests.e2e.common.rlhf.common import (
+    post_control,
+    register_engines_once,
+    server_visible_devices,
+)
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
+from tests.e2e.common.rlhf.weight_transfer.draft import (
+    WeightUpdateClient,
+    run_draft_weight_transfer,
+)
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     generation_signature,
@@ -85,20 +95,8 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
             assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
         client = server.get_client()
 
-        from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
-
-        register_engines_once()
-        engine = WeightTransferTrainerFactory.trainer_init(
-            HCCLTrainerInitInfo(
-                rank=0,
-                master_address=get_ip(),
-                master_port=get_open_port(),
-                world_size=INFERENCE_WORLD_SIZE + 1,
-                packed=packed,
-                packed_buffer_size_bytes=packed_buffer_size_for(source),
-            ),
-            client=HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT),
-            source=source,
+        engine = create_hccl_trainer(
+            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
         )
         try:
             for update_round, seed in enumerate(seeds, start=1):
@@ -115,3 +113,62 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 )
         finally:
             engine.shutdown()
+
+
+def create_hccl_trainer(client, source, packed: bool):
+    """Initialize HCCL for either a target or draft synchronization client."""
+    from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
+
+    register_engines_once()
+    return WeightTransferTrainerFactory.trainer_init(
+        HCCLTrainerInitInfo(
+            rank=0,
+            master_address=get_ip(),
+            master_port=get_open_port(),
+            world_size=INFERENCE_WORLD_SIZE + 1,
+            packed=packed,
+            packed_buffer_size_bytes=packed_buffer_size_for(source),
+        ),
+        client=client,
+        source=source,
+    )
+
+
+def run_draft_hccl_weight_transfer(
+    tmp_path,
+    monkeypatch,
+    packed: bool,
+    speculative_case,
+    *,
+    reload_mode: str = "layerwise",
+):
+    """Run the shared draft transaction with a separate HCCL trainer NPU."""
+    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
+        pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
+
+    @contextmanager
+    def transfer_context(server, updates):
+        client = WeightUpdateClient(server.url_root)
+        engine = create_hccl_trainer(client, updates[0][1], packed)
+
+        def send_update(role, source):
+            client.is_draft = role == "draft"
+            engine.source = source
+            engine.send_weights()
+
+        try:
+            yield send_update
+        finally:
+            engine.shutdown()
+
+    run_draft_weight_transfer(
+        tmp_path,
+        monkeypatch,
+        speculative_case,
+        backend="hccl",
+        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        inference_device_index=INFERENCE_DEVICE_INDEX,
+        trainer_device_index=TRAINER_DEVICE_INDEX,
+        transfer_context=transfer_context,
+        reload_mode=reload_mode,
+    )

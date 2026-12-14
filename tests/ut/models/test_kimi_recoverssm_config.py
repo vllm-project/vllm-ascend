@@ -10,6 +10,7 @@ from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
     validate_request_indexed_kda_recoverssm,
 )
+from vllm_ascend.patch.platform import patch_replayssm_config
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31TextConfig
 
 
@@ -81,8 +82,6 @@ def test_unrelated_model_is_not_selected():
         ("speculative_config", "method", "mtp", "supports DSpark"),
         ("speculative_config", "enable_adaptive_verification", True, "adaptive verification"),
         ("mamba_config", "enable_stochastic_rounding", True, "stochastic rounding"),
-        ("cache_config", "enable_prefix_caching", True, "Mamba cache mode align"),
-        ("cache_config", "mamba_cache_mode", "align", "Mamba cache mode none"),
     ],
 )
 def test_unsupported_configuration_is_rejected_before_enabling(section, field, value, message):
@@ -128,33 +127,28 @@ def test_recoverssm_without_transfer_allows_dim_first_layout(monkeypatch):
     validate_request_indexed_kda_recoverssm(make_config())
 
 
-@pytest.mark.parametrize(
-    ("connector", "role", "prefix", "message"),
-    [
-        ("OtherConnector", "kv_consumer", False, "MooncakeConnectorV2 or MooncakePullConnector"),
-    ],
-)
-def test_recoverssm_rejects_unverified_transfer(connector, role, prefix, message):
+@pytest.mark.parametrize("connector", ["MultiConnector", "DecodeBenchConnector"])
+def test_recoverssm_accepts_additional_kv_connectors(connector, monkeypatch):
+    monkeypatch.setattr("vllm_ascend.models.kimi_k3.recoverssm_config.is_conv_state_dim_first", lambda: False)
     config = make_config()
-    config.kv_transfer_config = SimpleNamespace(kv_connector=connector, kv_role=role)
-    config.cache_config.enable_prefix_caching = prefix
-    config.cache_config.mamba_cache_mode = "align" if prefix else "none"
-    with pytest.raises(ValueError, match=message):
-        validate_request_indexed_kda_recoverssm(config)
+    config.kv_transfer_config = SimpleNamespace(kv_connector=connector)
+    validate_request_indexed_kda_recoverssm(config)
 
 
 @pytest.mark.parametrize("text_config_cls", [KimiLinearConfig, KimiK31TextConfig])
-def test_platform_validator_derives_kda_flag(text_config_cls):
-    from vllm_ascend.patch.platform import patch_replayssm_config
-
+@pytest.mark.parametrize("use_ascend_store", [False, True], ids=["local", "ascend-store"])
+def test_platform_validator_derives_kda_flag(text_config_cls, use_ascend_store):
     config = make_config(text_config_cls(linear_attn_config={"kda_layers": [1], "full_attn_layers": []}))
+    if use_ascend_store:
+        config.kv_transfer_config = SimpleNamespace(kv_connector="AscendStoreConnector")
+        config.cache_config.mamba_cache_mode = "align"
+
+    assert config.cache_config.enable_prefix_caching is False
     assert patch_replayssm_config.validate_mamba_cached_kernel(config) is config
-    assert config.cache_config.use_kda_recoverssm
+    assert config.cache_config.use_kda_recoverssm is True
 
 
 def test_platform_validator_preserves_upstream_when_disabled(monkeypatch):
-    from vllm_ascend.patch.platform import patch_replayssm_config
-
     config = make_config()
     config.cache_config.use_replayssm = False
     calls = []

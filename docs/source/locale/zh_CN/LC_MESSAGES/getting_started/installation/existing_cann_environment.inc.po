@@ -18,16 +18,8 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid "===+ \"CANN environment\""
-msgstr "===+ \"CANN环境\""
-
 msgid "<span id=\"installation-existing-cann\"></span>"
 msgstr "<span id=\"installation-existing-cann\"></span>"
-
-msgid ""
-"This path applies to an official CANN base image or to CANN that is already "
-"installed on the host or in an existing container."
-msgstr "此路径适用于官方CANN基础镜像，或已安装在主机或现有容器中的CANN。"
 
 msgid ""
 "#### Prepare the CANN environment {: #installation-existing-cann-prepare }"
@@ -173,3 +165,11 @@ msgstr ""
 "            | Ascend 950DT系列产品 | `quay.io/ascend/cann:{{ "
 "release_cann_version }}-950-ubuntu22.04-py3.12` | `quay.io/ascend/cann:{{ "
 "release_cann_version }}-950-openeuler24.03-py3.12` |"
+
+msgid "=== \"CANN environment\""
+msgstr "=== \"CANN 环境\""
+
+msgid ""
+"This path applies to an official CANN base image or to CANN that is already "
+"installed on the host or in an existing Container."
+msgstr "此路径适用于官方 CANN 基础镜像，或已安装在主机上或现有容器中的 CANN。"

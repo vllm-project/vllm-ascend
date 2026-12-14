@@ -251,7 +251,6 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
 
 def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     config = SimpleNamespace(
-        use_v2_model_runner=True,
         speculative_config=SimpleNamespace(method="dflash"),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         model_config=SimpleNamespace(
@@ -293,7 +292,7 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     ops_available = False
     assert not impl._can_use_flashmla(dflash_draft_window=True)
     ops_available = True
-    config.parallel_config.decode_context_parallel_size = 2
+    config.parallel_config.decode_context_parallel_size = 8
     assert not impl._can_use_flashmla(dflash_draft_window=True)
     config.parallel_config.decode_context_parallel_size = 1
     impl.use_pcp = True

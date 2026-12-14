@@ -6,13 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 from transformers import Qwen3MoeConfig
-from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
+from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 
 from vllm_ascend import ascend_config
 from vllm_ascend import logger as ascend_logger
 from vllm_ascend.patch.worker import patch_dspark
-from vllm_ascend.platform import _validate_eplb_config
 
 
 @pytest.fixture(autouse=True)
@@ -27,13 +26,15 @@ def _stub_pp_group(monkeypatch):
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_invalid_target_is_still_rejected(phase):
-    config = SimpleNamespace(
-        additional_config={"eplb_config": {"load_collection_phase": phase}},
-        parallel_config=SimpleNamespace(enable_eplb=False),
-        speculative_config=object(),
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    config.additional_config = {"eplb_config": {"load_collection_phase": phase}}
+    config.parallel_config.enable_eplb = False
+    ascend_cfg = ascend_config.AscendConfig(
+        sparse_kv_offload_config=ascend_config.SparseKVOffloadConfig(),
+        eplb_config=ascend_config.EplbConfig(load_collection_phase=phase),
     )
     with pytest.raises(ValueError, match="requires --enable-eplb"):
-        _validate_eplb_config(config)
+        ascend_cfg.derive_and_validate(config)
 
 
 def test_draft_marker_restored_after_nested_failure():
@@ -51,7 +52,6 @@ def dspark_config(tmp_path, monkeypatch, phase, draft_supports_eplb):
     # Scope platform initialization state and suppress log-file creation only.
     monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
     monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None)
-    monkeypatch.setattr(VllmConfig, "use_v2_model_runner", VllmConfig.use_v2_model_runner)
     validator = "_validate_model_runner"
     monkeypatch.setattr(VllmConfig, validator, getattr(VllmConfig, validator))
     monkeypatch.setattr(ascend_logger, "configure_ascend_file_logging", lambda log_dir: None)

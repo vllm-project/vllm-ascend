@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
@@ -16,8 +17,8 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.platform import _validate_sfa_dcp_kv_sp
-from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
+from vllm_ascend.platform import _validate_initial_dcp_kv_interleave
+from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer, vllm_version_is
 
 
 def _config(max_len, interleave):
@@ -38,7 +39,11 @@ def _config(max_len, interleave):
 def _create_attention_group(spec, config, indexer):
     # Exercise the real upstream factory, including its kernel-size spec copy.
     cls = AscendSFAIndexerMetadataBuilder if indexer else AscendSFADCPMetadataBuilder
-    backend = SimpleNamespace(get_builder_cls=lambda: cls, get_supported_kernel_block_sizes=lambda _spec: [128])
+    backend = SimpleNamespace(
+        get_builder_cls=lambda: cls,
+        get_supported_kernel_block_sizes=lambda _spec: [128],
+        get_supported_kernel_block_sizes_for_layers=lambda _spec, _names: [128],
+    )
     group = AttentionGroup(backend=backend, layer_names=["layer"], kv_cache_spec=spec, kv_cache_group_id=0)
 
     def init_base(self, *args, **kwargs):
@@ -48,14 +53,15 @@ def _create_attention_group(spec, config, indexer):
     with (
         patch.object(DCPMetadataBuilderMixin, "__init__", init_base),
         patch("vllm_ascend.attention.context_parallel.sfa_cp.is_dcp_enabled", return_value=True),
-        patch(
-            "vllm_ascend.attention.context_parallel.sfa_cp.get_dcp_group",
-            return_value=SimpleNamespace(ranks=list(range(8))),
-        ),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_replicated_indexer", return_value=True),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False),
     ):
-        group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128)
+        kwargs = {}
+        if not vllm_version_is("0.34.0"):
+            from vllm.v1.kv_cache_interface import KVCacheGroup
+
+            kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
+        group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128, **kwargs)
     return group
 
 
@@ -166,8 +172,7 @@ def test_kimi_k31_dcp_uses_final_physical_interleave(interleave):
     config.model_config.hf_text_config = SimpleNamespace(model_type="kimi_k31", index_topk=2048)
     config.cache_config = SimpleNamespace(block_size=768, cache_dtype="fp8")
     config.kv_transfer_config = None
-    with patch("vllm_ascend.platform.enable_sp", return_value=False):
-        _validate_sfa_dcp_kv_sp(config)
+    _validate_initial_dcp_kv_interleave(config)
     assert config.parallel_config.cp_kv_cache_interleave_size == 768
     assert enable_sfa_dcp_sharded_indexer(config)
     spec = AscendMLAAttentionSpec(block_size=768, num_kv_heads=1, head_size=128, dtype=torch.uint8)
