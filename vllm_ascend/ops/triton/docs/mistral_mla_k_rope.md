@@ -26,7 +26,10 @@
 
 - All tensors use the same NPU; inputs contain finite values. The second
   frequency half repeats the first. Row strides may include gathered-table padding.
-- Unsupported inputs return `None` before launching, for caller fallback.
+- The caller supplies the KV view and both RoPE tables with the device
+  placement and per-row layouts listed above. The wrapper returns `None` for
+  unsupported token counts or dtypes, a noncontiguous KV projection, or a RoPE
+  table with a different row count.
 - Inputs are read-only. A fresh output is allocated; cache storage is outside
   this operator.
 - Caller: `AscendSFAImpl` in `attention/sfa_v1.py`. Eligible Mistral decode

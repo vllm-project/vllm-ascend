@@ -25,24 +25,13 @@ def _slice_k_rope(kv, cos, sin, output, COS_STRIDE: tl.constexpr, SIN_STRIDE: tl
 
 
 def try_slice_k_rope(kv, cos, sin):
-    """Return rotated BF16 K PE for a supported decode shape."""
-    if kv.ndim != 4:
-        return None
+    """Rotate a [T, 1, 1, 576] KV view using the worker's RoPE tables."""
     tokens = kv.shape[0]
     if (
-        kv.device.type != "npu"
+        not 0 < tokens <= 16
         or kv.dtype != torch.bfloat16
-        or kv.shape != (tokens, 1, 1, 576)
-        or not 0 < tokens <= 16
         or not kv.is_contiguous()
-        or not all(
-            x is not None
-            and x.shape == (tokens, 1, 1, 64)
-            and x.device == kv.device
-            and x.dtype == kv.dtype
-            and x.stride(-1) == 1
-            for x in (cos, sin)
-        )
+        or any(table.shape[0] != tokens or table.dtype != kv.dtype for table in (cos, sin))
     ):
         return None
 
