@@ -240,6 +240,12 @@ def _create_mock_backend_app():
     @app.post("/v1/completions")
     async def handle(req: Request):
         item = queue.pop()
+        if "--echo-request-id" in sys.argv:
+            # Match vLLM's response ID for each attempt, including recomputation.
+            request_id = ("chatcmpl-" if "/chat/" in req.url.path else "cmpl-") + req.headers["x-request-id"]
+            if isinstance(item.body, dict) and item.body.get("id") == "x":
+                item.body["id"] = request_id
+            item.chunks = [chunk.replace(b'"id": "x"', f'"id": "{request_id}"'.encode()) for chunk in item.chunks]
         if item.kind == "json":
             if isinstance(item.body, dict):
                 return JSONResponse(status_code=item.status, content=item.body)

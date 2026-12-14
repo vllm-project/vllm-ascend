@@ -12,13 +12,22 @@ proxy does not need these additional callback ports.
 
 After recompute, the layerwise proxy can resume single-choice Chat or a single
 text Completion prompt without stop strings and with zero frequency and
-presence penalties. For Chat, both proxies append generated text to the first
-message, which may be a system message. When the layerwise proxy cannot resume,
+presence penalties. For Chat, the layerwise proxy preserves the original
+conversation and continues the partial assistant message. Separate prefill
+and decode require a single choice without beam search. Multiple choices or beam search
+return HTTP `400` before allocation. When the layerwise proxy cannot resume,
 it returns HTTP `503` for non-streaming requests or an error event followed by
 `[DONE]` for streaming requests. The error code is `stop_recompute_unsupported`
 for stop strings or `recompute_unsupported` for other unsupported requests.
 Resend the complete request. Previously streamed content belongs to the
 interrupted response.
+
+The layerwise proxy limits recomputations to `--max-retries` (default `3`).
+For Chat, retries deduct generated tokens from `max_completion_tokens` when
+set, falling back to `max_tokens` when the field is absent or null.
+The proxy stops when the generation budget runs out or a non-streaming decoder omits
+`usage.completion_tokens` on recompute. Invalid token counts cause an HTTP
+`502` response or a streaming error event followed by `[DONE]`.
 
 The `load_balance_proxy_server_example.py` proxy can keep a multi-turn
 conversation on the same prefill endpoint to reuse its prefix cache. Enable

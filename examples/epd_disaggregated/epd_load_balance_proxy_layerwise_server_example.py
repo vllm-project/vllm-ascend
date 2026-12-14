@@ -1,124 +1,43 @@
 # Adapted from https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py
 
 # SPDX-License-Identifier: Apache-2.0
-#
-# Tutorial: Using the EPD Load Balance Proxy Server Example
-#
-# This proxy server is designed to distribute requests between multiple
-# "encoder", "pd", "prefiller" and "decoder" backend servers for large language model inference.
-# It is useful for scaling out inference workloads and balancing load across
-# multiple backend instances.
-#
-# Features:
-# - Load balances multimodal requests to multiple encoder, pd, prefiller and decoder servers.
-# - Supports OpenAI-compatible /v1/completions and /v1/chat/completions endpoints.
-# - Streams responses from backend servers to clients.
-#
-# Prerequisites:
-# - Python 3.8+
-# - Install dependencies:
-#     pip install fastapi<0.124.0 httpx uvicorn vllm
-#
-# Step 1: Start Your Backend Servers
-# ----------------------------------
-# You need to have at least one prefiller and one decoder backend running.
-# These can be mock servers or actual vLLM servers.
-#
-# For testing, you can use the provided mock server:
-#
-#   vllm serve --host 0.0.0.0 --port 8101 ... # Encoder 1
-#   vllm serve --host 0.0.0.0 --port 8102 ... # Encoder 2
-#   vllm serve --host 0.0.0.0 --port 8201 ... # PD 1
-#   vllm serve --host 0.0.0.0 --port 8202 ... # PD 2
-#   vllm serve --host 0.0.0.0 --port 8301 ... # Prefiller 1
-#   vllm serve --host 0.0.0.0 --port 8301 ... # Prefiller 2
-#   vllm serve --host 0.0.0.0 --port 8401 ... # Decoder 1
-#   vllm serve --host 0.0.0.0 --port 8402 ... # Decoder 2
-#
-# Step 2: Start the Proxy Server
-# ------------------------------
-# Run the proxy server, specifying the host/port for each instance:
-#
-# 2 Encoder instance + 2 PD instance:
-#   python epd_load_balance_proxy_layerwise_server_example.py \
-#     --encoder-hosts 127.0.0.1 127.0.0.1 \
-#     --encoder-ports 81001 81002 \
-#     --pd-hosts 127.0.0.1 127.0.0.1 \
-#     --pd-ports 82001 82002 \
-#     --host 0.0.0.0 \
-#     --port 9000
+"""Load-balance OpenAI completions across E+PD or layerwise E+P+D servers.
 
-# 2 Encoder instance + 2 Prefill instance + 2 Decode instance:
-#   python epd_load_balance_proxy_layerwise_server_example.py \
-#     --encoder-hosts 127.0.0.1 127.0.0.1 \
-#     --encoder-ports 81001 81002 \
-#     --prefiller-hosts 127.0.0.1 127.0.0.1 \
-#     --prefiller-ports 83001 83002 \
-#     --decoder-hosts 127.0.0.1 127.0.0.1 \
-#     --decoder-ports 84001 84002 \
-#     --host 0.0.0.0 \
-#     --port 9000
-
-# This will start the proxy on port 9000, load balancing between two encoder, tweo pd, two prefiller
-# and two decoder servers.
-#
-# Step 3: Send a Request to the Proxy
-# -----------------------------------
-# You can now send OpenAI-compatible requests to the proxy. For example:
-#
-#   curl -X POST http://localhost:9000/v1/chat/completions \
-#     -H "Content-Type: application/json" \
-#     -d '{
-#           "model": "your-model",
-#           "messages": [{"role": "user","content": [{"type": "image_url","image_url": {"url": f"file://{image_path}"}},
-# 								                     {"type": "text","text": "Describe this image."}]}],
-#           "max_tokens": 16
-#         }'
-#
-# Step 4: Health Check
-# --------------------
-# To check if the proxy is running and see how many backend instances are
-# connected, use:
-#
-#   curl http://localhost:9000/healthcheck
-#
-# This will return a JSON object with the status and the number of encoder, pd, prefiller
-# and decoder instances.
-#
-# Notes:
-# - You can scale the number of encoder, pd, prefiller and decoder servers as needed.
-# - The proxy dispatches requests based on a least-loaded strategy,
-#   using a priority queue to balance the active token workload across instances.
-# - Request-supplied local file:// image URLs are validated by the proxy: the
-#   path must resolve inside the directory passed via --local-image-root
-#   (default: the directory the proxy was started from). Requests naming
-#   files outside that root are rejected. Use absolute paths:
-#   file:///data/images/a.png with --local-image-root /data/images.
-# - For production, ensure your backend servers are robust and secure.
-#
-# For more details, see the code and comments in this file.
-
+See epd_disaggregated_guide.md in this directory for startup commands,
+health checks and example requests. Keep ../epd_layerwise_protocol.py alongside
+the example directory when copying this script. For shared file:// images,
+set --local-image-root on the proxy and --allowed-local-media-path on every
+vLLM server to the same read-only directory.
+"""
 
 import argparse
 import asyncio
 import base64
 import functools
-import heapq
 import io
-import ipaddress
 import math
 import os
 import sys
 import urllib.parse
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
+import anyio
 import httpx
+import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from PIL import Image
 from vllm.logger import init_logger
+
+if __package__:
+    from examples import epd_layerwise_protocol as epd_protocol
+else:
+    # Also support running the example by path from outside the checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import epd_layerwise_protocol as epd_protocol
 
 logger = init_logger(__name__)
 
@@ -131,164 +50,240 @@ except ImportError:
     pass
 
 
-class ServerState:
-    def __init__(self, host, port):
-        self.host = host
-        self.port = port
-        self.url = f"http://{host}:{port}/v1"
+# These failures occur before HTTPX can send the POST to the model server.
+_BEFORE_DISPATCH_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+_POSSIBLE_DISPATCH_ERRORS = (
+    httpx.ReadError,
+    httpx.ReadTimeout,
+    httpx.WriteError,
+    httpx.WriteTimeout,
+    httpx.RemoteProtocolError,
+)
+_DEFAULT_PREFILL_TIMEOUT_SECONDS = 300.0
+_DEFAULT_UPSTREAM_TIMEOUT_SECONDS = 600.0
+_PROFILE_TIMEOUT_SECONDS = 10.0
+_KV_CACHE_WEIGHT = 0.3
+
+
+@dataclass
+class PendingPrefill:
+    payload: dict
+    token_score: int
+    api: str
+    transfer_params: dict | None = None
+    dispatch: asyncio.Task[None] | None = None
+    failed: asyncio.Event = field(default_factory=asyncio.Event)
+    handoff_complete: asyncio.Event = field(default_factory=asyncio.Event)
+    error: BaseException | None = None
+    decode_interrupted: bool = False
+    callback_expiry: asyncio.TimerHandle | None = None
+
+    async def observe_decode(self, events: epd_protocol.SSEBuffer | None) -> None:
+        """Only a validated D result establishes a cache hit without a P callback."""
+        if events is not None and not events.has_choices:
+            return
+        if self.dispatch is None:
+            self.handoff_complete.set()
+        elif events is None or events.choices_finished:
+            # An accepted P dispatch must succeed before committing a terminal result.
+            await asyncio.shield(self.dispatch)
+
+    def record_result(self, task: asyncio.Task[None]) -> None:
+        self.handoff_complete.set()
+        if not task.cancelled():
+            self.error = task.exception()
+            if self.error is not None:
+                self.failed.set()
+
+
+def _upstream_http_error(stage: str, exc: BaseException, *, dispatched: bool = False) -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    error = (
+        epd_protocol.InvalidStageResponse if dispatched or isinstance(exc, _POSSIBLE_DISPATCH_ERRORS) else HTTPException
+    )
+    if isinstance(exc, httpx.TimeoutException):
+        return error(status_code=504, detail=f"Timed out waiting for the {stage} stage")
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return error(
+            status_code=status if 400 <= status < 600 else 502,
+            detail=f"The {stage} stage rejected the request",
+        )
+    if isinstance(exc, httpx.RequestError):
+        return error(status_code=502, detail=f"Could not complete the {stage} request")
+    return HTTPException(status_code=500, detail=f"The {stage} stage failed")
+
+
+class _UpstreamStreamingResponse(epd_protocol.DecodeStreamingResponse):
+    def __init__(self, *args, disconnected: asyncio.Event, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._disconnect_event = disconnected
+
+    async def listen_for_disconnect(self, receive) -> None:
+        await super().listen_for_disconnect(receive)
+        # An independent D read can run before the cancelled response task resumes.
+        self._disconnect_event.set()
+
+    async def __call__(self, scope, receive, send) -> None:
         try:
-            ip = ipaddress.ip_address(self.host)
-            if isinstance(ip, ipaddress.IPv6Address):
-                self.url = f"http://[{host}]:{port}/v1"
-        except Exception:
-            pass
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette can stop while the generator is suspended at a yield.
+            # Shield cleanup from its disconnect cancellation scope.
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def _drain_decode(chunks, next_chunk, pending: PendingPrefill) -> None:
+    # The previous read may still be in progress when the client leaves.
+    while not pending.handoff_complete.is_set():
+        try:
+            await (next_chunk if next_chunk is not None else anext(chunks))
+        except StopAsyncIteration:
+            return
+        next_chunk = None
+
+
+async def _watch_prefill_failure(chunks, pending: PendingPrefill | None, disconnected: asyncio.Event):
+    """Stop D's HTTP request as soon as its associated P dispatch fails."""
+    failed = asyncio.create_task(pending.failed.wait()) if pending is not None else None
+    next_chunk = None
+    drain_tasks = []
+    try:
+        while True:
+            next_chunk = asyncio.create_task(anext(chunks))
+            tasks = (next_chunk, failed) if failed is not None else (next_chunk,)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if failed in done:
+                assert pending is not None and pending.error is not None
+                raise _upstream_http_error("prefill", pending.error)
+            try:
+                chunk = next_chunk.result()
+            except StopAsyncIteration:
+                return
+            next_chunk = None
+            yield chunk
+    except (asyncio.CancelledError, GeneratorExit):
+        disconnected.set()
+        if pending is not None and not pending.handoff_complete.is_set():
+            # Keep the route until P completes, D produces output or the
+            # deadline expires. Never wait for the rest of a cached response.
+            with anyio.CancelScope(shield=True):
+                drain_tasks = [
+                    asyncio.create_task(pending.handoff_complete.wait()),
+                    asyncio.create_task(_drain_decode(chunks, next_chunk, pending)),
+                ]
+                timeout = getattr(global_args, "prefill_timeout_seconds", _DEFAULT_PREFILL_TIMEOUT_SECONDS)
+                await asyncio.wait(drain_tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        raise
+    finally:
+        with anyio.CancelScope(shield=True):
+            cleanup = [task for task in (next_chunk, failed, *drain_tasks) if task is not None]
+            for task in cleanup:
+                task.cancel()
+            await asyncio.gather(*cleanup, return_exceptions=True)
+            await chunks.aclose()
+
+
+class ServerState:
+    def __init__(self, host, port, timeout):
+        self.url = httpx.URL(scheme="http", host=host, port=port, path="/v1")
         self.client = httpx.AsyncClient(
-            timeout=None,
+            timeout=timeout,
             base_url=self.url,
             limits=httpx.Limits(max_connections=100000, max_keepalive_connections=100000),
         )
         self.active_tokens = 0
         self.active_kv_cache = 0
-        self.active_requests = 0
-        self.aborted_requests = set()
 
 
 class ProxyState:
-    def __init__(self, prefiller_instances, decoder_instances, encoder_instances=None, pd_instances=None):
-        self.prefillers: list[ServerState] = [ServerState(h, p) for h, p in prefiller_instances]
-        self.decoders: list[ServerState] = [ServerState(h, p) for h, p in decoder_instances]
-        self.encoders: list[ServerState] = [ServerState(h, p) for h, p in (encoder_instances or [])]
-        self.pds: list[ServerState] = [ServerState(h, p) for h, p in pd_instances]
+    def __init__(
+        self,
+        prefiller_instances,
+        decoder_instances,
+        encoder_instances=None,
+        pd_instances=None,
+        upstream_timeout: float = _DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+    ):
+        self.prefillers = [ServerState(h, p, upstream_timeout) for h, p in prefiller_instances]
+        self.decoders = [ServerState(h, p, upstream_timeout) for h, p in decoder_instances]
+        self.encoders = [ServerState(h, p, upstream_timeout) for h, p in (encoder_instances or [])]
+        self.pds = [ServerState(h, p, upstream_timeout) for h, p in (pd_instances or [])]
 
-        self.req_to_prefiller = {}
-        self.req_id_lock = asyncio.Lock()
+        self.draining = False
+        self.prefill_tasks: set[asyncio.Task[None]] = set()
+        self.req_data_dict: dict[str, PendingPrefill] = {}
 
-        self.prefiller_heap = [(0, i, server) for i, server in enumerate(self.prefillers)]
-        self.decoder_heap = [(0, i, server) for i, server in enumerate(self.decoders)]
-        self.encoder_heap = [(0, i, server) for i, server in enumerate(self.encoders)]
-        self.pd_heap = [(0, i, server) for i, server in enumerate(self.pds)]
+    def finish_decode(self, request_id: str) -> None:
+        pending = self.req_data_dict.get(request_id)
+        if pending is None:
+            return
+        if not pending.decode_interrupted or pending.handoff_complete.is_set():
+            del self.req_data_dict[request_id]
+        elif pending.dispatch is None:
+            # D may already own blocks while its callback waits for a slot.
+            # Return the HTTP error now and bound the wait for that callback.
+            timeout = getattr(global_args, "prefill_timeout_seconds", _DEFAULT_PREFILL_TIMEOUT_SECONDS)
+            pending.callback_expiry = asyncio.get_running_loop().call_later(
+                timeout, self.req_data_dict.pop, request_id, None
+            )
 
-        heapq.heapify(self.prefiller_heap)
-        heapq.heapify(self.decoder_heap)
-        heapq.heapify(self.encoder_heap)
-        heapq.heapify(self.pd_heap)
+    @staticmethod
+    def _select_server(servers: list[ServerState], stage: str, token_count: int, *, track_kv: bool = False) -> int:
+        if not servers:
+            raise RuntimeError(f"No {stage} servers available")
 
-        self.req_id_future = {}
-        self.req_data_dict = {}
+        def priority(idx: int) -> float:
+            server = servers[idx]
+            if track_kv:
+                return server.active_tokens + _KV_CACHE_WEIGHT * server.active_kv_cache
+            return server.active_tokens
 
-    def _update_pd_priority(self, server_idx: int):
-        server = self.pds[server_idx]
-        priority = server.active_tokens + server.active_kv_cache * 0.3
-        self.pd_heap = [(p, i, s) for p, i, s in self.pd_heap if i != server_idx]
-        heapq.heappush(self.pd_heap, (priority, server_idx, server))  # type: ignore[misc]
-
-    def _update_prefiller_priority(self, server_idx: int):
-        server = self.prefillers[server_idx]
-        priority = server.active_tokens + server.active_kv_cache * 0.3
-        self.prefiller_heap = [(p, i, s) for p, i, s in self.prefiller_heap if i != server_idx]
-        heapq.heappush(self.prefiller_heap, (priority, server_idx, server))  # type: ignore[misc]
-
-    def _update_decoder_priority(self, server_idx: int):
-        server = self.decoders[server_idx]
-        priority = server.active_tokens
-        self.decoder_heap = [(p, i, s) for p, i, s in self.decoder_heap if i != server_idx]
-        heapq.heappush(self.decoder_heap, (priority, server_idx, server))
-
-    def _update_encoder_priority(self, server_idx: int):
-        server = self.encoders[server_idx]
-        priority = server.active_tokens
-        self.encoder_heap = [(p, i, s) for p, i, s in self.encoder_heap if i != server_idx]
-        heapq.heappush(self.encoder_heap, (priority, server_idx, server))
-
-    def abort_pd_request(self, server_idx: int, request_id):
-        self.pds[server_idx].aborted_requests.add(request_id)
-
-    def acquire_aborted_pd_requests(self, server_idx: int):
-        aborted_requests = self.pds[server_idx].aborted_requests.copy()
-        self.pds[server_idx].aborted_requests.clear()
-        return aborted_requests
-
-    def abort_prefiller_request(self, server_idx: int, request_id):
-        self.prefillers[server_idx].aborted_requests.add(request_id)
-
-    def acquire_aborted_prefiller_requests(self, server_idx: int):
-        aborted_requests = self.prefillers[server_idx].aborted_requests.copy()
-        self.prefillers[server_idx].aborted_requests.clear()
-        return aborted_requests
-
-    async def next_req_id(self):
-        async with self.req_id_lock:
-            return str(uuid.uuid4())
+        # Read live counters in configuration order. Selection and reservation
+        # run without an await, so concurrent requests see the updated load.
+        idx = min(range(len(servers)), key=priority)
+        servers[idx].active_tokens += token_count
+        if track_kv:
+            servers[idx].active_kv_cache += token_count
+        return idx
 
     def select_pd(self, token_count):
-        if not self.pd_heap:
-            raise RuntimeError("No pd servers available")
-        priority, chosen, server = heapq.heappop(self.pd_heap)
-        self.pds[chosen].active_tokens += token_count
-        self.pds[chosen].active_kv_cache += token_count
-        self._update_pd_priority(chosen)
-        return chosen
+        return self._select_server(self.pds, "pd", token_count, track_kv=True)
 
     def release_pd(self, idx, token_count):
         self.pds[idx].active_tokens -= token_count
-        self._update_pd_priority(idx)
+        self.pds[idx].active_kv_cache -= token_count
 
     def select_prefiller(self, token_count):
-        if not self.prefiller_heap:
-            raise RuntimeError("No prefiller servers available")
-        priority, chosen, server = heapq.heappop(self.prefiller_heap)
-        self.prefillers[chosen].active_tokens += token_count
-        self.prefillers[chosen].active_kv_cache += token_count
-        self._update_prefiller_priority(chosen)
-        return chosen
+        return self._select_server(self.prefillers, "prefiller", token_count, track_kv=True)
 
     def release_prefiller(self, idx, token_count):
         self.prefillers[idx].active_tokens -= token_count
-        self._update_prefiller_priority(idx)
 
     def release_prefiller_kv(self, idx, token_count):
         if self.prefillers[idx].active_kv_cache > 0:
             self.prefillers[idx].active_kv_cache -= token_count
-        self._update_prefiller_priority(idx)
 
     def select_decoder(self, token_count):
-        if not self.decoder_heap:
-            raise RuntimeError("No decoder servers available")
-        priority, chosen, server = heapq.heappop(self.decoder_heap)
-        self.decoders[chosen].active_tokens += token_count
-        self._update_decoder_priority(chosen)
-        return chosen
+        return self._select_server(self.decoders, "decoder", token_count)
 
     def release_decoder(self, idx, token_count):
         self.decoders[idx].active_tokens -= token_count
-        self._update_decoder_priority(idx)
 
     def select_encoder(self, token_count):
-        if not self.encoder_heap:
-            raise RuntimeError("No encoder servers available")
-        priority, chosen, server = heapq.heappop(self.encoder_heap)
-        self.encoders[chosen].active_tokens += token_count
-        self._update_encoder_priority(chosen)
-        return chosen
+        return self._select_server(self.encoders, "encoder", token_count)
 
     def release_encoder(self, idx, token_count):
         self.encoders[idx].active_tokens -= token_count
-        self._update_encoder_priority(idx)
-
-    def calculate_prefill_scores(self, text_length: int) -> float:
-        length_score = text_length / 4.0
-        input_score = length_score * 0.0345 + 120.0745
-        return input_score
-
-    def calculate_decode_scores(self, request_length: int) -> float:
-        return request_length
 
 
 proxy_state = None
 
 
 def parse_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", type=str, default="localhost")
     parser.add_argument("--prefiller-hosts", type=str, nargs="+", default=[])
@@ -299,9 +294,21 @@ def parse_args():
     parser.add_argument("--encoder-ports", type=int, nargs="+", default=[])
     parser.add_argument("--pd-hosts", type=str, nargs="+", default=[])
     parser.add_argument("--pd-ports", type=int, nargs="+", default=[])
-    parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
+    parser.add_argument("--max-retries", type=int, default=3, help="HTTP attempts including the first request")
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
+    )
+    parser.add_argument(
+        "--prefill-timeout-seconds",
+        type=float,
+        default=_DEFAULT_PREFILL_TIMEOUT_SECONDS,
+        help="Positive total timeout for a prefill dispatch, including retries (seconds)",
+    )
+    parser.add_argument(
+        "--upstream-timeout-seconds",
+        type=float,
+        default=_DEFAULT_UPSTREAM_TIMEOUT_SECONDS,
+        help="Maximum inactivity per backend HTTP operation, including reads between stream chunks (seconds)",
     )
     parser.add_argument(
         "--local-image-root",
@@ -310,6 +317,14 @@ def parse_args():
         help="Root directory that request-supplied file:// image URLs must resolve inside",
     )
     args = parser.parse_args()
+    if args.max_retries < 1:
+        parser.error("--max-retries must be at least 1")
+    if not math.isfinite(args.prefill_timeout_seconds) or args.prefill_timeout_seconds <= 0:
+        parser.error("--prefill-timeout-seconds must be finite and greater than 0")
+    if not math.isfinite(args.upstream_timeout_seconds) or args.upstream_timeout_seconds <= 0:
+        parser.error("--upstream-timeout-seconds must be finite and greater than 0")
+    if not math.isfinite(args.retry_delay) or args.retry_delay < 0:
+        parser.error("--retry-delay must be finite and non-negative")
     if len(args.pd_hosts) != len(args.pd_ports):
         raise ValueError("Number of pd hosts must match number of pd ports")
     if len(args.prefiller_hosts) != len(args.prefiller_ports):
@@ -318,6 +333,8 @@ def parse_args():
         raise ValueError("Number of decoder hosts must match number of decoder ports")
     if len(args.encoder_hosts) != len(args.encoder_ports):
         raise ValueError("Number of encoder hosts must match number of encoder ports")
+    if not args.pd_hosts and not (args.prefiller_hosts and args.decoder_hosts):
+        parser.error("Configure --pd-hosts or both --prefiller-hosts and --decoder-hosts")
     args.prefiller_instances = list(zip(args.prefiller_hosts, args.prefiller_ports))
     args.decoder_instances = list(zip(args.decoder_hosts, args.decoder_ports))
     args.encoder_instances = list(zip(args.encoder_hosts, args.encoder_ports))
@@ -333,20 +350,25 @@ async def lifespan(app: FastAPI):
         global_args.decoder_instances,
         global_args.encoder_instances,
         global_args.pd_instances,
+        upstream_timeout=global_args.upstream_timeout_seconds,
     )
     print(
         f"Initialized {len(proxy_state.encoders)} encode clients, {len(proxy_state.prefillers)} prefill clients "
         f"and {len(proxy_state.decoders)} decode clients, {len(proxy_state.pds)} pd clients."
     )
-    yield
-    for e in proxy_state.encoders:
-        await e.client.aclose()
-    for p in proxy_state.prefillers:
-        await p.client.aclose()
-    for d in proxy_state.decoders:
-        await d.client.aclose()
-    for pd in proxy_state.pds:
-        await pd.client.aclose()
+    try:
+        yield
+    finally:
+        for pending in proxy_state.req_data_dict.values():
+            if pending.callback_expiry is not None:
+                pending.callback_expiry.cancel()
+        proxy_state.req_data_dict.clear()
+        for task in proxy_state.prefill_tasks:
+            task.cancel()
+        await asyncio.gather(*proxy_state.prefill_tasks, return_exceptions=True)
+        for servers in (proxy_state.encoders, proxy_state.prefillers, proxy_state.decoders, proxy_state.pds):
+            for server in servers:
+                await server.client.aclose()
 
 
 async def listen_for_disconnect(request: Request) -> None:
@@ -360,14 +382,24 @@ def with_cancellation(handler_func):
     @functools.wraps(handler_func)
     async def wrapper(*args, **kwargs):
         request = kwargs["request"]
+        # Cache the complete body before the disconnect listener reads ASGI events.
+        await request.body()
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
-        done, pending = await asyncio.wait([handler_task, cancellation_task], return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        if handler_task in done:
+        tasks = (handler_task, cancellation_task)
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # E and the disconnect can complete together. Returning the response
+            # would start a new D allocation for a client that already left.
+            if cancellation_task in done:
+                cancellation_task.result()
+                raise HTTPException(status_code=499, detail="Client disconnected")
             return handler_task.result()
-        return None
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     return wrapper
 
@@ -375,35 +407,61 @@ def with_cancellation(handler_func):
 app = FastAPI(lifespan=lifespan)
 
 
-async def send_request_to_encode_service(
+def _request_headers(request_id: str | None = None) -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
+    if request_id is not None:
+        headers["X-Request-Id"] = request_id
+    return headers
+
+
+async def _admission_rejected(response: httpx.Response) -> bool:
+    """Recognize the explicit 503 responses from AsyncLLM.check_admission."""
+    if response.status_code != 503:
+        return False
+    try:
+        with anyio.fail_after(1):
+            return epd_protocol.is_admission_rejection(await response.aread())
+    except (httpx.RequestError, TimeoutError):
+        return False
+
+
+async def _post_one_token_request(
     client: httpx.AsyncClient,
-    encoder_id: int,
     endpoint: str,
     req_data: dict,
     request_id: str,
-    max_retries: int = 3,
-    base_delay: float = 0.2,
-):
-    encoder_req = req_data.copy()
-    encoder_req["stream"] = False
-    encoder_req["max_tokens"] = 1
-    encoder_req["min_tokens"] = 1
-    if "stream_options" in encoder_req:
-        del encoder_req["stream_options"]
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    for attempt in range(1, max_retries + 1):
+    max_retries: int,
+    base_delay: float,
+    *,
+    prefill: bool = False,
+) -> None:
+    payload = epd_protocol.one_token_request(req_data, min_tokens=1 if prefill else 0)
+    headers = _request_headers(request_id)
+    attempt = 1
+    while True:
+        response_started = False
         try:
-            response = await client.post(endpoint, json=encoder_req, headers=headers)
-            response.raise_for_status()
-            return response
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, e)
-            last_exc = e
-            if attempt < max_retries:
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
-                raise last_exc
+            # A lost diagnostic body must not mask an HTTP error. On success,
+            # wait for the complete handoff response before advancing.
+            async with client.stream("POST", endpoint, json=payload, headers=headers) as response:
+                response_started = True
+                if not prefill or attempt >= max_retries or not await _admission_rejected(response):
+                    response.raise_for_status()
+                    body = await response.aread()
+                    if prefill or response.status_code != 204 or body:
+                        epd_protocol.parse_stage_response(
+                            "prefill" if prefill else "encode", body, _response_id(endpoint, request_id), payload
+                        )
+                    return
+                logger.warning("Prefill rejected before admission (request_id=%s, attempt=%d)", request_id, attempt)
+        except httpx.RequestError as exc:
+            if response_started:
+                raise _upstream_http_error("prefill" if prefill else "encode", exc, dispatched=True) from exc
+            if not isinstance(exc, _BEFORE_DISPATCH_ERRORS) or attempt >= max_retries:
+                raise
+            logger.warning("Attempt %s could not connect to %s: %s", attempt, endpoint, exc)
+        await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+        attempt += 1
 
 
 async def stream_service_response_with_retry(
@@ -413,35 +471,76 @@ async def stream_service_response_with_retry(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    *,
+    consumes_cache: bool = False,
+    disconnected: asyncio.Event | None = None,
+    pending: PendingPrefill | None = None,
 ):
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    headers = _request_headers(request_id)
+    expected_id = _response_id(endpoint, request_id)
     for attempt in range(1, max_retries + 1):
+        # Drain a POST that may already own KV, but never start another one.
+        if disconnected is not None and disconnected.is_set():
+            return
+        accepted = False
+        rejected = False
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
+                if consumes_cache and response.status_code == 503:
+                    # A rejected D request has no allocation and cannot call P.
+                    rejected = await _admission_rejected(response)
                 response.raise_for_status()
-                first_chunk_sent = False
+                accepted = True
+                # Both the live response and the disconnect drain read this iterator.
+                # Validate here so neither path treats partial data as a cache hit.
+                events = epd_protocol.SSEBuffer(req_data, expected_id) if req_data.get("stream") else None
+                body = bytearray()
                 async for chunk in response.aiter_bytes():
-                    first_chunk_sent = True
-                    yield chunk
-                return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            if attempt < max_retries:
-                logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                raise e
-        except Exception as e:
-            if "first_chunk_sent" in locals() and first_chunk_sent:
-                logger.error("Streaming to client interrupted after response started: %s", e)
-                return
-            else:
-                if attempt < max_retries:
-                    logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, e)
-                    await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+                    if events is None:
+                        body.extend(chunk)
+                        continue
+                    for ready in events.feed(chunk):
+                        if pending is not None:
+                            await pending.observe_decode(events)
+                        yield ready
+                if events is not None:
+                    final = events.finish()
                 else:
-                    logger.error("All %s attempts failed for streaming %s.", max_retries, endpoint)
-                    raise e
+                    final = bytes(body)
+                    epd_protocol.parse_stage_response("decode", final, expected_id, req_data)
+                if final:
+                    if pending is not None:
+                        await pending.observe_decode(events)
+                    yield final
+                return
+        except epd_protocol.InvalidStageResponse:
+            if pending is not None:
+                pending.decode_interrupted = True
+            raise
+        except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+            gateway_failure = isinstance(exc, httpx.HTTPStatusError) and exc.response.is_server_error and not rejected
+            if (
+                accepted
+                or (consumes_cache and gateway_failure)
+                or (pending is not None and isinstance(exc, _POSSIBLE_DISPATCH_ERRORS))
+            ):
+                # This read may also run in the disconnect drain task.
+                if pending is not None:
+                    pending.decode_interrupted = True
+                raise _upstream_http_error("decode", exc, dispatched=True) from exc
+            if (
+                attempt == max_retries
+                or (isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error)
+                or (consumes_cache and not isinstance(exc, _BEFORE_DISPATCH_ERRORS))
+            ):
+                raise
+            logger.warning("Attempt %s failed for streaming %s: %s", attempt, endpoint, exc)
+            delay = base_delay * (2 ** (attempt - 1))
+            if disconnected is None:
+                await asyncio.sleep(delay)
+            else:
+                with anyio.move_on_after(delay):
+                    await disconnected.wait()
 
 
 def fast_get_hw(b64_str):
@@ -550,42 +649,52 @@ def get_hw_from_local(path: str, image_root: Path | None = None):
     return parse_jpeg_size(data)
 
 
-def calculate_messages_size(ori_req_data, ori_req_body, image_root: Path | None = None):
-    messages = ori_req_data.get("messages")
+def _media_cost(kind: str, part: dict, request_size: int, image_root: Path | None, combined_pd: bool) -> int:
+    data = epd_protocol.media_data(kind, part, combined_pd=combined_pd)
+    if data is None:
+        return 1
+    if kind == "video_url":
+        return max(1, request_size * 32)
+    if kind != "image_url":
+        return 1
+    if not isinstance(data, str):
+        raise HTTPException(status_code=400, detail="Invalid image input")
+    if data.startswith(("http://", "https://")):
+        # Let the backend fetch remote images. A nonzero estimate routes them through E.
+        return 1
+    try:
+        if data.startswith("data:image"):
+            h, w = fast_get_hw(data)
+        else:
+            w, h = get_hw_from_local(data, image_root=image_root)
+    except (OSError, ValueError, IndexError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid image input") from exc
+    return math.ceil(h / 32) * math.ceil(w / 32)
+
+
+def calculate_messages_size(ori_req_data, ori_req_body, image_root: Path | None = None, *, combined_pd=False):
+    prompt = ori_req_data.get("prompt") or ""
+    if not isinstance(prompt, (str, list)):
+        raise HTTPException(status_code=400, detail="Invalid prompt")
     stats = {
-        "text_char_count": 0,
+        "text_char_count": len(prompt),
         "mul_token": 0,
     }
-    for msg in messages:
-        if not isinstance(msg.get("content"), list):
-            continue
-
-        for content_item in msg["content"]:
-            content_type = content_item.get("type")
-            if not content_type:
-                continue
-
-            if content_type == "text":
-                text = content_item.get("text", "")
-                stats["text_char_count"] += len(text)
-
-            elif content_type == "image_url":
-                img_url = content_item.get("image_url", {}).get("url", "")
-                if img_url.startswith("data:image"):
-                    h, w = fast_get_hw(img_url)
-                else:
-                    w, h = get_hw_from_local(img_url, image_root=image_root)
-                stats["mul_token"] += math.ceil(h / 32) * math.ceil(w / 32)
-            elif content_type == "video_url":
-                stats["mul_token"] += len(ori_req_body) * 32
+    for content_type, content_item in epd_protocol.message_parts(ori_req_data):
+        if content_type == "text":
+            stats["text_char_count"] += len(content_item.get("text", ""))
+        elif content_type in epd_protocol.MEDIA_TYPES:
+            stats["mul_token"] += _media_cost(content_type, content_item, len(ori_req_body), image_root, combined_pd)
     return stats
 
 
+def _response_id(api: str, req_id: str) -> str:
+    return ("cmpl-" if api == "/completions" else "chatcmpl-") + req_id
+
+
 def get_api_request_id(api, req_id):
-    if api == "/completions":
-        return "cmpl-" + req_id + "-0"
-    elif api == "/chat/completions":
-        return "chatcmpl-" + req_id
+    # Only the engine callback carries the prompt index.
+    return _response_id(api, req_id) + ("-0" if api == "/completions" else "")
 
 
 def get_origin_request_id(api, req_id):
@@ -595,131 +704,106 @@ def get_origin_request_id(api, req_id):
         return req_id.replace("chatcmpl-", "")
 
 
-async def non_stream_retry_wrap(forward_func, max_retries: int = 3, delay: float = 0.001):
-    last_exc = None
-    for attempt in range(max_retries):
-        try:
-            result = await forward_func()
-            return result
-        except Exception as e:
-            if isinstance(e, HTTPException) and e.status_code < 500:
-                raise
-            last_exc = e
-            logger.warning(
-                "attempt %s / %s failed retrying... ",
-                attempt + 1,
-                max_retries,
-            )
-            await asyncio.sleep(delay * (attempt + 1))
-    raise RuntimeError(f"all {max_retries} retries failed.") from last_exc
+def _validate_single_handoff(api: str, payload: dict) -> None:
+    # One pending prefill allocation is keyed by the parent request ID. Beam search,
+    # parallel sampling and prompt batches produce distinct child callback IDs.
+    if payload.get("n") not in (None, 1) or payload.get("use_beam_search"):
+        raise HTTPException(status_code=400, detail="Separate P and D require n=1 and no beam search")
+    if api == "/completions" and epd_protocol.prompt_count(payload) > 1:
+        raise HTTPException(status_code=400, detail="Separate P and D require a single prompt")
+
+
+async def _read_json_object(request: Request) -> dict:
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+    return payload
 
 
 async def _handle_completions(api: str, request: Request):
-    try:
-        req_data = await request.json()
-        req_body = await request.body()
-        request_id = await proxy_state.next_req_id()
-        request_id_api = get_api_request_id(api, request_id)
-        mul_flag = False
+    if proxy_state.draining:
+        raise HTTPException(status_code=503, detail="Proxy is shutting down")
+    req_data = epd_protocol.normalize_routing_fields(await _read_json_object(request), completion=api == "/completions")
+    if not proxy_state.pds:
+        _validate_single_handoff(api, req_data)
+    req_body = await request.body()
+    request_id = str(uuid.uuid4())
+    stats = calculate_messages_size(
+        req_data, req_body, image_root=getattr(global_args, "local_image_root", None), combined_pd=bool(proxy_state.pds)
+    )
+    encoder_score = stats["mul_token"]
+    token_score = encoder_score + stats["text_char_count"]
 
-        stats_info = calculate_messages_size(req_data, req_body, image_root=global_args.local_image_root)
-        text_length = stats_info["text_char_count"]
-        encoder_score = stats_info["mul_token"]
-        if stats_info["mul_token"] != 0:
-            mul_flag = True
-
-        if mul_flag and proxy_state.encoders:
-            encoder_idx = proxy_state.select_encoder(encoder_score)
-            encoder = proxy_state.encoders[encoder_idx]
-            logger.debug("Sending to encoder: %s", encoder.url)
-            _ = await send_request_to_encode_service(
-                encoder.client,
-                encoder_idx,
+    if encoder_score and proxy_state.encoders:
+        encoder_idx = proxy_state.select_encoder(encoder_score)
+        try:
+            await _post_one_token_request(
+                proxy_state.encoders[encoder_idx].client,
                 api,
                 req_data,
                 request_id,
                 max_retries=global_args.max_retries,
                 base_delay=global_args.retry_delay,
             )
+        except httpx.HTTPError as exc:
+            raise _upstream_http_error("encode", exc) from exc
+        finally:
             proxy_state.release_encoder(encoder_idx, encoder_score)
 
-        token_score = encoder_score + text_length
+    disconnected = asyncio.Event()
+    pending = None if proxy_state.pds else PendingPrefill(req_data, token_score, api)
+    request_id_api = get_api_request_id(api, request_id)
 
-        if proxy_state.pds:
-            pd_idx = proxy_state.select_pd(token_score)
-            pd = proxy_state.pds[pd_idx]
-
-            async def generate_stream():
-                try:
-                    async for chunk in stream_service_response_with_retry(
-                        pd.client,
-                        api,
-                        req_data,
-                        request_id=request_id,
-                        max_retries=global_args.max_retries,
-                        base_delay=global_args.retry_delay,
-                    ):
-                        yield chunk
-                except Exception as e:
-                    logger.error("Error during streaming from pd %s: %s", pd.url, e)
-                    proxy_state.abort_pd_request(pd_idx, request_id)
-                finally:
-                    proxy_state.release_pd(pd_idx, token_score)
-
-            return StreamingResponse(generate_stream(), media_type="application/json")
+    async def generate_stream():
+        if pending is None:
+            idx = proxy_state.select_pd(token_score)
+            client = proxy_state.pds[idx].client
+            payload = req_data
         else:
-            proxy_state.req_data_dict[request_id_api] = (req_data, token_score, api)
-            req_data["kv_transfer_params"] = {
-                "do_remote_decode": False,
-                "do_remote_prefill": True,
-                "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
+            idx = proxy_state.select_decoder(token_score)
+            client = proxy_state.decoders[idx].client
+            proxy_state.req_data_dict[request_id_api] = pending
+            payload = {
+                **req_data,
+                "kv_transfer_params": {
+                    "allow_recompute": False,
+                    "do_remote_decode": False,
+                    "do_remote_prefill": True,
+                    "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
+                },
             }
+        try:
+            chunks = stream_service_response_with_retry(
+                client,
+                api,
+                payload,
+                request_id,
+                global_args.max_retries,
+                global_args.retry_delay,
+                consumes_cache=not proxy_state.pds or bool(encoder_score and proxy_state.encoders),
+                disconnected=disconnected,
+                pending=pending,
+            )
+            async with aclosing(_watch_prefill_failure(chunks, pending, disconnected)) as watched:
+                async for chunk in watched:
+                    yield chunk
+        except httpx.HTTPError as exc:
+            raise _upstream_http_error("decode", exc) from exc
+        finally:
+            if proxy_state.pds:
+                proxy_state.release_pd(idx, token_score)
+            else:
+                proxy_state.finish_decode(request_id_api)
+                proxy_state.release_decoder(idx, token_score)
 
-            # Select decoder
-            decoder_score = proxy_state.calculate_decode_scores(token_score)
-            logger.debug("Decoder score: %f", decoder_score)
-            # Use the prefiller's kv_transfer_params to select decoder
-            decoder_idx = proxy_state.select_decoder(decoder_score)
-            print("d", decoder_idx, decoder_score)
-            decoder = proxy_state.decoders[decoder_idx]
-            # logger.debug("Using %s %s", prefiller.url, decoder.url)
-            # Stream response from decoder
-            released_kv = False
-
-            async def generate_stream():
-                nonlocal released_kv
-                try:
-                    async for chunk in stream_service_response_with_retry(
-                        decoder.client,
-                        api,
-                        req_data,
-                        request_id=request_id,
-                        max_retries=global_args.max_retries,
-                        base_delay=global_args.retry_delay,
-                    ):
-                        yield chunk
-                except Exception as e:
-                    logger.error(
-                        "Error during streaming from decoder %s: %s the aborted request %s "
-                        "will be routing to the target prefiller when new request is ready to dispatch to it",
-                        decoder.url,
-                        e,
-                        request_id,
-                    )
-
-                # After streaming done, release tokens
-                proxy_state.release_decoder(decoder_idx, decoder_score)
-
-            return StreamingResponse(generate_stream(), media_type="application/json")
-
-    except Exception as e:
-        import traceback
-
-        exc_info = sys.exc_info()
-        print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
-        print(e)
-        print("".join(traceback.format_exception(*exc_info)))
-        raise
+    return _UpstreamStreamingResponse(
+        generate_stream(),
+        disconnected=disconnected,
+        media_type="text/event-stream" if req_data.get("stream") else "application/json",
+    )
 
 
 @app.post("/v1/completions")
@@ -736,6 +820,8 @@ async def handle_chat_completions(request: Request):
 
 @app.get("/healthcheck")
 async def healthcheck():
+    if proxy_state.draining:
+        raise HTTPException(status_code=503, detail="Proxy is shutting down")
     return {
         "status": "ok",
         "encode_instances": len(proxy_state.encoders),
@@ -745,209 +831,137 @@ async def healthcheck():
     }
 
 
-async def send_request_to_service(
-    client: httpx.AsyncClient,
-    prefiller_id: int,
-    endpoint: str,
-    req_data: dict,
-    request_id: str,
-    max_retries: int = 3,
-    base_delay: float = 0.2,
-):
-    req_data = req_data.copy()
-    req_data["stream"] = False
-    req_data["max_tokens"] = 1
-    req_data["min_tokens"] = 1
-    if "max_completion_tokens" in req_data:
-        req_data["max_completion_tokens"] = 1
-    if "stream_options" in req_data:
-        del req_data["stream_options"]
-    headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
-    last_exc = None
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = await client.post(endpoint, json=req_data, headers=headers)
-            response.raise_for_status()
-            if request_id in proxy_state.req_id_future:
-                result_future = proxy_state.req_id_future[request_id]
-                result_future.set_result(response.json()["kv_transfer_params"])
-            return
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
-            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, e)
-            last_exc = e
-            if attempt < max_retries:
-                await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
-            else:
-                logger.error("All %s attempts failed for %s.", max_retries, endpoint)
-                raise last_exc
+async def _dispatch_prefill(pending: PendingPrefill, params: dict) -> None:
+    prefiller_idx = proxy_state.select_prefiller(pending.token_score)
+    try:
+        with anyio.fail_after(getattr(global_args, "prefill_timeout_seconds", _DEFAULT_PREFILL_TIMEOUT_SECONDS)):
+            await _post_one_token_request(
+                proxy_state.prefillers[prefiller_idx].client,
+                pending.api,
+                {**pending.payload, "kv_transfer_params": params},
+                get_origin_request_id(pending.api, params["request_id"]),
+                max_retries=global_args.max_retries,
+                base_delay=global_args.retry_delay,
+                prefill=True,
+            )
+    except TimeoutError as exc:
+        raise epd_protocol.InvalidStageResponse("Timed out waiting for the prefill stage", status_code=504) from exc
+    except httpx.HTTPError as exc:
+        # This callback exists only after D accepted the request and allocated KV.
+        raise _upstream_http_error("prefill", exc, dispatched=True) from exc
+    finally:
+        proxy_state.release_prefiller(prefiller_idx, pending.token_score)
+        proxy_state.release_prefiller_kv(prefiller_idx, pending.token_score)
 
 
 @app.post("/v1/metaserver")
 async def metaserver(request: Request):
+    params = await _read_json_object(request)
+    request_id = params.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        raise HTTPException(status_code=400, detail="request_id must be a non-empty string")
+    routes = proxy_state.req_data_dict
+    pending = routes.get(request_id)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="No active decode request for this callback")
+    epd_protocol.validate_layerwise_allocation(params)
+    # Bind the allocation before the first await so concurrent callbacks share one P request.
+    if pending.dispatch is None:
+
+        def complete_dispatch(task, pending=pending, request_id=request_id):
+            pending.record_result(task)
+            if pending.decode_interrupted and routes.get(request_id) is pending:
+                routes.pop(request_id, None)
+
+        if pending.callback_expiry is not None:
+            # The dispatch now has its own deadline. Keep sharing it with duplicates.
+            pending.callback_expiry.cancel()
+        pending.transfer_params = params
+        pending.dispatch = asyncio.create_task(_dispatch_prefill(pending, params))
+        # Client disconnects must not turn an already accepted P callback into a D engine failure.
+        proxy_state.prefill_tasks.add(pending.dispatch)
+        pending.dispatch.add_done_callback(proxy_state.prefill_tasks.discard)
+        pending.dispatch.add_done_callback(complete_dispatch)
+    elif pending.transfer_params != params:
+        raise HTTPException(status_code=409, detail="Conflicting KV transfer parameters for the active decode request")
+    await asyncio.shield(pending.dispatch)
+
+
+async def _forward_profile(name: str, server: ServerState, endpoint: str, payload: dict, headers: dict):
     try:
-        kv_transfer_params = await request.json()
-
-        request_id = kv_transfer_params["request_id"]
-        assert request_id in proxy_state.req_data_dict
-
-        req_data, token_score, api = proxy_state.req_data_dict[request_id]
-        request_id = get_origin_request_id(api, request_id)
-        req_data["kv_transfer_params"] = kv_transfer_params
-        logger.debug("Prefiller score: %s", token_score)
-
-        # Select prefiller
-        prefiller_idx = proxy_state.select_prefiller(token_score)
-        prefiller = proxy_state.prefillers[prefiller_idx]
-        logger.debug("Using prefill prefiller.url=%r req_data=%r", prefiller.url, req_data)
-        # Send request to prefiller
-        _ = await send_request_to_service(
-            prefiller.client,
-            prefiller_idx,
-            api,
-            req_data,
-            request_id,
-            max_retries=global_args.max_retries,
-            base_delay=global_args.retry_delay,
+        response = await server.client.post(
+            server.url.join(endpoint), json=payload, headers=headers, timeout=_PROFILE_TIMEOUT_SECONDS
         )
-        proxy_state.release_prefiller(prefiller_idx, token_score)
-        proxy_state.release_prefiller_kv(prefiller_idx, token_score)
-
-    except Exception as e:
-        logger.error("Post metaserver failed with: %s", e)
-        proxy_state.release_prefiller(prefiller_idx, token_score)
-        proxy_state.release_prefiller_kv(prefiller_idx, token_score)
+        response.raise_for_status()
+        return name, {"status_code": response.status_code, "body": response.text}
+    except Exception as exc:
+        return name, {"error": str(exc)}
 
 
-######################################     profile     ######################################
-
-
-async def _forward_profile(
-    service_name: str, idx: int, client, host: str, port: int, endpoint: str, req_data: dict, headers: dict
-):
-    """Forward profiling request to one service and return raw response or error."""
-    url = f"http://{host}:{port}{endpoint}"
+async def _profile(request: Request, endpoint: str):
+    """Forward a profiling command concurrently, retaining each backend's result."""
     try:
-        resp = await client.post(url, json=req_data, headers=headers, timeout=10.0)
-        resp.raise_for_status()
-        # 直接返回 httpx.Response，保持原始格式
-        return service_name, idx, {"status_code": resp.status_code, "body": resp.text}
-    except Exception as e:
-        return service_name, idx, {"error": str(e)}
+        payload = await request.json()
+    except ValueError:
+        payload = {}
+
+    try:
+        headers = _request_headers()
+        groups = (
+            ("encoder", proxy_state.encoders),
+            ("prefill", proxy_state.prefillers),
+            ("decoder", proxy_state.decoders),
+            ("pds", proxy_state.pds),
+        )
+        tasks = [
+            _forward_profile(f"{name}_{idx}", server, endpoint, payload, headers)
+            for name, servers in groups
+            for idx, server in enumerate(servers)
+        ]
+        results = await asyncio.gather(*tasks)
+        return JSONResponse(content={"status": "done", "results": dict(results)})
+    except Exception:
+        logger.exception("Error forwarding %s", endpoint)
+        return JSONResponse(content={"error": "internal error while forwarding profile request"}, status_code=500)
 
 
 @app.post("/start_profile")
 async def start_profile(request: Request):
-    """
-    Forward the /start_profile request to all encoder, prefiller, and decoder services (concurrently).
-    """
-    try:
-        try:
-            req_data = await request.json()
-        except Exception as e:
-            print(f"Error in stop_profile while waiting request data: {e}")
-            req_data = {}
-
-        headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
-        tasks = []
-
-        # encoder
-        for idx, encoder in enumerate(proxy_state.encoders):
-            tasks.append(
-                _forward_profile(
-                    "encoder", idx, encoder.client, encoder.host, encoder.port, "/start_profile", req_data, headers
-                )
-            )
-
-        # prefiller
-        for idx, prefill in enumerate(proxy_state.prefillers):
-            tasks.append(
-                _forward_profile(
-                    "prefill", idx, prefill.client, prefill.host, prefill.port, "/start_profile", req_data, headers
-                )
-            )
-
-        # decoder
-        for idx, decoder in enumerate(proxy_state.decoders):
-            tasks.append(
-                _forward_profile(
-                    "decoder", idx, decoder.client, decoder.host, decoder.port, "/start_profile", req_data, headers
-                )
-            )
-
-        # pds
-        for idx, pd in enumerate(proxy_state.pds):
-            tasks.append(_forward_profile("pds", idx, pd.client, pd.host, pd.port, "/start_profile", req_data, headers))
-
-        results_list = await asyncio.gather(*tasks)
-        results = {f"{name}_{idx}": res for name, idx, res in results_list}
-
-        return JSONResponse(content={"status": "done", "results": results}, status_code=200)
-
-    except Exception as e:
-        # Log details server-side only: the exception text can carry
-        # request-controlled data and must not be echoed to the client.
-        print(f"Error in start_profile: {e}")
-        return JSONResponse(content={"error": "internal error while forwarding profile request"}, status_code=500)
+    return await _profile(request, "/start_profile")
 
 
 @app.post("/stop_profile")
 async def stop_profile(request: Request):
-    """
-    Forward the /stop_profile request to all encoder, prefiller, and decoder services (concurrently).
-    """
-    try:
-        try:
-            req_data = await request.json()
-        except Exception as e:
-            print(f"Error in stop_profile while waiting request data: {e}")
-            req_data = {}
+    return await _profile(request, "/stop_profile")
 
-        headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
-        tasks = []
 
-        # encoder
-        for idx, encoder in enumerate(proxy_state.encoders):
-            tasks.append(
-                _forward_profile(
-                    "encoder", idx, encoder.client, encoder.host, encoder.port, "/stop_profile", req_data, headers
-                )
-            )
+class LayerwiseServer(uvicorn.Server):
+    """Keep the metaserver reachable while previously accepted requests drain."""
 
-        # prefiller
-        for idx, prefill in enumerate(proxy_state.prefillers):
-            tasks.append(
-                _forward_profile(
-                    "prefill", idx, prefill.client, prefill.host, prefill.port, "/stop_profile", req_data, headers
-                )
-            )
-
-        # decoder
-        for idx, decoder in enumerate(proxy_state.decoders):
-            tasks.append(
-                _forward_profile(
-                    "decoder", idx, decoder.client, decoder.host, decoder.port, "/stop_profile", req_data, headers
-                )
-            )
-
-        # pds
-        for idx, pd in enumerate(proxy_state.pds):
-            tasks.append(_forward_profile("pds", idx, pd.client, pd.host, pd.port, "/stop_profile", req_data, headers))
-
-        results_list = await asyncio.gather(*tasks)
-        results = {f"{name}_{idx}": res for name, idx, res in results_list}
-
-        return JSONResponse(content={"status": "done", "results": results}, status_code=200)
-
-    except Exception as e:
-        # Log details server-side only: the exception text can carry
-        # request-controlled data and must not be echoed to the client.
-        print(f"Error in stop_profile: {e}")
-        return JSONResponse(content={"error": "internal error while forwarding profile request"}, status_code=500)
+    async def shutdown(self, sockets=None):
+        # Uvicorn closes the listener before waiting for requests. A request
+        # still in E or queued on D can need a new connection to /v1/metaserver.
+        state = proxy_state
+        if state is not None and self.config.timeout_graceful_shutdown is not None:
+            state.draining = True
+            accepted = self.server_state.tasks.copy()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.config.timeout_graceful_shutdown
+            while not self.force_exit and (
+                state.req_data_dict or state.prefill_tasks or not accepted.isdisjoint(self.server_state.tasks)
+            ):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    logger.warning("Graceful shutdown timed out with pending layerwise requests")
+                    break
+                await asyncio.sleep(min(0.05, remaining))
+            # The callback drain and Uvicorn cleanup share one time budget.
+            self.config.timeout_graceful_shutdown = max(0.0, deadline - loop.time())
+        await super().shutdown(sockets)
 
 
 if __name__ == "__main__":
     global global_args
     global_args = parse_args()
-    import uvicorn
-
-    uvicorn.run(app, host=global_args.host, port=global_args.port)
+    config = uvicorn.Config(app, host=global_args.host, port=global_args.port, timeout_graceful_shutdown=30)
+    LayerwiseServer(config).run()
