@@ -606,6 +606,8 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
 
 
 def test_turboquant_groups_use_packed_pool_bytes():
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
     tq_spec = AscendSlidingWindowMLASpec(
         block_size=16,
         num_kv_heads=1,
@@ -627,6 +629,13 @@ def test_turboquant_groups_use_packed_pool_bytes():
     config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
+
+    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
+    native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
+    assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
+    native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
+    assert native_config.kv_cache_tensors == config.kv_cache_tensors
+    assert native_config.kv_cache_groups == native_groups
 
 
 @pytest.mark.parametrize("override", [None, 11])
