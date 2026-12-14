@@ -1599,6 +1599,8 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     """Worker-side framework for Mooncake pull transfers."""
 
     receiving_thread_cls: type[MooncakePullRecvingThread] | None = None
+    _local_bench_filler: Any = None
+    _local_bench_groups: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -1608,7 +1610,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     ) -> None:
         self._local_bench_filler = None
         self._local_bench_finished: set[str] = set()
-        self._local_bench_groups: tuple[int, ...] = ()
+        self._local_bench_groups = ()
         self._recving_thread: MooncakePullRecvingThread | None = None
         transfer = vllm_config.kv_transfer_config
         if transfer is not None and transfer.get_from_extra_config("local_decode_benchmark", False):

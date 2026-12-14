@@ -396,6 +396,8 @@ class MooncakeSchedulerRecvingThread(threading.Thread):
 class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Scheduler-side Mooncake pull connector implementation."""
 
+    _local_decode_benchmark: bool = False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
