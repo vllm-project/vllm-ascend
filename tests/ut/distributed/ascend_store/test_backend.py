@@ -1817,6 +1817,17 @@ class TestMemcacheBackendMethods(unittest.TestCase):
                 b.store.batch_get_key_info.return_value = infos
                 self.assertIs(b.batch_get_key_info(["k1", "k2"]), infos)
 
+    def test_memcache_splits_expanded_queries_and_rejects_short_batches(self):
+        backend = self._make_backend()
+        keys = [str(i) for i in range(1025)]
+        expected = [i % 3 == 0 for i in range(len(keys))]
+        backend.store.batch_is_exist.side_effect = lambda batch: [expected[int(k)] for k in batch]
+        self.assertEqual(backend.exists(keys), expected)
+        self.assertEqual([len(c.args[0]) for c in backend.store.batch_is_exist.call_args_list], [512, 512, 1])
+        backend.store.batch_is_exist.side_effect = [[1] * 512, [1] * 511]
+        with self.assertRaisesRegex(ValueError, "Incomplete MMC"):
+            backend.exists(keys)
+
     def test_exists(self):
         b = self._make_backend()
         b.store.batch_is_exist.return_value = [1]

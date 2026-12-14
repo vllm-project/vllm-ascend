@@ -83,6 +83,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if self.layerwise_backend is not None and self.layerwise_data_plane is not None
             else None
         )
+        if (
+            self.use_layerwise_transfer
+            and self.backend_name == "memcache"
+            and self.kv_role == "kv_producer"
+            and self.pp_size > 1
+            and self.tp_size == 1
+            and self.pcp_size == self.dcp_size > 1
+            and self.layerwise_keys.group_pp_ranks is None
+        ):
+            raise ValueError("Missing layerwise PP worker projections")
         if self.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
         parallel_config = vllm_config.parallel_config
