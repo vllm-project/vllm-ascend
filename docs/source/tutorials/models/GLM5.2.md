@@ -12,7 +12,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, PP2 Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-GLM-5.2 and GLM-5.3 are officially supported in vLLM Ascend v0.30.0.
+GLM-5.3 is officially supported in vLLM Ascend v0.34.0.
 The GLM-5.3 PD examples for 950DT and the A3 16K–128K examples
 target v0.34.0 and main. Other examples follow the `releases/v0.30.0`
 deployment configurations.
