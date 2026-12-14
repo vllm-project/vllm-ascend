@@ -24,7 +24,7 @@ import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed import get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -1638,6 +1638,12 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # V1 transfers physical block IDs. D2RH inherits this class but
+        # exchanges block hashes and needs its own compatibility contract.
+        return kv_transfer_config.kv_connector == "MooncakeConnectorV1"
+
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
