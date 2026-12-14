@@ -291,3 +291,24 @@ def test_cached_final_token_preserves_full_draft_width(
     output = scheduler.schedule()
     assert output.num_scheduled_tokens[request.request_id] == expected
     assert output.scheduled_spec_decode_tokens.get(request.request_id, []) == [-1] * (expected - 1)
+
+
+def test_copy_scheduler_requires_ready_decode(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_ascend.core.copy_scheduler import AscendCopyScheduler, AsyncScheduler
+
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", lambda self, req, count, *args: count)
+    scheduler = object.__new__(AscendCopyScheduler)
+    scheduler._give_decode_turn = True
+    scheduler._ready_decodes = 0
+    scheduler.num_spec_tokens = 3
+    scheduler.mamba_has_prefill_checkpoint_blocks = False
+    prompt = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=2048)
+    decode = SimpleNamespace(num_computed_tokens=2048, num_prompt_tokens=2048)
+    split = scheduler._mamba_block_aligned_split
+    assert split(prompt, 768, 1280) == 768
+    assert split(decode, 4) == 4
+    assert split(prompt, 768, 1280) == 0
+    assert scheduler._deferred_admission
+    assert split(prompt, 768, 1280, 1) == 768

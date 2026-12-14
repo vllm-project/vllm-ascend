@@ -473,6 +473,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         context = getattr(vllm_config.compilation_config, "static_forward_context", {}) or {}
+        scheduler = getattr(getattr(vllm_config, "scheduler_config", None), "scheduler_cls", None)
+        self._cross_checkpoint_enabled = scheduler == "vllm_ascend.core.copy_scheduler.AscendCopyScheduler" or (
+            getattr(scheduler, "__module__", None) == "vllm_ascend.core.copy_scheduler"
+            and getattr(scheduler, "__name__", None) == "AscendCopyScheduler"
+        )
         self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
         if self._ascend_gdn_checkpoints and (
             not layer_names
@@ -1340,7 +1345,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
                     )
                     prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                checkpoint = _build_cross_checkpoint(self.checkpoint_builder, m, prefill_rows)
+                checkpoint = (
+                    _build_cross_checkpoint(self.checkpoint_builder, m, prefill_rows)
+                    if getattr(self, "_cross_checkpoint_enabled", False)
+                    else self.checkpoint_builder.build(m, prefill_rows)
+                )
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint_template = checkpoint

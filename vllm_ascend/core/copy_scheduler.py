@@ -74,7 +74,12 @@ class AscendCopyScheduler(AsyncScheduler):
             self.kv_cache_manager = manager
             for m in manager.coordinator.single_type_managers:
                 if hasattr(m, "_ascend_cross_plan"):
-                    m._ascend_cross_plan.clear()
+                    del m._ascend_cross_plan
+                    if m._ascend_restore_allocate is None:
+                        del m.allocate_new_blocks
+                    else:
+                        m.allocate_new_blocks = m._ascend_restore_allocate
+                    del m._ascend_restore_allocate
         if probe.owners and out.kv_cache_block_copies:
             out._ascend_cow_owners = probe.owners
         if self.mamba_has_prefill_checkpoint_blocks and self.mamba_partial_cache_hit:
@@ -168,6 +173,7 @@ class AscendCopyScheduler(AsyncScheduler):
 
 def _bind_cross_plan(manager):
     original = manager.allocate_new_blocks
+    manager._ascend_restore_allocate = vars(manager).get("allocate_new_blocks")
     plans = manager._ascend_cross_plan = {}
 
     def allocate(request_id, num_tokens, num_tokens_main_model):
