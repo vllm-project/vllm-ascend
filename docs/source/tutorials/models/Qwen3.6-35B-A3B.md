@@ -372,7 +372,11 @@ export HCCL_EXEC_TIMEOUT=204
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
-mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+   [ ! -d "$mooncake_dir" ]; then
+  printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+  exit 1
+fi
 export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
@@ -464,7 +468,11 @@ export HCCL_EXEC_TIMEOUT=204
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_HOST_IP="$local_ip"
 export VLLM_KV_CACHE_LAYOUT=HND
-mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+   [ ! -d "$mooncake_dir" ]; then
+  printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+  exit 1
+fi
 export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8-mxfp8 \
@@ -622,7 +630,11 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
-    mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+       [ ! -d "$mooncake_dir" ]; then
+      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+      exit 1
+    fi
     export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
@@ -726,7 +738,11 @@ HTTP health checks confirm only that the processes are ready; they do not verify
     export HCCL_CONNECT_TIMEOUT=120
     export VLLM_HOST_IP="$local_ip"
     export VLLM_KV_CACHE_LAYOUT=HND
-    mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')" ||
+       [ ! -d "$mooncake_dir" ]; then
+      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+      exit 1
+    fi
     export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
     vllm serve /mnt/weight/Qwen3.6-35B-A3B-w8a8 \
