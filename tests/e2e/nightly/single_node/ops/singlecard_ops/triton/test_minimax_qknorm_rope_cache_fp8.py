@@ -5,6 +5,7 @@
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from vllm.triton_utils import tl, triton
 
 from tests.e2e.pull_request.one_card.test_minimax_qknorm_rope_cache import (
     isolated_fused_kernel,  # noqa: F401
@@ -133,11 +134,31 @@ def test_fp8_query_matches_native_bf16_clamp_cast(tokens, q_heads, layout, index
         assert (query.float().abs() == 448).any().item()
 
 
+@triton.jit
+def _store_fp8(src, dst):
+    offsets = tl.arange(0, 128)
+    tl.store(dst + offsets, tl.load(src + offsets))
+
+
+@pytest.fixture(scope="module")
+def fp8_store_preserves_nan():
+    require_fp8_device()
+    # Ascend FP8 stores can preserve NaN or map it to +0 depending on the
+    # compiler. Check the conversion independently of the fused kernel.
+    src = torch.full((128,), float("nan"), device="npu", dtype=torch.float32)
+    dst = torch.empty_like(src, dtype=torch.float8_e4m3fn)
+    _store_fp8[(1,)](src, dst)
+    result = dst.cpu()
+    if torch.isnan(result.float()).all():
+        return True
+    assert (result.view(torch.uint8) == 0).all(), "Expected FP8 NaNs or positive zeros"
+    return False
+
+
 @pytest.mark.parametrize("q_heads", [8, 16])
 @pytest.mark.parametrize("layout", ["dense", "packed"])
 @torch.inference_mode()
-def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
-    require_fp8_device()
+def test_fp8_query_matches_nan_conversion_and_saturates_infinities(q_heads, layout, fp8_store_preserves_nan):
     args, kwargs = make_fp8_case(tokens=128, q_heads=q_heads, layout=layout)
     head_dim = args[3].numel()
     rotary_dim = args[1].shape[-1]
@@ -151,7 +172,10 @@ def test_fp8_query_preserves_nan_and_saturates_infinities(q_heads, layout):
     main_q[:, :, zero_dim] = 0.0
     main_q[:, :, zero_dim + 1] = -0.0
     baseline_q, baseline_iq = minimax_qknorm_rope_cache(*args, **kwargs)
-    expected = baseline_q.clamp(-448, 448).to(torch.float8_e4m3fn).cpu()
+    clamped = baseline_q.cpu().clamp(-448, 448)
+    if not fp8_store_preserves_nan:
+        clamped = clamped.masked_fill(clamped.isnan(), 0.0)
+    expected = clamped.to(torch.float8_e4m3fn)
     baseline_heads = baseline_q.cpu().view(-1, q_heads, head_dim)
     # Assert the fixture actually reaches the NaN/Inf conversion boundaries.
     assert torch.isnan(baseline_heads[:, :, rotary_dim]).all()
