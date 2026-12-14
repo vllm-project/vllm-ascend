@@ -27,7 +27,8 @@ def make_request(tokens, unit=2, salt=b""):
 
 def make_scheduler(sizes=(8,), windows=(0,), unit=2, cp=1, state=False):
     scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
-    scheduler._decode_hash_block_size = unit
+    scheduler._request_hash_block_size = unit
+    scheduler.need_truncate = False
     scheduler.pcp_size = cp
     scheduler.dcp_size = 1
     scheduler.group_transfer_info = [
@@ -35,6 +36,30 @@ def make_scheduler(sizes=(8,), windows=(0,), unit=2, cp=1, state=False):
         for size, window in zip(sizes, windows)
     ]
     return scheduler
+
+
+@pytest.mark.parametrize("with_block_hashes", [True, False])
+def test_decode_keys_cover_only_the_tokens_written_by_truncated_prefill(with_block_hashes):
+    scheduler = make_scheduler(sizes=(8, 8), windows=(0, 1))
+    scheduler.group_transfer_info.append(
+        d2rh.GroupTransferInfo(tokens_per_block=8, blocks_per_window=0, is_state_group=True)
+    )
+    scheduler.need_truncate = True
+
+    def hashes(tokens):
+        request = make_request(tokens)
+        if not with_block_hashes:
+            del request.block_hashes
+        return scheduler._d2rh_get_decode_block_hashes(request, ([1, 2], [3], [4]))
+
+    # P writes 15 tokens, then 16. Only the first page is reusable.
+    prefix = list(range(16))
+    partial = hashes(prefix)
+    full = hashes(prefix + [16])
+    assert all(key is not None for group in full for key in group)
+    assert partial[0][0] == full[0][0]
+    assert partial[0][1] != full[0][1]
+    assert full == hashes(prefix + [99])
 
 
 def test_shared_prefix_keys_ignore_request_length_and_physical_block_ids():
@@ -65,6 +90,33 @@ def test_cache_identity_in_request_hash_is_preserved():
     first = scheduler._d2rh_get_decode_block_hashes(make_request(list(range(24)), salt=b"a"), ([1, 2, 3],))
     other = scheduler._d2rh_get_decode_block_hashes(make_request(list(range(24)), salt=b"b"), ([1, 2, 3],))
     assert all(a != b for a, b in zip(first[0], other[0]))
+
+
+@pytest.mark.parametrize("state", [False, True])
+@pytest.mark.parametrize("field", ["mm_features", "prompt_embeds", "lora_request", "cache_salt", None])
+def test_short_prompt_requires_more_than_token_ids_for_extra_inputs(state, field):
+    scheduler = make_scheduler(sizes=(128,), unit=128, state=state)
+    blocks = ([7],)
+    request = make_request([1, 2] + [151655] * 64 + [3, 4], unit=128)
+    if field:
+        setattr(request, field, [SimpleNamespace(identifier="image-A")] if field == "mm_features" else object())
+    for hashes in (
+        scheduler._d2rh_get_transfer_block_hashes(request, blocks, blocks),
+        scheduler._d2rh_get_decode_block_hashes(request, blocks),
+    ):
+        assert (hashes[0][0] is None) == (field is not None)
+
+
+def test_media_in_partial_tail_leaves_complete_page_cacheable():
+    scheduler = make_scheduler()
+    request = make_request(list(range(9)))
+    request.mm_features = [SimpleNamespace(identifier="image-B", mm_position=SimpleNamespace(offset=8, length=1))]
+    blocks = ([7, 8],)
+    for hashes in (
+        scheduler._d2rh_get_transfer_block_hashes(request, blocks, blocks),
+        scheduler._d2rh_get_decode_block_hashes(request, blocks),
+    ):
+        assert hashes[0][0] and hashes[0][1] is None
 
 
 def test_runtime_request_hasher_preserves_prefix_salt_and_partial_tail():
@@ -128,7 +180,7 @@ def test_missing_hash_information_retains_legacy_fallback(mode):
     scheduler = make_scheduler()
     request = make_request(list(range(25)))
     if mode == "missing_unit":
-        scheduler._decode_hash_block_size = None
+        scheduler._request_hash_block_size = None
     elif mode == "missing_hashes":
         del request.block_hashes
     elif mode == "short_hashes":

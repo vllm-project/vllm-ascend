@@ -242,6 +242,28 @@ class IncompleteNonStreamResponseError(RuntimeError):
     """Raised when a non-streaming decode backend ends its response without a
     complete JSON document (empty, sentinel-only or truncated body)."""
 
+    code = "decode_backend_incomplete"
+
+
+class InvalidDecodeUsageError(RuntimeError):
+    code = "decode_backend_invalid_usage"
+
+
+def _decode_completion_tokens(usage: object) -> int | None:
+    """Validate decoder counters before forwarding usage or computing a retry budget."""
+    if usage is None:
+        return None
+    if not isinstance(usage, dict):
+        raise InvalidDecodeUsageError("Decode backend returned invalid usage")
+    for name in ("prompt_tokens", "total_tokens", "completion_tokens"):
+        count = usage.get(name, 0)
+        if name == "completion_tokens" and count is None:
+            continue
+        # JSON booleans are Python integers but cannot represent token counts.
+        if type(count) is not int or count < 0:
+            raise InvalidDecodeUsageError(f"Decode backend returned invalid usage.{name}")
+    return usage.get("completion_tokens")
+
 
 # Add uvloop for faster event loop if available
 try:
@@ -840,7 +862,7 @@ async def _handle_completions(api: str, request: Request):
                             elif retry_count and "id" in chunk_json and chunk_json["id"] != public_response_id:
                                 chunk_json["id"] = public_response_id
                                 changed = True
-                            usage = chunk_json.get("usage") or {}
+                            reported_tokens = _decode_completion_tokens(chunk_json.get("usage"))
                             choices = chunk_json.get("choices", [])
                             if not choices:
                                 if not stream_flag:
@@ -878,11 +900,11 @@ async def _handle_completions(api: str, request: Request):
                                         changed = True
 
                             stop_reason = choice.get("stop_reason")
-                            completion_tokens = (
-                                (completion_tokens + 1)
-                                if stream_flag
-                                else (completion_tokens + usage.get("completion_tokens", 0))
-                            )
+                            # Only streaming responses can have a separate recompute marker.
+                            if stream_flag:
+                                completion_tokens += int(stop_reason != "recomputed" or bool(content))
+                            else:
+                                completion_tokens += reported_tokens or 0
                             if stop_reason == "recomputed":
                                 if not chat_flag and not isinstance(origin_prompt, str):
                                     raise RecomputeUnsupportedError(
@@ -908,6 +930,13 @@ async def _handle_completions(api: str, request: Request):
                                     raise RecomputeUnsupportedError(
                                         "Cannot replay a recomputed multi-choice or batched completion"
                                     )
+                                if retry_count >= max(1, global_args.max_retries):
+                                    raise RecomputeUnsupportedError("Decoder recomputation limit reached")
+                                if not stream_flag and reported_tokens is None:
+                                    raise RecomputeUnsupportedError("Cannot recompute without usage.completion_tokens")
+                                remaining = origin_max_tokens - completion_tokens
+                                if remaining <= 0:
+                                    raise RecomputeUnsupportedError("No generation budget left for recomputation")
                                 retry = True
                                 retry_count += 1
                                 previous_max_tokens = req_data.get("max_tokens", origin_max_tokens)
@@ -920,7 +949,7 @@ async def _handle_completions(api: str, request: Request):
                                     )
                                 else:
                                     req_data["prompt"] = origin_prompt + generated_token
-                                req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
+                                req_data["max_tokens"] = remaining
                                 logger.info(
                                     "[PD-RECOMPUTE] request goes back to P: request_id=%s, prefiller=%s, "
                                     "retry_count=%d, generated_chars=%d, %s=%d, max_tokens=%s->%s",
@@ -1002,7 +1031,7 @@ async def _handle_completions(api: str, request: Request):
                     # the error here would answer with a truncated JSON body, or
                     # an empty 200 when the response never started, so surface it.
                     raise
-                error_code = e.code if isinstance(e, RecomputeUnsupportedError) else "500"
+                error_code = e.code if isinstance(e, (RecomputeUnsupportedError, InvalidDecodeUsageError)) else "500"
                 yield encode_response({"error": {"message": str(e), "type": "server_error", "code": error_code}}, True)
                 yield b"data: [DONE]\n\n"
             finally:
@@ -1043,14 +1072,14 @@ async def _handle_completions(api: str, request: Request):
                     }
                 },
             )
-        if isinstance(e, IncompleteNonStreamResponseError):
+        if isinstance(e, (IncompleteNonStreamResponseError, InvalidDecodeUsageError)):
             return JSONResponse(
                 status_code=502,
                 content={
                     "error": {
                         "message": str(e),
                         "type": "upstream_error",
-                        "code": "decode_backend_incomplete",
+                        "code": e.code,
                     }
                 },
             )

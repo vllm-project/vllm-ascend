@@ -219,6 +219,41 @@ def test_json_response_retry_at_eof():
     assert result["choices"][0]["text"] == "firstsecond"
 
 
+@pytest.mark.parametrize(
+    ("stream", "usage", "code"),
+    [
+        (False, [], "decode_backend_invalid_usage"),
+        (False, {"completion_tokens": -1}, "decode_backend_invalid_usage"),
+        (False, {"completion_tokens": 1.5}, "decode_backend_invalid_usage"),
+        (True, {"prompt_tokens": True}, "decode_backend_invalid_usage"),
+        (True, {"total_tokens": "1"}, "decode_backend_invalid_usage"),
+        (False, {}, "recompute_unsupported"),
+        (False, {"completion_tokens": None}, "recompute_unsupported"),
+        (False, {"completion_tokens": 21}, "recompute_unsupported"),
+    ],
+)
+def test_recompute_rejects_invalid_usage_before_replay(stream, usage, code):
+    choice = {"text": "first", "stop_reason": "recomputed"}
+    frame = proxy.encode_response({"choices": [choice], "usage": usage}, stream)
+    chunks = asyncio.run(_run_proxy([[frame], [_frame("unexpected replay")]], stream=stream))
+    assert json.loads(chunks[0][6:] if stream else chunks[0])["error"]["code"] == code
+    if stream:
+        assert chunks[1:] == [DONE]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_recompute_without_progress_is_bounded(stream):
+    choice = {"text": "", "stop_reason": "recomputed"}
+    usage = {"completion_tokens": None if stream else 0}
+    frame = proxy.encode_response({"choices": [choice], "usage": usage}, stream)
+    chunks = asyncio.run(_run_proxy([[frame], [frame], [_frame("unexpected replay")]], stream=stream))
+    error = json.loads(chunks[0][6:] if stream else chunks[0])["error"]
+    assert error["code"] == "recompute_unsupported"
+    assert "limit reached" in error["message"]
+    if stream:
+        assert chunks[1:] == [DONE]
+
+
 def test_stream_recompute_offsets_use_logprob_token_strings():
     def frame(text, tokens, offsets, stop=None):
         return proxy.encode_response(
@@ -859,7 +894,7 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
 
     result = asyncio.run(run())
     budget = 16 if max_tokens is None else max_tokens
-    remaining = budget - 1 if stream else budget
+    remaining = budget - 1
     if chat:
         replayed = "systema" if stream else [{"type": "text", "text": "system"}, {"type": "text", "text": "a"}]
         assert p_requests == d_requests == [(first_message, max_tokens), (replayed, remaining)]
@@ -895,6 +930,7 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
         ({"prompt": [[11, 12]]}, "recompute_unsupported"),
         ({"n": 2}, "recompute_unsupported"),
         ({"prompt": ["hi", "bye"]}, "recompute_unsupported"),
+        ({"max_tokens": 1}, "recompute_unsupported"),
     ],
 )
 def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code):
@@ -917,7 +953,7 @@ def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code
             "stop_reason": "recomputed" if first else "stop",
             "finish_reason": "stop",
         }
-        yield proxy.encode_response({"choices": [choice]}, stream)
+        yield proxy.encode_response({"choices": [choice], "usage": {"completion_tokens": 1}}, stream)
         if stream:
             yield DONE
 

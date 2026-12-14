@@ -20,6 +20,11 @@ for stop strings or `recompute_unsupported` for other unsupported requests.
 Resend the complete request. Previously streamed content belongs to the
 interrupted response.
 
+The layerwise proxy limits recomputations to `--max-retries` (default `3`).
+It stops when the generation budget runs out or a non-streaming decoder omits
+`usage.completion_tokens` on recompute. Invalid token counts cause an HTTP
+`502` response or a streaming error event followed by `[DONE]`.
+
 The `load_balance_proxy_server_example.py` proxy can keep a multi-turn
 conversation on the same prefill endpoint to reuse its prefix cache. Enable
 this optional policy with `--enable-prefill-affinity`:
