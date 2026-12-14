@@ -67,14 +67,16 @@ def _as_float(value: Any, field: str) -> float:
 
 
 def _as_reason_rule(row: dict[str, Any], field: str) -> tuple[str, str]:
-    """Map JSON title/reason onto Incident vocabulary (reason/rule)."""
-    reason = row.get("title")  # short on-call label
-    rule = row.get("reason")  # long rule id
-    if not isinstance(reason, str) or not reason:
+    """Map JSON title and rule_id to Incident detail.reason and detail.rule."""
+    title = row.get("title")
+    rule_id = row.get("rule_id", row.get("reason"))  # Older rule files used reason for the ID.
+    if not isinstance(title, str) or not title:
         raise ValueError(f"pattern.json {field}.title must be a non-empty string")
-    if not isinstance(rule, str) or not rule:
-        raise ValueError(f"pattern.json {field}.reason must be a non-empty string")
-    return reason, rule
+    if not isinstance(rule_id, str) or not rule_id:
+        raise ValueError(f"pattern.json {field}.rule_id must be a non-empty string")
+    if "reason" in row and row["reason"] != rule_id:
+        raise ValueError(f"pattern.json {field} has conflicting rule_id and reason")
+    return title, rule_id
 
 
 def load_pattern_rules(path: str | None = None) -> dict[str, Any]:
@@ -108,7 +110,7 @@ def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
         raise ValueError("pattern.json exact must be a list of length 2")
     exact_params: np.ndarray = np.zeros((2, 3), dtype=np.int32)
     reasons: list[str] = []  # Incident detail.reason (JSON title)
-    rules: list[str] = []  # Incident detail.rule (JSON reason)
+    rules: list[str] = []  # Incident detail.rule (JSON rule_id)
     persist_vals: list[int] = []
     for i, row in enumerate(exact):
         if not isinstance(row, dict):

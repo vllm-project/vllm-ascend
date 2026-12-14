@@ -23,7 +23,7 @@ from vllm_ascend.observability.runtime_guard.native_pattern.rules import load_pa
 
 _COMPILED = load_pattern_rules()
 REASONS = _COMPILED["reasons"]  # short on-call labels (JSON title)
-RULES = _COMPILED["rules"]  # long rule ids (JSON reason)
+RULES = _COMPILED["rules"]  # long rule ids (JSON rule_id)
 
 
 @dataclass

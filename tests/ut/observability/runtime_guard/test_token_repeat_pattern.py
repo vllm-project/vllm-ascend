@@ -686,10 +686,19 @@ class ProductionPatternTests(_PatternFixture):
 
 
 class ResourceValidationTests(unittest.TestCase):
-    def test_unsupported_packaged_rules_fail_at_load(self):
+    def test_pattern_rule_loading(self):
         contents = (Path(rules.__file__).parent / "resources" / "pattern.json").read_text(encoding="utf-8")
         with TemporaryDirectory() as tmp:
+            cfg = json.loads(contents)
+            first = cfg["exact"][0]
+            first["reason"] = first.pop("rule_id")
+            legacy = Path(tmp) / "legacy.json"
+            legacy.write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertEqual(rules.load_pattern_rules(str(legacy))["rules"][0], first["reason"])
+
             for section, key, value in (
+                ("exact", "rule_id", ""),
+                ("exact", "reason", "conflicting-id"),
                 ("feature_windows", "wrep_long", 4096),
                 ("feature_windows", "sdup", 17),
                 ("exact", "pmin", 501),
