@@ -50,7 +50,9 @@
 - The kernels specialize by tiling, layout, and optional inputs. Request and
   query offsets remain runtime values. The request tile rounds the group size
   up to a power of two. Packing uses a wider tile for large query chunks with
-  a small number of requests.
+  a small number of requests. For large INT32 chunks with 128 SWA and 512
+  compressed indices per row, a program can reuse the same request offsets
+  across all five 128-column tiles.
 
 ## Origin and Differences
 

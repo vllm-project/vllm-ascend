@@ -95,6 +95,8 @@ def test_build_prefill_plan(ratio, long_page_rows, query_lengths, seq_lens, firs
         pytest.param([1], 0, 0, 0, torch.int32, True, id="single-token"),
         pytest.param([7, 0, 12], 127, 0, 0, torch.int32, True, id="swa-only"),
         pytest.param([1023, 0, 1024], 4093, 2, 513, torch.int32, True, id="2047-rows"),
+        pytest.param([2048], 126976, 2, 512, torch.int32, False, id="full-row-single-request"),
+        pytest.param([255] * 8 + [9], 126976, 2, 512, torch.int32, True, id="full-row-nine-requests"),
         pytest.param([1023, 1025], 131072, 2, 513, torch.int32, True, id="2048-rows"),
         pytest.param([256] * 7 + [257], 3073, 2, 127, torch.int64, False, id="2049-rows-eight-requests"),
         pytest.param([256] * 8 + [1], 3073, 2, 127, torch.int64, False, id="2049-rows-nine-requests"),
