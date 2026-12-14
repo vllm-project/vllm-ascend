@@ -7,7 +7,7 @@ import base64
 import hashlib
 import json
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,6 +21,7 @@ from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_fre
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FIXED_WEIGHT_SEED,
+    dummy_startup_config,
     fixed_startup_checkpoint,
 )
 
@@ -146,7 +147,6 @@ def reference_signature(
     env_dict: dict[str, str] | None = None,
     payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-    checkpoint_dir: str | None = None,
 ) -> list[tuple[str, tuple[float, ...]]]:
     """Signature of a server that loaded the payload at normal startup.
 
@@ -170,11 +170,10 @@ def reference_signature(
 
     for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
-    checkpoint_context = fixed_startup_checkpoint(source) if checkpoint_dir is None else nullcontext(checkpoint_dir)
     with (
-        checkpoint_context as reference_directory,
+        fixed_startup_checkpoint(source) as checkpoint_dir,
         rlhf_server(
-            reference_directory,
+            checkpoint_dir,
             vllm_serve_args=reference_serve_args(
                 case,
                 port=port,
@@ -280,44 +279,38 @@ def weight_transfer_servers(
     The reference server must release every TP device before the live-update
     server starts. Both use the case's environment and the same generated W.
     """
-    with ExitStack() as stack:
-        model_directory = None
-        if getattr(source, "quant_description", None) is not None:
-            # Preserve loader metadata such as the quantization recipe for dummy startup.
-            model_directory = stack.enter_context(fixed_startup_checkpoint(source))
-        reference = reference_signature(
-            source,
-            case,
-            payload_seed=getattr(source, "seed", FIXED_WEIGHT_SEED),
-            port=get_open_port(),
-            gpu_memory_utilization=gpu_memory_utilization,
-            tensor_parallel_size=tensor_parallel_size,
-            device_index=device_index,
+    reference = reference_signature(
+        source,
+        case,
+        payload_seed=getattr(source, "seed", FIXED_WEIGHT_SEED),
+        port=get_open_port(),
+        gpu_memory_utilization=gpu_memory_utilization,
+        tensor_parallel_size=tensor_parallel_size,
+        device_index=device_index,
+        env_dict=env_dict,
+    )
+    for rank in range(tensor_parallel_size):
+        wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
+    port = get_open_port()
+    with (
+        dummy_startup_config(source) as config_dir,
+        rlhf_server(
+            config_dir or case.model,
+            vllm_serve_args=live_update_serve_args(
+                case,
+                backend=backend,
+                port=port,
+                gpu_memory_utilization=gpu_memory_utilization,
+                tensor_parallel_size=tensor_parallel_size,
+            ),
+            server_host="127.0.0.1",
+            server_port=port,
             env_dict=env_dict,
-            checkpoint_dir=model_directory,
-        )
-        for rank in range(tensor_parallel_size):
-            wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
-        port = get_open_port()
-        serve_args = live_update_serve_args(
-            case,
-            backend=backend,
-            port=port,
-            gpu_memory_utilization=gpu_memory_utilization,
-            tensor_parallel_size=tensor_parallel_size,
-        )
-        server = stack.enter_context(
-            rlhf_server(
-                model_directory if model_directory is not None else case.model,
-                vllm_serve_args=serve_args,
-                server_host="127.0.0.1",
-                server_port=port,
-                env_dict=env_dict,
-            )
-        )
+        ) as server,
+    ):
         # Dummy quantized scales are uninitialized; compare outputs after weights arrive.
         dummy = None
-        if model_directory is None:
+        if config_dir is None:
             dummy = generation_signature(
                 server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
             )
