@@ -1,0 +1,5 @@
+pr: 26024
+entries:
+  - category: feature
+    hardware: [A3]
+    text: Added opt-in support for overlapping host KV refill with packed INT8 sparse attention during HiSparse decode on Ascend A3 using enable_hisparse_c8_overlap.
