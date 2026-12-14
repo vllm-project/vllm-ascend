@@ -209,7 +209,7 @@ def compute_tree_init_state_indices(
         ``[R, slots]`` int32 page ids, in the same request/column order as
         ``state_indices``. The caller packs them token-major, because a row may
         verify fewer than ``slots`` tokens: see
-        ``gdn_attn_builder._pack_tree_rows_to_tokens``.
+        ``tree_attention.gdn_tree._pack_tree_rows_to_tokens``.
 
     A row folded in from a prompt chunk is a linear sequence whose token ``t``
     follows token ``t - 1``: pointing the table at that token's own page makes
