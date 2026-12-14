@@ -101,7 +101,7 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
         if getattr(attn_metadata_builder, "tree_recoverssm", False):
             stamp = getattr(self, "_recoverssm_order_stamp", None)
             if stamp is None:
-                from vllm_ascend.attention.gdn_attn_builder import _StepOrderStamp
+                from vllm_ascend.attention.tree_attention.gdn_tree import _StepOrderStamp
 
                 stamp = self._recoverssm_order_stamp = _StepOrderStamp()
             kwargs["tree_order_stamp"] = stamp
@@ -162,7 +162,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         for index, groups in enumerate(attn_groups):
             for group in groups:
                 builder = group.get_metadata_builder(0)
-                if type(builder) is AscendGDNHostMetadataBuilder:
+                # isinstance, not an exact type check: the tree host
+                # builder (tree_attention/gdn_tree.py) is a subclass and the
+                # tree refresh path must keep finding it here.
+                if isinstance(builder, AscendGDNHostMetadataBuilder):
                     use_full_tree_inputs = full_row and builder.spec_tree_slots == tree_slots
                     builder.select_full_tree_inputs(use_full_tree_inputs, self._gdn_tree_graph_pools)
                     if use_full_tree_inputs and len(groups) == 1:
