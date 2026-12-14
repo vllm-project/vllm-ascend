@@ -2664,6 +2664,17 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    def test_rl_dp_respects_private_host_tables(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                config.parallel_config.data_parallel_size = 2
+                config.engram_config = SimpleNamespace(cpu_offload=True, dp_shared_memory=shared)
+                ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+                ascend_config.rl_config.enabled = True
+                ascend_config.derive_and_validate(config)
+                self.assertIs(config.engram_config.dp_shared_memory, shared)
+
     def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
         topologies = (
             (1, 1, False),
