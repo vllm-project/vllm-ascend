@@ -1,0 +1,4 @@
+pr: 24124
+entries:
+  - category: feature
+    text: Qwen3.8-Flash-Next Prefill producers can now use Mooncake Store for layerwise KV offload with shared buffers. Select the Mooncake backend in AscendStoreConnector, enable layerwise transfer, and set a shared-buffer count below the number of eligible layers.

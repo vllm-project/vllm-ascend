@@ -6,15 +6,15 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2) uses a Mixture-of-Experts (MoE) architecture and targets complex systems engineering and long-horizon agentic tasks. [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) shares its base model with GLM-5.2 but has different post-training. This page covers both models; commands and validation results are version-specific unless explicitly stated otherwise.
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, PP2 Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-GLM-5.2 and GLM-5.3 are officially supported in vLLM-Ascend v0.30.0.
-This guide follows the `releases/v0.30.0` deployment configurations;
-use a build containing the maintenance updates required by the selected scenario.
+GLM-5.2 and GLM-5.3 are officially supported in vLLM Ascend v0.30.0.
+This guide follows the `releases/v0.30.0` deployment configurations.
+Use a build containing the maintenance updates required by the selected scenario.
 
 ## 2 Supported Features
 
@@ -45,7 +45,7 @@ Download the checkpoint from ModelScope for the hardware shown below. A3 and 950
     completed in the next release.
 
 - `GLM-5.2-w8a8c8`: The weights have been verified and are recommended for use on A3. For GLM-5.3, use its own checkpoint and the version-specific commands below; do not apply the GLM-5.2 accuracy or performance results to GLM-5.3.
-- You can use [msmodelslim](https://gitcode.com/Ascend/msmodelslim) to quantize the model directly.
+- You can use [msModelSlim](https://gitcode.com/Ascend/msmodelslim) to quantize the model directly.
 - `GLM-5.2-w4a4c8-mxfp4` (950PR&950DT products, W4A4 MXFP4 mixed-precision quantization): For how the ultra-low-bit quantization preserves accuracy, see the [W4A4C8 FAQ](#q-how-do-the-w4a4c8-ultra-low-bit-quantized-weights-preserve-accuracy).
 
 The checkpoints linked above are already quantized and can be served directly. For self-quantization, follow the installation and command examples in the [msModelSlim quantization guide](https://www.hiascend.com/document/detail/en/mindstudio/2610/TITools/msModelSlim/docs/en/user_guide/feature_guide/quick_quantization_v1/usage.md) and select the configuration for the exact model and target hardware from the [model recipes](https://gitcode.com/Ascend/msmodelslim/tree/master/lab_practice). Do not reuse a different model's YAML file.
@@ -62,6 +62,10 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 
 ## 4 Installation
 
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
@@ -76,30 +80,15 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     export NAME=vllm-ascend
 
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
     --name $NAME \
     --net=host \
     --shm-size=1g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci_manager \
-    --device /dev/hisi_hdc \
-    --device /dev/ummu \
-    --device /dev/uburma \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     -v /etc/hixlep/:/etc/hixlep/ \
     -v /root/.cache:/root/.cache \
     -v /usr/local/sbin:/usr/local/sbin \
-    -v /usr/local/dcmi:/usr/local/dcmi \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/bin/urma_admin:/usr/bin/urma_admin \
     -v /lib/route.conf:/lib/route.conf \
     -itd $IMAGE bash
     ```
@@ -116,34 +105,11 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     # Run the container using the defined variables
     # If you use Docker bridge networking, expose the required ports for multi-node communication in advance.
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-15 \
     --name $NAME \
     --net=host \
     --shm-size=1g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci8 \
-    --device /dev/davinci9 \
-    --device /dev/davinci10 \
-    --device /dev/davinci11 \
-    --device /dev/davinci12 \
-    --device /dev/davinci13 \
-    --device /dev/davinci14 \
-    --device /dev/davinci15 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
-    -v /usr/local/dcmi:/usr/local/dcmi \
     -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-    -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-    -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-    -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-    -v /etc/ascend_install.info:/etc/ascend_install.info \
     -v /root/.cache:/root/.cache \
     -it $IMAGE bash
     ```
@@ -158,20 +124,10 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     export NAME=vllm-ascend
 
     docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
     --name $NAME \
     --net=host \
     --shm-size=500g \
-    --device /dev/davinci0 \
-    --device /dev/davinci1 \
-    --device /dev/davinci2 \
-    --device /dev/davinci3 \
-    --device /dev/davinci4 \
-    --device /dev/davinci5 \
-    --device /dev/davinci6 \
-    --device /dev/davinci7 \
-    --device /dev/davinci_manager \
-    --device /dev/devmm_svm \
-    --device /dev/hisi_hdc \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
     -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
     -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
@@ -210,7 +166,7 @@ are not interchangeable.
 | `--max-model-len` | Maximum total sequence length in tokens, including input and generated output. Requests must fit this limit and the available KV cache capacity. |
 | `--max-num-seqs`, `--max-num-batched-tokens` | Scheduler limits for sequences and tokens processed in an iteration, respectively. These are per engine, not aggregate proxy limits; tune them together with context length and memory capacity. |
 | `--gpu-memory-utilization` | Fraction of device memory budgeted to the model executor. Despite the flag name, it also applies to the NPU backend. Leave room for communication buffers and other device allocations. |
-| `--quantization ascend` | Selects the Ascend quantization loader for ModelSlim checkpoints. Use weights matching the selected hardware and quantization format. |
+| `--quantization ascend` | Selects the Ascend quantization loader for msModelSlim checkpoints. Use weights matching the selected hardware and quantization format. |
 | `--kv-cache-dtype`, `--attention_config.indexer_kv_dtype` | Select the attention and indexer KV cache formats. Follow the selected checkpoint and hardware example; the supported formats differ across platforms. |
 | `--tool-call-parser glm47`, `--enable-auto-tool-choice` | Parse tool calls and allow automatic tool selection. Configure them on both API-serving roles in a PD deployment. |
 | `--reasoning-parser` | Separates reasoning from the final answer. Use the parser in the selected example (`glm47` or `glm45`); do not infer it from the tool-call parser name. |
@@ -404,7 +360,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
 
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export HCCL_BUFFSIZE=1200
 
@@ -491,7 +447,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
 
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export HCCL_BUFFSIZE=1200
 
@@ -729,7 +685,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_SOCKET_IFNAME=$nic_name
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -796,7 +752,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_SOCKET_IFNAME=$nic_name
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=120
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -884,6 +840,13 @@ Use `scheduler_config.enable_balance_scheduling` and
 The scheduler setting belongs under `scheduler_config` (the top-level form
 is deprecated); `fuse_muls_add` belongs under `ascend_compilation_config`.
 
+Balance scheduling itself is deprecated as of v0.33.0 and planned for removal
+in a future release. Enabled configurations remain active with a startup warning.
+Set `scheduler_config.enable_balance_scheduling=false` and remove the legacy
+top-level key to disable the global admission gate across DP ranks. This can
+change throughput, TTFT, and TPOT; remeasure them for your workload. See
+[RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
+
 **A2-specific environment variables:**
 
 - `CPU_AFFINITY_CONF=1`: Enables CPU core affinity binding for worker processes.
@@ -906,8 +869,8 @@ Topology, role-specific limits and connector settings are explained in each
 hardware tab; apply only the settings for the selected platform.
 
 The proxy commands below use the source tree bundled in the official
-vLLM-Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
-host, run them inside a vLLM-Ascend container. For a source installation,
+vLLM Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
+host, run them inside a vLLM Ascend container. For a source installation,
 replace that prefix with the actual checkout directory.
 
 Select the hardware tab below for the prefill and decode topology. Prefill and decode run on separate node groups and exchange KV cache through Mooncake.
@@ -1021,7 +984,7 @@ layerwise setting and topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -1132,7 +1095,7 @@ layerwise setting and topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -1241,7 +1204,7 @@ layerwise setting and topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1800
 
@@ -1404,16 +1367,16 @@ layerwise setting and topology.
       `--prefill-context-parallel-size 8` define
       each Prefill instance, with `VLLM_PP_LAYER_PARTITION="42,36"` across
       two nodes. Two instances use four Prefill nodes in total.
-      `PP_MASTER_IP` is P0 for the first instance and P2 for the second;
-      only PP rank 0 in each instance exposes its Prefill API.
+      `PP_MASTER_IP` is P0 for the first instance and P2 for the second.
+      Only PP rank 0 in each instance exposes its Prefill API.
     - The Decode launcher uses `--dp-size 16`, `--tp-size 1`, and
       `--dp-size-local 8`: eight local ranks on each of two nodes.
-      `--dp-address` and `--dp-rpc-port` must match across Decode nodes;
+      `--dp-address` and `--dp-rpc-port` must match across Decode nodes.
       `--dp-rank-start` assigns their disjoint global rank ranges.
     - `--vllm-start-port 8000` assigns Decode API ports `8000-8007` on
       each node. Register all 16 endpoints with the proxy.
     - Both roles use `--max-model-len 135000`. Prefill sets
-      `--max-num-seqs 500` and `--max-num-batched-tokens 16384`;
+      `--max-num-seqs 500` and `--max-num-batched-tokens 16384`.
       Decode sets `60` and `360`, respectively, per engine.
     - Both roles use FP8 attention and indexer KV caches. Prefill uses
       `deepseek_mtp` with one speculative token and `--enforce-eager`.
@@ -1560,7 +1523,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -1661,7 +1624,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -1761,7 +1724,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -1849,7 +1812,7 @@ layerwise setting and topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -2105,7 +2068,7 @@ layerwise setting and topology.
 
     If the installed Mooncake worker rejects a missing local DP rank, see
     [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility)
-    and check the active vLLM-Ascend installation on every Prefill node
+    and check the active vLLM Ascend installation on every Prefill node
     before starting the group.
 
     ```shell
@@ -2137,7 +2100,7 @@ layerwise setting and topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=7200
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2232,7 +2195,7 @@ layerwise setting and topology.
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=7200
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=7200
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2332,8 +2295,8 @@ layerwise setting and topology.
     ###### Start the Proxy
 
     Wait for P0:8077 and all sixteen Decode APIs on ports 10010-10013 to
-    answer `GET /v1/models`. Confirm in the logs that P1-P3 have joined;
-    headless nodes do not expose HTTP APIs. When HTTP proxy variables are
+    answer `GET /v1/models`. Confirm in the logs that P1-P3 have joined.
+    Headless nodes do not expose HTTP APIs. When HTTP proxy variables are
     set, use `curl --noproxy '*'` for business-IP checks to avoid proxy
     interception and HTTP 403 responses. For example, check P0 as follows,
     then check each Decode endpoint in the same way:
@@ -2402,7 +2365,7 @@ layerwise setting and topology.
     If the installed worker still contains the unconditional `None` check
     shown below, apply the following change to
     `vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py`
-    in the vLLM-Ascend installation used by **every Prefill node** before
+    in the vLLM Ascend installation used by **every Prefill node** before
     launching the scripts. It infers local rank 0 only when
     `data_parallel_size_local == 1`; multiple-local-rank configurations
     still require an explicit local rank.
@@ -2467,6 +2430,47 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     This GLM-5.3 W8A8C8 MXFP8 example uses one PP2/TP1/PCP8 Prefill instance across P0/P1 and a DP16/TP1 Decode group across D0/D1. Only P0 exposes a Prefill API; P1 is headless. Both roles use a 135,000-token limit, prefix caching and direct layerwise Mooncake transfer. AscendStore uses MemCache; Decode also offloads preempted KV cache to CPU.
 
+    Use the following MemCache configuration for this scenario. Replace
+    `<METADATA_SERVICE_IP>` with the metadata host address in all three files.
+    Point `MMC_LOCAL_CONFIG_PATH` to the role-specific local configuration.
+
+    Prefill local configuration:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
+    ock.mmc.local_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    Decode local configuration:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
+    ock.mmc.local_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 16GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ubsio.standalone.device_count = 1
+    ```
+
+    Metadata service configuration:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
+    ock.mmc.meta_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
+    ock.mmc.meta_service.metrics_url = http://<METADATA_SERVICE_IP>:39102
+    ock.mmc.meta.ha.enable = false
+    ock.mmc.log_level = info
+    ```
+
     ###### Prepare the Scripts
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
@@ -2513,7 +2517,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -2599,8 +2603,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
                           "use_layerwise": true,
-                          "consumer_is_to_load": false,
-                          "consumer_is_to_put": false
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2655,7 +2658,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -2741,8 +2744,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                           "backend": "memcache",
                           "lookup_rpc_port": "520",
                           "use_layerwise": true,
-                          "consumer_is_to_load": false,
-                          "consumer_is_to_put": false
+                          "layerwise_prefetch_layers": 4
                         }
                       }
                     ]
@@ -2796,7 +2798,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1800
 
@@ -2876,9 +2878,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                         "kv_connector_extra_config": {
                           "backend": "memcache",
                           "lookup_rpc_port": "'"$((600 + $4))"'",
-                          "use_layerwise": false,
-                          "consumer_is_to_load": false,
-                          "consumer_is_to_put": false
+                          "use_layerwise": false
                         }
                       },
                       {
@@ -2953,7 +2953,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     D0_IP="<D0_IP>"
     D1_IP="<D1_IP>"
 
-    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
         --host 0.0.0.0 --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
         --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
@@ -2977,7 +2977,13 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     - `MultiConnector` combines direct layerwise `MooncakeConnectorV2`
       transfer with `AscendStoreConnector`. Base KV ports are `29100` on
       Prefill and `29200` on Decode. AscendStore uses layerwise operation
-      on Prefill only; both consumer load/put flags are disabled.
+      on Prefill only.
+    - Both Prefill scripts set `"layerwise_prefetch_layers": 4` in
+      `AscendStoreConnector` to overlap DRAM reads for upcoming layers with computation.
+    - To enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup),
+      set `"use_scheduler_lookup": true` in `AscendStoreConnector.kv_connector_extra_config`
+      on both Prefill nodes. This reduces the host-side preparation workers do
+      before each forward pass.
     - Decode also uses `PreemptOffloadConnector` with 4 GiB of CPU memory
       per rank (32 GiB per eight-rank node). MemCache lookup ports are
       `520` on Prefill and `600 + DP rank` on Decode.
@@ -3078,7 +3084,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3200,7 +3206,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3322,7 +3328,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3433,7 +3439,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -3647,7 +3653,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     The check must print:
 
-    ```text
+    ```output
     200000
     ```
 
@@ -3733,7 +3739,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export VLLM_HOST_IP="$LOCAL_IP"
     export HCCL_IF_IP="$LOCAL_IP"
@@ -3857,7 +3863,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-    export HCCL_EXEC_TIMEOUT=1800
+    export HCCL_EXEC_TIMEOUT=3600
     export HCCL_CONNECT_TIMEOUT=1800
     export ASCEND_TRANSFER_TIMEOUT=10000
     export VLLM_HOST_IP="$LOCAL_IP"
@@ -4077,7 +4083,7 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
@@ -4193,7 +4199,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
             export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
-            export DYNAMIC_EPLB=true
 
             unset ftp_proxy
             unset https_proxy
@@ -4210,7 +4215,7 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_RPC_TIMEOUT=3600000
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=900
 
@@ -4431,7 +4436,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -4534,7 +4539,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -4636,7 +4641,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -4727,7 +4732,7 @@ Select the tab that matches your deployment hardware.
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
             export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
-            export HCCL_EXEC_TIMEOUT=1800
+            export HCCL_EXEC_TIMEOUT=3600
             export HCCL_CONNECT_TIMEOUT=1800
             export ASCEND_TRANSFER_TIMEOUT=10000
             export MC_TRANSFER_TIMEOUT=120
@@ -5035,7 +5040,7 @@ request; reserve output tokens within the 1,048,576-token context limit.
 
 ### 9.3 TurboQuant KV Cache for GLM-5.2 and GLM-5.3
 
-Use a build of the selected vLLM-Ascend version containing packed
+Use a build of the selected vLLM Ascend version containing packed
 SFA TurboQuant support for Model Runner V2. Keep
 `VLLM_USE_V2_MODEL_RUNNER=1` when enabling this cache format.
 Use `--dtype bfloat16` on A2/A3 and disable xLite graph mode.
@@ -5051,7 +5056,7 @@ This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md); this chapter only covers model-specific issues.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This chapter covers model-specific issues and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q: How to enable function calling for GLM-5.2 and GLM-5.3?
 
@@ -5067,7 +5072,7 @@ parsing, and automatic tool selection, respectively:
 
 ### Q: How do the W4A4C8 ultra-low-bit quantized weights preserve accuracy?
 
-A: For 950PR&950DT products, the W4A4C8 weights of GLM-5.2 are quantized with [msmodelslim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/glm_5_2/glm_5_2_w4a4c8_mxfp4.yaml). The quantization pipeline first applies QuaRot rotation and FlexSmoothQuant smoothing to suppress activation outliers, and then quantizes the model with a mixed-precision strategy: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
+A: For 950PR&950DT products, the W4A4C8 weights of GLM-5.2 are quantized with [msModelSlim](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/glm_5_2/glm_5_2_w4a4c8_mxfp4.yaml). The quantization pipeline first applies QuaRot rotation and FlexSmoothQuant smoothing to suppress activation outliers, and then quantizes the model with a mixed-precision strategy: only the modules that dominate the parameter count are quantized to 4 bit, while precision-sensitive modules fall back to higher precision or are not quantized at all.
 
 | Module | Quantization configuration |
 | ------ | -------------------------- |
@@ -5088,4 +5093,8 @@ For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 
 No. Keep thinking enabled for the GLM-5.3 commands on this page. If thinking is disabled for GLM-5.3,
 the model still generates reasoning text. vLLM returns this text in the
-`content` field, while vLLM-Ascend returns it in the `reasoning` field.
+`content` field, while vLLM Ascend returns it in the `reasoning` field.
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

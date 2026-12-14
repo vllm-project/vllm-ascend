@@ -1,0 +1,4 @@
+pr: 24179
+entries:
+  - category: bugfix
+    text: Restore per-group KV cache block sizes for hybrid attention, including sharded target and replicated draft caches.

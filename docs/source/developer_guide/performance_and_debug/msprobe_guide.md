@@ -14,7 +14,7 @@ For more details, see [Ascend/msprobe](https://gitcode.com/Ascend/msprobe).
 
 ## 1. Prerequisites
 
-### 1.1 Install msprobe
+### 1.1 Install msProbe
 
 Install msprobe with pip:
 
@@ -24,7 +24,7 @@ pip install mindstudio-probe
 
 ### 1.2 Graph mode dump (optional)
 
-If you need to dump CUDA graphs, you need to install from source code:
+If you need to dump aclgraph data, you need to install from source code:
 
 1. Install `aclgraph_dump` from source code:
 
@@ -61,7 +61,7 @@ Common fields are:
 | `dump_enable` | Dynamic switch for enabling/disabling dump in `PrecisionDebugger` during one running training/inference job. This allows turning dump on or off on demand in the same job.                             |    No    |      ✅       |      ❌       |
 | `list`      | Operator range to sample. An empty list collects every operator.                                                                                                                                            |    No    |      ✅       |      ✅       |
 
-To restrict the operators that are captured, configure the `list` block:
+To restrict the operators that are captured, configure the `scope` and `list` fields in the `statistics` block:
 
 - `scope` (list[str]): In PyTorch PyNative scenarios this field restricts the dump range. Provide two module or API names that follow the tool's naming convention to lock a range; only data between the two names will be dumped. Examples:
 
@@ -302,7 +302,7 @@ Use `msprobe graph_visualize` to build or compare graphs, then open the generate
 
 An L0 `dump.json` contains forward I/O for modules together with parameters. Using PyTorch's `Conv2d` as an example, the network code looks like:
 
-`output = self.conv2(input) # self.conv2 = torch.nn.Conv2d(64, 128, 5, padding=2, bias=True)`
+`output = self.conv2(input) # self.conv2 = torch.nn.Conv2d(16, 32, 5, bias=True)`
 
 `dump.json` contains the following entries:
 
