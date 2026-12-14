@@ -10,14 +10,14 @@ __aicore__ inline int length(int base, int size) { return n - base < size ? n - 
 // One 32-byte status block: number of survivors, zero requests a fallback.
 // On fallback emit an all-masked row; the caller must use the original logits.
 __aicore__ inline void emitLogits(TPipe& pipe, TQue<QuePosition::VECOUT, 1>& out, LocalTensor<float> pairs,
-                                  uint32_t count, GM_ADDR output, GM_ADDR status) {
+                                  uint32_t count, GM_ADDR output, GM_ADDR status, int lane, int lanes) {
   GlobalTensor<uint32_t> result;
   result.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(status), 8);
   auto flag = out.AllocTensor<uint32_t>();
   Duplicate(flag, count, 8);
   out.EnQue(flag);
   auto code = out.DeQue<uint32_t>();
-  DataCopy(result, code, 8);
+  if (lane == 0) DataCopy(result, code, 8);
   out.FreeTensor(code);
   GlobalTensor<float> dst;
   dst.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output), n);
@@ -33,11 +33,11 @@ __aicore__ inline void emitLogits(TPipe& pipe, TQue<QuePosition::VECOUT, 1>& out
   Duplicate(blank, -__builtin_inff(), tile);
   out.EnQue(blank);
   auto fill = out.DeQue<float>();
-  for (int base = 0; base < n; base += tile) {
+  for (int base = lane * tile; base < n; base += lanes * tile) {
     if (!(occupied & (uint64_t(1) << (base / tile)))) DataCopy(dst[base], fill, length(base, tile));
   }
   out.FreeTensor(fill);
-  for (int base = 0; base < n; base += tile) {
+  for (int base = lane * tile; base < n; base += lanes * tile) {
     if (!(occupied & (uint64_t(1) << (base / tile)))) continue;
     int size = length(base, tile);
     auto values = out.AllocTensor<float>();
@@ -81,18 +81,45 @@ __aicore__ inline uint32_t guardedCount(LocalTensor<float> weights, LocalTensor<
   }
   return 1;
 }
-template <int keep>
-__aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p, GM_ADDR status) {
+__aicore__ inline void finish(TPipe& pipe, TQue<QuePosition::VECOUT, 1>& out, LocalTensor<float> best,
+                             LocalTensor<float> a, LocalTensor<float> b, uint32_t k, float p, GM_ADDR output,
+                             GM_ADDR status, bool complete, int lane, int lanes) {
+  for (uint32_t j = 1; complete && j <= k; ++j)
+    complete = best.GetValue(2 * j - 2) > best.GetValue(2 * j);
+  uint32_t survivors = 0;
+  if (complete) {
+    float peak = best.GetValue(0);
+    for (uint32_t j = 0; j < k; ++j) a.SetValue(j, best.GetValue(2 * j) - peak);
+    auto written = pipe.FetchEventID<HardEvent::S_V>();
+    SetFlag<HardEvent::S_V>(written);
+    WaitFlag<HardEvent::S_V>(written);
+    Exp(b, a, k);
+    auto ready = pipe.FetchEventID<HardEvent::V_S>();
+    SetFlag<HardEvent::V_S>(ready);
+    WaitFlag<HardEvent::V_S>(ready);
+    survivors = guardedCount(b, a, k, p);
+  }
+  emitLogits(pipe, out, best, survivors, output, status, lane, lanes);
+}
+
+template <bool split>
+__aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p, GM_ADDR status, int lane) {
+  constexpr int keep = 32;
+  constexpr int limit = split ? n / 4 : n;
+  constexpr int packet = (split ? 3 : 2) * tile;
+  constexpr int cached = split ? tile / 2 : tile;
+  static_assert(n / 4 == tile + 4 * (3 * tile) + 2 * tile + 640);
+  int origin = lane * limit;
   GlobalTensor<float> src;
-  src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input), n);
+  src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(input) + origin, limit);
   TPipe pipe;
   TQue<QuePosition::VECIN, depth> in;
   TQue<QuePosition::VECOUT, 1> out;
   TBuf<QuePosition::VECCALC> ping, pong, running;
   static_assert(depth == 2 && (n - 1) / tile % 2 == 0);
-  pipe.InitBuffer(in, depth, 2 * tile * sizeof(float));
+  pipe.InitBuffer(in, depth, packet * sizeof(float));
   TBuf<QuePosition::VECCALC> maxima;
-  pipe.InitBuffer(maxima, 144 * sizeof(float));
+  pipe.InitBuffer(maxima, (split ? 200 : 144) * sizeof(float));
   auto peaks = maxima.Get<float>();
   LocalTensor<float> pair;
   pipe.InitBuffer(out, 1, tile * sizeof(float));
@@ -106,9 +133,9 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
   auto b = pong.Get<float>();
   auto best = running.Get<float>();
   TBuf<QuePosition::VECCALC> offsets;
-  pipe.InitBuffer(offsets, tile * sizeof(int32_t));
+  pipe.InitBuffer(offsets, cached * sizeof(int32_t));
   auto localIds = offsets.Get<int32_t>();
-  CreateVecIndex(localIds, int32_t(0), tile);
+  CreateVecIndex(localIds, int32_t(0), cached);
   Duplicate(best, -__builtin_inff(), 2 * keep);
   int current = 0;
   const uint16_t small[4] = {32, 32, 32, 32};
@@ -124,20 +151,34 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
     DataCopy(first, src, tile);
     in.EnQue(first);
   }
-  for (int base = 0; base < n; base += tile) {
-    int size = length(base, tile);
-    // Seed alone, then load two contiguous tiles in a single queue slot.
-    bool second = base != 0 && base % (2 * tile) == 0;
-    bool release = base == 0 || second;
-    if (!second) {
-      int fetch = base == 0 ? tile : base + 2 * tile;
-      if (fetch < n) {
+  bool changed = true;
+  for (int base = 0; base < limit; base += tile) {
+    int size = limit - base < tile ? limit - base : tile;
+    int part = base ? ((base - tile) % packet) / tile : 0;
+    bool release = !base || part == packet / tile - 1;
+    if (!part) {
+      int fetch = base == 0 ? tile : base + packet;
+      if (fetch < limit) {
         auto loaded = in.AllocTensor<float>();
-        DataCopy(loaded, src[fetch], length(fetch, 2 * tile));
+        DataCopy(loaded, src[fetch], limit - fetch < packet ? limit - fetch : packet);
         in.EnQue(loaded);
       }
       pair = in.DeQue<float>();
-      if (base != 0) {
+      if (base && split) {
+        // Keep rank k+1 locally so a boundary tie survives the global merge.
+        if (changed) {
+          SetFlag<HardEvent::V_S>(ready);
+          WaitFlag<HardEvent::V_S>(ready);
+          previous = best.GetValue(current + 2 * k);
+          changed = false;
+        }
+        int sizeInPacket = limit - base < packet ? limit - base : packet;
+        WholeReduceMax(peaks, pair, 64, sizeInPacket / 64, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+        PipeBarrier<PIPE_V>();
+        CompareScalar(peaks[192].ReinterpretCast<uint8_t>(), peaks, previous, CMPMODE::GE, 192);
+        SetFlag<HardEvent::V_S>(ready);
+        WaitFlag<HardEvent::V_S>(ready);
+      } else if (base) {
         int tail = length(base + tile, tile);
         WholeReduceMax(peaks, pair, 64, (tile + tail) / 64, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
         PipeBarrier<PIPE_V>();
@@ -150,10 +191,10 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
         previous = snapshot;
       }
     }
-    auto scores = pair[second ? tile : 0];
+    auto scores = pair[part * tile];
     float threshold = previous;
-    if (base != 0) {
-      float peak = peaks.GetValue(second ? 136 : 128);
+    if (base && !split) {
+      float peak = peaks.GetValue(part ? 136 : 128);
       if (peak <= threshold) {
         debt = debt || peak == threshold;
         if (release) in.FreeTensor(pair);
@@ -165,10 +206,24 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
     constexpr int unit = 128;
     int groupCount = size / unit;
     uint64_t mask = ~uint64_t(0);
-    if (base != 0) {
+    if (base && split) {
+      uint64_t valid = size < tile ? (uint64_t(1) << (2 * groupCount)) - 1 : ~uint64_t(0);
+      mask = peaks[192].ReinterpretCast<uint64_t>().GetValue(part) & valid;
+      if (mask == valid) {
+        WholeReduceMax(a, peaks[64 * part], size / 64, 1, 1, 1, 8, ReduceOrder::ORDER_ONLY_VALUE);
+        SetFlag<HardEvent::V_S>(ready);
+        WaitFlag<HardEvent::V_S>(ready);
+        if (a.GetValue(0) == threshold) mask = 0;
+      }
+      if (!mask) {
+        if (release) in.FreeTensor(pair);
+        continue;
+      }
+      changed = true;
+    } else if (base) {
       // CompareScalar needs 64 lanes. Clear stale bits before searching
       // the final partial tile (40 valid lanes, two per group).
-      CompareScalar(b.ReinterpretCast<uint8_t>(), peaks[second ? 64 : 0], threshold, CMPMODE::GE, 64);
+      CompareScalar(b.ReinterpretCast<uint8_t>(), peaks[part * 64], threshold, CMPMODE::GE, 64);
       SetFlag<HardEvent::V_S>(ready);
       WaitFlag<HardEvent::V_S>(ready);
       mask = b.ReinterpretCast<uint64_t>().GetValue(0);
@@ -176,7 +231,8 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
     }
     // Pack sorted runs, not input scores. Source indices stay global.
     auto ids = b.ReinterpretCast<int32_t>();
-    Adds(ids, localIds, int32_t(base), size);
+    Adds(ids, localIds, int32_t(origin + base), size < cached ? size : cached);
+    if (size > cached) Adds(ids[cached], localIds, int32_t(origin + base + cached), size - cached);
     PipeBarrier<PIPE_V>();
     int packed = 0;
     // BitWalk: the least set bit identifies the first active 128-score
@@ -227,29 +283,43 @@ __aicore__ inline void runRow(GM_ADDR input, GM_ADDR output, uint32_t k, float p
   }
   SetFlag<HardEvent::V_S>(ready);
   WaitFlag<HardEvent::V_S>(ready);
-  float cutoff = best.GetValue(current + 2 * (k - 1));
-  bool complete = k < keep && cutoff > best.GetValue(current + 2 * k);
-  // The last tile may have raised the cutoff without another loop iteration.
-  complete = complete && !(debt && previous == cutoff);
-  uint32_t survivors = k;
-  // Empty mask is a fallback request, never a valid Top-P result.
-  for (uint32_t j = 1; complete && j < k; ++j) {
-    if (best.GetValue(current + 2 * j) == best.GetValue(current + 2 * j - 2)) complete = false;
-  }
-  if (complete) {
-    float peak = best.GetValue(current);
-    for (uint32_t j = 0; j < k; ++j) a.SetValue(j, best.GetValue(current + 2 * j) - peak);
-    auto written = pipe.FetchEventID<HardEvent::S_V>();
-    SetFlag<HardEvent::S_V>(written);
-    WaitFlag<HardEvent::S_V>(written);
-    Exp(b, a, k);
-    SetFlag<HardEvent::V_S>(ready);
-    WaitFlag<HardEvent::V_S>(ready);
-    survivors = guardedCount(b, a, k, p);
+  if constexpr (split) {
+    GlobalTensor<float> partial;
+    partial.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(output), 64);
+    auto publish = pipe.FetchEventID<HardEvent::V_MTE3>();
+    SetFlag<HardEvent::V_MTE3>(publish);
+    WaitFlag<HardEvent::V_MTE3>(publish);
+    DataCopy(partial, best[current], 64);
   } else {
-    survivors = 0;
+    bool complete = !(debt && previous == best.GetValue(current + 2 * (k - 1)));
+    finish(pipe, out, best[current], a, b, k, p, output, status, complete, 0, 1);
   }
-  emitLogits(pipe, out, best[current], survivors, output, status);
+}
+
+__aicore__ inline void mergeRow(GM_ADDR scratch, GM_ADDR output, GM_ADDR status, uint32_t k, float p, int lane) {
+  TPipe pipe;
+  TQue<QuePosition::VECIN, 1> in;
+  TQue<QuePosition::VECOUT, 1> out;
+  TBuf<QuePosition::VECCALC> merged, temp;
+  pipe.InitBuffer(in, 1, 1024);
+  pipe.InitBuffer(out, 1, tile * sizeof(float));
+  pipe.InitBuffer(merged, 1024);
+  pipe.InitBuffer(temp, 512);
+  GlobalTensor<float> src;
+  src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scratch), 256);
+  auto x = in.AllocTensor<float>();
+  DataCopy(x, src, 256);
+  in.EnQue(x);
+  auto lists = in.DeQue<float>();
+  auto best = merged.Get<float>();
+  const uint16_t lengths[4] = {32, 32, 32, 32};
+  MrgSort(best, MrgSortSrcList<float>(lists, lists[64], lists[128], lists[192]), MrgSort4Info(lengths, false, 15, 1));
+  in.FreeTensor(lists);
+  auto ready = pipe.FetchEventID<HardEvent::V_S>();
+  SetFlag<HardEvent::V_S>(ready);
+  WaitFlag<HardEvent::V_S>(ready);
+  auto a = temp.Get<float>();
+  finish(pipe, out, best, a, a[64], k, p, output, status, true, lane, 4);
 }
 }  // namespace
 
@@ -257,11 +327,30 @@ extern "C" __global__ __aicore__ void small_k_filter(GM_ADDR input, GM_ADDR outp
                                                      uint32_t k, float p) {
   for (uint32_t row = GetBlockIdx(); row < rows; row += GetBlockNum()) {
     uint32_t offset = row * n * sizeof(float);
-    runRow<32>(input + offset, output + offset, k, p, status + 32 * row);
+    runRow<false>(input + offset, output + offset, k, p, status + 32 * row, 0);
   }
 }
 
-void launch_small_k(uint8_t* input, uint8_t* output, uint8_t* status, uint32_t rows, uint32_t k, float p,
+extern "C" __global__ __aicore__ void small_k_split(GM_ADDR input, GM_ADDR scratch, uint32_t rows, uint32_t k) {
+  for (uint32_t job = GetBlockIdx(); job < 4 * rows; job += GetBlockNum()) {
+    runRow<true>(input + (job / 4) * n * sizeof(float), scratch + job * 256, k, 1.f, nullptr, job % 4);
+  }
+}
+
+extern "C" __global__ __aicore__ void small_k_merge(GM_ADDR scratch, GM_ADDR output, GM_ADDR status, uint32_t rows,
+                                                    uint32_t k, float p) {
+  for (uint32_t job = GetBlockIdx(); job < 4 * rows; job += GetBlockNum()) {
+    uint32_t row = job / 4;
+    mergeRow(scratch + row * 1024, output + row * n * sizeof(float), status + row * 32, k, p, job % 4);
+  }
+}
+
+void launch_small_k(uint8_t* input, uint8_t* output, uint8_t* status, uint8_t* scratch, uint32_t rows, uint32_t k, float p,
                     uint32_t blocks, void* stream) {
+  if (scratch) {
+    small_k_split<<<blocks, nullptr, stream>>>(input, scratch, rows, k);
+    small_k_merge<<<blocks, nullptr, stream>>>(scratch, output, status, rows, k, p);
+    return;
+  }
   small_k_filter<<<blocks, nullptr, stream>>>(input, output, status, rows, k, p);
 }
