@@ -111,7 +111,7 @@ templates:
       - "--additional-config"
       - '{"enable_cpu_binding": true,"enable_fused_mc2":1,"enable_flashcomm1":true,"enable_shared_expert_dp":true}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MooncakeHybridConnector",
+      - '{"kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_producer",
         "kv_port": "30000",
         "engine_id": "0",
@@ -178,7 +178,7 @@ templates:
       - "--compilation-config"
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
       - "--kv-transfer-config"
-      - '{"kv_connector": "MooncakeHybridConnector",
+      - '{"kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_consumer",
         "kv_port": "30100",
         "engine_id": "1",

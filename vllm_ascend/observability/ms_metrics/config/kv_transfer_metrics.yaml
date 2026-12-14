@@ -28,9 +28,6 @@
 - symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector:MooncakeConnector.get_block_ids_with_load_errors
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_invalid_blocks_handler
 
-- symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector:MooncakeLayerwiseConnector.get_block_ids_with_load_errors
-  handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_invalid_blocks_handler
-
 - symbol: vllm_ascend.distributed.kv_transfer.kv_pool.ucm_connector.connector:UCMConnectorV1.get_block_ids_with_load_errors
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_invalid_blocks_handler
 
@@ -43,12 +40,6 @@
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
 
 - symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector:MooncakeConnectorScheduler.build_connector_meta
-  handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
-
-- symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector:MooncakeLayerwiseConnectorScheduler.build_connector_meta
-  handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
-
-- symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector:MooncakeConnectorScheduler.build_connector_meta
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
 
 - symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler:SFAPDRD2HScheduler.build_connector_meta

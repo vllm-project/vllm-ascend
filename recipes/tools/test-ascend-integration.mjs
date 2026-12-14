@@ -60,7 +60,7 @@ function presetConfig({ pd = false, points = false, active = true, badRole = fal
       o.presets.tuned.roles = Object.fromEntries(["prefill", "decode"].map((role) => [role, {
         nodes: 1, parallelism: "dep", tp: 1, pp: 1,
         json_args: { "--kv-transfer-config": { MooncakeConnectorV2: {
-          kv_connector: "MooncakeHybridConnector", ...(badRole && role === "prefill" ? { kv_role: "kv_consumer" } : {}),
+          kv_connector: "MooncakeConnectorV2", ...(badRole && role === "prefill" ? { kv_role: "kv_consumer" } : {}),
         } } },
       }]));
     }
@@ -92,7 +92,7 @@ test("opt-in PD preset is checked with Ascend router and its edited Mooncake con
   for (const worker of checked.workers) {
     const i = worker.argv.indexOf("--kv-transfer-config");
     const kv = JSON.parse(worker.argv[i + 1]);
-    assert.equal(kv.kv_connector, "MooncakeHybridConnector");
+    assert.equal(kv.kv_connector, "MooncakeConnectorV2");
     assert.equal(kv.kv_role, worker.role === "prefill" ? "kv_producer" : "kv_consumer");
     assert.ok(worker.argv.includes('{"method":"mtp","num_speculative_tokens":1}'));
   }
