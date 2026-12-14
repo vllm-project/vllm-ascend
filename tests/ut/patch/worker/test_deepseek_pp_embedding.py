@@ -11,9 +11,11 @@ from vllm.config import VllmConfig
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers import vocab_parallel_embedding
 from vllm.model_executor.models import deepseek_v2
+from vllm.model_executor.models import utils as model_utils
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
+from tests.ut.pp_embedding_utils import provision_draft_embedding
 from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.models import quarot_utils, qwen3_dflash2
 from vllm_ascend.ops import vocab_parallel_embedding as ascend_vocab
@@ -23,10 +25,9 @@ from vllm_ascend.patch.worker import patch_deepseek_v2
 def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant_config=None):
     group = SimpleNamespace(world_size=pp_size, is_first_rank=pp_rank == 0, is_last_rank=pp_rank == pp_size - 1)
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: group)
-    # vLLM main gates on in_single_pp_stage(); v0.34.0 reads the PP group size.
     if hasattr(eagle_utils, "in_single_pp_stage"):
         monkeypatch.setattr(eagle_utils, "in_single_pp_stage", lambda: pp_size > 1)
-    else:
+    elif hasattr(eagle_utils, "get_pp_group"):
         monkeypatch.setattr(eagle_utils, "get_pp_group", lambda: group)
     hf_config = SimpleNamespace(
         model_type="glm_moe_dsa",
@@ -69,6 +70,11 @@ def _make_target(monkeypatch, pp_size, pp_rank, method, *, existing=False, quant
     )
     model = deepseek_v2.DeepseekV2Model.__new__(deepseek_v2.DeepseekV2Model)
     patch_deepseek_v2._patched_deepseek_v2_model_init(model, vllm_config=config, prefix="language_model.model")
+    if hasattr(model_utils, "build_target_embed_for_drafter"):
+        assert model.embed_tokens is initial
+    provision_draft_embedding(
+        model, config, hf_config, patch_deepseek_v2.VocabParallelEmbedding, prefix="language_model"
+    )
     return model, initial
 
 
@@ -81,6 +87,16 @@ def _initialized_ascend_config():
     init_ascend_config(VllmConfig())
     yield
     clear_ascend_config()
+
+
+def test_loader_owns_last_stage_embedding(monkeypatch):
+    # Exercise the new loader contract even on pins predating vLLM #71719.
+    monkeypatch.setattr(model_utils, "build_target_embed_for_drafter", Mock(), raising=False)
+    legacy_check = Mock(return_value=True)
+    monkeypatch.setattr(model_utils, "spec_decode_needs_target_embed", legacy_check)
+    model, initial = _make_target(monkeypatch, 2, 1, "dflash")
+    assert model.embed_tokens is initial
+    legacy_check.assert_not_called()
 
 
 @pytest.mark.parametrize(

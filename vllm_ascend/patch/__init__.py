@@ -594,17 +594,13 @@
 #       GLM-5.3 uses the generic DeepseekV2Model on Ascend, where the last PP
 #       stage lacks the target embedding required by DFlash2's sharing check.
 #    How:
-#       In the existing constructor wrapper, create a missing embedding when
-#       upstream spec_decode_needs_target_embed requests it. Keep the target
-#       quantization config and parameter prefix, and let the normal target
-#       checkpoint loader load the TP shard. Do not replace an existing layer.
-#       DFlash sharing and draft QuaRot post-processing remain unchanged.
+#       Provision missing embeddings in the constructor only on older loaders.
+#       New loaders handle this centrally before loading target weights.
 #    Related PR (if no, explain why):
-#       No upstream PR yet; the generic DeepseekV2Model needs the same embedding
-#       construction condition already used by other upstream target models.
+#       https://github.com/vllm-project/vllm/pull/71719
 #    Future Plan:
-#       Remove only this embedding provisioning when the minimum supported vLLM
-#       version provides it in DeepseekV2Model; keep the unrelated PP transport.
+#       Drop the legacy branch once all supported loaders call build_target_embed_for_drafter.
+#       Keep the independent PP transport and QuaRot logic.
 #
 #   3. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model.forward`
 #      `vllm.model_executor.models.deepseek_v2.DeepseekV2ForCausalLM.set_aux_hidden_state_layers`

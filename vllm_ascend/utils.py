@@ -148,6 +148,16 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     return profile_tokens
 
 
+def needs_legacy_target_embed(vllm_config: VllmConfig) -> bool:
+    """Only older vLLM loaders need the target constructor to provision the last PP stage."""
+    from vllm.model_executor.models import utils as model_utils
+
+    # vLLM #71719 handles missing embeddings after construction and before weight loading.
+    if hasattr(model_utils, "build_target_embed_for_drafter"):
+        return False
+    return model_utils.spec_decode_needs_target_embed(vllm_config)
+
+
 def model_supports_dcp(model_config: Any) -> bool:
     """Whether the model enables MLA or uses Ascend SFA attention."""
     return getattr(model_config, "use_mla", False) or model_uses_sfa_sparse(model_config)
