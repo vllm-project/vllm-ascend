@@ -25,7 +25,8 @@ from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker  # noqa: E
     ],
 )
 def test_automatic_import_backport(monkeypatch, version, native, expected):
-    monkeypatch.setattr(connector.vllm, "__version__", version)
+    monkeypatch.setenv("VLLM_VERSION", version)
+    monkeypatch.setattr(connector, "vllm_version_is", connector.vllm_version_is.__wrapped__)
     coordinator = NS()
     if native:
         coordinator._promote_imported_pages = Mock()
@@ -79,6 +80,8 @@ def test_import_keeps_tail_first_and_respects_watermark(monkeypatch, tokens, fre
     coordinator._publish_host_blocks_if_ready.assert_called_once_with("r")
     assert state.ready_prefix_pages == tokens // 128
     assert state.stale_pages == set(expected[1:])
+    for manager in managers:
+        assert manager.get_resident_page.call_count == len(expected[1:])
     if len(expected) > 1:
         coordinator.gpu_pool.get_new_blocks.assert_called_once_with(2 * (len(expected) - 1))
     else:

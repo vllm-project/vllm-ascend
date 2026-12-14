@@ -3,19 +3,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend HiSparse connector and compatibility support for imported host pages."""
 
+from itertools import islice
 from types import MethodType
 
-import vllm
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+from vllm_ascend.utils import vllm_version_is
 
 
 def _needs_import_backport() -> bool:
     # Remove this compatibility path once the release depends on vllm-project/vllm#65888.
-    return vllm.__version__.split("+", 1)[0] == "0.34.0" and not hasattr(HiSparseCoordinator, "_promote_imported_pages")
+    return vllm_version_is("0.34.0") and not hasattr(HiSparseCoordinator, "_promote_imported_pages")
 
 
 class HiSparseConnector(CoreHiSparseConnector):
@@ -83,13 +84,14 @@ def _promote_imported_pages(self, request_id: str, num_pages: int) -> list[int]:
         *(len(manager.req_to_blocks.get(request_id, ())) for manager in self.resident_managers),
     )
     state = self._get_request_state(request_id)
-    pages = [
+    eligible_pages = (
         page_idx
         for page_idx in range(num_pages)
         if not host_blocks[page_idx].is_null
         and page_idx not in state.pending_pages
         and all(manager.get_resident_page(request_id, page_idx) is None for manager in self.resident_managers)
-    ][: spare // num_managers]
+    )
+    pages = list(islice(eligible_pages, spare // num_managers))
     if not pages:
         return []
     blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
