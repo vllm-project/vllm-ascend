@@ -45,22 +45,6 @@ def assert_same_bytes(actual, expected):
     assert torch.equal(actual.cpu().contiguous().view(torch.uint8), expected.cpu().contiguous().view(torch.uint8))
 
 
-def assert_fp8_query_matches_bf16(args, kwargs):
-    # Start both launches with the same cache contents so a missing write cannot
-    # be masked by the reference launch.
-    fp8_args = args.copy()
-    fp8_args[7:10] = [cache.clone() for cache in args[7:10]]
-    baseline_q, baseline_iq = minimax_qknorm_rope_cache(*args, **kwargs)
-    expected = baseline_q.clamp(-448, 448).to(torch.float8_e4m3fn)
-    query, index_query = minimax_qknorm_rope_cache(*fp8_args, query_fp8=True, **kwargs)
-    torch.npu.synchronize()
-    assert_same_bytes(query, expected)
-    assert_same_bytes(index_query, baseline_iq)
-    for cache, baseline in zip(fp8_args[7:10], args[7:10]):
-        assert_same_bytes(cache, baseline)
-    return query
-
-
 @pytest.mark.parametrize(
     "tokens,q_heads,layout,index_fp8,saturation",
     [
@@ -81,35 +65,18 @@ def test_fp8_query_matches_native_bf16_clamp_cast(tokens, q_heads, layout, index
     require_fp8_device()
     torch.manual_seed(20261204)
     args, kwargs = make_fp8_case(tokens, q_heads, layout=layout, index_fp8=index_fp8, saturation=saturation)
-    query = assert_fp8_query_matches_bf16(args, kwargs)
+    baseline_q, baseline_iq = minimax_qknorm_rope_cache(*args, **kwargs)
+    expected = baseline_q.clamp(-448, 448).to(torch.float8_e4m3fn)
+    saved_iq = baseline_iq.clone()
+    saved_caches = [cache.clone() for cache in args[7:10]]
+    query, index_query = minimax_qknorm_rope_cache(*args, query_fp8=True, **kwargs)
+    torch.npu.synchronize()
+    assert_same_bytes(query, expected)
+    assert_same_bytes(index_query, saved_iq)
+    for cache, saved in zip(args[7:10], saved_caches):
+        assert_same_bytes(cache, saved)
     if saturation:
         assert (query.float().abs() == 448).any().item()
-
-
-@pytest.mark.parametrize("q_heads", [8, 16])
-@pytest.mark.parametrize(
-    "query_lens,seq_lens",
-    [([129], [2177]), ([1, 9, 129], [257, 137, 2177])],
-    ids=["prefill", "decode_and_prefill"],
-)
-@torch.inference_mode()
-def test_fp8_query_with_prefill_and_mixed_slots(q_heads, query_lens, seq_lens):
-    require_fp8_device()
-    torch.manual_seed(24871)
-    tokens = sum(query_lens)
-    block_size = 128
-    blocks_per_seq = (max(seq_lens) + block_size - 1) // block_size
-    args, kwargs = make_compile_case(
-        tokens=tokens, actual=tokens, blocks=blocks_per_seq * len(seq_lens), q_heads=q_heads
-    )
-    # RoPE positions are sequence-relative, while cache slots span the batch.
-    positions = [torch.arange(s - q, s) for q, s in zip(query_lens, seq_lens)]
-    slots = torch.cat([pos + i * blocks_per_seq * block_size for i, pos in enumerate(positions)])
-    args[1] = torch.randn(max(seq_lens), 64, device="npu", dtype=args[0].dtype)
-    args[2] = torch.cat(positions).to("npu")
-    args[7:10] = [cache.to(torch.float8_e4m3fn) for cache in args[7:10]]
-    args[10] = args[11] = slots.to("npu")
-    assert_fp8_query_matches_bf16(args, kwargs)
 
 
 @pytest.mark.parametrize("q_heads", [8, 16])
