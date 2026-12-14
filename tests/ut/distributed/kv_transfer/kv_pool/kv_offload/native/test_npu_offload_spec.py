@@ -219,10 +219,17 @@ def test_cpu_spec_uses_v027_blocks_per_chunk(
     assert "mmap_region" not in captured
 
 
-def test_only_tiering_spec_overrides_shared_region_capability() -> None:
-    tiering_spec = npu_mod.NPUTieringOffloadingSpec.__new__(npu_mod.NPUTieringOffloadingSpec)
+def test_shared_region_capability_follows_replicated_layout() -> None:
+    cpu_spec = npu_mod.NPUOffloadingSpec.__new__(npu_mod.NPUOffloadingSpec)
+    assert not cpu_spec._uses_shared_region()
 
-    assert "_uses_shared_region" not in npu_mod.NPUOffloadingSpec.__dict__
+    cpu_spec.config = SimpleNamespace(replicated_layout=False)
+    assert not cpu_spec._uses_shared_region()
+
+    cpu_spec.config = SimpleNamespace(replicated_layout=True)
+    assert cpu_spec._uses_shared_region()
+
+    tiering_spec = npu_mod.NPUTieringOffloadingSpec.__new__(npu_mod.NPUTieringOffloadingSpec)
     assert tiering_spec._uses_shared_region()
 
 
@@ -271,7 +278,14 @@ def test_tiering_worker_matches_v027_shared_region_contract(
 
     spec = npu_mod.NPUTieringOffloadingSpec.__new__(npu_mod.NPUTieringOffloadingSpec)
     spec.config = SimpleNamespace(
-        parallel=SimpleNamespace(world_size=world_size, rank=worker_rank),
+        parallel=SimpleNamespace(
+            world_size=world_size,
+            local_world_size=world_size,
+            rank=worker_rank,
+            tp_size=world_size,
+            pp_size=1,
+            pcp_size=1,
+        ),
     )
     barrier_calls = []
     monkeypatch.setattr(npu_mod.cpu_spec, "_all_workers_barrier", lambda: barrier_calls.append(True))
@@ -294,13 +308,8 @@ def test_tiering_worker_matches_v027_shared_region_contract(
     assert captured["cpu_page_size"] == 64
     assert "barrier" not in captured
     assert barrier_calls == [True]
-    num_segments = getattr(npu_mod.cpu_spec, "REGION_SEGMENTS", getattr(npu_mod.cpu_spec, "_REGION_SEGMENTS", None))
-    if num_segments is not None:
-        assert captured["num_segments"] == num_segments
-        assert captured["populate_shard"] == ((worker_rank, world_size) if replicated_layout else None)
-    else:
-        assert "num_segments" not in captured
-        assert "populate_shard" not in captured
+    assert captured["num_segments"] == npu_mod.cpu_spec.REGION_SEGMENTS
+    assert captured["populate_shard"] == ((worker_rank, world_size) if replicated_layout else None)
     assert captured["worker_kwargs"] == {
         "kv_caches": kv_caches,
         "blocks_per_chunk": 2,

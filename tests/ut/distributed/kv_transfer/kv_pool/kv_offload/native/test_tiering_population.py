@@ -20,7 +20,11 @@ from vllm_ascend.utils import vllm_version_is
 
 def _spec(replicated, worker_index, engine_id="population-test"):
     spec = npu_mod.NPUTieringOffloadingSpec.__new__(npu_mod.NPUTieringOffloadingSpec)
-    spec.config = SimpleNamespace(parallel=SimpleNamespace(world_size=4, rank=worker_index))
+    spec.config = SimpleNamespace(
+        parallel=SimpleNamespace(world_size=4, local_world_size=4, rank=worker_index, tp_size=4, pp_size=1, pcp_size=1),
+        replicated_layout=replicated,
+        canonical_layout=False,
+    )
     spec.extra_config = {}
     spec.replicated_layout = replicated
     spec._engine_id = engine_id
@@ -43,12 +47,8 @@ def _spec(replicated, worker_index, engine_id="population-test"):
 
 @pytest.mark.parametrize("replicated", [False, True])
 @pytest.mark.parametrize("worker_index", [0, 1, 3])
-@pytest.mark.parametrize("segment_constant", ["REGION_SEGMENTS", "_REGION_SEGMENTS", None])
-def test_tiering_matches_upstream_population_api(monkeypatch, replicated, worker_index, segment_constant):
-    for name in ("REGION_SEGMENTS", "_REGION_SEGMENTS"):
-        monkeypatch.delattr(npu_mod.cpu_spec, name, raising=False)
-    if segment_constant is not None:
-        monkeypatch.setattr(npu_mod.cpu_spec, segment_constant, 4, raising=False)
+def test_tiering_matches_upstream_population_api(monkeypatch, replicated, worker_index):
+    monkeypatch.setattr(npu_mod.cpu_spec, "REGION_SEGMENTS", 4)
     region = object()
     events: list[str] = []
 
@@ -72,13 +72,8 @@ def test_tiering_matches_upstream_population_api(monkeypatch, replicated, worker
     assert "barrier" not in kwargs
     assert events == ["region", "barrier", "worker"]
     assert kwargs["rank"] == (0 if replicated else worker_index)
-    if segment_constant is None:
-        # The release version accepts the barrier, but not the new keywords.
-        assert "num_segments" not in kwargs
-        assert "populate_shard" not in kwargs
-    else:
-        assert kwargs["num_segments"] == 4
-        assert kwargs["populate_shard"] == ((worker_index, 4) if replicated else None)
+    assert kwargs["num_segments"] == 4
+    assert kwargs["populate_shard"] == ((worker_index, 4) if replicated else None)
     assert worker_factory.call_args.kwargs["mmap_region"] is region
     assert worker_factory.call_args.kwargs["worker_slot_only"] is (not replicated)
 
@@ -96,13 +91,8 @@ def test_parallel_population_and_scheduler_share_same_region(monkeypatch, replic
     barrier_calls: Counter[int] = Counter()
     regions = []
     manager = None
-    segment_constant = next(
-        (name for name in ("REGION_SEGMENTS", "_REGION_SEGMENTS") if hasattr(npu_mod.cpu_spec, name)),
-        None,
-    )
-    if segment_constant is not None:
-        monkeypatch.setattr(npu_mod.cpu_spec, segment_constant, 4)
-        monkeypatch.setattr(region_mod, "_MIN_SEGMENT_BYTES", 8 * page_size)
+    monkeypatch.setattr(npu_mod.cpu_spec, "REGION_SEGMENTS", 4)
+    monkeypatch.setattr(region_mod, "_MIN_SEGMENT_BYTES", 8 * page_size)
     real_region = region_mod.SharedOffloadRegion
     get_populate = region_mod._get_populate_write_fn
 
@@ -162,21 +152,21 @@ def test_parallel_population_and_scheduler_share_same_region(monkeypatch, replic
         for index in range(4):
             for offset, length in populations[index]:
                 pages.update(range(offset // page_size, (offset + length) // page_size))
-            if replicated and segment_constant is not None:
+            if replicated:
                 assert populations[index] == [(index * 8 * page_size, 8 * page_size)]
-            elif not replicated:
+            else:
                 assert {
                     page
                     for offset, length in populations[index]
                     for page in range(offset // page_size, (offset + length) // page_size)
                 } == set(range(index, 32, 4))
-        expected_visits = 4 if replicated and segment_constant is None else 1
-        assert pages == {page: expected_visits for page in range(32)}
+        assert pages == {page: 1 for page in range(32)}
+        assert populations["scheduler"] == []
 
         # Keep paths so a scheduler constructed after workers can join.
         for region in regions:
             segments = getattr(region, "_segments", [(region.mmap_path, 0, region.total_size_bytes)])
-            assert len(segments) == (4 if segment_constant is not None else 1)
+            assert len(segments) == 4
             assert all(Path(path).exists() for path, _, _ in segments)
         workers[0].mmap_region.base_tensor[-1] = 91
         if not scheduler_first:
