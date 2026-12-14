@@ -129,7 +129,6 @@ def test_pipeline_projection_retains_only_local_slot_cost():
     assert paired_sfa_pool_bytes(projected) == 6 * (1007616 + 202752)
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Requires native KV cache manager configs")
 def test_gqa_dspark_keeps_native_pages_and_independent_window_groups():
     from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
@@ -536,51 +535,6 @@ def test_window_layers_use_dense_regions_in_one_shared_pool():
         assert (tensor.offset, tensor.block_stride, tensor.layer_stride) == (cursor, page, page * 65)
         cursor += tensor.layer_stride
     assert cursor == plan.kv_cache_tensors[0].size
-
-
-@pytest.mark.skipif(not vllm_version_is("0.34.0"), reason="Only spec-owned manager blocks can be resized.")
-@pytest.mark.parametrize(
-    "batch,partition,prefix,dcp,interleave,expected",
-    [
-        (12288, "24,24,24,21", None, 8, 128, 512),
-        (24576, "24,24,24,21", None, 8, 128, 768),
-        (12288, "24,24,24,21", 384, 8, 128, 384),
-        # The target interleave does not apply to replicated draft pages.
-        (12288, "24,24,24,21", None, 4, 1536, 384),
-        # A target-heavy first stage must also back every ID used by the draft.
-        (12288, "60,12,12,9", None, 8, 128, 768),
-    ],
-)
-def test_pp_prefill_gqa_uses_window_budget_and_local_pool_cost(
-    monkeypatch, batch, partition, prefix, dcp, interleave, expected
-):
-    config, target, draft = _window_case(1536, dcp=dcp, extra_retained_tokens=0)
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
-    config.model_config.get_total_num_hidden_layers = lambda: 93
-    config.model_config.max_model_len = 1 << 20
-    config.parallel_config.pipeline_parallel_size = 4
-    config.parallel_config.cp_kv_cache_interleave_size = interleave
-    config.cache_config.prefix_match_unit = prefix
-    config.max_in_flight_tokens = 5 * batch
-    config.kv_transfer_config = KVTransferConfig(
-        kv_role="kv_producer",
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={"connectors": [{"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}]},
-    )
-    drafts = {f"model.layers.{i}.attn": draft for i in range(93, 98)}
-    groups = paired_sfa_cache_groups(config, target | drafts)
-    assert groups[:-1] == paired_sfa_cache_groups(config, target)
-    assert groups[-1].kv_cache_spec.kv_cache_specs == {name: replace(draft, block_size=expected) for name in drafts}
-    assert draft.block_size == 128
-    if dcp == 4:
-        from vllm.model_executor.models.utils import extract_layer_index
-        from vllm.v1.core import kv_cache_planning as planning
-
-        # The final stage holds the draft and must admit a full request within 7 GiB.
-        local = {name: spec for name, spec in target.items() if extract_layer_index(name) >= 72} | drafts
-        projected = planning._project_kv_cache_groups_to_worker(groups, local)
-        required = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, projected)
-        assert required <= 7 * (1 << 30)
 
 
 @pytest.mark.parametrize("role,override", [("kv_consumer", None), ("kv_both", None), ("kv_producer", 500)])

@@ -14,7 +14,6 @@ from dataclasses import replace
 from math import gcd
 
 from vllm.config import VllmConfig
-from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.kv_cache_interface import (
