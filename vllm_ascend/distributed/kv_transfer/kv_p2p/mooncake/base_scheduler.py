@@ -39,8 +39,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import zmq_ctx
-from vllm_ascend.distributed.kv_transfer.utils.utils import truncate_block_hashes_fallback
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    get_spec_dcp_size,
+    truncate_request_for_prefill,
+    zmq_ctx,
+)
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -70,7 +73,6 @@ class MooncakeMetadataThread(threading.Thread):
         ready_event: threading.Event,
     ) -> None:
         super().__init__(daemon=True, name=type(self).__name__)
-        encoder = msgspec.msgpack.Encoder()
         self.host = host
         self.port = port
         self.tp_size = tp_size
@@ -81,27 +83,14 @@ class MooncakeMetadataThread(threading.Thread):
         self.use_kv_pp = use_kv_pp
         if self.use_kv_pp and self.dcp_size != 1:
             raise ValueError(f"Mooncake KVPP cannot be combined with DCP, got dcp_size={self.dcp_size}")
-        metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
-        self.encoded_metadata = encoder.encode(
-            MooncakeTransferMetadataGroups(
-                engine_id=engine_id,
-                scheduler_host=host,
-                scheduler_port=port,
-                pp_size=pp_size,
-                pcp_size=pcp_size,
-                dcp_size=dcp_size,
-                tp_size=tp_size,
-                use_kv_pp=self.use_kv_pp,
-                metadata_by_pp_rank=metadata_by_pp_rank,
-            )
-        )
+        self.update_metadata(metadata)
         logger.info(
             "Initialized Mooncake scheduler handshake metadata: engine_id=%s, "
             "worker_count=%d, pp_ranks=%s, tp_size=%d, pp_size=%d, "
             "pcp_size=%d, dcp_size=%d, use_kv_pp=%s",
             engine_id,
             len(metadata),
-            sorted(metadata_by_pp_rank),
+            list(range(pp_size)),
             tp_size,
             pp_size,
             pcp_size,
@@ -112,6 +101,24 @@ class MooncakeMetadataThread(threading.Thread):
         self.stop_event = threading.Event()
         self.error: Exception | None = None
         self.address = make_zmq_path("tcp", host, port)
+
+    def update_metadata(self, metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata]) -> None:
+        """Publish a complete new snapshot after worker transfer engines recover."""
+        encoder = msgspec.msgpack.Encoder()
+        metadata_by_pp_rank = self._merge_metadata_by_pp_rank(metadata)
+        self.encoded_metadata = encoder.encode(
+            MooncakeTransferMetadataGroups(
+                engine_id=self.engine_id,
+                scheduler_host=self.host,
+                scheduler_port=self.port,
+                pp_size=self.pp_size,
+                pcp_size=self.pcp_size,
+                dcp_size=self.dcp_size,
+                tp_size=self.tp_size,
+                use_kv_pp=self.use_kv_pp,
+                metadata_by_pp_rank=metadata_by_pp_rank,
+            )
+        )
 
     def _merge_metadata_by_pp_rank(
         self,
@@ -235,9 +242,12 @@ class MooncakeMetadataThread(threading.Thread):
                                 f"PP rank {pp_rank}, PCP/TP rank {pcp_rank}/{tp_rank}"
                             )
                     for local_layer_index, layer_name in enumerate(worker_metadata.layer_names):
+                        if self.use_kv_pp and worker_metadata.layer_dcp_sizes[local_layer_index] > 1:
+                            raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
                         layer_signature = (
                             worker_metadata.group_indices[local_layer_index],
                             worker_metadata.dcp_sharded[local_layer_index],
+                            worker_metadata.layer_dcp_sizes[local_layer_index],
                             worker_metadata.layer_block_sizes[local_layer_index],
                             worker_metadata.block_strides[local_layer_index],
                             worker_metadata.block_lens[local_layer_index],
@@ -250,6 +260,7 @@ class MooncakeMetadataThread(threading.Thread):
                             layer_field_names = (
                                 "group_indices",
                                 "dcp_sharded",
+                                "layer_dcp_sizes",
                                 "layer_block_sizes",
                                 "block_strides",
                                 "block_lens",
@@ -272,6 +283,7 @@ class MooncakeMetadataThread(threading.Thread):
                             layer_source_by_name[layer_name] = (worker_metadata, local_layer_index)
                             layer_signature_by_name[layer_name] = layer_signature
             layer_names = sorted(layer_source_by_name)
+            layer_dcp_sizes: list[int] = []
             layer_block_sizes: list[int] = []
             group_indices: list[int] = []
             dcp_sharded: list[bool] = []
@@ -282,6 +294,7 @@ class MooncakeMetadataThread(threading.Thread):
             indexer_replication_sizes: list[int] = []
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
+                layer_dcp_sizes.append(worker_metadata.layer_dcp_sizes[local_layer_index])
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
                 group_indices.append(worker_metadata.group_indices[local_layer_index])
                 dcp_sharded.append(worker_metadata.dcp_sharded[local_layer_index])
@@ -320,6 +333,7 @@ class MooncakeMetadataThread(threading.Thread):
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
                 layer_names=layer_names,
+                layer_dcp_sizes=layer_dcp_sizes,
                 layer_block_sizes=layer_block_sizes,
                 group_indices=group_indices,
                 dcp_sharded=dcp_sharded,
@@ -408,6 +422,7 @@ class MooncakeBaseConnectorScheduler:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        # Scheduler token spans use ordinary DCP; transfer sharding is per spec.
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
         self.max_device_id = (
             self.tp_size
@@ -429,6 +444,10 @@ class MooncakeBaseConnectorScheduler:
         self.kv_cache_groups = kv_cache_config.kv_cache_groups
         self.group_block_size = [get_group_layout(group).block_size for group in self.kv_cache_groups]
         self.group_unique_specs = [self._get_group_unique_specs(group) for group in self.kv_cache_groups]
+        if self.ascend_config.kvpp_config.size > 1 and any(
+            get_spec_dcp_size(spec, self.dcp_size) > 1 for specs in self.group_unique_specs for spec in specs
+        ):
+            raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
         self.need_truncate = self._needs_prefill_token_truncation()
         self._logged_mamba_allocation = False
 
@@ -519,7 +538,9 @@ class MooncakeBaseConnectorScheduler:
                 )
                 transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
-                cp_size = max(1, self.dcp_size) if any(spec.dcp_sharded for spec in group_specs) else 1
+                # Indexer CP shards storage within a logical block. Only
+                # ordinary DCP multiplies the scheduler block's token span.
+                cp_size = self.dcp_size if any(spec.dcp_sharded for spec in group_specs) else 1
                 num_prompt_blocks = cdiv(prompt_len, block_size * cp_size)
                 end = min(len(blocks), num_prompt_blocks)
                 start = 0
@@ -538,43 +559,16 @@ class MooncakeBaseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """Drop the last P-side prompt token for stateful model transfer."""
-        params = request.kv_transfer_params
-        if (
-            params is None
-            or not self.need_truncate
-            or params.get("_p_side_truncated")
-            or request.num_prompt_tokens <= 1
-        ):
-            return
-
-        if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
-        elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
-        else:
-            return
-
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
-        request.max_tokens = 1
-        hash_block_size = self.kv_cache_config.hash_block_size
-        assert hash_block_size is not None
-        lookahead = self.vllm_config.num_hash_lookahead_tokens
-        truncate_hashes = getattr(request, "truncate_block_hashes", None)
-        if callable(truncate_hashes):
-            truncate_hashes(hash_block_size, lookahead)
-        else:
-            truncate_block_hashes_fallback(request, hash_block_size, lookahead)
-        params["_p_side_truncated"] = True
-
     def on_new_request(self, request: "Request") -> None:
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
-            self._truncate_request_for_prefill(request)
+            truncate_request_for_prefill(
+                request,
+                hash_block_size=self.kv_cache_config.hash_block_size,
+                lookahead=self.vllm_config.num_hash_lookahead_tokens,
+            )
 
     def shutdown(self) -> None:
         """Release scheduler-side resources when the engine shuts down."""

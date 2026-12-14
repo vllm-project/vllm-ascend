@@ -131,7 +131,10 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         cudagraph_mode = kwargs.get("cudagraph_mode")
         if cudagraph_mode is None and len(args) > 1:
             cudagraph_mode = args[1]
-        full_graph = cudagraph_mode == CUDAGraphMode.FULL
+        for_capture = kwargs.get("for_capture")
+        if for_capture is None and len(args) > 6:
+            for_capture = args[6]
+        full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
         with qsa_metadata_build_scope(full_graph=full_graph):
             metadata = super().prepare_attn(*args, **kwargs)
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
@@ -141,24 +144,44 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return True
 
     def _prepare_ngram_context(self, input_batch, req_states):
-        if input_batch.pcp is None or getattr(input_batch, "is_dummy", False):
-            return super()._prepare_ngram_context(input_batch, req_states)
+        use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
         num_reqs = input_batch.num_reqs
-        context = self.ngram_context[: input_batch.num_reqs_after_padding]
+        context = self.ngram_context
+        if use_pcp:
+            context = context[: input_batch.num_reqs_after_padding]
         context.fill_(self.ngram_eos_token_id)
-        if num_reqs:
+        if num_reqs == 0:
+            return context
+
+        requests = input_batch.idx_mapping[:num_reqs].long()
+        if use_pcp:
             # Each local segment starts at its own position in the request.
             starts = input_batch.seq_lens[:num_reqs] - input_batch.query_start_loc[: num_reqs + 1].diff()
-            indices = starts.long().unsqueeze(1) + self.ngram_context_offsets
-            requests = input_batch.idx_mapping[:num_reqs].long().unsqueeze(1)
-            history = req_states.all_token_ids.gpu[requests, indices.clamp_min(0)]
-            context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
+        else:
+            starts = req_states.num_computed_tokens.gpu.index_select(0, requests)
+
+        indices = starts.long().unsqueeze(1) + self.ngram_context_offsets
+        token_ids = req_states.all_token_ids.gpu
+        # On Ascend, two-dimensional advanced indexing can return -1 for
+        # valid entries in the NPU view of pinned host token history.
+        # `all_token_ids.gpu` is a fixed contiguous 2D buffer and
+        # `ngram_context_offsets <= 0` keeps flattened indices within each row.
+        flat_indices = requests.unsqueeze(1) * token_ids.shape[1] + indices.clamp_min(0)
+        history = token_ids.view(-1).index_select(0, flat_indices.flatten()).view_as(indices)
+        context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
         return context
 
     def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
         """Bind length consumers once, after target and draft KV initialization."""
         from vllm_ascend.models.qwen4_exp.cpu_length_sync import can_skip_qwen_cpu_length_sync
 
+        drafter = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
+        draft_model = getattr(drafter, "model", None)
+        if isinstance(draft_model, nn.Module):
+            from .qsa import AscendQwen4ExpQSAAttention
+
+            layers = (layer for layer in draft_model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention))
+            self.qsa_prepared_input_adapter.register_layers(layers, is_draft=True)
         self._skip_spec_cpu_length_sync = False
         if not can_skip_qwen_cpu_length_sync(runner):
             return

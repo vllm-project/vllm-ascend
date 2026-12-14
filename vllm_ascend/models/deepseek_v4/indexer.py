@@ -50,6 +50,7 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.utils import (
     npu_stream_switch,
+    super_kernel_scope,
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
@@ -454,30 +455,29 @@ class DeepseekV4Indexer(nn.Module):
         if self.skip_topk:
             topk_indices = self._get_cached_topk_indices(num_tokens)
         elif aux_stream is not None:
-            torch.npu.super_kernel_scope_begin(None)
-            indexer_q = self._cv_compute_query_and_update_cache_multistream(
-                hidden_states,
-                qr,
-                kv_cache,
-                metadata,
-                cos,
-                sin,
-                aux_stream,
-                qr_pertoken_scale,
-            )
-            compressed_kv, compress_slot_mapping = overlap_plan.compute_attention_compressed_kv()
-            topk_indices = self._select_topk_multistream(
-                hidden_states,
-                indexer_q,
-                kv_cache,
-                metadata,
-                aux_stream,
-                lambda: overlap_plan.scatter_attention_compressed_kv(
-                    compressed_kv,
-                    compress_slot_mapping,
-                ),
-            )
-            torch.npu.super_kernel_scope_end(None)
+            with super_kernel_scope(None, enabled=True):
+                indexer_q = self._cv_compute_query_and_update_cache_multistream(
+                    hidden_states,
+                    qr,
+                    kv_cache,
+                    metadata,
+                    cos,
+                    sin,
+                    aux_stream,
+                    qr_pertoken_scale,
+                )
+                compressed_kv, compress_slot_mapping = overlap_plan.compute_attention_compressed_kv()
+                topk_indices = self._select_topk_multistream(
+                    hidden_states,
+                    indexer_q,
+                    kv_cache,
+                    metadata,
+                    aux_stream,
+                    lambda: overlap_plan.scatter_attention_compressed_kv(
+                        compressed_kv,
+                        compress_slot_mapping,
+                    ),
+                )
         else:
             topk_indices = self._select_topk_serial(
                 hidden_states,

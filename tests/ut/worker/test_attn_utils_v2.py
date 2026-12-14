@@ -9,6 +9,7 @@ import torch
 from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
+from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -17,6 +18,7 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
     compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
@@ -1346,6 +1348,120 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     else:
         assert spec.store_on_host is True
     assert spec.non_causal_multi_token_decode is non_causal
+
+
+@pytest.mark.parametrize(
+    "config",
+    [SimpleNamespace(), SimpleNamespace(attention_config=None), SimpleNamespace(attention_config=SimpleNamespace())],
+    ids=["missing-attention-config", "none-attention-config", "missing-hisparse-config"],
+)
+def test_get_kv_cache_spec_without_hisparse_config(monkeypatch, config):
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
+
+    assert attn_utils.get_kv_cache_spec(config) == {}
+
+
+@pytest.mark.parametrize(
+    ("hisparse_enabled", "supported_width", "has_state_padding"),
+    [(False, True, True), (True, True, True), (True, False, True), (True, True, False)],
+)
+def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
+    monkeypatch, hisparse_enabled, supported_width, has_state_padding
+):
+    from vllm.v1.hisparse import binding as upstream_binding
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+    from vllm_ascend.hisparse import binding as ascend_binding
+
+    block_size = attention_utils.SFA_QSFA_TILE_SIZE
+    row_bytes = attention_utils.get_sfa_qsfa_packed_head_dim(512, 64, block_size)
+    # The MLA owner has already published the packed layout.
+    main = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=row_bytes,
+        dtype=torch.float8_e4m3fn,
+        cache_role=SparseCacheRole.SPARSE,
+    )
+    indexer = AscendSFAIndexerCacheSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        cache_role=SparseCacheRole.INDEXER,
+        cache_sparse_li_c8=True,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+    )
+    state = MambaSpec(block_size=block_size, shapes=((32,),), dtypes=(torch.float32,), page_size_padded=256)
+
+    def layer(spec, backend=None, **kwargs):
+        return SimpleNamespace(
+            is_draft_layer=False,
+            get_attn_backend=lambda: backend,
+            get_kv_cache_spec=lambda _: spec,
+            get_kv_cache_config=lambda _: make_layer_cache_configs({"layer": spec})["layer"],
+            **kwargs,
+        )
+
+    layers = {
+        "main": layer(
+            main,
+            AscendSFABackend,
+            impl=SimpleNamespace(
+                enable_sparse_sfa_c8=True, sfa_qsfa_packed_kv_head_dim=row_bytes if supported_width else 1
+            ),
+        ),
+        "unpacked": layer(main, AscendSFABackend, impl=SimpleNamespace(enable_sparse_sfa_c8=False)),
+        "indexer": layer(indexer, AscendHiSparseIndexerBackend),
+        "state": layer(state),
+    }
+
+    def resolve(_, entries, __):
+        # Core can rebuild the recurrent spec when fitting checkpoint blocks.
+        resized = replace(state, block_size=64)
+        return {**entries, "state": resized if vllm_version_is("0.34.0") else replace(entries["state"], spec=resized)}
+
+    align = MagicMock(wraps=ascend_binding.align_hisparse_indexer_specs)
+    monkeypatch.setattr(ascend_binding, "align_hisparse_indexer_specs", align)
+    resolved = MagicMock(side_effect=resolve)
+    monkeypatch.setattr(upstream_binding, "resolve_hisparse_specs", resolved)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    cache_config = SimpleNamespace()
+    if has_state_padding:
+        cache_config.mamba_page_size_padded = state.page_size_padded
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=object() if hisparse_enabled else None),
+        cache_config=cache_config,
+    )
+
+    if not supported_width:
+        with pytest.raises(ValueError, match="Ascend HiSparse C8 layer main requires"):
+            attn_utils.get_kv_cache_spec(config)
+        resolved.assert_not_called()
+        return
+
+    specs, configs = attn_utils._collect_cache_layouts(config)
+    if not vllm_version_is("0.34.0"):
+        assert {name: lc.spec for name, lc in configs.items()} == specs
+    assert specs["indexer"].block_size == block_size
+    if hisparse_enabled:
+        resolved.assert_called_once()
+        align.assert_called_once()
+        assert align.call_args.args[0]["state"].page_size_padded == state.page_size_padded
+        assert specs["main"].state_content_bytes == row_bytes
+        assert specs["main"].get_block_stride_alignment() == block_size * row_bytes
+        assert specs["unpacked"].block_stride_alignment == MultipleOf(16)
+        assert specs["state"].block_size == 64
+        expected_padding = None if has_state_padding else state.page_size_padded
+        assert specs["state"].page_size_padded == expected_padding
+        if configs:
+            assert configs["state"].spec is specs["state"]
+    else:
+        resolved.assert_not_called()
+        assert specs["main"].block_stride_alignment == MultipleOf(16)
+        assert specs["state"] == state
 
 
 @pytest.mark.parametrize(
@@ -3965,8 +4081,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     assert src.dtype == (torch.int8 if use_c8 else torch.bfloat16)
     assert src.is_index_group_leader is is_leader
     if use_c8:
-        from vllm.v1.attention.backend import MultipleOf
-
         assert src.block_stride_alignment == MultipleOf(PA_BLOCK_ALIGNMENT)
         assert src.get_block_stride_alignment() == PA_BLOCK_ALIGNMENT * C8_ROW_BYTES
     else:

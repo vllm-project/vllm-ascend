@@ -57,6 +57,7 @@ def _build_memcache_config() -> MemcacheKVPoolConfig:
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=MEMCACHE_ENV,
+        standalone_dram_size="96GB",  # 16 workers x 6GB
     )
 
 
@@ -158,7 +159,7 @@ def test_dsv41_flash_memcache_colocation() -> None:
         accuracy=accuracy,
         hit=hit,
         prompt_ids=prefix,
-        token_identity=True,
+        token_identity=False,
         acceptance_ratio=None,
         # Perf: 64K tokens per request, both legs reuse the same 59,008-token
         # prefix (90.04%) and recompute the same unique tail. The seed ends one

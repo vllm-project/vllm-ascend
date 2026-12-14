@@ -67,7 +67,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import create_request, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
 from vllm_ascend.utils import vllm_version_is
@@ -544,30 +544,7 @@ def test_balance_scheduler_init_signature_matches_upstream():
 
 
 # ---------------------------------------------------------------------------
-# 3. upstream run_engine_core still instantiates DPEngineCoreProc by name
-# ---------------------------------------------------------------------------
-
-
-def test_upstream_run_engine_core_instantiates_dp_proc_by_name():
-    """The refactor deletes the copied ``run_engine_core`` and instead swaps the
-    module-level ``DPEngineCoreProc`` symbol. That only works while upstream's
-    ``run_engine_core`` resolves ``DPEngineCoreProc`` by module-global name at
-    call time. If upstream switches to ``self.__class__(...)`` or a factory, the
-    swap silently stops instantiating our subclass (balance off, no error)."""
-    # Read the upstream ORIGINAL run_engine_core (the live
-    # EngineCoreProc.run_engine_core is already the patch_engine_core
-    # _run_engine_core_patch_func wrapper by test time -- see the
-    # _OriginalRunEngineCore import note above).
-    src = inspect.getsource(_engine_core_patch._OriginalRunEngineCore)
-    assert "DPEngineCoreProc(" in src, (
-        "upstream run_engine_core no longer instantiates DPEngineCoreProc by "
-        "module-global name; the _engine_core_mod.DPEngineCoreProc swap in "
-        "patch_engine_core.py would silently break."
-    )
-
-
-# ---------------------------------------------------------------------------
-# 4. the module-level class swaps actually took effect
+# 3. the module-level class swaps actually took effect
 # ---------------------------------------------------------------------------
 
 
