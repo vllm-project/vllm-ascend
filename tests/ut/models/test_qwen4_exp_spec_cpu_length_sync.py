@@ -25,7 +25,6 @@ def runner():
         raise
 
     group = NS(
-        layer_names=["target.qsa"],
         backend=AscendQSABackend,
         get_metadata_builder=lambda _: object.__new__(AscendQSAMetadataBuilder),
     )
@@ -186,48 +185,43 @@ def dflash_backend(request):
 
 
 def test_dflash2_requires_device_length_draft_and_supported_target(runner, dflash_backend):
+    from vllm_ascend.attention import fa_v1
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
-    builder = dflash_backend.get_builder_cls()
-    updates_in_graph = builder.supports_draft_decode_metadata_update
-    group = NS(
-        layer_names=["draft.attn"],
-        backend=dflash_backend,
-        get_metadata_builder=lambda _: object.__new__(builder),
-    )
-    runner.attn_groups.append([group])
-    assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    runner.speculator = object.__new__(AscendDFlash2Speculator)
-    runner.speculator.attn_groups = [[group]]
-    runner.speculator.draft_attn_layer_names = {"draft.attn"}
-    runner.speculator.supports_decode_metadata_update = updates_in_graph
+    # Both inventories may contain the same backend with independent builders.
+    def flash_group(backend=dflash_backend):
+        return NS(backend=backend, get_metadata_builder=lambda _: object.__new__(backend.get_builder_cls()))
+
+    runner_group = flash_group()
+    runner.attn_groups.append([runner_group])
+    assert not policy.can_skip_qwen_cpu_length_sync(runner)  # MTP must not inherit the DFlash2 allowance.
+
+    draft = object.__new__(AscendDFlash2Speculator)
+    draft_group = flash_group()
+    draft.attn_groups = [[draft_group]]
+    runner.speculator = draft
     runner.vllm_config = NS(kv_transfer_config=None)
     runner.model_state.initialize_spec_cpu_length_sync(runner)
     assert runner.model_state.can_skip_spec_cpu_length_sync() is True
 
-    # The runner can have its own group for the same draft layers.
-    runner_group = NS(**vars(group))
-    runner.attn_groups[-1] = [runner_group]
-    assert policy.can_skip_qwen_cpu_length_sync(runner)
-    for names in (["target.attn"], ["draft.attn", "target.attn"], []):
-        runner_group.layer_names = names
-        assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    runner_group.layer_names = ["draft.attn"]
-    runner_group.get_metadata_builder = lambda _: object()
-    assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    runner.attn_groups[-1] = [group]
+    # A valid QSA builder is still wrong for a FlashAttention backend.
+    qsa_group = runner.attn_groups[0][0]
+    for group in (runner_group, draft_group):
+        with patch.object(group, "get_metadata_builder", qsa_group.get_metadata_builder):
+            assert not policy.can_skip_qwen_cpu_length_sync(runner)
+        with patch.object(group, "backend", object()):
+            assert not policy.can_skip_qwen_cpu_length_sync(runner)
 
     runner.vllm_config.kv_transfer_config = object()
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
     runner.vllm_config.kv_transfer_config = None
-    runner.speculator.supports_decode_metadata_update = not updates_in_graph
+    draft.attn_groups = []
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    runner.speculator.supports_decode_metadata_update = updates_in_graph
-    runner.speculator.attn_groups = [[group, runner.attn_groups[0][0]]]
+    if dflash_backend is not fa_v1.AscendFlashAttentionBackend:
+        draft.attn_groups = [[draft_group, flash_group(fa_v1.AscendFlashAttentionBackend)]]
+        assert not policy.can_skip_qwen_cpu_length_sync(runner)
+    draft.attn_groups = [[draft_group, qsa_group]]
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    runner.speculator.attn_groups = [[group]]
-    group.get_metadata_builder = lambda _: object()
-    assert not policy.can_skip_qwen_cpu_length_sync(runner)
-    group.get_metadata_builder = lambda _: object.__new__(builder)
-    runner.attn_groups = [[group]]
+    draft.attn_groups = [[draft_group]]
+    runner.attn_groups = [[runner_group]]
     assert not policy.can_skip_qwen_cpu_length_sync(runner)
