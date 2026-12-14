@@ -13,14 +13,13 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
 from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
 )
 
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
@@ -201,7 +200,7 @@ class AscendStoreCoordinator:
 
         self.attention_groups = sorted(
             attention_groups,
-            key=lambda item: not isinstance(item[0], FullAttentionSpec),
+            key=lambda item: not issubclass(item[2], FullAttentionManager),
         )
         self.eagle_proof_margin_by_group: dict[int, int] = {}
 
@@ -427,8 +426,8 @@ class AscendStoreCoordinator:
         hit_length = max_length
         hit_blocks_by_group: list[list[KVCacheBlock] | None] = [None] * len(self.kv_cache_groups)
         hit_length_by_group: list[int] = [0] * len(self.kv_cache_groups)
-        is_simple_hybrid = len(self.attention_groups) == 2 and isinstance(
-            self.attention_groups[0][0], FullAttentionSpec
+        is_simple_hybrid = len(self.attention_groups) == 2 and issubclass(
+            self.attention_groups[0][2], FullAttentionManager
         )
 
         while True:
@@ -437,7 +436,7 @@ class AscendStoreCoordinator:
             for spec, group_ids, manager_cls in self.attention_groups:
                 first_group_id = group_ids[0]
                 cached = hit_blocks_by_group[first_group_id]
-                if isinstance(spec, FullAttentionSpec) and cached is not None:
+                if issubclass(manager_cls, FullAttentionManager) and cached is not None:
                     curr_hit_length = min(curr_hit_length, hit_length_by_group[first_group_id])
                     continue
 
@@ -462,8 +461,8 @@ class AscendStoreCoordinator:
             if is_simple_hybrid:
                 break
 
-        spec0, group_ids0, _ = self.attention_groups[0]
-        if isinstance(spec0, FullAttentionSpec):
+        spec0, group_ids0, manager_cls0 = self.attention_groups[0]
+        if issubclass(manager_cls0, FullAttentionManager):
             num_blocks = cdiv(hit_length, spec0.block_size)
             for group_id in group_ids0:
                 full_blocks = hit_blocks_by_group[group_id]

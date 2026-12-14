@@ -177,6 +177,24 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         # boundary save: it is handled separately via Core's exact block ID.
         self.assertEqual(coord.store_mask(48)[1], [False])
 
+    def test_mla_prefix_is_checked_first_and_trimmed_to_the_state_hit(self):
+        state = LegacyMambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        mla = AscendMLAAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.float32)
+        coord = AscendStoreCoordinator(
+            [KVCacheGroupSpec(["state"], state), KVCacheGroupSpec(["mla"], mla)],
+            scheduler_block_size=32,
+            hash_block_size=32,
+            group_block_sizes=[32, 32],
+            group_cache_families=["default", "default"],
+        )
+        hashes = _hashes(2)
+        # Both MLA pages are available, but only the first recurrent checkpoint is stored.
+        pool = ExternalCachedBlockPool(32, {(0, hashes[0]), (1, hashes[0]), (1, hashes[1])})
+        masks, hit = coord.find_longest_cache_hit(hashes, 64, pool)
+        self.assertEqual(coord.attention_groups[0][1], [1])
+        self.assertEqual(hit, 32)
+        self.assertEqual(masks[1], [True])
+
     def test_compressed_group_hits_on_effective_granularity(self):
         block_hashes = _hashes(128)
         grouped_hash = get_block_hashes(block_hashes, group_block_size=128 * 128, hash_block_size=128)[0]
