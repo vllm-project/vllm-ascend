@@ -801,6 +801,41 @@ class TestACLGraphWrapper(TestBase):
     def test_acl_graph_wrappers_use_weak_refs(self):
         self.assertIsInstance(acl_graph._acl_graph_wrappers, weakref.WeakSet)
 
+    @patch("vllm_ascend.compilation.acl_graph.current_platform")
+    def test_clear_all_graphs_and_rebind_global_graph_pool(self, mock_current_platform):
+        old_pool = MagicMock(name="old_pool")
+        fresh_pool = MagicMock(name="fresh_pool")
+        mock_current_platform.get_global_graph_pool.return_value = old_pool
+
+        w1 = ACLGraphWrapper(
+            runnable=self.mock_runnable,
+            vllm_config=self.mock_vllm_config,
+            runtime_mode=CUDAGraphMode.FULL,
+            cudagraph_options=self.mock_cudagraph_options,
+        )
+        w2 = ACLGraphWrapper(
+            runnable=self.mock_runnable,
+            vllm_config=self.mock_vllm_config,
+            runtime_mode=CUDAGraphMode.FULL,
+            cudagraph_options=self.mock_cudagraph_options,
+        )
+        w1.concrete_aclgraph_entries[self.mock_batch_descriptor] = MagicMock()
+        w2.concrete_aclgraph_entries[self.mock_batch_descriptor] = MagicMock()
+        w1.first_run_finished = True
+        w2.first_run_finished = True
+
+        cleared = ACLGraphWrapper.clear_all_graphs()
+        self.assertGreaterEqual(cleared, 2)
+        self.assertEqual(w1.concrete_aclgraph_entries, {})
+        self.assertEqual(w2.concrete_aclgraph_entries, {})
+        self.assertFalse(w1.first_run_finished)
+        self.assertFalse(w2.first_run_finished)
+
+        rebound = ACLGraphWrapper.rebind_global_graph_pool(fresh_pool)
+        self.assertGreaterEqual(rebound, 2)
+        self.assertIs(w1.graph_pool, fresh_pool)
+        self.assertIs(w2.graph_pool, fresh_pool)
+
 
 @pytest.mark.parametrize("graph_kind", ["main", "draft", "draft_prefill"])
 def test_mla_dcp_split_graph_update_preserves_capture_arguments(graph_kind, monkeypatch):
