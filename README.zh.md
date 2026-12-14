@@ -39,7 +39,7 @@ vLLM Ascend Plugin
 - [2025/12] 我们发布了新的正式版本 [v0.11.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.11.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.11.0/)开始在Ascend上部署vLLM Ascend Plugin。
 - [2025/09] 我们发布了新的正式版本 [v0.9.1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.9.1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.9.1/user_guide/feature_guide/Large_Scale_Expert_Parallelism.html)开始在Ascend上部署大型专家并行 (EP)。
 - [2025/08] 我们与vLLM和腾讯合作举办了[vLLM北京Meetup](https://mp.weixin.qq.com/s/7n8OYNrCC_I9SJaybHA_-Q)！请查阅[活动幻灯片](https://drive.google.com/drive/folders/1Pid6NSFLU43DZRi0EaTcPgXsAzDvbBqF)。
-- [2025/06] [用户案例](https://docs.vllm.ai/projects/ascend/zh-cn/latest/community/user_stories/index.html)现已上线！展示了LLaMA-Factory/verl/TRL/GPUStack等用户案例，展示了vLLM Ascend如何帮助昇腾用户在模型微调、评估、强化学习 (RL) 以及部署等场景中提升体验。
+- [2025/06] [用户案例](https://docs.vllm.ai/projects/ascend/zh-cn/latest/community/user_stories/index.html)现已上线！收录了LLaMA-Factory/verl/TRL/GPUStack等用户案例，展示了vLLM Ascend如何帮助昇腾用户在模型微调、评估、强化学习 (RL) 以及部署等场景中提升体验。
 - [2025/06] [贡献者](https://docs.vllm.ai/projects/ascend/zh-cn/latest/community/contributors.html)页面现已上线！所有的贡献都值得被记录，感谢所有的贡献者。
 - [2025/05] 我们发布了首个正式版本 [v0.7.3](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.7.3)！我们与 vLLM 社区合作发布了一篇博客文章，分享了我们的实践：[Introducing vLLM Hardware Plugin, Best Practice from Ascend NPU](https://blog.vllm.ai/2025/05/12/hardware-plugin.html)。
 - [2025/03] 我们和vLLM团队举办了[vLLM Beijing Meetup](https://mp.weixin.qq.com/s/CGDuMoB301Uytnrkc2oyjg)！请查阅[活动幻灯片](https://drive.google.com/drive/folders/1Pid6NSFLU43DZRi0EaTcPgXsAzDvbBqF)。
@@ -56,7 +56,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 
 此插件是 vLLM 社区中支持昇腾后端的推荐方式。它遵循[[RFC]: Hardware pluggable](https://github.com/vllm-project/vllm/issues/11162)所述原则：通过解耦的方式提供了vLLM对Ascend NPU的支持。
 
-使用 vLLM 昇腾插件，可以让类Transformer、混合专家(MoE)、嵌入、多模态等流行的大语言模型在 Ascend NPU 上无缝运行。
+使用 vLLM 昇腾插件，可以让类Transformer、混合专家（MoE）、嵌入、多模态等流行的大语言模型在 Ascend NPU 上无缝运行。
 
 支持的模型详细信息，请参考[模型支持列表](https://docs.vllm.ai/projects/ascend/zh-cn/latest/user_guide/support_matrix/supported_models.html)。
 
@@ -80,7 +80,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
     - Python == 3.12
     - CANN == 9.2.1 (Ascend HDK 版本详见 [版本说明](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/softwareinst/releasenote/9.2.1/release-notes.md))
     - PyTorch == 2.13.0, TorchNPU == 2.13.0.post1
-    - vLLM （与vllm-ascend版本一致）
+    - vLLM（与vllm-ascend版本一致）
 
 ## 访问昇腾NPU
 
@@ -127,7 +127,7 @@ vllm-ascend有主干分支和开发分支。
 
 ## 社区例会
 
-- vLLM Ascend 每周社区例会：<https://tinyurl.com/vllm-ascend-meeting>
+- [vLLM Ascend 每周社区例会](https://tinyurl.com/vllm-ascend-meeting)
 - 每周三下午，15:00 - 16:00 (UTC+8, 查看[您的时区](https://dateful.com/convert/gmt8?t=15))
 
 ## 许可证

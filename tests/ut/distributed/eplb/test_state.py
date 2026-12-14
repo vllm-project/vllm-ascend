@@ -54,17 +54,6 @@ def test_update_mapping_refreshes_ascend_routing_without_replacing_state():
     assert state.model_states["target"] is model_state
 
 
-def test_uses_upstream_policy_and_async_worker_lifecycle():
-    state = AscendEplbState.__new__(AscendEplbState)
-    state._hixl_session = None
-    state._close_error = None
-    state._suspended = False
-    state.model_states = {}
-    with patch.object(upstream_eplb_state.EplbState, "start_async_loop") as start:
-        state.start_async_loop()
-    start.assert_called_once_with()
-
-
 def test_result_readiness_defers_incomplete_transfer(monkeypatch):
     group = SimpleNamespace(size=lambda: 2)
     monkeypatch.setattr(

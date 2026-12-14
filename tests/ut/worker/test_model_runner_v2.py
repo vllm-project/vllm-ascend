@@ -98,9 +98,7 @@ def _make_runner(*args, **kwargs):
     runner.eplb = SimpleNamespace(suppress=nullcontext, step=Mock())  # type: ignore[assignment]
     # Set by NPUModelRunner.__init__ on real instances.
     runner._finegrained_tp_requires_graph = False
-    # Empty groups keep prepare_dummy_attn's V4.1 ring-state prep a no-op;
-    # these tests focus on buffer refresh / upstream passthrough only.
-    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
+    runner.block_tables = SimpleNamespace()
     return runner
 
 
@@ -135,7 +133,9 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config: base_can_skip)
+    monkeypatch.setattr(
+        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+    )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
@@ -372,7 +372,7 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
         torch.device("cpu"),
         shard_decode_requests=True,
     )
-    runner.pcp_manager.bind_config(runner.vllm_config)
+    runner.pcp_manager.vllm_config = runner.vllm_config
     batch_state = _make_batch_state(
         [computed_prefill, 128],
         [1 + draft_tokens] * 2,
@@ -413,7 +413,7 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
         parallel_config=ParallelConfig(prefill_context_parallel_size=2, decode_context_parallel_size=1),
     )
     manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
-    manager.bind_config(runner.vllm_config)
+    manager.vllm_config = runner.vllm_config
     runner.pcp_manager = manager
     batch_state = _make_batch_state([0, 64, 127, 128], [1, 9, 4, 4], [1, 73, 128, 128])._replace(
         num_draft_tokens_np=np.array([0, 0, 3, 3], dtype=np.int32),
@@ -554,7 +554,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -739,7 +739,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
 
 
@@ -1260,20 +1260,16 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
 def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     runner = _make_runner()
     runner.pcp_manager = None
-    # num_reqs feeds the V4.1 ring-state prep that runs after the upstream call.
     dummy = SimpleNamespace(num_reqs=0, num_tokens=0, num_tokens_after_padding=0)
-    with (
-        patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state") as prepare_ring,
-    ):
+    with patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent:
         assert runner.prepare_dummy_attn(dummy, valid_state_slots=valid_state_slots) == ((), None)
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
-    prepare_ring.assert_called_once_with(runner, dummy.num_reqs)
 
 
 def test_v41_dummy_attn_keeps_generic_state_slots_out_of_attention_tables():
     runner = _make_runner()
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(model_version="deepseek_v41")])
+    runner.block_tables.v41_shared_ring_groups = (1, 2)
     dummy = SimpleNamespace(num_reqs=4, num_tokens=4, num_tokens_after_padding=4)
     with (
         patch.object(GPUModelRunner, "prepare_dummy_attn", return_value=((), None)) as parent,
@@ -1387,7 +1383,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config: False,
+        lambda _config, *, includes_draft_vote: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
@@ -1724,7 +1720,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     )
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
     runner.pcp_manager = MagicMock(spec=AscendPCPManager)
-    runner.pcp_manager.max_num_local_reqs = 16
+    runner.pcp_manager.input_buffers = SimpleNamespace(max_num_reqs=16)
     runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
@@ -2556,7 +2552,7 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
 
     entry = runner._c8_mxfp_v_scale_caches[0]
     num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
-    with pytest.raises(IndexError, match=f"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
+    with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()

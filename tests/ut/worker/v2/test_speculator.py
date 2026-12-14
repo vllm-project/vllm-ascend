@@ -15,6 +15,7 @@ from safetensors.torch import load_file, save_file
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
 from vllm.model_executor import model_loader
+from vllm.model_executor.utils import get_live_param
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -281,7 +282,9 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
 
     route = afc.MoECommType
     assert hasattr(loaded.model[0], "cann_mega_moe_w13_weight_list")
-    assert not hasattr(loaded.model[0], "w13_weight")
+    assert isinstance(loaded.model[0].w13_weight, torch.nn.Parameter)
+    assert loaded.model[0].w13_weight.numel() == 0
+    assert get_live_param(loaded.model[0], "w13_weight") is None
     if mixed:
         default_route, layer_routes = afc.select_draft_moe_comm_routes(512, draft_routing)
         assert default_route is route.MC2
@@ -448,26 +451,22 @@ def test_multi_step_decode_full_graph():
         assert entry["block_table"].shape[0] == 8
 
 
-def test_multi_step_decode_non_full_graph():
-    """Test multi-step decode without full graph execution."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
-    seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
-    with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, num_speculative_steps=3)
-    expected_args: tuple[Any, ...] = (2, False, batch_desc, None, seq_lens_cpu_upper_bound)
-    # vLLM #60335 added `num_speculative_steps` on main.
-    expected_args = (*expected_args, 3)
-    parent_decode.assert_called_once_with(*expected_args)
-
-
-def test_multi_step_decode_forwards_explicit_speculative_steps():
+@pytest.mark.parametrize("kwarg_form", [False, True], ids=["positional", "keyword"])
+def test_multi_step_decode_forwards_explicit_speculative_steps(kwarg_form):
     """main forwards the per-batch `num_speculative_steps` from `propose`."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     batch_desc = SimpleNamespace(cg_mode=CUDAGraphMode.NONE)
     seq_lens_cpu_upper_bound = torch.tensor([10, 20], dtype=torch.int32)
+    # The keyword case must not also pass 5 positionally: that would bind
+    # `num_speculative_steps` twice.
+    positional_steps = () if kwarg_form else (5,)
+    steps_kwargs = {"num_speculative_steps": 5} if kwarg_form else {}
     with patch.object(TargetDependentARSpeculator, "_multi_step_decode") as parent_decode:
-        speculator._multi_step_decode(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
+        speculator._multi_step_decode(
+            2, False, batch_desc, None, seq_lens_cpu_upper_bound, *positional_steps, **steps_kwargs
+        )
+    # The subclass forwards to the upstream parent positionally, so both
+    # caller forms must end up as the same positional call.
     parent_decode.assert_called_once_with(2, False, batch_desc, None, seq_lens_cpu_upper_bound, 5)
 
 

@@ -12,17 +12,9 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.compilation.acl_graph import (
-    get_draft_graph_params,
-    get_graph_params,
-    weak_ref_workspaces,
-)
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -276,20 +268,14 @@ def communicator_switch():
 
 @contextmanager
 def torch_npu_graph_wrapper(*args, **kwargs):
-    # MRV2-specific cleanup hook: intentionally reuse the graph context
-    # manager's exit to weak-ref graph workspaces after each capture,
-    # without adding another upstream monkey patch.
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
-    try:
-        with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
-            yield
-        if enable_super_kernel and graph is not None:
-            graph.super_kernel_optimize()
-            logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
-    finally:
-        weak_ref_workspaces(get_graph_params())
-        weak_ref_workspaces(get_draft_graph_params())
+
+    with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        yield
+    if enable_super_kernel and graph is not None:
+        graph.super_kernel_optimize()
+        logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
 
 
 def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
@@ -310,24 +296,19 @@ def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
 
 
 def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:
-    """Assign a writable ring page to every dummy request in each ring group."""
-    if ring_state_update_skipped():
-        return
+    """Reserve disjoint V4.1 ring pages for a warmup requesting writable state."""
     config = runner.kv_cache_config
-    shared_groups = getattr(runner.block_tables, "v41_shared_ring_groups", ())
-    for gid, group in enumerate(config.kv_cache_groups):
-        if not is_circular_kv_cache_spec(get_group_layout(group)):
-            continue
-        # Shared groups need disjoint pages, and block zero is reserved.
-        required_pages = num_reqs * len(shared_groups) if shared_groups else num_reqs
-        if required_pages >= config.num_blocks:
-            raise ValueError("Insufficient ring pages for dummy graph requests")
-        start = config.num_blocks - (shared_groups.index(gid) + 1) * num_reqs if shared_groups else 1
-        stop = start + num_reqs
+    shared_groups = runner.block_tables.v41_shared_ring_groups
+    read_limit = config.num_blocks - num_reqs * len(shared_groups)
+    if read_limit <= 0:
+        raise ValueError("Insufficient ring pages for dummy graph requests")
+    runner.block_tables.v41_dummy_read_limit = read_limit
+    for index, gid in enumerate(shared_groups):
+        stop = config.num_blocks - index * num_reqs
+        start = stop - num_reqs
         table = runner.block_tables.input_block_tables[gid]
         table[:num_reqs, 0] = torch.arange(start, stop, dtype=table.dtype, device=table.device)
-        for name in group.layer_names:
+        for name in config.kv_cache_groups[gid].layer_names:
             cache = runner.compilation_config.static_forward_context[name].kv_cache
-            # V4.1 binds the ring tensor directly; GLM-Next KPool binds a list.
             ring = cache if isinstance(cache, torch.Tensor) else cache[0]
             ring[start:stop].zero_()

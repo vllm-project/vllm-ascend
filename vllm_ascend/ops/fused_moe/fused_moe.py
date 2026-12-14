@@ -30,6 +30,7 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -281,7 +282,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         *,
         prequantized_mx: tuple[torch.Tensor, torch.Tensor] | None = None,
         image_token_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        can_defer_add: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Mirror of upstream ``MoERunner.forward`` (this class is instantiated
         through the OOT PluggableLayer dispatch of ``MoERunner``).
 
@@ -292,10 +294,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         form; see that method for the details. Every other step, including the
         runtime-aware reduction hooks (#16550), is inherited unchanged.
 
-        Future plan: once the aclnnAdd_AddAiCore_Add kernel is available via
-        the superkernel integration, the graph modes can use the plain add too
-        and this override can be dropped entirely.
+        With ``can_defer_add``, a caller that can consume both outputs may
+        receive ``(shared, routed)`` instead. The pair must be ready to add
+        and match the original input's shape and dtype with contiguous layout.
+        Callers must also handle the combined tensor when deferral is unsafe.
         """
+        defer_add_input = hidden_states if can_defer_add else None
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it
@@ -382,13 +386,31 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         # See note above re: the two all-reduce points.
         shared_output = self._maybe_reduce_shared_expert_output(shared_output, fused_output_is_reduced)
 
-        result = self._maybe_fused_muls_add(shared_output, fused_output)
+        # The caller may replace the tail add only when there is no work
+        # that must consume the combined expert result here.
+        if defer_add_input is not None and (
+            not self._plain_tail_add
+            or self._needs_final_output_reduction()
+            or isinstance(self.router, ZeroExpertRouter)
+            or (og_hidden_dim_post_xform is not None and 0 < og_hidden_dim_post_xform < defer_add_input.shape[-1])
+        ):
+            defer_add_input = None
+
+        result = self._maybe_fused_muls_add(shared_output, fused_output, defer_add_input=defer_add_input)
+        if isinstance(result, tuple):
+            return result
 
         result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
 
         return self._maybe_add_zero_expert_output(result)
 
-    def _maybe_fused_muls_add(self, shared_output: torch.Tensor | None, fused_output: torch.Tensor) -> torch.Tensor:
+    def _maybe_fused_muls_add(
+        self,
+        shared_output: torch.Tensor | None,
+        fused_output: torch.Tensor,
+        *,
+        defer_add_input: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Combine expert outputs, using fused scale/add where supported."""
         # When MegaMoe fused the shared expert, the factor was already handed
         # to the gating kernel by ``_sync_router_routed_scaling_factor`` and
@@ -411,6 +433,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             result = self.apply_routed_output_transform(fused_output, residual=shared_output)
         else:
             fused_output = self.apply_routed_output_transform(fused_output)
+            if (
+                defer_add_input is not None
+                and shared_output is not None
+                and shared_output.dtype == fused_output.dtype == defer_add_input.dtype
+                and shared_output.shape == fused_output.shape == defer_add_input.shape
+                and shared_output.is_contiguous()
+                and fused_output.is_contiguous()
+            ):
+                return shared_output, fused_output
             result = (
                 fused_output
                 if shared_output is None
@@ -595,20 +626,21 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             return fused_output, True
         return fused_output, fused_output_is_reduced
 
+    def _needs_final_output_reduction(self) -> bool:
+        # Keep this policy static across graph capture and replay.
+        return (
+            not self.moe_config.is_sequence_parallel
+            and not self._should_reduce_routed_before_combine()
+            and self.moe_config.tp_group.world_size > 1
+        )
+
     def _maybe_reduce_final_output(  # type: ignore[misc]
         self,
         states: torch.Tensor,
         trunc_size: int | None,
         output_is_reduced: bool | None = None,
     ) -> torch.Tensor:
-        # Do not branch on output_is_reduced: it can describe the tracing
-        # batch rather than the batch replaying this graph. Early reduction
-        # and sequence parallelism are static properties of the layer.
-        if (
-            not self.moe_config.is_sequence_parallel
-            and not self._should_reduce_routed_before_combine()
-            and self.moe_config.tp_group.world_size > 1
-        ):
+        if self._needs_final_output_reduction():
             torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
         if trunc_size is not None and trunc_size > 0:
             return states[..., :trunc_size]

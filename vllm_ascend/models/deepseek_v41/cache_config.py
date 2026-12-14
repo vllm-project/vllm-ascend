@@ -220,7 +220,7 @@ class V41Int8LongKVCacheConfig(KVCacheConfig):
     page_owners: tuple[str, ...]
 
     batch_swa_slot_mapping: ClassVar[bool] = True
-    use_pcp_local_dummy_tables: ClassVar[bool] = True
+    requires_padded_dummy_slots: ClassVar[bool] = True
 
 
 def _has_int8_long_kv(specs):

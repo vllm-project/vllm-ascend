@@ -547,26 +547,6 @@
 #       Remove once xgrammar >= 0.2.9 (which fixes separators handling) is
 #       pinned.
 #
-# ** 21. File: platform/patch_torch_accelerator.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `torch.accelerator.memory_stats`, `torch.accelerator.memory_reserved`,
-#      `torch.accelerator.reset_peak_memory_stats`, `torch.accelerator.get_memory_info`,
-#      `torch.accelerator.empty_cache`
-#    Why:
-#       Upstream vLLM (commit 747b068) replaced `current_platform.memory_stats()`
-#       with `torch.accelerator.memory_stats()`, but `torch.accelerator` does not
-#       route to the NPU backend, so memory APIs fail on Ascend. `empty_cache`
-#       also needs an NPU-compatible no-op-friendly implementation.
-#    How：
-#       Monkey-patch `torch.accelerator` memory APIs to delegate to the
-#       corresponding `torch.npu` implementations, and patch `empty_cache` to a
-#       compatible wrapper.
-#    Related PR (if no, explain why):
-#       No, maps upstream torch.accelerator memory APIs to the NPU backend.
-#    Future Plan:
-#       Remove this patch once `torch.accelerator` correctly routes to the NPU
-#       backend for these memory APIs.
-#
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor`
@@ -1287,9 +1267,9 @@
 #       page or let attention read a page being updated (e.g., C2 State groups of deepseek_v41).
 #    How:
 #       Record ring group IDs during KV cache initialization. Pass zero-column
-#       views of their tables to the upstream helper to preserve the assigned
-#       IDs. Limit attention reads to the blocks below the reserved ring pages
-#       and reject pools too small for all ring writes and the null block.
+#       views of their tables to the upstream helper to preserve null blocks.
+#       Only explicit writable state warmups reserve disjoint ring pages.
+#       Keep their IDs intact and limit attention reads to the remaining pages.
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/23515
 #    Future Plan:

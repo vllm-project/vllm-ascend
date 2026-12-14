@@ -222,10 +222,15 @@ python3 .github/workflows/scripts/select_tests.py --all-tests
 python3 .github/workflows/scripts/select_tests.py --curated a5
 ```
 
-## Testing Changes to `select_tests.py`
+## Testing Changes to the CI Workflow Scripts
+
+The pytest suites for the scripts under `.github/workflows/scripts/` live in
+`.github/workflows/scripts/tests/`. They are outside `tests/`, so neither the
+`cpu-ut` partition nor any other CI lane runs them; run them manually. For
+example:
 
 ```bash
-PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/test_select_tests.py
-ruff check .github/workflows/scripts/select_tests.py .github/workflows/scripts/test_select_tests.py
+PYTHONPATH=.github/workflows/scripts pytest -sv .github/workflows/scripts/tests/test_codeowner_gate.py
+ruff check .github/workflows/scripts/codeowner_gate.py .github/workflows/scripts/tests/test_codeowner_gate.py
 bash format.sh ci
 ```

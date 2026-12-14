@@ -43,19 +43,15 @@ def set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max
     ring_groups = getattr(block_tables, "v41_shared_ring_groups", ())
     if ring_groups:
         tables = block_tables.input_block_tables if input_block_tables is None else input_block_tables
-        # Zero-column views preserve the ring IDs assigned by prepare_dummy_attn.
+        # Keep null pages for ordinary dummy runs and the disjoint IDs for explicit state warmups.
         input_block_tables = [t[:, :0] if gid in ring_groups else t for gid, t in enumerate(tables)]
-        is_scalar = isinstance(num_kv_blocks, int)
-        total_blocks = num_kv_blocks if is_scalar else num_kv_blocks[ring_groups[0]]
-        # Ring groups occupy the tail of the pool. Attention reads only IDs below this boundary.
-        available_blocks_for_non_ring_groups = total_blocks - input_batch.num_reqs * len(ring_groups)
-        if available_blocks_for_non_ring_groups <= 0:
-            raise ValueError("Insufficient ring pages for dummy graph requests")
-        num_kv_blocks = (
-            available_blocks_for_non_ring_groups
-            if is_scalar
-            else [min(limit, available_blocks_for_non_ring_groups) for limit in num_kv_blocks]
-        )
+        read_limit = getattr(block_tables, "v41_dummy_read_limit", None)
+        if read_limit is not None:
+            # Only writable warmups reserve the tail of the shared pool.
+            if isinstance(num_kv_blocks, int):
+                num_kv_blocks = min(num_kv_blocks, read_limit)
+            else:
+                num_kv_blocks = [min(limit, read_limit) for limit in num_kv_blocks]
     return _set_dummy_context(input_batch, block_tables, context_len, num_kv_blocks, max_model_len, input_block_tables)
 
 
