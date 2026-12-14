@@ -48,6 +48,18 @@ class DeepseekV41VisionAttention(nn.Module):
             scale=self.head_dim**-0.5,
         )
 
+    def _rotate_projected_qkv(
+        self, qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n = qkv.size(0)
+        qk, v = qkv.split((2 * self.hidden_size, self.hidden_size), dim=-1)
+        # Materialize Q/K in the original batch-first layout during the FP32
+        # cast. The rotary operator and FIA then see the same contiguous rows.
+        qk = qk.view(n, 2, self.n_heads, self.head_dim).transpose(0, 1)
+        qk = qk.to(dtype=torch.float32, memory_format=torch.contiguous_format)
+        q, k = self.apply_rotary_emb(qk, cos, sin).to(qkv.dtype).unbind()
+        return q, k, v.view(n, self.n_heads, self.head_dim)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -57,9 +69,13 @@ class DeepseekV41VisionAttention(nn.Module):
         max_seqlen: torch.Tensor | None = None,
     ) -> torch.Tensor:
         n = x.size(0)
-        q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
-        qk = self.apply_rotary_emb(torch.stack((q, k)), cos.squeeze(1), sin.squeeze(1))
-        q, k = qk.unbind()
+        qkv = self.wqkv(x)
+        cos, sin = cos.squeeze(1), sin.squeeze(1)
+        if qkv.device.type == "npu" and qkv.is_contiguous() and qkv.dtype in (torch.bfloat16, torch.float16):
+            q, k, v = self._rotate_projected_qkv(qkv, cos, sin)
+        else:
+            q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in qkv.chunk(3, dim=-1))
+            q, k = self.apply_rotary_emb(torch.stack((q, k)), cos, sin).unbind()
         o = self.attn(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
         return self.wo(o.squeeze(0).reshape(n, -1))
 
