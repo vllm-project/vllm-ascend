@@ -2179,9 +2179,9 @@ def build_attn_metadata_factory(
     seq_lens_cpu=None,
     *,
     attn_state=None,
+    draft_index: int = 0,
     parallel_config=None,
     offload_kwargs=None,
-    draft_index: int = 0,
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
     | None = None,
 ):
@@ -2200,8 +2200,8 @@ def build_attn_metadata_factory(
         if is_prefilling is not None:
             kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
-        kwargs["parallel_config"] = parallel_config
         kwargs["draft_index"] = draft_index
+        kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
         if offload_kwargs is not None:
