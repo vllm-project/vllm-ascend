@@ -498,6 +498,8 @@ public:
             if (!ColdUnion(logicalBase, stride, shift)) ShiftUnion(logicalBase, stride, shift);
             return;
         }
+        // A fully shared selection is a window with no new suffix.
+        if (topk == 2048 && shared == (1U << (2048 / kTile)) - 1 && ColdUnion(logicalBase, stride, 0)) return;
         // Always scan the complete first row in order. A proven matching tile
         // in another row only repeats references and cannot add a new writer.
         for (int32_t row = first; row < end; ++row) {
@@ -648,7 +650,7 @@ public:
     }
 
     // Reuse order scratch until LRU load. No assumptions on page ordering.
-    __aicore__ __attribute__((noinline)) bool ColdUnion(uint64_t logicalBase, int64_t stride, int32_t shift = 0)
+    __aicore__ __attribute__((noinline)) bool ColdUnion(uint64_t logicalBase, int64_t stride, int32_t shift = -1)
     {
         const int32_t cols = d.geometry[8];
         if (!sharedPages || cols <= 0 || cols > 1024 || cols > hot ||
@@ -665,8 +667,8 @@ public:
             order.SetValue(c, h*128);
             contiguous &= (h - firstHost == c);
         }
-        if (shift) {
-            if (shift % 128 != 0 || shift <= 0 || shift >= 2048) return false;
+        if (shift >= 0) {
+            if (shift % 128 != 0 || shift >= 2048) return false;
             return contiguous ? ColdRows<true, true>(logicalBase, stride, cols, firstHost, shift)
                               : ColdRows<false, true>(logicalBase, stride, cols, firstHost, shift);
         }
