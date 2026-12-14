@@ -12,6 +12,11 @@ enable_custom_op()
 DEFAULT_ATOL = 1e-3
 DEFAULT_RTOL = 1e-3
 
+pytestmark = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="These tests cover the A2/A3/A5 native LoRA kernels",
+)
+
 
 def bgmv_expand_cpu_impl(
     x: torch.Tensor, w: torch.Tensor, indices: torch.Tensor, y: torch.tensor, slice_offset: int, slice_size: int
@@ -22,10 +27,6 @@ def bgmv_expand_cpu_impl(
     return y
 
 
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
-    reason="BGMV is registered only in A2/A3 builds",
-)
 @torch.inference_mode()
 def test_bgmv_expand():
     B = 1
@@ -47,3 +48,34 @@ def test_bgmv_expand():
     gc.collect()
     torch.npu.empty_cache()
     torch.npu.reset_peak_memory_stats()
+
+
+@pytest.mark.parametrize("segmented", [False, True], ids=["bgmv", "sgmv"])
+@pytest.mark.parametrize("width,dtype", [(1, torch.float16), (17, torch.bfloat16)])
+@torch.inference_mode()
+def test_lora_strided_shrink_and_unaligned_expand(segmented, width, dtype):
+    # Split on device so the second token starts 35 elements after the first.
+    packed = torch.zeros((3, 35), dtype=dtype)
+    packed[:, -2] = torch.tensor([1, 2, 3], dtype=dtype)
+    x = packed.npu().split([1, 33, 1], dim=1)[1]
+    a = torch.ones((1, 16, 33), dtype=dtype, device="npu")
+    b = torch.ones((1, width, 16), dtype=dtype, device="npu")
+    tmp = torch.zeros((3, 16), dtype=torch.float32, device="npu")
+    y = torch.full((3, width + 4), 7, dtype=dtype, device="npu")
+
+    if segmented:
+        ids = torch.tensor([0, -1], device="npu")
+        lengths = torch.tensor([2, 1], device="npu")
+        torch.ops._C_ascend.sgmv_shrink(x, a, ids, lengths, tmp, 0.5)
+        torch.ops._C_ascend.sgmv_expand(tmp, b, ids, lengths, y, 1, width)
+    else:
+        ids = torch.tensor([0, 0, -1], device="npu")
+        torch.ops._C_ascend.bgmv_shrink(x, a, ids, tmp, 0.5)
+        torch.ops._C_ascend.bgmv_expand(tmp, b, ids, y, 1, width)
+
+    # Each active token adds 16 * 0.5 * its last input value. Check both
+    # neighbors of the slice and the entire inactive row as well.
+    expected = torch.full((3, width + 4), 7, dtype=dtype)
+    expected[0, 1 : 1 + width] += 8
+    expected[1, 1 : 1 + width] += 16
+    torch.testing.assert_close(y.cpu(), expected, rtol=0, atol=0)

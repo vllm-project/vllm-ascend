@@ -16,6 +16,7 @@
 
 #include "kernel_operator.h"
 #include "types.h"
+#include "lora_exact_copy.h"
 
 template <typename scalar_t>
 class BGMVExpand {
@@ -64,7 +65,7 @@ public:
         outputHiddenDim_ = outputHiddenDim;
         sliceOffset_ = sliceOffset;
         outputFullDim_ = outputFullDim;
-        singleLoRAWeightLen_ = maxLoRARank_ * outputHiddenDim_;
+        singleLoRAWeightLen_ = static_cast<uint64_t>(maxLoRARank_) * outputHiddenDim_;
 
         xGm_.SetGlobalBuffer((__gm__ X_T *)x);
         wGm_.SetGlobalBuffer((__gm__ W_T *)weight);
@@ -98,7 +99,7 @@ public:
             endIdx = batchSize_;
         }
         for (int64_t idx = startIdx; idx < endIdx; idx++) {
-            yOffset_ = outputFullDim_ * idx + sliceOffset_;
+            yOffset_ = static_cast<uint64_t>(outputFullDim_) * idx + sliceOffset_;
 
             // Set up LoRA index
             CopyInIndex(idx);
@@ -151,12 +152,16 @@ private:
         if (remainingWForLastRepeat != 0) {
             CopyInW(numStreamOut * numStreamInPerOutputTile_ + numCompleteWTileInForLastIteration,
                     remainingWForLastRepeat);
-            int32_t lastRepeatCount = remainingWForLastRepeat / NUM_ELEMENTS_PER_REPEAT;
-            int32_t pairReduceRepeat16 = 
-                (lastRepeatCount * NUM_BLOCKS_PER_REPEAT + NUM_ELEMENTS_PER_REPEAT - 1) / NUM_ELEMENTS_PER_REPEAT;
-            int32_t pairReduceRepeat32 = (pairReduceRepeat16 + 1) / 2;
+            int32_t grain = (maxLoRARank_ == 16 || maxLoRARank_ == 32) ? 32 : 8;
+            int32_t validColumns = remainingWForLastRepeat / maxLoRARank_;
+            int32_t paddedColumns = ((validColumns + grain - 1) / grain) * grain;
+            int32_t paddedElements = paddedColumns * maxLoRARank_;
+            int32_t lastRepeatCount = paddedElements / NUM_ELEMENTS_PER_REPEAT;
+            int32_t pairReduceRepeat16 = lastRepeatCount / 8;
+            int32_t pairReduceRepeat32 = lastRepeatCount / 16;
             int32_t lastComputeOutputElement = outputIdx * numOutputElementsPerInputTile_;
-            Compute(lastComputeOutputElement, lastRepeatCount, pairReduceRepeat16, pairReduceRepeat32);
+            Compute(lastComputeOutputElement, lastRepeatCount, pairReduceRepeat16, pairReduceRepeat32,
+                    remainingWForLastRepeat, paddedElements);
         }
 
         ScaleOutput(remainingY);
@@ -214,14 +219,14 @@ private:
     __aicore__ inline void CopyInY(int32_t progress, int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
     {
         AscendC::LocalTensor<Y_T> yInLocal = inQueueY_.AllocTensor<Y_T>();
-        DataCopy(yInLocal, yInGm_[yOffset_ + progress * Y_OUT_TILE_NUM_ELEMENTS], numElements);
+        vllm_ascend::LoraCopyIn(yInLocal, yInGm_[yOffset_ + progress * Y_OUT_TILE_NUM_ELEMENTS], numElements);
         inQueueY_.EnQue(yInLocal);
     }
 
     __aicore__ inline void CopyInW(int32_t progress, int32_t numElements = W_IN_TILE_NUM_ELEMENTS)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
-        DataCopy(wLocal, wGm_[reqLoRAWeightOffset_ + progress * W_IN_TILE_NUM_ELEMENTS], numElements);
+        vllm_ascend::LoraCopyIn(wLocal, wGm_[reqLoRAWeightOffset_ + static_cast<uint64_t>(progress) * W_IN_TILE_NUM_ELEMENTS], numElements);
         inQueueW_.EnQue(wLocal);
     }
 
@@ -253,7 +258,8 @@ private:
     __aicore__ inline void Compute(int32_t progress,
                                    int32_t blockReduceRepeatCount=BLOCK_REDUCE_NUM_REPEATS,
                                    int32_t pairReduceRepeat16=PAIR_REDUCE_NUM_REPEATS_16,
-                                   int32_t pairReduceRepeat32=PAIR_REDUCE_NUM_REPEATS_32)
+                                   int32_t pairReduceRepeat32=PAIR_REDUCE_NUM_REPEATS_32,
+                                   int32_t validElements=-1, int32_t paddedElements=-1)
     {
         AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
@@ -288,7 +294,15 @@ private:
 #else
         AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
-        Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, MASK_COUNT, blockReduceRepeatCount, castParams_);
+        if (validElements >= 0) {
+            Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, validElements);
+            AscendC::PipeBarrier<PIPE_V>();
+            if (paddedElements > validElements) {
+                Duplicate(wTmpTensor[validElements], 0.0f, paddedElements-validElements);
+            }
+        } else {
+            Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, MASK_COUNT, blockReduceRepeatCount, castParams_);
+        }
         AscendC::PipeBarrier<PIPE_V>();
         inQueueW_.FreeTensor(wLocal);
 
@@ -364,7 +378,7 @@ private:
     __aicore__ inline void CopyOut(int32_t progress, int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
     {
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.DeQue<Y_T>();
-        DataCopy(yOutGm_[yOffset_ + progress * Y_OUT_TILE_NUM_ELEMENTS], yOutLocal, numElements);
+        vllm_ascend::LoraCopyOut(yOutGm_[yOffset_ + progress * Y_OUT_TILE_NUM_ELEMENTS], yOutLocal, numElements);
         outQueueY_.FreeTensor(yOutLocal);
     }
 
@@ -385,7 +399,7 @@ private:
     uint32_t outputHiddenDim_;
     uint32_t sliceOffset_;
     uint32_t outputFullDim_;
-    uint32_t singleLoRAWeightLen_;
+    uint64_t singleLoRAWeightLen_;
     int64_t reqLoRAIndex_;
     uint64_t reqLoRAWeightOffset_;
     uint32_t numOutputElementsPerInputTile_;

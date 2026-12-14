@@ -36,7 +36,7 @@ namespace vllm_ascend {
         uint32_t num_tokens_per_core,
         uint32_t input_hidden_dim,
         uint32_t lora_rank,
-        float scale);
+        float scale, uint64_t input_row_stride);
 
     extern void bgmv_expand_impl(
         AscendType type,
@@ -68,7 +68,7 @@ namespace vllm_ascend {
         uint32_t num_tokens_per_core,
         uint32_t input_hidden_dim,
         uint32_t lora_rank,
-        float scale);
+        float scale, uint64_t input_row_stride);
 
     extern void sgmv_expand_impl(
         AscendType type,

@@ -57,7 +57,13 @@ set(VLLM_ASCEND_CUSTOM_OP
 )
 
 if(SOC_VERSION MATCHES "ascend950")
-    message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
+    # A5 builds only the four LoRA direct kernels.
+    ascendc_library(vllm_ascend_kernels SHARED
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/bgmv_shrink.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/bgmv_expand.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sgmv_shrink.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/sgmv_expand.cpp
+    )
 else()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
@@ -196,6 +202,8 @@ endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*")
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
+elseif(SOC_VERSION MATCHES "ascend950")
+    target_compile_definitions(vllm_ascend_C PRIVATE -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
 endif()
 
 if(NOT (SOC_VERSION MATCHES "ascend310p.*|ascend950"))
@@ -230,20 +238,12 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend950")
-  target_link_libraries(
-    vllm_ascend_C
-    PUBLIC
-    ${VLLM_ASCEND_C_COMMON_LIBS}
-  )
-else()
-  target_link_libraries(
-    vllm_ascend_C
-    PUBLIC
-    vllm_ascend_kernels
-    ${VLLM_ASCEND_C_COMMON_LIBS}
-  )
-endif()
+target_link_libraries(
+  vllm_ascend_C
+  PUBLIC
+  vllm_ascend_kernels
+  ${VLLM_ASCEND_C_COMMON_LIBS}
+)
 
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
@@ -285,8 +285,4 @@ if(EXISTS "${ASCEND_HOME_PATH}/include/hixl/hixl.h")
   endif()
 endif()
 
-if(SOC_VERSION MATCHES "ascend950")
-  install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
-else()
-  install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
-endif()
+install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})

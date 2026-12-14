@@ -549,6 +549,35 @@ void swap_blocks(torch::Tensor &x, torch::Tensor &y, const torch::Tensor &z)
 // LoRA kernels are also built on 310P, where the remaining direct kernels are
 // not available.
 #if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
+
+static void check_lora(const at::Tensor& x, const at::Tensor& w, const at::Tensor& ids, const at::Tensor* lens,
+                       const at::Tensor& y, bool shrink, int64_t offset, int64_t width)
+{
+    TORCH_CHECK(x.device().type() == at::kPrivateUse1 && x.device() == w.device() && x.device() == ids.device()
+                && x.device() == y.device(), "LoRA device mismatch");
+    TORCH_CHECK(x.dim() == 2 && y.dim() == 2 && x.size(0) == y.size(0), "LoRA row mismatch");
+    TORCH_CHECK(w.dim() == 3 || (w.dim() == 4 && w.size(1) == 1), "LoRA weight shape");
+    TORCH_CHECK(ids.dim() == 1 && ids.scalar_type() == at::kLong && ids.is_contiguous(), "LoRA index dtype/layout");
+    if (lens) {
+        TORCH_CHECK(lens->device() == x.device() && lens->dim() == 1 && lens->scalar_type() == at::kLong &&
+                    lens->is_contiguous() && ids.numel() == lens->numel() && (!x.size(0) || ids.numel()), "LoRA sequence metadata");
+    } else {
+        TORCH_CHECK(ids.size(0) == x.size(0), "LoRA index count");
+    }
+    TORCH_CHECK(w.is_contiguous() && y.is_contiguous() && (shrink ?
+                (x.stride(1) == 1 && x.stride(0) >= x.size(1)) : x.is_contiguous()), "LoRA unsupported layout");
+    TORCH_CHECK((w.scalar_type() == at::kHalf || w.scalar_type() == at::kBFloat16) &&
+                (shrink ? x.scalar_type() == w.scalar_type() && y.scalar_type() == at::kFloat :
+                          y.scalar_type() == w.scalar_type() && x.scalar_type() == at::kFloat), "LoRA dtype mismatch");
+    const int64_t r = shrink ? y.size(1) : x.size(1);
+    TORCH_CHECK(r == 8 || r == 16 || r == 32 || r == 64, "LoRA rank unsupported");
+    TORCH_CHECK(x.size(0) <= INT32_MAX && x.size(1) <= INT32_MAX && y.size(1) <= INT32_MAX &&
+                ids.numel() <= INT32_MAX, "LoRA size too large");
+    TORCH_CHECK(shrink ? x.size(1) > r : (offset >= 0 && offset <= y.size(1) && width >= 0 &&
+                width <= y.size(1) - offset), "LoRA slice bounds or H<=R");
+    TORCH_CHECK(w.size(0) > 0 && w.size(-2) == (shrink ? r : width) &&
+                w.size(-1) == x.size(1), "LoRA weight dimensions");
+}
 AscendType get_dtype_from_torch(at::ScalarType scalarType)
 {
     if (scalarType == at::ScalarType::Float) {
@@ -562,16 +591,10 @@ AscendType get_dtype_from_torch(at::ScalarType scalarType)
 
 void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y, double scale)
 {
-    at::ScalarType scalar_type = x.scalar_type();
-    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
-    TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
-    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
-                "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
-    TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
-    TORCH_CHECK(indices.dim() == 1, "indices should be [batch_size]");
-    TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
-                "the first dimension of x, y, indices should be same");
-    TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+    check_lora(x, weight, indices, nullptr, y, true, 0, 0);
+    if (x.size(0) == 0) return;
+    at::ScalarType scalar_type = weight.scalar_type();
+    uint64_t row_stride = x.stride(0);
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
@@ -585,15 +608,17 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
     at_npu::native::OpCommand cmd;
     cmd.Name("bgmv_shrink");
     cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, input_hidden_token,
-                          lora_rank, scale_f]() -> int {
+                          lora_rank, scale_f, row_stride]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int device_id = 0;
+        TORCH_CHECK(aclrtGetDevice(&device_id) == ACL_SUCCESS, "LoRA current device");
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
+        TORCH_CHECK(aiv_num > 0, "LoRA AIV count");
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core > 0, "num_tokens_per_core should not be 0");
         bgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, batch_size, num_tokens_per_core,
-                         input_hidden_token, lora_rank, scale_f);
+                         input_hidden_token, lora_rank, scale_f, row_stride);
         return 0;
     });
     cmd.Run();
@@ -603,20 +628,9 @@ void bgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
 void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Tensor &y,
                  int64_t slice_offset, int64_t slice_size)
 {
-    at::ScalarType scalar_type = y.scalar_type();
-    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
-    TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
-    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
-                "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
-    TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
-    TORCH_CHECK(indices.dim() == 1, "indices should be [batch_size]");
-    TORCH_CHECK(x.size(0) == y.size(0) && x.size(0) == indices.size(0),
-                "the first dimension of x, y, indices should be same");
-    TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
-    TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
-    TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
-                "slice_size + slice_offset should be smaller than the second dimension of y")
-
+    check_lora(x, weight, indices, nullptr, y, false, slice_offset, slice_size);
+    if (x.size(0) == 0 || slice_size == 0) return;
+    at::ScalarType scalar_type = weight.scalar_type();
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* indices_ptr = indices.data_ptr();
@@ -632,10 +646,12 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
                           slice_offset, slice_size, output_full_dim]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int device_id = 0;
+        TORCH_CHECK(aclrtGetDevice(&device_id) == ACL_SUCCESS, "LoRA current device");
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
+        TORCH_CHECK(aiv_num > 0, "LoRA AIV count");
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core > 0, "num_tokens_per_core should not be 0");
         bgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, indices_ptr, indices_size, y_ptr, y_ptr, batch_size,
                          num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
@@ -646,13 +662,10 @@ void bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, at::Ten
 void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
                  at::Tensor &y, double scale)
 {
-    at::ScalarType scalar_type = x.scalar_type();
-    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
-    TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
-    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
-                "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
-    TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
-    TORCH_CHECK(x.size(1) > y.size(1), "hidden in should be greater than hidden out");
+    check_lora(x, weight, lora_indices, &seq_len, y, true, 0, 0);
+    if (x.size(0) == 0) return;
+    at::ScalarType scalar_type = weight.scalar_type();
+    uint64_t row_stride = x.stride(0);
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
@@ -669,16 +682,18 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
     cmd.Name("sgmv_shrink");
     cmd.SetCustomHandler([scalar_type, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size,
                           seq_len_ptr, seq_len_size, y_ptr,
-                          batch_size, input_hidden_token, lora_rank, scale_f]() -> int {
+                          batch_size, input_hidden_token, lora_rank, scale_f, row_stride]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int device_id = 0;
+        TORCH_CHECK(aclrtGetDevice(&device_id) == ACL_SUCCESS, "LoRA current device");
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
+        TORCH_CHECK(aiv_num > 0, "LoRA AIV count");
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core > 0, "num_tokens_per_core should not be 0");
         sgmv_shrink_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size,
                          y_ptr, batch_size,
-                         num_tokens_per_core, input_hidden_token, lora_rank, scale_f);
+                         num_tokens_per_core, input_hidden_token, lora_rank, scale_f, row_stride);
         return 0;
     });
     cmd.Run();
@@ -688,17 +703,9 @@ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
 void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
                  at::Tensor &y, int64_t slice_offset, int64_t slice_size)
 {
-    at::ScalarType scalar_type = y.scalar_type();
-    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16, "only support half and bf16");
-    TORCH_CHECK(x.dim() == 2, "x should be [batch_size, hidden_in]");
-    TORCH_CHECK(weight.dim() == 3 || weight.dim() == 4,
-                "weight should be [num_loras, hidden_out, hidden_in] or [num_loras, 1, hidden_out, hidden_in]");
-    TORCH_CHECK(y.dim() == 2, "y should be [batch_size, hidden_out]");
-    TORCH_CHECK(x.size(1) <= slice_size, "hidden in should be smaller than hidden out");
-    TORCH_CHECK(slice_offset >= 0, "slice offset should be no smaller than 0");
-    TORCH_CHECK((slice_size + slice_offset) <= y.size(1),
-                "slice_size + slice_offset should be smaller than the second dimension of y")
-
+    check_lora(x, weight, lora_indices, &seq_len, y, false, slice_offset, slice_size);
+    if (x.size(0) == 0 || slice_size == 0) return;
+    at::ScalarType scalar_type = weight.scalar_type();
     void* x_ptr = x.data_ptr();
     void* weight_ptr = weight.data_ptr();
     void* lora_indices_ptr = lora_indices.data_ptr();
@@ -716,10 +723,12 @@ void sgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at
                           batch_size, lora_rank, slice_offset, slice_size, output_full_dim]() -> int {
         auto dtype = get_dtype_from_torch(scalar_type);
         int device_id = 0;
+        TORCH_CHECK(aclrtGetDevice(&device_id) == ACL_SUCCESS, "LoRA current device");
         int64_t aiv_num = 0;
         TORCH_CHECK(aclGetDeviceCapability(device_id, ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
+        TORCH_CHECK(aiv_num > 0, "LoRA AIV count");
         int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
-        TORCH_CHECK("num_tokens_per_core != 0", "num_tokens_per_core should not be 0");
+        TORCH_CHECK(num_tokens_per_core > 0, "num_tokens_per_core should not be 0");
         sgmv_expand_impl(dtype, stream, x_ptr, weight_ptr, lora_indices_ptr, lora_indices_size, seq_len_ptr, seq_len_size, y_ptr, y_ptr,
                          batch_size, num_tokens_per_core, lora_rank, slice_size, slice_offset, output_full_dim);
         return 0;
@@ -3053,7 +3062,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.impl("gmm1_situ_quant_weight_nz.list", torch::kPrivateUse1,
              &ascend_kernel::gmm1_situ::gmm_situ_quant_v2_nz_list);
 
-#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
+#if defined(VLLM_ENABLE_ATB_AND_DIRECT_KERNELS) || defined(VLLM_ENABLE_LORA_DIRECT_KERNELS)
     // LoRA kernels update y in place. A void return lets AOTAutograd functionalize the write.
     ops.def("bgmv_shrink(Tensor x, Tensor weight, Tensor indices, Tensor(a!) y, float scale) -> ()");
     ops.impl("bgmv_shrink", torch::kPrivateUse1, &vllm_ascend::bgmv_shrink);
@@ -3071,6 +3080,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "            int slice_offset, int slice_size) -> ()");
     ops.impl("sgmv_expand", torch::kPrivateUse1, &vllm_ascend::sgmv_expand);
 
+#endif
+#ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
     ops.def("swap_blocks(Tensor! x, Tensor! y, Tensor z) -> ()");
     ops.impl("swap_blocks", torch::kPrivateUse1, &vllm_ascend::swap_blocks);
 #endif

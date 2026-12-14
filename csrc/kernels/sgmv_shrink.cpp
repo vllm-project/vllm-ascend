@@ -16,6 +16,7 @@
 
 #include "kernel_operator.h"
 #include "types.h"
+#include "lora_exact_copy.h"
 
 template <typename scalar_t>
 class SGMVShrink {
@@ -39,14 +40,15 @@ public:
     __aicore__ inline void Init(__gm__ void *x, __gm__ void *weight, __gm__ void *loraIndices, uint32_t loraIndicesSize,
                                 __gm__ void *seqLen, uint32_t seqLenSize,
                                 __gm__ void *y, uint32_t batchSize, uint32_t numTokensPerCore, uint32_t inputHiddenDim,
-                                uint32_t maxLoRARank, float scale)
+                                uint32_t maxLoRARank, float scale, uint64_t inputRowStride)
     {
         batchSize_ =  batchSize;
         numTokensPerCore_ = numTokensPerCore;
         inputHiddenDim_ = inputHiddenDim;
         maxLoRARank_ = maxLoRARank;
         scale_ = scale;
-        singleLoRAWeightLen_ = inputHiddenDim_ * maxLoRARank_;
+        inputRowStride_ = inputRowStride;
+        singleLoRAWeightLen_ = static_cast<uint64_t>(inputHiddenDim_) * maxLoRARank_;
         incremental_ = inputHiddenDim_ > TILE_LENGTH;
 
         xGm_.SetGlobalBuffer((__gm__ X_T *)x);
@@ -143,14 +145,14 @@ private:
     __aicore__ inline void CopyInX(const int64_t idx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
-        DataCopy(xLocal, xGm_[inputHiddenDim_ * idx + colIdx * TILE_LENGTH], numElements);
+        vllm_ascend::LoraCopyIn(xLocal, xGm_[inputRowStride_ * idx + static_cast<uint64_t>(colIdx) * TILE_LENGTH], numElements);
         inQueueX_.EnQue(xLocal);
     }
 
     __aicore__ inline void CopyInW(int32_t rowIdx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
-        DataCopy(wLocal, wGm_[reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
+        vllm_ascend::LoraCopyIn(wLocal, wGm_[reqLoRAWeightOffset_ + static_cast<uint64_t>(rowIdx) * inputHiddenDim_ + static_cast<uint64_t>(colIdx) * TILE_LENGTH], numElements);
         inQueueW_.EnQue(wLocal);
     }
 
@@ -193,6 +195,7 @@ private:
 #else
         ReduceSum<float>(wTmpTensor, wTmpTensor, wTmpTensor, numElements);
         AscendC::PipeBarrier<PIPE_V>();
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
         acc += wTmpTensor.GetValue(0);
 #endif
     }
@@ -219,6 +222,8 @@ private:
 
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
         // outBufferY_ is filled by SetValue (scalar); order it before Muls.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
+#else
         vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
 #endif
         Muls(yOutLocal, yLocal, scale_, maxLoRARank_);
@@ -255,9 +260,10 @@ private:
     uint32_t batchSize_;
     uint32_t numTokensPerCore_;
     uint32_t inputHiddenDim_;
+    uint64_t inputRowStride_;
     uint32_t maxLoRARank_;
     float scale_;
-    uint32_t singleLoRAWeightLen_;
+    uint64_t singleLoRAWeightLen_;
     int64_t reqLoRAIndex_;
     uint64_t reqLoRAWeightOffset_;
     bool incremental_;
@@ -269,12 +275,12 @@ private:
                                                              __gm__ void* seqLen, uint32_t seqLenSize,                 \
                                                              __gm__ void* y, uint32_t batchSize,                       \
                                                              uint32_t numTokensPerCore, uint32_t inputHiddenDim,       \
-                                                             uint32_t maxLoRARank, float scale)                        \
+                                                             uint32_t maxLoRARank, float scale, uint64_t inputRowStride)                        \
     {                                                                                                                  \
         AscendC::TPipe pipe;                                                                                           \
         SGMVShrink<TYPE> op(&pipe);                                                                                    \
         op.Init(x, weight, loraIndices, loraIndicesSize, seqLen, seqLenSize,                                           \
-            y, batchSize, numTokensPerCore, inputHiddenDim, maxLoRARank, scale);                                       \
+            y, batchSize, numTokensPerCore, inputHiddenDim, maxLoRARank, scale, inputRowStride);                                       \
         op.Process();                                                                                                  \
     }
 
@@ -291,14 +297,14 @@ extern void sgmv_shrink_impl(AscendType type, void* stream, void* x, void* weigh
                              void* loraIndices, uint32_t loraIndicesSize,
                              void* seqLen, uint32_t seqLenSize,
                              void* y, uint32_t batchSize, uint32_t numTokensPerCore, uint32_t inputHiddenDim,
-                             uint32_t maxLoRARank, float scale)
+                             uint32_t maxLoRARank, float scale, uint64_t inputRowStride)
 {
     uint32_t blockDim = (batchSize + numTokensPerCore - 1) / numTokensPerCore;
     if (type == AscendType::FP16) {
         sgmv_shrink_half<<<blockDim, nullptr, stream>>>(x, weight, loraIndices, loraIndicesSize, seqLen, seqLenSize, 
                                                         y, batchSize, 
                                                         numTokensPerCore, inputHiddenDim, maxLoRARank,
-                                                        scale);
+                                                        scale, inputRowStride);
     } else if (type == AscendType::BF16) {
         #if defined(ASCEND_PLATFORM_310P)
         // skip bf16 on 310P
@@ -307,7 +313,7 @@ extern void sgmv_shrink_impl(AscendType type, void* stream, void* x, void* weigh
                                                                   seqLen, seqLenSize, 
                                                                   y, batchSize,
                                                                   numTokensPerCore, inputHiddenDim, maxLoRARank,
-                                                                  scale);
+                                                                  scale, inputRowStride);
         #endif
     } else {
         return;
