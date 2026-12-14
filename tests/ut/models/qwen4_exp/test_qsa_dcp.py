@@ -31,6 +31,7 @@ from vllm_ascend.models.qwen4_exp import qsa, qsa_dcp
 def test_topk_overlaps_main_gathers(monkeypatch, index_ends, main_ends, local_reqs, second_prefill, expected):
     page = qsa.GBSA_PAGE_SIZE
     workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(qsa_dcp, "current_workspace_manager", lambda: workspace)
     monkeypatch.setattr(qsa_dcp, "get_dcp_group", lambda: SimpleNamespace(world_size=2))
     for components in (1, 2):
@@ -216,6 +217,7 @@ def _distributed_worker(rank, init_method):
     group = SimpleNamespace(device_group=dist.group.WORLD, world_size=2)
     try:
         with (
+            patch("torch.accelerator.empty_cache"),
             patch.object(qsa_dcp, "get_dcp_group", return_value=group),
             patch.object(qsa_dcp, "current_workspace_manager", return_value=WorkspaceManager(torch.device("cpu"))),
         ):
