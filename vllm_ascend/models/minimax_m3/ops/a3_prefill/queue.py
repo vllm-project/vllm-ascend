@@ -4,14 +4,23 @@ from pathlib import Path
 
 import torch
 
-root = Path(__file__).resolve().parent
-q = c.CDLL(str(root / "submit.so"))
-g = c.CDLL(str(root / "m31_gbsa_padded.so"))
-m = c.CDLL(str(root / "cursor.so"))
+
+def _load(name):
+    return c.CDLL(str(Path(__file__).resolve().parents[4] / f"libminimax_m3_{name}.so"))
+
+
+q = _load("submit")
+g = _load("gbsa")
+m = _load("msa_c8")
+bf16 = _load("msa_bf16")
+f = _load("fc3")
+f8 = _load("fc8")
 P = c.c_void_p
 q.submit_g.argtypes = [P, P, P] + 3 * [c.c_uint32]
 q.submit_m.argtypes = [P, P, P, c.c_uint32]
 q.submit_g.restype = q.submit_m.restype = None
+q.submit_f.argtypes = q.submit_i.argtypes = [P, P, P]
+q.submit_f.restype = q.submit_i.restype = None
 
 
 def gbsa(ptrs, batch, width, consistent):
@@ -24,9 +33,9 @@ def msa(ptrs, chunks):
     q.submit_m(m.launch_msa, torch.npu.current_stream().npu_stream, (P * 11)(*ptrs), chunks)
 
 
-f = c.CDLL(str(root / "fc3.so"))
-q.submit_f.argtypes = q.submit_i.argtypes = [P, P, P]
-q.submit_f.restype = q.submit_i.restype = None
+def msa_bf16(ptrs, chunks):
+    assert len(ptrs) == 11
+    q.submit_m(bf16.launch_msa, torch.npu.current_stream().npu_stream, (P * 11)(*ptrs), chunks)
 
 
 def fc3(ptrs):
@@ -37,9 +46,6 @@ def fc3(ptrs):
 def fc3_info(ptrs):
     assert len(ptrs) == 2
     q.submit_i(f.m31_info, torch.npu.current_stream().npu_stream, (P * 2)(*ptrs))
-
-
-f8 = c.CDLL(str(root / "fc8.so"))
 
 
 def fc8(ptrs):

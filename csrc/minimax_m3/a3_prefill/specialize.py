@@ -7,9 +7,12 @@ from the end so that earlier offsets stay valid. Validate each result against
 the corresponding A3-tested header before compiling it.
 """
 
-import sys
+import argparse
+import shutil
 from hashlib import sha256
 from pathlib import Path
+
+from megamoe import specialize as megamoe
 
 
 def quantized_epilogue(lines):
@@ -798,8 +801,37 @@ def specialize(root, mode):
         path.write_bytes(output)
 
 
-if __name__ == "__main__":
-    work = Path(sys.argv[1])
+def prepare(ops, output):
+    msa = ops / "msa_index_score/op_kernel"
+    gbsa = ops / "generic_block_sparse_attention/op_kernel"
+    mega = ops / "mega_moe/op_kernel/arch22"
+    inputs = {mega / name: digest for name, digest in zip(megamoe.FILES, megamoe.P253)}
+    for mode, headers in HEADERS.items():
+        root = gbsa if mode == "gbsa" else msa
+        inputs.update({root / name: digest for name, _, digest, _ in headers})
+    for path, digest in inputs.items():
+        if not path.is_file() or sha256(path.read_bytes()).hexdigest() != digest:
+            raise SystemExit(77)
+    if output is None:
+        return
+
     for dtype in ("c8", "bf16"):
-        specialize(work / dtype, dtype)
-    specialize(work / "gbsa/op_kernel", "gbsa")
+        shutil.copytree(msa, output / dtype, dirs_exist_ok=True)
+        shutil.copyfile(Path(__file__).parent / "msa/page16.inc", output / dtype / "arch22/page16.inc")
+        specialize(output / dtype, dtype)
+    shutil.copytree(gbsa, output / "gbsa/op_kernel", dirs_exist_ok=True)
+    tiling = output / "gbsa/kernel_tiling"
+    tiling.mkdir(exist_ok=True)
+    (tiling / "kernel_tiling.h").write_text("#pragma once\n")
+    specialize(output / "gbsa/op_kernel", "gbsa")
+    megamoe.specialize(mega, output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("ops", type=Path)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--check", action="store_true")
+    action.add_argument("output", nargs="?", type=Path)
+    args = parser.parse_args()
+    prepare(args.ops, args.output)

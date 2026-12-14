@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate the two A3 MegaMoE include overlays. The installed headers stay read-only."""
 
-import argparse
-import subprocess
-import tempfile
 from hashlib import sha256
 from pathlib import Path
 
@@ -182,47 +179,13 @@ REFERENCE = {
 }
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("src", type=Path)
-    p.add_argument("--output", type=Path)
-    p.add_argument("--compiler", nargs=argparse.REMAINDER)
-    a = p.parse_args()
-    if bool(a.compiler) != bool(a.output):
-        p.error("provide both --output and --compiler to build")
-    if tuple(sha256((a.src / f).read_bytes()).hexdigest() for f in FILES) != P253:
-        p.error("The two SDK headers differ from the tested P253 pair")
+def specialize(src, output):
     for name, digests in REFERENCE.items():
         w8 = name == "fc8"
-        contents = (*generate(a.src, w8), wrapper(w8))
+        contents = (*generate(src, w8), wrapper(w8))
         if tuple(sha256(v.encode()).hexdigest() for v in contents) != digests:
             raise ValueError(f"{name} differs from the tested headers or wrapper")
-        print(name, "generated source digests match", flush=True)
-        if not a.output:
-            continue
-        a.output.mkdir(exist_ok=True, parents=True)
-        with tempfile.TemporaryDirectory(prefix=f".{name}-", dir=a.output) as tmp:
-            d = Path(tmp).resolve()
-            entry = "fc3.asc"
-            for file, v in zip((*FILES, entry), contents):
-                (d / file).write_text(v)
-            compiler, *args = a.compiler
-            link = next(i for i, flag in enumerate(args) if flag.startswith("-L"))
-            subprocess.run(
-                [
-                    compiler,
-                    "-I" + str(d),
-                    *args[:link],
-                    entry,
-                    *args[link:],
-                    "-o",
-                    name + ".so",
-                ],
-                cwd=d,
-                check=True,
-            )
-            (d / (name + ".so")).replace(a.output / (name + ".so"))
-
-
-if __name__ == "__main__":
-    main()
+        directory = output / name
+        directory.mkdir(parents=True, exist_ok=True)
+        for file, value in zip((*FILES, "fc3.asc"), contents):
+            (directory / file).write_text(value)

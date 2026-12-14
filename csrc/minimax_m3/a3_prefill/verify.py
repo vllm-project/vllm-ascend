@@ -2,8 +2,6 @@
 """A3 single-device smoke through the shipped submit queue, using the installed CANN operators."""
 
 import argparse
-import ctypes as ct
-from pathlib import Path
 
 import torch
 
@@ -66,7 +64,7 @@ def rand8(*shape):
 
 def addresses(tensors):
     assert all(t.device.type == "npu" and t.data_ptr() % 32 == 0 for t in tensors)
-    return (ct.c_void_p * len(tensors))(*(t.data_ptr() for t in tensors))
+    return [t.data_ptr() for t in tensors]
 
 
 def same(got, expected, label):
@@ -79,7 +77,7 @@ def same(got, expected, label):
         raise AssertionError(f"{label}: {int((a != b).sum())} mismatches")
 
 
-def check_msa(libs, data, bf16):
+def check_msa(queue, data, bf16):
     from cann_ops_transformer.ops import msa_index_score, msa_index_score_v2
 
     cu, seq, table, split, pages = data
@@ -90,7 +88,7 @@ def check_msa(libs, data, bf16):
     packed, limits, first, pt = (x.npu() for x in (packed, limits, first, pt))
     mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8), 1).npu()
     if bf16:
-        kernel = libs["bf25"].launch_msa
+        kernel = queue.msa_bf16
         op = msa_index_score
         q = torch.randn(ROWS, 1, PAGE, dtype=torch.bfloat16, device="npu")
         k = torch.randn(pages, PAGE, 1, PAGE, dtype=torch.bfloat16, device="npu")
@@ -98,7 +96,7 @@ def check_msa(libs, data, bf16):
         opts = {}
         original = tuple(x.npu() for x in (cu, seq, (seq - cu.diff()) // PAGE, table))
     else:
-        kernel = libs["cursor"].launch_msa
+        kernel = queue.msa
         op = msa_index_score_v2
         q, qs = rand8(ROWS, 1)
         k, ks = rand8(pages, PAGE, 1)
@@ -139,7 +137,7 @@ def check_msa(libs, data, bf16):
         scores.fill_(float("nan"))
         tensors = (q, k, qs, ks, pt, packed, limits, first, scores, ids, scratch)
         assert all(x.is_contiguous() for x in tensors)
-        libs["submit"].submit_m(kernel, torch.npu.current_stream().npu_stream, addresses(tensors), 2)
+        kernel(addresses(tensors), 2)
         torch.npu.synchronize()
         same(ids, expected, "ordered page IDs")
         same(counts, torch.full_like(counts, TOPK), "page counts")
@@ -149,7 +147,7 @@ def check_msa(libs, data, bf16):
     return selected
 
 
-def check_gbsa(libs, data, idx):
+def check_gbsa(queue, data, idx):
     from cann_ops_transformer.ops import generic_block_sparse_attention as gbsa
     from cann_ops_transformer.ops import generic_block_sparse_attention_metadata as schedule
 
@@ -211,36 +209,13 @@ def check_gbsa(libs, data, idx):
     assert ref.isfinite().all() and ref.dtype == torch.bfloat16 and ref.numel() == q.numel()
     assert all(t.device == q.device and t.data_ptr() % 32 == 0 for t in tensors)
     assert all(t.is_contiguous() for i, t in enumerate(tensors) if i not in (1, 2, 12))
-    libs["submit"].submit_g(
-        libs["m31_gbsa_padded"].m31_launch,
-        torch.npu.current_stream().npu_stream,
-        addresses(tensors),
-        batch,
-        width,
-        flag,
-    )
+    queue.gbsa(addresses(tensors), batch, width, flag)
     torch.npu.synchronize()
     same(out, ref, "GBSA BF16 output")
 
 
-def load(directory):
-    names = ("cursor", "bf25", "m31_gbsa_padded", "fc3", "fc8", "submit")
-    libs = {k: ct.CDLL(str((directory / (k + ".so")).resolve()), mode=ct.RTLD_LOCAL) for k in names}
-    ptr = ct.c_void_p
-    q = libs["submit"]
-    q.submit_m.argtypes = [ptr, ptr, ct.POINTER(ptr), ct.c_uint32]
-    q.submit_g.argtypes = [ptr, ptr, ct.POINTER(ptr), ct.c_uint32, ct.c_uint32, ct.c_uint32]
-    q.submit_m.restype = q.submit_g.restype = None
-    # Real MegaMoE execution requires the EP4 symmetric memory context.
-    for kind in ("fc3", "fc8"):
-        assert libs[kind].m31_fc3 and libs[kind].m31_info
-    assert q.submit_f and q.submit_i
-    return libs
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, nargs="?", default=Path("."))
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--steps", type=int, nargs="+", choices=range(13), default=[0, 4])
     parser.add_argument("--cpu", action="store_true")
@@ -259,11 +234,15 @@ if __name__ == "__main__":
 
     torch.npu.set_device(args.device)
     torch.manual_seed(173)
-    libs = load(args.directory)
+    from vllm_ascend.models.minimax_m3.ops.a3_prefill import queue
+
+    # Real MegaMoE execution requires the EP4 symmetric memory context.
+    for lib in (queue.f, queue.f8):
+        assert lib.m31_fc3 and lib.m31_info
     print("PASS six libraries loaded; MegaMoE symbols only", flush=True)
     for step in args.steps:
         data = layout(step)
-        chosen = check_msa(libs, data, False)
-        check_msa(libs, data, True)
-        check_gbsa(libs, data, chosen)
+        chosen = check_msa(queue, data, False)
+        check_msa(queue, data, True)
+        check_gbsa(queue, data, chosen)
         print(f"PASS step {step}: C8 and BF16 MSA, GBSA, queue", flush=True)

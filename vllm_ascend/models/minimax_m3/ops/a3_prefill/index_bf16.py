@@ -1,21 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 pagewise P score. Reuse the C8 queue ABI, keep the normal BF16 attention path."""
 
-import ctypes
-from pathlib import Path
-
 import torch
 
 from vllm_ascend.models.minimax_m3.ops.a3_prefill.index import END, WORKSPACE, B, N, W, _table, _valid
-
-_library = Path(__file__).with_name("bf25.so")
-_bf16 = ctypes.CDLL(str(_library))
-
-
-def msa_bf16(ptrs, chunks):
-    from vllm_ascend.models.minimax_m3.ops.a3_prefill.queue import P, q
-
-    q.submit_m(_bf16.launch_msa, torch.npu.current_stream().npu_stream, (P * 11)(*ptrs), chunks)
+from vllm_ascend.models.minimax_m3.ops.a3_prefill.queue import msa_bf16
 
 
 def try_bf16_score(p, iq, kv, mask):
