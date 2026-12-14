@@ -93,7 +93,29 @@ def test_small_k_rounding_guard(small_k, top_p, count, cooperative):
     torch.testing.assert_close(out.cpu(), logits, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [1, 4, 8, 16, 32])
+def test_moon24_ninth_peak(small_k):
+    # Lane zero has 19 winners in eight groups. The ninth peak can
+    # tie or displace candidate 20 on lane one, requiring a retry.
+    logits = torch.full((4, 248320), -100.0)
+    logits[:3, :12] = -torch.arange(12, dtype=torch.float32)
+    for i in range(1, 8):
+        logits[:3, i * 8192] = -11 - i
+    logits[:3, 256] = -19
+    logits[:3, 8 * 8192] = torch.tensor([-20.0, -19.0, -18.5])
+    logits[3, -21:] = torch.arange(21, dtype=torch.float32)
+    x = logits.npu()
+    out, status = small_k(x, 20, 0.95, False, True)
+    assert status[:, 0].cpu().tolist() == [3, 0, 0, 3]
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0, :3] = logits[0, :3]
+    expected[3, -3:] = logits[3, -3:]
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(x.cpu(), logits, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="moon24 requires"):
+        small_k(x, 21, 0.95, False, True)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 5, 6, 8, 16, 32])
 def test_small_k_graph_latency(small_k, rows):
     """Compare eager and captured calls in bursts; exclude input preparation and capture."""
     torch.manual_seed(25107)
@@ -102,31 +124,48 @@ def test_small_k_graph_latency(small_k, rows):
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
         # Capture once per implementation. Keep both graphs and outputs live.
-        graphs = []
-        captured = []
-        for cooperative in (False, True):
-            small_k(x, 20, 0.95, cooperative)
+        eager = {
+            "bitwalk": lambda: small_k(x, 20, 0.95),
+            "stripe": lambda: small_k(x, 20, 0.95, True),
+            "moon24": lambda: small_k(x, 20, 0.95, False, True),
+        }
+        graphs = {}
+        captured = {}
+        for name, op in eager.items():
+            op()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=stream):
-                result = small_k(x, 20, 0.95, cooperative)
-            graphs.append(graph)
-            captured.append(result)
+                captured[name] = op()
+            graphs[name] = graph
         # Replay must consume new data, not return the capture-time result.
         x.normal_()
-        expected, counts = small_k(x, 20, 0.95)
-        if not (counts[:, 0] > 0).all().item():
+        k = torch.full((rows,), 20, dtype=torch.int32, device="npu")
+        p = torch.full((rows,), 0.95, dtype=torch.float32, device="npu")
+        expected = torch_npu.npu_top_k_top_p(x.clone(), k=k, p=p).cpu()
+        accepted = True
+        for name, op in eager.items():
+            out, status = op()
+            graphs[name].replay()
+            replay, flags = captured[name]
+            assert torch.equal(flags, status)
+            actual = out.cpu()
+            torch.testing.assert_close(replay.cpu(), actual, rtol=0, atol=0)
+            counts = status[:, 0].cpu()
+            valid = counts > 0
+            assert torch.equal(torch.isfinite(actual).sum(dim=1), counts)
+            assert torch.isneginf(actual[~valid]).all()
+            torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+            print(f"B={rows} {name} accepted={int(valid.sum())}/{rows}")
+            accepted &= bool(valid.all())
+        if not accepted:
             pytest.skip("timing requires all rows to be accepted")
-        ops = [
-            ("bitwalk-eager", lambda: small_k(x, 20, 0.95)),
-            ("stripe-eager", lambda: small_k(x, 20, 0.95, True)),
-            ("bitwalk-replay", graphs[0].replay),
-            ("stripe-replay", graphs[1].replay),
-        ]
+        ops = [(f"{name}-eager", op) for name, op in eager.items()]
+        ops.extend((f"{name}-replay", graph.replay) for name, graph in graphs.items())
         samples: dict[str, list[float]] = {name: [] for name, _ in ops}
         burst = 16
         start = torch.npu.Event(enable_timing=True)
         end = torch.npu.Event(enable_timing=True)
-        for i in range(12):
+        for i in range(18):
             shift = i % len(ops)
             for name, op in ops[shift:] + ops[:shift]:
                 start.record()
@@ -134,11 +173,11 @@ def test_small_k_graph_latency(small_k, rows):
                     op()
                 end.record()
                 end.synchronize()
-                if i >= 4:
+                if i >= 6:
                     samples[name].append(start.elapsed_time(end) * 1000 / burst)
-        for out, status in captured:
-            assert torch.equal(status, counts)
-            torch.testing.assert_close(out.cpu(), expected.cpu(), rtol=0, atol=0)
+        for out, status in captured.values():
+            assert torch.equal(status[:, 0].cpu(), torch.isfinite(expected).sum(dim=1))
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
         for name, values in samples.items():
             print(f"B={rows} {name} median burst time (us/call): {median(values):.2f}")
 
