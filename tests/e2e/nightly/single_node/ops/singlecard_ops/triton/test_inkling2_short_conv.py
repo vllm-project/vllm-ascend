@@ -121,9 +121,9 @@ def test_inkling2_prefill_short_conv_replay(rows, dynamic):
     check()
 
 
-@pytest.mark.parametrize("rows", [16, 17])
+@pytest.mark.parametrize(("rows", "strided"), [(16, False), (17, False), (24, False), (32, False), (17, True)])
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_inkling2_short_conv_dispatch(rows, dynamic):
+def test_inkling2_short_conv_dispatch(rows, strided, dynamic):
     if get_device_config()._device_type != AscendDeviceType.A5:
         pytest.skip("Inkling 2 Mini is validated on Ascend A5.")
 
@@ -131,7 +131,8 @@ def test_inkling2_short_conv_dispatch(rows, dynamic):
     assert make_short_conv is not None
     device = torch.device("npu", torch.npu.current_device())
     generator = torch.Generator().manual_seed(42)
-    heads, width, taps, offset, page_size = 5, 128, 4, 8, 16
+    heads, taps, page_size = 8, 4, 128
+    width, offset = (128, 0) if dynamic else (288, 256)
     channels = heads * width
 
     def values(shape):
@@ -146,17 +147,19 @@ def test_inkling2_short_conv_dispatch(rows, dynamic):
     candidate = make_short_conv(eager_reference)
     req = torch.arange(rows, dtype=torch.int32) // 2
     pages = torch.arange(2 * ((rows + 1) // 2), dtype=torch.int32).reshape(-1, 2)
-    initial_cache = values((pages.numel(), heads, page_size, offset + width + 8))
+    initial_cache = values((pages.numel(), heads, page_size, 832))
     positions = (torch.arange(rows, dtype=torch.int64) % 2 + page_size).to(device)
     table = pages.to(device)
     requests = req.to(device)
     starts = requests * 2
     slots = table[requests.long(), positions // page_size].long() * page_size + positions % page_size
     x, addend, residual = (values((rows, channels)) for _ in range(3))
+    if strided:
+        x = torch.empty((rows, channels * 2), dtype=x.dtype, device=device)[:, ::2].copy_(x)
     weights = values((taps, channels) if dynamic else (channels, taps))
     deltas = values((rows, heads * taps)) if dynamic else None
     cache = initial_cache.clone()
-    out = torch.empty_like(x)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
 
     def run(op, cache, out=None):
         return op(
@@ -179,13 +182,13 @@ def test_inkling2_short_conv_dispatch(rows, dynamic):
     def check():
         expected_cache = initial_cache.clone()
         expected = run(short_conv, expected_cache)
-        torch.testing.assert_close(out, expected, rtol=0.008, atol=0.002)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
         assert torch.equal(cache, expected_cache)
 
     run(candidate, cache, out)
     check()
-    assert len(reference_calls) == int(rows == 17)
-    if rows == 17:
+    assert len(reference_calls) == int(strided)
+    if strided:
         return
 
     cache.copy_(initial_cache)

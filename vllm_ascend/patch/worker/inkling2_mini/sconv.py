@@ -181,13 +181,13 @@ def make_short_conv(reference):
     ):
         """Apply static or dynamic short convolution and update paged state.
 
-        The fast path uses unit channel strides and contiguous optional
-        operands. It accumulates in FP32. Unsupported shapes and strides
-        delegate to the eager implementation before writing either buffer.
+        Decode handles up to 16 rows and tiled convolution handles 17 to
+        2048 rows. Both accumulate in FP32 and require unit channel strides
+        and contiguous optional operands. Unsupported inputs use the eager
+        implementation before either buffer is written.
         """
         if (
             x.ndim != 2
-            or 16 < x.shape[0] <= 32
             or x.shape[0] > 2048
             or x.stride(1) != 1
             or cache.stride(-1) != 1
