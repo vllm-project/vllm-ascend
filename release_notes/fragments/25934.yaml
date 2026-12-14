@@ -1,5 +1,5 @@
 pr: 25934
 entries:
   - category: performance
-    text: DeepSeek V4.1 vision attention spends less time preparing rotary inputs for BF16 and FP16 projections on Ascend 910B.
+    text: Reduced BF16 rotary input preparation time for DeepSeek V4.1 vision attention on Ascend 910B.
     hardware: [A2]
