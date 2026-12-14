@@ -42,6 +42,12 @@ class AlignedKVCacheTensor(KVCacheTensor):
     alignment: int
 
 
+def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
+    """Apply the configured override when an Ascend caller starts from bytes."""
+    override = vllm_config.cache_config.num_gpu_blocks_override
+    return num_blocks if override is None else override
+
+
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
     """Return the MLA compression ratio across vLLM cache-spec APIs."""
     return kv_cache_spec.tokens_per_state
@@ -404,6 +410,8 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     cache_sparse_li_c4: bool = False
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
+    # Each TP rank stores block_size / indexer_cp_size tokens per logical block.
+    indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None
 
@@ -438,7 +446,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
-        num_heads_per_page = self.block_size * self.num_kv_heads
+        num_heads_per_page = (self.block_size // self.indexer_cp_size) * self.num_kv_heads
         return num_heads_per_page * self.state_content_size_bytes
 
     @classmethod
@@ -451,7 +459,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
         sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
-        assert len({spec.dcp_sharded for spec in specs}) == 1
+        assert len({(spec.dcp_sharded, spec.indexer_cp_size) for spec in specs}) == 1
         assert (
             len(scale_dim_set) == 1
             and len(scale_dtype_set) == 1
@@ -477,6 +485,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
             cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
             sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
+            indexer_cp_size=specs[0].indexer_cp_size,
         )
 
 

@@ -36,7 +36,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.gpu.model_runner import BatchReqState, sort_batch_req_ids
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
-from vllm.v1.worker.utils import bind_kv_cache, copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
@@ -61,6 +61,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     get_kv_cache_tensor_layers,
@@ -68,6 +69,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
@@ -228,6 +230,15 @@ class NPUModelRunner310V2(NPUModelRunner):
             if method != "mtp":
                 raise NotImplementedError(
                     f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
+                )
+            if (
+                not vllm_version_is("0.34.0")
+                and spec.draft_temperature_scale is not None
+                and spec.draft_temperature_scale > 0
+            ):
+                raise NotImplementedError(
+                    "A positive draft_temperature_scale requires probabilistic drafting, "
+                    "which is unsupported for MTP on 310P model runner v2. Use 0 for greedy drafting."
                 )
         if vllm_config.kv_transfer_config is not None:
             raise NotImplementedError("KV cache transfer is not supported by model runner v2 on 310P.")
@@ -448,6 +459,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         input_batch_kwargs["has_prefill"] = batch_has_prefill
         input_batch_kwargs["decode_graph_eligible"] = decode_graph_eligible
         input_batch_kwargs["prefill_runs_as_decode_np"] = prefill_runs_as_decode_np
+        input_batch_kwargs.update(mamba_prefill_checkpoint_fields(scheduler_output, req_ids))
         input_batch = Ascend310PInputBatch(**input_batch_kwargs)
         # MRoPE positions are built in ``model_state.prepare_inputs``; the 1D
         # arange buffer above is only for slot-mapping / non-MRoPE paths.
@@ -885,11 +897,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         allocation_context = kv_cache_allocation_context or nullcontext()
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
-        self.kv_caches: list[Any] = []
-        bind_kv_cache(
+        self.kv_caches: list[Any] = list(kv_caches_dict.values())
+        bind_kv_cache_to_layers(
             kv_caches_dict,
             self.compilation_config.static_forward_context,
-            self.kv_caches,
         )
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
@@ -1422,6 +1433,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         state = getattr(self, "execute_model_state", None)
         batch = state.input_batch if state is not None else None
         spec = getattr(self, "speculator", None)
+        is_mtp_310 = type(spec).__name__ == "AscendMTPSpeculator310"
         n = batch.num_reqs if batch is not None else 0
         k = getattr(self, "num_speculative_steps", 0)
         eligible = (
@@ -1432,18 +1444,18 @@ class NPUModelRunner310V2(NPUModelRunner):
             and grammar_output is None
             and state.num_spec_tokens_to_schedule > 0
             and np.all(batch.idx_mapping_np[:n] >= 0)
-            and spec is not None
-            and type(spec).__name__ == "AscendMTPSpeculator310"
+            and is_mtp_310
             and not spec.use_dcp
             and self.pp_handler is None
             and self.pcp_manager is None
             and getattr(self.model_state, "recoverssm", None) is None
         )
-        if not eligible:
+        if not is_mtp_310:
             return super().sample_tokens(grammar_output)
 
         token = set_async_mtp_commit(None)
-        self._async_mtp_eligible = True
+        self._async_mtp_eligible = eligible
+        spec._last_num_rejected_cpu = None
         try:
             result = super().sample_tokens(grammar_output)
             commit = get_async_mtp_commit()
@@ -1451,6 +1463,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 commit()
             return result
         finally:
+            # With one draft, the deferred bookkeeping can publish after
+            # propose() has returned. End the mirror lifetime with this step.
+            spec._last_num_rejected_cpu = None
             self._async_mtp_eligible = False
             reset_async_mtp_commit(token)
 

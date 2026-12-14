@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ascend Kimi K3 delta attention with TP x PCP head-sharded state."""
 
-from functools import wraps
 from os import getenv
 
 import torch
@@ -16,6 +15,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
+    RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -35,6 +35,8 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group, get_qkv_iproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
@@ -48,8 +50,9 @@ from vllm_ascend.ops.head_parallel import (
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
-from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
 )
@@ -60,7 +63,15 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import npu_stream_switch
 
+if HAS_TILELANG:
+    from vllm_ascend.ops.tilelang.kimi.kda_recoverssm import kda_recoverssm_verify
+else:
+    from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+
+
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_PACKED_CONV_MODEL_SHAPE = (96, 128, 4)  # Number of heads, head dimension, convolution window.
+_PACKED_CONV_LOCAL_TP_SIZES = (8, 16)
 _F_PROJ_SHARD_ID = 1
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 
@@ -71,6 +82,17 @@ def _kda_bfg_stream() -> torch.npu.Stream:
     if _KDA_BFG_STREAM is None:
         _KDA_BFG_STREAM = torch_npu.npu.Stream()
     return _KDA_BFG_STREAM
+
+
+def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
+    profile = get_current_hardware_profile()
+    if profile.supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+        beta_width = beta.shape[-1]
+        if beta_width >= 12:
+            fast_concat = getattr(torch.ops._C_ascend, "fast_concat_qkv_beta", None)
+            if fast_concat is not None and qkv.shape[-1] + beta_width <= 7680:
+                return fast_concat(qkv, beta)
+    return torch.cat((qkv, beta), dim=-1)
 
 
 class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
@@ -249,6 +271,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     """Kimi K3 KDA using AscendC prefill and recurrent kernels."""
 
     conv1d: ColumnParallelLinear
+    o_proj: RowParallelLinear
     recoverssm_records: AscendKDARecords | None
 
     # Worker startup prepares this layer after KV-cache binding.
@@ -268,6 +291,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         super().__init__(config, vllm_config, prefix)
         parallel_config = getattr(vllm_config, "parallel_config", None)
         self.pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        self._use_rank_local_fused_norm = (
+            uses_mixed_projection
+            and self.pcp_size == 1
+            and getattr(parallel_config, "tensor_parallel_size", 1) == 8
+            and getattr(parallel_config, "decode_context_parallel_size", 1) == 8
+            and self.head_dim == 128
+            and self.local_num_heads == 12
+        )
         self.pcp_group = get_pcp_group() if self.pcp_size > 1 else None
         self.pcp_rank = self.pcp_group.rank_in_group if self.pcp_group is not None else 0
         if self.pcp_size > 1:
@@ -285,6 +316,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.uses_mixed_projection = uses_mixed_projection
         self._ascend_kda_state_copy = None
         self.qkv_layout: KDAInputProjectionTPLayout | None = None
+        self._packed_conv_eligible = False
         fine_tp = getattr(vllm_config, "additional_config", {}).get("finegrained_tp_config", {})
         qkv_size = int(fine_tp.get("qkv_iproj_tensor_parallel_size", 1))
         gate_size = int(fine_tp.get("gproj_tensor_parallel_size", 1))
@@ -346,6 +378,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             )
             self.qkv_layout = KDAInputProjectionTPLayout(qkv_group, self.num_heads, self.head_dim)
             self.gate_layout = KDAInputProjectionTPLayout(gate_group, self.num_heads, self.head_dim)
+            o_proj = getattr(self.o_proj, "custom_op", None)
+            self._local_tp_fused_norm_layout_supported = (
+                isinstance(o_proj, OProjRowParallelOp)
+                and self.head_dim == 128
+                and 0 < self.gate_layout.heads <= 12
+                and o_proj.input_is_parallel
+                and o_proj.input_size_per_partition == self.gate_layout.width
+            )
+            # The packed weight is made contiguous in the model dtype at load time.
+            self._packed_conv_eligible = (
+                self.use_recoverssm
+                and (self.num_heads, self.head_dim, self.conv_size) == _PACKED_CONV_MODEL_SHAPE
+                and self.model_config.dtype == torch.bfloat16
+                and self.num_spec + 1 in (4, 8)
+                and get_ascend_device_type() == AscendDeviceType.A3
+                and self.qkv_layout.size in _PACKED_CONV_LOCAL_TP_SIZES
+            )
         elif uses_mixed_projection:
             # vLLM 0.27 packs all KDA input projections into one linear.  A
             # QuaRot checkpoint instead stores q/k/v as W8A8 and keeps B/F/G
@@ -394,15 +443,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 requires_grad=False,
             ),
         )
-        original_process_weights = self.conv1d.quant_method.process_weights_after_loading
-
-        @wraps(original_process_weights)
-        def process_weights_and_pack(*args, **kwargs):
-            result = original_process_weights(*args, **kwargs)
-            self._pack_conv_weights()
-            return result
-
-        self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -466,6 +506,11 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         loaded_weight = loaded_weight.reshape(-1)
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * param.numel(), param.numel()))
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
+        # Rebuild the derived conv weight after reload since checkpoints omit it.
+        # Some vLLM versions call this hook without a dtype.
+        self._pack_conv_weights()
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         if self.use_recoverssm:
             return KimiKDARecoverSSMMetadataBackend
@@ -509,9 +554,27 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         quantized = self._quantize_fused_qkv(q_hidden)
         qkv = self._matmul_fused_qkv(quantized)
         beta = self.b_proj(q_hidden)[0]
-        core_out = hidden.new_zeros((1, capacity, self.local_num_heads, self.head_dim))
 
         gate_layout = self.gate_layout
+        fused_norm = None
+        if get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        o_proj = getattr(self.o_proj, "custom_op", None)
+        use_fused_norm = (
+            fused_norm is not None
+            and self._local_tp_fused_norm_layout_supported
+            and isinstance(o_proj, OProjRowParallelOp)
+            and o_proj.tp_size == gate_layout.size
+            and hidden.dtype == torch.bfloat16
+            and self.o_norm.weight.dtype in (torch.float32, torch.bfloat16)
+        )
+        core_shape = (1, capacity, self.local_num_heads, self.head_dim)
+        if use_fused_norm:
+            # The fused kernel writes zero padding into the packed send buffer.
+            core_out = hidden.new_empty(core_shape)
+        else:
+            core_out = hidden.new_zeros(core_shape)
+
         gate_hidden = owner
         if gate_layout.group is layout.group:
             gate_hidden = q_hidden
@@ -519,11 +582,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             gate_hidden = gate_layout.group.all_gather(owner, dim=0)
 
         packed_qkv_beta = None
+        received_for_conv = None
         qkv_beta_ready = None
         if layout.group is not None:
             if qkv.dtype != beta.dtype:
                 raise RuntimeError("Kimi QKV/beta exchange requires equal raw projection dtypes.")
-            packed_qkv_beta = torch.cat((qkv, beta), dim=-1)
+            packed_qkv_beta = _pack_qkv_beta(qkv, beta)
             if getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
                 # The exchange must wait for packing, and can start while G runs on main.
                 qkv_beta_ready = main.record_event()
@@ -540,7 +604,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 received.record_stream(main)
             else:
                 received = layout.all_to_all(packed_qkv_beta)
-            qkv, beta = layout.restore_qkv_beta(received, capacity)
+            if self._packed_conv_eligible and hasattr(torch.ops._C_ascend, "causal_conv1d_update_packed_qkv_beta"):
+                received_for_conv = received.view(layout.size, capacity, 3 * layout.width + layout.heads)
+            else:
+                qkv, beta = layout.restore_qkv_beta(received, capacity)
         else:
             beta = beta.unsqueeze(0)
         forget = forget.view(1, capacity, self.num_heads, self.head_dim)
@@ -556,7 +623,12 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 received_gate = gate_layout.all_to_all(gate)
 
         norm_input = self._forward_core(
-            qkv, forget, beta, core_out, launch_gate=launch_gate_exchange if gate_layout.group is not None else None
+            qkv,
+            forget,
+            beta,
+            core_out,
+            launch_gate=launch_gate_exchange if gate_layout.group is not None else None,
+            packed_qkv_beta=received_for_conv,
         )
         if gate_layout.group is not None:
             if received_gate is None:
@@ -565,6 +637,21 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             main.wait_stream(aux)
             assert received_gate is not None
             received_gate.record_stream(main)
+        if use_fused_norm:
+            assert fused_norm is not None and isinstance(o_proj, OProjRowParallelOp) and received_gate is not None
+            rank_major_gate = received_gate.view(gate_layout.size, capacity, gate_layout.heads, gate_layout.head_dim)
+            # Kimi KDA constructs its output norm with sigmoid gating.
+            send_buf = fused_norm(
+                norm_input.contiguous() if norm_input is not None else core_out,
+                rank_major_gate,
+                self.o_norm.weight,
+                norm_input.shape[1] if norm_input is not None else 0,
+                self.o_norm.eps,
+            )
+            if norm_input is not None:
+                maybe_save_kv_layer_to_connector("", [])
+            projected = o_proj.apply_from_send_buf(send_buf.view(-1), capacity)[0]
+            return projected[: hidden.shape[0]]
         if norm_input is not None:
             assert received_gate is not None
             owner_gate = gate_layout.restore_gate(received_gate, capacity)
@@ -869,10 +956,46 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             beta_is_preprocessed=beta_is_preprocessed,
         )
         if norm_input is not None:
-            self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
+            if not (
+                getattr(self, "_use_rank_local_fused_norm", False)
+                and self._try_rank_local_fused_norm(norm_input, g2, core_attn_out)
+            ):
+                self.o_norm.forward_oot(norm_input, g2[: norm_input.shape[1]], out=core_attn_out)
             maybe_save_kv_layer_to_connector("", [])
 
-    def _forward_core(self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None):
+    def _try_rank_local_fused_norm(self, norm_input: torch.Tensor, gate: torch.Tensor, output: torch.Tensor) -> bool:
+        if not get_current_hardware_profile().supports(HardwareCapability.KIMI_DECODE_FUSED_OPS):
+            return False
+        fused_norm = getattr(torch.ops._C_ascend, "fused_transpose_gated_rmsnorm", None)
+        if (
+            fused_norm is None
+            or not (norm_input.dtype == gate.dtype == torch.bfloat16)
+            or self.o_norm.weight.dtype not in (torch.float32, torch.bfloat16)
+        ):
+            return False
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict) or attn_metadata[self.prefix].num_prefills:
+            return False
+
+        # One layout segment on this rank. Breakable graph replay requires
+        # the caller's output allocation to keep the same address.
+        norm_args = (
+            norm_input,
+            gate.unsqueeze(0),
+            self.o_norm.weight,
+            norm_input.shape[1],
+            self.o_norm.eps,
+        )
+        fused_norm_out = getattr(fused_norm, "out", None)
+        if fused_norm_out is not None and output.is_contiguous():
+            fused_norm_out(*norm_args, False, output)
+        else:
+            output.copy_(fused_norm(*norm_args))
+        return True
+
+    def _forward_core(
+        self, mixed_qkv, g1, beta, core_attn_out, *, beta_is_preprocessed=False, launch_gate=None, packed_qkv_beta=None
+    ):
         """Original conv/spec/recurrent dispatch, with no dependency on output G."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
@@ -892,18 +1015,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         wait_for_kv_layer_from_connector(self.prefix)
 
         num_actual_tokens = attn_metadata.num_actual_tokens
-        mixed_qkv = mixed_qkv[:num_actual_tokens]
-        g1 = g1[:, :num_actual_tokens]
         use_recoverssm = self.use_recoverssm
-        if use_recoverssm:
-            beta = beta[:, :num_actual_tokens]
-        else:
-            beta = _prepare_beta(
-                beta,
-                num_actual_tokens,
-                is_preprocessed=beta_is_preprocessed,
-            )
-
         conv_state, recurrent_state = self.kv_cache
         conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
         spec_masks = attn_metadata.spec_sequence_masks
@@ -915,6 +1027,55 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             if use_recoverssm
             else spec_masks is not None
         )
+        spec_conv_meta = None
+        if use_spec:
+            spec_meta = attn_metadata.spec_decode_metadata
+            assert spec_meta is not None
+            spec_conv_meta = spec_meta.spec_causal_conv1d
+
+        used_packed_conv = False
+        if packed_qkv_beta is not None:
+            assert self.qkv_layout is not None
+            if (
+                spec_conv_meta is not None
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes == 0
+                and num_actual_tokens > 0
+            ):
+                max_query_len = self.num_spec + 1
+                channels = 3 * self.qkv_layout.num_heads * self.qkv_layout.head_dim
+                cache_indices = spec_conv_meta.cache_indices
+                if cache_indices.ndim == 2:
+                    cache_indices = cache_indices[:, 0]
+                qsl = spec_conv_meta.query_start_loc
+                accepted = spec_conv_meta.num_accepted_tokens
+                if (
+                    packed_qkv_beta.dtype == conv_state.dtype == torch.bfloat16
+                    and conv_state.ndim == 3
+                    and conv_state.shape[2] == channels
+                    and conv_state.shape[1] >= max_query_len + 2
+                    and conv_state.stride(2) == 1
+                    and conv_state.stride(1) == channels
+                    and conv_state.stride(0) % 16 == 0
+                    and qsl.is_contiguous()
+                    and accepted.is_contiguous()
+                    and cache_indices.numel() >= qsl.numel() - 1
+                    and accepted.numel() >= qsl.numel() - 1
+                ):
+                    mixed_qkv, beta = torch.ops._C_ascend.causal_conv1d_update_packed_qkv_beta(
+                        packed_qkv_beta, conv_state, conv_weights_t, qsl, cache_indices, accepted, max_query_len
+                    )
+                    used_packed_conv = True
+            if not used_packed_conv:
+                mixed_qkv, beta = self.qkv_layout.restore_qkv_beta(packed_qkv_beta, packed_qkv_beta.shape[1])
+
+        mixed_qkv = mixed_qkv[:num_actual_tokens]
+        g1 = g1[:, :num_actual_tokens]
+        if use_recoverssm:
+            beta = beta[:, :num_actual_tokens]
+        else:
+            beta = _prepare_beta(beta, num_actual_tokens, is_preprocessed=beta_is_preprocessed)
+
         if use_spec:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_spec = mixed_qkv
@@ -938,20 +1099,19 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         core_spec = None
         if mixed_spec is not None:
-            spec_meta = attn_metadata.spec_decode_metadata
-            assert spec_meta is not None
-            spec_conv_meta = spec_meta.spec_causal_conv1d
-            mixed_spec = self._run_causal_conv1d(
-                mixed_spec,
-                conv_weights_t,
-                conv_state,
-                spec_conv_meta.query_start_loc,
-                spec_conv_meta.cache_indices,
-                None,
-                run_mode=1,
-                max_query_len=self.num_spec + 1,
-                num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
-            )
+            assert spec_conv_meta is not None
+            if not used_packed_conv:
+                mixed_spec = self._run_causal_conv1d(
+                    mixed_spec,
+                    conv_weights_t,
+                    conv_state,
+                    spec_conv_meta.query_start_loc,
+                    spec_conv_meta.cache_indices,
+                    None,
+                    run_mode=1,
+                    max_query_len=self.num_spec + 1,
+                    num_accepted_tokens=spec_conv_meta.num_accepted_tokens,
+                )
             q_spec, k_spec, v_spec = (
                 rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim) for x in mixed_spec.chunk(3, dim=-1)
             )
@@ -982,7 +1142,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                     self.num_spec + 1,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
-                    store_raw_gate=records.decay_cache is None,
                 )
             else:
                 core_spec = self._run_recurrent(

@@ -1,3 +1,9 @@
+"""[Role] Compose Ascend KV connectors for one engine.
+[Invariants] Only children eligible to load KV can complete a divergent local hit.
+[Timeouts & Locks] Child connectors own transfer synchronization.
+[Side-Effect Policy] Delegate KV movement to the configured children.
+"""
+
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -34,6 +40,26 @@ if TYPE_CHECKING:
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        if self._kv_transfer_config.kv_role != "kv_consumer":
+            return super().supports_divergent_local_hybrid_hits
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+        # A lookup-disabled Decode store cannot be selected to supply missing hybrid state.
+        providers = [
+            child
+            for child in self._connectors
+            if not (
+                isinstance(child, AscendStoreConnector)
+                and child.kv_role == "kv_consumer"
+                and child.connector_scheduler is not None
+                and not child.connector_scheduler.enable_lookup
+            )
+        ]
+        return bool(providers) and all(child.supports_divergent_local_hybrid_hits for child in providers)
+
     @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"

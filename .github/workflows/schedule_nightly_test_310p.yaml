@@ -22,9 +22,10 @@ name: Nightly-310P
 
 run-name: >-
   ${{ inputs.request_id != '' &&
-      (inputs.request_id == 'daily' &&
+      ((inputs.request_id == 'daily' || startsWith(inputs.request_id, 'daily-')) &&
         'Nightly-310P (Daily)' ||
-        format('Nightly-310P (PR) {0}', inputs.request_id)) ||
+        format('Nightly-310P (PR) {0}{1}', inputs.request_id,
+               inputs.image_repo_suffix != '' && ' [presmoke]' || '')) ||
       'Nightly-310P (scheduled)' }}
 
 on:
@@ -98,7 +99,7 @@ defaults:
     shell: bash -el {0}
 
 concurrency:
-  group: ascend-nightly-${{ github.ref }}-310p${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
+  group: ascend-nightly-${{ github.ref }}-310p${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}${{ inputs.image_repo_suffix }}
   cancel-in-progress: true
 
 env:

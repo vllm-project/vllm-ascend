@@ -40,7 +40,9 @@ The examples use ModelScope model IDs with `VLLM_USE_MODELSCOPE=True`. Both PD r
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
-Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image) for the complete installation guide.
 
 Select the image for your target hardware.
 
@@ -293,20 +295,29 @@ Check MemCache dependency versions in Section 5.5. Budget pool DRAM and UBS IO m
     export LD_LIBRARY_PATH="${MODEL_RUNTIME_LIB_DIRS}:${LD_LIBRARY_PATH:-}"
     ```
 
-    Use the active environment's Mooncake, Torch, and torch_npu library directories. MemCache/MemFabric library paths are set in Section 5.5.
+    Use the active environment's Mooncake, Torch, and TorchNPU library directories. MemCache/MemFabric library paths are set in Section 5.5.
 
 ### 4.4 Verify the GBSA interface
 
 Qwen3.8-Flash-Next uses the `cann_ops_transformer` Python interface for standard GBSA Decode
-and Union GBSA Prefill. After installing the CANN ops package for your device and initializing
+and Union GBSA Prefill. Prefill also requires the CANN ops-nn `union_sparse_gen` interface
+to prepare the Union indices, counts, and mask. After installing the CANN ops package for your device and initializing
 the CANN and ATB environments, run this check in the same shell you will use to start
 `vllm serve`. For Docker installations, run it inside the serving container.
 
 ```bash
 python -c "from cann_ops_transformer.ops.attention.generic_block_sparse_attention import generic_block_sparse_attention"
+python -c "from cann_ops_nn import union_sparse_gen"
 ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
+
+!!! note "PLE host offload on current main"
+    With `--engram-config '{"cpu_offload":true}'`, the Ascend PLE backend registers the BF16 embedding table with CANN and uses a Triton lookup to read it directly from host memory. The table requires sufficient host memory, Model Runner V2, and an embedding tensor parallel size equal to the model tensor parallel size (`ETP=TP`). PLE host offload does not require `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`.
+
+    With `dp_shared_memory=true` (requires `data_parallel_size > 1` or `prefill_context_parallel_size > 1`), eligible ranks on the same host share a table. They need a common IPC namespace and sufficient `/dev/shm` space. Within these valid DP/PCP topologies, ranks without a node-local DP sharing group use private host tables.
+
+    If an older image fails with `get_accelerator_view_from_cpu_tensor` unsupported on NPU, use a build that includes [the Ascend PLE host backend](https://github.com/vllm-project/vllm-ascend/pull/21751) and its matching vLLM revision. To keep the tables on the NPU, set both `cpu_offload` and `dp_shared_memory` to `false` and verify that the tables fit in device memory.
 
 ### 5.1 Single-Node Online Deployment
 
@@ -1041,7 +1052,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     ```
 
     **Prefill:**
@@ -1194,7 +1204,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     ```
 
     **Prefill:**
@@ -1336,7 +1345,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export VLLM_PP_LAYER_PARTITION=25,23
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=512
@@ -1372,7 +1380,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     unset VLLM_PP_LAYER_PARTITION
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
@@ -1436,7 +1443,6 @@ For A2 and A3, make sure Mooncake is importable in both serving containers befor
     - Decode uses TP2 × DP2 behind one API endpoint on port `8248`; the proxy routes to that endpoint rather than separate DP-rank APIs.
     - Both roles enable prefix caching. Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, enables static kernels, and disables super kernels.
     - Both roles enable Engram CPU offload. Decode enables DP shared memory for its two replicas. Both roles use `HCCL_BUFFSIZE=512` and set `VLLM_ENGINE_READY_TIMEOUT_S=4800`. Provide sufficient host memory and container shared memory for the deployment.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.4 Long-Context PD Separation Deployment
 
@@ -1763,7 +1769,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -1805,7 +1810,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
-    export VLLM_ASCEND_PLE_BACKEND=torch
     export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
     export HCCL_BUFFSIZE=512
     export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
@@ -1871,7 +1875,6 @@ On 950DT products, this case reuses ports 8247, 8248, and 8246 from the image-an
     - Both roles use Mamba cache mode `align` and Mamba SSM cache dtype `bfloat16`.
     - Prefill disables graph capture and sets MTP `enforce_eager=true`. Decode uses `FULL_DECODE_ONLY`, sets MTP `enforce_eager=false`, and enables static kernels and recompute scheduling.
     - Both roles enable Engram CPU offload with `dp_shared_memory=false` and use `HCCL_BUFFSIZE=512`. The supplied configuration sets the engine-ready timeout to 2400 seconds on Prefill and 4800 seconds on Decode; the model-execution timeout is 3000 seconds on both roles.
-    - `VLLM_ASCEND_PLE_BACKEND` only applies to runtimes that implement it; an unknown-variable warning means it has no effect.
 
 ### 5.5 PD Separation with MemCache Three-Tier KV Cache Pool
 
@@ -1917,7 +1920,16 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
 - **New pool:** follow **Prepare a new pool** in the matching hardware tab, using only the devices mapped in Section 4.3. Choose all endpoint and resource values before editing the INI copies.
 - **Existing pool:** skip the new-pool exports, template copying, INI edits, and MetaService startup below. Use the existing pool's MetaService/ConfigStore endpoints and approved LocalService files in `MEMCACHE_CONFIG_DIR` (A2/A3: `mmc-local.conf`; 950DT products: `mmc-local-p.conf` and `mmc-local-d.conf`). Preserve its storage initialization policy; do not apply the new-pool `force_new_disk=true` example. Check the existing service's actual endpoints, then continue with the matching service environment and P/D commands.
 
-`dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService; budget their total alongside Engram, vLLM, and operating-system memory. `world_size` is pool capacity; `device_count` counts the host's DRAM-enabled LocalServices, not SSDs. LocalServices run inside P/D workers; the `ubsio.standalone.*` keys do not require a separate process.
+    On A3, reuse the existing MetaService and ConfigStore, but do not reuse a
+    worker configuration that contributes pool memory or enables local SSD.
+    Before starting vLLM, verify that the standalone provider is running and
+    has registered DRAM capacity. In the P/D worker's `mmc-local.conf`, set
+    `ock.mmc.local_service.dram.size` and `ock.mmc.local_service.hbm.size` to
+    `0GB`, and set `ock.mmc.local_service.storage.enabled` to `false`.
+
+`dram.size` and `ubsio.mem.size_in_gb` apply per DRAM-enabled LocalService. Budget both alongside Engram, vLLM, and operating-system memory. `world_size` is the maximum number of LocalServices MemCache supports in the pool. `device_count` counts the host's DRAM-enabled LocalServices. In the default co-located setup, the P/D workers initialize their LocalServices and read the `ubsio.standalone.*` settings from their worker configuration.
+
+For MemCache pooling on A3, follow the A3 tab below to start the standalone provider with `mmc-local-standalone.conf` and point the P/D workers at the zero-capacity `mmc-local.conf`.
 
 !!! note "Check host huge pages if pooling stalls"
 
@@ -2144,7 +2156,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
 
     **Prepare a new pool:**
 
-    The following values come from the single-host A3 configuration: MetaService and P/D share the host network, with 16 DRAM-enabled LocalServices and two SSD-backed devices already mapped in Section 4.3. Select these values before editing either INI file below. For an existing pool, skip this preparation block as described above.
+    MetaService, one standalone Memcache provider, and P/D share the host network. The provider owns the DRAM pool and the two SSD-backed devices already mapped in Section 4.3. If reusing an existing pool, check that it already has a standalone provider and a zero-capacity worker configuration.
 
     ```bash
     export MEMCACHE_META_URL="tcp://127.0.0.1:15000"
@@ -2154,19 +2166,20 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     export MEMCACHE_EVICT_LOW=60
     export MEMCACHE_SSD_PATHS="/dev/loop0:/dev/loop1"
     export MEMCACHE_WORLD_SIZE=256
-    export MEMCACHE_DRAM_SIZE=10GB
+    export MEMCACHE_DRAM_SIZE=160GB
     export MEMCACHE_MAX_DRAM_SIZE=1024GB
-    export MEMCACHE_UBS_IO_MEM_GB=10
-    export MEMCACHE_DEVICE_COUNT=16
+    export MEMCACHE_UBS_IO_MEM_GB=160
+    export MEMCACHE_DEVICE_COUNT=1
     export MEMCACHE_FORCE_NEW_DISK=true
     ```
 
-    Replace `/dev/loop0:/dev/loop1` with the two device paths already mapped in Section 4.3. These new-pool values allocate `10GB` of DRAM and `10` GB for UBS IO per LocalService; `force_new_disk=true` reinitializes SSD cache storage at startup.
+    Replace `/dev/loop0:/dev/loop1` with the two device paths already mapped in Section 4.3. Size ordinary pool DRAM and the separate UBS IO memory for this host. With `force_new_disk=true`, provider startup reinitializes SSD cache storage.
 
-    After a host reboot, confirm that the backing filesystem is mounted and check the loop mappings with `losetup -l`. Identify any dedicated NVMe device by its serial number or WWN. If a device path changes, update both the Docker mapping and `ubsio.disk.path`. Run `blockdev --getsize64` on each configured device inside the container before starting P and D. If MemCache initialization fails after model loading, check these devices even if MetaService is listening.
+    After a host reboot, confirm that the backing filesystem is mounted and check the loop mappings with `losetup -l`. Identify any dedicated NVMe device by its serial number or WWN. If a device path changes, update both the Docker mapping and `ubsio.disk.path`. Run `blockdev --getsize64` on each configured device inside the container before starting the provider.
 
     ```bash
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf"
     cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     ```
 
@@ -2181,9 +2194,9 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     ock.mmc.evict_threshold_low = <MEMCACHE_EVICT_LOW>
     ```
 
-    Fill both INI files with the selected values; running `export` later does not update either file.
+    Fill all three INI files with the selected values; running `export` later does not update them.
 
-    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-local.conf`, edit the following keys:
+    Configure the standalone provider in `${MEMCACHE_CONFIG_DIR}/mmc-local-standalone.conf`.
 
     ```ini
     ock.mmc.meta_service_url = <MEMCACHE_META_URL>
@@ -2200,7 +2213,9 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     ubsio.standalone.force_new_disk = <MEMCACHE_FORCE_NEW_DISK>
     ```
 
-    **Start MetaService:**
+    Edit the copied worker file `mmc-local.conf` to use the same endpoints, protocol, `world_size`, and maximum DRAM size as the provider. In the worker file, set `ock.mmc.local_service.dram.size=0GB`, `ock.mmc.local_service.hbm.size=0GB`, and `ock.mmc.local_service.storage.enabled=false`. Keep the `ubsio.*` entries in the provider file.
+
+    **Start MetaService and the standalone provider**
 
     Start MetaService in the serving container with the library exports above, unless the pool is already running:
 
@@ -2209,7 +2224,7 @@ Use the templates shipped inside the selected image: `/usr/local/python3.11.10/l
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
-    After its configured ports are listening (`ss -lntp`), initialize the model runtime from Section 4 and run the complete Prefill and Decode commands below in separate terminals. Set the library directories in each terminal as described above; `MEMCACHE_CONFIG_DIR` is the mounted personal configuration directory from Section 4.3.
+    After the MetaService ports are listening (`ss -lntp`), [start the standalone provider](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment) and wait for its capacity to register. Initialize the model runtime from Section 4 and run the Prefill and Decode commands below in separate terminals. Use the library directories and mounted `MEMCACHE_CONFIG_DIR` from the preparation steps.
 
     **Prefill:**
 
@@ -2702,7 +2717,7 @@ curl "http://127.0.0.1:8088/v1/chat/completions" \
     }'
 ```
 
-The final answer is returned in `choices[0].message.content`, while the parsed reasoning is returned separately in the `reasoning_content` field of the response.
+On vLLM v0.34.0, read the final answer from `choices[0].message.content` and the parsed reasoning from `choices[0].message.reasoning`.
 
 To disable thinking and request a direct answer, use the following request:
 
@@ -2802,7 +2817,7 @@ Use the configuration for your hardware and deployment mode. The table summarize
 | 950DT products | Prefill (three-tier pooling) | 0–3 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
 | 950DT products | Decode (three-tier pooling) | 4–7 | 2 × 1 × 2 (EP4) | 262144 | 64 | 4096 |
 
-Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. A2/A3 Prefill sets `--enforce-eager`; 950DT products Prefill sets `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
+Pair the P/D rows for your hardware. A2 uses two eight-device hosts; A3 uses one 16-device host. On A2 and A3, Prefill uses `--enforce-eager` for basic PD, long context, and three-tier pooling. The 10k image-and-text Prefill example in Section 5.3 uses `cudagraph_mode=NONE` on all three platforms. All 950DT Prefill examples use `cudagraph_mode=NONE`. All PD Decode examples use `FULL_DECODE_ONLY` with static kernels enabled.
 
 For MemCache three-tier pooling, A2 uses the basic PD token budgets above. Use the dedicated pooling rows for A3 and 950DT products and the corresponding commands in [Section 5.5](#55-pd-separation-with-memcache-three-tier-kv-cache-pool). Both 950DT products roles use `HCCL_BUFFSIZE=512`. Pool and UBS IO memory must be budgeted separately from Engram CPU offload.
 
@@ -2814,9 +2829,9 @@ Refer to the [Public Performance Tuning Documentation](../../developer_guide/per
 for cold requests that share a long prefix and have different suffixes.
 Check HBM usage, since retaining more checkpoints can increase cache use.
 
-#### 9.2.1 Tool-Assisted Tuning with msmodeling
+#### 9.2.1 Tool-Assisted Tuning with msModeling
 
-MindStudio-Modeling (msmodeling) tunes serving and benchmark parameters using measured results and its knowledge base.
+MindStudio-Modeling (msModeling) tunes serving and benchmark parameters using measured results and its knowledge base.
 
 For instructions, see [Optix-for-PD-disaggregation](https://gitcode.com/Ascend/msmodeling/blob/master/docs/en/quick_start/optix_agent_pd_disaggregation.md).
 
@@ -2827,3 +2842,7 @@ Model Runner V2 automatically reduces CPU synchronization during decode when the
 ## 10 FAQ
 
 For common environment, installation, and parameter issues, refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

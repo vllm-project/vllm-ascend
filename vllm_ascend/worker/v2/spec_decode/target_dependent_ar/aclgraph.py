@@ -70,13 +70,12 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         *,
+        is_draft_model_prefill: bool,
         decode_request_sizes: Sequence[int] | None = None,
     ):
-        # Upstream uses num_speculative_steps + 1 as the draft-prefill query
-        # length and 1 for draft decode.
-        # vLLM #63406 keys uniform decode graphs by request count.
-        decode_query_len = max(decode_query_lens)
-        if decode_query_len > 1:
+        # Draft prefill also has query length one when the target skips verification.
+        self.is_draft_model_prefill = is_draft_model_prefill
+        if self.is_draft_model_prefill:
             cudagraph_mode = get_draft_prefill_cudagraph_mode(vllm_config, cudagraph_mode)
         super().__init__(
             vllm_config,
@@ -99,9 +98,6 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # speculative decoding), so derive them from the capture descriptors
         # instead of the raw config sizes.
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
-        # Upstream uses num_speculative_steps + 1 as the draft-prefill query
-        # length and 1 for draft decode.
-        self.is_draft_model_prefill = decode_query_len > 1
         if super().needs_capture():
             if self.is_draft_model_prefill:
                 set_draft_graph_prefill_params(self.capture_sizes)
@@ -163,8 +159,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         """
 
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
-
-            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
+            # vLLM 0.34 passes warmup. Main prepares the same inputs without it.
+            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool = False):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (

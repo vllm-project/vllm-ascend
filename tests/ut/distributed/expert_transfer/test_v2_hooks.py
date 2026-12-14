@@ -63,7 +63,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         def gather_batch_req_state(self, scheduler_output, dummy_run):
             if dummy_run:
                 return None, 1
-            return SimpleNamespace(has_prefill=getattr(scheduler_output, "has_prefill", has_prefill)), 1
+            return SimpleNamespace(has_prefill=getattr(scheduler_output, "has_prefill", has_prefill), num_tokens=1), 1
 
         def shutdown(self):
             events.append("parent_shutdown")
@@ -81,9 +81,11 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         Parent,
         {
             "torch": torch,
+            "HAS_TILELANG": False,
             "expert_offload": expert_offload,
             "logger": Mock(),
             "CUDAGraphMode": SimpleNamespace(NONE=0),
+            "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),
             "C8KVBlockZeroer": type("C8KVBlockZeroer", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             "IntermediateTensors": type("IntermediateTensors", (), {}),
@@ -94,7 +96,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             # D2H runner hooks: stubs so the isolated module resolves the import.
             "d2h_retire": lambda runner, ids=None: 0,
             "d2h_record_source_ready": lambda runner: False,
-            "should_skip_allreduce_across_dp_group": lambda _vc: False,
+            "should_skip_allreduce_across_dp_group": lambda _vc, *, includes_draft_vote: False,
             "nullcontext": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,
@@ -180,7 +182,10 @@ def test_batch_hook_leaves_dispatch_metadata_for_the_graph_manager(
     manager.dspark_expert_pool = DSparkExpertPool(
         torch.device("cpu"), 12, 2, 2, num_speculative_tokens=5, num_device_experts=84
     )
+    manager.dspark_expert_pool.active = True
+    manager.observation_tokens = torch.full((1,), -1, dtype=torch.int32)
     state = SimpleNamespace(
+        num_tokens=sum(rows),
         num_scheduled_tokens=rows,
         num_draft_tokens_np=drafts,
         is_prefilling_np=prefilling,
@@ -194,6 +199,10 @@ def test_batch_hook_leaves_dispatch_metadata_for_the_graph_manager(
     assert actual_width == width
     assert manager.has_prefill is state.has_prefill
     assert manager.can_dispatch_graph(width) is graph_eligible
+    assert not manager.dspark_expert_pool.active
+    expected_tokens = 0 if state.has_prefill else state.num_tokens
+    assert manager.num_observed_tokens == expected_tokens
+    assert manager.observation_tokens.tolist() == [expected_tokens]
 
 
 def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class):
@@ -213,6 +222,7 @@ def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class)
         scheduler_output.has_prefill = prefill
         runner.execute_model(scheduler_output, is_profile=profile, dummy_run=dummy)
         assert manager.has_prefill is (dummy or prefill)
+        assert manager.num_observed_tokens == (0 if dummy or profile or prefill else 1)
         assert events[-1] == ("parent_execute", dummy, profile)
 
 
