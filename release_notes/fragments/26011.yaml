@@ -1,0 +1,7 @@
+pr: 26011
+entries:
+  - category: bugfix
+    text: >-
+      Users running vLLM 0.34.0 with MTP on a dedicated prefill server no longer
+      lose one reusable prefix block when all full-attention layers share a single
+      KV cache group.
