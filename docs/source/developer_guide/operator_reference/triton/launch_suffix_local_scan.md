@@ -1,10 +1,8 @@
 # launch_suffix_local_scan
 
-Find matching suffixes in request history.
-
-[Implementation](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/spec_decode/suffix_local_scan.py#L66) · [Override registration](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/triton_kernel_overrides.py)
-
 ## Description
+
+[`launch_suffix_local_scan`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/spec_decode/suffix_local_scan.py) implements the [`vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel` override](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/triton_kernel_overrides.py).
 
 - **Function**: Find the longest, rightmost earlier match in each request's history.
 - **Formula**: `score = match_length * Lp1 + end_position`; reduce the maximum per scan block.
@@ -22,6 +20,8 @@ Find matching suffixes in request history.
 | `scratch_ptr`, `scratch_stride` | Output / Attribute | Packed best match per block and row stride | int64, integer | `[B, N]`, scalar |
 | `Lp1`, `MAX_DEPTH`, `BLOCK`, `launch_options` | Attribute | Position radix, match-depth limit, scan tile and compiler options | Integers / mapping | Host values |
 
+Returns `None`. The wrapper writes scratch for [finalization](launch_suffix_finalize.md). Tensor strides override the supplied stride arguments. Depth and block width specialize the launch.
+
 ## Constraints
 
 Histories and scratch have contiguous columns; the wrapper reads their actual row strides.
@@ -35,12 +35,35 @@ The launch grid uses `idx_mapping_ptr.shape[0]`, rather than buffer capacity.
 
 ## Test Cases
 
-Packed integer scores must exactly match the CPU reference, including empty histories, block boundaries and rightmost ties.
+- CPU UT [`test_local_scan_uses_active_mapping_and_tensor_strides`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/ops/triton/spec_decode/test_suffix_local_scan.py) checks the launcher with mocked kernels.
+- NPU E2E [`test_local_scan_matches_reference`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_local_scan.py) checks device execution. This case launches the kernel directly. A NumPy loop computes exact per-block maxima for depths 8 and 24, including empty histories, block boundaries and ties.
+
+These cases do not establish graph replay coverage for every device listed above.
 
 ```bash
+pytest -sv tests/ut/ops/triton/spec_decode/test_suffix_local_scan.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_local_scan.py
 ```
 
 ## Example
 
-N/A for standalone use; the speculator calls this wrapper through the Triton dispatcher.
+For history `[3, 5, 3]` with radix four, the earlier match ends at position one (exclusive). Its packed score is `1 * 4 + 1 = 5`.
+
+With the buffers and attributes from the parameter table:
+
+```python
+from vllm_ascend.ops.triton.spec_decode.suffix_local_scan import launch_suffix_local_scan
+
+launch_suffix_local_scan(
+    token_ids_ptr,
+    token_ids_stride,
+    idx_mapping_ptr,
+    total_len_ptr,
+    num_sampled_ptr,
+    scratch_ptr,
+    scratch_stride,
+    Lp1,
+    MAX_DEPTH,
+    BLOCK,
+    **launch_options,
+)

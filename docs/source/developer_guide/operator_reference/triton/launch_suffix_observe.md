@@ -1,10 +1,8 @@
 # launch_suffix_observe
 
-Update acceptance statistics for suffix drafts.
-
-[Implementation](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/spec_decode/suffix_observe.py#L119) · [Override registration](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/triton_kernel_overrides.py)
-
 ## Description
+
+[`launch_suffix_observe`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/spec_decode/suffix_observe.py) implements the [`vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_observe_kernel` override](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/triton_kernel_overrides.py).
 
 - **Function**: Accumulate accepted/observed draft counts and consume previous-draft markers.
 - **Formula**: `accepted = num_sampled - 1`; `verified = accepted + num_rejected`.
@@ -22,6 +20,8 @@ Update acceptance statistics for suffix drafts.
 | `last_bucket_ptr`, `last_valid_ptr` | Input / Output | Previous bucket markers and valid draft counts; clearing writes only bucket markers | int32 | `[R]` each |
 | `K`, `K_PO2`, `launch_options` | Attribute | Draft width, padded width and compiler options | Integers / mapping | Host values |
 
+Returns `None`. This consumes markers from the previous [finalization](launch_suffix_finalize.md) before the next proposal. The wrapper recomputes the padded draft width from `K`. It updates statistics and clears bucket markers in place, leaving valid counts unchanged.
+
 ## Constraints
 
 Buffers are contiguous on one device. Length buckets match upstream: 1-6 individually, then 7-10, 11-20 and 21+; two draft sources produce 18 buckets.
@@ -35,12 +35,33 @@ The wrapper derives the active count and its power-of-two reduction width from t
 
 ## Test Cases
 
-Counters require exact equality; confidence checks use approximate floating-point comparison. Cases cover sparse slots, 64/65 requests and padded draft widths.
+- CPU UT [`test_observer_launcher_consumes_previous_drafts_for_active_requests`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/ops/triton/spec_decode/test_suffix_observe.py) checks the launcher with mocked kernels.
+- NPU E2E [`test_observe_large_batches_match_reference`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_observe.py) checks device execution. The CPU count model checks exact sums across buckets for large batches. The adaptive confidence cases separately compare floating-point values with `pytest.approx`.
+
+These cases do not establish graph replay coverage for every device listed above.
 
 ```bash
+pytest -sv tests/ut/ops/triton/spec_decode/test_suffix_observe.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_observe.py
 ```
 
 ## Example
 
-N/A for standalone use; the speculator dispatches observation before proposing the next draft.
+With three sampled tokens and one rejection, two draft tokens were accepted and three were verified.
+
+With the buffers and attributes from the parameter table:
+
+```python
+from vllm_ascend.ops.triton.spec_decode.suffix_observe import launch_suffix_observe
+
+launch_suffix_observe(
+    idx_mapping_ptr,
+    num_sampled_ptr,
+    num_rejected_ptr,
+    stats_ptr,
+    last_bucket_ptr,
+    last_valid_ptr,
+    K,
+    K_PO2,
+    **launch_options,
+)

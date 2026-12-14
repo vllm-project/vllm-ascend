@@ -20,6 +20,14 @@ lists modules, including utilities. A module can provide several operations.
 For example, a contributor looking for `bincount` should be able to find it
 by name even when it shares an implementation file with `apply_penalties`.
 
+Classify by the result the caller consumes. For example, a suffix scan
+reduces packed integers, but the result selects a speculative draft, so
+it belongs to speculative decoding. A cache scatter writes persistent KV
+state even when the payload is quantized. Classify it under cache writes.
+Use the [functional inventory](../operator_reference/triton/index.md#classification-by-function)
+to check neighboring entries. A caller identifies the integration point.
+The implementation path identifies where to review the launch contract.
+
 Choose a directory under `vllm_ascend/ops/triton/` by the work the operation
 performs. Reuse existing functional directories first.
 
@@ -90,10 +98,8 @@ alphabetical lookup by callable name. Both views can link to the same page.
    after identifying which contract owns each section.
 3. Put the page in `docs/source/developer_guide/operator_reference/triton/`.
    Use the lowercase callable name for the filename and retain the original
-   spelling in the heading. Include the class for a method, as in
-   [GDNGraphStateUpdater.apply](../operator_reference/triton/gdngraphstateupdater.apply.md).
-   Use a short, unambiguous name for a registered operation or a qualified
-   symbol with an existing reference URL. Keep the full name in the index.
+   spelling in the heading. Include the class for a method. Resolve
+   name collisions before moving the page.
 4. Add the callable to the [alphabetical index](../operator_reference/triton/index.md)
    and its functional group in `mkdocs.yml`. The directory stays flat so that
    a change in grouping preserves the URL. Update the package inventory,

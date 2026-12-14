@@ -12,10 +12,11 @@ requirements, including everything the PR description must state — is in the
 - [ ] PR description, stating everything required by
     [What your PR must include](operator_quality_bar.md#what-your-pr-must-include).
 - [ ] Source files under `vllm_ascend/ops/triton/`.
-- [ ] Add or update the callable in the [Triton reference](../operator_reference/triton/index.md).
-    Follow the [operator template](triton_operator_template.md) and the
-    [migration criteria](triton_organization.md#migrate-a-reference-page).
-    Check the package inventory for an existing description before adding a page.
+- [ ] Check the [Triton index](../operator_reference/triton/index.md).
+    Update a published page in place. For other operations, use
+    `vllm_ascend/ops/triton/docs/<operator>.md`. Follow the
+    [operator template](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/docs/triton_description_specification.md)
+    and the [migration criteria](triton_organization.md#migrate-a-reference-page).
 - [ ] Test files: `tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`;
     warmup unit tests, when applicable: `tests/ut/model_executor/warmup/`.
 - [ ] Repository-wide deliverables: see the [contribution guide](index.md)

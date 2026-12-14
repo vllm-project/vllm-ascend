@@ -1,10 +1,8 @@
 # launch_suffix_ingest
 
-Index completed responses in the suffix corpus.
-
-[Implementation](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/spec_decode/suffix_corpus.py#L246) · [Override registration](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/triton_kernel_overrides.py)
-
 ## Description
+
+[`launch_suffix_ingest`](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/ops/triton/spec_decode/suffix_corpus.py) implements the [`vllm.v1.worker.gpu.spec_decode.suffix.speculator._suffix_ingest_kernel` override](https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/triton_kernel_overrides.py).
 
 - **Function**: Index completed responses. [Draft finalization](launch_suffix_finalize.md) reads the resulting index through `_corpus_draft`.
 - **Formula**: Index entries pack `(document_sequence << 32) | corpus_position`. A continuation's score is its sum of prefix-support counts divided by the initial candidate count.
@@ -25,6 +23,8 @@ Index completed responses in the suffix corpus.
 
 The internal lookup helper takes a history row (`row_ptr`), its valid length (`seq_len`) and the matching and draft limits (`MAX_DEPTH`, `DEPTH_PO2`, `K`, `K_PO2`).
 
+Returns `None`. The wrapper updates the corpus and table in place and writes the next cursor and sequence to separate outputs. It uses the actual history row stride. Hash parameters and block size specialize the launch.
+
 ## Constraints
 
 All buffers reside on one device. Histories have contiguous columns; other buffers use the contiguous layouts above.
@@ -40,12 +40,41 @@ The caller copies ingestion cursor outputs back and owns request lifecycle.
 
 ## Test Cases
 
-Corpus/index state and draft tokens require exact equality against CPU references and deterministic expected continuations. Cases include wraparound, overwrite, voting and document boundaries.
+- CPU UT [`test_ingestion_launcher_uses_tensor_stride_and_document_count`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/ut/ops/triton/spec_decode/test_suffix_corpus.py) checks the launcher with mocked kernels.
+- NPU E2E [`test_ingestion_matches_reference`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_corpus.py) checks device execution. The sequential `_ref_ingest` model checks exact ring contents, cursor and document sequence across 40 bursts, including overwrite. The final hash table must match exactly.
+
+These cases do not establish graph replay coverage for every device listed above.
 
 ```bash
+pytest -sv tests/ut/ops/triton/spec_decode/test_suffix_corpus.py
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_corpus.py
 ```
 
 ## Example
 
-N/A for standalone use; ingestion is dispatched from the speculator and finalize calls the lookup helper.
+For capacity four, an oversized document retains its last three tokens followed by the separator `-1`.
+
+With the buffers and attributes from the parameter table:
+
+```python
+from vllm_ascend.ops.triton.spec_decode.suffix_corpus import launch_suffix_ingest
+
+launch_suffix_ingest(
+    token_ids_ptr,
+    token_ids_stride,
+    docs_ptr,
+    num_docs,
+    total_len_ptr,
+    corpus_ptr,
+    corpus_len,
+    head_ptr,
+    doc_seq_ptr,
+    head_out_ptr,
+    doc_seq_out_ptr,
+    table_ptr,
+    HASH_MUL,
+    NUM_BUCKETS,
+    SLOTS,
+    BLOCK,
+    **launch_options,
+)
