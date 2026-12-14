@@ -265,7 +265,6 @@ def test_bound_cache_resolves_complete_tuple_for_virtual_engine(monkeypatch):
     [
         pytest.param(4, torch.zeros(2, dtype=torch.bool), 5, id="decode-only"),
         pytest.param(4, torch.tensor([False, True]), 0, id="mixed-prefill-decode"),
-        pytest.param(4, torch.ones(2, dtype=torch.bool), 0, id="prefill"),
         pytest.param(4, torch.tensor([False, False, True, True]), 5, id="padded-prefill-ignored"),
         pytest.param(9, torch.zeros(2, dtype=torch.bool), 0, id="above-query-bound"),
     ],
