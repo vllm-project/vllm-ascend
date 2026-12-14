@@ -1,0 +1,10 @@
+pr: 25917
+entries:
+  - category: performance
+    text: >-
+      Reduced KV cache transfer fragmentation for disaggregated prefill/decode with
+      `MooncakeConnectorV2` by sorting GPU block allocations in ascending order,
+      enabled automatically with no configuration changes. On 4x Ascend A3 1P1D Qwen3-8B
+      32K workloads, median transfer ranges dropped by 98.5%, P95 KV pull latency by 57.8%,
+      and median TTFT by 12.1%.
+    hardware: [A2, A3, A5]
