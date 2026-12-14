@@ -38,7 +38,7 @@ def _fused_c8_mxfp_prep_kernel(
     KS_BLOCK_STRIDE: tl.constexpr, KS_HEAD_STRIDE: tl.constexpr,
     KS_SEG_STRIDE: tl.constexpr, KS_GROUP_STRIDE: tl.constexpr,
     KS_FRAG_STRIDE: tl.constexpr, KS_PAIR_STRIDE: tl.constexpr,
-    WRITE_KV: tl.constexpr,
+    WRITE_KV: tl.constexpr, QSCALE_N2TGD: tl.constexpr,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
@@ -48,11 +48,15 @@ def _fused_c8_mxfp_prep_kernel(
         q = tl.load(q_ptr + (token * Q_HEADS + head) * HEAD_DIM + d)
         q_bytes, q_exponents = _mx_fp8_row(q)
         tl.store(q_out_ptr + (token * Q_HEADS + head) * HEAD_DIM + d, q_bytes)
-        # N2TGD: [kv_head, token, query_group, head_dim/64, pair].
-        kv_head = head // (Q_HEADS // KV_HEADS)
-        q_group = head % (Q_HEADS // KV_HEADS)
-        scale_base = (kv_head * TOKENS + token) * (Q_HEADS // KV_HEADS) * (HEAD_DIM // 32)
-        tl.store(q_scale_ptr + scale_base + q_group * (HEAD_DIM // 32) + group, q_exponents)
+        if QSCALE_N2TGD:
+            # N2TGD: [kv_head, token, query_group, head_dim/64, pair].
+            kv_head = head // (Q_HEADS // KV_HEADS)
+            q_group = head % (Q_HEADS // KV_HEADS)
+            scale_base = (kv_head * TOKENS + token) * (Q_HEADS // KV_HEADS) * (HEAD_DIM // 32)
+            tl.store(q_scale_ptr + scale_base + q_group * (HEAD_DIM // 32) + group, q_exponents)
+        else:
+            # TND: [token, query_head, head_dim/64, pair].
+            tl.store(q_scale_ptr + (token * Q_HEADS + head) * (HEAD_DIM // 32) + group, q_exponents)
     elif WRITE_KV:
         kv_head = head - Q_HEADS
         # A scheduler slot is int32, but a cache page's byte offset can exceed
@@ -125,12 +129,13 @@ def can_fuse_c8_mxfp_prep(query, key, value, v_recip, kv_cache, metadata) -> boo
     )
 
 
-def fused_c8_mxfp_prep(query, key, value, v_recip, kv_cache, metadata):
-    """Return FP8 Q and N2TGD Q descales; write K/V/K scales if owned."""
+def fused_c8_mxfp_prep(query, key, value, v_recip, kv_cache, metadata, *, q_scale_n2tgd: bool = True):
+    """Return FP8 Q and QFA-layout descales; write K/V/K scales if owned."""
     tokens = metadata.num_actual_tokens
     write_kv = key is not None and value is not None
     q_out = torch.empty((tokens, 16, 256), dtype=torch.float8_e4m3fn, device=query.device)
-    q_scale_bytes = torch.empty((2, tokens, 8, 4, 2), dtype=torch.uint8, device=query.device)
+    q_scale_shape = (2, tokens, 8, 4, 2) if q_scale_n2tgd else (tokens, 16, 4, 2)
+    q_scale_bytes = torch.empty(q_scale_shape, dtype=torch.uint8, device=query.device)
     k_cache, v_cache, ks_cache, _ = kv_cache
     _fused_c8_mxfp_prep_kernel[(tokens, 16 + (2 if write_kv else 0))](
         query, key if write_kv else query, value if write_kv else query,
@@ -140,6 +145,6 @@ def fused_c8_mxfp_prep(query, key, value, v_recip, kv_cache, metadata):
         16, 2, 256, 512, tokens,
         k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-        *ks_cache.stride(), write_kv, num_warps=4,
+        *ks_cache.stride(), write_kv, q_scale_n2tgd, num_warps=4,
     )
     return q_out, q_scale_bytes.view(torch.float8_e8m0fnu)

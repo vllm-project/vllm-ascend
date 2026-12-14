@@ -18,10 +18,11 @@ from vllm_ascend.ops.triton.c8_mxfp_fused_prep import can_fuse_c8_mxfp_prep, fus
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires Ascend 950 NPU")
-@pytest.mark.parametrize("tokens", [3, 12, 17, 48])
+@pytest.mark.parametrize("tokens", [3, 12, 17, 48, 128])
 @pytest.mark.parametrize("first_slot", [512, 1019])
 @pytest.mark.parametrize("padded", [False, True])
-def test_fused_prep_matches_cann_bytes(tokens: int, first_slot: int, padded: bool):
+@pytest.mark.parametrize("q_scale_n2tgd", [False, True])
+def test_fused_prep_matches_cann_bytes(tokens: int, first_slot: int, padded: bool, q_scale_n2tgd: bool):
     torch.manual_seed(25878)
     q = torch.randn((tokens, 16, 256), dtype=torch.bfloat16, device="npu")
     k = torch.randn((tokens, 2, 256), dtype=torch.bfloat16, device="npu")
@@ -49,13 +50,15 @@ def test_fused_prep_matches_cann_bytes(tokens: int, first_slot: int, padded: boo
     scatter_mxfp_k_scale_cache(
         k_scale_ref.view(torch.uint8), ref_cache[2], mxfp_k_scale_slot_index(slots, 512)
     )
-    q_fused, q_scale_fused = fused_c8_mxfp_prep(q, k, v, v_recip, fused_cache, metadata)
+    q_fused, q_scale_fused = fused_c8_mxfp_prep(
+        q, k, v, v_recip, fused_cache, metadata, q_scale_n2tgd=q_scale_n2tgd
+    )
     torch.npu.synchronize()
 
     assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
-    q_scale_expected = (
-        q_scale_ref.view(torch.uint8).reshape(tokens, 2, 8, 4, 2).permute(1, 0, 2, 3, 4).contiguous()
-    )
+    q_scale_expected = q_scale_ref.view(torch.uint8)
+    if q_scale_n2tgd:
+        q_scale_expected = q_scale_expected.reshape(tokens, 2, 8, 4, 2).permute(1, 0, 2, 3, 4).contiguous()
     assert torch.equal(q_scale_fused.view(torch.uint8), q_scale_expected)
     assert torch.equal(fused_raw, ref_raw)
 

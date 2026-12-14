@@ -896,7 +896,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         num_tokens = attn_metadata.num_actual_tokens
         max_query_len = attn_metadata.max_query_len or num_tokens
         fusion_enabled = get_ascend_config().ascend_fusion_config.c8_mxfp_fused_prep
-        if fusion_enabled and 8 * max_query_len <= QFA_QSCALE_N2TGD_MAX_G_TIMES_QS:
+        if fusion_enabled:
             from vllm_ascend.ops.triton.c8_mxfp_fused_prep import can_fuse_c8_mxfp_prep, fused_c8_mxfp_prep
 
             cache_owner = key is not None and value is not None and self.kv_sharing_target_layer_name is None
@@ -908,6 +908,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                 kv_cache,
                 attn_metadata,
             ):
+                q_scale_n2tgd = 8 * max_query_len <= QFA_QSCALE_N2TGD_MAX_G_TIMES_QS
                 query_mxfp8, query_scale = fused_c8_mxfp_prep(
                     query[:num_tokens],
                     key[:num_tokens] if cache_owner else None,
@@ -915,6 +916,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                     layer.v_cache_scale_float_reciprocal,
                     kv_cache,
                     attn_metadata,
+                    q_scale_n2tgd=q_scale_n2tgd,
                 )
                 if cache_owner:
                     notify_kv_cache_written()
@@ -924,7 +926,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
                     kv_cache,
                     attn_metadata,
                     output,
-                    query_scale_layout=QFA_LAYOUT_N2TGD,
+                    query_scale_layout=QFA_LAYOUT_N2TGD if q_scale_n2tgd else QFA_LAYOUT_TND,
                 )
 
         query_mxfp8, query_scale = torch_npu.npu_dynamic_mx_quant(

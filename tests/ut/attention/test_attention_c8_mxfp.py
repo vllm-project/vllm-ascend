@@ -4,22 +4,58 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+from vllm_ascend.attention.attention_c8_mxfp import (
+    QFA_LAYOUT_N2TGD,
+    QFA_LAYOUT_TND,
+    AscendC8MXFPAttentionBackendImpl,
+)
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 
 class TestC8TransferConnector(TestBase):
+    def test_fused_prep_uses_qfa_layout_for_short_and_long_queries(self):
+        impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
+        impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        impl.kv_sharing_target_layer_name = None
+        layer = SimpleNamespace(layer_name="model.layers.0.attn", v_cache_scale_float_reciprocal=torch.ones(512))
+        query = torch.ones(128, 16, 256)
+        key = torch.ones(128, 2, 256)
+        output = torch.zeros_like(query)
+        for max_query_len, expected_n2tgd, expected_layout in (
+            (1, True, QFA_LAYOUT_N2TGD),
+            (128, False, QFA_LAYOUT_TND),
+        ):
+            metadata = SimpleNamespace(num_actual_tokens=128, max_query_len=max_query_len)
+            with (
+                patch("vllm_ascend.attention.attention_c8_mxfp.get_ascend_config") as config,
+                patch("vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector"),
+                patch("vllm_ascend.attention.attention_c8_mxfp.notify_kv_cache_written"),
+                patch("vllm_ascend.ops.triton.c8_mxfp_fused_prep.can_fuse_c8_mxfp_prep", return_value=True),
+                patch(
+                    "vllm_ascend.ops.triton.c8_mxfp_fused_prep.fused_c8_mxfp_prep",
+                    return_value=(query, query),
+                ) as fused,
+                patch.object(impl, "_forward_mxfp8_attention", return_value=output) as attention,
+            ):
+                config.return_value.ascend_fusion_config.c8_mxfp_fused_prep = True
+                result = impl.forward(layer, query, key, key, (key,) * 4, metadata, output=output)
+            with self.subTest(max_query_len=max_query_len):
+                self.assertIs(result, output)
+                self.assertEqual(fused.call_args.kwargs["q_scale_n2tgd"], expected_n2tgd)
+                self.assertEqual(attention.call_args.kwargs["query_scale_layout"], expected_layout)
+
     def test_forward_waits_before_cache_write(self):
         impl = object.__new__(AscendC8MXFPAttentionBackendImpl)
         impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
         impl.kv_sharing_target_layer_name = None
         layer = SimpleNamespace(layer_name="model.layers.0.attn", v_cache_scale_float_reciprocal=torch.ones(1))
         tensor = torch.ones(1, 1, 64)
-        metadata = SimpleNamespace(num_actual_tokens=1)
+        metadata = SimpleNamespace(num_actual_tokens=1, max_query_len=1)
         output = torch.zeros(1)
         calls: list[tuple[str, ...]] = []
 
         with (
+            patch("vllm_ascend.attention.attention_c8_mxfp.get_ascend_config") as config,
             patch(
                 "vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector",
                 side_effect=lambda name: calls.append(("wait", name)),
@@ -31,6 +67,7 @@ class TestC8TransferConnector(TestBase):
             patch.object(impl, "reshape_and_cache", side_effect=lambda *_args: calls.append(("write",))),
             patch.object(impl, "_forward_mxfp8_attention", side_effect=lambda *_args: calls.append(("attention",))),
         ):
+            config.return_value.ascend_fusion_config.c8_mxfp_fused_prep = False
             impl.forward(layer, tensor, tensor, tensor, (tensor,) * 4, metadata, output=output)
 
         self.assertEqual(calls, [("wait", layer.layer_name), ("write",), ("attention",)])
