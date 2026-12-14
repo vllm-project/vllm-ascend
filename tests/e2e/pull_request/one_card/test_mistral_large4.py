@@ -245,7 +245,6 @@ def test_mistral_large4_dummy_forward_and_logprob_replay(tmp_path, enforce_eager
         str(model),
         load_format="dummy",
         config_format="mistral",
-        additional_config={"enable_shared_expert_block_fp8_swiglu_mx": False},
         skip_tokenizer_init=True,
         worker_extension_cls=f"{__name__}.MistralLarge4Worker",
         dtype="bfloat16",
