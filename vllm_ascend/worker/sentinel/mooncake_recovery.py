@@ -230,7 +230,7 @@ def restore_kv_transfer_resources(model_runner, connectors, regions) -> None:
         initialization_args = global_te.initialization_args
         if initialization_args is None:
             raise RuntimeError("Missing Mooncake transfer engine initialization parameters")
-        global_te.get_transfer_engine(*initialization_args)
+        global_te.get_transfer_engine(*initialization_args, for_recovery=True)
         ptrs, lengths = zip(*regions)
         global_te.register_buffer(list(ptrs), list(lengths))
     for connector in reversed(connectors):

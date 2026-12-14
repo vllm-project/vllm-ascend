@@ -847,7 +847,11 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
     worker_file = Path(rdma.__file__).resolve().parents[3] / "worker" / "worker.py"
     module = ast.parse(worker_file.read_text())
     worker_class = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
-    shutdown = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
+    methods: list[ast.stmt] = [
+        node
+        for node in worker_class.body
+        if isinstance(node, ast.FunctionDef) and node.name in ("shutdown", "_shutdown_kv_and_ec_transfers")
+    ]
     events = []
 
     def fail_close():
@@ -857,10 +861,11 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
     namespace: dict[str, Any] = {
         "vllm_version_is": vllm_version_is,
         "AscendEplbState": type("AscendEplbState", (), {}),
+        "has_kv_transfer_group": lambda: False,
         "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
         "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
     }
-    exec(compile(ast.Module(body=[shutdown], type_ignores=[]), str(worker_file), "exec"), namespace)
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(worker_file), "exec"), namespace)
     worker = SimpleNamespace(
         _static_kernel_runtime_initialized=False,
         model_runner=SimpleNamespace(
@@ -870,6 +875,7 @@ def test_worker_continues_cleanup_when_reader_close_fails(rdma):
         profiler=None,
         weight_transfer_engine=None,
     )
+    worker._shutdown_kv_and_ec_transfers = namespace["_shutdown_kv_and_ec_transfers"].__get__(worker)
     with pytest.raises(RuntimeError, match="reader close failed"):
         namespace["shutdown"](worker)
     assert events == ["reader", "kv", "ec", "runner"]

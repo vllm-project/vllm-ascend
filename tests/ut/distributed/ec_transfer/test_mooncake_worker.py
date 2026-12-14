@@ -8,9 +8,15 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
+from vllm.distributed.ec_transfer import ec_transfer_state
+from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
+from vllm.distributed.kv_transfer import kv_transfer_state
 
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
+    connector as connector_module,
+)
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )
@@ -28,6 +34,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
     _resolve_ascend_config,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 
 
 def _make_push(transfer_id: str, nbytes: int = 10) -> MagicMock:
@@ -80,6 +87,33 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker._consumer_memory = MagicMock()
     worker._flush_pending_pushes = MagicMock()
     return worker
+
+
+def test_ec_writer_timeout_keeps_kv_registered_across_shutdown_attempts(monkeypatch):
+    from vllm_ascend.worker.worker import NPUWorker
+
+    ec = _make_lifecycle_worker()
+    ec._control_server = MagicMock()
+    ec._reservations = MagicMock()
+    ec._reservations.wait_for_writers.return_value = False
+    ec._shutdown_drain_timeout_s = 0
+    with patch.object(connector_module, "AscendECMooncakeWorker", return_value=ec):
+        connector = connector_module.AscendECMooncakeConnector(MagicMock(), ECConnectorRole.WORKER)
+
+    kv = MagicMock()
+    monkeypatch.setattr(global_te, "registered_buffers", [(1234, 64)])
+    monkeypatch.setattr(worker_module, "_PROCESS_LIFETIME_EC_OWNERS", [])
+    monkeypatch.setattr(ec_transfer_state, "_EC_CONNECTOR_AGENT", connector)
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", kv)
+    worker = object.__new__(NPUWorker)
+    worker.synchronize_device = MagicMock()
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Timed out waiting for Mooncake EC writers"):
+            worker._shutdown_kv_and_ec_transfers()
+    ec._control_server.close.assert_called_once()
+    assert worker._pending_kv_release is kv
+    kv.release_registered_buffers.assert_not_called()
 
 
 def test_p2p_sends_whole_tensors_once_per_session():
