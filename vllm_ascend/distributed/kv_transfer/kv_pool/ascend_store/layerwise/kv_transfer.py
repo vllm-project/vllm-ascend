@@ -844,6 +844,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self._async_load_error: Exception | None = None
+        self._previous_load_reset: torch.npu.Event | None = None
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
         if group_builders is not None:
             self.layer_batch_builder = group_builders[0]
@@ -1016,6 +1017,18 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             self.layer_load_finished_events[data.layer_id].set()
             self.request_queue.task_done()
 
+    def arm_load_reset(self, event: torch.npu.Event) -> None:
+        """Called by the model thread with the receive queue drained."""
+        if self._previous_load_reset is not None:
+            raise RuntimeError("Previous load reset has not been consumed")
+        self._previous_load_reset = event
+
+    def wait_for_load_reset(self) -> None:
+        """Order the first new GET (including its writes) after the old step."""
+        if self._previous_load_reset is not None:
+            self._previous_load_reset.synchronize()
+            self._previous_load_reset = None
+
     def _handle_npu_load_request(self, data: LayerLoadTask) -> None:
         """Complete a layer load and notify the model thread.
 
@@ -1028,6 +1041,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         """
         try:
             assert data.completion is not None
+            # A failed fence must not release a consumer through GET recovery.
+            self.wait_for_load_reset()
             try:
                 if data.transfer_tasks and data.transfer_tasks[0].use_key_major_ranges:
                     loaded = self._copy_range_layers(data)
@@ -1072,6 +1087,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             raise RuntimeError("Layerwise asynchronous GET failed") from self._async_load_error
 
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
+        if data.compute_boundary is not None:
+            data.compute_boundary.synchronize()
         # Layerwise threads only run when the worker-side
         # protocol gate is on; every store call below sits on the Backend ABC.
         transfer_tasks = data.transfer_tasks

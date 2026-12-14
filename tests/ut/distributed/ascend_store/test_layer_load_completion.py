@@ -167,47 +167,25 @@ def test_completion_rejects_duplicate_submission_and_unconsumed_reset():
     completion.reset()
 
 
-def test_reused_legacy_event_records_before_each_wait(monkeypatch):
-    class LegacyEvent:
-        def __init__(self):
-            self.waited = False
-            self.operations = []
-
-        def record(self, _stream):
-            self.waited = False
-            self.operations.append("record")
-
-        def wait(self, _stream):
-            assert not self.waited
-            self.waited = True
-            self.operations.append("wait")
-
-    done = LegacyEvent()
+def test_reused_external_event_can_wait_before_record(monkeypatch):
+    done = Mock()
     completion = load_completion.LayerLoadCompletion(done, "load")
     monkeypatch.setattr(load_completion.torch.npu, "current_stream", lambda: "compute")
     for _ in range(3):
         completion.prepare()
-        wait_started = threading.Event()
-        wait_finished = threading.Event()
-
-        def consume(wait_started=wait_started, wait_finished=wait_finished):
-            wait_started.set()
-            completion.wait()
-            wait_finished.set()
-
-        consumer = threading.Thread(target=consume, daemon=True)
+        consumer = threading.Thread(target=completion.wait, daemon=True)
         consumer.start()
         try:
-            assert wait_started.wait(timeout=5)
-            assert not wait_finished.wait(timeout=0.1)
-            completion.record()
-            assert wait_finished.wait(timeout=5)
-        finally:
             consumer.join(timeout=5)
-        assert not consumer.is_alive()
+            assert not consumer.is_alive()
+            done.wait.assert_called_once_with("compute")
+        finally:
+            completion.record()
+        completion.reset_device_event("compute")
+        done.reset.assert_called_once_with("compute")
         completion.mark_consumed()
         completion.reset()
-    assert done.operations == ["record", "wait"] * 3
+        done.reset_mock()
 
 
 def test_step_fence_skips_registered_but_unsubmitted_layers():
@@ -852,7 +830,7 @@ def test_compute_wait_tracks_consumer_after_record_submission(monkeypatch):
     assert completion.consumer_stream == "compute"
 
 
-def test_wait_waits_until_record_call_returns(monkeypatch):
+def test_wait_submission_does_not_block_on_record(monkeypatch):
     record_started = threading.Event()
     finish_record = threading.Event()
     wait_finished = threading.Event()
@@ -872,8 +850,7 @@ def test_wait_waits_until_record_call_returns(monkeypatch):
     consumer.start()
     try:
         assert record_started.wait(timeout=5)
-        assert not wait_finished.wait(timeout=0.2)
-        done.wait.assert_not_called()
+        assert wait_finished.wait(timeout=5)
     finally:
         finish_record.set()
         producer.join(timeout=5)
@@ -1043,7 +1020,8 @@ def test_shutdown_consumes_prefetch_before_stopping_and_closes_after_get_error(g
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_legacy_and_completion_get_paths(asynchronous):
+@pytest.mark.parametrize("gated", [False, True])
+def test_legacy_and_completion_get_paths(asynchronous, gated):
     receiver = make_receiver()
     receiver.layer_load_finished_events = None if asynchronous else [threading.Event() for _ in range(3)]
     receiver.group_builders[0].build.return_value = LayerBatchReqMeta(req_ids=[], layer_id=0)
@@ -1054,11 +1032,14 @@ def test_legacy_and_completion_get_paths(asynchronous):
         completion.record.side_effect = lambda: order.append("record")
     transfer = SimpleNamespace(shared_block_data=None, group_id=0, block_ranges=[], use_key_major_ranges=False)
     task = LayerLoadTask((), [transfer], 0, completion=completion)
+    if gated:
+        task.compute_boundary = Mock()
+        task.compute_boundary.synchronize.side_effect = lambda: order.append("boundary")
     receiver.request_queue.put(task)
 
     receiver._handle_request(receiver.request_queue.get())
 
-    assert order == (["get", "record"] if asynchronous else ["get"])
+    assert order == (["boundary"] if gated else []) + (["get", "record"] if asynchronous else ["get"])
     assert receiver.request_queue.unfinished_tasks == 0
 
 
@@ -1109,6 +1090,40 @@ def test_prefetched_layers_have_independent_signals_without_gates():
     assert [task.layer_id for task in submitted] == [0, 1, 2]
     assert all(task.completion is worker._layer_load_completions[task.layer_id] for task in submitted)
     assert len({id(task.completion.done) for task in submitted}) == 3
+
+
+@pytest.mark.parametrize("save_hook", [False, True])
+def test_device_prefetch_window_follows_completed_attention(monkeypatch, save_hook):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.__dict__.update(
+        next_layer_to_submit=0,
+        num_layers=6,
+        num_prefetch_layers=2,
+        layer_load_tasks=[[Mock()] for _ in range(6)],
+        prefetch_layer_map={},
+        has_shared_kv=False,
+        _device_prefetch_window=True,
+        _attention_saved_layers=set(),
+        sync_save_events=[Mock() for _ in range(6)],
+        _layer_load_completions=make_completions(6),
+        kv_recv_thread=Mock(),
+    )
+    monkeypatch.setattr(load_completion.torch.npu, "Event", Mock)
+    for layer in range(6):
+        worker.current_layer = layer
+        worker._submit_ready_layer_loads()
+        assert worker.next_layer_to_submit == min(layer + 3, 6)
+        if save_hook:
+            worker.sync_save_events[layer].record()
+            worker._attention_saved_layers.add(layer)
+
+    tasks = [call.args[0] for call in worker.kv_recv_thread.add_request.call_args_list]
+    assert [task.compute_boundary for task in tasks[:3]] == [None] * 3
+    for i, task in enumerate(tasks[3:]):
+        if save_hook:
+            assert task.compute_boundary is worker.sync_save_events[i]
+        task.compute_boundary.record.assert_called_once()
+        task.compute_boundary.synchronize.assert_not_called()
 
 
 def test_shared_sources_submit_only_registered_layers_with_device_completions():
@@ -1564,3 +1579,42 @@ def test_connector_finalization_rejects_interrupted_reuse_forward(hook):
         getattr(connector, hook)()
 
     terminate.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_gva_reset_orders_next_get_and_consumer(monkeypatch, failed):
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    receiver = make_receiver()
+    worker.kv_recv_thread = receiver
+    worker._device_prefetch_window = True
+    worker._layer_load_completions = make_completions(1)
+    completion = worker._layer_load_completions[0]
+    first, second, fence = Mock(), Mock(), Mock()
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", Mock(side_effect=[first, second]))
+    monkeypatch.setattr(load_completion.torch.npu, "Event", lambda: fence)
+    completion.prepare()
+    completion.record()
+    completion.wait()
+    if failed:
+        receiver.load_disabled.set()
+    worker._finish_npu_layer_loads()
+    completion.done.reset.assert_called_once_with(first)
+    if failed:
+        first.synchronize.assert_called()
+        fence.record.assert_not_called()
+        return
+    fence.record.assert_called_once_with(first)
+    first.synchronize.assert_not_called()
+    fence.synchronize.assert_not_called()
+    completion.reset()
+    worker._finish_npu_layer_loads()  # A step with no GET must preserve the fence.
+    completion.prepare()
+    completion.wait()
+    second.wait_event.assert_called_once_with(fence)
+    order = []
+    fence.synchronize.side_effect = lambda: order.append("reset")
+    receiver._copy_gva_layers = Mock(side_effect=lambda _: order.append("get") or True)
+    receiver.add_request(LayerLoadTask((), [], 0, completion=completion))
+    receiver._handle_request(receiver.request_queue.get())
+    receiver.wait_for_load_reset()
+    assert order == ["reset", "get"]

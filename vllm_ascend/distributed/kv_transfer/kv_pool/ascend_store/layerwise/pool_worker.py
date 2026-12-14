@@ -120,6 +120,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             and not self.has_shared_kv
             and vllm_config.model_config.enforce_eager
         )
+        self._device_prefetch_window = (
+            use_layerwise
+            and self.use_layerwise_transfer
+            and not self.has_shared_kv
+            and vllm_config.model_config.enforce_eager
+        )
         self._early_tail_save_layer: int | None = None
         self._step_load_keys: set[str] = set()
         # Request ID -> cache group ID -> request block index -> private pool key.
@@ -488,6 +494,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # ExternalEvent signal, including prefetch without a layer hook,
             # while the receiver is still alive to record those signals.
             self._finish_npu_layer_loads()
+            if isinstance(self.kv_recv_thread, KVCacheStoreLayerRecvingThread):
+                self.kv_recv_thread.wait_for_load_reset()
         finally:
             # A deferred GET error is reported only after consumers have been
             # released, so resource cleanup must still run in that case.
@@ -1579,7 +1587,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._attention_saved_layers.clear()
 
     def _finish_npu_layer_loads(self) -> None:
-        """Publish CPU load errors only after all consumers have been released."""
+        """Drain GETs before reporting failures and order signal reuse."""
         if not any(completion.submitted for completion in self._layer_load_completions.values()):
             return
         self._check_npu_reuse_forward_complete()
@@ -1593,10 +1601,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 if (stream := completion.wait(recv_thread.raise_if_failed)) is not None
             ]
             consumer_streams = {stream for _, stream in consumed_completions}
-            for stream in consumer_streams:
-                event = torch.npu.Event()
-                event.record(stream)
-                consumer_events.append(event)
+            async_reset = (
+                len(consumer_streams) == 1
+                and getattr(self, "_device_prefetch_window", False)
+                and not recv_thread.abort_on_load_failure
+                and recv_thread.external_slot_release_waiter is None
+            )
+            if not async_reset:
+                for stream in consumer_streams:
+                    event = torch.npu.Event()
+                    event.record(stream)
+                    consumer_events.append(event)
         except Exception:
             abort_npu_load_protocol("step consumer fence submission")
         queue = recv_thread.request_queue
@@ -1605,7 +1620,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 recv_thread.raise_if_failed()
                 queue.all_tasks_done.wait(timeout=0.1)
         recv_thread.raise_if_failed()
+        reset_done = None
         try:
+            if async_reset and recv_thread.load_disabled.is_set():
+                # Do not return failed pages to recompute while they are in use.
+                async_reset = False
+                for stream in consumer_streams:
+                    stream.synchronize()
             for event in consumer_events:
                 event.synchronize()
         except Exception:
@@ -1613,12 +1634,20 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         try:
             for completion, stream in consumed_completions:
                 completion.reset_device_event(stream)
-            for stream in consumer_streams:
-                stream.synchronize()
+            if async_reset:
+                # All GETs have returned. Queue reset after the last consumer
+                # and move the reuse barrier to the next receive, not the CPU
+                # step boundary. No KV leases or blocks are retained here.
+                reset_done = torch.npu.Event()
+                reset_done.record(next(iter(consumer_streams)))
+                recv_thread.arm_load_reset(reset_done)
+            else:
+                for stream in consumer_streams:
+                    stream.synchronize()
         except Exception:
             abort_npu_load_protocol("step load event reset")
         for completion in self._layer_load_completions.values():
-            completion.mark_consumed()
+            completion.mark_consumed(reset_done)
         recv_thread.raise_if_async_load_failed()
         if getattr(self, "use_block_key_layerwise", False):
             self._check_hybrid_load_errors()
@@ -1780,6 +1809,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             reuse_sources = self.prefetch_layer_map.get(layer_id, ())
             if not self.layer_load_tasks[layer_id] and not reuse_sources:
                 return False
+            if boundary is None and getattr(self, "_device_prefetch_window", False):
+                # GET(i + P + 1) can run after attention i. The save hook
+                # records this event even when there is no PUT for the layer.
+                previous = layer_id - self.num_prefetch_layers - 1
+                if previous >= 0:
+                    if previous in self._attention_saved_layers:
+                        assert self.sync_save_events is not None
+                        boundary = self.sync_save_events[previous]
+                    else:
+                        # Load-only roles have no save hook. Record before the
+                        # current attention wait, never behind the GET it gates.
+                        boundary = torch.npu.Event()
+                        boundary.record()
             completion = self._layer_load_completions[layer_id]
             completion.prepare()
             recv_thread.add_request(

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import os
-import threading
 from collections.abc import Callable
 from typing import NoReturn
 
@@ -24,9 +23,9 @@ def abort_npu_load_protocol(operation: str) -> NoReturn:
 class LayerLoadCompletion:
     """A layer-owned ExternalEvent and its current step's consumption state.
 
-    The receiver records ``done`` after the synchronous GET returns and then
-    notifies the model thread that record was submitted. The step fence
-    synchronizes consumer streams before these signals are reused.
+    The compute stream may wait before the receiver records on a separate
+    stream after synchronous GET. A reset queued on the consuming stream
+    must complete before either side can reuse the signal.
     """
 
     def __init__(
@@ -39,7 +38,7 @@ class LayerLoadCompletion:
         self.submitted = False
         self.consumer_stream: torch.npu.Stream | None = None
         self._wait_submitted = False
-        self._record_submitted = threading.Event()
+        self._reset_fence: tuple[torch.npu.Stream, torch.npu.Event] | None = None
 
     def prepare(self) -> None:
         """Activate the reusable completion for this step's layer load."""
@@ -48,23 +47,24 @@ class LayerLoadCompletion:
         self.submitted = True
 
     def reset(self) -> None:
-        """Reset step state after the step fence has consumed the device wait."""
+        """Clear host bookkeeping while preserving any device reuse dependency."""
         if self.submitted and (not self._wait_submitted or self.consumer_stream is not None):
             raise RuntimeError("Cannot reset an unconsumed layer load completion")
         self.submitted = False
         self._wait_submitted = False
-        self._record_submitted.clear()
 
     def wait(self, failure_checker: Callable[[], None] | None = None) -> torch.npu.Stream | None:
         if not self.submitted or self._wait_submitted:
             return self.consumer_stream
-        while not self._record_submitted.wait(timeout=0.1):
-            if failure_checker is not None:
-                failure_checker()
         if failure_checker is not None:
             failure_checker()
         try:
             stream = torch.npu.current_stream()
+            if self._reset_fence is not None:
+                previous_stream, reset_done = self._reset_fence
+                if stream != previous_stream:
+                    stream.wait_event(reset_done)
+                self._reset_fence = None
             self.done.wait(stream)
         except Exception:
             abort_npu_load_protocol("consumer wait submission")
@@ -72,10 +72,12 @@ class LayerLoadCompletion:
         self._wait_submitted = True
         return stream
 
-    def mark_consumed(self) -> None:
-        """Mark the wait consumed after the step fence synchronizes its stream."""
+    def mark_consumed(self, reset_done: torch.npu.Event | None = None) -> None:
+        """Retire this wait after synchronous reset or a queued reset fence."""
         if self.submitted and not self._wait_submitted:
             raise RuntimeError("Cannot consume a layer load completion before submitting its wait")
+        if reset_done is not None and self.consumer_stream is not None:
+            self._reset_fence = (self.consumer_stream, reset_done)
         self.consumer_stream = None
 
     def reset_device_event(self, stream: torch.npu.Stream) -> None:
@@ -89,4 +91,3 @@ class LayerLoadCompletion:
         # The backend must finish its writes before returning from GET. An
         # unrelated stream event cannot order backend-internal async copies.
         self.done.record(self.producer_stream)
-        self._record_submitted.set()

@@ -51,10 +51,11 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
                 completion.record()
 
         producer = threading.Thread(target=load)
-        producer.start()
+        # Force both device waits to be submitted before either record.
         for layer, completion in enumerate(completions):
             completion.wait()
             observed[layer].copy_(kv[layer])
+        producer.start()
         compute_stream.synchronize()
         producer.join()
         for completion in completions:
@@ -172,7 +173,12 @@ def _run_group_event_pipeline(
                 shared = SharedBlockData(np.array([layer]), None, ["request"], [True])
                 transfers = [
                     LayerTransferTask(
-                        layer, [], shared_block_data=shared, group_id=group_id, use_key_major_ranges=block_key
+                        layer,
+                        [],
+                        shared_block_data=shared,
+                        group_id=group_id,
+                        layer_idx_in_group=layer,
+                        use_key_major_ranges=block_key,
                     )
                     for group_id in range(num_groups)
                 ]
@@ -233,7 +239,6 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
     release_save, save_started, later_get = (threading.Event() for _ in range(3))
     next_load_started, next_load_finished = (threading.Event() for _ in range(2))
     transfer_timeout_seconds = 10
-    blocked_load_check_seconds = 0.1
     store = SimpleNamespace(set_device=lambda: torch.npu.set_device(0))
     token_database = SimpleNamespace(group_block_len=[[kv.numel() * kv.element_size()]])
 
@@ -349,7 +354,7 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue) -> None:
         try:
             assert save_started.wait(timeout=transfer_timeout_seconds), "PUT(0) did not start"
             assert next_load_started.wait(timeout=transfer_timeout_seconds), "host did not request GET(1)"
-            assert not next_load_finished.wait(timeout=blocked_load_check_seconds), "host did not wait for GET(1)"
+            assert next_load_finished.wait(timeout=transfer_timeout_seconds), "host blocked waiting for GET(1)"
             assert not later_get.is_set(), "a GET overwrote the shared buffer before its PUT finished"
         finally:
             release_save.set()
@@ -484,3 +489,71 @@ def test_reuse_get_failure_exits_without_releasing_device_wait(raises, block_key
         pytest.fail("failed reused-buffer GET left an unserviceable device wait")
     assert get_started.is_set(), "child failed before exercising GET failure handling"
     assert process.exitcode == 1
+
+
+def _run_async_reset_pipeline(result_queue: multiprocessing.Queue) -> None:
+    torch.npu.set_device(0)
+    streams = [torch.npu.Stream(), torch.npu.Stream()]
+    signal_stream, get_stream = torch.npu.Stream(), torch.npu.Stream()
+    kv = torch.zeros(1, device="npu", dtype=torch.int32)
+    observed = torch.empty(16, device="npu", dtype=torch.int32)
+    torch.npu.synchronize()
+    receiver = KVCacheStoreLayerRecvingThread(
+        SimpleNamespace(set_device=lambda: torch.npu.set_device(0)),
+        SimpleNamespace(group_block_len=[[4]]),
+        16,
+        0,
+        1,
+        4,
+        threading.Event(),
+        None,
+        [],
+        [],
+        1,
+        group_builders=[SimpleNamespace()],
+    )
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.kv_recv_thread = receiver
+    worker._device_prefetch_window = True
+    completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream)
+    worker._layer_load_completions = {0: completion}
+
+    def get(_data):
+        with torch.npu.stream(get_stream):
+            kv.fill_(step + 1)
+        get_stream.synchronize()
+        return True
+
+    receiver._copy_gva_layers = get
+    receiver.start()
+    try:
+        for step in range(16):
+            # Reuse the same buffer and event with no host sync between steps.
+            with torch.npu.stream(streams[(step // 2) % 2]):
+                completion.reset()
+                completion.prepare()
+                receiver.add_request(LayerLoadTask((), [], 0, completion=completion))
+                completion.wait()
+                observed[step : step + 1].copy_(kv)
+                worker._finish_npu_layer_loads()
+        receiver.wait_for_load_reset()
+        result_queue.put(observed.cpu().tolist())
+    finally:
+        receiver.stop()
+        receiver.join(timeout=5)
+
+
+def test_async_reset_reuses_one_signal_across_streams() -> None:
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU")
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue()
+    process = context.Process(target=_run_async_reset_pipeline, args=(results,))
+    process.start()
+    process.join(timeout=120)
+    if process.is_alive():
+        process.kill()
+        process.join()
+        pytest.fail("asynchronous reset pipeline did not finish")
+    assert process.exitcode == 0
+    assert results.get(timeout=5) == list(range(1, 17))
