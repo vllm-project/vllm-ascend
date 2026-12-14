@@ -164,7 +164,7 @@ class AscendSharedExperts:
         self.lora_context = None
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
-        self.enable_block_fp8_swiglu_mx = False
+        self.enable_block_fp8_swiglu_mx = ascend_config.enable_shared_expert_block_fp8_swiglu_mx
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
         if shared_expert_tp_enable():
