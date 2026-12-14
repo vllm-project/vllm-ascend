@@ -56,7 +56,7 @@ jobs:
       }}
     runs-on: linux-amd64-cpu-8-hk
     container:
-      image: ${{ needs.lint-image.outputs.image || 'quay.io/atlas-ci/vllm-ascend-ci:lint-main' }}
+      image: ${{ needs.lint-image.outputs.image || 'swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main' }}
     env:
       RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
       RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com

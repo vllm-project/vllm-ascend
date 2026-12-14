@@ -60,8 +60,8 @@ and pass `.` to the script; adjust the action's `source-root` accordingly.
 
 ## Lint Images
 
-Pre-commit and its cache builder use images from
-`quay.io/atlas-ci/vllm-ascend-ci`:
+Pre-commit and its cache builder pull from the SWR Hong Kong mirror at
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci`.
 
 - Main/development branches: `lint-main`.
 - Release branches: `lint-releases-v*`, selected from the PR target branch or
@@ -69,11 +69,11 @@ Pre-commit and its cache builder use images from
 
 **Image Build Lint** (`schedule_lint_image_build.yaml`) builds AMD64 lint images.
 Pushes to `main` that change the build inputs and the daily schedule publish
-`lint-main`. Run the workflow manually on each release branch to publish its
-tag before switching that branch's pre-commit workflows.
+`lint-main`. For each release branch, run the workflow manually and wait for
+its tag to sync to SWR before switching the branch's pre-commit workflows.
 
-Both image builders use the repository variable `QUAY_ASCEND_CI_USERNAME` and
-secret `QUAY_ASCEND_CI_PASSWORD`.
+Both image builders publish to `quay.io/atlas-ci/vllm-ascend-ci` using the
+repository variable `QUAY_ASCEND_CI_USERNAME` and secret `QUAY_ASCEND_CI_PASSWORD`.
 Other CI helper jobs use the [lightweight tools image](../docs/source/developer_guide/contribution/ci.md#lightweight-ci-images).
 
 ## Selective Testing System

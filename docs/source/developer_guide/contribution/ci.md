@@ -164,13 +164,14 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 
 Test selection, nightly and weekly matrix planning, csrc cache preparation,
 doctest planning, PR commands and recipe dispatch use
-`quay.io/atlas-ci/vllm-ascend-ci:lite-tools`. Coverage and build reports use
+`swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`.
+Coverage and build reports use
 the same image to upload to OBS. The AMD64 and ARM64 builds include Python 3.12,
 PyYAML, regex, the OBS Python SDK, GitHub CLI, Git, curl, jq and archive tools.
 
-Build and publish the image with **Image Build Tools**
+Publish the image to Quay with **Image Build Tools**
 (`.github/workflows/tools_image_build.yaml`). Its manual `tag` input defaults to
-`lite-tools`. Publish the updated image before merging workflow changes that
+`lite-tools`. Wait for the image to sync to SWR before merging changes that
 require new tools. PR builds validate both architectures without publishing.
 
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)

@@ -24,4 +24,4 @@ jobs:
             exit 1
           }
           tag="lint-${LINT_REF//\//-}"
-          echo "image=quay.io/atlas-ci/vllm-ascend-ci:$tag" >> "$GITHUB_OUTPUT"
+          echo "image=swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:$tag" >> "$GITHUB_OUTPUT"

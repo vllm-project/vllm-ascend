@@ -36,7 +36,7 @@ jobs:
     name: Force-cancel CI runs
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Check user authorization
         id: auth

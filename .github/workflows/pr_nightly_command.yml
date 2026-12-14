@@ -36,7 +36,7 @@ jobs:
     name: Check user authorization
     runs-on: linux-amd64-cpu-4-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       test_cases: ${{ steps.resolve.outputs.test_cases }}
       branch: ${{ steps.resolve.outputs.branch }}
@@ -641,7 +641,7 @@ jobs:
     if: needs.authorize.outputs.is_authorized == 'true' && needs.authorize.outputs.blocked != 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     strategy:
       fail-fast: false
       max-parallel: 2

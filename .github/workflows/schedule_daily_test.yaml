@@ -69,7 +69,7 @@ jobs:
   select-all-tests:
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.full-scope.outputs.has_tests }}
       test_groups: ${{ steps.full-scope.outputs.test_groups }}
@@ -162,7 +162,7 @@ jobs:
   daily-select-tests:
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_daily_a2: ${{ steps.resolve.outputs.has_daily_a2 }}
       daily_a2_tests: ${{ steps.resolve.outputs.daily_a2_tests }}
@@ -219,7 +219,7 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a2 == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a2 with daily subset
         env:
@@ -240,7 +240,7 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a3 == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a3 with daily subset
         env:
@@ -261,7 +261,7 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a3_560t == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a3-560t with daily subset
         env:
@@ -282,7 +282,7 @@ jobs:
     if: needs.daily-select-tests.outputs.has_daily_a5 == 'true'
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Dispatch nightly-a5 with daily subset
         env:
@@ -302,7 +302,7 @@ jobs:
     if: ${{ !cancelled() && inputs.update_est_times }}
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - uses: actions/checkout@v7
         with:

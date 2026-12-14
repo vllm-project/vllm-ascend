@@ -10,7 +10,7 @@ jobs:
     if: ${{ github.event_name == 'issue_comment' && contains(github.event.issue.labels.*.name, 'wait-feedback') }}
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/atlas-ci/vllm-ascend-ci:lite-tools
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     permissions:
       issues: write
     steps:
