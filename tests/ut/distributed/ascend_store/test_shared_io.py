@@ -96,7 +96,7 @@ class MemoryBackend:
         self.leases.update(key for key in keys if key in self.readable)
         return [0 if key in self.readable else -1 for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         return [
             SimpleNamespace(
                 size=lambda key=key: len(self.objects[key]),
@@ -155,6 +155,20 @@ def test_interoperable_modes_and_publication(layerwise_write, layerwise_read):
         reader.copy(session, layers)
     reader.finish(session)
     assert target.raw == source.raw
+    assert not backend.leases
+
+
+def test_missing_read_key_info_releases_lease(monkeypatch):
+    backend = MemoryBackend()
+    target = ctypes.create_string_buffer(8)
+    read_plan = plan(target)
+    backend.readable.add(read_plan.key)
+    monkeypatch.setattr(backend, "batch_get_key_info", lambda keys: None)
+    io = MemcacheStoreLayoutIO(backend)
+
+    with pytest.raises(RuntimeError, match="MemCache object size differs from the local StoreLayout"):
+        io.begin([read_plan], writing=False)
+
     assert not backend.leases
 
 

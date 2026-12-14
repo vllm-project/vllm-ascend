@@ -159,9 +159,11 @@ class MemcacheStoreLayoutIO:
             else:
                 gvas = []
             if not writing and keys:
-                infos = self.backend.batch_get_key_info(keys, for_load=True)
-                if len(infos) != len(plans) or any(
-                    info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True)
+                infos = self.backend.batch_get_key_info(keys)
+                if (
+                    infos is None
+                    or len(infos) != len(plans)
+                    or any(info is None or info.size() != plan.size for info, plan in zip(infos, plans, strict=True))
                 ):
                     raise RuntimeError("MemCache object size differs from the local StoreLayout")
                 gvas = [info.gva_list()[0] for info in infos]
