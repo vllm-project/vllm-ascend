@@ -15,22 +15,34 @@ from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker  # noqa: E
 
 
 @pytest.mark.parametrize(
-    "enabled,version,native,expected",
+    "version,native,expected",
     [
-        (False, "0.34.0", False, False),
-        (True, "0.34.0+local", False, True),
-        (True, "0.34.0", True, False),
-        (True, "0.35.0", False, False),
+        ("0.34.0", False, True),
+        ("0.34.0+local", False, True),
+        ("0.34.0", True, False),
+        ("0.34.0+local", True, False),
+        ("0.35.0", False, False),
     ],
 )
-def test_import_promotion_guard(monkeypatch, enabled, version, native, expected):
-    monkeypatch.setattr(connector, "get_ascend_config", lambda: NS(enable_hisparse_import_promotion=enabled))
+def test_automatic_import_backport(monkeypatch, version, native, expected):
     monkeypatch.setattr(connector.vllm, "__version__", version)
     coordinator = NS()
     if native:
         coordinator._promote_imported_pages = Mock()
     monkeypatch.setattr(connector, "HiSparseCoordinator", coordinator)
-    assert connector._use_import_promotion() is expected
+    monkeypatch.setattr(connector.CoreHiSparseConnector, "__init__", lambda *args: None)
+    monkeypatch.setattr(connector.KVConnectorBase_V1, "__init__", lambda *args: None)
+    monkeypatch.setattr(connector.CoreHiSparseConnector, "bind_kv_cache_manager", Mock())
+    monkeypatch.setattr(connector, "AscendHiSparseConnectorWorker", lambda *_: NS())
+    cache = NS(hisparse_host_num_blocks=4)
+    scheduler = connector.HiSparseConnector(NS(), connector.KVConnectorRole.SCHEDULER, cache)
+    original = Mock()
+    coordinator.complete_host_import = original
+    scheduler.connector_scheduler = NS(coordinator=coordinator)
+    scheduler.bind_kv_cache_manager(Mock())
+    assert (coordinator.complete_host_import is not original) is expected
+    worker = connector.HiSparseConnector(NS(), connector.KVConnectorRole.WORKER, cache)
+    assert worker.connector_worker._promote_imports is expected
 
 
 @pytest.mark.parametrize(

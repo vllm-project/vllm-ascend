@@ -10,22 +10,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
 
-def _use_import_promotion() -> bool:
+def _needs_import_backport() -> bool:
     # Remove this compatibility path once the release depends on vllm-project/vllm#65888.
-    return (
-        vllm.__version__.split("+", 1)[0] == "0.34.0"
-        and not hasattr(HiSparseCoordinator, "_promote_imported_pages")
-        and get_ascend_config().enable_hisparse_import_promotion
-    )
+    return vllm.__version__.split("+", 1)[0] == "0.34.0" and not hasattr(HiSparseCoordinator, "_promote_imported_pages")
 
 
 class HiSparseConnector(CoreHiSparseConnector):
     def __init__(self, vllm_config, role, kv_cache_config):
-        self._promote_imports = _use_import_promotion()
+        self._promote_imports = _needs_import_backport()
         if role != KVConnectorRole.WORKER:
             super().__init__(vllm_config, role, kv_cache_config)
             return
