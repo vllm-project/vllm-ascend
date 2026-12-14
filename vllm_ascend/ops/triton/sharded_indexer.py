@@ -595,6 +595,18 @@ def _pack_bf16_local14(
     tl.store(packed + row * (2 * K) + tl.arange(0, 2 * K), tl.reshape(pairs, (2 * K,)))
 
 
+def _owner_scan_tile(world_size: int, topk: int) -> int:
+    return min(topk, triton.next_power_of_2(max(1, 2 * topk // world_size)))
+
+
+def _use_parallel_candidates(world_size: int, topk: int) -> bool:
+    # Keep a single merge group or a partially filled rank vector on the
+    # regular path. Preload at most one serial scan tile of endpoints per row.
+    if world_size <= MERGE_RANKS_PER_GROUP or world_size & (world_size - 1):
+        return False
+    return world_size * world_size <= _owner_scan_tile(world_size, topk)
+
+
 def pack_local_candidates(
     indices,
     scores,
@@ -649,6 +661,7 @@ def pack_local_candidates(
                 and indices.shape == scores.shape == (rows, 1, topk)
                 and indices.is_contiguous()
                 and scores.is_contiguous()
+                and _use_parallel_candidates(world_size, topk)
             ):
                 _pack_bf16_local14[(rows,)](
                     indices,
@@ -752,18 +765,13 @@ def merge_packed_candidates(
             and local_k == topk
         ):
             block_ranks = triton.next_power_of_2(world_size)
-            # A single peer has no cross-peer parallelism. Otherwise keep
-            # both the residual tiles and the endpoint grid within K entries.
-            num_peers = world_size - 1
-            use_endpoints = (
-                num_peers > 1
-                and block_ranks * block_ranks <= block
-                and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            use_endpoints = _use_parallel_candidates(world_size, block) and get_current_hardware_profile().supports(
+                HardwareCapability.NATIVE_INT8_SPARSE
             )
             if use_endpoints:
                 tile = block // block_ranks
             else:
-                tile = min(block, triton.next_power_of_2(max(1, 2 * block // world_size)))
+                tile = _owner_scan_tile(world_size, block)
             _merge_owner_prefix[(programs,)](
                 packed,
                 output,

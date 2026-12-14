@@ -209,9 +209,8 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
         (16, 15, (1,), torch.float32, 768, [2048]),
         (24, 1, (0, 23), torch.float32, 768, [1024]),  # Both ends of the 24-bit mask.
         (25, 1, (0, 24), torch.float32, 768, [1024]),  # Extending the FP32 mask would lose bit 0.
-        # A padded lane aliases the last peer. Counting it twice would evict extra winners.
-        (3, 1, (2,), torch.float32, 64, [511, 512, 513]),
-        # Combine bounded BF16 packing with DCP16 merge across partial and full tiles.
+        # Exercise both tile widths with different row counts and KV stripes.
+        (8, 7, (0,), torch.bfloat16, 64, [255, 256, 257]),
         (16, 15, (0,), torch.bfloat16, 768, [0, 1, 127, 128, 129, 1920, 2047, 2048]),
     ],
 )

@@ -5,9 +5,9 @@ entries:
   - category: performance
     text: DFlash2 spends less time scoring candidate tokens in small decode batches on A3.
   - category: performance
-    text: Small A3 decode batches spend less time sorting BF16 sharded indexer candidates when the local token IDs fit in 14 bits.
+    text: Small A3 DCP8 and DCP16 decode batches spend less time sorting BF16 sharded indexer candidates when the local token IDs fit in 14 bits.
   - category: performance
-    text: A3 decode can merge sorted Top-K 2048 candidates faster across context-parallel ranks by counting complete tiles.
+    text: A3 DCP8 and DCP16 decode can merge dense Top-K 2048 candidates faster across different batch sizes and KV interleaves.
   - category: bugfix
     text: Kimi C8 sparse attention on A3 now preserves Top-K order when physical KV pages move, preventing page placement from changing the reduction order.
   - category: bugfix

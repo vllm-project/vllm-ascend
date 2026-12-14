@@ -33,9 +33,9 @@ tensor and preserves its inputs. It uses no workspace or host reads.
 
 ## Test Cases
 
-The single-card test replays all 256 masks with changing BF16 inputs,
-including signed zero and nonfinite values. It compares the result bit
-for bit with a CPU mask followed by a transpose.
+The single-card test replays empty, alternating and full masks with
+changing BF16 inputs, including signed zero and nonfinite values. It
+compares the result bit for bit with a CPU mask followed by a transpose.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_a3_mla_mask_transpose.py
