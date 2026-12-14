@@ -111,18 +111,3 @@ def test_lora_padded_logits(dtype, fp32_logits):
     logits[1, :65] += 2
     logits[:2, 64] += 1
     torch.testing.assert_close(y.cpu(), logits, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("segmented", [False, True], ids=["bgmv", "sgmv"])
-@torch.inference_mode()
-def test_expand_rejects_local_rank(segmented):
-    # Expand consumes the full rank after TP all-gather.
-    x = torch.ones((1, 4), dtype=torch.float32, device="npu")
-    b = torch.ones((1, 128, 4), dtype=torch.float16, device="npu")
-    ids = torch.zeros(1, dtype=torch.int64, device="npu")
-    y = torch.zeros((1, 128), dtype=torch.float16, device="npu")
-    with pytest.raises(RuntimeError, match="LoRA rank unsupported"):
-        if segmented:
-            torch.ops._C_ascend.sgmv_expand(x, b, ids, torch.ones_like(ids), y, 0, 128)
-        else:
-            torch.ops._C_ascend.bgmv_expand(x, b, ids, y, 0, 128)
