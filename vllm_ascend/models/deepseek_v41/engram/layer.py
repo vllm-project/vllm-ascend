@@ -93,10 +93,24 @@ class AscendEngram(nn.Module):
                     token_mask,
                     self.eps,
                 )
-            if rotation is not None and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE):
-                return fused_engram_gate_a3(
-                    hidden_states, kv, self.q_weight, self.k_weight, rotation, token_mask, self.eps
+            if rotation is not None and rotation.ndim == 2:
+                use_fp32_gate = profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE)
+                use_bf16_gate = (
+                    not use_fp32_gate
+                    and hidden_states.dtype == torch.bfloat16
+                    and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE_BF16)
                 )
+                if use_fp32_gate or use_bf16_gate:
+                    return fused_engram_gate_a3(
+                        hidden_states,
+                        kv,
+                        self.q_weight,
+                        self.k_weight,
+                        rotation,
+                        token_mask,
+                        self.eps,
+                        bf16_rotation=use_bf16_gate,
+                    )
         key, value = kv.split([self.hc_mult * self.dim, self.dim], -1)
         return engram_gate(
             hidden_states,

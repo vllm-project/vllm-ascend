@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""[Role] Fuse Engram gate and residual injection for rotated A3 checkpoints.
-[Invariants] Gate reads inverse-rotated FP32 hidden; residual keeps its basis.
+"""[Role] Fuse Engram gate and residual injection for rotated A2/A3 checkpoints.
+[Invariants] Gate reads inverse-rotated hidden (FP32 by default, BF16 when requested); residual keeps its basis.
 [Timeouts & Locks] Current-stream asynchronous work; no host waits or locks.
 [Side-Effect Policy] Return a new hidden tensor without mutating inputs.
 
@@ -72,14 +72,15 @@ def _engram_gate_a3_kernel(
         tl.store(output + (token * HC + branch) * DIM + col, h + gate * value, valid)
 
 
-def fused_engram_gate_a3(hidden, kv, q_weight, k_weight, rotation, token_mask, eps):
+def fused_engram_gate_a3(hidden, kv, q_weight, k_weight, rotation, token_mask, eps, *, bf16_rotation: bool = False):
     """Inverse-rotate only the gate input, then fuse the remaining vector work.
 
     ``kv`` has HC keys plus one value per row; retain its full row stride.
     The value projection already includes the checkpoint's forward rotation.
     """
     tokens, branches, dim = hidden.shape
-    original = (hidden.float().unflatten(-1, (-1, rotation.shape[0])) @ rotation.float().T).flatten(-2)
+    rot_dtype = torch.bfloat16 if bf16_rotation and hidden.dtype == torch.bfloat16 else torch.float32
+    original = (hidden.to(rot_dtype).unflatten(-1, (-1, rotation.shape[0])) @ rotation.to(rot_dtype).T).flatten(-2)
     output = torch.empty(hidden.shape, dtype=hidden.dtype, device=hidden.device)
     if tokens:
         _engram_gate_a3_kernel[(tokens, branches)](

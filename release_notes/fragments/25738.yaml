@@ -1,0 +1,7 @@
+pr: 25738
+entries:
+  - category: performance
+    text: >-
+      Enabled the fused Engram rotated gate with BF16 inverse rotation on
+      Ascend A2 for shared 2D rotation blocks, accelerating DeepSeek V4.1
+      Flash prefill.
