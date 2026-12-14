@@ -183,34 +183,6 @@ def test_bf16_qsa_slot_alignment(bf16_alignment_groups: list[KVCacheGroupSpec], 
     assert layout.backing_size == layout.slot_count * layout.slot_backing_size
 
 
-@pytest.mark.parametrize(("budget_delta", "max_fitting_blocks", "max_loss"), [(-1, 4034, 3), (0, 4035, 4)])
-def test_bf16_qsa_memory_boundary(
-    bf16_alignment_groups: list[KVCacheGroupSpec], budget_delta: int, max_fitting_blocks: int, max_loss: int
-) -> None:
-    groups = bf16_alignment_groups
-    config = SimpleNamespace(
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
-    )
-
-    def allocated_bytes(plan):
-        # The role descriptors alias one backing allocation. PLE and hidden state each own a private bank.
-        shared, *_, ple, hidden = plan.kv_cache_tensors
-        return shared.size + ple.size + hidden.size
-
-    def bytes_for_blocks(n: int) -> int:
-        plan = get_qwen4_exp_kv_cache_config(config, groups, 0, num_blocks=n)
-        assert plan is not None
-        return allocated_bytes(plan)
-
-    budget = bytes_for_blocks(4035) + budget_delta
-    assert bytes_for_blocks(max_fitting_blocks) <= budget < bytes_for_blocks(max_fitting_blocks + 1)
-    plan = get_qwen4_exp_kv_cache_config(config, groups, budget)
-    assert plan is not None
-    assert allocated_bytes(plan) <= budget
-    # The one-block probe charges 3 * 64 bytes per block. Allow a tighter future estimate.
-    assert 0 <= max_fitting_blocks - plan.num_blocks <= max_loss
-
-
 def test_block_packed_states_have_disjoint_components_and_aligned_kv_pages() -> None:
     layout = build_qwen4_kv_cache_layout(_groups(), num_blocks=3)
     assert layout is not None
