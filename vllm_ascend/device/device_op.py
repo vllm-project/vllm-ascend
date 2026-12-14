@@ -71,13 +71,13 @@ class BaseDeviceAdaptor:
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        return None
+        raise NotImplementedError("Mistral Large 4 MLA query fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
     def try_mistral_mla_key_rope(
         kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
     ) -> torch.Tensor | None:
-        return None
+        raise NotImplementedError("Mistral Large 4 MLA key RoPE fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
     def try_mistral_indexer_query(
@@ -89,7 +89,7 @@ class BaseDeviceAdaptor:
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        return None
+        raise NotImplementedError("Mistral Large 4 indexer query fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -1196,9 +1196,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not HAS_TRITON:
-            return None
-
         from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
         return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
@@ -1207,9 +1204,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def try_mistral_mla_key_rope(
         kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
     ) -> torch.Tensor | None:
-        if not HAS_TRITON:
-            return None
-
         from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
 
         return try_slice_k_rope(kv, cos, sin)
@@ -1224,9 +1218,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if not HAS_TRITON:
-            return None
-
         from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
         return try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
