@@ -38,29 +38,74 @@ def test_small_k_ties_and_tail(small_k):
         small_k(x, 32, 0.95)
 
 
-def test_small_k_matches_cann(small_k):
+def test_small_k_sparse_mask_graph_replay(small_k):
+    # Seed a finite cutoff. Hit bit 63 in the preceding pair's second tile
+    # and bit 39 in the tail, leaving stale peaks outside the tail mask.
+    logits = torch.full((2, 248320), -torch.inf)
+    logits[0, :20] = -30 - torch.arange(20, dtype=torch.float32)
+    ids = [241663, 245760, 245888, 247040, 248319]
+    logits[0, ids] = -torch.arange(5, dtype=torch.float32)
+    expected = torch.full_like(logits, -torch.inf)
+    expected[0, ids[:3]] = logits[0, ids[:3]]
+    x = logits.npu()
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.stream(stream):
+        small_k(x, 20, 0.95)
+        with torch.npu.graph(graph, stream=stream):
+            out, status = small_k(x, 20, 0.95)
+        # Both the accepted row and the all-masked retry change on replay.
+        for order in ([1, 0], [0, 1]):
+            x.copy_(logits[order])
+            graph.replay()
+            assert status[:, 0].cpu().tolist() == [3 if i == 0 else 0 for i in order]
+            torch.testing.assert_close(out.cpu(), expected[order], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("top_p", "count"), [(0.9499, 1), (0.95, 0), (0.9501, 2)])
+def test_small_k_rounding_guard(small_k, top_p, count):
+    # At the middle cut FP32 accumulation order can change the support.
+    # Request a retry rather than choosing a side on behalf of the sampler.
+    logits = torch.full((1, 248320), -100.0)
+    logits[0, :2] = torch.tensor([0.0, -2.9444384574890137])
+    out, status = small_k(logits.npu(), 2, top_p)
+    assert status[0, 0].item() == count
+    logits[:, count:] = -torch.inf
+    torch.testing.assert_close(out.cpu(), logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("rows", "top_k", "top_p"),
+    [(rows, 20, 0.95) for rows in (1, 4, 8, 16, 32, 64, 96)] + [(1, 1, 1.0), (4, 2, 0.5), (8, 20, 0.8), (16, 31, 0.99)],
+)
+def test_small_k_matches_cann(small_k, rows, top_k, top_p):
     torch.manual_seed(0)
-    x = torch.randn(96, 248320, dtype=torch.float32, device="npu")
-    k = torch.full((96,), 20, dtype=torch.int32, device="npu")
-    p = torch.full((96,), 0.95, dtype=torch.float32, device="npu")
+    x = torch.randn(rows, 248320, dtype=torch.float32, device="npu")
+    k = torch.full((rows,), top_k, dtype=torch.int32, device="npu")
+    p = torch.full((rows,), top_p, dtype=torch.float32, device="npu")
 
     def stock():
-        return torch_npu.npu_top_k_top_p(x, k=k, p=p)
+        return torch_npu.npu_top_k_top_p(stock_input, k=k, p=p)
 
     def candidate():
-        return small_k(x, 20, 0.95)
+        return small_k(x, top_k, top_p)
 
+    before = x.clone()
+    stock_input = x.clone()
     expected = stock()
     out, status = candidate()
     counts = status[:, 0].cpu()
-    assert ((counts >= 0) & (counts <= 20)).all()
+    assert ((counts >= 0) & (counts <= top_k)).all()
     valid = counts > 0
     assert valid.any()
     actual = out.cpu()
+    assert torch.equal(x, before)
+    assert torch.equal(torch.isfinite(actual).sum(dim=1), counts)
     torch.testing.assert_close(actual[valid], expected.cpu()[valid], rtol=0, atol=0)
     assert torch.isneginf(actual[~valid]).all()
-    print(f"small-k: {int(valid.sum())}/96 rows accepted")
-    if not valid.all():
+    print(f"small-k B={rows} k={top_k} p={top_p}: {int(valid.sum())}/{rows} rows accepted")
+    if not valid.all() or (top_k, top_p) != (20, 0.95):
         return
 
     # Diagnostic only: exclude retry/dispatch policy and avoid timing assertions on shared CI.
@@ -68,6 +113,8 @@ def test_small_k_matches_cann(small_k):
     timings: dict[str, list[float]] = {"stock": [], "candidate": []}
     for i in range(12):
         for name, op in ops if i % 2 == 0 else ops[::-1]:
+            if name == "stock":
+                stock_input.copy_(x)
             start = torch.npu.Event(enable_timing=True)
             end = torch.npu.Event(enable_timing=True)
             start.record()
@@ -78,4 +125,4 @@ def test_small_k_matches_cann(small_k):
                 timings[name].append(start.elapsed_time(end) * 1000)
             del result
     for name, samples in timings.items():
-        print(f"{name} median event time (us): {median(samples):.2f}")
+        print(f"B={rows} {name} median event time (us): {median(samples):.2f}")
