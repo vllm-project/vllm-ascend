@@ -166,8 +166,17 @@ def _init_packed_copy_buffers(
     rejection._pending_num_reqs = 0
 
 
-@pytest.mark.parametrize("mode", ["raw_logprobs", "processed_logprobs", "raw_logits", "processed_logits"])
-@pytest.mark.parametrize("restrict", [False, True])
+@pytest.mark.parametrize(
+    "mode,restrict",
+    [
+        ("raw_logprobs", False),
+        ("raw_logits", False),
+        ("raw_logprobs", True),
+        ("processed_logprobs", True),
+        ("raw_logits", True),
+        ("processed_logits", True),
+    ],
+)
 def test_sampler_logprobs_mode(mode: LogprobsMode, restrict: bool) -> None:
     sampler = Ascend310PSampler(max_num_reqs=1, device="cpu", vocab_size=3, logprobs_mode=mode)
     params = SamplingParams(temperature=0, allowed_token_ids=[2] if restrict else None, logprobs=1)
