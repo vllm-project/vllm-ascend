@@ -62,6 +62,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
 
+    @property
+    def is_supported(self) -> bool:
+        """Whether the model can transfer its external ReduceScatter to this op."""
+        return self._static_reason is None
+
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
         layer = self.layer
@@ -121,7 +126,13 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             metadata = metadata.get(self.attention_layer_name)
         # Missing metadata includes dummy/profile runs. Decode and mixed
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
-        if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
+        if (
+            metadata is None
+            or getattr(metadata, "num_prefills", 0) <= 0
+            or getattr(metadata, "num_decodes", None) != 0
+            # GDN tracks speculative decode rows separately from ordinary decodes.
+            or getattr(metadata, "num_spec_decodes", 0)
+        ):
             return False
         if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[0] == 0:
             return False
