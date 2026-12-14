@@ -54,5 +54,22 @@ IDs (`L1#slug`) so agent findings can cite them.
   effect; config changes need old → new + migration.
 - `L1#commit-format` [Default: MUST-FIX]: Conventional Commits (`feat|fix|perf|refactor|test|docs|chore:`)
   with a sign-off; PR titles use bracketed tags (`[BugFix]`, `[Feature]`, `[Doc]`).
-- `L1#tests-run` [Default: SHOULD-FIX]: Python changes run `bash format.sh ci`; unit tests live in
-  `tests/ut` and run on CPU.
+- `L1#tests-run` [Default: SHOULD-FIX]: Unit tests for `vllm_ascend/` belong in
+  `tests/ut/` and must be runnable on CPU. Flag dependencies on real NPU
+  hardware that are not mocked by the test or existing fixtures.
+- `L1#no-bloated-ut` [Default: SHOULD-FIX]: Do not over-write unit tests (`tests/ut/`).
+  Flag tests that add volume without catching real regressions:
+  (1) tautological assertions that can never fail or restate the source
+  (asserting a constant equals its literal, `isinstance(x, MagicMock)` on a
+  mock attribute, `is not None` as the only check, or toggling a flag the
+  module never reads);
+  (2) duplicate coverage already pinned in the same file or sibling tests
+  (add new inputs to an existing `subTest`/`parametrize` table instead);
+  (3) copy-pasted `@patch` stacks differing only in literals (merge into one
+  `subTest`/`parametrize` table);
+  (4) duplicated mock fixture boilerplate instead of reusing `tests/ut/conftest.py`
+  or a local helper;
+  (5) pure wiring tests whose only substance is `mock.assert_called_once_with(...)`
+  instead of asserting observable behavior;
+  (6) test volume disproportionate to a small change (e.g. a separate test
+  class per attribute, config field, or review round).
