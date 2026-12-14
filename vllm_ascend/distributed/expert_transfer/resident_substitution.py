@@ -101,7 +101,7 @@ class SubstitutionPlan:
         Rewrites through a flat view, so ``topk_ids`` is contiguous: it is the layer's own pinned
         route buffer, or a copy of one.
         """
-        if self.band is None:
+        if self.band is None or self.band_scores is None:
             # The band is populated exactly when some route is replaceable, so its absence is the
             # answer: nothing can be paired and no route is rewritten.
             return 0
@@ -135,8 +135,8 @@ class SubstitutionPlan:
         proposals: list[tuple[int, int]] = []
         for row, entries in sources.items():
             entries.sort()
-            held = stand_ins.get(row)
-            kept = len(entries) - (0 if held is None else min(len(entries), len(held)))
+            held = stand_ins.get(row, [])
+            kept = len(entries) - min(len(entries), len(held))
             for rank, (_score, column) in enumerate(entries):
                 spot = row * top_k + column
                 if rank < kept:
@@ -269,9 +269,11 @@ class ResidentSubstitution:
             (max_rows, num_experts), dtype=torch.float32, device="cpu", pin_memory=self._pin_memory
         )
         self.slot_ids_cpu = torch.empty(max_rows * top_k, dtype=torch.int32, device="cpu", pin_memory=self._pin_memory)
+        self.roles_cpu = torch.empty(max_rows, dtype=torch.int32, device="cpu", pin_memory=self._pin_memory)
         self.slot_ids = torch.empty(max_rows * top_k, dtype=torch.int32, device=device)
         self._scores = self.scores_cpu.numpy()
         self._slot_ids = self.slot_ids_cpu.numpy()
+        self._roles = self.roles_cpu.numpy()
         # Eager decode can exceed the graph row bound, so it stages into its own growable buffer.
         self._eager_scores_cpu: torch.Tensor | None = None
         # The rule's buffers, so a captured layer-step allocates nothing to classify or to pair.
@@ -347,6 +349,22 @@ class ResidentSubstitution:
         staged = self._eager_scores_cpu[:rows]
         staged.copy_(scores, non_blocking=True)
         return staged.numpy()
+
+    def stage_roles(self, roles: torch.Tensor, rows: int) -> None:
+        """Queue this step's token roles; readable once the stream reaches this point.
+
+        Checked on the launching thread for the same reason the scores are: a replay reads these
+        rows inside the graph callback, where a raise terminates the worker.
+        """
+        if roles.shape[0] < rows:
+            raise ValueError(
+                f"resident substitution needs one token role per routed row, got {roles.shape[0]} for {rows} rows"
+            )
+        self.roles_cpu[:rows].copy_(roles[:rows], non_blocking=True)
+
+    def staged_roles(self, rows: int) -> np.ndarray:
+        """The token roles staged for the replay now being reported."""
+        return self._roles[:rows]
 
     def plan(
         self,

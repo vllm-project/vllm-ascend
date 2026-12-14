@@ -301,3 +301,39 @@ def test_a_padded_replay_classifies_only_the_rows_a_request_produced(expert_fact
     # Padding follows the real row, so the replay reads slots a rewritten route landed in.
     published = binding.resident_substitution.slot_ids_cpu[:4].reshape(2, 2).tolist()
     assert published[1] == published[0]
+
+
+def test_a_replay_reads_the_roles_it_staged_not_the_pool_the_main_thread_moved_on(
+    expert_factory, manager_factory, native_runtime
+):
+    """The callback reports a step the main thread may already have re-prepared the pool past."""
+    from vllm_ascend.ops.triton.deepseek_expert_pool import RESTRICTED, UNRESTRICTED
+
+    layer, _ = expert_factory(router=ROUTER, substitution_threshold=0.5)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    manager.prepare_cache_observation(1, has_prefill=False)
+    # This step's only row is pool-restricted, so its routes are not its own best by score and
+    # nothing may stand in for them.
+    manager.dspark_expert_pool = SimpleNamespace(
+        roles=torch.tensor([RESTRICTED], dtype=torch.int32),
+        role_values=np.array([RESTRICTED], dtype=np.int32),
+        active=True,
+    )
+    binding._uses_dspark_expert_pool = True
+    pending: list = []
+    native_runtime.npu._launch_host_func.side_effect = lambda stream, callback, arg: pending.append((callback, arg))
+
+    binding.prepare_graph(torch.tensor(ROUTES, dtype=torch.int32), WEIGHTS, router_logits=LOGITS)
+
+    # The main thread reaches a batch whose rows are unrestricted before the report thread runs
+    # the callback this step queued. Read live, that would substitute the restricted row.
+    manager.dspark_expert_pool.role_values = np.array([UNRESTRICTED], dtype=np.int32)
+    manager.dspark_expert_pool.active = False
+    callback, arg = pending.pop()
+    callback(arg)
+
+    # Route 5 is absent and stays absent: a restricted row transfers whatever it routed to.
+    assert 5 in binding.slot_to_expert
+    assert sorted(binding.slot_to_expert) == [4, 5]
