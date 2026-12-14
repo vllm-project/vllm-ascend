@@ -121,6 +121,18 @@ class RecomputeScheduler(Scheduler):
     def _apply_load_balance_modifications(self) -> None:
         """Hook for DyntraLB to apply cross-rank scheduling decisions."""
 
+    def _can_trim_local_hit(self, computed_blocks: KVCacheBlocks, boundary: int) -> bool:
+        manager = self.kv_cache_manager
+        return all(
+            not group.kv_cache_spec.prefix_cacheable or len(blocks) * mgr.block_size >= boundary
+            for blocks, mgr, group in zip(
+                computed_blocks.blocks,
+                manager.coordinator.single_type_managers,
+                manager.kv_cache_config.kv_cache_groups,
+                strict=True,
+            )
+        )
+
     def _can_admit_waiting_request(self, request: Request) -> bool:
         """Hook for DyntraLB to filter waiting-request admission."""
         return True
@@ -591,6 +603,18 @@ class RecomputeScheduler(Scheduler):
                         # sub-block tail without racing its copy-on-write.
                         partial_tail = num_new_local_computed_tokens % self.block_size
                         block_aligned_local = num_new_local_computed_tokens - partial_tail
+                        # A hybrid hit can have a short group. Fall back before
+                        # lookup so the connector sees the actual local boundary.
+                        if (
+                            partial_tail
+                            and block_aligned_local
+                            and not self._can_trim_local_hit(new_computed_blocks, block_aligned_local)
+                        ):
+                            new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+                            num_new_local_computed_tokens = 0
+                            request.shared_prefix_boundary = 0
+                            hit_diverged = False
+                            block_aligned_local = partial_tail = 0
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, block_aligned_local
                         )

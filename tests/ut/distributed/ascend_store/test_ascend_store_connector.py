@@ -136,6 +136,7 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         worker = types.SimpleNamespace(
             dcp_size=1,
             use_kvpp=False,
+            _paired_cp=False,
             sharded_mamba_group_ids={2},
             group_uses_align_state=[False, True],
             put_step=2,

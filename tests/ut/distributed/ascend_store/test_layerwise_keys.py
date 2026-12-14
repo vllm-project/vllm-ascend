@@ -13,9 +13,11 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
 
+from vllm_ascend.core.kv_cache_config_builder import _attach_transfer_and_speculation_metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import projected_pp_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
@@ -469,6 +471,60 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                     config.parallel_config.prefill_context_parallel_size = pcp_size
                     config.model_config.get_layers_start_end_indices = formula
                     self.assertEqual(mooncake_layerwise.layerwise_topology_namespace(config), reference)
+
+    def test_paired_pp_keys_follow_worker_projections_and_use_the_planned_identity(self):
+        from vllm_ascend.patch.platform import patch_engine_core
+
+        config = self.make_config(pp_size=4)
+        parallel = config.parallel_config
+        parallel.tensor_parallel_size = 1
+        parallel.prefill_context_parallel_size = parallel.decode_context_parallel_size = 16
+        parallel.cp_kv_cache_interleave_size = 16
+        config.kv_transfer_config = SimpleNamespace(
+            kv_role="kv_producer",
+            kv_connector="AscendStoreConnector",
+            kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
+        )
+        workers = []
+        for pp in range(4):
+            groups = self.make_cache_config(2).kv_cache_groups
+            if pp != 3:
+                groups[1].layer_names.clear()
+            cache = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
+            _attach_transfer_and_speculation_metadata(config, cache)
+            workers.extend([cache] * 16)
+
+        scheduler = patch_engine_core._engine_core_mod.generate_scheduler_kv_cache_config(workers)
+
+        def bind(cache):
+            return MemcacheBackend.bind_layerwise_keys(
+                vllm_config=config,
+                kv_cache_config=cache,
+                model_name="model",
+                use_hybrid=True,
+                grouped_block_size=[256, 512],
+            )
+
+        reader = bind(scheduler)
+        config.cache_config.compile_factors = lambda: {"identity": "worker-runtime"}
+        for group, count in enumerate((64, 16)):
+            expected = reader.make_hit_check_keys(group, "hash", 1)
+            writers = {
+                bind(cache).make_full_key(group, "hash", 0, rank // 16, rank % 16, rank % 16)
+                for rank, cache in enumerate(workers)
+                if cache.kv_cache_groups[group].layer_names
+            }
+            self.assertEqual(len(expected), count)
+            self.assertEqual(set(expected), writers)
+        workers[-1] = deepcopy(workers[-1])
+        workers[-1].layerwise_cp_identity = ((256, 512), "other")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            patch_engine_core._engine_core_mod.generate_scheduler_kv_cache_config(workers)
+
+    def test_paired_pp_invalid_ownership_fails_closed(self):
+        for rows in (((True,),), ((True,), (False,)), ((False,), (False,))):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                projected_pp_owners(rows, 1, 2, 1)
 
     def test_wire_compatibility_and_all_stage_writer_keys(self):
         for backend_class in (MooncakeBackend, MemcacheBackend):
