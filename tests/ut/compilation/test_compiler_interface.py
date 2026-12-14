@@ -287,50 +287,16 @@ def test_cache_capture_without_artifact_api_skips_save():
     assert not captured
 
 
-def _prepare_load_fallback(tmp_path, monkeypatch, py_code, load_artifacts):
-    inputs = [torch.zeros(1, dtype=torch.float16)]
-    key = "subgraph_0"
-    (tmp_path / f"{key}_aot_v1_{_artifact_signature(inputs)}").write_text(py_code, encoding="utf-8")
-    backend = ModuleType("npugraph_ex.npu_fx_compiler")
-    backend.__dict__["_CompiledFxArtifacts"] = SimpleNamespace
-    backend.__dict__["_CompiledFxGraph"] = SimpleNamespace(load_artifacts=load_artifacts)
-    monkeypatch.setitem(sys.modules, backend.__name__, backend)
-    sentinel = object()
-    calls = []
-
-    def fake_compile(*args, **kwargs):
-        calls.append(args)
-        return sentinel, (key, None)
-
-    monkeypatch.setattr("vllm_ascend.compilation.compiler_interface.npugraph_ex_compile", fake_compile)
-    monkeypatch.setattr(
-        "vllm_ascend.compilation.compiler_interface.get_ascend_config",
-        lambda: SimpleNamespace(ascend_compilation_config=object()),
-    )
-    compiler = object.__new__(AscendCompiler)
-    compiler.cache_dir = str(tmp_path)
-    compiler.vllm_config = object()
-    graph = torch.fx.symbolic_trace(lambda x: (x,))
-    return compiler, key, inputs, graph, sentinel, calls
+def test_export_failure_skips_persistence(tmp_path):
+    graph = SimpleNamespace(get_code=MagicMock(side_effect=RuntimeError("export failed")))
+    assert not _save_npugraph_ex_artifact(str(tmp_path / "artifact"), graph)
+    assert not list(tmp_path.iterdir())
 
 
-def test_triton_artifact_is_recompiled_on_load(tmp_path, monkeypatch):
-    backend = SimpleNamespace(load_artifacts=lambda artifacts: lambda: artifacts.py_code)
-    compiler, key, inputs, graph, sentinel, calls = _prepare_load_fallback(
-        tmp_path, monkeypatch, "arg0_1, = args\n# triton_kernel_wrapper", backend.load_artifacts
-    )
-
-    assert AscendCompiler.load(compiler, (key, None), graph, inputs, 0, None) is sentinel
-    assert calls
-
-
-def test_replay_failure_is_recompiled_on_load(tmp_path, monkeypatch):
-    def fail(_artifacts):
-        raise RuntimeError("corrupted artifact")
-
-    compiler, key, inputs, graph, sentinel, calls = _prepare_load_fallback(
-        tmp_path, monkeypatch, "arg0_1, = args\n# stale", fail
-    )
-
-    assert AscendCompiler.load(compiler, (key, None), graph, inputs, 0, None) is sentinel
-    assert calls
+def test_publish_failure_preserves_previous_artifact(tmp_path):
+    path = tmp_path / "artifact"
+    path.write_text("previous", encoding="utf-8")
+    with patch("os.replace", side_effect=PermissionError("read only")):
+        assert not _save_npugraph_ex_artifact(str(path), SimpleNamespace(get_code=lambda: "new"))
+    assert path.read_text(encoding="utf-8") == "previous"
+    assert list(tmp_path.iterdir()) == [path]

@@ -132,7 +132,13 @@ def _capture_npugraph_ex_artifact(nfx: ModuleType | None, cache_enabled: bool) -
 
 def _save_npugraph_ex_artifact(cache_path: str, compiled_graph: Any) -> bool:
     get_code = getattr(compiled_graph, "get_code", None)
-    py_code = get_code() if callable(get_code) else None
+    if not callable(get_code):
+        return False
+    try:
+        py_code = get_code()
+    except Exception as error:
+        logger.warning("Could not export npugraph_ex artifact %s: %s", cache_path, error)
+        return False
     if not isinstance(py_code, str) or not py_code:
         return False
     # Raw generated code cannot replay process-local Triton kernel indices.
@@ -141,14 +147,17 @@ def _save_npugraph_ex_artifact(cache_path: str, compiled_graph: Any) -> bool:
         return False
 
     cache_dir = os.path.dirname(cache_path)
-    os.makedirs(cache_dir, exist_ok=True)
     temp_path = None
     try:
+        os.makedirs(cache_dir, exist_ok=True)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir, delete=False) as cache_file:
             temp_path = cache_file.name
             cache_file.write(py_code)
         os.replace(temp_path, cache_path)
         temp_path = None
+    except (OSError, UnicodeError) as error:
+        logger.warning("Could not publish npugraph_ex artifact %s: %s", cache_path, error)
+        return False
     finally:
         if temp_path is not None:
             with suppress(OSError):
@@ -421,19 +430,33 @@ class AscendCompiler(CompilerInterface):
     def load(self, handle, graph, example_inputs, graph_index, compile_range):
         key, path = handle
 
-        def recompile(reason: str):
-            logger.info("npugraph_ex cache miss for key %s (%s), recompiling", key, reason)
+        # Resolve only artifacts published by the top-level AOT writer. A
+        # persisted (key, None) can recover after a later successful write.
+        directory = os.path.dirname(path) if path else getattr(self, "cache_dir", None)
+        path = (
+            os.path.join(directory, f"{key}_aot_v1_{_artifact_signature(example_inputs)}")
+            if directory and key
+            else None
+        )
+        # Cache file may be absent when the graph was skipped at save time (e.g. it
+        # contained Triton kernels whose kernel_side_table indices are process-local
+        # and cannot be serialized).  Fall back to a fresh compilation so the Triton
+        # kernels are properly registered in the current process.
+        if not path or not os.path.exists(path):
+            logger.info(
+                "npugraph_ex cache miss for key %s (file absent or not saved), recompiling",
+                key,
+            )
             # Mirror the same pre-processing done in compile(): deepcopy the graph
             # to prevent make_graph_return_tuple from mutating the caller's copy,
             # and re-wrap FakeTensor inputs under the current fake mode to avoid
             # "fake mode mismatch" in aot_module_simplified.
-            local_graph = copy.deepcopy(graph)
-            local_inputs = example_inputs
+            graph = copy.deepcopy(graph)
             from torch._guards import detect_fake_mode
 
             current_fake_mode = detect_fake_mode()
             if current_fake_mode is not None:
-                local_inputs = [
+                example_inputs = [
                     current_fake_mode.from_tensor(inp)
                     if (
                         isinstance(inp, torch.Tensor)
@@ -446,8 +469,8 @@ class AscendCompiler(CompilerInterface):
             ascend_compilation_config = get_ascend_config().ascend_compilation_config
             assert hasattr(self, "vllm_config")
             compiled_fn, _ = npugraph_ex_compile(
-                local_graph,
-                local_inputs,
+                graph,
+                example_inputs,
                 {},
                 self.vllm_config,
                 ascend_compilation_config,
@@ -457,53 +480,14 @@ class AscendCompiler(CompilerInterface):
             )
             return compiled_fn
 
-        # A handle is (key, None) when this graph was not persisted (e.g. a
-        # concurrent compile lost the writer lock or the backend had no AOT entry
-        # point). Recover the published artifact from the cache directory instead
-        # of recompiling on every startup. This is read-only: a missing file
-        # still falls back to a fresh compilation.
-        if not path and key:
-            cache_dir = getattr(self, "cache_dir", None)
-            if cache_dir:
-                path = os.path.join(cache_dir, key)
+        from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
 
-        # Previous cache paths may contain auxiliary graph code. Resolve only
-        # artifacts published by the top-level AOT writer.
-        py_code = None
-        if path:
-            path = os.path.join(os.path.dirname(path), f"{key}_aot_v1_{_artifact_signature(example_inputs)}")
-            try:
-                with open(path, encoding="utf-8") as cache_file:
-                    py_code = cache_file.read()
-            except FileNotFoundError:
-                pass
-
-        # Cache file may be absent when the graph was skipped at save time (e.g. it
-        # contained Triton kernels whose kernel_side_table indices are process-local
-        # and cannot be serialized).  Fall back to a fresh compilation so the Triton
-        # kernels are properly registered in the current process.
-        if not py_code:
-            return recompile("file absent or not saved")
-
-        # An artifact written by a different process cannot replay process-local
-        # Triton kernel indices, even if it slipped through the writer-side guard.
-        if "triton_kernel_wrapper" in py_code:
-            return recompile("artifact contains Triton kernels")
-
-        try:
-            from npugraph_ex.npu_fx_compiler import _CompiledFxArtifacts, _CompiledFxGraph
-        except ImportError:
-            return recompile("npugraph_ex artifact API unavailable")
-
+        with open(path) as f:
+            py_code = f.read()
         artifacts = _CompiledFxArtifacts()
         artifacts.py_code = py_code
         logger.info("Loaded npugraph_ex compilation cache from %s", path)
-        try:
-            compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
-        except Exception as error:
-            # Never let a stale cache entry crash engine initialization.
-            logger.warning("npugraph_ex cache replay failed for key %s: %s; recompiling", key, error)
-            return recompile(f"replay failed: {error}")
+        compiled_fn = cast(Callable[..., Any], _CompiledFxGraph.load_artifacts(artifacts))
 
         # The saved code was compiled from the graph after make_graph_return_tuple mutated it
         # to return a flat tuple. If the original graph didn't return a tuple, we need to
