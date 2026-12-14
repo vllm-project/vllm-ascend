@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.utils.math_utils import cdiv
 
@@ -29,8 +30,12 @@ from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
-from vllm_ascend.quantization.nz import fp4_packed_nz
+from vllm_ascend.ops.fused_moe.routed_experts import (
+    AscendRoutedExperts,  # noqa: F401
+    EplbExpertTensorList,
+)
+from vllm_ascend.quantization.nz import cast_mxfp4_swiglu_oai_weight, fp4_packed_nz
+from vllm_ascend.quantization.utils import can_use_gmm_swiglu_oai_mx_quant
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD, dispose_tensor
 
 from ..base import (
@@ -227,6 +232,13 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         require_mx_weight_format(WeightFormat.MXFP4)
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
+        # Stored on scheme because supports_fused_activation(activation) does not receive layer.
+        self._swiglu_oai_weight_ready = False
+
+    def supports_fused_activation(self, activation: MoEActivation) -> bool:
+        return super().supports_fused_activation(activation) or (
+            activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and self._swiglu_oai_weight_ready
+        )
 
     @staticmethod
     def get_weight(
@@ -317,7 +329,15 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             )
 
     @staticmethod
-    def get_eplb_weight_views(layer: torch.nn.Module) -> list[torch.Tensor]:
+    def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if hasattr(layer, "cann_mega_moe_w13_weight_list"):
+            # EPLB must migrate the same tensors MegaMoe reads after the batched weights are released.
+            return [
+                layer.cann_mega_moe_w13_weight_list,
+                EplbExpertTensorList(layer.cann_mega_moe_w2_weight_list, fp4_packed_nz()),
+                layer.cann_mega_moe_w13_weight_scale_list,
+                layer.cann_mega_moe_w2_weight_scale_list,
+            ]
         return [
             layer.w13_weight.transpose(1, 2),
             layer.w2_weight.transpose(1, 2),
@@ -326,6 +346,7 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         ]
 
     def process_weights_after_loading(self, layer):
+        self._swiglu_oai_weight_ready = False
         _rename_packed_weight_parameter(layer, "w13_weight")
         _rename_packed_weight_parameter(layer, "w2_weight")
 
@@ -347,7 +368,8 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # hidden, inter//2) for packed FP4 — and the reshaped (not transposed)
         # E8M0 scales. Capture per-expert lists before the non-mega path
         # transposes everything below.
-        if use_cann_megamoe(get_current_vllm_config()):
+        vllm_config = get_current_vllm_config()
+        if use_cann_megamoe(vllm_config):
             # MegaMoe (FUSED_MC2) on A5 uses the packed FP4 weight format directly
             layer.cann_mega_moe_w13_weight_list = [
                 torch_npu.npu_format_cast(weight.clone(), ACL_FORMAT_FRACTAL_NZ) for weight in layer.w13_weight.data
@@ -377,12 +399,27 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         else:
             # The A5 MXFP4 fused grouped-matmul-swiglu op relies on the
             # transpose stride to interpret packed FP4 weights as logical K.
-            layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+            _, n, packed_k = layer.w13_weight.shape
+            swiglu_limit = getattr(getattr(layer, "moe_config", None), "swiglu_limit", 0.0) or 0.0
+            if (
+                getattr(layer, "activation", None) == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+                and swiglu_limit > 0
+                and can_use_gmm_swiglu_oai_mx_quant(vllm_config, n=n, k=2 * packed_k)
+            ):
+                # PR 16147 consumes one batched transposed-B NZ buffer.
+                layer.w13_weight.data = cast_mxfp4_swiglu_oai_weight(layer.w13_weight.data)
+                self._swiglu_oai_weight_ready = True
+            else:
+                layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
+                layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
             layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-            layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2)
             layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2)
 
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
+        layer = mlp_compute_input.layer
+        assert layer is not None
+        if mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and not self._swiglu_oai_weight_ready:
+            raise RuntimeError("MXFP4 SwiGLU OAI fused weights are not prepared.")
         input_hidden_states = mlp_compute_input.hidden_states
         requantized_input = mlp_compute_input.dynamic_scale is None
         hidden_states, pertoken_scale = self._quant_hidden_states(input_hidden_states, mlp_compute_input.dynamic_scale)
@@ -391,8 +428,22 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
         # before launching GMM1 to avoid inflating the profile-run peak.
         if requantized_input:
             dispose_tensor(input_hidden_states)
-        layer = mlp_compute_input.layer
-        assert layer is not None
+        if mlp_compute_input.activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
+            out, out_scale = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant(
+                hidden_states,
+                [layer.w13_weight],
+                [layer.w13_weight_scale],
+                pertoken_scale,
+                mlp_compute_input.group_list,
+                mlp_compute_input.group_list_type,
+                mlp_compute_input.swiglu_limit,
+                mlp_compute_input.swiglu_alpha,
+                mlp_compute_input.swiglu_beta,
+            )
+            if not requantized_input:
+                dispose_tensor(input_hidden_states)
+            return out, maybe_normalize_mxfp_scale_layout(out_scale)
+
         out, out_scale = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
             weight=[layer.w13_weight],

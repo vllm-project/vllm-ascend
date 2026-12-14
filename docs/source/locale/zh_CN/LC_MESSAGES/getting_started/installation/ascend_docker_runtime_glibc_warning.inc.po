@@ -1,0 +1,39 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2026, vllm-ascend team
+# This file is distributed under the same license as the vllm-ascend package.
+# FIRST AUTHOR <EMAIL@ADDRESS>, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: vllm-ascend\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-11 03:09+0000\n"
+"PO-Revision-Date: 2026-12-11 03:09+0000\n"
+"Last-Translator: \n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"Generated-By: detect_po_changes.py\n"
+
+msgid "!!! warning \"GLIBC version error when starting the container\""
+msgstr "!!! warning \"启动容器时出现 GLIBC 版本错误\""
+
+msgid ""
+"Ascend Docker Runtime mounts host driver libraries into the container, and "
+"on products with UnifiedBus (UB) it also mounts the UB driver files, which "
+"depend on the host GLIBC version. If the host GLIBC is newer than the one in"
+" the image, the container reports a GLIBC version error. See [Container "
+"Start Fails with a GLIBC Version Error](#docker-runtime-glibc-faq) in the "
+"FAQ of this guide for the cause and the two workarounds: lower the bare-"
+"metal GLIBC version to no higher than the container's, or set "
+"`ASCEND_UB_DRV_MOUNT=False` when creating the container and install the UB "
+"dependencies inside it."
+msgstr ""
+"Ascend Docker Runtime 会将主机驱动库挂载到容器内；对于支持 UnifiedBus (UB) 的产品，还会挂载 UB "
+"驱动文件，而这些文件依赖主机的 GLIBC 版本。如果主机的 GLIBC 版本比镜像中的更新，容器就会报 GLIBC "
+"版本错误。相关原因及两种解决方法请参见本指南 FAQ 中的[容器启动失败并报 GLIBC 版本错误](#docker-runtime-glibc-"
+"faq)：将裸机 GLIBC 版本降至不高于容器内的版本，或在创建容器时设置 `ASCEND_UB_DRV_MOUNT=False`，并在容器内安装 "
+"UB 依赖。"

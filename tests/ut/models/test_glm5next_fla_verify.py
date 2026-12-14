@@ -90,13 +90,12 @@ def test_verify_wires_live_records_and_output(monkeypatch, dim_first, buffered, 
     layer._fla_verify_op = verify
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer.prefix: meta}))
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda _: events.append("wait"))
-    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("start"))
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: events.append("save"))
     collective = Mock(side_effect=lambda x: x * 2)
     monkeypatch.setattr(model_kda, "get_tp_group", lambda: SimpleNamespace(all_reduce=collective))
     result = layer._forward(hidden, output)
     assert (result is None) == buffered
-    assert events == ["wait", "start", "verify", "save"]
+    assert events == ["wait", "verify", "save"]
     assert collective.call_count == int(tp > 1 and reduce)
     torch.testing.assert_close(output if buffered else result, hidden * (4 if tp > 1 and reduce else 2))
 
@@ -261,11 +260,10 @@ def test_pd_verify_uses_post_tp_projections_and_returns_local_rows(monkeypatch, 
     layer.o_proj.forward = Mock(return_value=(projected, None))
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: SimpleNamespace(attn_metadata={layer.prefix: meta}))
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda _: events.append("wait"))
-    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("start"))
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *_: events.append("save"))
     result = layer._forward(hidden, output)
     layer.projection_tp.project.assert_called_once_with(layer, hidden)
-    assert events == ["wait", "start", "verify", "save"]
+    assert events == ["wait", "verify", "save"]
     flattened = layer.o_proj.forward.call_args.args[0]
     assert flattened.shape == (capacity, 8192) and flattened.data_ptr() == gated.data_ptr()
     assert (result is None) == buffered

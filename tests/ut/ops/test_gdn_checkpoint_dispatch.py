@@ -9,6 +9,7 @@ import torch
 
 from vllm_ascend.ops import gdn_checkpoint
 from vllm_ascend.ops.triton.fla import chunk
+from vllm_ascend.utils import vllm_version_is
 
 
 def chunk_metadata():
@@ -111,7 +112,9 @@ def test_boundary_policy(transfer, drop, lookahead, expected):
         speculative_config=None if drop is None else SimpleNamespace(use_eagle_block_drop=lambda: drop),
         num_hash_lookahead_tokens=lookahead,
     )
-    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is expected
+    assert gdn_checkpoint._supports_checkpoint_boundary_policy(config) is (
+        expected if vllm_version_is("0.34.0") else not transfer
+    )
 
 
 def test_workspace_sharing_and_fallback():
@@ -157,7 +160,9 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
     monkeypatch.setattr(chunk, "solve_tril", lambda **kwargs: kwargs["A"])
     monkeypatch.setattr(chunk, "recompute_w_u_fwd", lambda **kwargs: (q, v))
     monkeypatch.setattr(chunk, "chunk_gated_delta_rule_fwd_h", lambda **kwargs: (h, v_new, initial))
-    monkeypatch.setattr(chunk, "SUPPRESS_LEVEL", suppress_level)
+    # SUPPRESS_LEVEL moved into the function body, so the mock targets the
+    # defining module -- same pattern as the #19210 mock follow-up.
+    monkeypatch.setattr("vllm.third_party.flash_linear_attention.ops.utils.SUPPRESS_LEVEL", suppress_level)
     monkeypatch.setattr(
         torch.ops._C_ascend, "chunk_fwd_o_vllm", lambda *args, **kwargs: v.transpose(1, 2).contiguous(), raising=False
     )

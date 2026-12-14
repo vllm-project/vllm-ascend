@@ -54,6 +54,8 @@ jobs:
       presmoke_image: ${{ steps.resolve.outputs.presmoke_image }}
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       source_ref: ${{ steps.resolve.outputs.source_ref }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      publish_authorized: ${{ steps.publish_check.outputs.publish_authorized }}
       download_path: ${{ steps.resolve.outputs.download_path }}
       blocked: ${{ steps.block_window.outputs.blocked }}
       vllm_ref: ${{ steps.resolve.outputs.vllm_ref }}
@@ -97,6 +99,16 @@ jobs:
               echo "is_authorized=false" >> "$GITHUB_OUTPUT"
               ;;
           esac
+
+          # --publish writes the presmoke build into the standard nightly
+          # repositories, so it requires a stronger role than triage+.
+          PUBLISH_ROLE_OK="false"
+          case "$ROLE_NAME" in
+            maintain|admin)
+              PUBLISH_ROLE_OK="true"
+              ;;
+          esac
+          echo "publish_role_ok=$PUBLISH_ROLE_OK" >> "$GITHUB_OUTPUT"
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.is_authorized == 'false'
@@ -234,6 +246,7 @@ jobs:
           PROFILE_OPTIONS_JSON='{}'
           IS_A3_560T="false"
           IS_PRESMOKE_IMAGE="false"
+          PUBLISH="false"
           NEXT_IS_BRANCH=0
           NEXT_IS_DOWNLOAD=0
           DOWNLOAD_PATH=""
@@ -360,6 +373,8 @@ jobs:
               BISECT_NO_VERIFY_BAD="true"
             elif [ "$WORD" = "--force-initial-build" ]; then
               BISECT_FORCE_INITIAL_BUILD="true"
+            elif [ "$WORD" = "--publish" ]; then
+              PUBLISH="true"
             elif [[ "$WORD" == --* ]]; then
               echo "ERROR: unknown option: $WORD"
               exit 1
@@ -389,6 +404,10 @@ jobs:
           fi
           if [ "$IS_PRESMOKE_IMAGE" = "true" ] && [ "$COMMAND" != "nightly" ]; then
             echo "ERROR: --presmoke is supported only by the /nightly command (use /presmoke to build the image)"
+            exit 1
+          fi
+          if [ "$PUBLISH" = "true" ] && [ "$COMMAND" != "presmoke" ]; then
+            echo "ERROR: --publish is supported only by /presmoke"
             exit 1
           fi
 
@@ -447,6 +466,7 @@ jobs:
             echo "aop_enabled=$AOP_ENABLED"
             echo "profile_options_json=$PROFILE_OPTIONS_JSON"
             echo "presmoke_image=$IS_PRESMOKE_IMAGE"
+            echo "publish=$PUBLISH"
             echo "vllm_ref=$VLLM_REF"
             echo "bisect_good_commit=$BISECT_GOOD_COMMIT"
             echo "bisect_bad_commit=$BISECT_BAD_COMMIT"
@@ -537,6 +557,32 @@ jobs:
           export IS_A3_560T
 
           python3 .github/workflows/scripts/resolve_nightly_tests.py --mode=dispatch
+
+      - name: Check publish authorization
+        id: publish_check
+        if: steps.resolve.outputs.publish == 'true'
+        run: |
+          if [ "${{ steps.auth.outputs.publish_role_ok }}" = "true" ]; then
+            echo "publish_authorized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::--publish requires maintain/admin permission."
+            echo "publish_authorized=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post publish unauthorized comment
+        if: steps.resolve.outputs.publish == 'true' && steps.publish_check.outputs.publish_authorized != 'true'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          body: |
+            [Bot]: `--publish` requires maintain/admin permission; the image was not published.
+          reactions: confused
+
+      - name: Fail if publish unauthorized
+        if: steps.resolve.outputs.publish == 'true' && steps.publish_check.outputs.publish_authorized != 'true'
+        run: exit 1
 
       - name: Resolve dispatch targets
         id: dispatch_targets
@@ -663,6 +709,9 @@ jobs:
               ARGS=(-f vllm_ascend_branch='${{ needs.authorize.outputs.branch }}' -f chips="$CHIPS" -f isolated_build='true')
               if [ -n "$SOURCE_REF" ]; then
                 ARGS+=(-f "source_ref=$SOURCE_REF")
+              fi
+              if [ '${{ needs.authorize.outputs.publish }}' = 'true' ]; then
+                ARGS+=(-f publish=true)
               fi
               ;;
             a2|a3|a3-560t|a5)

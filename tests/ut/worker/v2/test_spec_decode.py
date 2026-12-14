@@ -13,6 +13,7 @@ import torch
 from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode, SpeculativeConfig
 from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
 
 from vllm_ascend.worker.v2 import spec_decode as v2_spec_decode
 from vllm_ascend.worker.v2.spec_decode import init_speculator
@@ -24,7 +25,7 @@ def test_rejection_sample_rejects_block_with_synthetic_rates():
     with pytest.raises(AssertionError, match="incompatible with synthetic"):
         rejection_sample(
             target_logits=torch.zeros(2, 1),
-            draft_logits=None,
+            draft_logits_cache=None,
             draft_sampled=torch.zeros(2, dtype=torch.int64),
             cu_num_logits=torch.tensor([0, 2], dtype=torch.int32),
             pos=torch.arange(2, dtype=torch.int32),
@@ -85,6 +86,11 @@ def test_eager_ngram_forwards_current_request_state(monkeypatch):
 def test_init_speculator_ngram_requires_request_state():
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(_make_config("ngram_gpu", NgramSpeculatorConfig.speculator_class), torch.device("cpu"))
+
+
+def test_init_speculator_suffix_requires_request_state():
+    with pytest.raises(ValueError, match="requires request states"):
+        init_speculator(_make_config("suffix", SuffixSpeculatorConfig.speculator_class), torch.device("cpu"))
 
 
 @pytest.mark.parametrize("enforce_eager", [True, False, None])
@@ -218,6 +224,13 @@ def test_mtp_routing_uses_actual_native_config(
     "method,upstream_class,target_module,target_class,with_req_states",
     [
         (
+            "suffix",
+            SuffixSpeculatorConfig.speculator_class,
+            "vllm_ascend.worker.v2.spec_decode.suffix.speculator",
+            "AscendSuffixSpeculator",
+            True,
+        ),
+        (
             "ngram_gpu",
             "vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator",
             "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
@@ -341,18 +354,6 @@ def test_init_speculator_main_actual_native_config_eagle(monkeypatch, method):
 
     assert init_speculator(config, device) is constructor.return_value
     constructor.assert_called_once_with(config, device)
-
-
-def test_init_speculator_main_rejects_unadapted_upstream_speculator():
-    """Unadapted concrete speculator classes fail with an explicit class-level NotImplementedError."""
-    speculator_class = "vllm.v1.worker.gpu.spec_decode.suffix.speculator.SuffixSpeculator"
-    config = _make_config("suffix", speculator_class=speculator_class)
-
-    with pytest.raises(NotImplementedError) as exc_info:
-        init_speculator(config, torch.device("cpu"))
-
-    assert speculator_class in str(exc_info.value)
-    assert "suffix is not supported yet" not in str(exc_info.value)
 
 
 def test_init_speculator_main_rejects_none_speculator_class():

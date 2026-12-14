@@ -4,7 +4,7 @@
 """Dense Ascend attention using flash-attention-npu's device-side FA3 tiling."""
 
 from dataclasses import dataclass, field
-from enum import Enum
+from typing import Any, ClassVar
 
 import torch
 import vllm.envs as envs_vllm
@@ -14,6 +14,7 @@ from flash_attn_npu_3 import (  # type: ignore[import-not-found,import-untyped]
 )
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
+from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -23,9 +24,17 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     AttentionType,
 )
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, notify_kv_cache_written
+from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
+    notify_kv_cache_written,
+    split_decodes_and_prefills,
+    uses_pcp_sharded_layout,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -51,12 +60,38 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
+    # FA3 consumes contiguous K and V component planes within each layer's byte slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True
     supported_dtypes = [torch.float16, torch.bfloat16]
     # FA3 reads FP16/BF16 KV caches on both target and draft models. C8 is unsupported.
     supported_kv_cache_dtypes = ["auto", "float16", "bfloat16"]
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @classmethod
+    def get_runtime_shapes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe FA3 K/V components as [kernel_blocks, heads, tokens, bytes]."""
+        if _uses_hnd_kv_cache():
+            raise ValueError("Unified runtime views do not support HND layout for FA3.")
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        elem_size = get_dtype_size(spec.dtype)
+        head_size_v = getattr(spec, "head_size_v", spec.head_size)
+        return (
+            (blocks, spec.num_kv_heads, tokens, spec.head_size * elem_size),
+            (blocks, spec.num_kv_heads, tokens, head_size_v * elem_size),
+        )
 
     @staticmethod
     def get_name() -> str:
@@ -90,12 +125,15 @@ class AscendFlashAttentionBackend(AttentionBackend):
 @dataclass
 class AscendFlashAttentionMetadata(AttentionMetadata):
     num_actual_tokens: int
+    num_input_tokens: int
+    num_decode_tokens: int
     query_start_loc: torch.Tensor
     seq_lens: torch.Tensor
     block_tables: torch.Tensor
     slot_mapping: torch.Tensor
     max_query_len: int
     causal: bool
+    uses_pcp_sharded_layout: bool = False
 
     # spec -> tiling tensor consumed by each layer's forward. In graph mode this
     # aliases the builder's cache dictionary for the current graph_key; eager
@@ -150,7 +188,7 @@ def _initialize_fa3_scheduler(device: torch.device, scheduler_specs: set[tuple],
 class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAttentionMetadata]):
     # Per-request query offsets let one paged call handle mixed prefill/decode
     # and multi-token verification in the existing request order.
-    reorder_batch_threshold = None
+    reorder_batch_threshold: int | None = None
 
     def __init__(
         self,
@@ -160,8 +198,11 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        if self.use_pcp:
+            self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
-        self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
+        self.max_num_reqs = get_cp_max_num_reqs(vllm_config)
         self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
         self.capture_query_len = None
         if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
@@ -288,30 +329,43 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
+        is_pcp_sharded = uses_pcp_sharded_layout(common, self.use_pcp)
+        num_decode_tokens = 0
+        if is_pcp_sharded:
+            assert self.reorder_batch_threshold is not None
+            _, _, num_decode_tokens, _ = split_decodes_and_prefills(
+                common, decode_threshold=self.reorder_batch_threshold, treat_short_extends_as_decodes=False
+            )
         return AscendFlashAttentionMetadata(
             num_actual_tokens=common.num_actual_tokens,
+            num_input_tokens=num_input_tokens,
+            num_decode_tokens=num_decode_tokens,
             query_start_loc=query_start_loc,
             seq_lens=seq_lens,
             block_tables=block_tables,
-            slot_mapping=common.slot_mapping[: common.num_actual_tokens],
+            slot_mapping=common.slot_mapping if is_pcp_sharded else common.slot_mapping[: common.num_actual_tokens],
+            uses_pcp_sharded_layout=is_pcp_sharded,
             max_query_len=max_query_len,
             causal=common.causal,
             scheduler_metadata=scheduler_metadata,
         )
 
-    def build_for_graph_capture(
+    def build_for_cudagraph_capture(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
-        attn_state: Enum | None = None,
     ) -> AscendFlashAttentionMetadata:
-        # Ascend speculative proposers use this entry point. The main model
-        # runner uses the inherited build_for_cudagraph_capture, which also
-        # calls build directly. FA3 uses paged attention for all scheduling
-        # states, so neither capture path needs to consume attn_state.
+        # Uniform draft graphs use their own query width (DSpark can use K,
+        # rather than the target's K+1). Register the actual captured token
+        # bucket so replay updates the same tiling storage the graph reads.
+        # Otherwise an unconfigured bucket allocates a fresh tiling tensor
+        # on each build while the graph retains its capture-time metadata.
+        self.capture_sizes.add(common_attn_metadata.num_input_tokens)
         return self.build(0, common_attn_metadata)
 
 
 class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
+    supports_pcp: ClassVar[bool] = True
+
     def __init__(
         self,
         num_heads: int,
@@ -421,14 +475,19 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if key is not None and value is not None:
-            num_tokens = attn_metadata.num_actual_tokens
-            self.do_kv_cache_update(
-                layer,
-                key[:num_tokens],
-                value[:num_tokens],
-                kv_cache,
-                attn_metadata.slot_mapping[:num_tokens],
-            )
+            slot_mapping = attn_metadata.slot_mapping
+            if attn_metadata.uses_pcp_sharded_layout:
+                num_input_tokens = attn_metadata.num_input_tokens
+                (key, value), slot_mapping = _gather_prefill_cache_inputs(
+                    (key[:num_input_tokens], value[:num_input_tokens]),
+                    slot_mapping,
+                    get_pcp_num_replicated_tokens(
+                        attn_metadata.num_decode_tokens, self.vllm_config.parallel_config.pcp_shard_decode_requests
+                    ),
+                )
+            else:
+                key, value = key[: attn_metadata.num_actual_tokens], value[: attn_metadata.num_actual_tokens]
+            self.do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
         scheduler_key = (
             self.num_heads,
             self.num_kv_heads,
