@@ -20,8 +20,8 @@
 #include <string>
 #include "tiling/tiling_api.h"
 #include "dequant_situ_quant_tiling.h"
-#include "../../dequant_swiglu_quant/tiling_base/tiling_util.h"
-#include "../../dequant_swiglu_quant/tiling_base/tiling_templates_registry.h"
+#include "../tiling_base/tiling_util.h"
+#include "../tiling_base/tiling_templates_registry.h"
 
 #define CHECK_FAIL(cont, cond, ...)                      \
     do {                                                 \

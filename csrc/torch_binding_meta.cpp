@@ -1286,34 +1286,6 @@ void indexer_compress_epilog_v2_meta(
     return;
 }
 
-std::tuple<at::Tensor, at::Tensor> npu_dequant_swiglu_quant_meta(
-    const at::Tensor& x,
-    const c10::optional<at::Tensor>& weight_scale,
-    const c10::optional<at::Tensor>& activation_scale,
-    const c10::optional<at::Tensor>& bias,
-    const c10::optional<at::Tensor>& quant_scale,
-    const c10::optional<at::Tensor>& quant_offset,
-    const c10::optional<at::Tensor>& group_index,
-    bool activate_left,
-    int64_t quant_mode,
-    int64_t swiglu_mode,
-    double clamp_limit,
-    double glu_alpha,
-    double glu_bias)
-{
-    c10::SymDimVector y_size;
-    c10::SymDimVector scale_size;
-    for (int64_t i = 0; i < x.dim() - 1; ++i) {
-        y_size.push_back(x.sym_size(i));
-        scale_size.push_back(x.sym_size(i));
-    }
-    y_size.push_back(x.sym_size(x.dim() - 1) / c10::SymInt(2));
-
-    at::Tensor y = at::empty_symint(y_size, x.options().dtype(c10::ScalarType::Char));
-    at::Tensor scale = at::empty_symint(scale_size, x.options().dtype(c10::ScalarType::Float));
-    return {y, scale};
-}
-
 void npu_scatter_nd_update_sk_meta(
     at::Tensor& var,
     const at::Tensor& indices,
@@ -1772,7 +1744,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_kv_quant_sparse_attn_sharedkv_metadata_meta);
     ops.impl("npu_swiglu_group_quant", &vllm_ascend::meta::npu_swiglu_group_quant_meta);
     ops.impl("indexer_compress_epilog_v2", &vllm_ascend::meta::indexer_compress_epilog_v2_meta);
-    ops.impl("npu_dequant_swiglu_quant", &vllm_ascend::meta::npu_dequant_swiglu_quant_meta);
     ops.impl("npu_scatter_nd_update_sk", &vllm_ascend::meta::npu_scatter_nd_update_sk_meta);
     // chunk_gated_delta_rule_fwd_h_vllm
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);

@@ -1,0 +1,6 @@
+pr: 19365
+entries:
+  - category: bugfix
+    text: Use the official TorchNPU DequantSwiGLU operator for clipped shared experts and remove the conflicting custom operator registration.
+    model: deepseek-v4
+    hardware: [A2, A3]

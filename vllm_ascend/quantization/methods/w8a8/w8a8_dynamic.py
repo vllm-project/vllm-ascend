@@ -28,9 +28,11 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, draft_megamoe_requires_mxfp, use_cann_megamoe
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.dequant_swiglu_quant import clipped_swiglu_mode_and_limit
 from vllm_ascend.ops.fused_moe.moe_utils import (
     _custom_gmm_swiglu_enabled,
     _prepare_dequant_swiglu_weight_scale,
@@ -506,15 +508,18 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
                 "quant_mode": 1,
             }
             if is_swigluoai_uninterleave:
+                profile = get_current_hardware_profile()
+                use_gate_up_mode = profile.supports(HardwareCapability.DEQUANT_SWIGLU_GATE_UP_MODE)
+                mode, limit = clipped_swiglu_mode_and_limit(mlp_compute_input.swiglu_limit, use_gate_up_mode)
                 dequant_swiglu_kwargs.update(
                     {
-                        "swiglu_mode": 1,
-                        "clamp_limit": mlp_compute_input.swiglu_limit,
+                        "swiglu_mode": mode,
+                        "clamp_limit": limit,
                         "glu_alpha": mlp_compute_input.swiglu_alpha,
                         "glu_bias": mlp_compute_input.swiglu_beta,
                     }
                 )
-            hidden_states, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(**dequant_swiglu_kwargs)
+            hidden_states, swiglu_out_scale = torch_npu.npu_dequant_swiglu_quant(**dequant_swiglu_kwargs)
         else:
             # For those who choose to not use grouped_matmul_swiglu_quant and in prefill stage,
             # use gmm1 + activation + quant instead.
