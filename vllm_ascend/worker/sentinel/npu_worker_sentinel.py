@@ -513,7 +513,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             )
 
     def _get_drafter_reload_info(self) -> tuple[EplbModelState, ModelConfig, LoadConfig] | None:
-        """Return the drafter's EPLB state and draft checkpoint config; reject an unregistered drafter."""
+        """Return the MoE drafter's EPLB state and checkpoint configs, or None if there is no MoE drafter.
+
+        Raise ValueError if the drafter is missing EPLB registration or a draft model config.
+        MC2 checks physical expert counts in _validate_scale_down_preconditions before recovery starts.
+        """
         model_runner = self.worker.model_runner
         drafter = getattr(getattr(model_runner, "speculator", None), "model", None)
         draft_moe = get_mixture_of_experts_model(drafter)
