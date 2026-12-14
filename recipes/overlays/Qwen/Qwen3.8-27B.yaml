@@ -145,8 +145,59 @@ variants:
         <<: *a5
         extra_args: ['--gpu-memory-utilization', '0.9']
 
-  # The core MTP mode has a fixed variant list. Keep MTP in the MXFP8
-  # command and expose only toggles that can change this configuration.
+  # The core MTP mode has a fixed variant list. Keep MTP in the C8 and
+  # MXFP8 commands and expose only toggles that can change these configurations.
+  ascend_w8a8c8:
+    hub: modelscope
+    model_id: Eco-Tech/Qwen3.8-27B-w8a8c8
+    min_vllm_version: '0.34.0'
+    nightly_required: true
+    precision: int8
+    label: W8A8C8 INT8 (A2 / A3, single node)
+    description: >-
+      Optional TP2 with INT8 KV cache and three-token MTP. Requires a checkpoint
+      with QK_INT8_DYNAMIC_V_INT8 attention layers and the FlashInfer setup below.
+      Use plain W8A8 for RC1, shorter prompts or A3 3P1D.
+    # Use the same estimated weight budget as W8A8. KV storage is separate.
+    vram_minimum_gb: 39
+    supported_hardware: [ascend_910b, ascend_910c]
+    supported_frontends: [python]
+    supported_features: [tool_calling, reasoning, encoder_parallel, text_only]
+    tp: { ascend_910b: 2, ascend_910c: 2 }
+    extra_args: *serve
+    extra_env:
+      <<: [*runtime, *aiv]
+      FLASHINFER_NPU_JIT_DISABLE: '1'
+      ASCEND_CUSTOM_OPP_PATH: $ASCEND_CUSTOM_OPP_PATH
+    # QFA INT8 and the prebuilt A2/A3 operators landed after RC1 (#24905 and #25666).
+    hardware_overrides:
+      ascend_910b:
+        <<: *a2
+        docker_image: &c8_a2_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0@sha256:faef4055ff262fb64c14b8aefaae97fa0e9dbead61f23d86e5ee08f74b89a43f
+        install: &c8_install
+          pip: false
+          docker:
+            vllm_version: '0.34.0'
+            note: >-
+              Before running Docker, export ASCEND_CUSTOM_OPP_PATH using the operator
+              paths inside this image. For local weights add
+              `-v "$MODEL_PATH:/workspace/Eco-Tech/Qwen3.8-27B-w8a8c8:ro"`
+              before the image name. See the single-node INT8 KV runbook.
+        extra_args: &c8_int8_args
+          - '--dtype'
+          - bfloat16
+          - '--gpu-memory-utilization'
+          - '0.85'
+          - '--kv-cache-dtype'
+          - int8
+          - '--speculative-config'
+          - '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
+      ascend_910c:
+        <<: *a3
+        docker_image: &c8_a3_image quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a3@sha256:55a49a2a87d8b84a5f37c5ac21e2ea7e3ea68a5a7f1f1c1ac07f294da5044577
+        install: *c8_install
+        extra_args: *c8_int8_args
+
   ascend_w8a8c8_mxfp8:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8
@@ -232,6 +283,80 @@ presets:
     hardware: ascend_950dt
     default: true
     select: { frontend: python }
+
+  ascend_a2_w8a8c8: &c8_single
+    label: A2 W8A8C8 · TP2 with INT8 KV cache
+    hardware: ascend_910b
+    strategy: single_node_tp
+    variants: [ascend_w8a8c8]
+    default: true
+    image: *c8_a2_image
+    source:
+      label: Qwen3.8-27B section 5.1, A2 and A3 INT8 KV cache
+      href: https://github.com/vllm-project/vllm-ascend/blob/a97889d51502ae491fc38b99f7e62669382c9e29/docs/source/tutorials/models/Qwen3.8-27B.md#L297-L402
+      revision: a97889d51502ae491fc38b99f7e62669382c9e29
+    select:
+      frontend: python
+      features: {reasoning: true, encoder_parallel: true, tool_calling: false}
+    runbook: |
+      Use a 0.34 release-branch build with the matching FlashInfer Ascend wheel.
+      RC1 predates QFA INT8 support. Check access to the tutorial checkpoint first.
+      If the ModelScope ID is unavailable, set `MODEL_PATH` to a local W8A8C8
+      directory and use the Docker mount above or pass the absolute path to
+      `vllm serve`. Check the attention quantization type is `QK_INT8_DYNAMIC_V_INT8`.
+
+      Register both FlashInfer operators before the first NPU call. Set `SOC`
+      to `Ascend910B` for A2 or `Ascend910C` for A3, matching the wheel's kernel IDs.
+      Set `IMAGE` to the Docker image shown above. Run this in the host shell
+      that will start the container.
+
+      ```bash
+      export FLASHINFER_NPU_JIT_DISABLE=1
+      qfa_vendor_paths() {
+        "$@" - "${SOC:?Set SOC for this host}" <<'PY'
+      import json
+      import sys
+      from importlib.util import find_spec
+      from pathlib import Path
+
+      # Locate the installed wheel without initializing FlashInfer or the NPU.
+      spec = find_spec("flashinfer")
+      if not spec or not spec.origin:
+          raise SystemExit("Install the FlashInfer Ascend wheel for this host")
+      packages = Path(spec.origin).resolve().parent / "data" / "op_packages"
+      ops = ("quant_flash_attn", "quant_flash_attn_metadata")
+      required = {f"ascendc/attention/{op}/native/{sys.argv[1]}" for op in ops}
+      paths = {}
+      for manifest in packages.glob("*/manifest.json"):
+          kernel = json.loads(manifest.read_text())["spec"].get("kernel_id")
+          if kernel in required:
+              package = json.loads((manifest.parent / "op-package.json").read_text())
+              vendor = manifest.parent / package["vendor_path"]
+              if kernel in paths or not vendor.is_dir():
+                  raise SystemExit(f"Check the vendor directory for {kernel}")
+              paths[kernel] = str(vendor)
+      if required - paths.keys():
+          raise SystemExit(f"Missing operators: {sorted(required - paths.keys())}")
+      print(":".join(dict.fromkeys(paths[k] for k in sorted(required))))
+      PY
+      }
+      ASCEND_CUSTOM_OPP_PATH=$(qfa_vendor_paths docker run --rm -i \
+        -e FLASHINFER_NPU_JIT_DISABLE "${IMAGE:?Set IMAGE}" python3) &&
+        export ASCEND_CUSTOM_OPP_PATH
+      ```
+
+      For native Python, use `ASCEND_CUSTOM_OPP_PATH=$(qfa_vendor_paths python3) && export ASCEND_CUSTOM_OPP_PATH`
+      in the serving environment instead of the Docker invocation. Stop if discovery fails.
+      If the package layout differs, follow the manual steps in section 5.1.
+      Repeat after any wheel change. Review the host-wide `sysctl` settings in
+      section 5.1 separately. For prefill-heavy workloads with long inputs,
+      omit `HCCL_OP_EXPANSION_MODE=AIV` from the launch environment.
+      Confirm the startup log reports `A3 QFA INT8 KV cache attention enabled`.
+  ascend_a3_w8a8c8:
+    <<: *c8_single
+    label: A3 W8A8C8 · TP2 with INT8 KV cache
+    hardware: ascend_910c
+    image: *c8_a3_image
 
   # All instances inherit the role's devices list. Pass through a separate
   # mask from each Prefill shell and pin only the single Decode instance.
@@ -445,7 +570,7 @@ presets:
 
 guide_sections:
   ascend: |
-    ### Single-node serving with vLLM Ascend v0.34.0rc1
+    ### Single-node serving with vLLM Ascend 0.34
 
     Follow the [container and checkpoint setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html).
     The examples serve `qwen3.8` with a 262144-token window. On A2, choose
@@ -453,8 +578,13 @@ guide_sections:
     For local media, mount a trusted directory and set `--allowed-local-media-path`
     to that directory only.
 
-    A2 and A3 use [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
-    with TP2 and AIV. The single-NPU 950PR profile uses the same weights with TP1.
+    A2 and A3 default to [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
+    with TP2 and AIV on RC1. For long prompts, select **W8A8C8 INT8** and follow
+    the [FlashInfer setup](https://github.com/vllm-project/vllm-ascend/blob/a97889d51502ae491fc38b99f7e62669382c9e29/docs/source/tutorials/models/Qwen3.8-27B.md#L367-L402)
+    in the matching single-node preset. This option uses a later 0.34 build and
+    requires separate W8A8C8 weights. Keep A3 3P1D on W8A8.
+
+    The single-NPU 950PR profile uses W8A8 with TP1.
     On 950DT or 950PR 8x, use [W8A8C8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8)
     for long prompts and keep the default block size of 512. For shorter
     prompts on 950DT, select [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8-mxfp8)
