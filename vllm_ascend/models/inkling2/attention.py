@@ -11,6 +11,8 @@ from vllm.ir.ops import rms_norm
 
 from .sconv import kv_conv
 
+_MAX_SCORE_ELEMENTS = 32 * 1024 * 1024
+
 
 def clip_norm(x, threshold, scale=1):
     v = x.float() * scale
@@ -65,22 +67,42 @@ class AscendInkling2Attention(nn.Module):
             v = torch.cat((cache["value"], v))
         end = offset + len(xq)
         pos = torch.arange(offset, end, device=xq.device)
-        delta = pos[:, None] - torch.arange(end - len(k), end, device=xq.device)
         if not local:
             tau = 1 + cfg["log_scaling_alpha"] * ((pos.float() + 1) / cfg["log_scaling_n_floor"]).clamp_min(1).log()
             q = (q.float() * tau[:, None, None]).bfloat16()
             r = (r.float() * tau[:, None, None]).bfloat16()
-        table = (r.float() @ w["attn.rel_logits_proj.proj"].float()).bfloat16().float()
-        bias = table.transpose(0, 1).gather(-1, delta.clamp(0, table.shape[-1] - 1).expand(heads, -1, -1))
-        bias = bias.masked_fill(delta >= table.shape[-1], 0)
-        scores = (
-            q.float().transpose(0, 1) @ k.float().repeat_interleave(heads // kv_heads, 1).permute(1, 2, 0)
-        ) / math.sqrt(dim) + bias
-        if local:
-            scores = scores.masked_fill(delta >= cfg["sliding_window_size"], -torch.inf)
-        scores = scores.masked_fill(delta < 0, -torch.inf)
-        sink = project(xq, "attn_sink_proj").float().T.unsqueeze(-1)
-        probs = torch.cat((scores, sink), -1).softmax(-1)[:, :, :-1]
-        attended = (probs @ v.float().repeat_interleave(heads // kv_heads, 1).transpose(0, 1)).transpose(0, 1)
+        attended = self._attend(q, k, v, r, w["attn.rel_logits_proj.proj"], project(xq, "attn_sink_proj"), offset)
         gated = attended.reshape(len(xq), -1) * project(xq, "gate_attn").float().sigmoid()
         return tensor_model_parallel_all_reduce(project(gated.bfloat16(), "wo_ud"))
+
+    def _attend(self, q, k, v, r, projection, sink, offset):
+        tokens, heads, dim = q.shape
+        kv_heads = k.shape[1]
+        window = self.cfg["sliding_window_size"] if self.is_local else None
+        first_key = offset + tokens - len(k)
+        tile_size = max(1, _MAX_SCORE_ELEMENTS // (heads * max(len(k), projection.shape[-1])))
+        keys = k.float().permute(1, 2, 0)
+        values = v.float().transpose(0, 1)
+        projection = projection.float()
+        output = torch.empty_like(q, dtype=torch.float32)
+        for start in range(0, tokens, tile_size):
+            stop = min(start + tile_size, tokens)
+            left = max(first_key, offset + start - window + 1) if window else first_key
+            right = offset + stop
+            span = slice(left - first_key, right - first_key)
+            positions = torch.arange(offset + start, right, device=q.device)
+            delta = positions[:, None] - torch.arange(left, right, device=q.device)
+            table = (r[start:stop].float() @ projection).bfloat16().float()
+            indices = delta.clamp(0, table.shape[-1] - 1).expand(heads, -1, -1)
+            bias = table.transpose(0, 1).gather(-1, indices).masked_fill_(delta >= table.shape[-1], 0)
+            queries = q[start:stop].float().transpose(0, 1).reshape(kv_heads, -1, dim)
+            scores = (queries @ keys[:, :, span]).view(heads, stop - start, -1)
+            scores.div_(math.sqrt(dim)).add_(bias)
+            if window:
+                scores.masked_fill_(delta >= window, -torch.inf)
+            scores.masked_fill_(delta < 0, -torch.inf)
+            sinks = sink[start:stop].float().T.unsqueeze(-1)
+            probs = torch.cat((scores, sinks), -1).softmax(-1)[:, :, :-1]
+            result = probs.reshape(kv_heads, -1, right - left) @ values[:, span]
+            output[start:stop] = result.view(heads, stop - start, dim).transpose(0, 1)
+        return output
