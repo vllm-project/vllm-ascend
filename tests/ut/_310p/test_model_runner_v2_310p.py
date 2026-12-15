@@ -86,7 +86,7 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
 
     NPUModelRunner310V2.initialize_kv_cache(runner, kv_cache_config)
 
-    if model_runner_module.vllm_version_is("0.34.0"):
+    if model_runner_module.vllm_version_is("0.35.0"):
         connector_factory.assert_called_once_with(runner.vllm_config, caches)
     else:
         connector_factory.assert_called_once_with(

@@ -900,7 +900,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
         else:
             self.kv_connector = get_kv_connector(

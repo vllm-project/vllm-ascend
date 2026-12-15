@@ -241,7 +241,7 @@ def initialize_kv_cache(
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
         self.kv_caches_by_layer = kv_caches_dict
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
         else:
             self.kv_connector = upstream.get_kv_connector(
