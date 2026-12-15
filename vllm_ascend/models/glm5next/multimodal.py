@@ -721,10 +721,16 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
                     break
         return best_frames
 
+    def _video_timestamps(self, video_array: np.ndarray, metadata: dict[str, Any]) -> list[int]:
+        # The direct HF path pairs the original array with the indices it kept.
+        # Prompt construction still validates caller-supplied pre-sampled frames
+        # against the original input in _construct_video_placeholder.
+        return self._get_video_second_idx_glm46v(metadata, total_frames=None)
+
     def _get_video_second_idx_glm46v(
         self,
         metadata: dict[str, Any],
-        total_frames: int,
+        total_frames: int | None,
         *,
         video_kwargs: Mapping[str, Any] | None = None,
     ) -> list[int]:
@@ -738,8 +744,8 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
 
         if not metadata.get("do_sample_frames", True):
             frame_indices = [int(index) for index in metadata.get("frames_indices", [])]
-            num_frames = total_frames
-            if len(frame_indices) != num_frames:
+            num_frames = len(frame_indices)
+            if total_frames is not None and num_frames != total_frames:
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
         else:
             # BaseVideoProcessor.preprocess fills omitted kwargs from the
