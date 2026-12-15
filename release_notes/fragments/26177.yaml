@@ -1,0 +1,4 @@
+pr: 26177
+entries:
+  - category: bugfix
+    text: Multi-rank deployments no longer hang during startup when the V2 Triton warmup scales down its synthetic batch, because all ranks now use the same warmup token budget.
