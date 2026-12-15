@@ -88,6 +88,9 @@ defaults:
 env:
   SWR_REPO: ${{ inputs.swr_repo }}
 
+permissions:
+  contents: read
+
 jobs:
   build-push-digest:
     name: build

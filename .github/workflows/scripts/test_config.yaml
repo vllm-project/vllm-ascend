@@ -174,7 +174,9 @@ runner_mapping:
 # how many load-balanced groups are created for each bucket.
 partition:
   a5-4:
-    runner_label: linux-aarch64-a5-4
+    # The dedicated A5 pool (linux-aarch64-a5-4) was retired; route the logical
+    # a5-4 bucket to the 4-card a5-fed runner that now backs A5 testing.
+    runner_label: linux-aarch64-a5-fed-4
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1

@@ -72,3 +72,14 @@ test_cases:
         request_rate: 0
         baseline: 269.023
         threshold: 0.95
+
+    test_content:
+      # Only the single-node loader defaults test_content to ["completion"]
+      # when absent; an explicit list replaces that default. Keep the
+      # completion smoke (asserts nonempty generated text) explicitly.
+      - completion
+      - spec_decode_acceptance
+    acceptance_rate:
+      baseline: [0.791, 0.599, 0.438, 0.309, 0.211]
+      tolerance: 0.05
+      benchmark: acc-gpqa
