@@ -296,7 +296,18 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
     from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
 
     connector = HiSparseConnector.__new__(HiSparseConnector)
-    coordinator = NS(pending_spills={})
+
+    class PendingSpills(dict):
+        def values(self):
+            pytest.fail("Do not scan all requests for restores")
+
+    states = {
+        "a": NS(pending_pages={0: 1, 1: 2}),
+        "b": NS(pending_pages={0: 3}),
+        "spill": NS(pending_pages={0: 4}),
+        "empty": NS(pending_pages={}),
+    }
+    coordinator = NS(pending_spills=PendingSpills(), request_states=states)
     connector.connector_scheduler = NS(coordinator=coordinator)
     connector._restoring = set()
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
@@ -323,20 +334,20 @@ def test_pd_defers_decode_but_not_pull_ack(monkeypatch, source_first):
     assert output.finished_recving == {"spill", "failed", "empty"}
     assert set(acks) == {"a", "b", "spill", "empty", "failed"}
     output.finished_recving = None
-    pages = coordinator.pending_spills
-    coordinator.pending_spills = Mock()
+    coordinator.request_states = Mock()
     multi.update_connector_output(output)
-    coordinator.pending_spills.values.assert_not_called()
-    coordinator.pending_spills = pages
+    coordinator.request_states.get.assert_not_called()
+    coordinator.request_states = states
     progress = NS(completed_transfer_counts={1: 1})
     output.kv_connector_worker_meta = MultiKVConnectorWorkerMetadata(
         metadata=(progress, None) if source_first else (None, progress)
     )
+    del states["a"].pending_pages[0], states["b"].pending_pages[0]
     del coordinator.pending_spills[1], coordinator.pending_spills[3]
     output.finished_recving = None
     multi.update_connector_output(output)
     assert output.finished_recving == {"b"}
-    del coordinator.pending_spills[2]
+    del states["a"].pending_pages[1], coordinator.pending_spills[2]
     output.finished_recving = None
     multi.update_connector_output(output)
     assert output.finished_recving == {"a"}
@@ -361,10 +372,11 @@ def test_async_restore_does_not_block_spill(monkeypatch):
     npu = MagicMock()
     monkeypatch.setattr(torch, "npu", npu, raising=False)
     release = Event()
+    device_done = Event()
 
     def restore(self, transfers):
         assert release.wait(10)
-        self._pending_transfer_events.append((NS(query=lambda: True), (100,)))
+        self._pending_transfer_events.append((NS(query=device_done.is_set), (100,)))
 
     monkeypatch.setattr(AscendHiSparseConnectorWorker, "_copy_pages", restore)
     worker._restore_pages([NS(transfer_id=100)])
@@ -374,6 +386,8 @@ def test_async_restore_does_not_block_spill(monkeypatch):
         assert worker.take_transfer_updates() == ([100, 200], [200])
         release.set()
         worker._restore_executor.submit(lambda: None).result(timeout=10)
+        assert worker.take_transfer_updates() == ([], [])
+        device_done.set()
         assert worker.take_transfer_updates() == ([], [100])
         assert worker.take_transfer_updates() == ([], [])
     finally:
@@ -383,20 +397,18 @@ def test_async_restore_does_not_block_spill(monkeypatch):
     assert worker._restore_executor is None
 
 
-def test_restore_event_waits_for_submission_and_device():
+def test_async_restore_propagates_submission_failure():
+    from collections import deque
     from concurrent.futures import Future
 
-    from vllm_ascend.hisparse.worker import _RestoreEvent
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-    future: Future[Mock] = Future()
-    event = _RestoreEvent(future)
-    assert not event.query()
-    device_event = Mock()
-    device_event.query.side_effect = [False, True]
-    future.set_result(device_event)
-    assert not event.query()
-    assert event.query()
-    failed: Future[Mock] = Future()
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker._enqueued_transfer_ids = []
+    worker._pending_transfer_events = deque()
+    worker._restore_executor = Mock()
+    failed: Future = Future()
     failed.set_exception(RuntimeError("restore failed"))
+    worker._restore_futures = deque([failed])
     with pytest.raises(RuntimeError, match="restore failed"):
-        _RestoreEvent(failed).query()
+        worker.take_transfer_updates()
