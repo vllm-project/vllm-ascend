@@ -1,0 +1,10 @@
+pr: 21708
+entries:
+  - category: feature
+    text: >-
+      Added HuggingFace LoRA adapter weight mapping for DeepSeek-V4 text and
+      multimodal (`AscendDeepseekV4ForConditionalGeneration`) models and guarded
+      `DeepseekV4Indexer.wq_b` LoRA execution against multistream and W8A8 direct
+      matmul bypass.
+    model: deepseek-v4
+    hardware: [A3]
