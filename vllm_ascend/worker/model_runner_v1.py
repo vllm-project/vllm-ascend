@@ -4589,12 +4589,6 @@ class NPUModelRunner(GPUModelRunner):
         join_nz_warm_thread()
         join_early_kernel_warmup("load_model")
 
-        if self.ascend_config.rl_config.enabled:
-            from vllm_ascend.models.deepseek_v4 import rl_lifecycle
-
-            if rl_lifecycle.vision_rl_enabled(self.vllm_config, self.ascend_config):
-                rl_lifecycle.install(self)
-
         load_model_total_time = time.perf_counter() - load_model_start_time
         logger.info(
             "Model runner load_model total time: %.2f seconds",

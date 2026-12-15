@@ -6,7 +6,7 @@ import torch
 
 
 def vision_rl_enabled(vllm_config, ascend_config):
-    """Restrict the adapters to the BF16 Flash Vision V1 rollout path."""
+    """Restrict the adapters to the BF16 Flash Vision rollout path."""
     model = vllm_config.model_config
     hf = getattr(model, "hf_config", None)
     return (
@@ -16,9 +16,20 @@ def vision_rl_enabled(vllm_config, ascend_config):
         and hf.index_n_heads == 64
         and model.dtype == torch.bfloat16
         and vllm_config.quant_config is None
-        and not vllm_config.use_v2_model_runner
         and ascend_config.rl_config.enabled
     )
+
+
+def image_ranges(req_ids, mm_features, modulus):
+    """Match V1's inclusive image intervals, excluding leading alignment tokens."""
+    ranges = {}
+    for i, req_id in enumerate(req_ids):
+        for feature in mm_features.get(req_id, ()):
+            if feature.modality == "image":
+                pos = feature.mm_position
+                start = pos.offset + modulus - 1 - pos.offset % modulus
+                ranges.setdefault(i, []).append((start, pos.offset + pos.length - 1))
+    return ranges
 
 
 def install(runner):

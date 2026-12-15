@@ -52,13 +52,33 @@ def install_table_guard(runner):
     tables._vision_page_count = None
 
 
+def install_v2_table_guard(runner):
+    tables = runner.block_tables
+    if hasattr(tables, "_vision_page_count"):
+        return
+    page_count = runner.kv_cache_config.num_blocks
+    assert page_count > 0 and all(n == 1 for n in tables.blocks_per_kv_block)
+    append = tables.append_block_ids
+
+    def checked_append(req_index, new_block_ids, overwrite):
+        if not all(-1 <= page < page_count for group in new_block_ids for page in group):
+            raise ValueError("Invalid table page before device submission")
+        return append(req_index, new_block_ids, overwrite)
+
+    tables.append_block_ids = checked_append
+    tables._vision_page_count = page_count
+
+
 def checked_page_count(runner, cache, table):
-    tables = runner.input_batch.block_table
-    assert tables._vision_page_count is not None
-    pointer = table.untyped_storage().data_ptr()
-    matches = [row for row in tables.block_tables if row.block_table.gpu.untyped_storage().data_ptr() == pointer]
+    if runner.vllm_config.use_v2_model_runner:
+        tables = runner.block_tables
+        inputs = tables.input_block_tables
+    else:
+        tables = runner.input_batch.block_table
+        inputs = (row.block_table.gpu for row in tables.block_tables)
+    matches = [t for t in inputs if t.data_ptr() == table.data_ptr()]
     assert len(matches) == 1 and table.storage_offset() == 0
-    native = matches[0].block_table.gpu
+    native = matches[0]
     assert table.shape[1] == native.shape[1] and table.stride() == native.stride()
     assert table.shape[0] <= native.shape[0]
     assert tables._vision_page_count == cache.shape[0]

@@ -868,6 +868,13 @@ class NPUWorker(WorkerBase):
         with context, set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model()
 
+        ascend_config = get_ascend_config()
+        if ascend_config.rl_config.enabled:
+            from vllm_ascend.models.deepseek_v4 import rl_lifecycle
+
+            if rl_lifecycle.vision_rl_enabled(self.vllm_config, ascend_config):
+                rl_lifecycle.install(self.model_runner)
+
         if self.vllm_config.weight_transfer_config is not None:
             from vllm.distributed.weight_transfer.factory import (
                 WeightTransferEngineFactory,

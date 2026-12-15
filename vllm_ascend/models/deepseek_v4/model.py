@@ -1076,6 +1076,8 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.quant_config = quant_config
 
         self.vision_rl = vision_rl_enabled(vllm_config, get_ascend_config())
+        # V2 restores the layout once in verl before IPC stages the first bucket.
+        self._restore_on_load = self.vision_rl and not vllm_config.use_v2_model_runner
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
@@ -1162,7 +1164,7 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.model._set_aux_hidden_state_layers(layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        if self.vision_rl:
+        if self._restore_on_load:
             from .rl_lifecycle import restore_expert_checkpoint_layout
 
             restore_expert_checkpoint_layout(self)
