@@ -133,13 +133,15 @@ def unpack_c8_kv(packed, tile_size=SFA_QSFA_TILE_SIZE):
         raise ValueError("Invalid SFA INT8 quantization tile size")
     scale_count = HEAD_DIM // tile_size
     rope_end = HEAD_DIM + rope_dim * 2
-    if (packed.dtype != torch.int8
-            or packed.shape[-1] != rope_end + scale_count * 4):
+    if packed.dtype != torch.int8 or packed.shape[-1] != rope_end + scale_count * 4:
         raise ValueError("Invalid SFA INT8 cache layout")
     rows = packed.reshape(-1, packed.shape[-1])
     scales = rows[:, rope_end:].contiguous().view(torch.float32)
-    nope = (rows[:, :HEAD_DIM].float().reshape(-1, scale_count, tile_size)
-            * scales.unsqueeze(-1)).reshape(-1, HEAD_DIM).bfloat16()
+    nope = (
+        (rows[:, :HEAD_DIM].float().reshape(-1, scale_count, tile_size) * scales.unsqueeze(-1))
+        .reshape(-1, HEAD_DIM)
+        .bfloat16()
+    )
     rope = rows[:, HEAD_DIM:rope_end].contiguous().view(torch.bfloat16)
     return nope, rope
 
@@ -170,9 +172,9 @@ def pack_bf16_c8(nope, rope, tile_size=SFA_QSFA_TILE_SIZE):
 def pack_bf16_kv(nope, rope, quantizer):
     """Pack GLM BF16 KV identically for the colocated mirror and P/D export."""
     rows = quantizer.compress(nope.reshape(-1, HEAD_DIM)).reshape(-1, HEAD_DIM // 2 + 2)
-    scale = rows[:, HEAD_DIM // 2:].contiguous().view(torch.float16).reshape(-1, 1)
+    scale = rows[:, HEAD_DIM // 2 :].contiguous().view(torch.float16).reshape(-1, 1)
     rope = (rope.reshape(-1, 64).float() / (scale.float() + 1e-20)).bfloat16()
-    return torch.cat((rows[:, :HEAD_DIM // 2], rope.view(torch.uint8), rows[:, HEAD_DIM // 2:]), -1)
+    return torch.cat((rows[:, : HEAD_DIM // 2], rope.view(torch.uint8), rows[:, HEAD_DIM // 2 :]), -1)
 
 
 @cache

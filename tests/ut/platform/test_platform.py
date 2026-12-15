@@ -3166,6 +3166,8 @@ def test_mxfp_block_size(backends, size, expected):
 def test_mxfp_rejects_invalid_size_before_hybrid_alignment(backends, size, unsupported):
     with pytest.raises(ValueError, match=f"{unsupported.split('.')[-1]} does not support --block-size {size}"):
         _resolve_mxfp_size(backends, size, hybrid=True)
+
+
 # These exercise the startup hook called from Platform.check_and_update_config.
 # Do not replace them with direct final_prefill_mode() calls: V2/Hybrid never
 # reach that function.

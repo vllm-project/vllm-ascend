@@ -19,9 +19,11 @@ from vllm_ascend.attention.utils import (
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
 )
-
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import (
-    TurboQuantLatent, pack_c8_kv, pack_bf16_kv, pack_bf16_c8,
+    TurboQuantLatent,
+    pack_bf16_c8,
+    pack_bf16_kv,
+    pack_c8_kv,
 )
 
 C8_TO_TQ4 = "c8_to_tq4"
@@ -49,11 +51,14 @@ class ExportCodec:
 # Single source of truth for the supported combinations: adding one pair is one
 # registry entry, not a new branch in the transfer path. The mapping is
 # read-only so worker threads cannot mutate the supported set at run time.
-EXPORT_CODECS = MappingProxyType({
-    C8_TO_TQ4: ExportCodec(C8_TO_TQ4, "int8", "turboquant_4bit_nc"),
-    BF16_TO_TQ4: ExportCodec(BF16_TO_TQ4, "bfloat16", "turboquant_4bit_nc"),
-    BF16_TO_C8: ExportCodec(BF16_TO_C8, "bfloat16", "int8"),
-})
+EXPORT_CODECS = MappingProxyType(
+    {
+        C8_TO_TQ4: ExportCodec(C8_TO_TQ4, "int8", "turboquant_4bit_nc"),
+        BF16_TO_TQ4: ExportCodec(BF16_TO_TQ4, "bfloat16", "turboquant_4bit_nc"),
+        BF16_TO_C8: ExportCodec(BF16_TO_C8, "bfloat16", "int8"),
+    }
+)
+
 
 def resolve_export(value):
     codec = EXPORT_CODECS.get(value)
@@ -161,8 +166,15 @@ def describe_layout(meta, tensors, spec, mode, is_producer):
 
 def validate_remote_layout(local, remote, *, match_group=True):
     components = len(remote.kv_caches_base_addr)
-    fields = (remote.tensor_group_idx, remote.block_len, remote.block_size_scale, remote.component_shapes,
-              remote.component_dtypes, remote.block_stride, remote.num_blocks)
+    fields = (
+        remote.tensor_group_idx,
+        remote.block_len,
+        remote.block_size_scale,
+        remote.component_shapes,
+        remote.component_dtypes,
+        remote.block_stride,
+        remote.num_blocks,
+    )
     if not components or any(len(field) != components for field in fields):
         raise ValueError("Incomplete destination cache layout")
     if any(scale <= 0 or remote.logical_block_size % scale for scale in remote.block_size_scale):
@@ -173,33 +185,51 @@ def validate_remote_layout(local, remote, *, match_group=True):
         raise ValueError("P/D final-prefill mode and logical block sizes must match")
     if match_group and local.tensor_group_idx[0] != remote.tensor_group_idx[0]:
         raise ValueError("P/D cache group ordering must match")
-    if (local.cache_format == C8_ABI and local.export_mode == C8_TO_TQ4
-            and remote.cache_format != C8_ABI):
+    if local.cache_format == C8_ABI and local.export_mode == C8_TO_TQ4 and remote.cache_format != C8_ABI:
         shape = [remote.logical_block_size // remote.block_size_scale[0], 1, TQ_SLOT_BYTES]
-        if (remote.cache_format != TQ_ABI or remote.component_shapes != [shape]
-                or remote.component_dtypes not in (["torch.int8"], ["torch.uint8"])
-                or remote.block_len != [math.prod(shape)]):
+        if (
+            remote.cache_format != TQ_ABI
+            or remote.component_shapes != [shape]
+            or remote.component_dtypes not in (["torch.int8"], ["torch.uint8"])
+            or remote.block_len != [math.prod(shape)]
+        ):
             raise ValueError("D must publish the GLM TQ4 ABI")
         return
-    if (local.cache_format == "sfa_float_v1" and local.export_mode == BF16_TO_TQ4
-            and remote.cache_format != "sfa_float_v1"):
+    if (
+        local.cache_format == "sfa_float_v1"
+        and local.export_mode == BF16_TO_TQ4
+        and remote.cache_format != "sfa_float_v1"
+    ):
         shape = [remote.logical_block_size // remote.block_size_scale[0], 1, TQ_SLOT_BYTES]
-        if (remote.cache_format != TQ_ABI or remote.component_shapes != [shape]
-                or remote.component_dtypes not in (["torch.int8"], ["torch.uint8"])
-                or remote.block_len != [math.prod(shape)]):
+        if (
+            remote.cache_format != TQ_ABI
+            or remote.component_shapes != [shape]
+            or remote.component_dtypes not in (["torch.int8"], ["torch.uint8"])
+            or remote.block_len != [math.prod(shape)]
+        ):
             raise ValueError("D must publish the GLM TQ4 ABI")
         return
-    if (local.cache_format == "sfa_float_v1" and local.export_mode == BF16_TO_C8
-            and remote.cache_format != "sfa_float_v1"):
+    if (
+        local.cache_format == "sfa_float_v1"
+        and local.export_mode == BF16_TO_C8
+        and remote.cache_format != "sfa_float_v1"
+    ):
         shape = [remote.logical_block_size // remote.block_size_scale[0], 1, C8_SLOT_BYTES]
-        if (remote.cache_format != C8_ABI or remote.component_shapes != [shape]
-                or remote.component_dtypes not in (["torch.int8"], ["torch.uint8"])
-                or remote.block_len != [math.prod(shape)]):
+        if (
+            remote.cache_format != C8_ABI
+            or remote.component_shapes != [shape]
+            or remote.component_dtypes not in (["torch.int8"], ["torch.uint8"])
+            or remote.block_len != [math.prod(shape)]
+        ):
             raise ValueError("D must publish the GLM C8 ABI")
         return
-    if (remote.cache_format != local.cache_format or remote.component_shapes != local.component_shapes
-            or remote.component_dtypes != local.component_dtypes or remote.block_len != local.block_len
-            or remote.block_size_scale != local.block_size_scale):
+    if (
+        remote.cache_format != local.cache_format
+        or remote.component_shapes != local.component_shapes
+        or remote.component_dtypes != local.component_dtypes
+        or remote.block_len != local.block_len
+        or remote.block_size_scale != local.block_size_scale
+    ):
         raise ValueError("P/D passthrough cache layouts must match")
 
 
@@ -239,7 +269,7 @@ class FinalPrefillExporter:
             size = chunk_tokens * slot_bytes
             self._staging_storage = torch.empty(size + TRANSFER_ALIGNMENT, dtype=torch.uint8, device=self.device)
             offset = (-self._staging_storage.data_ptr()) % TRANSFER_ALIGNMENT
-            self.staging = self._staging_storage[offset:offset + size].view(chunk_tokens, slot_bytes)
+            self.staging = self._staging_storage[offset : offset + size].view(chunk_tokens, slot_bytes)
             if engine.register_memory(self.staging.data_ptr(), self.staging.numel()) != 0:
                 raise RuntimeError("Final-prefill staging memory registration failed")
         if mode == C8_TO_TQ4:
@@ -247,7 +277,7 @@ class FinalPrefillExporter:
             # the serial export thread can block other D workers' handshakes.
             warmup = torch.zeros((largest_block, C8_SLOT_BYTES), dtype=torch.int8, device=self.device)
             warmup[:, :LATENT_DIM] = 1
-            warmup[:, LATENT_DIM + ROPE_DIM * 2:] = torch.ones(
+            warmup[:, LATENT_DIM + ROPE_DIM * 2 :] = torch.ones(
                 (largest_block, LATENT_DIM // SFA_QSFA_TILE_SIZE), dtype=torch.float32, device=self.device
             ).view(torch.int8)
             pack_c8_kv(warmup, self.quantizer)
@@ -321,12 +351,12 @@ class FinalPrefillExporter:
         pages_per_chunk = self.chunk_tokens // local.logical_block_size
         layer_indices = self._source_indices(src_ids, local.block_size_scale, indices_cache)
         for start in range(0, len(src_ids), pages_per_chunk):
-            source = src_ids[start:start + pages_per_chunk]
-            destination = dst_ids[start:start + pages_per_chunk]
+            source = src_ids[start : start + pages_per_chunk]
+            destination = dst_ids[start : start + pages_per_chunk]
             with torch.npu.stream(self.stream):
                 parts = []
                 for tensor, scale, all_indices in zip(self.caches[name], local.block_size_scale, layer_indices):
-                    indices = all_indices[start * scale:(start + len(source)) * scale]
+                    indices = all_indices[start * scale : (start + len(source)) * scale]
                     parts.append(tensor.index_select(0, indices).reshape(-1, tensor.shape[-1]))
                 if self.mode == BF16_TO_TQ4:
                     packed = pack_bf16_kv(parts[0], parts[1], self.quantizer)
@@ -334,7 +364,7 @@ class FinalPrefillExporter:
                     packed = pack_bf16_c8(parts[0], parts[1])
                 else:
                     packed = pack_c8_kv(parts[0], self.quantizer)
-                self.staging[:packed.shape[0]].copy_(packed)
+                self.staging[: packed.shape[0]].copy_(packed)
             self.stream.synchronize()
             page_bytes = math.prod(remote.component_shapes[0])
             remote_ids = kernel_ids(destination, remote.block_size_scale[0])

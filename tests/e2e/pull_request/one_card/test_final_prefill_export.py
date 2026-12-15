@@ -11,24 +11,35 @@ import torch
 import torch_npu
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.final_prefill import (
-    C8_TO_TQ4, FinalPrefillExporter, describe_layout,
+    C8_TO_TQ4,
+    FinalPrefillExporter,
+    describe_layout,
 )
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import (
+    TurboQuantLatent,
     pack_bf16_c8,
     pack_bf16_kv,
     pack_c8_kv,
     unpack_c8_kv,
 )
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 
 
 def quantize_c8(nope, rope):
     values, scales = torch_npu.npu_dynamic_block_quant(
-        nope.reshape(-1, 1, 512), dst_type=torch.int8, row_block_size=1, col_block_size=128,
+        nope.reshape(-1, 1, 512),
+        dst_type=torch.int8,
+        row_block_size=1,
+        col_block_size=128,
     )
-    return torch.cat((values.reshape(-1, 512), rope.reshape(-1, 64).contiguous().view(torch.int8),
-                      scales.float().reshape(-1, 4).contiguous().view(torch.int8)), -1)
+    return torch.cat(
+        (
+            values.reshape(-1, 512),
+            rope.reshape(-1, 64).contiguous().view(torch.int8),
+            scales.float().reshape(-1, 4).contiguous().view(torch.int8),
+        ),
+        -1,
+    )
 
 
 @pytest.mark.parametrize("rows", [1, 17, 257, 4096])
@@ -41,8 +52,9 @@ def test_c8_export_matches_reference_quantizer(rows):
     before = packed_c8.cpu()
     # Independent CPU unpack: verify signed bytes, FP32 scales and unmodified RoPE.
     scales = before[:, 640:].contiguous().view(torch.float32)
-    reference_nope = (before[:, :512].float().reshape(rows, 4, 128)
-                      * scales.unsqueeze(-1)).reshape(rows, 512).bfloat16().npu()
+    reference_nope = (
+        (before[:, :512].float().reshape(rows, 4, 128) * scales.unsqueeze(-1)).reshape(rows, 512).bfloat16().npu()
+    )
     decoded, decoded_rope = unpack_c8_kv(packed_c8)
     torch.testing.assert_close(decoded, reference_nope, rtol=0, atol=0)
     torch.testing.assert_close(decoded_rope, rope, rtol=0, atol=0)
@@ -124,11 +136,15 @@ def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logic
     destination_ids = list(range(1, count + 1))
 
     def layout(tensor, group, producer):
-        meta = SimpleNamespace(tensor_group_idx=[group], kv_caches_base_addr=[tensor.data_ptr()],
-                               block_len=[tensor[0].numel() * tensor.element_size()],
-                               block_size_scale=[logical_block // tensor.shape[1]])
-        spec = SimpleNamespace(block_size=logical_block, cache_sparse_sfa_turboquant=not producer,
-                               cache_sparse_sfa_c8=producer)
+        meta = SimpleNamespace(
+            tensor_group_idx=[group],
+            kv_caches_base_addr=[tensor.data_ptr()],
+            block_len=[tensor[0].numel() * tensor.element_size()],
+            block_size_scale=[logical_block // tensor.shape[1]],
+        )
+        spec = SimpleNamespace(
+            block_size=logical_block, cache_sparse_sfa_turboquant=not producer, cache_sparse_sfa_c8=producer
+        )
         describe_layout(meta, (tensor,), spec, C8_TO_TQ4, producer)
         return meta
 
@@ -136,7 +152,7 @@ def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logic
         physical_tokens = logical_block // scale
         blocks = (count + 2) * scale
         raw = torch.full((blocks, physical_tokens * 656 + 32), 7, dtype=torch.int8, device=device)
-        cache = raw[:, :physical_tokens * 656].view(blocks, physical_tokens, 1, 656)
+        cache = raw[:, : physical_tokens * 656].view(blocks, physical_tokens, 1, 656)
         nope = torch.randn(blocks * physical_tokens, 512, dtype=torch.bfloat16, device=device)
         rope = torch.randn(blocks * physical_tokens, 64, dtype=torch.bfloat16, device=device)
         cache.copy_(quantize_c8(nope, rope).view_as(cache))
@@ -153,10 +169,10 @@ def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logic
         reference = torch.full_like(target, 7)
         pages = chunk_tokens // logical_block
         for start in range(0, count, pages):
-            selected = [block * scale + offset for block in ids[start:start + pages] for offset in range(scale)]
+            selected = [block * scale + offset for block in ids[start : start + pages] for offset in range(scale)]
             values = cache.index_select(0, torch.tensor(selected, dtype=torch.int64, device=device)).reshape(-1, 656)
             packed = pack_c8_kv(values, exporter.quantizer).view(-1, logical_block, 1, 386)
-            for index, dst in enumerate(destination_ids[start:start + pages]):
+            for index, dst in enumerate(destination_ids[start : start + pages]):
                 reference[dst].copy_(packed[index])
         expected[layer] = reference
 
@@ -164,7 +180,7 @@ def test_bulk_export_reused_indices_and_cross_layer_overlap_are_byte_exact(logic
         for tensor in regions:
             begin = tensor.data_ptr()
             if begin <= address and address + length <= begin + tensor.numel() * tensor.element_size():
-                return tensor.view(torch.uint8).reshape(-1)[address - begin:address - begin + length]
+                return tensor.view(torch.uint8).reshape(-1)[address - begin : address - begin + length]
         raise AssertionError("Transfer outside live staging/destination storage")
 
     def write(session, sources, destinations, lengths):
