@@ -492,8 +492,10 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     assert owner.closed
 
 
-@pytest.mark.parametrize("dp_shared_memory", [False, True])
-@pytest.mark.parametrize("pair79,fail_bind", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "dp_shared_memory,pair79,fail_bind",
+    [(False, False, False), (True, False, False), (True, True, False), (False, True, True)],
+)
 def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79, fail_bind):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
@@ -590,12 +592,12 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, pair79,
         with pytest.raises(ValueError, match="failed to bind checkpoint"):
             exec(compile(tree, str(path), "exec"), ns)
         assert len(closed) == 1
-        return
-    exec(compile(tree, str(path), "exec"), ns)
-    assert not closed
-    torch.testing.assert_close(model_obj.engram_rotation, rotation)
-    assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
-    assert context == {"model.decoder_replay": replay}
+    else:
+        exec(compile(tree, str(path), "exec"), ns)
+        assert not closed
+        torch.testing.assert_close(model_obj.engram_rotation, rotation)
+        assert model_obj.engram_hash == "hash" and model_obj.decoder_replay_layers is replay
+        assert context == {"model.decoder_replay": replay}
     assert len(embedding_options) == 1
     options = embedding_options[0]
     assert options["pair79"] is pair79

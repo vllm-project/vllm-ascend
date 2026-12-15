@@ -34,30 +34,35 @@ def test_pair79_host_lookup():
     try:
         pack = torch.ops._C_ascend.engram_pair79_pack
         pack(codes, scales, host.tensor)
-        for n in (1, 6, 7, 23, 24, 25, 33, rows):
-            # Use a strided layer slice, a non-zero head offset and a large INT64 shard start.
+        # Cover the 6/7 and 24/25 dispatch boundaries, then the full alphabet.
+        for tokens, heads in ((1, 1), (6, 1), (7, 1), (2, 12), (25, 1), (rows, 1)):
+            n = tokens * heads
             start = 2**33 if n % 2 else 17
             dtype = torch.int64 if n % 2 else torch.int32
-            ids = torch.zeros((n, 2, 3), dtype=dtype)
-            ids[:, 1, 1] = start + torch.arange(n, dtype=dtype)
-            if n != rows and n > 1:
-                ids[0, 1, 1], ids[-1, 1, 1] = start - 1, start + rows
-            expected = ref[:n].clone()
-            if n != rows and n > 1:
-                expected[0].zero_()
-                expected[-1].zero_()
-            ids_npu = ids.to(device)[:, 1]
-            out = torch.empty((n, 1, 256), dtype=torch.bfloat16, device=device)
-            args = (host.ptrs, lut, ids_npu, out, start, start + rows, 1, 1, CHUNK_ROWS, cores)
+            ids = torch.arange(start, start + n, dtype=dtype).view(tokens, heads)
+            expected = ref[:n].view(tokens, heads, 256).clone()
+            if 1 < n < rows:
+                ids[0, 0], ids[-1, -1] = start - 1, start + rows
+                expected[0, 0].zero_()
+                expected[-1, -1].zero_()
+            if heads > 1:
+                # TP rank 1 reads the second half of a strided layer slice.
+                layers = torch.zeros((tokens, 2, 2 * heads), dtype=dtype)
+                layers[:, 1, heads:] = ids
+                ids_npu, first = layers.to(device)[:, 1], heads
+            else:
+                ids_npu, first = ids.to(device), 0
+            out = torch.empty_like(expected, device=device)
+            args = (host.ptrs, lut, ids_npu, out, start, start + rows, first, heads, CHUNK_ROWS, cores)
             torch.ops._C_ascend.engram_pair79_lookup(*args)
-            torch.testing.assert_close(out[:, 0].cpu(), expected, rtol=0, atol=0)
+            torch.testing.assert_close(out.cpu().view(torch.int16), expected.view(torch.int16))
             if n == 6:
                 graph = torch.npu.NPUGraph()
                 with torch.npu.graph(graph):
                     torch.ops._C_ascend.engram_pair79_lookup(*args)
-                ids_npu.copy_(ids.flip(0).to(device)[:, 1])
+                ids_npu.copy_(ids.flip(0).to(device))
                 graph.replay()
-                torch.testing.assert_close(out[:, 0].cpu(), expected.flip(0), rtol=0, atol=0)
+                torch.testing.assert_close(out.cpu().view(torch.int16), expected.flip(0).view(torch.int16))
         with pytest.raises(RuntimeError, match="alphabet"):
             pack(torch.full_like(codes[:1], 17), scales[:1], host.tensor[:1])
         with pytest.raises(RuntimeError, match="E8M0"):

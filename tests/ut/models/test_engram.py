@@ -855,16 +855,6 @@ def test_pair79_indexed_shard_and_source_checks(tmp_path, monkeypatch, problem):
         table.load_checkpoint(tmp_path, key)
 
 
-def test_pair79_released_table_cannot_fall_back_to_plain_lookup():
-    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
-    torch.nn.Module.__init__(table)
-    table._pair79 = True
-    table._codes_uva = table._scales_uva = table._offload_pool = None
-    table.part_n_hash_cols = 1
-    with pytest.raises(RuntimeError, match="released"):
-        table.lookup(torch.zeros((1, 1), dtype=torch.long), torch.empty(1, 1, 256))
-
-
 @pytest.mark.parametrize("case", ["private", "follower", "failure", "disabled"])
 def test_pair79_host_registration_lifetime(monkeypatch, case):
     shared = case == "follower"
@@ -889,14 +879,7 @@ def test_pair79_host_registration_lifetime(monkeypatch, case):
         table.register_buffer(f"{name}_ptrs", holder.ptrs, persistent=False)
         return holder
 
-    def lookup(ptrs, lut, ids, out, start, end, first, heads, chunk_rows, cores):
-        assert ptrs is holder.ptrs
-        assert (start, end, first, heads, chunk_rows, cores) == (5, 12, 1, 1, npu.CHUNK_ROWS, 48)
-        assert lut.shape == (6248, 2) and lut.dtype == torch.float16
-        # Check the base-79 order at both ends and across the sign boundary.
-        assert lut[[0, 39 * 79 + 40, 6240]].tolist() == [[-120, -120], [0, 1], [120, 120]]
-        out.copy_(ids[:, first : first + heads, None] - start)
-
+    lookup = Mock()
     cls = embedding_mod.AscendParallelEngramEmbedding
     monkeypatch.setattr(cls, "_allocate_host_table", allocate)
     monkeypatch.setattr(torch.ops._C_ascend, "engram_pair79_pack", Mock(), raising=False)
@@ -916,11 +899,17 @@ def test_pair79_host_registration_lifetime(monkeypatch, case):
         assert table.weight_scale_inv is None
         assert torch.all(table.weight == (31 if shared else 0))
         assert getattr(table.weight, embedding_mod.HOST_OFFLOAD_STORAGE_ATTR) is holder.tensor
+        # Check the base-79 order even on CPU-only CI.
+        assert table._pair79_lut[[0, 39 * 79 + 40, 6240]].tolist() == [[-120, -120], [0, 1], [120, 120]]
         out = torch.empty((2, 1, 256), dtype=torch.bfloat16)
-        table.lookup(torch.tensor([[0, 5], [2, 11]]), out)
-        assert not out[0].any() and (out[1] == 6).all()
+        ids = torch.tensor([[0, 5], [2, 11]])
+        table.lookup(ids, out)
+        # TP rank 1 owns the second head and rows [5, 12).
+        lookup.assert_called_once_with(holder.ptrs, table._pair79_lut, ids, out, 5, 12, 1, 1, npu.CHUNK_ROWS, 48)
         table.close_host_offload()
         table.close_host_offload()
+        with pytest.raises(RuntimeError, match="released"):
+            table.lookup(ids, out)
         assert not table.weight.numel() and table._codes_uva is None
         assert "_codes_uva_ptrs" not in table._buffers and "_pair79_lut" not in table._buffers
     holder.close.assert_called_once_with()
