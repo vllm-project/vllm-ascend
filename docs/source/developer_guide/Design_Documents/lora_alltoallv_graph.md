@@ -14,13 +14,17 @@ supports unquantized MoE weights; quantized execution is rejected until its
 capacity-sized GMM contract is validated separately. The Torch extension and
 custom OPP must be rebuilt together. No new serving flag is introduced.
 
-The communication server is architecture-specific: A3 uses AICPU; A5 uses CCU.
-The kernel server type and host MC2 resource engine must agree. A5 tiling also
-supplies the payload datatype when preparing CCU resources. Adding the A5
-hardware capability alone is insufficient: the `ascend950` operator registration
-and the A5 custom-OPP build list must include `DeviceAllToAllV` as well.
-The host tiling value is the `HcclCommConfig::hcclOpExpansionMode` encoding
-(`6`, CCU scheduling), distinct from the kernel's `HCCL_SERVER_TYPE_CCU` value.
+Both A3 and A5 use the default AICPU server in `AscendC::Hccl`. A3 retains
+its existing MC2 engine value (`0`). For `ascend950`, the operator registers
+the AICPU server explicitly and supplies the AICPU engine (`2`) and payload
+datatype during tiling. This keeps the launch service and communication
+resources aligned without requiring `HCCL_OP_EXPANSION_MODE=CCU_SCHED`.
+
+On A5 with CANN 9.3.0.P253, MC2 rejects `HCCL_DETERMINISTIC=strict` during
+resource initialization. The default setting and `HCCL_DETERMINISTIC=true`
+both passed two-device replay. The latter does not guarantee strict reduction
+ordering. Batch-invariant mode sets `strict` in `vllm_ascend/batch_invariant.py`
+and remains incompatible with this path on the tested stack.
 
 ## Counts and capacity
 
@@ -68,21 +72,16 @@ manager or claim model-serving acceptance.
 
 The native transport previously passed 42 replay checks, 14 GMM valid-row
 checks and 56 pipeline checks on A3 with CANN 9.3.0.P253 and torch_npu
-2.13.0.post1. The C++ transport is unchanged by the scope reduction. Earlier
-Qwen/GLM model runs also used separate LoRA correctness/model patches; they are
-combination evidence recorded in [RFC #23427](https://github.com/vllm-project/vllm-ascend/issues/23427),
-not standalone acceptance of this isolated patch.
+2.13.0.post1. Earlier Qwen/GLM model runs used additional LoRA and model patches,
+as recorded in [RFC #23427](https://github.com/vllm-project/vllm-ascend/issues/23427).
+
+On two Ascend 950DT devices with the same CANN and torch_npu versions, the
+rebuilt AICPU OPP passed 56 native replay checks across FP16, BF16, FP32 and
+INT64 (seven count matrices per datatype per rank). The two-device regression
+passed 56 dispatch/GMM/combine checks across top-k 1 and 2, uneven and empty
+sources, and changing routes and adapter slots. These are checks within one
+pytest case. Model-level FULL decode on A5 still needs separate validation.
 
 Capacity buffers reserve additional memory; sorting and masks visit their full
 capacity while communication and expert matmuls use valid counts. Production
-performance and peak memory still require measurement. A3/BF16 evidence does
-not establish A5 or quantized FULL acceptance. A5 validation must use the CCU
-operator and real two-device capture/replay; compiling the A3 AICPU kernel for
-an A5 target does not establish that its communication resources can run.
-
-The A5 follow-up passed 66 focused CPU tests and built the custom OPP and Torch
-binding on CANN 9.3.0.P253. Its two-device native call reached CCU allocation but
-failed before capture: `CcuJettyMgr::GetAvailableBatch` reported unavailable CCU
-channels, and `HcclAllocComResourceByTilingV2` returned 4. A5 graph replay and
-model FULL decode acceptance remain incomplete; package build success is not
-a runtime pass.
+performance and peak memory still require measurement.

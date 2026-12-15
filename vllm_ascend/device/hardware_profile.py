@@ -64,7 +64,7 @@ class HardwareCapability(Enum):
     # Register fake/meta implementations for the custom BGMV and SGMV LoRA ops.
     BGMV_SGMV_META_REGISTRATION = auto()
     # CANN 9.3 AscendC AlltoAllV consumes device counts during full graph replay.
-    # Requires the packaged DeviceAllToAllV custom operator (A3 AICPU / A5 CCU).
+    # Requires the packaged DeviceAllToAllV custom operator on A3 or A5.
     MOE_DEVICE_COUNT_ALLTOALLV = auto()
     # SK scatter kernel for paged cache writes (A2/A3/A5 ABI).
     SCATTER_ND_CACHE_STORE = auto()

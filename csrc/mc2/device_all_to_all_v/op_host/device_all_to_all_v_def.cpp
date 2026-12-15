@@ -35,6 +35,7 @@ class DeviceAllToAllV : public OpDef {
     this->AICore().AddConfig("ascend910_93", config);
     this->AICore().AddConfig("ascend950", config);
     this->MC2().HcclGroup("group");
+    this->MC2().HcclServerType(HcclServerType::AICPU, "ascend950");
   }
 };
 OP_ADD(DeviceAllToAllV);

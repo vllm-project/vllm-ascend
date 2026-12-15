@@ -165,7 +165,7 @@ def test_device_count_alltoallv_graph_replay(tmp_path):
     from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
     if not get_current_hardware_profile().supports(HardwareCapability.MOE_DEVICE_COUNT_ALLTOALLV):
-        pytest.skip("Device-count AlltoAllV requires an A3 custom-operator build")
+        pytest.skip("Device-count AlltoAllV requires an A3 or A5 custom-operator build")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
