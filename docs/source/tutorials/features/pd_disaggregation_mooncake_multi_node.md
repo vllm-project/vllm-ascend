@@ -465,28 +465,6 @@ execute READs in the transfer pool, and wait for submitted READs to finish befor
 reporting a failed receive. Request mode avoids the batch completion barrier but
 can increase READ call overhead; compare both modes under the same workload.
 
-##### Run every request as a virtual decode benchmark
-
-On each rank of a dedicated Decode group, enable `local_decode_benchmark`
-in the `MooncakeConnectorV2` connector configuration:
-
-```bash
---kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_connector_extra_config":{"local_decode_benchmark":true}}'
-```
-
-Send ordinary generation requests directly to D, including requests from
-`vllm bench serve`. No `--extra-body` or prefill service is needed. Both pull
-and layerwise push replace **every** request's KV transfer parameters with
-virtual prefill settings, even if the caller supplied real producer metadata.
-Do not route production traffic or requests from a PD proxy to this group.
-
-The option defaults to `false` and accepts a JSON boolean. Enabling it requires
-`kv_consumer`. Normal Mooncake startup still applies. Virtual prefill restores
-no cache groups. When KV cache zeroing is enabled, the scheduler keeps newly
-allocated external attention blocks eligible for zeroing, including recycled
-Indexer pages. Local prefix hits are preserved. The skipped prompt KV is
-never transferred, so do not use the outputs for accuracy tests.
-
 ### 5.3 QoS Configuration {: #qos-configuration}
 
 Set `qos_priority` in the transfer initiator's `kv_connector_extra_config`.
