@@ -47,6 +47,7 @@ def _make_runner(
             seq_lens_np=seq_lens_cpu.numpy(),
         ),
         num_computed_tokens_event=event,
+        pcp_manager=None,
         speculator=object(),
         sync_spec_pp_cpu_counts=False,
         _can_skip_spec_cpu_length_sync=lambda: skip_sync,
@@ -160,3 +161,18 @@ def test_update_seq_lens_randomized_expected_values(seed):
         [expected_counts[mapping[req_id]] + num_scheduled[req_id] for req_id in req_ids], dtype=np.int32
     )
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_np[:num_reqs], expected_seq_lens)
+
+
+def test_skip_sync_returns_independent_counts_in_batch_order():
+    runner = _make_runner(3, {"x": 0, "y": 2}, skip_sync=True)
+    mirror = runner.req_states.num_computed_tokens_cpu
+    mirror[:] = torch.tensor([7, 99, 11])
+    output = _make_scheduler_output({"x": 2, "y": 4})
+    batch = _make_batch_state(runner, output, ["y", "x"])
+    counts = NPUModelRunner._update_seq_lens_cpu(runner, output, batch)
+    mirror.zero_()
+    assert counts.tolist() == [11, 7]
+    assert runner.input_buffers.seq_lens_np.tolist() == [15, 9, 0]
+    runner.num_computed_tokens_event.synchronize.assert_not_called()
+    runner.pcp_manager = object()
+    assert NPUModelRunner._update_seq_lens_cpu(runner, output, batch) is None

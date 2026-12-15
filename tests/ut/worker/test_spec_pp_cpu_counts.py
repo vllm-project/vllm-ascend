@@ -367,6 +367,7 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
 
 def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
     runner = fa3_runner
+    runner.pcp_manager = None
     runner.initialize_spec_cpu_length_sync()
     backend = runner.speculator.attn_groups[0][0].backend
     backend.full_cls_name.reset_mock()

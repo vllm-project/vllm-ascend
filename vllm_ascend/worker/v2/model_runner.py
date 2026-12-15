@@ -1207,7 +1207,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        gathered_counts = self._update_seq_lens_cpu(scheduler_output, batch_req_state)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1385,7 +1385,9 @@ class NPUModelRunner(GPUModelRunner):
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
-        num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
+        num_computed_tokens_np = (
+            gathered_counts if gathered_counts is not None else self.req_states.num_computed_tokens_np[idx_mapping_np]
+        )
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
@@ -1827,6 +1829,11 @@ class NPUModelRunner(GPUModelRunner):
                 d2h_num_computed_tokens_cpu = self.num_computed_tokens_cpu.numpy()
                 num_computed_tokens_cpu[cached_indices] = d2h_num_computed_tokens_cpu[cached_indices]
 
+        if self.speculator is not None and self._can_skip_spec_cpu_length_sync() and self.pcp_manager is None:
+            counts = num_computed_tokens_cpu[batch_req_state.idx_mapping_np]
+            np.add(counts, batch_req_state.num_scheduled_tokens, out=self.input_buffers.seq_lens_np[: len(req_ids)])
+            return counts
+
         # Without a CPU consumer, retain the upstream optimistic upper bound.
         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
         self.input_buffers.seq_lens_np[: len(req_ids)] = (
@@ -2016,6 +2023,9 @@ def early_num_computed_tokens_copy(model_runner):
     # tiling is integrated and all affected target/draft consumers can use
     # device-resident sequence lengths; the CPU snapshot is then unneeded.
     issue_copy = model_runner.speculator is not None or model_runner.sync_spec_pp_cpu_counts
+    if issue_copy and model_runner._can_skip_spec_cpu_length_sync():
+        yield
+        return
     model_state = model_runner.model_state
     orig_postprocess_state = model_state.postprocess_state
 
