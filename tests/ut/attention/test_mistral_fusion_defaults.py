@@ -60,7 +60,7 @@ def test_key_fusion_dispatch(overrides, eligible):
         "_select_k_rope_fusion",
         {
             "torch": torch,
-            "DeviceOperator": SimpleNamespace(try_mistral_mla_key_rope=fuse_rope),
+            "DeviceOperator": SimpleNamespace(mistral_mla_key_rope=fuse_rope),
             "get_forward_context": lambda: SimpleNamespace(cudagraph_runtime_mode=mode),
             "CUDAGraphMode": GraphMode,
         },
@@ -176,7 +176,7 @@ def test_indexer_falls_back_when_device_declines_fusion():
         relative,
         "AscendMistralIndexerBackend",
         "_project_query_and_weights",
-        {"torch": torch, "DeviceOperator": SimpleNamespace(try_mistral_indexer_query=fused)},
+        {"torch": torch, "DeviceOperator": SimpleNamespace(mistral_indexer_query=fused)},
     )
     query = torch.zeros(3, 32, 128)
     weights = torch.zeros(3, 32)
@@ -210,9 +210,9 @@ def test_indexer_falls_back_when_device_declines_fusion():
 @pytest.mark.parametrize(
     "method,module,wrapper,arg_count",
     [
-        ("try_mistral_mla_query", "mla_q", "try_ssmax_split_rope", 6),
-        ("try_mistral_mla_key_rope", "mla_k_rope", "try_slice_k_rope", 3),
-        ("try_mistral_indexer_query", "indexer_q", "try_fused_indexer_query", 7),
+        ("mistral_mla_query", "mla_q", "try_ssmax_split_rope", 6),
+        ("mistral_mla_key_rope", "mla_k_rope", "try_slice_k_rope", 3),
+        ("mistral_indexer_query", "indexer_q", "try_fused_indexer_query", 7),
     ],
 )
 def test_mistral_device_operator_dispatch(monkeypatch, method, module, wrapper, arg_count):

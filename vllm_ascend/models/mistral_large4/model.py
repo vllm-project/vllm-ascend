@@ -340,7 +340,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             and attn_metadata.num_decode_tokens > 0
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
         ):
-            return DeviceOperator.try_mistral_mla_key_rope
+            return DeviceOperator.mistral_mla_key_rope
         return None
 
     def _prepare_sfa_query(
@@ -367,7 +367,7 @@ class AscendMistralMLAAttention(MistralMLAAttention):
             if log_positions.shape[0] != q.shape[0]:
                 log_positions = log_positions[: q.shape[0]]
             if decode_only and use_rope and self.qk_nope_head_dim == self.qk_rope_head_dim == 64:
-                fused = DeviceOperator.try_mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
+                fused = DeviceOperator.mistral_mla_query(q, log_positions, ssmax.s, ssmax.b, cos, sin)
                 if fused is not None:
                     return fused
 
@@ -577,7 +577,7 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
 
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         log_positions = self._step_log_positions(q.shape[0])
-        fused = DeviceOperator.try_mistral_indexer_query(
+        fused = DeviceOperator.mistral_indexer_query(
             q, weights, log_positions, self.ssmax.s, self.ssmax.b, cos, sin
         )
         if fused is not None:

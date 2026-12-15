@@ -870,6 +870,7 @@ class NPUPlatform(Platform):
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")
             return
 
+        _validate_model_config(vllm_config.model_config)
         _normalize_sleep_backend(vllm_config.model_config)
 
         # vLLM #61392 folds `compress_ratios` into `layer_types`/`compress_rates`.
@@ -1124,6 +1125,15 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
         ", ".join(gqa_layer_ids),
         cache_config.cache_dtype,
     )
+
+
+def _validate_model_config(model_config: ModelConfig) -> None:
+    is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
+        model_config.architecture == "PixtralForConditionalGeneration"
+        and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
+    )
+    if is_mistral_large4 and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+        raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
 
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
