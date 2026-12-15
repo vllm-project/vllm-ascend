@@ -38,7 +38,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
-| `ascend_fusion_config.qwen_add_rms_norm_moe` | `"off"`, `"auto"`, `"required"` | `"off"` | Optional A3 single-device Qwen AddRmsNorm + complete MoE. `auto` keeps the original path for unsupported layers/calls; `required` rejects unsupported target layers. See [Qwen fused MoE](#qwen-fused-moe). |
+| `ascend_fusion_config.qwen_add_rms_norm_moe` | `"off"`, `"auto"`, `"required"` | `"off"` | Optional A3 single-device Qwen AddRmsNorm + complete MoE on dedicated P nodes only. `auto` keeps the original path for unsupported layers/calls; `required` rejects unsupported target layers. See [Qwen fused MoE](#qwen-fused-moe). |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -588,7 +588,10 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 The optional A3 ARM64 `QwenAddRmsNormMoe` backend replaces post-attention
 AddRmsNorm and the complete routed/shared MoE in the Qwen3.5/3.6 main decoder.
-The same adapter serves prefill and decode. It does not change attention or MTP.
+It is enabled only on dedicated P nodes (resolved KV producer and not KV
+consumer). D nodes, mixed-role engines and instances without KV transfer keep
+the original MoE path, even when the setting is `required`. This does not
+change attention or MTP.
 Existing `fusion_ops_gmmswigluquant` only controls a smaller expert operation;
 this complete norm/MoE backend needs its own opt-in and fallback policy.
 
@@ -597,6 +600,7 @@ this complete norm/MoE backend needs its own opt-in and fallback policy.
 TASK_QUEUE_ENABLE=0 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w4a8 \
   --quantization ascend \
   --compilation-config '{"mode":3,"cudagraph_mode":"PIECEWISE"}' \
+  --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_buffer_device":"npu","kv_port":31400,"engine_id":"p0","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":1,"tp_size":1}}}' \
   --additional-config '{"ascend_fusion_config":{"qwen_add_rms_norm_moe":"auto"}}'
 ```
 
@@ -604,7 +608,7 @@ TASK_QUEUE_ENABLE=0 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w4a8 \
 |------|----------|
 | `off` | Default; original norm/MoE path, without importing FlashInfer. |
 | `auto` | Prepare eligible layers at load time; unsupported layers/calls retain the original path and log a reason. |
-| `required` | Reject unsupported target main-model layers at load time or invalid calls before launch. MTP and diagnostic balanced-routing calls retain their original path. |
+| `required` | On P nodes, reject unsupported target main-model layers or invalid calls before launch. Non-P nodes, MTP and diagnostic balanced-routing calls retain their original path. |
 
 Initial support is **A3 only**, with TP/EP/DP/PP/PCP/DCP sizes one,
 no sequence parallelism, LoRA, EPLB, expert offload or MegaMoE. The routed
@@ -612,11 +616,16 @@ experts must be per-channel signed W4A8 with standard SiLU, BF16 router/shared
 experts, softmax plus renormalized TopK, and no routing transforms or bias.
 Supported dimensions are H=2048/4096, I=512/1024, E=256/512, TopK=8/10 and
 1 <= T <= 32768. Shared and routed experts must have the same I.
-In particular, DP2 with local routed I=256 falls back, even with EP disabled.
-Both P and D use **PIECEWISE** when this feature is enabled and graphs are
+These parallel and shape restrictions apply to P fusion eligibility. D always
+uses its original path, including the DP2 local routed-I256 configuration.
+P nodes use **PIECEWISE** when this feature is enabled and graphs are
 requested. Full/hybrid graph modes are changed to PIECEWISE with
 `CompilationMode.VLLM_COMPILE`; breakable full graphs are disabled for this
 integration. Explicit graph mode NONE or `--enforce-eager` remains eager.
+D graph/compilation modes are unchanged. The D path does not load FlashInfer,
+prepare/fingerprint/alias its weights, register MoE boundaries or probe fused
+workspace. Resolved connector role properties also handle MultiConnector;
+any consumer role excludes the instance from fusion.
 
 The boundary `vllm::ascend_qwen_moe_eager` is registered in `splitting_ops`.
 Dynamo traces its fake output shapes; the real boundary executes outside
@@ -668,7 +677,8 @@ pytest -sv tests/e2e/pull_request/two_card/test_qwen_fused_moe_fallback.py
 The single-card smoke checks allocation sharing, unchanged NZ/ND descriptors,
 original GMM results before/after aliasing and after fused execution, plus signed
 sparse weights against an independent CPU reference. The one-card model test requires the actual W4A8 checkpoint and
-checks that all 40 target layers are prepared in eager and graph-enabled runs.
+checks 40 prepared layers on P and zero on D in eager and graph-enabled runs.
+D uses its original FULL_DECODE_ONLY graph setting in that test.
 The operator test uses the production FX partitioner, captures only the two
 surrounding pieces, and runs the eager MoE between replays with changed inputs. Two-card tests
 compare `auto` with `off` under TP2 with/without EP. Adding these tests does not

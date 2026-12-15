@@ -271,7 +271,7 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
             hidden_states = sp_reduce_scatter(hidden_states)
 
         # The upstream MoE entry has no residual/norm hook. Keep the optional
-        # boundary here until upstream exposes it; P and D share this adapter.
+        # boundary here until upstream exposes it; only P prepares this adapter.
         adapter = getattr(self, "_qwen_moe_adapter", None)
         if adapter is not None:
             hidden_states, residual = adapter.run(hidden_states, residual)

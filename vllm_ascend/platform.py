@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config, is_qwen_moe_prefill_node
 from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -1626,7 +1626,7 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
 
 
 def _configure_qwen_moe_piecewise(vllm_config, ascend_config) -> None:
-    """Use graph pieces around the non-capturable complete MoE on P and D."""
+    """Use graph pieces around the non-capturable complete MoE on P only."""
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 
@@ -1635,13 +1635,14 @@ def _configure_qwen_moe_piecewise(vllm_config, ascend_config) -> None:
     compilation = vllm_config.compilation_config
     if (
         fusion not in ("auto", "required")
+        or not is_qwen_moe_prefill_node(vllm_config)
         or model.hf_text_config.model_type != "qwen3_5_moe_text"
         or model.enforce_eager
         or compilation.cudagraph_mode == CUDAGraphMode.NONE
     ):
         return
     if compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE:
-        logger.info("Qwen fused MoE uses PIECEWISE on P and D; its eager boundary is excluded from capture")
+        logger.info("Qwen fused MoE uses PIECEWISE on P; its eager boundary is excluded from capture")
     compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
     compilation.mode = CompilationMode.VLLM_COMPILE
     # This integration uses explicit FX partitions, not breakable full graphs.
@@ -1761,7 +1762,6 @@ def _setup_compile_backend(
         # class attribute may still hold the pre-modification value after spawn.
         compilation_config.splitting_ops.extend(
             [
-                "vllm::ascend_qwen_moe_eager",
                 "vllm::mla_forward",
                 "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
@@ -1771,6 +1771,8 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
+        if is_qwen_moe_prefill_node(vllm_config):
+            compilation_config.splitting_ops.append("vllm::ascend_qwen_moe_eager")
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.

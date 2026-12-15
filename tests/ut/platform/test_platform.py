@@ -1080,7 +1080,8 @@ def test_visible_device_id_to_physical_device_id():
         CUDAGraphMode.NONE,
     ],
 )
-def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
+@pytest.mark.parametrize("prefill_node", [False, True])
+def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode, prefill_node):
     compilation_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
         cudagraph_mode=mode,
@@ -1089,6 +1090,7 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     )
     config = SimpleNamespace(
         compilation_config=compilation_config,
+        kv_transfer_config=SimpleNamespace(is_kv_producer=prefill_node, is_kv_consumer=not prefill_node),
         additional_config={"ascend_compilation_config": {}},
         model_config=SimpleNamespace(enforce_eager=False),
         parallel_config=SimpleNamespace(
@@ -1107,7 +1109,13 @@ def test_setup_compile_backend_scopes_attention_splitting_to_piecewise(mode):
     expected_count = int(mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE))
     assert compilation_config.splitting_ops.count("vllm::glm5next_kda_forward_with_output") == expected_count
     assert compilation_config.splitting_ops.count("vllm::dsa_v41_forward") == expected_count
-    assert compilation_config.splitting_ops.count("vllm::ascend_qwen_moe_eager") == expected_count
+    assert compilation_config.splitting_ops.count("vllm::ascend_qwen_moe_eager") == expected_count * prefill_node
+    for op in (
+        "vllm::qwen_gdn_attention_core_norm_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+        "vllm::qwen_gdn_packed_attention_core_norm_with_output",
+    ):
+        assert compilation_config.splitting_ops.count(op) == expected_count
     if mode in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY):
         assert compilation_config.splitting_ops == []
 

@@ -668,9 +668,9 @@
 #       The optional complete residual/norm/MoE backend is non-capturable and
 #       upstream's MoE-only interface cannot expose this residual boundary.
 #    How:
-#       Prepared main-model layers call an opaque eager split op. PIECEWISE
+#       Prepared P-node main-model layers call an opaque eager split op. PIECEWISE
 #       captures surrounding regions; the split checks fusion/fallback per call.
-#       Other layers retain the original decoder path, including SP and MTP.
+#       D nodes and other layers retain the original path, including SP and MTP.
 #    Related PR: https://github.com/vllm-project/vllm-ascend/pull/25946
 #    Future Plan:
 #       Remove this branch when upstream exposes a residual/norm/MoE boundary.
