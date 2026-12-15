@@ -763,7 +763,7 @@ def _make_dsa_gate_projection(g_proj: nn.Module, group: GroupCoordinator, num_he
     return begin_gate
 
 
-class AscendKimiDSAAttention(AscendKimiMLAAttention):
+class AscendKimiDSAAttention(AscendKimiMLAAttention, DeepseekV2MLAAttention):
     """Kimi projections and output gate on the shared GLM/DeepSeek SFA stack."""
 
     def __init__(self, config, vllm_config: VllmConfig, prefix: str, topk_indices_buffer) -> None:

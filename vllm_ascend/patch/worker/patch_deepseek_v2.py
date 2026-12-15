@@ -38,7 +38,8 @@ def _find_topk_indices_buffer(layers: Iterable[object]) -> torch.Tensor | None:
     forwards to the attention impl, so every local MLA layer reports it --
     including layers that build no ``Indexer`` (shared-indexer and IndexCache
     skip layers). Upstream's wrapper only carries the attribute when an
-    indexer exists, so fall back to the impl for those wrappers.
+    indexer exists, so fall back to ``wrapper.mla_attn.impl`` for those
+    wrappers.
     """
     for layer in layers:
         wrapper = getattr(getattr(layer, "self_attn", None), "mla_attn", None)
