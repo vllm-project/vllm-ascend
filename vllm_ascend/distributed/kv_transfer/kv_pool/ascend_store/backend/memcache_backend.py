@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
     layerwise_cp_layout_digest,
+    projected_pp_owners,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
@@ -331,11 +332,22 @@ class MemcacheBackend(Backend):
         corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes
         ]
-        namespace = (
-            _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if separate_dcp_shards or corrected_state_spans
-            else ""
-        )
+        owners = None
+        identity = getattr(kv_cache_config, "layerwise_cp_identity", None)
+        if separate_dcp_shards and pp_size > 1 and identity is not None:
+            spans, digest = identity
+            if tuple(grouped_block_size) != spans:
+                raise ValueError("Layerwise block spans disagree with the engine cache plan")
+            # An old writer could commit an empty projection. Isolate its keys.
+            namespace = f"{_PCP_DCP_KEY_NAMESPACE}:{digest}-pp-owners-v2"
+            presence = getattr(kv_cache_config, "worker_group_presence", None)
+            if presence is not None:
+                owners = projected_pp_owners(presence, pp_size, pcp_size, num_groups)
+                logger.debug("Layerwise PP owners=%s spans=%s", owners, grouped_block_size)
+        elif separate_dcp_shards or corrected_state_spans:
+            namespace = _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+        else:
+            namespace = ""
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
@@ -349,6 +361,7 @@ class MemcacheBackend(Backend):
             dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
+            group_pp_ranks=owners,
         )
 
     def __init__(
@@ -564,7 +577,17 @@ class MemcacheBackend(Backend):
             )
             return [0] * len(keys)
         assert self.store is not None
-        return self.store.batch_is_exist(keys)
+        # Keep each MMC RPC bounded after PP/DCP key expansion.
+        if len(keys) <= 512:
+            return self.store.batch_is_exist(keys)
+        values = []
+        for start in range(0, len(keys), 512):
+            batch = keys[start : start + 512]
+            result = self.store.batch_is_exist(batch)
+            if result is None or len(result) != len(batch):
+                raise ValueError("Incomplete MMC existence response")
+            values.extend(result)
+        return values
 
     def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._lazy_init and not self._store_initialized:

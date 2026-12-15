@@ -25,6 +25,22 @@ from vllm_ascend.patch.platform.patch_dyntra_lb_core import _print_rank_0 as dyn
 _PATCHED = False
 
 _OriginalRunEngineCore = EngineCoreProc.run_engine_core
+_original_scheduler_config = _engine_core_mod.generate_scheduler_kv_cache_config
+
+
+def _scheduler_config_with_pp_owners(kv_cache_configs):
+    """Keep worker membership lost when Core copies the first worker's config."""
+    cfg = _original_scheduler_config(kv_cache_configs)
+    if getattr(cfg, "layerwise_cp_identity", None) is not None:
+        # Remove this adapter when Core exposes projected ownership to connectors.
+        if any(
+            getattr(worker, "layerwise_cp_identity", None) != cfg.layerwise_cp_identity for worker in kv_cache_configs
+        ):
+            raise ValueError("Layerwise workers disagree on cache layout")
+        cfg.worker_group_presence = tuple(
+            tuple(bool(group.layer_names) for group in worker.kv_cache_groups) for worker in kv_cache_configs
+        )
+    return cfg
 
 
 def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
@@ -64,6 +80,7 @@ def _apply_patch() -> None:
     # 1. Patch EngineCore.__init__ by _apply_profiling_patches
     # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
+    _engine_core_mod.generate_scheduler_kv_cache_config = _scheduler_config_with_pp_owners
 
 
 _apply_patch()
