@@ -22,8 +22,6 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 
 try:
     import triton  # type: ignore[import-untyped]
@@ -34,13 +32,6 @@ except ImportError:
     _HAS_TRITON = False
 
 
-def _use_triton_shrink() -> bool:
-    # The extra launch overhead can outweigh the device savings in eager mode.
-    return (
-        HAS_TRITON and _lora_is_capturing() and get_ascend_device_type() in (AscendDeviceType.A3, AscendDeviceType.A5)
-    )
-
-
 def bgmv_shrink(
     inputs: torch.Tensor,
     lora_a_weights: torch.Tensor,
@@ -48,11 +39,6 @@ def bgmv_shrink(
     lora_indices_tensor: torch.Tensor,
     scaling: float = 1.0,
 ):
-    if _use_triton_shrink():
-        from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
-
-        if try_lora_shrink(inputs, lora_a_weights, output_tensor, lora_indices_tensor, scaling):
-            return
     return torch.ops._C_ascend.bgmv_shrink(
         inputs,
         lora_a_weights,
@@ -107,13 +93,6 @@ def sgmv_shrink(
     token_nums: int,
     scaling: float,
 ):
-    if _use_triton_shrink():
-        from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
-
-        if try_lora_shrink(
-            inputs, lora_a_weights, output_tensor, lora_indices_tensor, scaling, seq_len_tensor, max_seq_length
-        ):
-            return
     return torch.ops._C_ascend.sgmv_shrink(
         inputs, lora_a_weights, lora_indices_tensor, seq_len_tensor, output_tensor, scaling
     )
@@ -529,8 +508,19 @@ def lora_linear(
     kernel_shape_supported = all(size >= rank for size in output_slices)
     matmul_available = wrapper._single_lora_mask is not None
     use_kernel = (not wrapper._single_lora_slot or not packed) and (kernel_shape_supported or not matmul_available)
+    # Keep the existing single-slot packed path, except when it would
+    # round a mixed-dtype result or cannot handle a narrow slice.
+    if getattr(wrapper, "_use_triton_lora", False):
+        use_kernel = not (
+            HAS_TRITON
+            and wrapper._single_lora_slot
+            and packed
+            and kernel_shape_supported
+            and y.dtype == lora_b_stacked[0].dtype
+            and add_inputs
+        )
     if use_kernel:
-        wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices)
+        wrapper._lora_linear_kernel(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, add_inputs)
     else:
         if wrapper._single_lora_slot and _try_lora_linear_triton(
             wrapper,

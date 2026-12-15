@@ -27,58 +27,6 @@ def _patch_c_ascend(**ops):
     return patch.object(torch.ops, "_C_ascend", fake, create=True)
 
 
-@pytest.mark.parametrize("segmented", [False, True])
-@pytest.mark.parametrize(
-    "device,capturing,triton_available,supported",
-    [
-        ("A3", True, True, True),
-        ("A5", True, True, True),
-        ("A3", False, True, True),
-        ("A2", True, True, True),
-        ("A5", True, False, True),
-        ("A3", True, True, False),
-    ],
-)
-def test_shrink_dispatch(segmented, device, capturing, triton_available, supported):
-    x = torch.ones(3, 16)
-    a = torch.ones(2, 8, 16)
-    a[1].mul_(2)
-    out = torch.zeros(3, 8)
-    ids = torch.tensor([0, 1] if segmented else [0, 1, 1])
-    lengths = torch.tensor([1, 2])
-
-    def project(inputs, weights, output, indices, scale, seq_lens=None, max_len=0):
-        if not supported:
-            return False
-        mapping = indices.repeat_interleave(seq_lens) if seq_lens is not None else indices
-        output.copy_(torch.bmm(weights[mapping], inputs.unsqueeze(-1)).squeeze(-1) * scale)
-        return True
-
-    fake = SimpleNamespace(try_lora_shrink=Mock(side_effect=project))
-    native = Mock()
-    with (
-        patch.dict("sys.modules", {"vllm_ascend.ops.triton.lora_shrink": fake}),
-        # The package can import even when vLLM has no active Triton driver.
-        patch.object(lora_ops, "_HAS_TRITON", True),
-        patch.object(lora_ops, "HAS_TRITON", triton_available),
-        patch.object(lora_ops, "_lora_is_capturing", return_value=capturing),
-        patch.object(lora_ops, "get_ascend_device_type", return_value=lora_ops.AscendDeviceType[device]),
-        _patch_c_ascend(sgmv_shrink=native, bgmv_shrink=native),
-    ):
-        if segmented:
-            lora_ops.sgmv_shrink(x, a, out, torch.tensor([0, 1]), lengths, ids, 2, 2, 3, 0.5)
-        else:
-            lora_ops.bgmv_shrink(x, a, out, ids, 0.5)
-
-    attempt = device in ("A3", "A5") and capturing and triton_available
-    assert fake.try_lora_shrink.called == attempt
-    if attempt and supported:
-        torch.testing.assert_close(out, torch.tensor([8.0, 16.0, 16.0]).view(-1, 1).expand_as(out))
-        native.assert_not_called()
-    else:
-        native.assert_called_once()
-
-
 def test_bgmv_shrink_forwards_scale_in_kernel_order() -> None:
     shrink = Mock(return_value="shrink")
     inputs = torch.ones(2, 4)

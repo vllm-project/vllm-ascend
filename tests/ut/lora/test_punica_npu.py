@@ -123,6 +123,51 @@ def test_punica_init_selects_backend_and_capture_dispatch(
     routes["decode" if expected_route == "prefill" else "prefill"].assert_not_called()
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_lora_without_native_schemas(device_type):
+    from vllm_ascend.lora import triton_ops
+
+    with (
+        patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=device_type),
+        patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
+        patch.object(torch.ops, "_C_ascend", SimpleNamespace(), create=True),
+        patch.object(triton_ops, "HAS_TRITON", False),
+    ):
+        wrapper = PunicaWrapperNPU(4, 4, torch.device("cpu"))
+        wrapper._sampler_indices[:3].copy_(torch.tensor([1, -1, 0]))
+        x = torch.ones(3, 16, dtype=torch.bfloat16)
+        a = torch.ones(2, 1, 8, 16, dtype=torch.bfloat16)
+        b = torch.ones(2, 1, 2, 8, dtype=torch.bfloat16)
+        b[1].mul_(2)
+        # Keep the base logits in FP32, even for a padded vocabulary.
+        logits = torch.full((3, 9), 0.0001)
+        expected = logits.clone()
+        expected[0, :2] += 128
+        expected[2, :2] += 64
+        wrapper.add_lora_logits(logits, x, a, b, 0.5)
+        torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+
+        # Reuse the captured tensor views as the live segment count grows and shrinks.
+        wrapper._in_graph_mode = lambda: True
+        wrapper.indices_len[0] = 4
+        with patch.object(wrapper, "_update_base_metadata"):
+            for i, route in enumerate(([0, 0, 0, 0], [1, -1, 0, 1], [0, 0, 1, 1])):
+                wrapper._token_lora_indices.copy_(torch.tensor(route))
+                mapping = SimpleNamespace(is_prefill=True, index_mapping=[s + 1 for s in route])
+                wrapper.update_metadata(mapping, [1, 2], 2, 10)
+                if i == 0:
+                    metadata = wrapper._sgmv_metadata(4)
+                buf = torch.zeros(4, 8)
+                out = torch.full((4, 5), -7.0)
+                wrapper.sgmv_shrink(torch.ones(4, 16), a, buf, *metadata, 0.5)
+                wrapper.sgmv_expand_slice(buf, b, out, *metadata, 1, 2, False)
+                expected = torch.full_like(out, -7.0)
+                for row, slot in enumerate(route):
+                    if slot >= 0:
+                        expected[row, 1:3] = 64 * (slot + 1)
+                torch.testing.assert_close(out, expected)
+
+
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:
     with (
         patch(

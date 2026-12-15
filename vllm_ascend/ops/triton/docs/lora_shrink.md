@@ -2,10 +2,10 @@
 
 ## Description
 
-- **Function**. Project each token through its selected LoRA A matrix into the existing FP32 buffer. The Punica caller still runs AscendC Expand.
+- **Function**. Project each token through its selected LoRA A matrix into the existing FP32 buffer. The Punica caller uses [Triton Expand](lora_expand.md) for the B projection.
 - **Formula**. For an active row `t` with slot `s`, compute `out[t, j] = scale * sum_h(x[t, h] * a[s, j, h])`. Inactive rows retain their previous contents.
 - **Algorithm flow**. BGMV uses one reduction per output or a block of rank rows sharing one activation. For sufficiently large batches with one or two slots, it projects a tile through each matrix with FP32 accumulation and selects by device ID. SGMV finds segment starts from device lengths. It uses vector reductions through four tokens and tiled dot products otherwise. Each program owns disjoint output elements.
-- **Supported modes**. A3 and A5 graph capture on the direct LoRA path, with Triton installed and native Expand registered. The existing Eager, Torch, single-slot fused and packed paths keep their dispatch. A decode-only graph does not capture Eager prefill.
+- **Supported modes**. A3 and A5 Eager and graph execution. The existing A3 single-slot packed optimization remains available for eligible same-dtype linear projections.
 
 ## Parameters
 
@@ -25,13 +25,13 @@ The Python entry point is [try_lora_shrink](../lora_shrink.py). It returns wheth
 
 - All tensors reside on one NPU. Output must not alias any input. H exceeds R. Supported R values are 1, 2, 4, 8, 16, 32 and 64, including TP-local ranks. Empty input is a no-op.
 - The caller supplies slots below S, with negative IDs for disabled rows. Nonnegative active lengths sum to T. Shapes and addresses stay fixed during replay. IDs and lengths may change in place. The dot kernel loops over additional tiles when a segment grows beyond the hint.
-- Punica can update fewer segments than it captured. Entries after the live prefix may still contain earlier lengths and start offsets. SGMV sums lengths in blocks of 128 to match native Expand, clips work at T and skips stale segments before matrix multiplication. A replay that needs more segments than the captured metadata capacity needs a different graph.
-- Launch dimensions are capped at 65535 programs. Vector BGMV uses a grid-stride loop. Unsupported layouts or grid sizes return false before launch and retain the native implementation. No host read of device routing data is required.
+- Punica can update fewer segments than it captured. Entries after the live prefix may still contain earlier lengths and start offsets. Punica reserves up to one segment per row within the configured capacity and clears inactive lengths. Both projections sum lengths in blocks of 128, clip work at T and skip stale segments before matrix multiplication.
+- Launch dimensions are capped at 65535 programs. Vector BGMV uses a grid-stride loop. Unsupported layouts or grid sizes return false before launch and use the bounded Torch fallback. No host read of device routing data is required.
 - Hidden size, rank, tile dimensions and the small BGMV dot slot count specialize the kernels. A new combination can incur JIT compilation on first use. Token counts, strides and segment counts are runtime inputs or grid dimensions.
 
 ## Origin and Differences
 
-- **Origin**. New Triton implementations of the direct Punica Shrink operations. [lora_ops.py](../../../lora/lora_ops.py) retains the original native calls as the fallback.
+- **Origin**. New Triton implementations of the direct Punica Shrink operations. [Punica bindings](../../../lora/triton_ops.py) use a static-shape Torch fallback when Triton is unavailable or a layout is unsupported.
 - **Differences**. The kernels accept padded input rows, accumulate in FP32 and read changing adapter routes on device. Expand, routing, weight storage and the output allocation are unchanged.
 
 ## Test Cases
@@ -40,5 +40,5 @@ Run the single-card replay tests on A3 or A5. They compare the projection to a p
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_shrink.py
-pytest -q tests/ut/lora/test_lora_ops.py
+pytest -q tests/ut/lora/test_punica_npu.py
 ```
