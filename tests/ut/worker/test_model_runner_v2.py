@@ -441,7 +441,7 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         # Release looks up each count by request ID after sorting.
         runner.adaptive_verification = SimpleNamespace(
             _batch_budget=(
@@ -461,7 +461,7 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
         base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
@@ -3429,7 +3429,7 @@ def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
         _batch_budget=(
             ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.34.0")
+            if vllm_version_is("0.35.0")
             else (np.array([2, 1]), np.array([1, 4]), 1)
         ),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),

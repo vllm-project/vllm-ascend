@@ -1130,7 +1130,7 @@ class NPUModelRunner(GPUModelRunner):
             req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
             if (
-                not vllm_version_is("0.34.0")
+                not vllm_version_is("0.35.0")
                 and self.adaptive_verification is not None
                 and batch_state.num_draft_tokens_np is not None
                 and batch_state.req_ids != req_ids
@@ -1287,7 +1287,7 @@ class NPUModelRunner(GPUModelRunner):
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
             self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.35.0"):
                 reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
             else:
                 reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
@@ -1908,7 +1908,7 @@ class NPUModelRunner(GPUModelRunner):
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
             capacities = np.array(list(scheduled.values()))
             base_tokens = sum(non_draft.values())
