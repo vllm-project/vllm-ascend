@@ -103,18 +103,22 @@ def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.
     return torch.as_strided(data, shape, (data.stride(0), *inner), storage_offset=data.storage_offset())
 
 
-def use_component_major_mla_pd_layout(vllm_config: VllmConfig) -> bool:
+def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = None) -> bool:
     """Preserve direct connector layouts; single-child wrappers are validated on A3 Kimi DSpark."""
     if not supports_component_major_mla_pd(vllm_config):
         return False
     if getattr(vllm_config.kv_transfer_config, "kv_connector", None) != "MultiConnector":
         return True
+    # Post-load uses the layer's saved PCP state. The runner checks physical PCP before looking up the layer.
+    use_pcp = getattr(impl, "use_pcp", None)
+    if use_pcp is None:
+        use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
     return (
         vllm_config.model_config.hf_config.model_type == "kimi_k31"
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.method == "dspark"
         and vllm_config.parallel_config.pipeline_parallel_size == 1
-        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and not use_pcp
         and get_ascend_device_type() == AscendDeviceType.A3
     )
 
@@ -133,6 +137,7 @@ def supports_strided_mla_cache(
         kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
     ):
         return False
+    impl = getattr(attn_module, "impl", None)
     if (
         get_kv_cache_compression_ratio(kv_cache_spec) != 1
         or getattr(kv_cache_spec, "model_version", None) is not None
@@ -140,11 +145,10 @@ def supports_strided_mla_cache(
         or getattr(kv_cache_spec, "indexes_kv_by_block_stride", False)
         or getattr(attn_module, "indexes_kv_by_block_stride", False)
         or getattr(kv_cache_spec, "cache_sparse_sfa_c8", False)
-        or not use_component_major_mla_pd_layout(vllm_config)
+        or not use_component_major_mla_pd_layout(vllm_config, impl=impl)
         or getattr(attn_module, "indexer", None) is not None
     ):
         return False
-    impl = getattr(attn_module, "impl", None)
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
     if getattr(impl, "use_dcp", False):

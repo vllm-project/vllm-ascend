@@ -167,6 +167,7 @@ class AscendMlaDCPMetadataBuilder(
 
     def _get_pcp_prefill_kv_inputs(
         self,
+        common_attn_metadata: AscendCommonAttentionMetadata,
     ) -> tuple[torch.Tensor | None, list[int] | None, torch.Tensor | None]:
         """Build the shared KV send inputs for PCP+DCP chunked prefill.
 
@@ -192,10 +193,12 @@ class AscendMlaDCPMetadataBuilder(
             each fragment's actual history length. Short replicated prefills
             may have only one local fragment, so row counts need not be 2:1.
         """
-        context = getattr(self, "_pcp_context", None)
-        if not self.use_pcp or context is None or not has_requests_to_run_as_prefill(context.global_batch):
+        context = common_attn_metadata.pcp_context
+        assert context is not None
+        group_idx = common_attn_metadata.pcp_cache_group_idx
+        if not has_requests_to_run_as_prefill(context.global_batch):
             return None, None, None
-        if self._pcp_cache_group_idx is None or context.local_to_global_req_indices is None:
+        if group_idx is None or context.local_to_global_req_indices is None:
             raise ValueError("PCP+DCP chunks require global tables and the upstream request mapping.")
 
         batch = context.global_batch
@@ -205,7 +208,7 @@ class AscendMlaDCPMetadataBuilder(
             np.where(batch.is_prefilling_np[: batch.num_reqs], batch.seq_lens_np[: batch.num_reqs], 0)
         ).to(torch.int32)
         local_rows = list(context.local_to_global_req_indices[self.num_decodes : self.num_decodes + self.num_prefills])
-        gather_block_table = context.global_block_tables[self._pcp_cache_group_idx][: batch.num_reqs]
+        gather_block_table = context.global_block_tables[group_idx][: batch.num_reqs]
         return gather_lens, local_rows, gather_block_table
 
     def build_chunked_metadata(
@@ -225,8 +228,8 @@ class AscendMlaDCPMetadataBuilder(
             chunk_workspace_size = self.chunked_prefill_workspace_size
         local_rows = chunk_request_indices
         block_table = None
-        if self.use_pcp and self.use_dcp:
-            pcp_gather_lens, pcp_local_rows, block_table = self._get_pcp_prefill_kv_inputs()
+        if self.use_dcp and common_attn_metadata.pcp_partitioned:
+            pcp_gather_lens, pcp_local_rows, block_table = self._get_pcp_prefill_kv_inputs(common_attn_metadata)
             if chunk_request_indices is None:
                 local_rows = pcp_local_rows
             if pcp_gather_lens is not None:
@@ -432,7 +435,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
 
     def get_context_block_table(self, attn_metadata: AscendMLAMetadata) -> torch.Tensor:
         """Use the global PCP request table for DCP prefill KV loading."""
-        if not self.use_pcp:
+        if not attn_metadata.pcp_partitioned:
             return super().get_context_block_table(attn_metadata)
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None
