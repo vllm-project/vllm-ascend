@@ -160,6 +160,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
+        elif type(model).__name__ == "DFlashQwen3ForCausalLM":
+            from vllm_ascend.models.quarot_utils import align_qwen35_dflash_fc
+
+            align_qwen35_dflash_fc(model, self.vllm_config)
         return model
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
