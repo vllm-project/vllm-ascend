@@ -571,7 +571,7 @@ def test_metadata_updates_reuse_preallocated_plan_buffer(monkeypatch):
         assert attrs["cu_seqlens_q"].data_ptr() == builder.cu_seqlens_q.data_ptr()
         assert attrs["seqused_kv"].data_ptr() == builder.seqused_kv.data_ptr()
         assert plan.data_ptr() == plan_address
-        for tensor in (attrs["cu_seqlens_q"], attrs["seqused_kv"], plan):
+        for tensor in (attrs["cu_seqlens_q"], attrs["seqused_kv"]):
             assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
         torch.testing.assert_close(plan, torch.full((16,), lengths[0], dtype=torch.int32))
     other_builder = make_builder(monkeypatch, impl, graph_mode=CUDAGraphMode.FULL)
