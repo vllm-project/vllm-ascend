@@ -204,6 +204,29 @@ def test_compact_keys_reach_all_store_operations():
     assert store.put_from.call_args.args[0] == expected
 
 
+def test_compact_keys_reach_session_affinity_operations():
+    backend = _backend_with_codec()
+    key = _ordinary_key()
+    expected = backend._key_codec.encode(key)
+    store = backend.store
+    store.batch_put_from_layers.return_value = [0]
+    store.batch_alloc.return_value = [0]
+    store.put_from.return_value = 0
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend"
+
+    with (
+        patch(module + "._session_placement_supported", True),
+        patch(module + "._make_session_replicate_config", return_value=object()),
+    ):
+        backend.put([key], [[1]], [[8]], session_ids=["request"])
+        backend.batch_alloc([key], [8], session_ids=["request"])
+        backend.put_from(key, 1, 8, session_id="request")
+
+    assert store.batch_put_from_layers.call_args.args[0] == [expected]
+    assert store.batch_alloc.call_args.args[0] == [expected]
+    assert store.put_from.call_args.args[0] == expected
+
+
 @pytest.mark.parametrize(
     "method_name,args,store_method_name",
     [
