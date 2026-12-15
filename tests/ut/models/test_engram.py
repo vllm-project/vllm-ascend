@@ -8,6 +8,7 @@ import gc
 import json
 import logging
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
@@ -875,6 +876,7 @@ def _loader_embedding():
     table._shared_pool_client = None
     table._remote_reader = None
     table._shared_group = None
+    table._update_payloads = weakref.WeakValueDictionary()
     table._checkpoint_path = "/checkpoint"
     table._checkpoint_key = "layers.0.engram.embed.weight"
     table.streamed = None
@@ -996,20 +998,17 @@ def test_weight_loader_rejects_a_payload_the_storage_cannot_take(monkeypatch):
     assert torch.equal(table.weight.data, torch.zeros_like(codes_host))
 
 
-def test_weight_loader_keeps_remote_and_shared_pool_paths_as_no_ops(closed_update_window):
-    """Startup leaves the rows to the external owner; an update is rejected instead."""
+def test_weight_loader_keeps_the_remote_reader_path_as_a_no_op(closed_update_window):
+    """Startup leaves remote-reader rows to the external owner; an update is rejected."""
 
-    payload = _loader_payload()
+    table = _loader_embedding()
+    host_before = table.weight.data.clone()
+    table._remote_reader = object()
 
-    for attribute in ("_remote_reader", "_shared_pool_client"):
-        table = _loader_embedding()
-        host_before = table.weight.data.clone()
-        setattr(table, attribute, object())
+    table._weight_loader(table.weight, _loader_payload())
 
-        table._weight_loader(table.weight, payload)
-
-        assert table.streamed is None, f"{attribute} must not fall through to streaming"
-        torch.testing.assert_close(table.weight.data, host_before)
+    assert table.streamed is None, "the remote reader must not fall through to streaming"
+    torch.testing.assert_close(table.weight.data, host_before)
 
 
 def test_layerwise_replay_installs_the_payload_for_a_device_resident_table(monkeypatch):
@@ -1082,7 +1081,7 @@ def test_update_payload_is_forgotten_when_the_tensor_dies(monkeypatch):
     del payload
     gc.collect()
 
-    assert table._update_payloads == {}
+    assert not table._update_payloads
 
 
 def test_update_payload_must_be_the_full_table(monkeypatch):

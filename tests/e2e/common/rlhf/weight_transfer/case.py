@@ -269,11 +269,6 @@ def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.devic
 # the registered host range, so the layerwise reload must keep the table out of the
 # meta device (upstream #68048, through `_skip_layerwise_reload`).
 #
-# The value update of the table is covered by #22162 (the loader installs the rows a
-# weight update transfers). This case must therefore run on a tree that carries that
-# fix; on a tree without it the update either streams the stale checkpoint rows or
-# fails on a missing shard.
-#
 # `full_transfer_matrix=False` keeps the case on the unpacked NPU IPC path only.
 DEEPSEEK_V41_CASE = WeightUpdateModelCase(
     id="deepseek-v4.1-flash-engram-6l",

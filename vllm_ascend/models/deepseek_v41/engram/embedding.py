@@ -221,7 +221,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self._scales_uva: HostUvaBuffer | SharedUvaBuffer | HostTableSlice | LocalSharedVmmScaleView | None = None
         # Tensors the online weight update installed; the layerwise replay hands the
         # same objects back, which identifies it for device-resident tables too.
-        self._update_payloads: dict[int, weakref.ref] = {}
+        self._update_payloads: weakref.WeakValueDictionary[int, torch.Tensor] = weakref.WeakValueDictionary()
         # The upstream constructor queries CUDA properties; keep its parameter
         # contract with Ascend storage and device allocation.
         nn.Module.__init__(self)
@@ -541,9 +541,8 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         The reload that finishes the update replays the buffered loads *after*
         ``finish_reload`` has already cleared the lifecycle flag, and the replay
         hands back the same tensor object. Remembering the payloads the update
-        installed identifies that replay for every storage type - a device-resident
-        table has no host range to compare, and a parameter the reload rebuilt no
-        longer aliases anything.
+        installed identifies that replay for every storage type, including a
+        device-resident table and a parameter the reload rebuilt.
         """
         update_payload = weight_update_active() or self._is_update_payload(loaded_weight)
         if update_payload:
@@ -561,43 +560,30 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             return
         if getattr(self, "_remote_reader", None) is not None:
             return
-        if getattr(self, "_shared_pool_client", None) is not None:
-            return
         if param is self.weight:
+            # The shared pool goes through load_checkpoint, which validates the key and
+            # leaves the rows to the external owner.
             self.load_checkpoint(self._checkpoint_path, self._checkpoint_key)
 
     def _remember_update_payload(self, loaded_weight) -> None:
-        """Keep a weak reference to a tensor an update installed.
+        """Remember a tensor an update installed; the replay hands the same object back.
 
-        The layerwise replay presents the same tensor object, so comparing by ``id``
-        (a tensor's ``__eq__`` is elementwise) identifies the replay for every
-        storage type, including a device-resident table where ``_codes_uva`` is None.
-        The callback drops the entry as soon as the payload dies, so an ``id`` cannot
-        be reused by a later tensor.
+        Keyed by ``id`` because a tensor's ``__eq__`` is elementwise, and held as a
+        weak value so the entry dies with the payload and its ``id`` can be reused.
         """
-        payloads = getattr(self, "_update_payloads", None)
-        if payloads is None:
-            payloads = self._update_payloads = {}
-        key = id(loaded_weight)
-        payloads[key] = weakref.ref(loaded_weight, lambda _ref, _key=key: payloads.pop(_key, None))
+        self._update_payloads[id(loaded_weight)] = loaded_weight
 
     def _is_update_payload(self, loaded_weight) -> bool:
-        payloads = getattr(self, "_update_payloads", None)
-        ref = payloads.get(id(loaded_weight)) if payloads else None
-        return ref is not None and ref() is loaded_weight
+        return self._update_payloads.get(id(loaded_weight)) is loaded_weight
 
     def _copy_loaded_rows(self, param, loaded_weight) -> None:
         """Install this rank's head bucket from a weight update's tensor.
 
         Every rank writes its own rows, including when the table is shared across
-        DP replicas: the replicas hold the same values for the same head shard, so
-        the copies are idempotent, and a rank that wrote nothing would be counted
-        as not loading the layer. That count drives vLLM's layerwise reload
-        (``get_numel_loaded``), and a rank that skips the copy never reaches the
-        layer's total, so it would not materialise the layer while its peers replay
-        the loader. A collective in a weight loader is unsafe for the same reason:
-        the loader runs once for counting and again on the materialised tensors, so
-        ranks can enter it at different points.
+        DP replicas: the copies are idempotent, and a rank that wrote nothing would
+        not reach the layer's load count, so it would not materialise while its
+        peers replay. A collective here would be unsafe because the loader runs
+        once for counting and again on the materialised tensors.
         """
         # A torch build without the ue8m0 dtype (or a payload that never uses it)
         # must not turn this into an AttributeError.
