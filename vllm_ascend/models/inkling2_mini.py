@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Configuration policy for the upstream Inkling 2 Mini adapter."""
+"""Runtime integration for the upstream Inkling 2 Mini adapter."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -39,3 +40,30 @@ def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
     if vllm_config.parallel_config.tensor_parallel_size != 1:
         raise ValueError("Inkling 2 Mini DSpark on Ascend requires tensor parallel size 1.")
     spec.enforce_eager = True
+
+
+def get_model_kv_cache_allocator(vllm_config: VllmConfig):
+    """Resolve the model's allocation and view layout override."""
+    if is_inkling2_mini(vllm_config):
+        from vllm.v1.worker.utils import allocate_kv_cache
+
+        return allocate_kv_cache
+    return None
+
+
+def get_model_graph_replay_context(vllm_config: VllmConfig):
+    """Return the per-replay context factory selected for this model."""
+    if is_inkling2_mini(vllm_config):
+        from vllm_ascend.patch.worker.inkling2_mini.eager import host_metadata_scope
+
+        return host_metadata_scope
+    return nullcontext
+
+
+def get_model_load_context(vllm_config: VllmConfig):
+    """Select any model-specific setup needed around construction."""
+    if is_inkling2_mini(vllm_config):
+        from vllm_ascend.patch.worker.inkling2_mini import model_load_scope
+
+        return model_load_scope(with_dspark=vllm_config.speculative_config is not None)
+    return nullcontext()

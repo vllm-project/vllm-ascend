@@ -64,7 +64,7 @@ def test_inkling2_mini_config(device_type, has_triton, method, draft_tokens, tp_
 def test_runtime_hooks_default():
     from contextlib import nullcontext
 
-    from vllm_ascend.model_executor.runtime_hooks import (
+    from vllm_ascend.models.inkling2_mini import (
         get_model_graph_replay_context,
         get_model_kv_cache_allocator,
         get_model_load_context,
