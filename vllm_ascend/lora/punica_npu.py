@@ -695,9 +695,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
 
         if self._use_triton_lora and not torch.compiler.is_compiling() and get_mrv2_in_profile_run() and x.size(0) > 1:
-            # The profile can select the grouped-row kernel instead of the
-            # small-batch sampler kernel used by the first decode.
-            self.bgmv_shrink(x[:1], lora_a_stacked, buffer[:1], torch.full_like(indices[:1], -1), scale)
+            from vllm_ascend.lora.triton_ops import warmup_logits
+
+            warmup_logits(x, lora_a_stacked, buffer, lora_b_stacked, y, scale)
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
         if self._use_triton_lora or y.dtype in (torch.half, torch.bfloat16):
             self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)

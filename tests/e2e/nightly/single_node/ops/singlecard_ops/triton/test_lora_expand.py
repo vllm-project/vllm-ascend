@@ -153,14 +153,35 @@ def test_single_segment_linear_reuses_scratch():
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
 
 
-def test_linear_warmup_preserves_output():
+def test_warmup_preserves_output_and_covers_mixed_batches():
     if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
         pytest.skip("Only A3 and A5 select the Triton backend")
-    x = torch.ones(257, 128, dtype=torch.bfloat16, device="npu")
-    a = torch.ones(2, 1, 8, 128, dtype=x.dtype, device=x.device)
-    b = torch.ones(2, 1, 256, 8, dtype=x.dtype, device=x.device)
-    y = torch.full((257, 256), -3, dtype=x.dtype, device=x.device)
+    x = torch.ones(288, 128, dtype=torch.bfloat16, device="npu")
+    a = x.new_ones((2, 1, 8, 128))
+    b = x.new_ones((2, 1, 256, 8))
+    y = x.new_full((288, 256), -3)
     seen: set[tuple] = set()
     for add in (False, True):
-        triton_ops.warmup_linear(seen, x, y, (a,), (b,), (256,), 1.0, add, 4)
+        triton_ops.warmup_linear(seen, x, y, (a,), (b,), (256,), 1.0, add, 9)
         torch.testing.assert_close(y, torch.full_like(y, -3), atol=0, rtol=0)
+
+    # Nine short segments select a different Expand tile than a single long one.
+    ids = torch.arange(9, device=x.device) % 2
+    lengths = torch.full_like(ids, 32)
+    z = torch.ones(288, 8, device=x.device)
+    with patch("triton.runtime.jit.JITFunction._do_compile", side_effect=AssertionError("unwarmed SGMV")):
+        triton_ops.sgmv_expand(z, b, y, lengths.cumsum(0) - lengths, lengths, ids, 9, 32, 288, True)
+    torch.testing.assert_close(y, torch.full_like(y, 5), atol=0, rtol=0)
+
+    # The sampler profiles with a large batch, then serves small decode batches.
+    z = torch.full((288, 16), -1.0, device=x.device)
+    logits = y.float()
+    a = x.new_ones((2, 1, 16, 128))
+    b = x.new_ones((2, 1, 256, 16))
+    triton_ops.warmup_logits(x, a, z, b, logits, 1.0)
+    torch.testing.assert_close(z, torch.full_like(z, -1), atol=0, rtol=0)
+    torch.testing.assert_close(logits, y.float(), atol=0, rtol=0)
+    with patch("triton.runtime.jit.JITFunction._do_compile", side_effect=AssertionError("unwarmed BGMV")):
+        triton_ops.bgmv_shrink(x[:4], a, z[:4], ids[:4])
+        triton_ops.bgmv_expand(z[:4], b, logits[:4], ids[:4])
+    torch.testing.assert_close(logits[:4], torch.full_like(logits[:4], 2053), atol=0, rtol=0)
