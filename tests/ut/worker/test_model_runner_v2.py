@@ -2660,6 +2660,84 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
 
+def test_release_host_offload_collects_pending_and_modules_once():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    calls = []
+    pending = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: calls.append("pending")))
+    first = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: calls.append("first")))
+    second = SimpleNamespace(close_host_offload=Mock(side_effect=lambda: calls.append("second")))
+    runner.model = SimpleNamespace(modules=lambda: [first, SimpleNamespace(), second])
+    runner._shared_engram_shutdown_pending = [pending, first]
+
+    runner.release_host_offload()
+
+    assert calls == ["pending", "first", "second"]
+    assert runner._shared_engram_shutdown_pending == []
+    runner.release_host_offload()
+    assert calls == ["pending", "first", "second"]
+    assert pending.close_host_offload.call_count == 1
+    assert first.close_host_offload.call_count == 1
+    assert second.close_host_offload.call_count == 1
+
+
+def test_release_host_offload_is_noop_without_owners():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.model = SimpleNamespace(modules=lambda: [])
+    runner._shared_engram_shutdown_pending = []
+
+    runner.release_host_offload()
+    runner.release_host_offload()
+
+    assert runner._shared_engram_shutdown_pending == []
+
+
+def test_release_host_offload_retries_only_failed_owners_even_without_model():
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    failing = SimpleNamespace(close_host_offload=Mock(side_effect=[RuntimeError("unregister failed"), None]))
+    other = SimpleNamespace(close_host_offload=Mock())
+    runner.model = SimpleNamespace(modules=lambda: [failing, other])
+
+    with pytest.raises(RuntimeError, match="unregister failed"):
+        runner.release_host_offload()
+
+    assert other.close_host_offload.call_count == 1
+    assert runner._shared_engram_shutdown_pending == [failing]
+    runner.model = None
+    runner.release_host_offload()
+    assert failing.close_host_offload.call_count == 2
+    assert other.close_host_offload.call_count == 1
+    assert runner._shared_engram_shutdown_pending == []
+
+
+def test_release_host_offload_retries_local_vmm_collectively():
+    from vllm_ascend.models.deepseek_v41.engram.local_shared_vmm import EngramSharedReleaseError
+
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    events = []
+    first = SimpleNamespace(local_vmm=True, close_host_offload=Mock(side_effect=lambda: events.append("first")))
+    attempts = 0
+
+    def close_last():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise EngramSharedReleaseError("sync")
+        events.append("retry")
+
+    last = SimpleNamespace(local_vmm=True, close_host_offload=Mock(side_effect=close_last))
+    runner.model = SimpleNamespace(modules=lambda: [first, last])
+    runner._shared_engram_shutdown_pending = [first]
+
+    with pytest.raises(EngramSharedReleaseError, match="sync"):
+        runner.release_host_offload()
+    assert events == ["first"]
+    assert runner._shared_engram_shutdown_pending == [last]
+    runner.release_host_offload()
+    assert events == ["first", "retry"]
+    assert runner._shared_engram_shutdown_pending == []
+    assert first.close_host_offload.call_count == 1
+
+
 def test_shutdown_releases_c8_views_and_unwraps_zeroer():
     _, _, _, runner, _ = _c8_packet(ratio=1)
     runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))

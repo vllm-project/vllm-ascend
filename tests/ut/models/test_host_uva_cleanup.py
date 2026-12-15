@@ -43,7 +43,7 @@ def shared_buffer_factory(monkeypatch):
     monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
     group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
 
-    def construct(buffer_name="shared", checkpoint_layer_id=None):
+    def construct(buffer_name="shared", checkpoint_layer_id=None, owner=None):
         try:
             owner = npu.SharedUvaBuffer(
                 (8, 32),
@@ -51,7 +51,7 @@ def shared_buffer_factory(monkeypatch):
                 "cpu",
                 group,
                 buffer_name,
-                torch.nn.Module(),
+                torch.nn.Module() if owner is None else owner,
                 checkpoint_layer_id=checkpoint_layer_id,
             )
         except npu.HostUvaBufferCleanupError as exc:
@@ -197,6 +197,21 @@ def test_failed_initialization_unlinks_shared_name(shared_buffer_factory, monkey
     with pytest.raises(FileNotFoundError):
         real_shm(name=names[0])
     assert lib.aclrtHostUnregister.call_count == int(failure != "register")
+
+
+def test_shared_buffer_close_drops_owner_ptrs_after_success(shared_buffer_factory):
+    construct, lib, _, _ = shared_buffer_factory
+    owner = torch.nn.Module()
+    buffer = construct("_codes_uva", owner=owner)
+    assert owner._buffers["_codes_uva_ptrs"] is buffer.ptrs
+    lib.aclrtHostUnregister.return_value = 1
+    with pytest.raises(RuntimeError, match="aclrtHostUnregister failed"):
+        buffer.close()
+    assert owner._buffers["_codes_uva_ptrs"] is buffer.ptrs
+    lib.aclrtHostUnregister.return_value = 0
+    buffer.close()
+    buffer.close()
+    assert "_codes_uva_ptrs" not in owner._buffers
 
 
 def test_failed_unregister_retains_mapping_for_retry(shared_buffer_factory):

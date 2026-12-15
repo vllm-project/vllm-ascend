@@ -150,7 +150,7 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
             self.registered = self.unregistered = self.freed = None
             self.free_count = self.unregister_count = 0
 
-        def aclrtMallocHost(self, output, count, flags):
+        def aclrtMallocHost(self, output, count):
             assert count == size + alignment - 1
             if failure == "malloc":
                 return 1
@@ -192,13 +192,16 @@ def test_host_uva_aligns_registration_and_frees_original_allocation(monkeypatch,
         assert buffer.tensor is not None
         assert buffer.tensor.data_ptr() == lib.registered
         assert lib.original <= lib.registered and lib.registered + size <= lib.original + size + alignment - 1
+        assert owner._buffers["_codes_uva_ptrs"] is buffer.ptrs
         buffer.tensor.fill_(17)
         value = torch.frombuffer(
             lib.storage, dtype=dtype, count=1, offset=lib.registered - ctypes.addressof(lib.storage)
         )
         assert value.item() == 17
         buffer.close()
+        assert "_codes_uva_ptrs" not in owner._buffers
         buffer.close()
+        assert "_codes_uva_ptrs" not in owner._buffers
     if failure in ("malloc", "null"):
         assert lib.registered is lib.unregistered is lib.freed is None
         assert lib.free_count == lib.unregister_count == 0

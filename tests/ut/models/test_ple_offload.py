@@ -99,6 +99,38 @@ def test_host_buffer_release_failure_is_retryable(failure):
     assert buffer.lib.aclrtFreeHost.call_count == (2 if failure == "free" else 1)
 
 
+def test_host_buffer_close_drops_owner_ptrs_only_after_success():
+    import ctypes
+    import weakref
+
+    from vllm_ascend.models.deepseek_v41.engram.npu import HostUvaBuffer
+
+    owner = torch.nn.Module()
+    ptrs = torch.zeros(1, dtype=torch.int64)
+    owner.register_buffer("_host_table_ptrs", ptrs, persistent=False)
+    buffer = object.__new__(HostUvaBuffer)
+    buffer.pointer = ctypes.c_void_p(65536)
+    buffer._allocation_pointer = ctypes.c_void_p(64000)
+    buffer._registered = True
+    buffer.ptrs = ptrs
+    buffer.tensor = torch.zeros(1)
+    buffer.buffer = object()
+    buffer._owner_ref = weakref.ref(owner)
+    buffer._ptrs_name = "_host_table_ptrs"
+    buffer.lib = SimpleNamespace(
+        aclrtHostUnregister=Mock(side_effect=[0]),
+        aclrtFreeHost=Mock(side_effect=[1, 0]),
+    )
+
+    with pytest.raises(RuntimeError, match="aclrtFreeHost failed"):
+        buffer.close()
+    assert owner._buffers["_host_table_ptrs"] is ptrs
+    buffer.close()
+    assert "_host_table_ptrs" not in owner._buffers
+    buffer.close()
+    assert "_host_table_ptrs" not in owner._buffers
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 def test_shared_loader_has_one_writer(monkeypatch, rank):
     from vllm_ascend.models.qwen4_exp import ple_embedding
