@@ -1,0 +1,6 @@
+pr: 26321
+entries:
+  - category: performance
+    text: Qwen3.5 eager TP8 sequence-parallel prefill on A5 can now overlap eligible BF16 attention input and output projections with AllGather and ReduceScatter when `HCCL_OP_EXPANSION_MODE=CCU_SCHED`; unsupported workloads continue to use the existing path.
+    model: Qwen3.5
+    hardware: [A5]
