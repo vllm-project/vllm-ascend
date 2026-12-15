@@ -351,7 +351,6 @@ def top_k_top_p_tl(
                 zero_i32 = T.simd.vdup(0, T.int32, full)
                 T.simd.vsts(stats_ub[0], zero_f32, one, "ONEPT_B32")
                 T.simd.vsts(masses_ub[0], zero_f32, one, "ONEPT_B32")
-                T.simd.vsts(counts_ub[0], zero_i32, one, "ONEPT_B32")
                 T.simd.vsts(counts_ub[1], zero_i32, one, "ONEPT_B32")
             stats_ub[0] = neg_inf
             stats_ub[7] = 0.0
@@ -404,14 +403,13 @@ def top_k_top_p_tl(
             T.device_assert(stats_ub[0] == stats_ub[0], "NaN logits are not supported")
 
             if filter_active:
-                if top_k_active:
+                if requested_top_k == 1:
+                    top_k_thresholds_ub[0] = stats_ub[0]
+                elif top_k_active:
                     row_k = T.cast(requested_top_k, T.int32)
                     negative_region = counts_ub[1] < row_k
-                    counts_ub[0] = row_k
                     top_k_bounds_ub[0] = 0
                     top_k_bounds_ub[1] = POSITIVE_INFINITY_BITS if negative_region else POSITIVE_INFINITY_BITS + 1
-                    counts_ub[2] = vocab_size if negative_region else counts_ub[1]
-                    counts_ub[6] = counts_ub[1] if negative_region else 0
                     search_active = T.alloc_var(T.bool, True)
                     for _ in T.serial(MAX_SEARCH_ROUNDS):
                         if search_active:
@@ -462,15 +460,6 @@ def top_k_top_p_tl(
                                 ),
                                 top_k_bounds_ub[0],
                             )
-                            counts_ub[2] = T.if_then_else(
-                                left_hit,
-                                T.if_then_else(
-                                    middle_hit,
-                                    T.if_then_else(right_hit, counts_ub[5], counts_ub[4]),
-                                    counts_ub[3],
-                                ),
-                                counts_ub[2],
-                            )
                             top_k_bounds_ub[1] = T.if_then_else(
                                 left_hit,
                                 T.if_then_else(
@@ -484,16 +473,9 @@ def top_k_top_p_tl(
                                 ),
                                 top_k_quartiles_ub[0],
                             )
-                            counts_ub[6] = T.if_then_else(
-                                left_hit,
-                                T.if_then_else(
-                                    middle_hit,
-                                    T.if_then_else(right_hit, counts_ub[6], counts_ub[5]),
-                                    counts_ub[4],
-                                ),
-                                counts_ub[3],
-                            )
-                            search_active = top_k_bounds_ub[1] - top_k_bounds_ub[0] > 1
+                            # Exactly k survivors fix the set. A tie spanning k cannot hit this count.
+                            exact_k = counts_ub[3] == row_k or counts_ub[4] == row_k or counts_ub[5] == row_k
+                            search_active = not exact_k and top_k_bounds_ub[1] - top_k_bounds_ub[0] > 1
                     top_k_quartiles_ub[0] = top_k_bounds_ub[0]
                     make_top_k_thresholds(negative_region, top_k_quartiles_ub, top_k_thresholds_ub)
                 else:
@@ -606,6 +588,14 @@ def top_k_top_p_tl(
                         masses_ub[2] = T.if_then_else(p_at_least_one, stats_ub[1], masses_ub[7])
                         masses_ub[6] = T.if_then_else(p_at_least_one, masses_ub[0], stats_ub[1])
                         bounds_ub[0] = T.if_then_else(p_at_least_one, 1.0, 0.0)
+                    # No eligible mass lies below the top-k cut.
+                    if top_k_active and top_k_thresholds_ub[0] > bounds_ub[0]:
+                        bounds_ub[0] = top_k_thresholds_ub[0]
+                        top_k_bounds_ub[0] = T.if_then_else(
+                            p_negative,
+                            POSITIVE_INFINITY_BITS - T.reinterpret("int32", -bounds_ub[0]),
+                            T.reinterpret("int32", bounds_ub[0]),
+                        )
                     with T.SimdVF():
                         full = T.simd.pset(FP32_BITS)
                         one = T.simd.pset(FP32_BITS, "PAT_VL1")
@@ -613,7 +603,10 @@ def top_k_top_p_tl(
                         maximum = T.simd.vld(stats_ub[0], "BRC_B32")
                         floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
                         T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
-                    partition_done = T.alloc_var(T.bool, masses_ub[0] <= 0.0)
+                    # Stop if the discard budget cannot cover even one candidate at the floor.
+                    partition_done = T.alloc_var(
+                        T.bool, masses_ub[0] <= 0.0 or (top_k_active and masses_ub[1] < bounds_ub[2])
+                    )
                     search_active = T.alloc_var(
                         T.bool, not partition_done and top_k_bounds_ub[1] - top_k_bounds_ub[0] > 1
                     )

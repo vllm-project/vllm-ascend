@@ -27,12 +27,18 @@
      negative logits, and the number of non-negative entries.
   2. For active top-k, search ordered FP32 logit keys by counting tokens at
      or above three trial thresholds per round. Negative logits use the
-     monotone key `+inf_bits - |bits|`. Keep all top-k boundary ties.
+     monotone key `+inf_bits - |bits|`. For k=1 use the row maximum directly.
+     Stop when a probe keeps exactly k tokens. Its threshold selects the
+     same set as the k-th logit. If a tie spans the cut, no probe can keep
+     exactly k, so the search continues and keeps every boundary tie.
   3. For active top-p, sum eligible weights and collect the mass below
      `-1`, `0` and `1` to narrow the initial search interval. Split the
      reduction across two accumulators when the chunk lengths allow it.
      Compensate FP32 rounding across chunks for the total and each search probe.
-  4. Probe three raw logit thresholds per round, for at most 16 rounds.
+  4. Raise the lower bound to the top-k threshold if it is higher. This
+     excludes no eligible weight. If the entire budget is smaller than one
+     token's weight at this bound, skip the search. Otherwise probe three
+     raw logit thresholds per round, for at most 16 rounds.
      Recompute weights to measure `D(t)` and compare it with `B`.
      Using raw logits for comparisons preserves their order even if subtracting
      the row maximum rounds two distinct values to the same FP32 value.

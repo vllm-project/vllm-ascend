@@ -209,3 +209,20 @@ def test_top_p_orders_raw_logits_before_breaking_ties():
     torch.testing.assert_close(actual.cpu(), reference.cpu(), rtol=0, atol=0)
     # Higher token IDs win only when the original logits are identical.
     assert torch.isfinite(actual.cpu()).nonzero().tolist() == [[0, 0], [0, 1], [1, 0], [1, 2], [2, 0], [2, 2]]
+
+
+def test_top_k_search_keeps_ties_before_top_p():
+    """An exact survivor count can stop top-k, but a tied maximum can still need top-p."""
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64, None)
+    logits = torch.full((4, 64), float("-inf"), dtype=torch.float32)
+    logits[:, :4] = torch.tensor([[-1, -1, -1, -2], [6, 5, 5, 4], [4, 3, 2, 1], [3, 2, -1, -2]], dtype=torch.float32)
+    logits = logits.to(device)
+    k = torch.tensor([1, 2, 2, 2], dtype=torch.int32, device=device)
+    p = torch.tensor([0.5, 0.95, 0.7, 0.95], device=device)
+    for prob in (None, p):
+        expected = _cann_baseline(logits, k, prob)
+        actual = try_apply_top_k_top_p(logits, k, prob)
+        assert actual is not None
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
