@@ -89,15 +89,9 @@ def linear(x, weight, out=None):
     return result if out is None else out.copy_(result)
 
 
-def conv_mix_with_int64(conv_mix, x, weights, cache, positions, blocks, seq, slots, *args, **kwargs):
-    return conv_mix(x, weights, cache, positions.long(), blocks, seq, slots.long(), *args, **kwargs)
-
-
 def write_cache(cache, slots, values):
     """Write contiguous token runs into the packed cache's block/token axes."""
     block_size = cache.shape[1]
-    if isinstance(slots, torch.Tensor):
-        slots = host_indices(slots)
     begin = 0
     while begin < len(slots):
         slot = slots[begin]
@@ -192,7 +186,9 @@ def conv_metadata_build(self, common_prefix_len, common_attn_metadata, fast_buil
     starts = common.query_start_loc.to(torch.int32)
     rows = torch.arange(common.slot_mapping.numel(), device=starts.device)
     request = torch.searchsorted(starts[1:], rows, right=True).clamp_max(common.num_reqs - 1)
-    return InklingSconvMetadata(common.block_table_tensor, common.slot_mapping, request.int(), starts[request].int())
+    return InklingSconvMetadata(
+        common.block_table_tensor, common.slot_mapping.long(), request.int(), starts[request].int()
+    )
 
 
 def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output, pass_idx=0):

@@ -2,7 +2,7 @@
 """Bind Ascend implementations to the upstream Inkling 2 Mini worker."""
 
 from contextlib import ExitStack, contextmanager
-from functools import cache, partial
+from functools import cache
 from unittest.mock import patch
 
 
@@ -26,7 +26,6 @@ def _install():
     model.compute_log_scaling_tau = lambda pos, n, alpha: 1 + ((pos.float() + 1) / n).clamp_min(1).log() * alpha
     for module in (model, conv_mix, loop):
         module.attn_res = eager.attn_res
-    sconv.fused_conv_mix = partial(eager.conv_mix_with_int64, conv_mix.conv_mix)
     sconv.linear_k_groups = eager.linear_groups
     loop.Inkling2LoopDecoderLayer.blend = eager.loop_blend
     loop.Inkling2LoopModel.forward = eager.reuse_host_metadata(loop.Inkling2LoopModel.forward)
