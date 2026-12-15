@@ -27,12 +27,13 @@ def _mx_fp8_row(values):
     return tl.reshape(quantized.to(tl.uint8, bitcast=True), (256,)), stored_exponent.to(tl.uint8)
 
 
-@triton.jit
+# The scheduler's token count varies per step; reuse one kernel per layout.
+@triton.jit(do_not_specialize=["TOKENS"])
 def _fused_c8_mxfp_prep_kernel(
     q_ptr, k_ptr, v_ptr, v_recip_ptr, slots_ptr,
     q_out_ptr, q_scale_ptr, k_cache_ptr, v_cache_ptr, k_scale_cache_ptr,
     Q_HEADS: tl.constexpr, KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr,
-    PAGE_SIZE: tl.constexpr, TOKENS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr, TOKENS,
     K_BLOCK_STRIDE: tl.constexpr, K_HEAD_STRIDE: tl.constexpr, K_DIM_STRIDE: tl.constexpr,
     V_BLOCK_STRIDE: tl.constexpr, V_HEAD_STRIDE: tl.constexpr, V_DIM_STRIDE: tl.constexpr,
     KS_BLOCK_STRIDE: tl.constexpr, KS_HEAD_STRIDE: tl.constexpr,
