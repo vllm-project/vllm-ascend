@@ -1,0 +1,4 @@
+pr: 26219
+entries:
+  - category: performance
+    text: On A3, Qwen3.5 MoE DFlash with seven speculative tokens and 128-token KV pages can prepare draft attention on the device and reuse that work during graph replay. Set `enable_a3_dflash_fa3` to `true` in `--additional-config` to opt in. It defaults to `false`.
