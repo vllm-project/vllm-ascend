@@ -66,7 +66,7 @@ def prepare(manager, contexts, counts=None, prefilling=None):
         req_ids=[f"r{i}" for i in range(n)],
         num_scheduled_tokens=np.array([1] * n if counts is None else counts, dtype=np.int32),
         is_prefilling_np=np.array([False] * n if prefilling is None else prefilling, dtype=np.bool_),
-        num_computed_tokens_np=np.array(contexts, dtype=np.int64),
+        num_computed_tokens_np=np.array(contexts, dtype=np.int32),
     )
     manager.prepare_decode_partition(
         batch.req_ids, batch.num_scheduled_tokens, batch.is_prefilling_np, batch.num_computed_tokens_np
@@ -108,6 +108,13 @@ class TestDecodeBalance(TestCase):
         plan = manager._decode_partition_plan
         np.testing.assert_array_equal(plan.owner_ranks, [0, 1, 1, 0])
         self.assertEqual(plan.max_num_tokens, 12)
+
+    def test_int32_contexts_do_not_overflow_decode_work(self):
+        manager = make_manager()
+        # Each long request costs 4 * 2**29, just beyond signed int32.
+        with np.errstate(over="raise"):
+            prepare(manager, [2**29, 1] * 2, [4] * 4)
+        np.testing.assert_array_equal(manager._decode_partition_plan.owner_ranks, [0, 0, 1, 1])
 
     def test_round_robin_budget_blocks_larger_mixed_decode_layout(self):
         manager = make_manager()
@@ -268,7 +275,7 @@ class TestBalanceRunner(TestCase):
         self.assertEqual(manager._decode_partition_plan.req_ids, tuple(batch.req_ids))
         cost_context_lens = plan_mock.call_args.args[3]
         np.testing.assert_array_equal(cost_context_lens, [42, 20, 1000, 10])
-        self.assertEqual(cost_context_lens.dtype, np.int64)
+        self.assertEqual(cost_context_lens.dtype, runner.req_states.num_computed_tokens_np.dtype)
         runner._update_seq_lens_cpu.assert_not_called()
         runner.num_computed_tokens_event.synchronize.assert_not_called()
         np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, cpu_counts)
