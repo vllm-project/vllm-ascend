@@ -130,9 +130,6 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
-            if parallel.decode_context_parallel_size != 1:
-                raise NotImplementedError("Qwen4Exp PCP requires DCP=1")
-
             from vllm_ascend.ops.head_parallel import create_head_parallel_group, get_head_parallel_size
 
             text_config = vllm_config.model_config.hf_text_config

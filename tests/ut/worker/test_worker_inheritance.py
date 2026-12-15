@@ -14,13 +14,10 @@ import pytest
 UNVERIFIED_GPU_WORKER_METHODS = (
     "checkpoint_prepare",
     "checkpoint_restore",
-    "_scoped_allocator_max_split",
     "_compile_or_warm_up_model",
     "_maybe_activate_jit_monitor",
     "_get_cudagraph_capture_context",
-    "get_compilation_match_table",
     "annotate_profile",
-    "randomize_dummy_inputs",
     "save_sharded_state",
     "save_tensorized_model",
     "elastic_ep_execute",
@@ -59,16 +56,53 @@ def test_shutdown_weight_transfer_engine_is_inherited():
 
 @pytest.mark.parametrize(
     "name",
-    ("reset_mm_cache", "compute_weight_checksums", "reset_weights"),
+    (
+        "reset_mm_cache",
+        "compute_weight_checksums",
+        "reset_weights",
+        "update_max_model_len",
+        "update_config",
+        "synchronize_device",
+        "randomize_dummy_inputs",
+        "_scoped_allocator_max_split",
+        "get_compilation_match_table",
+    ),
 )
 def test_model_accessors_are_inherited(name):
     from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 
+    from vllm_ascend._310p.worker_310p import NPUWorker310
     from vllm_ascend.worker.worker import NPUWorker
 
-    # Every supported runner exposes get_model()/reset_mm_cache(), so these
-    # worker RPCs need no Ascend override.
-    assert getattr(NPUWorker, name) is getattr(GPUWorker, name)
+    # These worker RPCs and helpers need no Ascend override on either lane.
+    expected = inspect.getattr_static(GPUWorker, name, None)
+    if expected is None:
+        from vllm.v1.worker.worker_base import WorkerBase
+
+        expected = inspect.getattr_static(WorkerBase, name)
+    assert inspect.getattr_static(NPUWorker, name) is expected
+    assert inspect.getattr_static(NPUWorker310, name) is expected
+
+
+def test_inherited_update_config_synchronizes_worker_and_runner():
+    from vllm.config import LoadConfig
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    load_config = LoadConfig(load_format="auto")
+    worker = object.__new__(NPUWorker)
+    worker.vllm_config = SimpleNamespace(load_config=load_config)
+    worker.load_config = load_config
+    worker.model_runner = SimpleNamespace(load_config=load_config)
+
+    worker.update_config({"load_config": {"load_format": "dummy"}})
+
+    assert worker.vllm_config.load_config.load_format == "dummy"
+    assert worker.load_config is worker.vllm_config.load_config
+    assert worker.model_runner.load_config is worker.vllm_config.load_config
+
+    with pytest.raises(ValueError, match="not supported"):
+        worker.update_config({"cache_config": {"block_size": 32}})
 
 
 @pytest.mark.parametrize("drafter", ["absent", "draft-model", "other-speculator"])

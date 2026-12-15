@@ -540,7 +540,11 @@ def build_qwen4_kv_cache_layout(
             cursor = round_up(cursor, alignment)
             regions.append(SlabRegion(name, cursor, scale_page_bytes, num_blocks))
             cursor += scale_page_bytes * num_blocks
-    slot_backing_size = round_up(cursor, alignment)
+    # BF16 Union GBSA reads K/V directly from r0. A 64-byte skew on
+    # alternate slots slows A5 loads. Align the slot tail once, keeping
+    # the page pitches and intra-slot offsets used by KV transfer intact.
+    slot_alignment = alignment if mx_specs else math.lcm(alignment, 128)
+    slot_backing_size = round_up(cursor, slot_alignment)
 
     # PP can expose QSA owners from only one stage while one state group
     # contains owners aggregated across stages.  State groups have disjoint

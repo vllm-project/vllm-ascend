@@ -53,6 +53,7 @@ from vllm.utils.torch_utils import (
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
+from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
@@ -61,6 +62,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.attention.attention_c8_mxfp import fill_mxfp_v_scale_cache
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import (
+    has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
@@ -120,6 +122,7 @@ from .cache_config import is_qsa_hisparse_enabled
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
+    GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
     MXFP8_HEAD_DIM,
     qsa_gbsa_attention,
@@ -165,6 +168,7 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.qwen4_exp import qsa as _qsa_kernels
 
+from .qsa_dcp import QSAGatherBatch, qsa_gather_batches, reserve_qsa_gather_workspace
 from .topk_buffer import share_topk_buffer
 from .union_layout import UnionPageLayout, active_superset_page_bounds, fits_dense_page_budget, prepare_union_layout
 
@@ -226,6 +230,7 @@ QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
 _INT8_C8_GROUPED_PREFILL_MIN_TOKENS = 512
 _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN = 10240
 QSAKVCache: TypeAlias = tuple[torch.Tensor, ...]
+DCPTopK: TypeAlias = Iterator[tuple[int, Callable[[], None]]]
 
 
 def int8_c8_prefill_kv_length(
@@ -706,6 +711,44 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
+        selected, topk = self.prepare_topk(
+            hidden_states,
+            positions,
+            out,
+            prepared_input=prepared_input,
+            main_key=main_key,
+            main_value=main_value,
+            main_key_cache=main_key_cache,
+            main_value_cache=main_value_cache,
+            main_slot_mapping=main_slot_mapping,
+            main_source_row_map=main_source_row_map,
+            projected_index_query=projected_index_query,
+            projected_index_key=projected_index_key,
+            indexer_pcp_payload=indexer_pcp_payload,
+        )
+        if topk is not None:
+            for _, select in topk:
+                select()
+        return selected, None
+
+    def prepare_topk(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor | None,
+        *,
+        prepared_input: PreparedLinearInput | None = None,
+        main_key: torch.Tensor | None = None,
+        main_value: torch.Tensor | None = None,
+        main_key_cache: torch.Tensor | None = None,
+        main_value_cache: torch.Tensor | None = None,
+        main_slot_mapping: torch.Tensor | None = None,
+        main_source_row_map: torch.Tensor | None = None,
+        projected_index_query: torch.Tensor | None = None,
+        projected_index_key: torch.Tensor | None = None,
+        indexer_pcp_payload: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, DCPTopK | None]:
+        """Defer DCP selection so each main KV gather can overlap its top-k work."""
         metadata = self._metadata()
         if metadata is None:
             if self.skip_topk and out is not None:
@@ -751,9 +794,16 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, None
+        if pcp_active:
+            query = query[:num_tokens]
+        batches = getattr(compressed_metadata, "qsa_dcp_batches", None)
+        if batches is not None:
+            if out is None:
+                out = query.new_empty((query.shape[0], self.output_width), dtype=torch.int32)
+            return out, self._prepare_dcp_topk(query, batches, out)
         return (
             self._select(
-                query[:num_tokens] if pcp_active else query,
+                query,
                 compressed_metadata,
                 out,
                 main_key=main_key,
@@ -978,6 +1028,20 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
                 else:
                     _store_qsa_cache_rows(*position_store_args, source_row_map)
 
+    def _prepare_dcp_topk(self, query: torch.Tensor, batches: list[QSAGatherBatch], out: torch.Tensor) -> DCPTopK:
+        out.fill_(-1)
+        for batch in batches:
+            (keys,) = batch.gather(self.compressed_key_cache.kv_cache)
+
+            def select(batch=batch, keys=keys):
+                for _, tokens, view in batch.views:
+                    qsa_select_paged_tokens_lightning_v2(
+                        query[tokens], keys, view, self.token_topk, self.compress_ratio, out[tokens], out_prefilled=True
+                    )
+
+            # The caller consumes this selection before the next gather reuses keys.
+            yield batch.request_end, select
+
     def _select(
         self,
         query: torch.Tensor,
@@ -1058,7 +1122,11 @@ def _prepare_step_union_layout(
 class AscendQSAImpl(AttentionImplBase[Any]):
     """Minimal QSA attention implementation independent of FlashAttention."""
 
-    supports_dcp = False
+    # GBSA exposes softmax LSE. The upstream runner checks this operator
+    # capability for DCP; gathered QSA already computes the global softmax.
+    can_return_lse_for_decode = True
+    supports_dcp = True
+    supports_mtp_with_cp_non_trivial_interleave_size = True
     supports_pcp = False
 
     def __init__(  # type: ignore[misc]
@@ -1131,6 +1199,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor | None = None,
         seq_lens: torch.Tensor | None = None,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        dcp_topk: DCPTopK | None = None,
     ) -> torch.Tensor:
         if logical_positions is None or seq_lens is None:
             raise NotImplementedError(
@@ -1146,6 +1215,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             logical_positions,
             seq_lens,
             current_kv,
+            dcp_topk,
         )
 
     def _dispatch_qsa(
@@ -1159,6 +1229,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         logical_positions: torch.Tensor,
         seq_lens: torch.Tensor,
         current_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        dcp_topk: DCPTopK | None = None,
     ) -> torch.Tensor:
         """Run Union for planned prefill batches and format-specific GBSA otherwise."""
         num_tokens = attn_metadata.num_actual_tokens
@@ -1167,13 +1238,49 @@ class AscendQSAImpl(AttentionImplBase[Any]):
             output.zero_()
         elif output.shape[0] > num_tokens:
             output[num_tokens:].zero_()
-        if num_tokens == 0:
+        batches = getattr(attn_metadata, "qsa_dcp_batches", None)
+        if num_tokens == 0 and batches is None:
             output.zero_()
             return output
         compact_indices = _compact_qsa_indices(layer, num_tokens)
         key_cache, value_cache = kv_cache[:2]
         key_cache = canonicalize_singleton_dim_strides(key_cache)
         value_cache = canonicalize_singleton_dim_strides(value_cache)
+        if batches is not None:
+            selected_end = 0
+            for batch in batches:
+                select = None
+                # Compressed and main pages can split at different request boundaries.
+                while dcp_topk is not None and selected_end < batch.request_end:
+                    if select is not None:
+                        select()
+                    selected_end, select = next(dcp_topk)
+                keys, values = batch.gather(key_cache, value_cache, topk=select)
+                for reqs, tokens, view in batch.views:
+                    args = (
+                        query[tokens],
+                        keys,
+                        values,
+                        compact_indices[tokens],
+                        view.block_table,
+                        token_to_req[tokens] - reqs.start,
+                        logical_positions[tokens],
+                        seq_lens[reqs],
+                        output[tokens],
+                    )
+                    plan = getattr(view, "qsa_request_plan", None)
+                    if plan is not None and not layer.indexer.skip_topk:
+                        if plan.covered_rows != tokens.stop - tokens.start:
+                            output[tokens].zero_()
+                        logger.info_once("Using union GBSA for DCP prefill on gathered QSA views.")
+                        dispatch_qsa_attention(*args, plan)
+                    else:
+                        qsa_gbsa_attention(
+                            *args,
+                            query_start_loc=None if layer.indexer.skip_topk else view.query_start_loc,
+                            max_query_len=attn_metadata.max_query_len,
+                        )
+            return output
         kv_format = layer_kv_format(layer, getattr(self, "kv_cache_dtype", "auto"))
 
         if request_plan is not None:
@@ -1297,6 +1404,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
 
 
+def _qsa_cp_layout(
+    vllm_config: VllmConfig | None, common: CommonAttentionMetadata
+) -> tuple[bool, "AscendPCPAttentionContext | None", bool]:
+    parallel = getattr(vllm_config, "parallel_config", None)
+    use_dcp = parallel is not None and parallel.decode_context_parallel_size > 1
+    context = getattr(common, "pcp_context", None)
+    if use_dcp and context is not None and not has_requests_to_run_as_prefill(context.global_batch):
+        # New decode rows are already replicated across the PCP axis.
+        context = None
+    full_pcp_graph = not use_dcp and context is not None and common.graph_pad_size >= 0
+    return use_dcp, context, full_pcp_graph
+
+
 @contextmanager
 def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
     """Expose the Qwen model state's replay mode during the parent metadata build."""
@@ -1322,8 +1442,22 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     def uses_prefill_union(self) -> bool:
         if not self.uses_c8_cache():
             return False
-        transfer = self.vllm_config.kv_transfer_config
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
         return transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer
+
+    @classmethod
+    def get_cudagraph_support(cls, vllm_config, kv_cache_spec):
+        # Collective sizes depend on the live global histories.
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is not None and parallel.decode_context_parallel_size > 1:
+            return AttentionCGSupport.NEVER
+        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is not None and parallel.decode_context_parallel_size > 1:
+            self.supports_draft_decode_metadata_update = False
 
     def prepare_step_metadata(
         self,
@@ -1417,6 +1551,24 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         compressed_metadata.qsa_cu_seqlens_q = buffers["cu_seqlens_q"]
         compressed_metadata.qsa_score_weights = buffers["score_weights"]
 
+        if getattr(main_metadata, "qsa_dcp_batches", None) is not None:
+            # Gathered views have their own page tables and zero-based query offsets.
+            for batch in compressed_metadata.qsa_dcp_batches:
+                for reqs, tokens, view in batch.views:
+                    view.qsa_compressed_lengths = buffers["compressed_lengths"][reqs]
+                    view.qsa_residual_lengths = buffers["residual_lengths"][reqs]
+                    view.qsa_cu_seqlens_q = view.query_start_loc.clamp_max(view.num_actual_tokens)
+                    view.qsa_score_weights = buffers["score_weights"][tokens]
+            for reqs, view, plan in getattr(main_metadata, "qsa_dcp_prefill_views", ()):
+                view.qsa_request_plan = prepare_qsa_union_batches(
+                    plan,
+                    compressed_metadata.seq_lens[reqs],
+                    view.block_table,
+                    candidate_slots=_compact_qsa_width(layer) - 3,
+                )
+            prepared_metadata_ids.add(id(main_metadata))
+            return
+
         request_plan = getattr(main_metadata, "qsa_request_plan", None)
         if request_plan is None:
             prepared_metadata_ids.add(id(main_metadata))
@@ -1467,8 +1619,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         is_runtime_idle_dp: bool = False,
     ):
         full_graph_mode = _qsa_full_graph_replay.get()
-        pcp_context = getattr(common_attn_metadata, "pcp_context", None)
-        full_pcp_graph = pcp_context is not None and common_attn_metadata.graph_pad_size >= 0
+        use_dcp, pcp_context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             common_attn_metadata = common_attn_metadata.replace(num_actual_tokens=common_attn_metadata.graph_pad_size)
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build or full_pcp_graph)
@@ -1478,6 +1629,22 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             batch = pcp_context.global_batch
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             metadata.slot_mapping = pcp_context.global_slot_mappings[group, :num_write_tokens]
+        if use_dcp:
+            metadata.qsa_dcp_batches = qsa_gather_batches(
+                common_attn_metadata, self.vllm_config, metadata, GBSA_PAGE_SIZE
+            )
+            phases = common_attn_metadata.is_prefilling
+            if not for_capture and phases is not None and phases.device.type == "cpu":
+                offsets = common_attn_metadata.query_start_loc_cpu
+                metadata.qsa_dcp_prefill_views = []
+                for gather_batch in metadata.qsa_dcp_batches:
+                    for reqs, tokens, view in gather_batch.views:
+                        local_phases = phases[reqs]
+                        if any(local_phases.tolist()):
+                            starts = offsets[reqs.start : reqs.stop + 1] - tokens.start
+                            plan = build_qsa_request_plan(starts, view.num_actual_tokens, local_phases)
+                            metadata.qsa_dcp_prefill_views.append((reqs, view, plan))
+            return metadata
         metadata.qsa_request_plan = None
         if pcp_context is None and (for_capture or full_graph_mode):
             if for_capture:
@@ -1823,8 +1990,7 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
         self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        context = common_attn_metadata.pcp_context
-        full_pcp_graph = context is not None and common_attn_metadata.graph_pad_size >= 0
+        use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
             if common_attn_metadata.num_actual_tokens == 0:
@@ -1834,13 +2000,18 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 query_start_loc_cpu=query_start_loc_cpu,
                 _token_to_req_indices_cache=None,
             )
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        # DCP reads logical positions and rewrites compressed slots in this build.
+        # Use the upstream Torch builder so no deferred kernel can overwrite them.
+        build = QSAIndexerMetadataBuilder.build if use_dcp else AscendQSAStateMetadataBuilder.build
+        metadata = build(self, common_prefix_len, common_attn_metadata, fast_build)
+        write_common = common_attn_metadata
+        write = metadata
         if context is not None and (full_pcp_graph or context.local_token_indices is not None):
             group = common_attn_metadata.pcp_cache_group_idx
             batch = context.global_batch
             num_write_tokens = batch.num_tokens_after_padding if full_pcp_graph else batch.num_tokens
             num_write_reqs = batch.num_reqs_after_padding if full_pcp_graph else batch.num_reqs
-            global_common = get_sfa_pcp_global_metadata(common_attn_metadata, context, group).replace(
+            write_common = get_sfa_pcp_global_metadata(common_attn_metadata, context, group).replace(
                 num_actual_tokens=num_write_tokens,
                 num_mapped_tokens=batch.num_tokens,
                 num_input_tokens=num_write_tokens,
@@ -1855,11 +2026,34 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 _token_to_req_indices_cache=None,
             )
             metadata.pcp_context = context
-            metadata.write_metadata = self.write_builder.build(common_prefix_len, global_common, fast_build)
+            write = metadata.write_metadata = build(self.write_builder, common_prefix_len, write_common, fast_build)
+        if use_dcp and not self.is_circular_buffer:
+            assert self.vllm_config is not None
+            parallel = self.vllm_config.parallel_config
+            rows = write.num_actual_tokens
+            get_compressed_slot_mapping(
+                rows,
+                write_common.slot_mapping[:rows].masked_fill(write.logical_positions < 0, -1),
+                write.query_start_loc,
+                write.seq_lens,
+                write.block_table[: write_common.num_reqs],
+                write.storage_block_size,
+                write.compress_ratio,
+                out=write.slot_mapping,
+                dcp_world_size=parallel.decode_context_parallel_size,
+                cp_interleave=parallel.cp_kv_cache_interleave_size,
+            )
+            metadata.qsa_dcp_batches = qsa_gather_batches(
+                common_attn_metadata, self.vllm_config, metadata, metadata.storage_block_size, metadata.compress_ratio
+            )
         return metadata
 
 
 class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
+    @classmethod
+    def supports_dcp(cls) -> bool:
+        return True
+
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
@@ -1870,6 +2064,26 @@ class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
 
 
 class AscendPCPQSARawKeyCache(QSARawKeyCache):
+    supports_dcp = True
+
+    # TODO(main2main): Once all supported vLLM versions expose get_kv_cache_config, remove this guard,
+    # the v0.34.0 get_kv_cache_spec branch, and the matching guard in test_qsa_upstream_abi.py.
+    if hasattr(QSARawKeyCache, "get_kv_cache_config"):
+
+        def get_kv_cache_config(self, vllm_config):
+            config = super().get_kv_cache_config(vllm_config)
+            if vllm_config.parallel_config.decode_context_parallel_size > 1:
+                return replace(config, spec=replace(config.spec, dcp_sharded=False))
+            return config
+
+    else:
+
+        def get_kv_cache_spec(self, vllm_config):
+            spec = super().get_kv_cache_spec(vllm_config)
+            if vllm_config.parallel_config.decode_context_parallel_size > 1:
+                return replace(spec, dcp_sharded=False)
+            return spec
+
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
         return AscendPCPQSAIndexerBackend
 
@@ -1887,6 +2101,8 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
 
 
 class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
+    supports_dcp = True
+
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
         super().__init__(vllm_config=vllm_config, **kwargs)
@@ -1901,6 +2117,7 @@ class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
 class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner bound to the unified Ascend C8 implementation."""
 
+    supports_dcp = True
     hisparse_cache: "HiSparseCacheHandle | None" = None
     qkv_proj: nn.Module
 
@@ -1935,6 +2152,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         use_int8_c8 = kv_format is QSAKVCacheFormat.INT8_C8
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         hisparse = is_qsa_hisparse_enabled(vllm_config)
+        use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
+        if use_dcp and use_mxfp8:
+            raise NotImplementedError("QSA DCP gather does not support the separate MXFP8 K/V scale caches")
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")
         if hisparse and (use_int8_c8 or indexer_format is QSAIndexerFormat.INT8_DYNAMIC):
@@ -1946,6 +2166,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if use_pcp:
             construction_config.parallel_config = copy(vllm_config.parallel_config)
             construction_config.parallel_config.prefill_context_parallel_size = 1
+            construction_config.parallel_config.decode_context_parallel_size = 1
         if use_mxfp8:
             # Upstream constructs projections and BF16 indexer state. Only the main
             # Ascend QSA cache changes representation; do not mutate global config.
@@ -1964,6 +2185,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             super_kwargs["layer_id"] = layer_id
         super().__init__(**super_kwargs)
 
+        self.vllm_config = vllm_config
+        if use_dcp and self.indexer.compress_ratio != GBSA_COMPRESS_RATIO:
+            raise ValueError(f"QSA DCP GBSA requires compression ratio {GBSA_COMPRESS_RATIO}")
         self.is_mtp_qsa = "mtp" in prefix.split(".")
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
@@ -2342,6 +2566,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
+            if self.vllm_config is not None and self.vllm_config.parallel_config.decode_context_parallel_size > 1:
+                reserve_qsa_gather_workspace(self)
             output.zero_()
             if gate is not None:
                 gate.zero_()
@@ -2385,7 +2611,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         if query is None or key is None or value is None:
             raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
         pcp_context = getattr(side_metadata, "pcp_context", None)
-        if hisparse:
+        # DCP gathers read the main cache before the deferred indexer can store it.
+        use_dcp = getattr(main_metadata, "qsa_dcp_batches", None) is not None
+        if hisparse or use_dcp:
             main_key_cache = main_value_cache = None
         else:
             main_key_cache, main_value_cache = (_qsa_cache_store_view(cache) for cache in self.kv_cache[:2])
@@ -2405,7 +2633,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
             write_key, write_value = gathered_main_kv.unbind(dim=1)
         can_fuse_main_store = (
-            not hisparse
+            main_key_cache is not None
             and layer_kv_format(self) is QSAKVCacheFormat.BF16
             and self._can_fuse_main_kv_store(
                 write_key,
@@ -2421,24 +2649,35 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         fused_key_cache = canonicalize_singleton_dim_strides(main_key_cache) if can_fuse_main_store else None
         fused_value_cache = canonicalize_singleton_dim_strides(main_value_cache) if can_fuse_main_store else None
 
-        # Main's indexer returns (selection, prepared main outputs).  On the
-        # supported non-PCP layout, its LIv2 pack launch also stores main K/V.
-        selected = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            attn=self,  # type: ignore[call-arg]
-            prepared_input=prepared_input,
-            main_key=write_key if can_fuse_main_store else None,
-            main_value=write_value if can_fuse_main_store else None,
-            main_key_cache=fused_key_cache if can_fuse_main_store else None,
-            main_value_cache=fused_value_cache if can_fuse_main_store else None,
-            main_slot_mapping=main_metadata.slot_mapping if can_fuse_main_store else None,
-            main_source_row_map=source_row_map if can_fuse_main_store else None,
-            projected_index_query=projected_index_query,
-            projected_index_key=projected_index_key,
-            indexer_pcp_payload=indexer_pcp_payload,
-        )[0]
+        selected = self.topk_indices_buffer[:num_tokens]
+        dcp_topk = None
+        if use_dcp:
+            selected, dcp_topk = self.indexer.prepare_topk(
+                hidden_states,
+                positions,
+                selected,
+                prepared_input=prepared_input,
+                projected_index_query=projected_index_query,
+                projected_index_key=projected_index_key,
+                indexer_pcp_payload=indexer_pcp_payload,
+            )
+        else:
+            selected = self.indexer(
+                hidden_states,
+                positions,
+                selected,
+                attn=self,  # type: ignore[call-arg]
+                prepared_input=prepared_input,
+                main_key=write_key if can_fuse_main_store else None,
+                main_value=write_value if can_fuse_main_store else None,
+                main_key_cache=fused_key_cache if can_fuse_main_store else None,
+                main_value_cache=fused_value_cache if can_fuse_main_store else None,
+                main_slot_mapping=main_metadata.slot_mapping if can_fuse_main_store else None,
+                main_source_row_map=source_row_map if can_fuse_main_store else None,
+                projected_index_query=projected_index_query,
+                projected_index_key=projected_index_key,
+                indexer_pcp_payload=indexer_pcp_payload,
+            )[0]
         if selected.shape != (num_tokens, self.indexer.output_width):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
         if hisparse:
@@ -2472,6 +2711,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 logical_positions=side_metadata.logical_positions,
                 seq_lens=side_metadata.seq_lens,
                 current_kv=(write_key, write_value),
+                dcp_topk=dcp_topk,
             )
         maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 

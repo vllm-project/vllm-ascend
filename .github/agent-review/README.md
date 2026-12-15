@@ -8,7 +8,6 @@ rules.
 
 ```text
 .github/agent-review/
-├── allowlist.txt          # Operators allowed to enable, restart, and clean reviews
 ├── domains.yaml           # Maps file path globs to L2 review domains
 ├── L0/general.md          # Universal defect checks and do-not-report exclusions
 ├── L1/checklist.md        # Project-wide rules distilled from AGENTS.md
@@ -33,16 +32,17 @@ The workflow and runner script that consume this directory live in
 
 ## Requesting a review
 
-Operators are listed in `allowlist.txt`.
+Users with Triage access or higher (triage+) can apply labels.
+The `ai-review` label is required for all commands except `/ai-review-clean`.
 
 | Trigger / Command | Who | Effect |
 | --- | --- | --- |
-| Add `ai-review` label | Allowlisted operator | Starts the first review round and posts the usage guide. |
-| Reapply `ai-review` label (with existing summary) | Allowlisted operator | Resets the 15-round quota without running AI. |
-| `/ai-review [focus note]` | PR author or allowlisted operator (when `ai-review` is enabled) | Runs the next review round; any focus note is answered on the same comment before reviewers start. |
-| `/ai-review-waive F001 reason` (or `all reason`) | PR author or allowlisted operator (when `ai-review` is enabled) | Waives open findings immediately and closes their threads without running AI. |
-| `/ai-review-restart [focus note]` | Allowlisted operator (when `ai-review` is enabled) | Starts a fresh session with a new summary comment. |
-| `/ai-review-clean` | Allowlisted operator | Deletes all AI review comments and threads on the PR (works even if `ai-review` is not set). |
+| Add `ai-review` label | Users with triage+ | Starts the first review round and posts the usage guide. |
+| Reapply `ai-review` label (with existing summary) | Users with triage+ | Resets the 15-round quota without running AI. |
+| `/ai-review [focus note]` | PR author or users with triage+ | Runs the next review round. The bot responds to any focus note on the same comment before reviewers start. |
+| `/ai-review-waive F001 reason` (or `all reason`) | PR author or users with triage+ | Waives open findings immediately and closes their threads without running AI. |
+| `/ai-review-restart [focus note]` | Users with triage+ | Starts a fresh session with a new summary comment. |
+| `/ai-review-clean` | Users with triage+ | Deletes all AI review comments and threads on the PR (works even if `ai-review` is not set). |
 
 - **Pass condition and quota:** Each session allows up to 15 rounds. When a
   round finishes with no open `MUST-FIX` findings (`SHOULD-FIX` and `NIT` do not
@@ -102,7 +102,7 @@ Each run goes through three stages using the `dsh` agent CLI:
   Hidden state is compressed JSON encoded in Base64. The run artifact contains
   the readable `state.json`. Long summaries switch to a compact view with open
   blockers first. If the saved state or a referenced bot comment is missing,
-  an allowlisted operator can start a new session with `/ai-review-restart`.
+  a user with triage+ can start a new session with `/ai-review-restart`.
 
 ## Run artifacts
 

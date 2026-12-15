@@ -121,7 +121,8 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
-      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+      --device /dev/loop0 \
+      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
@@ -1344,6 +1345,10 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode engine up
       to 36,000 seconds to finish startup. This includes weight loading and Decode
       graph preparation.
+    - On slow storage, set `--cpu-distributed-timeout-seconds` above the longest
+      weight-loading time of the deployment. The ranks that do not stream the
+      shared Engram tables wait on a CPU (Gloo) collective with this timeout; the
+      default is 30 minutes.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
@@ -1390,8 +1395,15 @@ that includes that change to get the optimization with the same serving flags.
       and allows graph execution for the DSpark draft model as well.
     - `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'` keeps the
       Engram table in host memory and lets local DP ranks share the host-memory
-      allocation. `dp_shared_memory` is required on A3 because the model's 24
-      Engram heads cannot be evenly divided across 16 logical devices. Both A3
+      allocation. `dp_shared_memory` is required on A3 when `cpu_offload` is
+      enabled and either the DP or PCP size exceeds 1. Under MRV2, dummy DP
+      ranks skip Engram hash computation. If the tables were sharded across
+      DP ranks, even dummy ranks would have to participate in each lookup
+      collective. Sharing the host tables across local DP and PCP ranks avoids
+      per-step lookup collectives and redundant host-side copies. In this
+      Prefill configuration (DP4/PCP4/TP1), the 24 hash columns per Engram
+      layer (8 each for 2-, 3-, and 4-grams) also cannot be evenly distributed
+      across 16 ranks. Both A3
       containers use `--ipc=host` so the local DP ranks can share the allocation.
     - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` captures the
       Decode path while Prefill remains outside the captured graph.
@@ -1455,16 +1467,16 @@ that includes that change to get the optimization with the same serving flags.
 
     | Role | Server | Local DP ranks | Devices per rank | Engine ports |
     |------|--------|----------------|------------------|--------------|
-    | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4) | 7100, 7101 |
-    | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 | 7100-7107 |
+    | Prefill | `<PREFILL_NODE_IP>` | 0, 1 | 4 (TP1 × PCP4 × PP1) | 7100, 7101 |
+    | Decode | `<DECODE_NODE_IP>` | 0-7 | 1 (TP1 × PP1) | 7100-7107 |
 
     #### 5.2.2.1 Prepare the DP Launcher {: #5221-prepare-the-dp-launcher }
 
     Save the DP launcher from
     [Section 5.2.1.1](#5211-prepare-the-dp-launcher) as `launch_online_dp.py`
     on both nodes. It divides the node's visible devices among local DP ranks,
-    allocates `tp-size * pcp-size` devices to each rank, and starts one vLLM
-    process per rank.
+    allocates `tp-size * pcp-size * pp-size` devices to each rank, and starts
+    one vLLM process per rank.
 
     The launcher arguments are:
 
@@ -1472,16 +1484,24 @@ that includes that change to get the optimization with the same serving flags.
     |-----------|-------------|
     | `--dp-size` | Global DP size within the Prefill or Decode node group. |
     | `--tp-size` | Tensor-parallel size within each DP rank. |
-    | `--pcp-size` | Prefill context-parallel size; each DP rank uses `tp-size * pcp-size` logical devices. Defaults to `1`. |
+    | `--pcp-size` | Prefill context-parallel size; each DP rank uses `tp-size * pcp-size * pp-size` logical devices. Defaults to `1`. |
+    | `--pp-size` | Pipeline parallel size. Defaults to `1` and is forwarded to the template as `$9`. |
     | `--dp-size-local` | Number of DP ranks started on the current node. |
     | `--dp-rank-start` | First DP rank assigned to this node. It is `0` for both node groups in this 1P1D example. |
     | `--dp-address` | IP address of the node that coordinates the corresponding DP group. Use the Prefill IP on the Prefill node and the Decode IP on the Decode node. |
     | `--dp-rpc-port` | DP coordination port. It must be unused and reachable within the node group. |
     | `--vllm-start-port` | First API port; the launcher increments it for each local DP rank. |
+    | `--template`, `--script` | Path to the shell template. Defaults to `./run_dp_template.sh`. |
 
-    The launcher passes eight positional arguments to `run_dp_template.sh`:
+    The launcher passes nine positional arguments to `run_dp_template.sh`:
     `visible_devices`, `vllm_engine_port`, `dp_size`, `dp_rank`,
-    `dp_address`, `dp_rpc_port`, `tp_size`, and `pcp_size`.
+    `dp_address`, `dp_rpc_port`, `tp_size`, `pcp_size`, and `pp_size`.
+
+    The A2 templates below forward `$9` as `--pipeline-parallel-size` with a
+    default of `1`. This recipe uses PP=1: the
+    layouts keep `dp_size_local × tp_size × pcp_size × pp_size` within the
+    eight devices of each server. Enabling PP requires reducing DP or PCP and
+    re-validating the feature set.
 
     #### 5.2.2.2 Start the Prefill Node {: #5222-start-the-prefill-node }
 
@@ -1523,6 +1543,7 @@ that includes that change to get the optimization with the same serving flags.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1616,6 +1637,7 @@ that includes that change to get the optimization with the same serving flags.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -1698,9 +1720,9 @@ that includes that change to get the optimization with the same serving flags.
     #### 5.2.2.5 Key Parameter Descriptions
 
     - The A2 layout is 1P1D on two servers: the Prefill server runs
-      DP2/TP1/PCP4 and the Decode server runs DP8/TP1. On each server,
-      local DP ranks multiplied by `tp_size * pcp_size` consume all 8
-      devices: 2 × 4 on Prefill and 8 × 1 on Decode.
+      DP2/TP1/PCP4/PP1 and the Decode server runs DP8/TP1/PP1. On each
+      server, local DP ranks multiplied by `tp_size * pcp_size * pp_size`
+      consume all 8 devices: 2 × 4 × 1 on Prefill and 8 × 1 × 1 on Decode.
     - `--max-num-batched-tokens` is a per-DP-rank budget, not a per-node
       budget. Because PCP4 leaves only two Prefill ranks, `4096` keeps the
       node-level chunk size comparable to a four-rank layout and is the
@@ -1711,6 +1733,12 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode
       engine up to 36,000 seconds to finish startup, including weight loading
       and graph preparation.
+    - On slow storage, set `--cpu-distributed-timeout-seconds` above the longest
+      weight-loading time of the deployment. With Engram `dp_shared_memory`, rank 0
+      of each node streams the Engram tables into shared memory while the other
+      ranks wait on a CPU (Gloo) collective. That wait uses this timeout. The
+      default is 30 minutes, and a slower read fails with
+      `Timed out waiting 1800000ms for recv operation to complete`.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - Both roles use `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`.
       The Engram table is kept in host memory and shared by the local DP
@@ -2228,7 +2256,7 @@ Select the tab for the target hardware.
     ock.mmc.log_level = error
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 200GB
+    ock.mmc.local_service.dram.size = 80GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
@@ -2250,7 +2278,7 @@ Select the tab for the target hardware.
     `world_size` is the maximum number of LocalServices that can join the pool, not
     the DP size. Changing it after LocalServices connect requires restarting
     MetaService. `device_sdma` is recommended for A3 HCCS and requires LingQu
-    Computing Network 1.5 or later. The `200GB` standalone DRAM value is an example.
+    Computing Network 1.5 or later. The `80GB` standalone DRAM value is an example.
     Set it according to the host memory available after reserving capacity for the
     operating system and vLLM. `max.dram.size` must be at least the largest
     `dram.size` contributed by any LocalService.
@@ -2743,6 +2771,7 @@ Select the tab for the target hardware.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -2844,6 +2873,7 @@ Select the tab for the target hardware.
         --data-parallel-rpc-port $6 \
         --tensor-parallel-size $7 \
         --prefill-context-parallel-size $8 \
+        --pipeline-parallel-size ${9:-1} \
         --enable-expert-parallel \
         --seed 1024 \
         --served-model-name dsv41 \
@@ -3483,7 +3513,7 @@ because the kernel can fall back to smaller pages under memory pressure.
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 

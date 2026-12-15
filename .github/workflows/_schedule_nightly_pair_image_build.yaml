@@ -106,6 +106,14 @@ on:
       SYNC_TOOLS_TOKEN:
         required: false
 
+permissions:
+  contents: read
+  # The nested build-push-digest job in _schedule_image_build.yaml declares
+  # packages: write, and a called workflow cannot exceed the caller's grant,
+  # so every caller in the chain must carry it
+  # (schedule_nightly_image_build_with_base.yaml -> here -> _schedule_image_build.yaml).
+  packages: write
+
 jobs:
   build-base:
     name: Build base image (${{ inputs.suffix || 'a2' }}-${{ inputs.os }})
