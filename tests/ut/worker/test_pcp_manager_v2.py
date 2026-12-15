@@ -21,7 +21,7 @@ from dataclasses import fields
 from inspect import signature
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
@@ -1609,3 +1609,56 @@ def test_pcp_global_table_uses_attention_group_mapping(kernel_block_size):
         oversized = replace(context, global_block_tables=(raw.new_zeros(shape),))
         with pytest.raises(RuntimeError, match="mapping capacity"):
             oversized.for_attention_group(group)
+
+
+@pytest.mark.parametrize(
+    "mode,dummy,draft_extent",
+    [
+        (CUDAGraphMode.NONE, False, 5),
+        (CUDAGraphMode.PIECEWISE, False, 5),
+        (CUDAGraphMode.PIECEWISE, True, 8),
+        (CUDAGraphMode.FULL, True, 8),
+    ],
+)
+def test_draft_uses_own_padding_and_slots_but_keeps_global_kvpp_history(mode, dummy, draft_extent):
+    from vllm_ascend.worker.v2.model_states import default
+
+    config = _make_pcp_config(CUDAGraphMode.NONE, speculative_config=SimpleNamespace(method="dspark"))
+    config.model_config.max_model_len = 128
+    manager = _make_factory_pcp_manager(config, 0, block_tables=_cpu_block_tables())
+    draft = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    draft.draft_attn_layer_names = {"draft.attn"}
+    draft.vllm_config = config
+    manager.set_speculator(draft)
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = config
+    state.model_config = config.model_config
+    state.pcp_manager = manager
+    state.decoder_replay = None
+    state.kvpp_runtime = MagicMock()
+    target = _make_policy_batch([1] * 5, [False] * 5)
+    target.is_dummy = False
+    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+        local = _partition_batch(manager, target)
+    local.num_tokens_after_padding = 4
+    batch = _make_policy_batch([2, 3], [True, True])
+    batch.num_computed_tokens_np.fill(0)
+    batch.num_tokens_after_padding = 8
+    batch.is_dummy = dummy
+    target_slots = torch.zeros((1, 8), dtype=torch.int64)
+    draft_slots = torch.arange(draft_extent).view(1, -1)
+    with patch.object(default, "build_attn_metadata", return_value={}) as build:
+        state.prepare_attn(
+            local, CUDAGraphMode.NONE, (), target_slots, [[SimpleNamespace(layer_names=["target", "draft.attn"])]], None
+        )
+        assert build.call_args.kwargs["num_input_tokens"] == 4
+        assert build.call_args.kwargs["pcp_context"].global_batch is target
+        assert build.call_args.kwargs["slot_mappings"] is target_slots
+        state.kvpp_is_dummy_run = dummy
+        state.prepare_attn(batch, mode, (), draft_slots, [[SimpleNamespace(layer_names=["draft.attn"])]], None)
+    kwargs = build.call_args.kwargs
+    assert kwargs["pcp_context"] is state.pcp_context is None
+    assert kwargs["num_actual_tokens"] == 5
+    assert kwargs["num_input_tokens"] == draft_extent
+    assert kwargs["slot_mappings"] is draft_slots
+    assert state.kvpp_runtime.prepare_forward.call_args_list == [call(True), call(not dummy)]

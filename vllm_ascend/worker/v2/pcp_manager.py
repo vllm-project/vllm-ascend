@@ -712,6 +712,10 @@ class AscendPCPManager(PCPManager):
             input_buffers.is_padding[:num_tokens].copy_(self._draft_is_padding_stash[:num_tokens])
         return super().restore_draft_prefill(last_hidden_states, hidden_states)
 
+    # TODO(vllm-project/vllm#65643): Once all supported vLLM versions mark
+    # PCP capture and profiling batches, use `input_batch.pcp is not None` in
+    # both default and hybrid model states. Remove this method and the
+    # _draft_layer_names field populated by set_speculator().
     def is_target_attn_groups(self, attn_groups: list[list[AttentionGroup]]) -> bool:
         """Whether the groups contain a target layer and so need a PCP context.
 
