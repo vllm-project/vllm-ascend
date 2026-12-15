@@ -412,7 +412,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.shard_indices.added_vocab_end_index,
         )
         output_parallel = self.quant_method.embedding(self, masked_input.long())
-        output_parallel.masked_fill_(input_mask.unsqueeze(-1), 0)
+        output_parallel = torch.where(input_mask.unsqueeze(-1), 0, output_parallel)
         reduce_scatter_output = exchange_group.reduce_scatter(output_parallel, dim=0)
 
         # Preserve the caller's row count. In MM preparation this removes

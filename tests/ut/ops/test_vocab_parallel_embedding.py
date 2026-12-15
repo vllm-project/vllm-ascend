@@ -456,14 +456,15 @@ def test_embedding_exchange_rejects_invalid_batch_before_communication(monkeypat
     gather.assert_not_called()
 
 
-def test_embedding_exchange_compilation(monkeypatch):
+@pytest.mark.parametrize("mode", [VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED])
+def test_embedding_exchange_compilation(monkeypatch, mode):
     """AOT must keep scratch batch-sized and preserve outputs across calls."""
     # CPU UTs mock NPU APIs; Dynamo must not query a real accelerator stream.
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
-    layer, weight = _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP)
+    layer, weight = _exchange_embedding(monkeypatch, mode)
     monkeypatch.setattr(layer.token_exchange_group, "all_gather", lambda x, dim: x.repeat(2), raising=False)
     monkeypatch.setattr(
-        layer.token_exchange_group, "reduce_scatter", lambda x, dim: x[: x.shape[0] // 2].clone(), raising=False
+        layer.token_exchange_group, "reduce_scatter", lambda x, dim: x[: x.shape[0] // 2], raising=False
     )
     graphs = []
 
@@ -473,15 +474,23 @@ def test_embedding_exchange_compilation(monkeypatch):
 
     torch._dynamo.reset()
     compiled = torch.compile(layer.forward, backend=aot_autograd(fw_compiler=compiler), fullgraph=True, dynamic=True)
+    # The mock returns only rank 0's contribution, including zeros for non-local IDs.
+    weight[layer.num_embeddings_per_partition :] = 0
     outputs = []
     with override_forward_context(ForwardContext({}, {}, {})):
-        for ids in [[1, 2], [3], [2, 1, 3, 2], [], [1, 3]]:
+        for ids in [[0, 4], [3], [2, 1, 3, 2], [], [1, 3]]:
             ids = torch.tensor(ids, dtype=torch.long)
             output = compiled(ids)
             outputs.append((output, weight[ids]))
         for output, expected in outputs:
             torch.testing.assert_close(output, expected)
     assert graphs
+    for graph in graphs:
+        targets = {node.target for node in graph.graph.nodes}
+        assert torch.ops.aten.where.self in targets
+        assert targets.isdisjoint(
+            {torch.ops.aten.masked_fill.Scalar, torch.ops.aten.clone.default, torch.ops.aten.copy_.default}
+        )
     assert all("slice_scatter" not in str(node.target) for graph in graphs for node in graph.graph.nodes)
     assert not any(name.startswith("_embed_") for name in vars(layer))
 
