@@ -31,6 +31,9 @@ on:
       BUILD_INFO_OBS_SK:
         required: false
 
+permissions:
+  contents: read
+
 jobs:
   collect:
     runs-on: linux-amd64-cpu-2-hk

@@ -5,6 +5,8 @@ on:
   pull_request_target:
     types: [closed]
 
+permissions: {}
+
 jobs:
   cancel:
     if: github.event_name == 'pull_request'

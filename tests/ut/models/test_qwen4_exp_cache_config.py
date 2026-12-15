@@ -8,12 +8,14 @@ from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -355,7 +357,7 @@ def _allocate_mrv2_kv_cache(
         caches = attn_utils_v2.allocate_kv_cache_main(
             config,
             torch.device("cpu"),
-            None,
+            KVCacheLayout.BLNHC,
             block_sizes,
         )
     else:
@@ -833,6 +835,23 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 @pytest.mark.parametrize("override", [None, 7])
 def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     groups = _groups()
+    layer = "model.layers.48.self_attn.attn"
+    attention = dict(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    if vllm_version_is("0.34.0"):
+        sliding = SlidingWindowSpec(**attention, sliding_window=1024)
+        draft = KVCacheGroupSpec([layer], sliding, is_eagle_group=True)
+        target = KVCacheGroupSpec([layer], sliding)
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, SlidingWindowManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        spec = AttentionSpec(**attention)
+        draft = KVCacheGroup.from_layers({layer: DFlashSlidingWindowManager.layer_config(spec, sliding_window=1024)})
+        target = KVCacheGroup.from_layers({layer: SlidingWindowManager.layer_config(spec, sliding_window=1024)})
+
+    with pytest.raises(ValueError, match="unsupported"):
+        build_qwen4_kv_cache_layout([*groups, target], num_blocks=3)
+    groups.append(draft)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")),
@@ -849,6 +868,7 @@ def test_platform_builder_uses_qwen_pool_accounting(override) -> None:
     expected = get_qwen4_exp_kv_cache_config(config, groups, 3 * pool_bytes)
     assert result.num_blocks == expected_blocks
     assert result.kv_cache_tensors == expected.kv_cache_tensors
+    assert any(tensor.layers == [layer] for tensor in result.kv_cache_tensors)
 
 
 def test_layout_sizes_slots_for_pp_aggregated_state_owners() -> None:
@@ -1225,7 +1245,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     assert compressed_group.backend is expected_compressed_backend
     block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
     assert block_sizes[0] == expected_group_block_size
-    caches = attn_utils_v2.allocate_kv_cache_main(config, device, None, block_sizes)
+    caches = attn_utils_v2.allocate_kv_cache_main(config, device, KVCacheLayout.BLNHC, block_sizes)
 
     for group in (main_group, compressed_group):
         _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, block_sizes[0])

@@ -905,7 +905,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         if kv_cache_config.needs_kv_cache_zeroing:
             self._init_kv_zero_meta()
             self.kv_block_zeroer.enabled = self._needs_kv_cache_zeroing_310p(kv_cache_config)
-        self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        if vllm_version_is("0.34.0"):
+            self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        else:
+            self.kv_connector = get_kv_connector(
+                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            )
         self._install_pc_eager_cudagraph_dispatch()
 
     def _needs_kv_cache_zeroing_310p(self, kv_cache_config: KVCacheConfig) -> bool:
@@ -1433,6 +1438,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         state = getattr(self, "execute_model_state", None)
         batch = state.input_batch if state is not None else None
         spec = getattr(self, "speculator", None)
+        is_mtp_310 = type(spec).__name__ == "AscendMTPSpeculator310"
         n = batch.num_reqs if batch is not None else 0
         k = getattr(self, "num_speculative_steps", 0)
         eligible = (
@@ -1443,18 +1449,18 @@ class NPUModelRunner310V2(NPUModelRunner):
             and grammar_output is None
             and state.num_spec_tokens_to_schedule > 0
             and np.all(batch.idx_mapping_np[:n] >= 0)
-            and spec is not None
-            and type(spec).__name__ == "AscendMTPSpeculator310"
+            and is_mtp_310
             and not spec.use_dcp
             and self.pp_handler is None
             and self.pcp_manager is None
             and getattr(self.model_state, "recoverssm", None) is None
         )
-        if not eligible:
+        if not is_mtp_310:
             return super().sample_tokens(grammar_output)
 
         token = set_async_mtp_commit(None)
-        self._async_mtp_eligible = True
+        self._async_mtp_eligible = eligible
+        spec._last_num_rejected_cpu = None
         try:
             result = super().sample_tokens(grammar_output)
             commit = get_async_mtp_commit()
@@ -1462,6 +1468,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                 commit()
             return result
         finally:
+            # With one draft, the deferred bookkeeping can publish after
+            # propose() has returned. End the mirror lifetime with this step.
+            spec._last_num_rejected_cpu = None
             self._async_mtp_eligible = False
             reset_async_mtp_commit(token)
 

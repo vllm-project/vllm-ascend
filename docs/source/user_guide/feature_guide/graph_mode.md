@@ -242,14 +242,7 @@ After distributed initialization, the global rank 0 worker logs the selected com
 Static kernel compilation is enabled during graph warmup. SuperKernel is enabled.
 ```
 
-The message identifies whether static kernel compilation runs through model compilation, runs during graph warmup, or is disabled. For the graph warmup path, set `VLLM_LOGGING_LEVEL=DEBUG` to see progress by graph manager and capture descriptor:
-
-```text
-Static kernel warmup started: manager=..., descriptor=...
-Static kernel warmup finished: manager=..., descriptor=...
-```
-
-The finish message marks the end of warmup. TorchNPU reports compilation, cache, installation, and kernel-selection results.
+TorchNPU reports static kernel compilation, cache, installation, and kernel-selection results.
 
 Use **Ascend Profiling** to confirm which kernels execute:
 
@@ -275,7 +268,7 @@ In vLLM Ascend, Super Kernel optimization is applied during ACLGraph capture. It
 Super Kernel -> static kernels + ACLGraph capture
 ```
 
-The existing model compilation path compiles static kernels through npugraph_ex. The Breakable path compiles them during GraphManager warmup and applies Super Kernel optimization to each captured graph segment.
+The model compilation backend builds static kernels through npugraph_ex. Model Runner V2 builds them during Breakable graph warmup, then optimizes each recorded segment after capture and before the first replay. Static kernel compilation and ACL graph optimization use CANN's default cache flush policy.
 
 !!! note
 
@@ -319,7 +312,7 @@ vllm serve Qwen/Qwen2-7B-Instruct \
 
 #### Verifying Super Kernel is active
 
-When Super Kernel optimization is applied during ACLGraph capture, vLLM Ascend emits:
+For Breakable graphs, rank 0 shows an `Optimizing SuperKernel graph segments` progress bar. Other ACL graphs log the following message once after optimization:
 
 ```text
 Super kernel optimization is enabled for ACL graph capture.

@@ -55,8 +55,8 @@ The following table summarizes the hardware-specific configurations.
 
 The A2 configurations in this guide also use W4A8 weights and model runner
 V2. The PD configuration uses Mooncake KV transfer, DP2/TP1/PCP4 on the
-Prefill node, and DP8/TP1 on the Decode node, with SWA bounded replay and
-MegaMoE on Prefill, DSpark speculative decoding, and `FULL_DECODE_ONLY` ACL
+Prefill node, and DP8/TP1 on the Decode node, with SWA bounded replay on
+Prefill, DSpark speculative decoding, and `FULL_DECODE_ONLY` ACL
 Graph on Decode. The two-node colocated configuration uses DP2/TP8/EP16.
 
 ## 3 Prerequisites
@@ -78,7 +78,7 @@ W4A8; W8A8 alternatives and their PD layouts are listed in the table.
 | `DeepSeek-V4.1-Flash-1017-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8) | Also supported. For PD, use Prefill DP4/TP4 (two nodes) and Decode DP8/TP2 (two nodes). |
 | `DeepSeek-V4.1-Flash-1017` (official MXFP) | 950DT products (96 GiB × 8 per node) | 1 node for colocated deployment; 2 nodes for PD | [Hugging Face](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [ModelScope](https://www.modelscope.cn/models/deepseek-ai/DeepSeek-V4.1-Flash-1017) | Includes DSpark parameters and Engram tables. Use `--quantization deepseek_v4_fp8`. |
 
-For A2/A3, you can also use [ModelSlim](https://github.com/Ascend/msmodelslim)
+For A2/A3, you can also use [msModelSlim](https://github.com/Ascend/msmodelslim)
 to prepare a compatible W8A8 checkpoint from the official weights.
 
 Download the selected checkpoint to the same absolute path on every server
@@ -121,7 +121,8 @@ separate images.
       --name deepseek-v41 \
       --net=host \
       --ipc=host \
-      -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+      --device /dev/loop0 \
+      -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
       -v /etc/hccn.conf:/etc/hccn.conf \
       -v "$MODEL_ROOT:$MODEL_ROOT" \
       "$IMAGE" bash
@@ -181,10 +182,9 @@ separate images.
     local DP sharing. Use the same image and absolute checkpoint path on
     every participating node. For [Memcache pooling](#531-memcache-kv-cache-pool),
     prepare the host files described in the [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Add both options before `"$IMAGE"` in the `docker run` command on each node:
+    Add the following option before `"$IMAGE"` in the `docker run` command on each node:
 
     - `-v /lib/route.conf:/lib/route.conf:ro`
-    - `-v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro`
 
 Change `MODEL_ROOT` if the checkpoint is stored elsewhere. Keep the same
 absolute path inside and outside every container.
@@ -262,7 +262,7 @@ vLLM Ascend revision.
 
 === "A3 series"
 
-    This configuration runs Prefill and Decode on one Atlas 800 A3 server. It
+    This configuration runs Prefill and Decode on one Atlas 800I A3 server. It
     uses DP4/TP4 across all 16 logical devices, expert parallelism, Engram host
     offload, asynchronous scheduling, and `FULL_DECODE_ONLY` ACL Graph.
 
@@ -935,7 +935,7 @@ that includes that change to get the optimization with the same serving flags.
     `--max-num-batched-tokens`, `--max-num-seqs`, graph mode, DSpark, and other
     model settings as a starting point.
 
-    Verify [Verify Multi-node Communication](../../getting_started/installation.md#installation-multi-node-interconnect)
+    [Verify Multi-node Communication](../../getting_started/installation.md#installation-multi-node-interconnect)
     first. Set the Decode template's local IP and network interface separately
     on each Decode server. Both servers use the first Decode server's IP as
     the DP master:
@@ -1345,6 +1345,10 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode engine up
       to 36,000 seconds to finish startup. This includes weight loading and Decode
       graph preparation.
+    - On slow storage, set `--cpu-distributed-timeout-seconds` above the longest
+      weight-loading time of the deployment. The ranks that do not stream the
+      shared Engram tables wait on a CPU (Gloo) collective with this timeout; the
+      default is 30 minutes.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
@@ -1444,7 +1448,7 @@ that includes that change to get the optimization with the same serving flags.
 
 === "A2 series"
 
-    This example uses two Atlas 800 A2 servers: one Prefill server and one
+    This example uses two Atlas 800I A2 servers: one Prefill server and one
     Decode server. The Prefill role runs two DP ranks with TP1 and PCP4
     (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode
     role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one
@@ -1547,7 +1551,6 @@ that includes that change to get the optimization with the same serving flags.
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "enable_fused_mc2":2,
             "enable_flashcomm1":false,
             "enable_shared_expert_dp":true
         }' \
@@ -1708,11 +1711,17 @@ that includes that change to get the optimization with the same serving flags.
       node-level chunk size comparable to a four-rank layout and is the
       validated value for the A2 1M-context configuration. Lowering it to
       `2048` roughly halves Prefill throughput. Raising it above `4096`
-      increases Prefill activation and MegaMoE workspace pressure at 1M
+      increases Prefill activation and workspace pressure at 1M
       context and has not been validated.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode
       engine up to 36,000 seconds to finish startup, including weight loading
       and graph preparation.
+    - On slow storage, set `--cpu-distributed-timeout-seconds` above the longest
+      weight-loading time of the deployment. With Engram `dp_shared_memory`, rank 0
+      of each node streams the Engram tables into shared memory while the other
+      ranks wait on a CPU (Gloo) collective. That wait uses this timeout. The
+      default is 30 minutes, and a slower read fails with
+      `Timed out waiting 1800000ms for recv operation to complete`.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - Both roles use `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`.
       The Engram table is kept in host memory and shared by the local DP
@@ -1725,7 +1734,7 @@ that includes that change to get the optimization with the same serving flags.
       fix the KV cache budget. A 1M-token request needs about 4.49 GiB per
       device, so the fixed budget keeps 1M support with about 1.5% headroom.
       Without the explicit budget, `0.97` utilization leaves too little free
-      HBM for the eager dummy batch and the MegaMoE symmetric buffer, and
+      HBM for the eager dummy batch, and
       idle DP ranks can fail during dummy-batch execution.
     - The Decode role uses `--kv-cache-memory-bytes 4600000000` (about
       4.28 GiB) for the same reason. On A2 with DP8/TP1 a device holds about
@@ -1745,13 +1754,13 @@ that includes that change to get the optimization with the same serving flags.
       and sets `--no-swa-bounded-replay` because its
       `recompute_scheduler_enable` path cannot perform bounded replay.
     - Both roles set `enable_flashcomm1` to `false`; on Prefill this is required
-      for compatibility with SWA bounded replay. Prefill sets
-      `enable_fused_mc2: 2`, which selects CANN MegaMoE on A2, and
-      `enable_shared_expert_dp: true`. A2 does not support
-      `enable_fused_mc2: 3` (MegaMoE with shared-expert fusion); it fails at
-      startup. Mode `1` selects the legacy dispatch/FFN-combine path and does
-      not enable MegaMoE. Decode does not enable fused MC2 and uses
-      `multistream_overlap_shared_expert` instead.
+      for compatibility with SWA bounded replay. `enable_fused_mc2` keeps its
+      default value `0` on both roles, so the fused MC2 path is disabled.
+      Prefill sets `enable_shared_expert_dp: true`. Mode `2` selects CANN
+      MegaMoE and mode `3` adds shared-expert fusion; mode `1` selects the
+      legacy dispatch/FFN-combine path. None of these modes is enabled in
+      this configuration.
+      Decode uses `multistream_overlap_shared_expert` instead.
     - Both roles use `MooncakeConnectorV2` with
       `"pull_transfer_mode": "batch"`. The default `request` mode can trigger
       `507001` on idle DP-rank dummy-batch graph replay; batch mode was used
@@ -2230,7 +2239,7 @@ Select the tab for the target hardware.
     ock.mmc.log_level = error
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 200GB
+    ock.mmc.local_service.dram.size = 80GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
     ```
@@ -2252,8 +2261,8 @@ Select the tab for the target hardware.
     `world_size` is the maximum number of LocalServices that can join the pool, not
     the DP size. Changing it after LocalServices connect requires restarting
     MetaService. `device_sdma` is recommended for A3 HCCS and requires LingQu
-    Computing Network 1.5 or later. The `200GB` standalone DRAM value is an example;
-    set it according to the host memory available after reserving capacity for the
+    Computing Network 1.5 or later. The `80GB` standalone DRAM value is an example.
+    Set it according to the host memory available after reserving capacity for the
     operating system and vLLM. `max.dram.size` must be at least the largest
     `dram.size` contributed by any LocalService.
 
@@ -2609,7 +2618,7 @@ Select the tab for the target hardware.
     `AscendStoreConnector` for Memcache access. Both roles use the
     non-layerwise pool path.
 
-    This recipe uses Prefill DP2/PCP4/TP1 with MegaMoE, Decode DP8/TP1, and
+    This recipe uses Prefill DP2/PCP4/TP1, Decode DP8/TP1, and
     the same W4A8 checkpoint and scheduling parameters as the A2 1P1D
     deployment.
 
@@ -2768,7 +2777,6 @@ Select the tab for the target hardware.
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
             "enable_cpu_binding":true,
-            "enable_fused_mc2":2,
             "enable_flashcomm1":false,
             "enable_shared_expert_dp":true
         }' \
@@ -3323,15 +3331,15 @@ Prefill DP2/TP1/PCP4 with `--max-num-batched-tokens` at `4096`, Prefill KV
 fixed with `--kv-cache-memory-bytes`, and Decode DP8/TP1 with its KV budget
 fixed, until an alternative configuration has been validated. On A2,
 `--max-num-batched-tokens` is a per-DP-rank budget; raising it above `4096`
-increases Prefill activation and MegaMoE workspace pressure at 1M context and
+increases Prefill activation and workspace pressure at 1M context and
 is not validated. For the A2 two-node colocated deployment,
 keep `--gpu-memory-utilization` at `0.9`: each 64GB device already reports
 about 61.4 GiB of HBM in use at that setting, so higher values leave no
 headroom for the KV cache.
 
-### 9.1 Tool-Assisted Tuning with msmodeling
+### 9.1 Tool-Assisted Tuning with msModeling
 
-The msmodeling tool (MindStudio-Modeling) optimizes serving and benchmark
+The msModeling tool (MindStudio-Modeling) optimizes serving and benchmark
 parameters together, combining measured results with knowledge-base experience
 to determine a better parameter set in one run and push performance toward the
 hardware limit.
@@ -3486,7 +3494,7 @@ because the kernel can fall back to smaller pages under memory pressure.
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
