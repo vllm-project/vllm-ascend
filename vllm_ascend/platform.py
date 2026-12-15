@@ -41,6 +41,7 @@ from vllm_ascend.device.hardware_profile import (
     QuantizationBackendFamily,
     get_current_hardware_profile,
 )
+from vllm_ascend.model_capabilities import capabilities_for_model_type, get_runtime_capabilities
 
 # isort: off
 from vllm_ascend.utils import (
@@ -698,17 +699,18 @@ class NPUPlatform(Platform):
 
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
-        if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        model_config = vllm_config.model_config
+        if (
+            model_config.use_mla
+            and capabilities_for_model_type(model_config.hf_config.model_type).uses_packed_sfa_pages
+        ):
             from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim, get_tq_fused_slot_bytes
             from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 
-            # Keep the upstream token/checkpoint block sizes. K3.1's packed
-            # main page includes RoPE and scale bytes that the generic MLA
-            # page calculation above does not account for.
-            # Recurrent states overlay this page; the indexer and draft keep
-            # their independently sized physical regions.
+            # Preserve upstream block sizes, but include RoPE and scale bytes
+            # in the packed page shared with recurrent states.
             cache_config = vllm_config.cache_config
-            text_config = vllm_config.model_config.hf_text_config
+            text_config = model_config.hf_text_config
             if cache_config.cache_dtype in ("int8", "fp8"):
                 token_bytes = get_sfa_qsfa_packed_head_dim(text_config.kv_lora_rank, text_config.qk_rope_head_dim)
             elif cache_config.cache_dtype == TURBOQUANT_CACHE_DTYPE:
@@ -1956,10 +1958,10 @@ def _get_kv_transfer_kernel_block_size(vllm_config: VllmConfig, block_size: int)
         and transfer_config.has_connector("MooncakeConnectorV2")
         and uses_ascend_store_memcache(transfer_config)
     ):
-        from vllm_ascend.models.kimi_k3.capabilities import get_kv_transfer_kernel_block_size
-
         hf_config = getattr(vllm_config.model_config, "hf_config", None)
-        return get_kv_transfer_kernel_block_size(hf_config, vllm_config.cache_config.cache_dtype, block_size)
+        get_kernel_size = get_runtime_capabilities(hf_config).get_kv_transfer_kernel_block_size
+        if get_kernel_size is not None:
+            return get_kernel_size(vllm_config.cache_config.cache_dtype, block_size)
     return None
 
 
@@ -2159,12 +2161,10 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":
-        from vllm_ascend.models.kimi_k3.capabilities import supports_dspark_device_length_flash_attn
-
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
         target_config = getattr(target, "hf_config", None)
         target_architectures = getattr(target_config, "architectures", None) or ()
-        supports_device_lengths = supports_dspark_device_length_flash_attn(target_config)
+        supports_device_lengths = get_runtime_capabilities(target_config).supports_dspark_device_length_flash_attn
         return (
             model_tag == "dspark_head"
             and (supports_device_lengths or not supported_target_architectures.isdisjoint(target_architectures))
@@ -2299,11 +2299,12 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         return False
     from vllm.compilation import backends
 
-    from vllm_ascend.models.kimi_k3.capabilities import supports_dspark_device_length_flash_attn
-
     model_tag = getattr(backends, "model_tag", None)
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
-    if model_tag == "dspark_head" and supports_dspark_device_length_flash_attn(target_hf_config):
+    if (
+        model_tag == "dspark_head"
+        and get_runtime_capabilities(target_hf_config).supports_dspark_device_length_flash_attn
+    ):
         from vllm_ascend.device.device_config import get_ascend_device_type
         from vllm_ascend.device.hardware import AscendDeviceType
 

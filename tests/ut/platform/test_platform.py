@@ -23,6 +23,7 @@ from vllm_ascend.ascend_config import EplbConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.model_capabilities import ModelCapabilities
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
@@ -235,6 +236,19 @@ def test_dcp_kernel_interleave_requires_model_layout(hf_config, cache_dtype):
     config.cache_config.cache_dtype = cache_dtype
     with pytest.raises(ValueError, match="match the KV cache block size"):
         _validate_initial_dcp_kv_interleave(config)
+
+
+def test_dcp_kernel_interleave_needs_both_model_and_connector_support():
+    # A different adapter can declare its own geometry for the default cache dtype.
+    capabilities = ModelCapabilities(
+        get_kv_transfer_kernel_block_size=lambda dtype, size: size // 4 if dtype == "auto" else None,
+    )
+    with patch("vllm_ascend.platform.get_runtime_capabilities", return_value=capabilities):
+        config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=768, interleave=192)
+        _validate_initial_dcp_kv_interleave(config)
+        config = _dcp_kv_transfer_config("AscendStoreConnector", block_size=768, interleave=192)
+        with pytest.raises(ValueError, match="match the KV cache block size"):
+            _validate_initial_dcp_kv_interleave(config)
 
 
 def test_dcp_kernel_interleave_uses_declared_geometry():
