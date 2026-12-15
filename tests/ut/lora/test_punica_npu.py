@@ -24,7 +24,7 @@ from vllm.lora.ops import torch_ops
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.lora import lora_ops
+from vllm_ascend.lora import lora_ops, triton_ops
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
 
 
@@ -60,19 +60,20 @@ def _make_wrapper(
 
 
 @pytest.mark.parametrize(
-    ("device_type", "max_lora_rank", "expect_torch_ops"),
+    ("device_type", "max_lora_rank", "backend"),
     [
-        (AscendDeviceType._310P, 8, False),
-        (AscendDeviceType.A2, 128, True),
-        (AscendDeviceType.A2, 256, True),
-        (AscendDeviceType.A2, 16, False),
-        (AscendDeviceType.A3, 8, False),
-        (AscendDeviceType.A3, 128, True),
-        (AscendDeviceType.A3, 256, True),
+        (AscendDeviceType._310P, 8, lora_ops),
+        (AscendDeviceType.A2, 128, torch_ops),
+        (AscendDeviceType.A2, 256, torch_ops),
+        (AscendDeviceType.A2, 16, lora_ops),
+        (AscendDeviceType.A3, 8, triton_ops),
+        (AscendDeviceType.A3, 128, triton_ops),
+        (AscendDeviceType.A3, 256, triton_ops),
+        (AscendDeviceType.A5, 8, triton_ops),
     ],
 )
 @pytest.mark.parametrize(
-    ("is_prefill", "capturing", "torch_route", "custom_route"),
+    ("is_prefill", "capturing", "capture_safe_route", "native_route"),
     [
         (False, False, "decode", "decode"),
         (False, True, "decode", "decode"),
@@ -81,7 +82,7 @@ def _make_wrapper(
     ],
 )
 def test_punica_init_selects_backend_and_capture_dispatch(
-    device_type, max_lora_rank, expect_torch_ops, is_prefill, capturing, torch_route, custom_route
+    device_type, max_lora_rank, backend, is_prefill, capturing, capture_safe_route, native_route
 ) -> None:
     with (
         patch(
@@ -105,15 +106,15 @@ def test_punica_init_selects_backend_and_capture_dispatch(
             ),
         )
     refresh.assert_called_once()
-    backend = torch_ops if expect_torch_ops else lora_ops
     assert wrapper.bgmv_shrink is backend.bgmv_shrink
     assert wrapper.bgmv_expand_slice is backend.bgmv_expand_slice
     assert wrapper.sgmv_shrink is backend.sgmv_shrink
     assert wrapper.sgmv_expand_slice is backend.sgmv_expand_slice
     wrapper.is_prefill = is_prefill
-    expected_route = torch_route if expect_torch_ops else custom_route
+    expected_route = native_route if backend is lora_ops else capture_safe_route
     with (
         patch.object(wrapper, "_in_graph_mode", return_value=capturing),
+        patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=capturing),
         patch.object(wrapper, "_shrink_prefill") as prefill,
         patch.object(wrapper, "_shrink_decode") as decode,
     ):
@@ -125,8 +126,6 @@ def test_punica_init_selects_backend_and_capture_dispatch(
 
 @pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
 def test_lora_without_native_schemas(device_type):
-    from vllm_ascend.lora import triton_ops
-
     with (
         patch("vllm_ascend.lora.punica_npu.get_ascend_device_type", return_value=device_type),
         patch("vllm_ascend.lora.punica_npu.refresh_all_lora_classes"),
@@ -147,25 +146,29 @@ def test_lora_without_native_schemas(device_type):
         wrapper.add_lora_logits(logits, x, a, b, 0.5)
         torch.testing.assert_close(logits, expected, atol=0, rtol=0)
 
-        # Reuse the captured tensor views as the live segment count grows and shrinks.
-        wrapper._in_graph_mode = lambda: True
-        wrapper.indices_len[0] = 4
-        with patch.object(wrapper, "_update_base_metadata"):
-            for i, route in enumerate(([0, 0, 0, 0], [1, -1, 0, 1], [0, 0, 1, 1])):
-                wrapper._token_lora_indices.copy_(torch.tensor(route))
-                mapping = SimpleNamespace(is_prefill=True, index_mapping=[s + 1 for s in route])
+        # Keep the captured routing view while segments merge and rows retire.
+        def host_copy(values, dtype, device, **kwargs):
+            return torch.tensor(values, dtype=dtype, device=device)
+
+        with patch("vllm.lora.punica_wrapper.utils.async_tensor_h2d", side_effect=host_copy):
+            for route in ([0, 1, 0, 1], [1, 1, 1, 1], [0, -1], [0, 1, 1]):
+                mapping = SimpleNamespace(
+                    is_prefill=True, index_mapping=[s + 1 for s in route], prompt_mapping=[s + 1 for s in route]
+                )
                 wrapper.update_metadata(mapping, [1, 2], 2, 10)
-                if i == 0:
-                    metadata = wrapper._sgmv_metadata(4)
-                buf = torch.zeros(4, 8)
-                out = torch.full((4, 5), -7.0)
-                wrapper.sgmv_shrink(torch.ones(4, 16), a, buf, *metadata, 0.5)
-                wrapper.sgmv_expand_slice(buf, b, out, *metadata, 1, 2, False)
-                expected = torch.full_like(out, -7.0)
-                for row, slot in enumerate(route):
-                    if slot >= 0:
-                        expected[row, 1:3] = 64 * (slot + 1)
-                torch.testing.assert_close(out, expected)
+                for capturing in (False, True):
+                    with patch("vllm_ascend.lora.punica_npu._lora_is_capturing", return_value=capturing):
+                        assert wrapper._use_sgmv() is not capturing
+                        buf = torch.zeros(4, 8)
+                        out = torch.full((4, 5), -7.0)
+                        wrapper._apply_shrink(buf, torch.ones(4, 16), a, 0.5)
+                        wrapper._apply_expand(out, buf, b, 1, 2, False)
+                    expected = torch.full_like(out, -7.0)
+                    for row, slot in enumerate(route):
+                        if slot >= 0:
+                            expected[row, 1:3] = 64 * (slot + 1)
+                    torch.testing.assert_close(out, expected)
+                    assert wrapper._sampler_indices[len(route) :].eq(-1).all()
 
 
 def test_punica_init_allocates_single_lora_mask_on_310p() -> None:

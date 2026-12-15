@@ -27,6 +27,13 @@ def test_expand_eager_and_replay(rows, rank, width, out_dtype, add, segmented):
     gen = torch.Generator().manual_seed(23427)
     z = torch.randint(-4, 5, (rows, rank), generator=gen).float() / 64
     b = torch.randint(-8, 9, (2, width, rank), generator=gen).bfloat16() / 32
+    if out_dtype == torch.float32:
+        # 512.125 * 128 = 65552. Casting the input to half loses 16 and
+        # casting the product to half overflows before the FP32 addition.
+        b = b.half()
+        b[:, 0].zero_()
+        b[:, 0, 0] = 128
+        z[:, 0] = 512.125
     z_npu, b_npu = z.npu(), b.npu().unsqueeze(1)
     y = torch.full((rows, width + 5), 0.25, dtype=out_dtype, device="npu")
     ids = torch.zeros(4 if segmented else rows, dtype=torch.long, device="npu")
