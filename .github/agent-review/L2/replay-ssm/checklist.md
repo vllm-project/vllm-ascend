@@ -22,12 +22,24 @@ behavior in the base and its production caller.
   forward, metadata construction, state commit, worker setup, and warmup.
   Verify common input, output, and state semantics and preserve upstream group
   scheduling. Reuse the existing entry point when it satisfies the contract.
+  Trace each changed condition to the actual kernel launch. Check imports,
+  arguments and fallback through each backend before recommending a shared
+  entry point. Identify sketches that cover only the caller.
 
 ## 2. Judge the smallest correct change
 
-Use the baseline to decide whether the proposed mechanism is needed before
-checking its individual branches and state. Verify the smallest viable change
-through the actual caller on each affected path.
+- `L2-replay-ssm#minimal-change` [Default: SHOULD-FIX]: Apply the same
+  checks to the patch and each suggested fix. First ask whether the whole
+  mechanism can be removed. Prefer the pinned upstream implementation, then
+  a compatible Ascend helper. Verify width, signedness and per-item semantics
+  at the consumer. Keep backend conversions there. Preserve names, signatures
+  and defaults unless the requested behavior requires a contract change.
+  For each caller, find the narrowest point where the owner has the required
+  guarantees. Put work that depends on a successful mutation on its success
+  path. Check temporary contexts, aliases and remaining consumers before
+  moving work or releasing state. Share code only across compatible lifecycles.
+  Require a reachable failure to justify each added guard, fallback, allowlist,
+  field, helper or forwarded argument.
 
 - `L2-replay-ssm#operator-ownership` [Default: MUST-FIX]: Require removal of
   backend selection, fallback, layout adaptation, and backend-specific setup
@@ -35,6 +47,10 @@ through the actual caller on each affected path.
   dispatch callbacks, including indirect ownership through context or
   descriptors. Follow reads and writes through setup, warmup, Verify, and
   grouped Commit. Keep kernel selection, caching, and lifetime in the operator.
+  Trace layer attributes, context lookups and forwarded callbacks. Reject
+  callers inferring a backend from provider type, flags or workspace presence
+  to select QKV strides, output buffers or warmup. Allow workspace data when
+  the algorithm consumes its contents. Cite the offending reads and writes.
 - `L2-replay-ssm#oversized-conditional` [Default: MUST-FIX]: Require removal of
   each oversized conditional that bundles separate decisions or obscures what
   it protects. Identify every such conditional separately, including predicates
@@ -42,9 +58,13 @@ through the actual caller on each affected path.
   to its owner, reachable input, and first failure it prevents.
   Reject attempts to split an oversized `if` into smaller `if` statements, early
   returns, or helpers that still implement the same bundled decision. Trace the
-  predicates together even on the first review. Keep the finding open until the
-  bundled decision is removed. Preserve independent guards that prevent distinct
-  reachable failures at their owning boundaries.
+  predicates together even on the first review. Expand chained comparisons,
+  inverted returns and Boolean flags across files and layers. On re-review,
+  account for each previous predicate. Identify its new location, removal or
+  verified guarantee from the owner. Check both ends of forwarded flags for
+  duplication. Cite surviving restrictions and keep the finding open until
+  the bundled decision is removed. Preserve independent guards that prevent
+  distinct reachable failures at their owning boundaries.
 - `L2-replay-ssm#configuration-specific-optimization` [Default: MUST-FIX]:
   Require removal of fast paths tailored to a single configuration value, input
   shape, or benchmark workload. Trace dispatch to its owner and check neighboring
@@ -62,33 +82,57 @@ through the actual caller on each affected path.
   zero acceptance, rejected tails, exact block boundaries, request remapping,
   and page reuse as applicable. Verify address, dtype, stride, ownership,
   lifetime, and which state must remain local during disaggregated execution.
+  Check transfer descriptors against convolution state, checkpoints and replay
+  buffers. Select tests for affected behavior without imposing a full matrix.
 - `L2-replay-ssm#algorithm-selection` [Default: MUST-FIX]: Trace the selection
   at the owning operator and distinguish configured speculative length from
   the live Verify window. Flag a proven violation of correctness or supported
-  fallback. Treat unsupported performance thresholds as a request for
-  evidence and avoid inferring a performance defect from source alone.
-- `L2-replay-ssm#added-complexity` [Default: SHOULD-FIX]: Trace graph pools,
+  fallback. Separate feature enablement, legal kernel inputs and measured
+  performance. Require direct evidence for new thresholds. Deployment stage,
+  a flag, a layout constraint, another model's threshold or one measurement
+  cannot justify them. Describe missing evidence without claiming a slowdown.
+- `L2-replay-ssm#added-complexity` [Default: MUST-FIX]: Trace graph pools,
   buckets, memory reservations, and lifecycle hooks to the operation they
   change. Require the measured bottleneck and compare with the simplest viable
   fix under identical inputs. Review active warmup registration, final KV
   strides, cache reuse, and serving-time JIT. Request removal when the source
   or measurements show that the mechanism duplicates an existing path or
   adds no independently demonstrated benefit after the root cause is fixed.
-- `L2-replay-ssm#terminology` [Default: SHOULD-FIX]: Use established upstream
+  Quantify the cost in memory, startup time and synchronization. Verify reuse
+  of warmed keys and instances. Require separate justification for retained
+  machinery even when aggregate throughput improves or CI passes.
+- `L2-replay-ssm#terminology` [Default: MUST-FIX]: Use established upstream
   names for the algorithm, including `chunked verify` when the verified
   computation is chunked. Keep algorithm names, hardware execution, and backend
   implementation terminology distinct throughout code, tests, and documents.
+  Check predicates, configuration, benchmarks and logs for aliases. Require
+  a verifiable semantic difference for each new term.
 
 ## 3. Check the PR description, evidence, and regression coverage
+
+Trace the same supported input through base and head, including skip and no-op
+paths. Prefer an existing production-path test that fails on base and passes on
+head. Require a distinct observable failure for each additional case. Check
+claims about compiler or runtime behavior against a focused reproducer and its
+compiled output or runtime result. Limit microbenchmark conclusions to the
+measured operation. Distinguish source inspection, reported results and
+independent runs. State what evidence would verify each proposed correction.
 
 - `L2-replay-ssm#performance-evidence` [Default: SHOULD-FIX]: Check that any
   recurrent versus chunked Verify comparison uses matched hardware, precision,
   topology, warmup, and live input lengths. Require a sweep around any proposed
-  crossover. For a dispatch stall, check the host and device evidence for
-  participating groups, launches per Commit, synchronization, and JIT. Record
+  crossover, including short windows. Vary per-rank batch size and local head
+  count where relevant. Compare the algorithms directly. A disabled-feature
+  baseline measures the whole feature. Report numerical parity, warm latency,
+  throughput, time per output token, tail latency, unsupported shapes and
+  the tested range if no crossover appears. For a dispatch stall, follow a
+  slow step from forward and sampling through accepted lengths to Commit.
+  Count participating groups, calls per group and launches per call. Reconcile
+  host dispatch, device execution, idle gaps, synchronization and startup
+  versus serving JIT counts with the measured end-to-end regression. Record
   missing runtime measurements as coverage gaps and keep conclusions scoped to
   the tested workload and revisions.
-- `L2-replay-ssm#test-reuse` [Default: SHOULD-FIX]: Inspect existing test cases,
+- `L2-replay-ssm#test-reuse` [Default: MUST-FIX]: Inspect existing test cases,
   fixtures, and helpers first and extend the closest existing test. Require a
   distinct observable failure per retained case across unit, operator, and
   nightly coverage, counting parameterized variants individually. Flag
