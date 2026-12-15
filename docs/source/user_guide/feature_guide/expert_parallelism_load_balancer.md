@@ -255,112 +255,75 @@ before production use.
 
 ### Configuring Fused MC2 with EPLB
 
-Fused MC2 combines token dispatch, expert computation, and result aggregation in a single operator call. EPLB controls how experts are distributed across devices. You can use both features together. **Enabling EPLB with `--enable-eplb` does not automatically enable CANN MegaMoE.**
+**Adding `--enable-eplb` alone does not enable CANN MegaMoE.** If your service already uses CANN MegaMoE, you can usually keep the existing `enable_fused_mc2` setting when you enable EPLB. Mode `2` runs routed experts with CANN MegaMoE and computes shared experts separately. Mode `3` requests fusion of shared experts into the same operation.
 
-To use both features on a model that supports expert parallelism, pass `--enable-expert-parallel` and `--enable-eplb` to `vllm serve`. Set `enable_fused_mc2` to `2` or `3` at the top level of `--additional-config`. If you already use MegaMoE, keep your existing setting. Dynamic EPLB moves experts at runtime. Static EPLB loads a fixed placement from a snapshot. Both use the same Fused MC2 settings.
+#### When enabling EPLB prevents startup
 
-| `enable_fused_mc2` | Behavior |
-| --- | --- |
-| `0` (default) | Use standard MoE communication. You can omit this field when using EPLB alone. |
-| `1` | Use `dispatch_ffn_combine` to fuse token dispatch, expert computation, and result aggregation. This mode does not request CANN MegaMoE. |
-| `2` | Request CANN MegaMoE for routed experts. If the model has shared experts, they run separately. |
-| `3` | Request CANN MegaMoE for both routed and shared experts. Shared expert weights, activation, and parallelism must also support fusion. |
+In the following two cases on 950PR and 950DT, CANN MegaMoE works with EPLB off. With the same model, weights, and parallel configuration, enabling EPLB **causes a startup error and the service exits without falling back to another mode**.
 
-#### Supported settings by hardware and weight format
+| Affected configuration | EPLB mode | Why startup fails | Workaround |
+| --- | --- | --- | --- |
+| Block-wise FP8 checkpoint converted to MXFP8 at load time (`fp8_mode="mxfp8"`) | Dynamic and static | The framework checks the block-wise FP8 loader before conversion and raises `EPLB is not supported`. | To use both features, load an EPLB-compatible W8A8 MXFP checkpoint directly. To keep the original checkpoint, disable EPLB. Setting `enable_fused_mc2=0` alone does not resolve the error. |
+| W4A4 MXFP on builds without [#25573](https://github.com/vllm-project/vllm-ascend/pull/25573) | Dynamic only | Dynamic EPLB tries to register batched weights for expert migration after CANN MegaMoE has released them. Static EPLB skips this step. | Upgrade to a build with the fix. Until then, use a matching static snapshot to keep CANN MegaMoE or manually set `enable_fused_mc2=0` to keep dynamic EPLB. |
 
-Check the hardware and **routed expert weight format** before setting `enable_fused_mc2` in `--additional-config`. Choose `2` to run routed experts with MegaMoE. To include shared experts, check the column for `3`. Keep the default `0` to use EPLB without fusion.
+The first row applies only to block-wise FP8 converted at load time. Native block-wise FP8 (`fp8_mode="native"`) cannot use CANN MegaMoE even with EPLB off.
+
+#### CANN MegaMoE settings you can keep
+
+The table lists common configurations you can use with EPLB. For W4A4 MXFP with dynamic EPLB, first check that your build includes the fix in the table above.
 
 <table>
   <thead>
     <tr>
       <th scope="col">Hardware</th>
       <th scope="col">Routed expert weights</th>
-      <th scope="col" align="center">Fused MC2 <code>1</code></th>
       <th scope="col" align="center">CANN MegaMoE <code>2</code></th>
       <th scope="col" align="center">CANN MegaMoE with shared experts <code>3</code></th>
     </tr>
   </thead>
   <tbody style="background-color: rgba(128, 128, 128, 0.12)">
     <tr>
-      <th scope="rowgroup" rowspan="3" style="vertical-align: middle">Atlas A2</th>
-      <td>Dynamic W8A8 or per-channel W4A8</td><td align="center">❌</td><td align="center">✅</td><td align="center">Conditional</td>
+      <th scope="rowgroup" rowspan="2" style="vertical-align: middle">Atlas A2</th>
+      <td>Dynamic W8A8 or per-channel W4A8</td><td align="center">✅</td><td align="center">Conditional</td>
     </tr>
-    <tr><td>BF16</td><td align="center">❌</td><td align="center">✅</td><td align="center">❌</td></tr>
-    <tr><td>FP16</td><td align="center">❌</td><td align="center">❌</td><td align="center">❌</td></tr>
+    <tr><td>BF16</td><td align="center">✅</td><td align="center">❌</td></tr>
   </tbody>
   <tbody>
     <tr>
-      <th scope="rowgroup" rowspan="3" style="vertical-align: middle">Atlas A3</th>
-      <td>Dynamic W8A8 or per-channel W4A8</td><td align="center">✅</td><td align="center">✅</td><td align="center">Conditional</td>
+      <th scope="rowgroup" rowspan="2" style="vertical-align: middle">Atlas A3</th>
+      <td>Dynamic W8A8 or per-channel W4A8</td><td align="center">✅</td><td align="center">Conditional</td>
     </tr>
-    <tr><td>BF16</td><td align="center">✅</td><td align="center">✅</td><td align="center">❌</td></tr>
-    <tr><td>FP16</td><td align="center">✅</td><td align="center">❌</td><td align="center">❌</td></tr>
+    <tr><td>BF16</td><td align="center">✅</td><td align="center">❌</td></tr>
   </tbody>
   <tbody style="background-color: rgba(128, 128, 128, 0.12)">
     <tr>
-      <th scope="rowgroup" rowspan="2" style="vertical-align: middle">950PR<br>950DT</th>
-      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4)</td><td align="center">❌</td><td align="center">✅</td><td align="center">Conditional</td>
+      <th scope="row" style="vertical-align: middle">950PR<br>950DT</th>
+      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4)</td><td align="center">✅</td><td align="center">Conditional</td>
     </tr>
-    <tr><td>BF16, FP16, or integer W8A8/W4A8</td><td align="center">❌</td><td align="center">❌</td><td align="center">❌</td></tr>
   </tbody>
   <tbody>
     <tr>
       <th scope="row">Atlas 310P</th>
-      <td colspan="4">Model Runner V2 does not support expert parallelism on Atlas 310P. EPLB is unavailable, so none of these modes apply.</td>
+      <td colspan="3">Model Runner V2 does not support expert parallelism on Atlas 310P, so EPLB is unavailable.</td>
     </tr>
   </tbody>
 </table>
 
-✅ means supported and ❌ means unsupported. The model, expert parallel (EP) group size, and operator version must also meet the requirements. Modes `2` and `3` require a compatible `cann_ops_transformer` package.
+✅ means you can keep the setting. ❌ means that the weight format does not support this mode. Conditional support requires an operator that supports the combination of routed and shared expert weights. A2 and A3 require W8A8 shared experts. On A2, the operator package must support shared expert fusion on that platform.
 
-**Additional requirements for mode `3`**
+MXFP is a block-scaled floating-point format that differs from integer formats of the same bit width.
 
-- **Atlas A2 and A3** require W8A8 shared experts. On A2, check that the operator package supports shared expert fusion on A2. With per-channel W4A8 routed experts, the operator must support combining them with W8A8 shared experts.
-- **950PR and 950DT** require an operator that supports the combination of MXFP formats used by the routed and shared experts. See the next table for the W4A4 MXFP issue with dynamic EPLB on older builds.
-
-**How do integer and MXFP weights differ?** MXFP is a block-scaled floating-point format. Integer W4A8 and MXFP W4A8 use different weight formats. In this version of vLLM Ascend on 950PR and 950DT, use `0` for integer W4A8. You can use `2` for MXFP W4A8. Changing the setting does not convert the weights. For ModelSlim checkpoints, check the `mlp.experts` entries in `quant_model_description.json` to identify the format.
-
-**Configure redundant experts separately.** EPLB controls `num_redundant_experts` independently of `enable_fused_mc2`.
-
-- **Atlas A2** requires `num_redundant_experts` to be `0` under the EPLB constraints in this guide. This applies with or without MegaMoE.
-- **Atlas A3** supports MegaMoE with redundant experts. In a standard MoE deployment, both the routed expert count and the total including redundant experts must be divisible by the EP group size. For example, 128 routed experts and 16 redundant experts satisfy both conditions with an EP group size of 16.
-
-#### When enabling EPLB prevents startup with CANN MegaMoE
-
-The table covers deployments that **run MegaMoE successfully with EPLB off and fail to start when EPLB is enabled**.
-
-Assume `enable_fused_mc2=2` or `3` is set explicitly and MegaMoE works with EPLB off. In the two cases below, enabling EPLB while keeping the rest of the configuration unchanged **causes a startup error and the service exits without falling back**. The framework does not switch from `3` to `2`, to standard Fused MC2 (`1`), or to standard MoE communication (`0`).
-
-Both cases involve weight handling specific to 950PR and 950DT. Atlas A2 and A3 also support MegaMoE. The configurations listed above for A2 and A3 have no known equivalent issue. Atlas 310P does not support this combination.
-
-| Affected configuration | EPLB mode | What happens when you enable EPLB | Workaround |
-| --- | --- | --- | --- |
-| 950PR or 950DT, block-wise FP8 checkpoint converted to MXFP8 at load time (`fp8_mode="mxfp8"`) | Dynamic and static | MegaMoE can run after conversion with EPLB off. Enabling EPLB triggers a check on the block-wise FP8 loader before conversion. Startup fails with `EPLB is not supported`. | Setting `enable_fused_mc2` to `0` alone does not resolve the error. To use both features, load a supported W8A8 MXFP checkpoint directly. To keep the block-wise FP8 checkpoint, disable EPLB. |
-| 950PR or 950DT, W4A4 MXFP on builds without [#25573](https://github.com/vllm-project/vllm-ascend/pull/25573) | Dynamic only | Dynamic EPLB tries to register batched weights that MegaMoE has already released, so startup fails. Static EPLB skips this step. | Upgrade to a build with the fix. Until then, use a matching static EPLB snapshot to keep MegaMoE. To keep dynamic EPLB, set `enable_fused_mc2=0` manually and restart with standard MoE communication. |
-
-Native block-wise FP8 (`fp8_mode="native"`) cannot use CANN MegaMoE even with EPLB off, so the first row does not apply.
+**Configure redundant experts separately in EPLB.** On Atlas A2, set `num_redundant_experts` to `0`. Atlas A3 supports redundant experts. In a standard MoE deployment, both the routed expert count and the total including redundant experts must be divisible by the expert parallel group size.
 
 #### Configuration example
 
-Dynamic and static EPLB use the same Fused MC2 setting. To run routed experts with MegaMoE, add the following option to a `vllm serve` command that already enables EPLB.
+Dynamic and static EPLB use the same Fused MC2 setting. To run routed experts with CANN MegaMoE, add the following option to a `vllm serve` command that already includes `--enable-expert-parallel` and `--enable-eplb`.
 
 ```bash
 --additional-config '{"enable_fused_mc2":2}'
 ```
 
-If the command already includes `--additional-config`, add or update `enable_fused_mc2` at the top level of the existing JSON object. Preserve other fields such as `eplb_config`. If the model and operator support shared expert fusion, you can change `2` to `3`.
-
-#### General configuration checks
-
-If MegaMoE is unavailable even with EPLB off, check the following requirements.
-
-- **Model and operator compatibility.** MegaMoE requires an EP group size from 2 to 64 that divides the routed expert count evenly. Per-layer SwiGLU limits can disable fusion. SiTU requires an operator interface that accepts the corresponding activation parameters.
-- **Shared experts in mode `3`.** Extra output gates, biases, incompatible activations, or sharded shared expert weights can prevent fusion. If TP is greater than 1 and the shared expert weights are sharded, set `enable_shared_expert_dp=true` when appropriate for the model. Routed experts may still use MegaMoE when shared experts run separately. Latent MoE models cannot use `3`.
-- **Communication and other features.** The setting `mc2_comm_alg="hierarchy"` is incompatible with nonzero fusion modes. Enabling fusion disables `multistream_overlap_shared_expert`. If routed experts use LoRA, disable both EPLB and fusion.
-- **Standard Fused MC2** (mode `1`) uses a different operator from MegaMoE. On Atlas A3, it requires an EP group size from 2 to 32. It does not support the SwiGLU-OAI activation used by MiniMax M3. Running mode `1` does not verify that MegaMoE works.
-- **Fault-tolerant scale-down** (`scale_down`) has additional hardware and communication requirements. The 950 series does not support scale-down. On supported platforms, enable EPLB and set the redundant expert count above zero. All batches must use a supported communication path, and warmup must initialize the MegaMoE buffer.
-
-See [Additional Configuration](../configuration/additional_config.md) for other settings.
+If the command already includes `--additional-config`, add or update `enable_fused_mc2` at the top level of the existing JSON object and preserve the other fields. For general settings, see [Additional Configuration](../configuration/additional_config.md).
 
 ## Performance Ceiling Analysis (enable_force_eplb)
 
