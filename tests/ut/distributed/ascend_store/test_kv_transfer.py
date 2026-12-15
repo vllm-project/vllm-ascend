@@ -1756,11 +1756,12 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         metadata = AscendConnectorMetadata(set(), loading_req_ids={"r1"})
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
         pending_imports = {"r1": 16}
+        # This test checks completion notification. No real pages need to be restored.
         if vllm_version_is("0.35.0"):
             coordinator._pending_imports = pending_imports
+            coordinator.resident_managers = ()
         else:
             coordinator._pending_import_tokens = pending_imports
-            # This test checks completion notification. No real pages need to be restored.
             coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
         hisparse.connector_scheduler = HiSparseConnectorScheduler.__new__(HiSparseConnectorScheduler)
