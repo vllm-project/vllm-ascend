@@ -8,7 +8,7 @@ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
 
 
 # The platforms that are compatible with the PyTorch-native implementation can
@@ -20,6 +20,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     Multi-LoRA, and to provide the interface for the pytorch punica ops.
     """
 
+    moe_lora_slot_ids: torch.Tensor | None = None
+
     def __init__(self, max_num_batched_tokens: int, max_batches: int, device: torch.device | str, **kwargs):
         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
         refresh_all_lora_classes()
@@ -29,9 +31,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         self.lora_config = kwargs.get("lora_config")
         ascend_device_type = get_ascend_device_type()
         self.ascend_device_type = ascend_device_type
-        if not get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) or (
-            self.lora_config is not None and self.lora_config.max_lora_rank >= 128
-        ):
+        self._use_custom_lora_ops = get_current_hardware_profile().supports(HardwareCapability.LORA_CUSTOM_OPS) and (
+            self.lora_config is None or self.lora_config.max_lora_rank < 128
+        )
+        if ascend_device_type == AscendDeviceType.A5 and self._use_custom_lora_ops and not enable_custom_op():
+            raise RuntimeError("A5 native LoRA requires the vLLM-Ascend custom extension to load.")
+        if not self._use_custom_lora_ops:
             from vllm.lora.ops.torch_ops import (
                 bgmv_expand,
                 bgmv_expand_slice,
@@ -78,6 +83,12 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=device,
             )
 
+    @property
+    def moe_token_slots(self) -> torch.Tensor:
+        # A replay reads the captured row count even if this step has fewer
+        # real tokens. The unused tail is maintained by _update_base_metadata.
+        return self.token_lora_indices if self.moe_lora_slot_ids is None else self._token_lora_indices
+
     def _update_base_metadata(
         self,
         mapping,
@@ -85,7 +96,15 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         max_loras: int,
         vocab_size: int,
     ) -> None:
+        previous_rows = self.indices_len[0]
         super()._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        if self.moe_lora_slot_ids is not None:
+            # Initialize padding once, then clear only the prefix vacated by
+            # a shorter batch. All lengths are CPU metadata.
+            rows = self.indices_len[0]
+            assert rows is not None
+            if previous_rows is None or rows < previous_rows:
+                self._token_lora_indices[rows:previous_rows].fill_(-1)
         if self._single_lora_mask is None:
             return
 
