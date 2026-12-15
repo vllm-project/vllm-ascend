@@ -146,8 +146,6 @@
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`
 #   2. `vllm.v1.engine.core.DPEngineCoreProc` (deferred, selected inside the
 #      wrapper)
-#   3. `vllm.v1.engine.core.EngineCore.post_step` (pp-mtp patch, invocation
-#      moved here from patch_pp_mtp.py)
 #    Why:
 #       Previously patch_balance_schedule and patch_dyntra_lb_core
 #       each wrapped `EngineCoreProc.run_engine_core` independently, forming
@@ -202,12 +200,26 @@
 #    How:
 #       Normalize generic fields and embedded/standalone pool settings into the
 #       existing typed configs, then call the upstream resolver unchanged.
+#   3. `vllm.config.engram.EngramConfig.verify_model_config`
+#    Why:
+#       Upstream Flash rejects shared tables, while the HY4 Ascend embedding
+#       implements same-node DP sharing of each TP-local host shard.
+#    How:
+#       Verify a copy of HY4 CPU/shared configurations with only sharing cleared;
+#       keep the actual storage request, all other checks and other models intact.
 #    Related PR (if no, explain why):
-#       No, Ascend-specific PCP topology support.
+#       HY4 model validation: https://github.com/vllm-project/vllm/pull/70177.
+#       PCP topology/input normalization remain Ascend-specific; their upstream
+#       removal targets are tracked separately in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #    Future Plan:
-#       Remove this patch once upstream natively supports Engram PCP, including
-#       DP x PCP groups and parallel validation.
-#       Remove the input adapter when upstream accepts the unified configuration.
+#       Remove the HY4 saved verifier, wrapper and assignment when the verified
+#       vLLM revision includes #70177, after checking supported-version behavior.
+#       Remove the parallel validator once upstream supports Engram PCP,
+#       including DP x PCP groups and parallel validation.
+#       Remove the resolver adapter when upstream handles unified configuration
+#       and PCP sharing defaults. Drop the module/registration after all three
+#       overrides have been retired.
+#       Track staged removal in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #
 # ** 7. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -435,27 +447,6 @@
 #       upstream vLLM, then remove this override once supported versions use
 #       the FX-based fallback for compilers without Mega AOT serialization.
 #
-# ** 17. File: platform/patch_pp_mtp.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.config.model.ModelConfig.verify_with_parallel_config`
-#    Why:
-#       Local Eagle/MTP drafters are loaded on the last PP stage rather than
-#       partitioned across all PP ranks. Upstream `ModelConfig.verify_with_parallel_config`
-#       validates against `pipeline_parallel_size`, which fails for these drafters
-#       since they run locally with effective PP=1.
-#    How：
-#       Monkey-patch `verify_with_parallel_config` to detect Eagle/MTP drafter
-#       models (by `model_type` and `architectures`) when `runner="draft"` and
-#       `pipeline_parallel_size > 1`. For such configs, call the original verify
-#       with a patched `pipeline_parallel_size=1` copy, preserving normal target-model
-#       validation for non-drafter models.
-#    Related PR (if no, explain why):
-#       Backport of local vLLM PP+MTP branch changes.
-#    Future Plan:
-#       Remove this patch once upstream vLLM's `ModelConfig.verify_with_parallel_config`
-#       supports local drafter models with PP > 1, or moves the PP validation to a
-#       separate hook that can be overridden per-model-type.
-#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
@@ -650,7 +641,9 @@
 #       process-local `HcclPgRegistry` (see `worker/_hccl_pg_registry.py`) that
 #       deduplicates groups by ranks / backend / pg_options / reuse-domain, and
 #       wrap `destroy_distributed_environment` so the registry is cleared after
-#       teardown.
+#       teardown. The subclass reimplements `__init__`, so it must keep the
+#       upstream CPU group timeout (`--cpu-distributed-timeout-seconds`): a long
+#       weight load synchronizes on that Gloo group.
 #    Related PR (if no, explain why):
 #       No, HCCL process-group reuse is Ascend-specific.
 #    Future Plan:
@@ -740,21 +733,6 @@
 #   3. MambaSpecDecodeGPUContext.compute_aligned_state_indices
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
-#
-# ** 10. File: worker/patch_minimax_m2.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.minimax_m2.MiniMaxM2Attention.forward`
-#    Why:
-#       MiniMax-M2 attention benefits from the NPU fused split-qkv + RMSNorm + rope
-#       kernel path.
-#    How：
-#       Replace `forward` to call `torch.ops.vllm.split_qkv_tp_rmsnorm_rope` before
-#       the upstream attention and output projection steps.
-#    Related PR (if no, explain why):
-#       No, backend-specific fused kernel path.
-#    Future Plan:
-#       Remove this patch when upstream exposes a backend dispatch path for this
-#       fused attention preparation.
 #
 # ** 12. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -968,30 +946,6 @@
 #    Future Plan:
 #       Remove this patch once upstream SP completes refactor.
 #
-# ** 21. File: worker/patch_triton.py (reduced) **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   The Triton kernel overrides this file used to install are now registered
-#   with the official vLLM Triton kernel dispatcher through
-#   `vllm_ascend/triton_kernel_overrides.py` (installed by the NPUPlatform
-#   hook; see that table for the per-kernel rationale and removal plans).
-#   Only the one swap the dispatcher cannot express remains here.
-#   1. `triton.next_power_of_2`
-#    Why:
-#       The Triton version bundled with torch_npu on Ascend NPU
-#       does not include `next_power_of_2`, which is called by
-#       upstream vLLM and vLLM-Ascend code in 94+ places.
-#       Additionally, when Triton is not available (HAS_TRITON=False),
-#       vLLM uses TritonPlaceholder which also lacks this function.
-#    How：
-#       Import `triton` from vllm.triton_utils (which handles both
-#       real Triton and TritonPlaceholder) and inject `next_power_of_2`
-#       onto the module, reusing `vllm.utils.math_utils.next_power_of_2`.
-#    Related PR (if no, explain why):
-#       No, torch_npu Triton compatibility issue.
-#    Future Plan:
-#       Remove this patch when torch_npu's Triton includes
-#       next_power_of_2 or when vLLM no longer calls triton.next_power_of_2.
-#
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.attn_utils.get_kv_cache_spec`
@@ -1162,6 +1116,18 @@
 #       `UvaBuffer` interface.
 #    Future Plan:
 #       Remove this patch when NPU supports UVA natively.
+#
+#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState._device_readable`
+#    Why:
+#       The prompt kernel dereferences raw embedding and mask pointers. A pinned
+#       host address can differ from its NPU address.
+#    How:
+#       Return a mapped NPU view when available, falling back to async H2D
+#       for each tensor that cannot be mapped.
+#    Related PR: https://github.com/vllm-project/vllm/pull/72685
+#    Future Plan:
+#       Remove this override when upstream uses platform-specific device views
+#       and supports an explicit copy if mapping fails.
 #
 # ** 30. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

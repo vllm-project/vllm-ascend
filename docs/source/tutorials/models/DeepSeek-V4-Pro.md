@@ -74,7 +74,6 @@ Select an image based on your machine type and start the Docker image on your no
         --net=host \
         --shm-size=512g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
         -v /root/.cache:/root/.cache \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
@@ -951,7 +950,7 @@ Select the tab that matches the deployment hardware.
                 }'
             ```
 
-        2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server, and assign a unique `kv_port`, for example `"kv_port":"30200"`.
+        2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
     3. Prepare `run_dp_template.sh` on both Decode nodes, in the same directory as `launch_online_dp.py`.
 
@@ -2027,7 +2026,7 @@ Select the tab that matches the deployment hardware.
             }'
         ```
 
-    2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server, and assign a unique `kv_port`, for example `"kv_port":"30200"`.
+    2. `run_p_node1.sh` on the worker node: use the same content as `run_p_node0.sh` with these changes: set `local_ip` to the IP of this node, keep `node0_ip` as the master node's service IP, change `--node-rank` to `1`, and append `--headless` to `vllm serve` so that this node runs only its PP stage without starting an API server.
 
     After the Decode engines are ready, start the Prefill master node before its
     worker node in separate terminals on the corresponding machines. The first

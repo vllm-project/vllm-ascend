@@ -51,7 +51,6 @@ Select an image based on your machine type and start the Docker image on your no
       --net=host \
       --shm-size=1g \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep/:/etc/hixlep/ \
       -v /root/.cache:/root/.cache \
       -v /usr/local/sbin:/usr/local/sbin \
@@ -390,7 +389,7 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q1: Why does the service report OOM during startup?
 
@@ -432,6 +431,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable chat template application in the evaluation configuration. For lm_eval-based multimodal tasks, set `apply_chat_template` to true.
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

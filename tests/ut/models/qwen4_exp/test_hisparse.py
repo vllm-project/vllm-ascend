@@ -9,6 +9,7 @@ from vllm_ascend.models.qwen4_exp import hisparse
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
+from vllm_ascend.utils import vllm_version_is
 
 
 def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeypatch):
@@ -44,7 +45,10 @@ def test_model_state_binds_dense_draft_hisparse_cache_before_parent_init(monkeyp
 
 
 def test_dense_draft_prefill_uses_standard_gbsa_with_hisparse():
-    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config={}))
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     builder = AscendQSAMetadataBuilder(SimpleNamespace(block_size=128), ["draft"], config, torch.device("cpu"))
     common = SimpleNamespace(
         num_actual_tokens=8,
@@ -119,7 +123,8 @@ def test_bind_uses_layer_views_and_skips_connector_only_allocations(monkeypatch)
     unbound = IndexerCache((2, 1, 32, 8))
     unbound.kv_cache = None
     context = {"indexer": indexer, "recurrent": recurrent, "unbound": unbound}
-    hisparse.bind_qsa_hisparse_kv_caches(context, [*context, "attention.hisparse_resident"])
+    device_layer = "attention.hisparse_resident" if vllm_version_is("0.34.0") else "attention.hisparse_device"
+    hisparse.bind_qsa_hisparse_kv_caches(context, [*context, device_layer])
 
     indexer.bind_kv_cache.assert_called_once_with(indexer.kv_cache)
     recurrent.bind_kv_cache.assert_called_once_with(recurrent.kv_cache)
@@ -156,7 +161,8 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
     slots = torch.arange(3)
     cache.write_target.return_value = resident, slots, slots.numel()
     physical = torch.tensor([[8, 9, 10, 11, 16, 17, 18]], dtype=torch.int32)
-    cache.swap_in.return_value = physical
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.return_value = physical
     group = Mock(logical_topk_indices=torch.empty(1, 7, dtype=torch.int32))
     group.stage_prefill_rows.return_value = resident.expand(table.numel(), -1, -1), table, prefill_requests
     layer = SimpleNamespace(
@@ -185,9 +191,10 @@ def test_mixed_batch_swaps_decode_and_stages_long_prefill(monkeypatch):
 
     store.assert_called_once()
     cache.finish_kv_update.assert_called_once_with()
-    cache.swap_in.assert_called_once()
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.assert_called_once()
     torch.testing.assert_close(
-        cache.swap_in.call_args.kwargs["logical_topk_indices"], torch.arange(7, dtype=torch.int32)[None, :]
+        resolve.call_args.kwargs["logical_topk_indices"], torch.arange(7, dtype=torch.int32)[None, :]
     )
     attend_decode.assert_called_once()
     torch.testing.assert_close(attend_decode.call_args.args[2], physical)
@@ -227,4 +234,55 @@ def test_decode_skips_kv_store_when_no_rows_are_written(monkeypatch):
     hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, torch.empty_like(query))
 
     store.assert_not_called()
-    cache.swap_in.assert_called_once()
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.assert_called_once()
+
+
+def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.token_topk, indexer.compress_ratio = 1024, 4
+    assert indexer.output_width == 259
+    cache = Mock()
+    cache.write_target.return_value = torch.empty(1, 128, 16), torch.empty(0, dtype=torch.int64), 0
+
+    class Builder:
+        def __init__(self, scratch, rows):
+            self.group = Mock(logical_topk_indices=scratch)
+            self.group.cache.return_value = cache
+
+        def register_layer(self, *args, **kwargs):
+            return self.group, None
+
+    monkeypatch.setattr(hisparse, "SparseMLAIndexGroupBuilder", Builder)
+    monkeypatch.setattr(hisparse, "get_sparse_mla_index_group_max_rows", lambda _: 1)
+    layer = SimpleNamespace(
+        indexer=indexer,
+        topk_indices_buffer=torch.empty(1, 259, dtype=torch.int32),
+        kv_cache_torch_dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        num_kv_heads=1,
+        head_dim=8,
+    )
+    hisparse.init_qsa_hisparse(layer, object())
+    assert layer.index_group.logical_topk_indices.shape == (1, 1027)
+    selection = torch.cat((torch.arange(256), torch.tensor([1024, 1025, -1]))).to(torch.int32)[None]
+    resolve = cache.swap_in if vllm_version_is("0.34.0") else cache.resolve_residency
+    resolve.return_value = torch.zeros(1, 1027, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=1,
+        num_decode_tokens=1,
+        slot_mapping=torch.tensor([0]),
+        block_size=128,
+        req_id_per_token=torch.tensor([0]),
+        query_start_loc=torch.tensor([0, 1]),
+    )
+    monkeypatch.setattr(hisparse, "_attend_resolved_rows", Mock())
+    query = torch.zeros(1, 1, 8)
+    hisparse.run_qsa_hisparse(layer, metadata, None, selection, query, query, query, torch.empty_like(query))
+    logical = resolve.call_args.kwargs["logical_topk_indices"]
+    torch.testing.assert_close(logical[0, :1026], torch.arange(1026, dtype=torch.int32))
+    assert logical[0, -1] == -1

@@ -5,7 +5,6 @@ from collections.abc import Iterable
 from typing import Any, ClassVar, Literal
 
 import torch
-import torch_npu
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.decorators import support_torch_compile
@@ -81,6 +80,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -386,6 +386,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.is_sequence_parallel:
             self.self_attn.o_proj.reduce_results = False
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self._fuse_mhc_dense_norm_quant = not self._mlp_is_moe and vllm_config.lora_config is None
 
         if self.mhc and not is_mtp_layer:
             # mhc config
@@ -515,6 +516,7 @@ class Glm5NextDecoderLayer(nn.Module):
             self.hc_ffn_base,
             norm_weight=self.post_attention_layernorm.weight.data,
             norm_eps=self.post_attention_layernorm.variance_epsilon,
+            norm_linear=self.mlp.gate_up_proj if self._fuse_mhc_dense_norm_quant else None,
         )
 
         # Fully Connected
@@ -541,6 +543,7 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_base: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        norm_linear: MergedColumnParallelLinear | None = None,
     ):
         layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
             x,
@@ -556,7 +559,7 @@ class Glm5NextDecoderLayer(nn.Module):
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
-            layer_input = torch_npu.npu_rms_norm(layer_input, norm_weight, epsilon=norm_eps)[0]
+            layer_input = maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
         return post_mix.unsqueeze(-1), res_mix, layer_input
 
     def hc_post(
@@ -581,6 +584,7 @@ class Glm5NextDecoderLayer(nn.Module):
         hc_base: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        norm_linear: MergedColumnParallelLinear | None = None,
     ):
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
@@ -590,6 +594,7 @@ class Glm5NextDecoderLayer(nn.Module):
             hc_base,
             norm_weight=norm_weight,
             norm_eps=norm_eps,
+            norm_linear=norm_linear,
         )
         return residual, post, comb, layer_input
 
