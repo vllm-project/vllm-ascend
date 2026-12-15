@@ -115,6 +115,7 @@ def mock_npu_rms_norm(monkeypatch):
     vllm_config.compilation_config.custom_ops = ["all"]
     vllm_config.quant_config = None
     vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.parallel_config.decode_context_parallel_size = 1
     with set_current_vllm_config(vllm_config):
         yield
 

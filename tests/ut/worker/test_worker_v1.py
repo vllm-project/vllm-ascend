@@ -1387,7 +1387,8 @@ class TestNPUWorker(TestBase):
             mock_allocator = MagicMock()
             mock_allocator.get_current_usage.return_value = 0
             mock_context = MagicMock()
-            mock_allocator.use_memory_pool.return_value = mock_context
+            runtime_context = MagicMock()
+            mock_allocator.use_memory_pool.side_effect = [mock_context, runtime_context]
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Test load_model
@@ -1396,8 +1397,16 @@ class TestNPUWorker(TestBase):
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
             mock_allocator.get_current_usage.assert_called_once()
-            mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-            worker.model_runner.load_model.assert_called_once()
+            if vllm_version_is("0.34.0"):
+                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
+                mock_context.__enter__.assert_called_once()
+                worker.model_runner.load_model.assert_called_once_with()
+            else:
+                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+                mock_context.__enter__.assert_not_called()
+                worker.model_runner.load_model.assert_called_once_with(
+                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+                )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
