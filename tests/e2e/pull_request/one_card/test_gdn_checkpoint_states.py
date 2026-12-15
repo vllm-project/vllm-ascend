@@ -192,7 +192,20 @@ def test_checkpoint_prefill_matches_dense_inputs_and_restored_tail(layout, cache
 
 @pytest.mark.parametrize(
     "heads,length,prefix",
-    [(2, 128, 64), (32, 856, 768), (32, 832, 768), (32, 1452, 1408), (32, 832, 800), (32, 856, 832)],
+    [
+        (2, 128, 64),
+        (32, 856, 768),
+        (32, 832, 768),
+        (32, 1452, 1408),
+        (32, 832, 800),
+        (32, 856, 832),
+        (32, 812, 800),
+        (32, 708, 704),
+        (32, 1240, 1216),
+        (32, 2287, 2272),
+        (32, 6312, 6304),
+        (32, 7212, 7200),
+    ],
 )
 def test_native_fla_chunk_state_matches_separate_prefix(heads, length, prefix):
     from inspect import signature
