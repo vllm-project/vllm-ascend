@@ -90,6 +90,13 @@ jobs:
   build-base:
     name: Build base image (${{ inputs.suffix || 'a2' }}-${{ inputs.os }})
     if: ${{ !inputs.skip_base && github.repository == 'vllm-project/vllm-ascend' }}
+    # The callee's build-push-digest job requests 'packages: write'; a nested
+    # reusable workflow can only request permissions declared here, otherwise
+    # the run fails with "requesting 'packages: write', but is only allowed
+    # 'packages: none'".
+    permissions:
+      packages: write
+      contents: read
     uses: ./.github/workflows/_schedule_image_build.yaml
     with:
       dockerfile: ${{ inputs.dockerfile }}
