@@ -613,7 +613,9 @@ class AscendSFAMetadata:
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
-KRoPEFusion = Callable[[torch.Tensor, torch.Tensor | None, torch.Tensor | None], torch.Tensor | None]
+KRoPEFusion = Callable[
+    [torch.Tensor, torch.Tensor | None, torch.Tensor | None, Callable[[], torch.Tensor]], torch.Tensor
+]
 
 
 def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: bool) -> bool:
@@ -1553,7 +1555,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if self.enable_sparse_sfa_c8:
             assert self.kv_a_layernorm is not None
             select_fusion = self.select_k_rope_fusion_hook
-            try_fused_k_rope = select_fusion(attn_metadata, self.c8_cache_dtype) if select_fusion is not None else None
+            fused_k_rope = select_fusion(attn_metadata, self.c8_cache_dtype) if select_fusion is not None else None
             return custom_kv_rmsnorm_rope(
                 kv_no_split,
                 self.kv_a_layernorm.weight,
@@ -1564,7 +1566,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 epsilon=self.kv_a_layernorm.variance_epsilon,
                 dst_type=self.c8_cache_dtype,
                 tile_size=self.sfa_qsfa_tile_size,
-                try_fused_k_rope=try_fused_k_rope,
+                fused_k_rope=fused_k_rope,
                 use_rope=self.use_rope,
             )
 
@@ -2488,14 +2490,19 @@ def custom_kv_rmsnorm_rope(
     epsilon: float = 1e-5,
     dst_type: torch.dtype | int = torch.float8_e4m3fn,
     tile_size: int = SFA_QSFA_TILE_SIZE,
-    try_fused_k_rope: KRoPEFusion | None = None,
+    fused_k_rope: KRoPEFusion | None = None,
     use_rope: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rms_in, rope_in = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
     k_nope, _ = torch_npu.npu_rms_norm(rms_in, gamma, epsilon=epsilon)
-    k_rope = try_fused_k_rope(kv, cos, sin) if try_fused_k_rope is not None and use_rope else None
-    if k_rope is None:
-        k_rope = torch_npu.npu_interleave_rope(rope_in, cos, sin) if qk_rope_head_dim and use_rope else rope_in
+
+    def native_rope() -> torch.Tensor:
+        return torch_npu.npu_interleave_rope(rope_in, cos, sin)
+
+    if qk_rope_head_dim and use_rope:
+        k_rope = native_rope() if fused_k_rope is None else fused_k_rope(kv, cos, sin, native_rope)
+    else:
+        k_rope = rope_in
 
     prefix_shape = k_nope.shape[:-1]
     # npu_rms_norm returns a contiguous tensor, so the explicit

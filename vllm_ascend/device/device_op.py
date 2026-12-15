@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -70,13 +71,17 @@ class BaseDeviceAdaptor:
         bias: torch.Tensor,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Mistral Large 4 MLA query fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
     def mistral_mla_key_rope(
-        kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
-    ) -> torch.Tensor | None:
+        kv: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        fallback: Callable[[], torch.Tensor],
+    ) -> torch.Tensor:
         raise NotImplementedError("Mistral Large 4 MLA key RoPE fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
@@ -88,7 +93,8 @@ class BaseDeviceAdaptor:
         scale_bias: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Mistral Large 4 indexer query fusion requires an Ascend 950 (A5) device.")
 
     @staticmethod
@@ -1195,18 +1201,24 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         bias: torch.Tensor,
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         from vllm_ascend.ops.triton.mistral.mla_q import try_ssmax_split_rope
 
-        return try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+        fused = try_ssmax_split_rope(query, log_positions, weight, bias, cos, sin)
+        return fallback() if fused is None else fused
 
     @staticmethod
     def mistral_mla_key_rope(
-        kv: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None
-    ) -> torch.Tensor | None:
+        kv: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        fallback: Callable[[], torch.Tensor],
+    ) -> torch.Tensor:
         from vllm_ascend.ops.triton.mistral.mla_k_rope import try_slice_k_rope
 
-        return try_slice_k_rope(kv, cos, sin)
+        fused = try_slice_k_rope(kv, cos, sin)
+        return fallback() if fused is None else fused
 
     @staticmethod
     def mistral_indexer_query(
@@ -1217,10 +1229,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         scale_bias: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        fallback: Callable[[], tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         from vllm_ascend.ops.triton.mistral.indexer_q import try_fused_indexer_query
 
-        return try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+        fused = try_fused_indexer_query(query, weights, log_positions, scale_weight, scale_bias, cos, sin)
+        return fallback() if fused is None else fused
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

@@ -797,7 +797,7 @@ def test_target_query_uses_device_operator_and_retains_native_fallback(monkeypat
         _query_log_positions=log_positions,
     )
     fused = (torch.full((2, 1, 64), 2.0), torch.full((2, 1, 64), 3.0))
-    dispatch = Mock(return_value=fused if accepts_fusion else None)
+    dispatch = Mock(side_effect=lambda *args: fused if accepts_fusion else args[-1]())
     monkeypatch.setattr(ml4, "DeviceOperator", SimpleNamespace(mistral_mla_query=dispatch))
 
     q_nope, q_pe = ml4.AscendMistralMLAAttention._prepare_sfa_query(adapter, query, None, None, True)
