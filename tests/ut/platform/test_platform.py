@@ -395,49 +395,22 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(2, 1), (1, 2)])
-@pytest.mark.parametrize(
-    "hf_type,text_type,model_name",
-    [
-        ("deepseek_v41", None, "DeepSeek V4.1"),
-        ("deepseek_v4.1", "deepseek_v4.1_text", "DeepSeek V4.1"),
-        ("glm5_next", "glm5_next_text", "GLM"),
-        ("glm5_next", "glm5_next", "GLM"),
-    ],
-)
-def test_validate_adaptive_rejects_cp(pcp_size, dcp_size, hf_type, text_type, model_name):
+def test_validate_adaptive_rejects_cp(pcp_size, dcp_size):
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type=hf_type),
-            hf_text_config=SimpleNamespace(model_type=text_type),
-        ),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, decode_context_parallel_size=dcp_size),
     )
-    with pytest.raises(ValueError, match=rf"{model_name} adaptive verification.*PCP={pcp_size}, DCP={dcp_size}") as exc:
+    with pytest.raises(ValueError, match=rf"Adaptive verification.*PCP={pcp_size}, DCP={dcp_size}") as exc:
         _validate_adaptive_verification_config(config)
     assert "enable_adaptive_verification=false" in str(exc.value)
     assert "--prefill-context-parallel-size 1" in str(exc.value)
     assert "--decode-context-parallel-size 1" in str(exc.value)
 
 
-@pytest.mark.parametrize(
-    "model_type,adaptive,cp_size",
-    [
-        ("deepseek_v41", None, 2),
-        ("deepseek_v41", False, 2),
-        ("deepseek_v41", True, 1),
-        ("glm5_next_text", False, 2),
-        ("glm5_next_text", True, 1),
-        ("qwen3", True, 2),
-        ("deepseek_v4", True, 2),
-        ("glm_moe_dsa", True, 2),
-    ],
-)
-def test_validate_adaptive_preserves_other_configs(model_type, adaptive, cp_size):
-    hf_config = SimpleNamespace(model_type=model_type)
+@pytest.mark.parametrize("adaptive,cp_size", [(None, 2), (False, 2), (True, 1)])
+def test_validate_adaptive_preserves_other_configs(adaptive, cp_size):
     config = SimpleNamespace(
         speculative_config=None if adaptive is None else SimpleNamespace(enable_adaptive_verification=adaptive),
-        model_config=SimpleNamespace(hf_config=hf_config, hf_text_config=hf_config),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=cp_size, decode_context_parallel_size=cp_size),
     )
     _validate_adaptive_verification_config(config)
