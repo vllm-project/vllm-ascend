@@ -25,7 +25,7 @@
 #     docker buildx build --secret id=motor_wheel,src=<motor>.whl --build-arg MOTOR_REQUIRED=1 ...
 #   未传 secret 且 MOTOR_REQUIRED=0（默认）时仅告警并跳过，便于 CI 构建基础镜像。
 #
-# mooncake 与客户环境一致：不做 pip 安装，从源码编译 0.3.12.post1
+# mooncake 与客户环境一致：不做 pip 安装，从源码编译 0.3.14
 # memfabric / memcache 由 requirements.txt 固定版本（1.3.0）随 vllm-ascend 安装。
 # etcd 由官方 release 下载后内置，供 MindIE-Motor 做服务发现。
 #
@@ -45,9 +45,9 @@ ARG OS_IMAGE=cr.kylinos.cn/kylin/kylin-server-init:v10sp3-2403
 # 下面这个 stage 不会被构建，只用于让 CI 的版本提取逻辑读到 CANN 版本号：
 # .github/workflows/_nightly_image_build.yaml 的 read_cann_version 从
 # `FROM .../cann:<版本>-...` 这行文本里解析版本并拼进镜像 tag。本镜像的 CANN 是
-# 直接装在麒麟系统内的（没有 cann 基镜像），因此用这一行承载 9.1.0。
+# 直接装在麒麟系统内的（没有 cann 基镜像），因此用这一行承载 9.1.0_20260731131545。
 # 注意：它必须在真正的 FROM 之前、且不被任何 stage 引用，BuildKit 才不会去拉取它。
-FROM swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.1.0-910b-openeuler24.03-py3.12 AS cann_version_meta
+FROM quay.io/ascend/cann:9.1.0_20260731131545-a3-openeuler24.03-py3.12 AS cann_version_meta
 
 FROM ${OS_IMAGE}
 
@@ -57,13 +57,17 @@ ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
 ARG VLLM_TAG=v0.23.0
 ARG VLLM_COMMIT=""
 ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cpu/
-ARG ASCEND_INDEX_URL=https://mirrors.huaweicloud.com/ascend/repos/pypi
+# 与上游 main 对齐：Ascend 源同时使用 pypi 与 nightly 两个索引
+ARG ASCEND_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/nightly"
 ARG SOC_VERSION=ascend910_9382
-ARG FLA_VERSION="26.10.0+feature"
-ARG FLASH_ATTN_NPU_VERSION="0.5.0"
+ARG FLA_VERSION="26.11.0.dev20261210"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0.dev0"
+ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_REPO=https://github.com/kvcache-ai/Mooncake.git
-ARG MOONCAKE_TAG=v0.3.12.post1
+ARG MOONCAKE_VERSION="0.3.14"
+ARG MOONCAKE_TAG=v${MOONCAKE_VERSION}
 ARG MAX_JOBS
+ARG CARGO_BUILD_JOBS
 
 # CANN 9.1.0 官方包（内网可整体替换 CANN_BASE_URL）
 # 包名中的架构段默认按构建架构自动选择（aarch64 / x86_64），
@@ -94,7 +98,8 @@ RUN set -e; \
         yaml-cpp-devel gflags-devel boost-devel \
         zstd libzstd-devel \
         jemalloc clang && \
-    for p in libaio-devel libunwind-devel jsoncpp-devel liburing-devel xxhash xxhash-devel msgpack-devel; do \
+    for p in libaio-devel libunwind-devel jsoncpp-devel liburing-devel xxhash xxhash-devel msgpack-devel \
+             protobuf protobuf-compiler protobuf-devel; do \
         $PM install -y "$p" || echo "WARN: 可选依赖 $p 不可用，稍后由源码编译环节兜底"; \
     done; \
     if ! command -v mpicc >/dev/null 2>&1; then \
@@ -249,7 +254,19 @@ RUN curl -fsSL https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTH
 ENV PATH=/usr/local/bin:$PATH \
     LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib
 
-# 2b) CANN 安装前需要的基础 Python 库（CANN 9.1 官方安装依赖清单；
+# 2b) Rust 工具链：vLLM 的 rust 前端（vllm-rs）需要 cargo，麒麟源内没有 rust。
+#     优先国内镜像，失败再回退官方源；是否真的构建由下面 vLLM 步骤按版本判断。
+ARG RUSTUP_HOME=/usr/local/rustup
+ARG CARGO_HOME=/usr/local/cargo
+RUN curl -fsSL --retry 3 --retry-delay 5 https://sh.rustup.rs -o /tmp/rustup.sh && \
+    ( RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup \
+        sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable || \
+      sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable ) && \
+    rm -f /tmp/rustup.sh && /usr/local/cargo/bin/cargo --version
+
+ENV PATH=/usr/local/cargo/bin:$PATH
+
+# 2c) CANN 安装前需要的基础 Python 库（CANN 9.1 官方安装依赖清单；
 #     pathlib2 已不兼容 py3.12，故不安装）
 RUN python3 -m pip install attrs cython numpy decorator sympy cffi pyyaml \
         psutil protobuf scipy requests absl-py && \
@@ -312,7 +329,7 @@ RUN set -e; cd /tmp; \
 # 4) modelscope / ray（多机） / protobuf；cmake>=3.26 与 ninja 由 pip 提供
 #    （麒麟源里的 cmake 版本低于 vllm-ascend 要求，且镜像初始无 cmake）
 #    限定 cmake < 4：CMake 4 移除了对 cmake_minimum_required<3.5 的兼容，
-#    glog 0.6.0 / mooncake 0.3.12 这类旧工程会直接配置失败
+#    glog 0.6.0 / mooncake 这类旧工程会直接配置失败
 RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' \
         'cmake>=3.26,<4' ninja && \
     python3 -m pip cache purge
@@ -329,7 +346,8 @@ RUN git clone --depth 1 -b ${GLOG_TAG} https://github.com/google/glog.git /tmp/g
     cmake --install /tmp/glog/build && ldconfig && \
     rm -rf /tmp/glog
 
-# 5) 安装 vLLM v0.23.0（源码方式，TARGET_DEVICE=empty；0.23 无 rust 前端）
+# 5) 安装 vLLM v0.23.0（源码方式，TARGET_DEVICE=empty）
+#    rust 前端随 vLLM 版本变化：存在 requirements/build/rust.txt 与 tools/build_rust.sh 时才构建
 RUN if [ -n "$VLLM_COMMIT" ]; then \
       git init /vllm-workspace/vllm && \
       git -C /vllm-workspace/vllm fetch --depth 1 $VLLM_REPO "$VLLM_COMMIT" && \
@@ -340,6 +358,15 @@ RUN if [ -n "$VLLM_COMMIT" ]; then \
     VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] \
         --extra-index-url ${PYTORCH_INDEX_URL} && \
     python3 -m pip uninstall -y triton && \
+    if [ -f /vllm-workspace/vllm/requirements/build/rust.txt ] && \
+       [ -f /vllm-workspace/vllm/tools/build_rust.sh ]; then \
+        cd /vllm-workspace/vllm && \
+        export PROTOC_INCLUDE=/usr/include && \
+        python3 -m pip install -r requirements/build/rust.txt && \
+        CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" bash tools/build_rust.sh; \
+    else \
+        echo "INFO: vLLM ${VLLM_TAG} 无 rust 前端，跳过构建"; \
+    fi && \
     python3 -m pip cache purge
 
 # 6) 编译安装 vllm-ascend（源码必须是 releases/v0.23.0）
@@ -355,31 +382,36 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
         --extra-index-url ${PYTORCH_INDEX_URL} && \
     python3 -m pip cache purge
 
-# 7) memfabric kernel + flash-linear-attention + flash_attn_npu
+# 7) memfabric kernel + flash-linear-attention + flash_attn_npu + flashinfer-ascend
 #    FLA(a3) 在 Ascend 源上的所有版本都只提供 manylinux_2_34 轮子，而麒麟 V10 glibc 是 2.28，
 #    pip 会直接判 "not a supported wheel"。该包是 py3-none（纯 python + CANN 算子 .so），
 #    所以按架构下载后把平台标签改写为 any 再本地安装，绕开 pip 的标签校验。
-RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
-    for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A3 --install-for-all && \
+RUN set -e; export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}"; \
+    for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done; \
+    source /usr/local/Ascend/nnal/atb/set_env.sh; \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A3 --install-for-all; \
     case "$(uname -m)" in \
         aarch64) PKG_ARCH=aarch64 ;; \
         x86_64)  PKG_ARCH=x86_64 ;; \
         *) echo "ERROR: 不支持的架构 $(uname -m)"; exit 1 ;; \
-    esac && \
-    FLA_WHL="flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-manylinux_2_34_${PKG_ARCH}.whl" && \
-    curl -fL --retry 3 --retry-delay 5 -o /tmp/fla.whl \
-        "${ASCEND_INDEX_URL}/flash-linear-attention-npu-a3/${FLA_WHL}" && \
-    cp /tmp/fla.whl "/tmp/flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-any.whl" && \
+    esac; \
+    FLA_WHL="flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-manylinux_2_34_${PKG_ARCH}.whl"; \
+    FLA_OK=0; \
+    for base in ${ASCEND_INDEX_URL}; do \
+        if curl -fL --retry 3 --retry-delay 5 -o /tmp/fla.whl \
+                "${base}/flash-linear-attention-npu-a3/${FLA_WHL}"; then FLA_OK=1; break; fi; \
+    done; \
+    [ "$FLA_OK" = "1" ] || { echo "ERROR: 从 Ascend 源下载 FLA 轮子失败"; exit 1; }; \
+    cp /tmp/fla.whl "/tmp/flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-any.whl"; \
     python3 -m pip install --force-reinstall --no-deps \
-        "/tmp/flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-any.whl" && \
-    rm -f /tmp/fla.whl "/tmp/flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-any.whl" && \
-    FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation \
-        "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
+        "/tmp/flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-any.whl"; \
+    rm -f /tmp/fla.whl "/tmp/flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-any.whl"; \
+    FLASH_ATTN_BUILD_JOBS="${MAX_JOBS:-$(nproc)}" FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation \
+        "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}"; \
+    python3 -m pip install "flashinfer-ascend-a3==${FLASHINFER_ASCEND_VERSION}"; \
     python3 -m pip cache purge
 
-# 8) 从源码编译 mooncake 0.3.12.post1（与客户环境一致，不走 pip 二进制）
+# 8) 从源码编译 mooncake 0.3.14（与客户环境一致，不走 pip 二进制）
 #    mooncake 的 cmake 通过 find_package(yalantinglibs) 找 coro_rpc 依赖，该库以子模块
 #    extern/yalantinglibs 形式提供，必须 --recurse-submodules 一起拉下来并先装好，
 #    否则 configure 直接报 "Could not find a package configuration file provided by yalantinglibs"。
