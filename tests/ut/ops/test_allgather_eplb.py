@@ -24,24 +24,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAll
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
-
-def _map_to_physical_with_out(
-    topk_ids: torch.Tensor,
-    expert_replica_routing_table: torch.Tensor,
-    out_dtype: torch.dtype | None = None,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """CPU stand-in for the registered op, accepting the ``out``/``out_dtype``
-    kwargs that the buffer-reuse path passes. Mirrors ``map_to_physical_for_ascend``
-    semantics: when ``out`` is given, write in-place and return it; otherwise
-    allocate (in ``out_dtype`` when given)."""
-    result = map_to_physical(topk_ids, expert_replica_routing_table)
-    if out is not None:
-        out.copy_(result.to(out.dtype))
-        return out
-    if out_dtype is not None and result.dtype != out_dtype:
-        return result.to(out_dtype)
-    return result
+from .eplb_test_utils import map_to_physical_with_out as _map_to_physical_with_out
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])

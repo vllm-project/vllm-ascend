@@ -17,6 +17,8 @@ from vllm_ascend.ops.fused_moe.eplb import (
 )
 from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
+from .eplb_test_utils import map_to_physical_with_out as _map_to_physical_with_out
+
 
 def _eplb_inputs():
     logical_to_physical_map = torch.tensor(
@@ -99,23 +101,6 @@ def test_map_and_record_operator_counts():
     torch.testing.assert_close(expert_load, counts * 2)
     record_expert_tokens(counts, expert_load, torch.tensor(False), 1, 0)
     torch.testing.assert_close(expert_load, counts * 2)
-
-
-def _map_to_physical_with_out(
-    topk_ids: torch.Tensor,
-    expert_replica_routing_table: torch.Tensor,
-    out_dtype: torch.dtype | None = None,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """CPU stand-in for the registered op, accepting the out=/out_dtype= kwargs
-    that the buffer-reuse path passes."""
-    result = map_to_physical(topk_ids, expert_replica_routing_table)
-    if out is not None:
-        out.copy_(result.to(out.dtype))
-        return out
-    if out_dtype is not None and result.dtype != out_dtype:
-        return result.to(out_dtype)
-    return result
 
 
 def _make_eplb_router(routing_table: torch.Tensor) -> SimpleNamespace:
@@ -255,3 +240,42 @@ def test_map_to_physical_fake_rejects_out_shape_mismatch():
 
     with pytest.raises(ValueError, match="out shape mismatch"):
         _map_to_physical_fake(topk_ids, routing_table, out=out)
+
+
+def test_map_to_physical_for_ascend_empty_input_keeps_dtype_contract():
+    """The empty-input return must match the fake impl and the nonempty path:
+    with out_dtype (and no out) the dtype stays out_dtype even at zero tokens."""
+    routing_table = torch.tensor([[0, 3], [2, 1], [0, 3], [2, 1]], dtype=torch.int32)
+    empty_i64 = torch.empty((0, 2), dtype=torch.int64)
+
+    assert map_to_physical_for_ascend(empty_i64, routing_table, out_dtype=torch.int32).dtype == torch.int32
+    assert map_to_physical_for_ascend(empty_i64, routing_table).dtype == torch.int64
+
+
+def test_map_to_physical_fake_empty_input_out_dtype_matches_eager():
+    """Fake and eager impls must agree on the output dtype for a [0, K] input
+    with an explicit out_dtype, so compile-time metadata never diverges from
+    the runtime dtype."""
+    from vllm_ascend.ops.fused_moe.eplb import _map_to_physical_fake
+
+    routing_table = torch.empty((4, 3), dtype=torch.int32)
+    empty_i64 = torch.empty((0, 2), dtype=torch.int64)
+
+    assert _map_to_physical_fake(empty_i64, routing_table, out_dtype=torch.int32).dtype == torch.int32
+    assert map_to_physical_for_ascend(empty_i64, routing_table, out_dtype=torch.int32).dtype == torch.int32
+
+
+def test_map_to_physical_for_ascend_cpu_path_strided_out_writes_only_selected_columns():
+    """A strided out view is legal on the CPU fallback (copy_ is stride-aware):
+    the sentinel kept in the skipped columns proves nothing outside the view
+    is written, in contrast with the flat-offset NPU kernel which must reject it."""
+    routing_table = torch.tensor([[0, 3], [2, 1], [0, 3], [2, 1]], dtype=torch.int32)
+    topk_ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64)
+    backing = torch.full((2, 4), -999, dtype=torch.int64)
+    strided_out = backing[:, ::2]
+
+    result = map_to_physical_for_ascend(topk_ids, routing_table, out=strided_out)
+
+    assert result is strided_out
+    torch.testing.assert_close(strided_out, torch.tensor([[0, 3], [2, 1]], dtype=torch.int64))
+    torch.testing.assert_close(backing[:, 1::2], torch.full((2, 2), -999, dtype=torch.int64))

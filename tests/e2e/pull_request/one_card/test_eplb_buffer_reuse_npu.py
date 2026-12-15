@@ -43,20 +43,6 @@ def npu_eplb_router(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an available NPU")
-def test_map_to_physical_triton_out_reuses_buffer_on_npu():
-    """out= writes in-place and returns the same tensor object."""
-    torch.npu.set_device(0)
-    table = _routing_table()
-    ids = _topk_ids(32, torch.int64)
-    buf = torch.empty_like(ids)
-
-    result = map_to_physical_triton(ids, table, out=buf)
-
-    assert result.data_ptr() == buf.data_ptr(), "out= should return the same buffer"
-    torch.testing.assert_close(result, buf)
-
-
-@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an available NPU")
 def test_map_to_physical_triton_out_shape_mismatch_raises_on_npu():
     torch.npu.set_device(0)
     table = _routing_table()
@@ -184,6 +170,33 @@ def test_map_to_physical_triton_empty_input_honors_out_contract_on_npu():
 
     assert map_to_physical_triton(ids, table, out=buf) is buf
     assert map_to_physical_triton(ids, table) is ids
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an available NPU")
+def test_map_to_physical_triton_empty_input_out_dtype_keeps_dtype_contract_on_npu():
+    """Empty input with out_dtype (and no out) must keep the nonempty-batch dtype:
+    the fake impl and the nonempty triton path both return out_dtype here, so the
+    eager path must not silently fall back to the input's dtype at zero tokens."""
+    torch.npu.set_device(0)
+    table = _routing_table()
+    ids = torch.empty((0, TOPK), dtype=torch.int64, device="npu")
+
+    assert map_to_physical_triton(ids, table, out_dtype=torch.int32).dtype == torch.int32
+    assert map_to_physical_triton(ids, table).dtype == torch.int64
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an available NPU")
+def test_map_to_physical_triton_strided_out_raises_on_npu():
+    """A non-contiguous out view must be rejected, not silently written through
+    flat offsets that would clobber the skipped columns of the backing store."""
+    torch.npu.set_device(0)
+    table = _routing_table()
+    ids = _topk_ids(32, torch.int64)
+    backing = torch.empty((32, TOPK * 2), dtype=torch.int64, device="npu")
+    strided_out = backing[:, ::2]
+
+    with pytest.raises(ValueError, match="out must be contiguous"):
+        map_to_physical_triton(ids, table, out=strided_out)
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an available NPU")

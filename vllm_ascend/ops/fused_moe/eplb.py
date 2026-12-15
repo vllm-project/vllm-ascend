@@ -85,10 +85,21 @@ def map_to_physical_for_ascend(
         from vllm_ascend.ops.triton.eplb import map_to_physical_triton
 
         return map_to_physical_triton(topk_ids, expert_replica_routing_table, out_dtype=out_dtype, out=out)
-    result = map_to_physical(topk_ids, expert_replica_routing_table)
     if out is not None:
         if out.shape != topk_ids.shape:
             raise ValueError(f"out shape mismatch: {out.shape} vs {topk_ids.shape}")
+        if out.device != topk_ids.device:
+            raise ValueError(f"out device mismatch: {out.device} vs {topk_ids.device}")
+    if topk_ids.numel() == 0:
+        # Mirror the NPU path's dtype contract: out wins, then out_dtype,
+        # then the input's own dtype.
+        if out is not None:
+            return out
+        if out_dtype is not None and out_dtype != topk_ids.dtype:
+            return torch.empty(topk_ids.shape, dtype=out_dtype, device=topk_ids.device)
+        return topk_ids
+    result = map_to_physical(topk_ids, expert_replica_routing_table)
+    if out is not None:
         out.copy_(result.to(out.dtype))
         return out
     if out_dtype is not None and result.dtype != out_dtype:

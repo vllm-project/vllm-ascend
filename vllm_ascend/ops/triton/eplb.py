@@ -136,19 +136,34 @@ def map_to_physical_triton(
     is given without ``out``, a fresh output is allocated in that dtype,
     avoiding the separate int64->int32 cast the router would otherwise run.
     The kernel stores directly to the output pointer's dtype via ``tl.store``.
-    """
-    numel = topk_ids.numel()
-    if numel == 0:
-        return out if out is not None else topk_ids
 
+    Both ``topk_ids`` and ``out`` must be contiguous: the kernel addresses
+    them linearly by flat offset, so a strided view would be read from or
+    written to the wrong memory locations without raising.
+    """
     if out is not None:
         if out.shape != topk_ids.shape:
             raise ValueError(f"out shape mismatch: {out.shape} vs {topk_ids.shape}")
         if out.device != topk_ids.device:
             raise ValueError(f"out device mismatch: {out.device} vs {topk_ids.device}")
-        physical_ids = out
-    else:
-        physical_ids = torch.empty(topk_ids.shape, dtype=out_dtype or topk_ids.dtype, device=topk_ids.device)
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous: the kernel stores at flat offsets")
+        if not topk_ids.is_contiguous():
+            raise ValueError("topk_ids must be contiguous: the kernel reads at flat offsets")
+
+    numel = topk_ids.numel()
+    if numel == 0:
+        if out is not None:
+            return out
+        if out_dtype is not None and out_dtype != topk_ids.dtype:
+            return torch.empty(topk_ids.shape, dtype=out_dtype, device=topk_ids.device)
+        return topk_ids
+
+    physical_ids = (
+        out
+        if out is not None
+        else torch.empty(topk_ids.shape, dtype=out_dtype or topk_ids.dtype, device=topk_ids.device)
+    )
     _EPLB_MAP_KERNEL(
         topk_ids,
         expert_replica_routing_table,
