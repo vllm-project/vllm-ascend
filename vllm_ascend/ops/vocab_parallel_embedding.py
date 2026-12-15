@@ -645,8 +645,10 @@ class AscendLogitsProcessor(LogitsProcessor):
         # A draft processor may project a local shard. Existing head-owned
         # kernels expect the full vocabulary and only run with TP=1.
         projection_hook = self.projection_hook
-        if projection_hook is None and lm_head.tp_size == 1:
+        if projection_hook is None:
             projection_hook = getattr(lm_head, "projection_hook", None)
+            if projection_hook is not None and lm_head.tp_size != 1:
+                projection_hook = None
         if projection_hook is not None and embedding_bias is None:
             logits = projection_hook(lm_head, hidden_states, self.head_dtype)
             if logits is not None:
