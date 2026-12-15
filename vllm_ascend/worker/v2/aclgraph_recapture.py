@@ -224,7 +224,7 @@ def validate_recapture_scope(
             )
         if runner.model_state.supports_mm_inputs and runner.model_state.encoder_runner.has_cudagraph():
             raise NotImplementedError("Main-model ACLGraph recapture does not yet support multimodal encoder graphs.")
-        target_descs = target_manager.validate_main_model_recapture()
+        target_descs = validate_full_decode_manager(target_manager, label="Main-model ACLGraph recapture")
 
     all_speculators = discover_speculator_graph_managers(runner.speculator)
     active_speculators: list[_SpeculatorManagerPlan] = []
