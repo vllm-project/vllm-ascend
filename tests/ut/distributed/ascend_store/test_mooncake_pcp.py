@@ -41,7 +41,9 @@ class TestMooncakePCP(unittest.TestCase):
                 is_last_chunk=True,
             )
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            self.assertLess(len(store.complete) - before, 2)
+            # PCP writer selection is CRC-based; two blocks may map to the same
+            # replica, so only bound a worker by the number of requested blocks.
+            self.assertLessEqual(len(store.complete) - before, 2)
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [set(keys) <= store.complete])
         self.assertEqual(len(store.complete), 4)
         for worker, arrays, saved in workers:
