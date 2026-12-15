@@ -2431,6 +2431,51 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
     assert builder.extra_kwargs["full_graph_mode"] is (capture or full_graph)
 
 
+def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
+    from vllm_ascend.worker.v2.block_table import AscendBlockTables
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    tables = AscendBlockTables.__new__(AscendBlockTables)
+    tables.slot_mappings = torch.arange(12, dtype=torch.int32).view(2, 6)
+    tables._slot_mapping_views = None
+    slot_view = tables._get_slot_mapping_view(4)
+    other_view = tables._get_slot_mapping_view(6)
+
+    model_state = AscendModelState.__new__(AscendModelState)
+    expected_rows = model_state._get_slot_mapping_rows(slot_view)
+    assert model_state._get_slot_mapping_rows(slot_view) is expected_rows
+    other_rows = model_state._get_slot_mapping_rows(other_view)
+    assert other_rows is not expected_rows
+    tables.slot_mappings[0, 1] = 99
+    torch.testing.assert_close(expected_rows[0], slot_view[0])
+
+    builder_0 = _PrefillStateBuilder()
+    builder_1 = _PrefillStateBuilder()
+    attn_utils.build_attn_metadata(
+        attn_groups=[
+            [_metadata_test_group(["layer.0"], builder_0)],
+            [_metadata_test_group(["layer.1"], builder_1)],
+        ],
+        num_reqs=1,
+        num_tokens=4,
+        query_start_loc_gpu=torch.tensor([0, 4], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        max_query_len=4,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        max_seq_len=4,
+        block_tables=(torch.zeros((1, 1), dtype=torch.int32),) * 2,
+        slot_mappings=slot_view,
+        slot_mapping_rows=expected_rows,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())] * 2),
+        seq_lens_np=np.array([4], dtype=np.int32),
+        positions=torch.arange(4, dtype=torch.int64),
+    )
+    assert builder_0.common_attn_metadata is not None
+    assert builder_1.common_attn_metadata is not None
+    assert builder_0.common_attn_metadata.slot_mapping is expected_rows[0]
+    assert builder_1.common_attn_metadata.slot_mapping is expected_rows[1]
+
+
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("full_graph", [False, True])
 def test_dsa_builder_receives_full_graph_mode(capture, full_graph):
