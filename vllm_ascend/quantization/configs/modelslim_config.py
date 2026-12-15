@@ -380,17 +380,36 @@ def _resolve_fused_packed_shard_keys(
     gate_up_key = _find_quant_description_key(quant_description, f"{prefix}.gate_up_proj")
     down_key = _find_quant_description_key(quant_description, f"{prefix}.down_proj")
     if gate_up_key is None or down_key is None:
-        # Muse Spark stores the stacked expert tensors under the names of the
-        # fused linears they feed, ``w13_weight`` and ``w2_weight``, and a
-        # ModelSlim description of such a checkpoint carries those names
-        # verbatim. Tried second so a description written with the logical
-        # module names still wins, and both keys have to come from the same
-        # naming or the pair is not describing one layer.
-        gate_up_key = _find_quant_description_key(quant_description, f"{prefix}.w13_weight")
-        down_key = _find_quant_description_key(quant_description, f"{prefix}.w2_weight")
-    if gate_up_key is None or down_key is None:
         return None
     return [gate_up_key, down_key]
+
+
+def _get_stacked_expert_quant_type(
+    quant_description: dict[str, Any], prefix: str, weight_names: tuple[str, str]
+) -> str | None:
+    """Resolve the weights actually consumed by a stacked expert loader."""
+    weight_keys = tuple(f"{prefix}.{name}" for name in weight_names)
+    scale_keys = tuple(f"{key}_scale" for key in weight_keys)
+    keys = (*weight_keys, *scale_keys)
+    if not any(key in quant_description for key in keys):
+        return None
+
+    values = [quant_description.get(key) for key in keys]
+    quant_type = values[0]
+    if quant_type == values[1] == "FLOAT" and not any(key in quant_description for key in scale_keys):
+        return "FLOAT"
+    if not isinstance(quant_type, str) or any(not isinstance(value, str) for value in values[1:]):
+        raise ValueError(f"Incomplete stacked expert weight or scale description for {prefix}.")
+    if any(value != quant_type for value in values[1:]) or quant_type == "FLOAT":
+        raise ValueError(f"Inconsistent stacked expert quantization for {prefix}: {values}.")
+
+    # Older exports emit FLOAT descriptors for logical projections that the
+    # stacked loader does not load. A conflicting quantized alias is ambiguous.
+    for alias in ("gate_up_proj", "down_proj"):
+        key = _find_quant_description_key(quant_description, f"{prefix}.{alias}")
+        if key is not None and quant_description[key] not in ("FLOAT", quant_type):
+            raise ValueError(f"Conflicting quantization at {key} for stacked expert weights in {prefix}.")
+    return quant_type
 
 
 def get_quant_type_for_layer(
@@ -876,9 +895,18 @@ class AscendModelSlimConfig(QuantizationConfig):
         runtime_prefix = prefix
         prefix = self.quant_prefix_mapper(model_type, prefix)
 
+        stacked_weights = getattr(type(layer), "modelslim_stacked_expert_weights", None)
+        stacked_quant_type = (
+            _get_stacked_expert_quant_type(self.quant_description, prefix, stacked_weights)
+            if stacked_weights is not None
+            else None
+        )
+
         # Kimi K3's mixed-precision packed KDA projection is split by the model
         # adapter, so it must be resolved BEFORE get_quant_type_for_layer.
-        if model_type in ("kimi_k3", "kimi_linear") and self.uses_kimi_k3_mixed_kda_projection(prefix):
+        if stacked_quant_type is not None:
+            quant_type = None if stacked_quant_type == "FLOAT" else stacked_quant_type
+        elif model_type in ("kimi_k3", "kimi_linear") and self.uses_kimi_k3_mixed_kda_projection(prefix):
             quant_type = None
         else:
             packed_modules_mapping = self.packed_modules_mapping

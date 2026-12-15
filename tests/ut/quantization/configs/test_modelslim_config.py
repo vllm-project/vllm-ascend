@@ -21,6 +21,7 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
     AscendModelSlimConfig,
+    _get_stacked_expert_quant_type,
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
@@ -1374,61 +1375,32 @@ class TestGetQuantTypeForLayer(TestBase):
 
         self.assertIsNone(result)
 
-    def test_packed_experts_accept_the_stacked_w13_w2_naming(self):
-        """Muse Spark names the stacked expert tensors after the fused linears
-        they feed, so a ModelSlim description of such a checkpoint carries
-        ``w13_weight`` and ``w2_weight`` rather than the logical module names.
-
-        Resolving them is what keeps the layer off the unquantized method,
-        which allocates bf16 for every expert it is handed.
-        """
-        quant_desc = {
-            "model.layers.0.mlp.experts.w13_weight": "W4A8_MXFP",
-            "model.layers.0.mlp.experts.w13_weight_scale": "W4A8_MXFP",
-            "model.layers.0.mlp.experts.w2_weight": "W4A8_MXFP",
-            "model.layers.0.mlp.experts.w2_weight_scale": "W4A8_MXFP",
-        }
-        mapping = {
-            "experts": [
-                "experts.0.gate_proj",
-                "experts.0.up_proj",
-                "experts.0.down_proj",
-            ]
-        }
-
-        result = get_quant_type_for_layer(
-            quant_desc,
-            "model.layers.0.mlp.experts",
-            mapping,
+    def test_stacked_experts_resolve_checkpoint_tensors_over_float_aliases(self):
+        prefix = "model.layers.0.mlp.experts"
+        weights = ("w13_weight", "w2_weight")
+        quant_desc = {f"{prefix}.{name}{suffix}": "W4A8_MXFP" for name in weights for suffix in ("", "_scale")}
+        quant_desc.update(
+            {
+                f"{prefix}.gate_up_proj": "FLOAT",
+                f"{prefix}.down_proj": "FLOAT",
+            }
         )
+        self.assertEqual(_get_stacked_expert_quant_type(quant_desc, prefix, weights), "W4A8_MXFP")
 
-        self.assertEqual(result, "W4A8_MXFP")
+        quant_desc[f"{prefix}.down_proj"] = "W8A8_MXFP8"
+        with self.assertRaisesRegex(ValueError, "Conflicting quantization"):
+            _get_stacked_expert_quant_type(quant_desc, prefix, weights)
 
-    def test_packed_experts_prefer_the_logical_names_over_w13_w2(self):
-        """Both namings present: the logical one wins, because it is the one a
-        description written against the runtime module names means.
-        """
-        quant_desc = {
-            "model.layers.0.mlp.experts.gate_up_proj": "W8A8_MXFP8",
-            "model.layers.0.mlp.experts.down_proj": "W8A8_MXFP8",
-            "model.layers.0.mlp.experts.w13_weight": "W4A8_MXFP",
-            "model.layers.0.mlp.experts.w2_weight": "W4A8_MXFP",
-        }
-        mapping = {
-            "experts": [
-                "experts.0.gate_proj",
-                "experts.0.up_proj",
-                "experts.0.down_proj",
-            ]
-        }
+        del quant_desc[f"{prefix}.w2_weight_scale"]
+        with self.assertRaisesRegex(ValueError, "Incomplete stacked expert"):
+            _get_stacked_expert_quant_type(quant_desc, prefix, weights)
 
-        result = get_quant_type_for_layer(
-            quant_desc,
-            "model.layers.0.mlp.experts",
-            mapping,
-        )
-
-        self.assertEqual(result, "W8A8_MXFP8")
+    def test_stacked_experts_allow_float_weights_without_scales(self):
+        prefix = "model.layers.0.mlp.experts"
+        weights = ("w13_weight", "w2_weight")
+        quant_desc = {f"{prefix}.{name}": "FLOAT" for name in weights}
+        self.assertEqual(_get_stacked_expert_quant_type(quant_desc, prefix, weights), "FLOAT")
+        self.assertIsNone(_get_stacked_expert_quant_type({}, prefix, weights))
 
     def test_packed_experts_reject_partial_split_and_fused_description(self):
         quant_desc = {
