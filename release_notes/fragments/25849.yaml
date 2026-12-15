@@ -1,0 +1,7 @@
+pr: 25849
+entries:
+  - category: dependency
+    text: >-
+      Updated Triton Ascend from 3.6.0.post2 to 3.6.0+dev20261215.
+      If you use a private package mirror, sync the wheel from the Ascend nightly index.
+      Installations from requirements.txt now require the PyTorch 2.13.0+cpu wheel.
