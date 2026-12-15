@@ -34,10 +34,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
-from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
-    get_kv_cache_compression_ratio,
-)
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 
@@ -322,7 +319,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
             raise TypeError(
                 f"Ascend Indexer KPool backend requires MLAAttentionSpec, got {type(kv_cache_spec).__name__}."
             )
-        compress_ratio = get_kv_cache_compression_ratio(kv_cache_spec)
+        compress_ratio = int(kv_cache_spec.tokens_per_state)
         if compress_ratio <= 1:
             raise ValueError(f"Ascend Indexer KPool cache requires compress_ratio > 1, got {compress_ratio}.")
         if not layer_names or any(not name.endswith(".indexer.k_cache") for name in layer_names):

@@ -37,13 +37,17 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 
 from .helpers import (
+    make_circular_group,
     make_circular_spec,
+    make_full_group,
     make_full_spec,
     make_kpool_tail_spec,
+    make_mamba_group,
     make_mamba_spec,
     make_metadata_groups,
     make_pp_metadata,
     make_sfa_indexer_spec,
+    make_sliding_group,
     make_sliding_spec,
     make_transfer_metadata,
     vllm_dcp_ranks_by_worker,
@@ -62,7 +66,12 @@ def _flatten_chunks(
     )
 
 
-def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) -> MooncakePullRecvingThread:
+def make_thread(
+    *,
+    thread_cls=MooncakePullRecvingThread,
+    kv_cache_groups: list[Any] | None = None,
+    **overrides: object,
+) -> MooncakePullRecvingThread:
     thread = thread_cls.__new__(thread_cls)
     thread.staging_reader = None
     thread.remote_metadata_lock = threading.Lock()
@@ -82,7 +91,6 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.group_indices = [0]
     thread.spec_indices = [0]
     thread.layer_block_sizes = [16]
-    thread.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
     thread.kv_cache_specs = [make_full_spec()]
     thread.local_metadata = make_transfer_metadata()
     thread.kv_caches_base_addr = [[1000]]
@@ -97,6 +105,15 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.request_queue = queue.Queue()
     for name, value in overrides.items():
         setattr(thread, name, value)
+    if "group_indices" not in overrides:
+        thread.group_indices = [0] * len(thread.layer_names)
+    if "spec_indices" not in overrides:
+        thread.spec_indices = [0] * len(thread.layer_names)
+    if "spec_index_to_group_index" not in overrides:
+        thread.spec_index_to_group_index = dict(zip(thread.spec_indices, thread.group_indices))
+    if "kv_cache_config" not in overrides:
+        groups = kv_cache_groups or [make_full_group([thread.layer_names[0]], spec=thread.kv_cache_specs[0])]
+        thread.kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
     thread._process_next = (
         thread._process_next_request if thread.pull_transfer_mode == "request" else thread._process_next_batch
     )
@@ -807,7 +824,7 @@ def test_unsharded_fa_uses_tp_transfer_with_global_dcp() -> None:
 
 
 def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
-    thread = make_thread()
+    thread = make_thread(kv_cache_groups=[make_sliding_group()])
 
     result = thread._compute_group_block_ids(
         "request",
@@ -833,7 +850,7 @@ def test_compute_sliding_window_blocks_uses_unhashed_suffix() -> None:
 
 
 def test_swa_pull_with_unequal_logical_pages() -> None:
-    result = make_thread()._compute_group_block_ids(
+    result = make_thread(kv_cache_groups=[make_sliding_group(block_size=16)])._compute_group_block_ids(
         "request",
         [[0]],
         1,
@@ -871,7 +888,7 @@ def test_swa_pull_with_unequal_logical_pages() -> None:
 def test_compute_sliding_window_tail_preserves_logical_positions(
     remote_prompt_len, local_prompt_len, remote_start, unhashed_start, scale
 ) -> None:
-    thread = make_thread()
+    thread = make_thread(kv_cache_groups=[make_sliding_group()])
     remote_end = (remote_prompt_len + 15) // 16
     local_end = (local_prompt_len + 15) // 16
     local_full = list(range(100, 100 + local_end))
@@ -905,7 +922,7 @@ def test_compute_sliding_window_tail_preserves_logical_positions(
 
 @pytest.mark.parametrize("spec", [make_circular_spec(), make_kpool_tail_spec()])
 def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCacheSpec) -> None:
-    thread = make_thread(num_speculative_tokens=3)
+    thread = make_thread(num_speculative_tokens=3, kv_cache_groups=[make_circular_group(spec=spec)])
 
     result = thread._compute_group_block_ids(
         "request",
@@ -931,8 +948,8 @@ def test_compute_circular_blocks_transfers_the_single_complete_page(spec: KVCach
 
 
 def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
-    thread = make_thread()
     spec = make_circular_spec()
+    thread = make_thread(kv_cache_groups=[make_circular_group(spec=spec)])
 
     with pytest.raises(ValueError, match="exactly one block"):
         thread._compute_group_block_ids(
@@ -984,7 +1001,10 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
 def test_compute_mamba_state_selects_pre_speculative_local_block(
     num_speculative_tokens, num_speculative_blocks, local_blocks, checkpoint
 ) -> None:
-    thread = make_thread(num_speculative_tokens=num_speculative_tokens)
+    thread = make_thread(
+        num_speculative_tokens=num_speculative_tokens,
+        kv_cache_groups=[make_mamba_group(num_speculative_blocks=num_speculative_blocks)],
+    )
 
     result = thread._compute_group_block_ids(
         "request",
@@ -1001,7 +1021,7 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
         0,
         1,
         1,
-        replace(make_mamba_spec(), num_speculative_blocks=num_speculative_blocks),
+        make_mamba_spec(),
         0,
         remote_interleave_size=16,
     )
@@ -1930,6 +1950,7 @@ def test_whole_block_mla_address_generation_uses_independent_stride() -> None:
 def test_circular_address_generation_transfers_whole_page_with_independent_stride(spec: KVCacheSpec) -> None:
     thread = make_thread(
         kv_cache_specs=[spec],
+        kv_cache_groups=[make_circular_group(spec=spec)],
         kv_caches_base_addr=[[1000]],
         block_strides=[[256]],
         block_lens=[[128]],
@@ -1962,8 +1983,10 @@ def test_circular_address_generation_transfers_whole_page_with_independent_strid
 
 @pytest.mark.parametrize("local_shape,remote_shape", [((9, 256), (2, 9, 128)), ((2, 9, 128), (9, 256))])
 def test_circular_transfer_rejects_equal_size_different_layout(local_shape, remote_shape) -> None:
+    spec = make_kpool_tail_spec()
     thread = make_thread(
-        kv_cache_specs=[make_kpool_tail_spec()],
+        kv_cache_specs=[spec],
+        kv_cache_groups=[make_circular_group(spec=spec)],
         kv_caches_base_addr=[[1000]],
         block_shapes=[[local_shape]],
         block_strides=[[9216]],
@@ -2447,14 +2470,21 @@ def test_layer_remote_tp_rank_groups_apply_spec_specific_dcp_rules() -> None:
         tp_rank=2,
         dcp_size=4,
         block_shapes=[[(1, 16, 4)]],
+        kv_cache_groups=[make_sliding_group()],
     )
     swa_remote = make_pp_metadata(dcp_sharded=[False], block_shapes=[[(1, 16, 4)]])
     assert swa_thread._get_layer_remote_tp_rank_groups(
         0, 0, make_sliding_spec(), swa_remote, remote_pcp_size=1, remote_tp_size=4, remote_dcp_size=4
     ) == [[2]]
 
-    circular_thread = make_thread(tp_size=4, tp_rank=2, pcp_size=2, dcp_size=4)
     for circular_spec in (make_circular_spec(), make_kpool_tail_spec()):
+        circular_thread = make_thread(
+            tp_size=4,
+            tp_rank=2,
+            pcp_size=2,
+            dcp_size=4,
+            kv_cache_groups=[make_circular_group(spec=circular_spec)],
+        )
         assert circular_thread._get_layer_remote_tp_rank_groups(
             0,
             0,
@@ -3325,7 +3355,10 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
     mamba_spec = replace(make_mamba_spec(), shapes=((2, 4),), dtypes=(torch.int32,))
     thread = make_thread(
         layer_names=["attn.0", "attn.1", "mamba.0"],
+        group_indices=[0, 0, 1],
+        spec_indices=[0, 0, 1],
         kv_cache_specs=[make_full_spec(), mamba_spec],
+        kv_cache_groups=[make_full_group(["attn.0", "attn.1"]), make_mamba_group(["mamba.0"], spec=mamba_spec)],
         kv_caches_base_addr=[[local_attn_l0.data_ptr()], [local_attn_l1.data_ptr()], [local_mamba.data_ptr()]],
         block_strides=[[attn_bytes], [attn_bytes], [mamba_bytes]],
         block_lens=[[attn_bytes], [attn_bytes], [mamba_bytes]],

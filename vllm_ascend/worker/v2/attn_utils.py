@@ -44,9 +44,16 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
@@ -57,7 +64,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
+from vllm.v1.worker.utils import AttentionGroup, customize_layer_config, select_common_block_size
 
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
@@ -79,21 +86,11 @@ from vllm_ascend.attention.utils import (
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    EncoderOnlyAttentionSpec,
-    FullAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layer_layouts,
-    get_group_layout,
-)
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -125,38 +122,35 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-from vllm.v1.worker.utils import customize_layer_config
-
-from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
-
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
 
 
-def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
+def _align_hybrid_attention_page_sizes(layer_configs: dict[str, KVCacheLayerConfig]) -> None:
     """Align dense K/V segments before padding a shared Attention/Mamba pool."""
-    if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_specs.values()):
+    if any(isinstance(cfg.spec, AscendSFAIndexerCacheSpec) for cfg in layer_configs.values()):
         # Paired SFA has two physical page classes. Row byte ratios must never
         # change the logical token ownership or checkpoint granularity.
         return
     # MLA and compressed-cache subclasses manage their own storage layouts.
-    attention_specs = {
-        name: spec
-        for name, spec in kv_cache_specs.items()
-        if type(spec) in (FullAttentionSpec, SlidingWindowSpec) and not name.endswith((".sparse_summary_cache",))
+    attention_configs = {
+        name: cfg
+        for name, cfg in layer_configs.items()
+        if type(cfg.spec) is AttentionSpec
+        and issubclass(cfg.manager_cls, (FullAttentionManager, SlidingWindowManager))
+        and not name.endswith((".sparse_summary_cache",))
     }
-    if not attention_specs:
+    if not attention_configs:
         return
-    reference = max(attention_specs.values(), key=lambda spec: spec.real_page_size_bytes)
+    reference = max((cfg.spec for cfg in attention_configs.values()), key=lambda spec: spec.real_page_size_bytes)
+    assert isinstance(reference, AttentionSpec)
     page_size = reference.real_page_size_bytes
-    for layer_name, spec in attention_specs.items():
+    for layer_name, cfg in attention_configs.items():
+        spec = cfg.spec
+        assert isinstance(spec, AttentionSpec)
         if spec.head_size * reference.head_size_v != reference.head_size * spec.head_size_v:
             raise ValueError(
                 f"Cannot align hybrid attention K/V pages for {layer_name}: "
@@ -167,28 +161,23 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
             continue
         ratio = page_size // spec.real_page_size_bytes
         if ratio > 1:
-            kv_cache_specs[layer_name] = replace(
-                spec,
-                block_size=spec.block_size * ratio,
-                page_size_padded=max(spec.page_size_padded, page_size) if spec.page_size_padded is not None else None,
+            layer_configs[layer_name] = replace(
+                cfg,
+                spec=replace(
+                    spec,
+                    block_size=spec.block_size * ratio,
+                    page_size_padded=max(spec.page_size_padded, page_size)
+                    if spec.page_size_padded is not None
+                    else None,
+                ),
             )
 
 
-def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
-    """Build Ascend-specific KV cache specs for v2 worker patching."""
-    return _collect_cache_layouts(vllm_config)[0]
-
-
 def get_kv_cache_layer_configs(vllm_config: VllmConfig) -> dict[str, KVCacheLayerConfig]:
-    layouts, configs = _collect_cache_layouts(vllm_config)
-    return {name: replace(configs[name], spec=spec) for name, spec in layouts.items()}
-
-
-def _collect_cache_layouts(vllm_config: VllmConfig):
-    kv_cache_spec: dict[str, KVCacheSpec] = {}
-    configs: dict[str, Any] = {}
+    """Build Ascend-specific KV cache layer configs for v2 worker patching."""
+    configs: dict[str, KVCacheLayerConfig] = {}
     attention_layer_names: list[str] = []
-    mamba_specs: dict[str, MambaSpec] = {}
+    mamba_configs: dict[str, KVCacheLayerConfig] = {}
     attention_config = getattr(vllm_config, "attention_config", None)
     hisparse_enabled = getattr(attention_config, "hisparse_config", None) is not None
     layer_type = AttentionLayerBase
@@ -222,30 +211,26 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
 
         # Speculator.load_model marks draft modules before cache planning.
         # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
-        configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
+        config = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
         if isinstance(spec, MambaSpec):
             # Keep Mamba groups after attention groups. Ascend graph parameter
             # updates rely on this stable backend ordering.
-            mamba_specs[layer_name] = spec
+            mamba_configs[layer_name] = config
             continue
 
         if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
-            config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
-            configs[layer_name] = config
+            config = customize_layer_config(attn_module.get_attn_backend(), config, layer_name)
             spec = config.spec
-        full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        if (
-            full_attention
-            and is_c8_mxfp_kv_quant(vllm_config)
-            and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8"
-        ):
-            spec = mxfp_cache_spec(spec)
-        elif full_attention and is_qfa_int8_kv_quant(vllm_config):
-            spec = qfa_int8_cache_spec(spec)
-        spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
-        kv_cache_spec[layer_name] = spec
+        if type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager:
+            if is_c8_mxfp_kv_quant(vllm_config) and getattr(attn_module, "kv_cache_dtype", "mxfp8") == "mxfp8":
+                spec = mxfp_cache_spec(spec)
+                config = replace(config, spec=spec)
+            elif is_qfa_int8_kv_quant(vllm_config):
+                spec = qfa_int8_cache_spec(spec)
+                config = replace(config, spec=spec)
+        configs[layer_name] = config
         is_hisparse_mla = type(spec) is MLAAttentionSpec and hisparse_enabled
         if (
             isinstance(spec, AttentionSpec)
@@ -257,9 +242,9 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
 
     # Keep native pages for paired SFA and for recurrent layers with a dedicated planner.
     if (
-        mamba_specs
-        and not any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values())
-        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_specs)
+        mamba_configs
+        and not any(isinstance(cfg.spec, AscendSFAIndexerCacheSpec) for cfg in configs.values())
+        and not any(getattr(attn_layers[name], "defer_hybrid_cache_alignment", False) is True for name in mamba_configs)
     ):
         # QSA/CSA hybrid models (descriptor-native cache owners) need
         # the descriptor-native cache alignment: every align_kv_cache_with_mamba
@@ -270,34 +255,37 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         descriptor_native_attn = {
             name
             for name, layer in attn_layers.items()
-            if isinstance(kv_cache_spec.get(name), AttentionSpec)
+            if name in configs
+            and isinstance(configs[name].spec, AttentionSpec)
             and getattr(layer.get_attn_backend(), "uses_descriptor_cache_view", False)
         }
         if descriptor_native_attn:
-            mamba_page_size = max(spec.page_size_bytes for spec in mamba_specs.values())
+            mamba_page_size = max(cfg.spec.page_size_bytes for cfg in mamba_configs.values())
             for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
-                if spec.page_size_bytes < mamba_page_size:
-                    kv_cache_spec[layer_name] = replace(spec, page_size_padded=mamba_page_size)
+                cfg = configs[layer_name]
+                if cfg.spec.page_size_bytes < mamba_page_size:
+                    configs[layer_name] = replace(cfg, spec=replace(cfg.spec, page_size_padded=mamba_page_size))
         else:
-            _align_hybrid_attention_page_sizes(kv_cache_spec)
-            common_page_size = max(spec.page_size_bytes for spec in (*kv_cache_spec.values(), *mamba_specs.values()))
+            _align_hybrid_attention_page_sizes(configs)
+            common_page_size = max(cfg.spec.page_size_bytes for cfg in (*configs.values(), *mamba_configs.values()))
             for layer_name in attention_layer_names:
-                spec = kv_cache_spec[layer_name]
+                cfg = configs[layer_name]
+                spec = cfg.spec
+                assert isinstance(spec, AttentionSpec)
                 page_size_padded = (
                     common_page_size if spec.page_size_bytes < common_page_size else spec.page_size_padded
                 )
-                kv_cache_spec[layer_name] = replace(spec, page_size_padded=page_size_padded)
-            for layer_name, spec in mamba_specs.items():
-                if spec.page_size_bytes < common_page_size:
-                    mamba_specs[layer_name] = replace(spec, page_size_padded=common_page_size)
-    kv_cache_spec.update(mamba_specs)
+                configs[layer_name] = replace(cfg, spec=replace(spec, page_size_padded=page_size_padded))
+            for layer_name, cfg in mamba_configs.items():
+                if cfg.spec.page_size_bytes < common_page_size:
+                    mamba_configs[layer_name] = replace(cfg, spec=replace(cfg.spec, page_size_padded=common_page_size))
+    configs.update(mamba_configs)
 
     if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 
-        return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
-    return kv_cache_spec, configs
+        return resolve_ascend_hisparse_specs(vllm_config, configs, attn_layers)
+    return configs
 
 
 def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
@@ -474,10 +462,7 @@ def build_attn_metadata(
                 # Group geometry is fixed for this builder. Keep one device tensor
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
-                    [
-                        (layout.first_spec if isinstance(layout, UniformTypeKVCacheSpecs) else layout).num_states
-                        for layout in map(get_group_layout, kv_cache_groups)
-                    ],
+                    [group.distinct_specs[0].num_states for group in kv_cache_groups],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
                 ).unsqueeze(1)
@@ -699,9 +684,7 @@ def build_attn_state(
 
 
 def _get_layer_kv_cache_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
-    return {
-        name: spec for group in kv_cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
-    }
+    return {name: spec for group in kv_cache_config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
 
 
 def _get_attention_kv_cache_dims(
@@ -715,8 +698,7 @@ def _get_attention_kv_cache_dims(
             raise TypeError(f"Expected an MLAAttention layer for {layer_name}, got {type(attn_layer).__name__}.")
         return attn_layer.kv_lora_rank, attn_layer.qk_rope_head_dim
 
-    head_size_v = getattr(kv_cache_spec, "head_size_v", kv_cache_spec.head_size)
-    return kv_cache_spec.head_size, head_size_v
+    return kv_cache_spec.head_size, kv_cache_spec.head_size_v
 
 
 def _reshape_combined_mla_kv_cache(
@@ -920,7 +902,7 @@ def _uses_single_raw_mla_cache(
     return supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)
 
 
-def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
+def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
     """Keep Gemma 4's budget and the V2 runner on the same dense layout.
 
     Equal physical pages let full and sliding-window groups overlay the same
@@ -935,8 +917,13 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
         return False
     if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
-    specs = tuple(specs)
-    if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
+    if {group.manager_cls for group in kv_cache_groups if group.kv_cache_specs} != {
+        FullAttentionManager,
+        SlidingWindowManager,
+    }:
+        return False
+    specs = tuple(spec for group in kv_cache_groups for spec in group.kv_cache_specs.values())
+    if not specs or not all(type(spec) is AttentionSpec for spec in specs):
         return False
     if vllm_config.kv_transfer_config is not None:
         return False
@@ -1031,6 +1018,7 @@ def _allocate_kv_cache(
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_manager_cls = {name: g.manager_cls for g in kv_cache_config.kv_cache_groups for name in g.layer_names}
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
@@ -1045,7 +1033,9 @@ def _allocate_kv_cache(
     attn_layers: dict[str, AttentionLayerBase] | None = None
     # Gemma 4 full/sliding groups share one pool while retaining contiguous
     # K/V views. The worker keeps the full budget only for this V2 path.
-    if not enable_sfa(vllm_config) and can_share_full_and_sliding_kv_cache(vllm_config, layer_kv_cache_spec.values()):
+    if not enable_sfa(vllm_config) and can_share_full_and_sliding_kv_cache(
+        vllm_config, kv_cache_config.kv_cache_groups
+    ):
         return allocate_shared_attention_kv_cache(
             kv_cache_config,
             lambda size: _allocate_int8_cache_tensor(size, alignment, device),
@@ -1286,12 +1276,13 @@ def _allocate_kv_cache(
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
         elif (
-            type(example_spec) is FullAttentionSpec or isinstance(example_spec, AscendPackedAttentionSpec)
+            (type(example_spec) is AttentionSpec and layer_manager_cls[example_layer_name] is FullAttentionManager)
+            or isinstance(example_spec, AscendPackedAttentionSpec)
         ) and not enable_sfa(vllm_config):
             for layer_name in shared_names:
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
-                if type(layer_spec) is not FullAttentionSpec:
+                if not (type(layer_spec) is AttentionSpec and layer_manager_cls[layer_name] is FullAttentionManager):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
                 if is_c8_mxfp_kv_quant(vllm_config):
@@ -1308,7 +1299,7 @@ def _allocate_kv_cache(
                 backend = layer.get_attn_backend() if layer is not None else None
                 # TODO: Remove this DCP guard once DCP KV loading supports
                 # the generic packed K/V cache layout.
-                use_dcp = getattr(getattr(vllm_config, "parallel_config", None), "decode_context_parallel_size", 1) > 1
+                use_dcp = vllm_config.parallel_config.decode_context_parallel_size > 1
                 if (
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
@@ -1364,10 +1355,10 @@ def _get_cache_attention_groups(
     for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
         group_map: dict[tuple[str, KVCacheSpec, int], AttentionGroup] = {}
         group_order: list[tuple[str, KVCacheSpec, int]] = []
-        for layer_name, layer_spec in get_group_layer_layouts(kv_cache_group, excluded_layers=shared_layers).items():
-            layer = attn_layers[layer_name]
-            if isinstance(layer_spec, EncoderOnlyAttentionSpec):
+        for layer_name, layer_spec in kv_cache_group.kv_cache_specs.items():
+            if layer_name in shared_layers:
                 continue
+            layer = attn_layers[layer_name]
             backend = layer.get_attn_backend()
             key = (backend.full_cls_name(), layer_spec, getattr(layer, "num_heads", 0))
             if key not in group_map:
@@ -1507,8 +1498,9 @@ def create_kv_cache_runtime_views(
         backend = group.backend
         get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
         backend_uses_contiguous = bool(getattr(backend, "uses_contiguous_cache_components", False))
+        group_manager_cls = kv_cache_config.kv_cache_groups[group.kv_cache_group_id].manager_cls
         for name in group.layer_names:
-            layer_spec = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+            layer_spec = spec
             descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
             if get_shapes_and_dtypes is not None:
                 cache_shapes, dtypes = get_shapes_and_dtypes(
@@ -1524,7 +1516,7 @@ def create_kv_cache_runtime_views(
                 cache_shapes = tuple((num_blocks, *shape) for shape in layer_spec.shapes)
                 dtypes = layer_spec.dtypes
                 uses_contiguous = False
-            elif isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
+            elif issubclass(group_manager_cls, CircularBufferManager) or is_hidden_state_cache_spec(layer_spec):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
                 # upstream's [B, H, N, D] views directly. Narrow descriptor to
@@ -1619,9 +1611,7 @@ def can_use_unified_kv_cache(
     if additional_config.get("enable_kvpp") and KVPPConfig.from_vllm_config(vllm_config).size > 1:
         return False
     return not any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
+        getattr(spec, "store_on_host", False) for group in kv_cache_groups for spec in group.kv_cache_specs.values()
     )
 
 
@@ -1802,6 +1792,7 @@ def _reshape_kv_cache_v2(
 
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
+    layer_manager_cls = {name: g.manager_cls for g in kv_cache_config.kv_cache_groups for name in g.layer_names}
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1834,7 +1825,8 @@ def _reshape_kv_cache_v2(
 
             if (
                 qwen4_cache_layout is None
-                and type(kv_cache_spec) is FullAttentionSpec
+                and type(kv_cache_spec) is AttentionSpec
+                and layer_manager_cls[layer_name] is FullAttentionManager
                 and kv_cache_spec.dtype == torch.float8_e4m3fn
                 and is_c8_mxfp_kv_quant(vllm_config)
             ):
@@ -1844,7 +1836,11 @@ def _reshape_kv_cache_v2(
                 kv_caches[layer_name] = mxfp_cache_views_for_spec(raw_cache, kv_cache_spec, kernel_block_size)
                 continue
 
-            if type(kv_cache_spec) is FullAttentionSpec and is_qfa_int8_kv_quant(vllm_config):
+            if (
+                type(kv_cache_spec) is AttentionSpec
+                and layer_manager_cls[layer_name] is FullAttentionManager
+                and is_qfa_int8_kv_quant(vllm_config)
+            ):
                 raw_cache = kv_cache_raw_tensors[layer_name]
                 if not isinstance(raw_cache, torch.Tensor):
                     raise ValueError("QFA INT8 requires one combined raw allocation per layer.")
@@ -1867,7 +1863,7 @@ def _reshape_kv_cache_v2(
                     kernel_block_size,
                     selected_kernel_block_size,
                     layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
-                    kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
+                    kv_cache_layout=kv_cache_config.kv_cache_layout,
                 )
                 if views is not None:
                     kv_caches[layer_name] = views
@@ -1958,14 +1954,14 @@ def _reshape_kv_cache_v2(
             if (
                 isinstance(kv_cache_spec, AscendMLAAttentionSpec)
                 and getattr(kv_cache_spec, "model_version", None) == "glm5_next"
-                and get_kv_cache_compression_ratio(kv_cache_spec) > 1
+                and int(kv_cache_spec.tokens_per_state) > 1
             ):
                 kv_caches[layer_name] = view_compressed_indexer_cache(
                     layer_name,
                     kv_cache_spec,
                     raw_cache,
                     group.backend,
-                    kernel_block_size * get_kv_cache_compression_ratio(kv_cache_spec),
+                    kernel_block_size * int(kv_cache_spec.tokens_per_state),
                 )
                 continue
             if isinstance(kv_cache_spec, MambaSpec):
@@ -2026,8 +2022,8 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            # In Step5, the per-request CSA tail ring (CircularBufferSpec) and the
-            # per-block FP8 sparse summary page (FullAttentionSpec) carry
+            # In Step5, the per-request CSA tail ring (CircularBufferManager) and the
+            # per-block FP8 sparse summary page (FullAttentionManager) carry
             # their geometry in the upstream spec fields; the typed page
             # view is the generic compute_layer_kv_cache_shape_bytes +
             # as_strided reshape, and the layers unpack it themselves in
@@ -2067,17 +2063,16 @@ def _reshape_kv_cache_v2(
             num_blocks = total_bytes // page_stride_bytes
             num_blocks_per_kv_block = kv_cache_spec.num_states // kernel_block_size
             kernel_num_blocks = num_blocks * num_blocks_per_kv_block
-            is_draft = getattr(kv_cache_spec, "is_draft", False)
             kv_cache_shape = group.backend.get_kv_cache_shape(
                 kernel_num_blocks,
                 kernel_block_size,
                 kv_cache_spec.num_kv_heads,
                 kv_cache_spec.head_size,
-                (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto") if is_draft else cache_dtype,
+                cache_dtype,
             )
             packed_sfa_main_cache = enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
             if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)) and (
-                get_kv_cache_compression_ratio(kv_cache_spec) > 1
+                int(kv_cache_spec.tokens_per_state) > 1
             ):
                 raw_single = raw_cache[0] if isinstance(raw_cache, tuple) else raw_cache
                 if isinstance(raw_cache, tuple) and len(raw_cache) != 1:
@@ -2105,10 +2100,7 @@ def _reshape_kv_cache_v2(
                 v_shape: tuple[int, ...] = (num_blocks_, block_size_, num_kv_heads, v_dim)
             else:
                 k_shape = kv_cache_shape[1:]
-                v_shape = (
-                    *kv_cache_shape[1:-1],
-                    getattr(kv_cache_spec, "head_size_v", kv_cache_spec.head_size),
-                )
+                v_shape = (*kv_cache_shape[1:-1], kv_cache_spec.head_size_v)
 
             k_dtype = v_dtype = kv_cache_spec.dtype
             if (

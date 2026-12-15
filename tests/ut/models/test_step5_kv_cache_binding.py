@@ -9,15 +9,14 @@ reshape (attn_utils._reshape_kv_cache_v2) -> bind (patch_bind_kv_cache).
 from types import SimpleNamespace
 
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
     get_step5_kv_cache_groups,
@@ -38,24 +37,23 @@ SUMMARY0 = f"{L0}.sparse_summary_cache"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
-def _specs():
-    main = FullAttentionSpec(block_size=BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
-    sliding = SlidingWindowSpec(
-        block_size=BLOCK,
-        num_kv_heads=4,
-        head_size=48,
-        head_size_v=48,
-        dtype=torch.bfloat16,
-        sliding_window=4096,
+def _layer_configs():
+    main_spec = AttentionSpec(block_size=BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
+    main = FullAttentionManager.layer_config(main_spec)
+    sliding = SlidingWindowManager.layer_config(main_spec, sliding_window=4096)
+    summary = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
     )
-    summary = FullAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
-    ring = CircularBufferSpec(
-        block_size=BLOCK,
-        num_kv_heads=1,
-        head_size=384,
-        head_size_v=0,
-        dtype=torch.bfloat16,
-        block_stride_alignment=1024,
+    ring = CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK,
+            num_kv_heads=1,
+            head_size=384,
+            head_size_v=0,
+            dtype=torch.bfloat16,
+            dcp_sharded=False,
+            block_stride_alignment=1024,
+        )
     )
     return {
         L0: main,
@@ -67,12 +65,10 @@ def _specs():
     }
 
 
-def _orig_groups(vllm_config, kv_cache_spec):
-    full = [name for name, spec in kv_cache_spec.items() if type(spec) is FullAttentionSpec]
-    sliding = [name for name, spec in kv_cache_spec.items() if isinstance(spec, SlidingWindowSpec)]
-    groups = [KVCacheGroupSpec(full, UniformTypeKVCacheSpecs.from_specs({n: kv_cache_spec[n] for n in full}))]
-    groups.append(KVCacheGroupSpec(sliding, UniformTypeKVCacheSpecs.from_specs({n: kv_cache_spec[n] for n in sliding})))
-    return groups
+def _orig_groups(vllm_config, layer_configs):
+    full = {name: lc for name, lc in layer_configs.items() if lc.manager_cls is FullAttentionManager}
+    sliding = {name: lc for name, lc in layer_configs.items() if lc.manager_cls is SlidingWindowManager}
+    return [KVCacheGroup.from_layers(full), KVCacheGroup.from_layers(sliding)]
 
 
 def _plan(num_blocks: int = 3):
@@ -92,7 +88,7 @@ def _plan(num_blocks: int = 3):
         additional_config={},
         kv_transfer_config=None,
     )
-    groups = get_step5_kv_cache_groups(vllm_config, _specs(), _orig_groups)
+    groups = get_step5_kv_cache_groups(vllm_config, _layer_configs(), _orig_groups)
     config = get_step5_kv_cache_config_from_groups(
         SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -134,7 +130,7 @@ def _reshape(config, raw, monkeypatch):
         SimpleNamespace(
             kernel_block_size=None,
             kv_cache_group_id=index,
-            kv_cache_spec=group.kv_cache_spec,
+            kv_cache_spec=group.distinct_specs[0],
             layer_names=group.layer_names,
             backend=backend,
         )

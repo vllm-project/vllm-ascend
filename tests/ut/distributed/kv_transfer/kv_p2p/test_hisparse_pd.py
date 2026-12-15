@@ -8,9 +8,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheGroupRole, KVCacheTensor, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
@@ -82,9 +82,27 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
             KVCacheTensor(indexer.nbytes, ["local_only"], indexer.nbytes, spec.page_size_bytes),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(["source"], spec, host_resident=True),
-            KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
-            KVCacheGroupSpec(["local_only"], spec, enable_kv_transfer=False),
+            KVCacheGroup(
+                kv_cache_specs={"source": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+                host_resident=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"indexer": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+                role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"local_only": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+                enable_kv_transfer=False,
+            ),
         ],
     )
     worker.kv_cache_config = config
@@ -113,8 +131,20 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
         hisparse_host_num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["source"], spec, host_resident=True, role="hisparse_source"),
-            KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
+            KVCacheGroup(
+                kv_cache_specs={"source": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+                host_resident=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"indexer": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=spec.block_size,
+                dcp_sharded=spec.dcp_sharded,
+                role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
         ],
     )
     worker.vllm_config = NS(compilation_config=NS(static_forward_context={"indexer": NS(hisparse_block_stride=2)}))

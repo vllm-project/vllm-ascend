@@ -3,15 +3,14 @@ from unittest.mock import Mock
 
 import torch
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
 
 def _ordinary_specs() -> dict[str, KVCacheSpec]:
-    ordinary = FullAttentionSpec(
+    ordinary = AttentionSpec(
         block_size=256,
         num_kv_heads=1,
         head_size=64,
@@ -32,10 +31,9 @@ def _ordinary_config() -> SimpleNamespace:
 
 
 def test_non_qsa_grouping_delegates_to_upstream_vllm(monkeypatch) -> None:
-    specs = _ordinary_specs()
-    specs = make_layer_cache_configs(specs)
+    specs = make_layer_cache_configs(_ordinary_specs())
     vllm_config = _ordinary_config()
-    expected = [Mock(spec=KVCacheGroupSpec)]
+    expected = [Mock(spec=KVCacheGroup)]
     upstream_grouping = Mock(return_value=expected)
     monkeypatch.setattr(
         DefaultKVCacheConfigBuilder,
@@ -55,15 +53,9 @@ def test_non_qsa_grouping_delegates_to_upstream_vllm(monkeypatch) -> None:
 def test_non_qsa_config_uses_upstream_vllm_planner(monkeypatch) -> None:
     ordinary = next(iter(_ordinary_specs().values()))
     expected = SimpleNamespace()
-    upstream_planner = Mock(return_value=expected)
-    monkeypatch.setattr(
-        kv_cache_config_builder.DefaultKVCacheConfigBuilder,
-        "get_kv_cache_config_from_groups",
-        upstream_planner,
-    )
     monkeypatch.setattr(
         kv_cache_config_builder,
-        "_is_deepseek_v4_groups",
+        "is_deepseek_v4_groups",
         lambda _: False,
     )
     monkeypatch.setattr(
@@ -73,8 +65,6 @@ def test_non_qsa_config_uses_upstream_vllm_planner(monkeypatch) -> None:
     )
 
     vllm_config = _ordinary_config()
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     native = KVCacheGroup.from_layers(make_layer_cache_configs({"model.layers.0.self_attn": ordinary}))
     fallback = Mock(return_value=expected)
     monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", fallback)
@@ -84,4 +74,3 @@ def test_non_qsa_config_uses_upstream_vllm_planner(monkeypatch) -> None:
     assert actual is expected
     fallback.assert_called_once_with(vllm_config, [native], 7)
     assert actual.kv_transfer_config is None
-    return

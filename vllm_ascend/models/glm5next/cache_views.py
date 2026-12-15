@@ -12,7 +12,6 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
-    get_kv_cache_compression_ratio,
 )
 
 
@@ -62,7 +61,7 @@ def view_compressed_indexer_cache(
         raw_single = raw_cache[0]
     else:
         raw_single = raw_cache
-    compression_ratio = get_kv_cache_compression_ratio(kv_cache_spec)
+    compression_ratio = int(kv_cache_spec.tokens_per_state)
     indexer_kernel_block_size = kernel_block_size // compression_ratio
     num_blocks = raw_single.numel() // kv_cache_spec.page_size_bytes
     num_blocks_per_kv_block = kv_cache_spec.num_states // indexer_kernel_block_size
@@ -159,7 +158,7 @@ def view_glm5_next_cache(
     if isinstance(kv_cache_spec, AscendMLAAttentionSpec) and getattr(
         kv_cache_spec, "indexes_kv_by_block_stride", False
     ):
-        if get_kv_cache_compression_ratio(kv_cache_spec) > 1:
+        if int(kv_cache_spec.tokens_per_state) > 1:
             return view_compressed_indexer_cache(layer_name, kv_cache_spec, raw_cache, attn_backend, kernel_block_size)
         _k_dim, v_dim = get_kv_cache_dims(layer_name, kv_cache_spec)
         if v_dim == 0:

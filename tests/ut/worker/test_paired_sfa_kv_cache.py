@@ -9,10 +9,18 @@ import pytest
 import torch
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, KVCacheTensor, MambaSpec, compute_layout_strides
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheLayout,
+    KVCacheTensor,
+    MambaSpec,
+    compute_layout_strides,
+)
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
 from vllm_ascend.worker.v2 import attn_utils
@@ -46,47 +54,61 @@ def vllm_config(monkeypatch):
 
 def make_paired_cache(config, scale_dtype, with_draft=True, local_layers=None, dcp_size=1):
     config.parallel_config.decode_context_parallel_size = dcp_size
-    specs = {}
+    layer_configs: dict[str, KVCacheLayerConfig] = {}
     for layer in (3, 7):
-        specs[f"model.layers.{layer}.attn"] = AscendMLAAttentionSpec(
-            block_size=BLOCK_SIZE, num_kv_heads=1, head_size=656, dtype=torch.int8, cache_sparse_sfa_c8=True
+        layer_configs[f"model.layers.{layer}.attn"] = FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=BLOCK_SIZE, num_kv_heads=1, head_size=656, dtype=torch.int8, cache_sparse_sfa_c8=True
+            )
         )
-        specs[f"model.layers.{layer}.indexer.k_cache"] = AscendSFAIndexerCacheSpec(
-            block_size=BLOCK_SIZE,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=torch.int8,
-            scale_dim=1,
-            scale_dtype=scale_dtype,
-            cache_sparse_li_c8=True,
-            sfa_dcp_replicated_indexer_size=dcp_size,
+        layer_configs[f"model.layers.{layer}.indexer.k_cache"] = FullAttentionManager.layer_config(
+            AscendSFAIndexerCacheSpec(
+                block_size=BLOCK_SIZE,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.int8,
+                scale_dim=1,
+                scale_dtype=scale_dtype,
+                cache_sparse_li_c8=True,
+                sfa_dcp_replicated_indexer_size=dcp_size,
+            )
         )
     for layer in range(3):
-        specs[f"model.layers.{layer}.linear_attn"] = MambaSpec(
-            block_size=BLOCK_SIZE,
-            shapes=((3, 32), (8, 8)),
-            dtypes=(torch.bfloat16, torch.float32),
-            page_size_padded=BLOCK_SIZE * 656,
+        layer_configs[f"model.layers.{layer}.linear_attn"] = MambaManager.layer_config(
+            MambaSpec(
+                block_size=BLOCK_SIZE,
+                shapes=((3, 32), (8, 8)),
+                dtypes=(torch.bfloat16, torch.float32),
+                page_size_padded=BLOCK_SIZE * 656,
+            )
         )
     if with_draft:
         for layer, dtype in ((8, torch.bfloat16), (9, torch.int8)):
-            specs[f"model.layers.{layer}.attn"] = AscendMLAAttentionSpec(
-                block_size=BLOCK_SIZE,
-                num_kv_heads=1,
-                head_size=576,
-                dtype=dtype,
+            layer_configs[f"model.layers.{layer}.attn"] = KVCacheLayerConfig(
+                FullAttentionManager.config(),
+                AscendMLAAttentionSpec(
+                    block_size=BLOCK_SIZE,
+                    num_kv_heads=1,
+                    head_size=576,
+                    dtype=dtype,
+                ),
                 is_draft=True,
-                non_causal_multi_token_decode=True,
             )
-    groups = paired_sfa_cache_groups(config, specs)
+    groups = paired_sfa_cache_groups(config, layer_configs)
     if local_layers is not None:
         groups = [
             replace(
-                group, layer_names=[name for name in group.layer_names if extract_layer_index(name) in local_layers]
+                group,
+                kv_cache_specs={
+                    name: spec
+                    for name, spec in group.kv_cache_specs.items()
+                    if extract_layer_index(name) in local_layers
+                },
+                unprojected_specs=group.distinct_specs,
             )
             for group in groups
         ]
-    local_specs = {name: specs[name] for group in groups for name in group.layer_names}
+    local_specs = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     return paired_sfa_cache_config(config, groups, num_blocks=NUM_BLOCKS), local_specs
 
 
@@ -182,7 +204,7 @@ def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeyp
         kv_cache_config=plan,
     )
 
-    backend.get_kv_cache_shape.assert_called_once_with(NUM_BLOCKS, BLOCK_SIZE, 1, 576, "auto")
+    backend.get_kv_cache_shape.assert_called_once_with(NUM_BLOCKS, BLOCK_SIZE, 1, 576, "int8")
     k_cache, v_cache = reshaped[name]
     assert k_cache.shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 512)
     assert v_cache.shape == (NUM_BLOCKS, BLOCK_SIZE, 1, 64)
@@ -288,9 +310,10 @@ def test_generic_sfa_mixed_group_keeps_private_caches(monkeypatch, vllm_config, 
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=descriptors,
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=list(specs),
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=BLOCK_SIZE, kv_cache_specs=specs),
+            KVCacheGroup(
+                kv_cache_specs=specs,
+                manager_config=FullAttentionManager.config(),
+                block_size=BLOCK_SIZE,
             )
         ],
     )

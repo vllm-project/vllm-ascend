@@ -10,9 +10,10 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
@@ -29,11 +30,20 @@ else:
 
 def groups():
     return [
-        KVCacheGroupSpec(
-            ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        KVCacheGroup.from_layers(
+            {
+                "attention": FullAttentionManager.layer_config(
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                )
+            }
         ),
-        KVCacheGroupSpec(
-            ["mamba"], LegacyMambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        KVCacheGroup.from_layers(
+            {
+                "mamba": MambaManager.layer_config(
+                    MambaSpec(block_size=16, shapes=((2,),), dtypes=(torch.float32,)),
+                    enable_prefix_caching=True,
+                )
+            }
         ),
     ]
 
@@ -45,11 +55,6 @@ def test_same_group_hits_as_upstream(eagle):
     # Start with a shared prefix, then leave different holes in each group.
     exists = {(g, bytes(h)) for g in range(2) for i, h in enumerate(hashes) if i not in (12 + g, 21 + g)}
     cache_groups = groups()
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    cache_groups = [
-        KVCacheGroup(group.kv_cache_specs, group.manager_config, group.block_size) for group in cache_groups
-    ]
     lookahead_tokens = 4 if eagle else 0
     policy = {"num_hash_lookahead_tokens": lookahead_tokens}
     results = []

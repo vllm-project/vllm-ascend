@@ -11,7 +11,8 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheGroupRole, MLAAttentionSpec
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
     CopyingTransferEngine,
@@ -19,7 +20,6 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
     run_pull_request,
     serve_producer_metadata,
 )
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparsePDWorker, _HiSparsePullThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker, transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta
@@ -180,9 +180,20 @@ class TestPrefillDCPToDecodeHiSparse:
         engine = _TestDCPToHiSparsePullEngine(hisparse_host_source, indexer)
 
         # P group order [Indexer, Main] intentionally differs from D [Main, Indexer].
+        p_indexer_spec = replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)
         p_groups = [
-            KVCacheGroupSpec([cls.INDEXER_LAYER], replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)),
-            KVCacheGroupSpec([cls.MAIN_LAYER], main_spec),
+            KVCacheGroup(
+                kv_cache_specs={cls.INDEXER_LAYER: p_indexer_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=cls.BLOCK_SIZE,
+                dcp_sharded=p_indexer_spec.dcp_sharded,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={cls.MAIN_LAYER: main_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=cls.BLOCK_SIZE,
+                dcp_sharded=main_spec.dcp_sharded,
+            ),
         ]
         producers = []
         for rank, blocks in enumerate((list(cls.REMOTE_MAIN_BLOCKS), [cls.REMOTE_MAIN_BLOCKS[0]])):
@@ -216,8 +227,20 @@ class TestPrefillDCPToDecodeHiSparse:
         serve_producer_metadata(monkeypatch, *producers, dcp_size=2)
 
         d_groups = [
-            KVCacheGroupSpec([cls.MAIN_LAYER], main_spec, host_resident=True),
-            KVCacheGroupSpec([cls.INDEXER_LAYER], indexer_spec, role=KVCacheGroupRole.HISPARSE_INDEXER),
+            KVCacheGroup(
+                kv_cache_specs={cls.MAIN_LAYER: main_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=cls.BLOCK_SIZE,
+                dcp_sharded=main_spec.dcp_sharded,
+                host_resident=True,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={cls.INDEXER_LAYER: indexer_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=cls.BLOCK_SIZE,
+                dcp_sharded=indexer_spec.dcp_sharded,
+                role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
         ]
         destinations = {cls.MAIN_LAYER: [hisparse_host_source], cls.INDEXER_LAYER: [indexer]}
         model_config = SimpleNamespace(

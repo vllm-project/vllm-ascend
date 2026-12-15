@@ -18,7 +18,6 @@ from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import heartbeat as heartbeat_module
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -44,11 +43,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import truncate_r
 
 from .helpers import (
     make_blocks,
-    make_circular_spec,
-    make_full_spec,
-    make_mamba_spec,
+    make_circular_group,
+    make_full_group,
+    make_mamba_group,
     make_request,
-    make_sliding_spec,
+    make_sliding_group,
     make_transfer_metadata,
 )
 
@@ -86,7 +85,7 @@ def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> Moon
     scheduler.dcp_size = 1
     scheduler.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
     scheduler.group_block_size = [16]
-    scheduler.group_unique_specs = [[make_full_spec()]]
+    scheduler.kv_cache_groups = [make_full_group()]
     scheduler.engine_id = "engine-p"
     scheduler.side_channel_host = "10.0.0.10"
     scheduler.side_channel_port = 6000
@@ -589,8 +588,7 @@ def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
     scheduler.pcp_size = 1
     scheduler.dcp_size = 1
     scheduler.num_speculative_tokens = 2
-    scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [[make_full_spec()], [replace(make_mamba_spec(), num_speculative_blocks=2)]]
+    scheduler.kv_cache_groups = [make_full_group(), make_mamba_group(num_speculative_blocks=2)]
 
     result = scheduler._get_transfer_block_ids(
         ([10, 11, 12, 13], [20, 21, 22, 23]),
@@ -613,20 +611,17 @@ def test_base_scheduler_clips_attention_and_keeps_mamba_state_blocks() -> None:
 )
 def test_pull_publishes_swa_tail_after_trimming_speculative_blocks(prompt_len, extra_retained_tokens, expected) -> None:
     scheduler = make_pull_scheduler()
-    scheduler.group_unique_specs = [[replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens)]]
+    scheduler.kv_cache_groups = [make_sliding_group(extra_retained_tokens=extra_retained_tokens)]
     assert scheduler._get_transfer_block_ids((list(range(100, 112)),), prompt_len) == (expected,)
 
 
-@pytest.mark.parametrize("extra_retained_tokens,first_block", [(0, 107), (80, 106)])
-def test_pull_swa_tail_covers_all_windows_in_uniform_group(extra_retained_tokens, first_block) -> None:
+@pytest.mark.parametrize("extra_retained_tokens,first_block", [(0, 107), (16, 106)])
+def test_pull_swa_tail_covers_window_and_extra_retained_tokens(extra_retained_tokens, first_block) -> None:
     scheduler = make_pull_scheduler()
     scheduler.group_block_size = [16, 16]
-    scheduler.group_unique_specs = [
-        [
-            replace(make_sliding_spec(), extra_retained_tokens=extra_retained_tokens),
-            replace(make_sliding_spec(), sliding_window=128),
-        ],
-        [make_full_spec()],
+    scheduler.kv_cache_groups = [
+        make_sliding_group(sliding_window=128, extra_retained_tokens=extra_retained_tokens),
+        make_full_group(),
     ]
     blocks = (list(range(100, 120)), list(range(200, 220)))
     assert scheduler._get_transfer_block_ids(blocks, 256) == (list(range(first_block, 116)), list(range(200, 216)))
@@ -916,21 +911,20 @@ def test_base_scheduler_detects_state_and_compressed_prefill_truncation() -> Non
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace()))
 
-    def set_layouts(*specs):
-        scheduler.kv_cache_groups = [KVCacheGroupSpec([f"layer.{i}"], spec) for i, spec in enumerate(specs)]
-        scheduler.group_unique_specs = [scheduler._get_group_unique_specs(group) for group in scheduler.kv_cache_groups]
+    def set_layouts(*groups):
+        scheduler.kv_cache_groups = list(groups)
 
-    set_layouts(make_full_spec())
+    set_layouts(make_full_group(["layer.0"]))
     assert scheduler._needs_prefill_token_truncation() is False
 
     scheduler.vllm_config.model_config.hf_config.compress_ratios = [2]
     assert scheduler._needs_prefill_token_truncation() is True
 
     scheduler.vllm_config.model_config.hf_config.compress_ratios = None
-    set_layouts(make_full_spec(), make_mamba_spec())
+    set_layouts(make_full_group(["layer.0"]), make_mamba_group(["layer.1"]))
     assert scheduler._needs_prefill_token_truncation() is True
 
-    set_layouts(make_full_spec(), make_circular_spec())
+    set_layouts(make_full_group(["layer.0"]), make_circular_group(["layer.1"]))
     assert scheduler._needs_prefill_token_truncation() is False
 
 

@@ -14,17 +14,12 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
-from vllm.v1.kv_cache_interface import KVCacheConfig
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -131,43 +126,39 @@ class TestMooncakeHybrid(unittest.TestCase):
         pcp_size=1,
         pcp_rank=0,
     ):
+        spec0 = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        spec1 = AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        spec2 = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         groups = [
-            KVCacheGroupSpec(
-                ["model.layers.0.kv", "model.layers.2.kv"],
-                FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+            KVCacheGroup.from_layers(
+                {name: FullAttentionManager.layer_config(spec0) for name in ("model.layers.0.kv", "model.layers.2.kv")}
             ),
-            KVCacheGroupSpec(
-                ["model.layers.1.c4", "model.layers.2.c4", "model.layers.3.c4"],
-                FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+            KVCacheGroup.from_layers(
+                {
+                    name: FullAttentionManager.layer_config(spec1)
+                    for name in ("model.layers.1.c4", "model.layers.2.c4", "model.layers.3.c4")
+                }
             ),
-            KVCacheGroupSpec(
-                ["model.layers.0.state", "model.layers.3.state"],
-                SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+            KVCacheGroup.from_layers(
+                {
+                    name: SlidingWindowManager.layer_config(spec2, sliding_window=16)
+                    for name in ("model.layers.0.state", "model.layers.3.state")
+                }
             ),
         ]
         if extra_entry:
-            groups[1].layer_names.append("model.layers.2.c4_indexer")
+            groups[1].kv_cache_specs["model.layers.2.c4_indexer"] = spec1
         if private_tail:
-            groups[2].kv_cache_spec = LegacyMambaSpec(
-                block_size=16,
-                shapes=((4,), (4,)),
-                dtypes=("uint8", "uint8"),
-                mamba_cache_mode="align",
-                num_speculative_blocks=3,
+            mamba_spec = MambaSpec(block_size=16, shapes=((4,), (4,)), dtypes=(torch.uint8, torch.uint8))
+            groups[2] = KVCacheGroup.from_layers(
+                {
+                    name: MambaManager.layer_config(mamba_spec, enable_prefix_caching=True, num_speculative_blocks=3)
+                    for name in ("model.layers.0.state", "model.layers.3.state")
+                }
             )
-
             # A private ring's capacity is unrelated to token/hash pages.
-            # Wrap it like the per-layer specs supplied to real workers.
-            class PrivateTailSpec(FullAttentionSpec):
-                @property
-                def prefix_cacheable(self):
-                    return False
-
             name = "model.layers.2.indexer.tail_cache"
-            tail = PrivateTailSpec(block_size=7, num_kv_heads=1, head_size=1, dtype="uint8")
-            from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-            from vllm.v1.kv_cache_interface import KVCacheGroup
-
+            tail = AttentionSpec(block_size=7, num_kv_heads=1, head_size=1, dtype=torch.uint8)
             layer = SlidingWindowManager.layer_config(tail, sliding_window=7, bounded_replay=True)
             groups.append(KVCacheGroup.from_layers({name: layer}, enable_kv_transfer=False))
         config = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -405,41 +396,27 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertEqual(set(tracker.release_terminal({"request"})), {"swa", "compressed"})
 
     def test_layout_fingerprint_covers_group_membership_and_page_size(self):
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         config = SimpleNamespace(
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
-                ),
-            ]
+            kv_cache_groups=[KVCacheGroup.from_layers({"model.layers.0.kv": FullAttentionManager.layer_config(spec)})]
         )
         original = hybrid_layout_id(config)
         self.assertEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].layer_names.append("model.layers.1.kv")
+        config.kv_cache_groups[0].kv_cache_specs["model.layers.1.kv"] = spec
         self.assertNotEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].layer_names.pop()
-        config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=1, dtype="float16"
+        del config.kv_cache_groups[0].kv_cache_specs["model.layers.1.kv"]
+        config.kv_cache_groups[0].kv_cache_specs["model.layers.0.kv"] = AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float16
         )
         self.assertEqual(original, hybrid_layout_id(config))
-        config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
-            block_size=32, num_kv_heads=1, head_size=1, dtype="float16"
+        config.kv_cache_groups[0] = KVCacheGroup.from_layers(
+            {
+                "model.layers.0.kv": FullAttentionManager.layer_config(
+                    AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype=torch.float16)
+                )
+            }
         )
         self.assertNotEqual(original, hybrid_layout_id(config))
-
-    def test_layout_fingerprint_normalizes_uniform_wrapper(self):
-        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
-        layer_names = ["model.layers.0.kv", "model.layers.1.kv"]
-        scheduler_config = SimpleNamespace(kv_cache_groups=[KVCacheGroupSpec(layer_names, spec)])
-        worker_config = SimpleNamespace(
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names,
-                    UniformTypeKVCacheSpecs.from_specs({name: spec for name in layer_names}),
-                )
-            ]
-        )
-        self.assertEqual(hybrid_layout_id(scheduler_config), hybrid_layout_id(worker_config))
 
     def test_coordinator_queries_all_heads_using_mooncake_existence(self):
         scheduler = object.__new__(LayerwiseKVPoolScheduler)
@@ -707,19 +684,20 @@ class TestMooncakeHybrid(unittest.TestCase):
     def test_shared_coordinator_requires_reachable_state_in_all_groups(self):
         group_config = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                KVCacheGroup.from_layers(
+                    {
+                        "model.layers.0.kv": scheduler_tests._PrefixHitManager.layer_config(
+                            AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+                        )
+                    }
                 ),
-                KVCacheGroupSpec(
-                    ["model.layers.1.state"],
-                    SlidingWindowSpec(
-                        block_size=16,
-                        sliding_window=16,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype="uint8",
-                    ),
+                KVCacheGroup.from_layers(
+                    {
+                        "model.layers.1.state": scheduler_tests._SparseSWAHitManager.layer_config(
+                            AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8),
+                            sliding_window=16,
+                        )
+                    }
                 ),
             ]
         )
@@ -729,14 +707,6 @@ class TestMooncakeHybrid(unittest.TestCase):
         with (
             patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient"),
             patch.object(mooncake_backend.MooncakeBackend, "create_scheduler_client"),
-            patch(
-                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-                side_effect=lambda spec: (
-                    scheduler_tests._SparseSWAHitManager
-                    if getattr(spec, "sliding_window", None) is not None
-                    else scheduler_tests._PrefixHitManager
-                ),
-            ),
         ):
             scheduler = create_kv_pool_scheduler(
                 config, kv_cache_config=make_resolved_cache_config(config, group_config), use_layerwise=True

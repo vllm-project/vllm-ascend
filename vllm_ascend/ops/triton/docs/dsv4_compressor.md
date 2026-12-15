@@ -54,7 +54,7 @@ cover every completed group and every referenced logical page.
 Query offsets are monotonic and bounded by the projection rows. A zero-length
 query or negative start denotes padding. In production, pooling never reads
 history from page zero (vLLM's null block): `AscendCompressorStateCache`
-registers `AscendSlidingWindowMLASpec` with `sliding_window = coff * compress_ratio`
+registers `AscendMLAAttentionSpec` under `SlidingWindowManager` with `sliding_window = coff * compress_ratio`
 (8 for C4, 128 for C128), and `SlidingWindowManager` only swaps blocks for the
 null block strictly below `processed - sliding_window + 1 - extra_retained_tokens`
 where `processed <= start_pos`. The earliest historical row read by pooling is

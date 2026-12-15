@@ -15,28 +15,25 @@ from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.core.kv_cache_planning import can_share_block_table
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    SingleTypeKVCacheManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layer_layouts,
-)
-from vllm_ascend.core.kv_cache_interface import (
-    get_kv_cache_compression_ratio,
-    may_override_num_blocks,
-)
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     INT8_C8_SCALE_BYTES,
     QSAInt8C8Spec,
@@ -240,7 +237,7 @@ class Qwen4KVCacheLayout:
     ) -> tuple[torch.Tensor, ...]:
         """Bind format-appropriate QSA K/V and scale views for ``owner``."""
         spec = owner.spec
-        assert owner.role == QSA_MAIN and isinstance(spec, FullAttentionSpec)
+        assert owner.role == QSA_MAIN and isinstance(spec, AttentionSpec)
         base, region = self.owner_region(owner)
         storage_offset = 0 if layerwise_reuse else base + region.offset
         if isinstance(spec, QSAInt8C8Spec):
@@ -313,22 +310,31 @@ class Qwen4KVCacheLayout:
         }[self.owner(layer_name).role]
 
 
-def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | None:
+def _classify_layer(
+    layer_name: str,
+    spec: KVCacheSpec,
+    manager_cls: type[SingleTypeKVCacheManager],
+) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
-    if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
+    if layer_name.endswith(".raw_key_cache") and issubclass(manager_cls, CircularBufferManager):
         return QSA_RAW
     if (
         layer_name.endswith(".compressed_key_cache")
         and isinstance(spec, MLAAttentionSpec)
-        and get_kv_cache_compression_ratio(spec) > 1
+        and int(spec.tokens_per_state) > 1
     ):
         return QSA_COMPRESSED
-    # DFlash2 draft sliding-window layers own private KV storage; they are
-    # not QSA main/raw/compressed owners.
-    if is_draft and isinstance(spec, SlidingWindowSpec):
+    # Draft sliding-window layers (e.g. DFlash2) own private KV storage; they
+    # are not QSA main/raw/compressed owners.
+    if issubclass(manager_cls, DFlashSlidingWindowManager) and type(spec) is AttentionSpec:
         return HIDDEN
-    if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
+    if (
+        layer_name.endswith(".attn")
+        and issubclass(manager_cls, FullAttentionManager)
+        and isinstance(spec, AttentionSpec)
+        and not isinstance(spec, MLAAttentionSpec)
+    ):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
         if len(spec.shapes) == 2:
@@ -365,7 +371,7 @@ def _state_bytes(spec: MambaSpec, index: int) -> int:
     return math.prod(spec.shapes[index]) * get_dtype_size(spec.dtypes[index])
 
 
-def _qsa_kv_bytes(spec: FullAttentionSpec, tokens: int | None = None) -> int:
+def _qsa_kv_bytes(spec: AttentionSpec, tokens: int | None = None) -> int:
     """Combined K/V storage, including inline INT8 scales but excluding separate MX scales."""
     tokens_heads = (spec.block_size if tokens is None else tokens) * spec.num_kv_heads
     if isinstance(spec, QSAInt8C8Spec):
@@ -379,7 +385,7 @@ def _real_page_size_bytes(spec: KVCacheSpec) -> int:
 
 
 def build_qwen4_kv_cache_layout(
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
 ) -> Qwen4KVCacheLayout | None:
     """Build shared QSA/GDN slots; PLE and hidden states have private storage."""
@@ -397,21 +403,10 @@ def build_qwen4_kv_cache_layout(
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
     for group_id, group in enumerate(kv_cache_groups):
-        is_draft = getattr(group, "is_eagle_group", False)
-        manager_config = getattr(group, "manager_config", None)
-        is_dflash_window = False
-        if manager_config is not None:
-            # Native groups retain the draft allocation policy, rather than
-            # the legacy group-level EAGLE flag.
-            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
-
-            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
-        for layer_name, spec in get_group_layer_layouts(group).items():
+        manager_cls = group.manager_cls
+        for layer_name, spec in group.kv_cache_specs.items():
             owner_group_ids[layer_name] = group_id
-            if is_dflash_window and type(spec) is AttentionSpec:
-                role: str | None = HIDDEN
-            else:
-                role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
+            role = _classify_layer(layer_name, spec, manager_cls)
             if role is None:
                 unknown.append((layer_name, spec))
             else:
@@ -458,7 +453,7 @@ def build_qwen4_kv_cache_layout(
     max_ssm_bytes = max(_state_bytes(spec, 1) for spec in gdn_specs)
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
-        assert isinstance(spec, FullAttentionSpec)
+        assert isinstance(spec, AttentionSpec)
         if isinstance(spec, (QSAMXFP4Spec, QSAInt8C8Spec)):
             # C4 and INT8 C8 views explicitly honor the shared pool stride; they need not
             # grow their logical block to fit a GDN state in their useful bytes.
@@ -475,10 +470,10 @@ def build_qwen4_kv_cache_layout(
         main_name, main_spec = qsa_by_role[QSA_MAIN][source]
         compressed_name, compressed_spec = qsa_by_role[QSA_COMPRESSED][source]
         raw_name, raw_spec = qsa_by_role[QSA_RAW][source]
-        assert isinstance(main_spec, FullAttentionSpec)
+        assert isinstance(main_spec, AttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
-        assert isinstance(raw_spec, CircularBufferSpec)
-        compress_ratio = get_kv_cache_compression_ratio(compressed_spec)
+        assert isinstance(raw_spec, AttentionSpec)
+        compress_ratio = int(compressed_spec.tokens_per_state)
         same_block_table = owner_group_ids[main_name] == owner_group_ids[compressed_name]
         if same_block_table and compressed_spec.block_size != main_spec.block_size:
             raise ValueError(
@@ -495,12 +490,12 @@ def build_qwen4_kv_cache_layout(
                 f"{raw_name} circular capacity={raw_spec.block_size} is not aligned to ratio={compress_ratio}"
             )
 
-    main_specs = {name: spec for name, spec in role_members[QSA_MAIN] if isinstance(spec, FullAttentionSpec)}
+    main_specs = {name: spec for name, spec in role_members[QSA_MAIN] if isinstance(spec, AttentionSpec)}
     mx_specs = [spec for spec in main_specs.values() if isinstance(spec, QSAMXSpec)]
     int8_specs = [spec for spec in main_specs.values() if isinstance(spec, QSAInt8C8Spec)]
     if mx_specs and int8_specs:
         raise ValueError("Qwen4 QSA cache layout cannot mix MX and INT8 formats in the same pool")
-    quantized_specs: list[FullAttentionSpec] = [*mx_specs, *int8_specs]
+    quantized_specs: list[AttentionSpec] = [*mx_specs, *int8_specs]
     # A skipped layer has wider K/V pages. Give it its own bank so a BF16
     # draft does not increase the shared page stride of every target layer.
     shared_specs = quantized_specs or list(main_specs.values())
@@ -647,7 +642,7 @@ def build_qwen4_kv_cache_layout(
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
         assert all(region.offset % get_dtype_size(dtype) == 0 for dtype in dtypes)
         if owner.role == QSA_MAIN:
-            assert isinstance(owner.spec, FullAttentionSpec)
+            assert isinstance(owner.spec, AttentionSpec)
             assert _qsa_kv_bytes(owner.spec) <= region.page_size_bytes
     return layout
 
@@ -794,7 +789,7 @@ def make_qsa_int8_c8_kernel_page_cache(
 
 def make_qsa_mxfp_scale_views(
     raw_slab: torch.Tensor,
-    kv_cache_spec: FullAttentionSpec,
+    kv_cache_spec: AttentionSpec,
     qwen4_cache_layout: Qwen4KVCacheLayout,
     slot_offset: int,
     num_blocks: int,
@@ -869,7 +864,7 @@ def make_qsa_indexer_views(
 
 
 def _prepare_qsa_composite_groups(
-    kv_cache_spec: dict[str, KVCacheSpec],
+    layer_configs: dict[str, KVCacheLayerConfig],
 ) -> tuple[set[str], set[str], set[str]] | None:
     """Identify the three cache owners of every QSA source layer.
 
@@ -880,23 +875,26 @@ def _prepare_qsa_composite_groups(
     """
 
     raw = {
-        name[: -len(".indexer.raw_key_cache")]: (name, spec)
-        for name, spec in kv_cache_spec.items()
-        if name.endswith(".indexer.raw_key_cache") and isinstance(spec, CircularBufferSpec)
+        name[: -len(".indexer.raw_key_cache")]: (name, lc.spec)
+        for name, lc in layer_configs.items()
+        if name.endswith(".indexer.raw_key_cache") and issubclass(lc.manager_cls, CircularBufferManager)
     }
     if not raw:
         return None
     all_main = {
-        name[: -len(".attn")]: (name, spec)
-        for name, spec in kv_cache_spec.items()
-        if name.endswith(".attn") and isinstance(spec, FullAttentionSpec) and not isinstance(spec, MLAAttentionSpec)
+        name[: -len(".attn")]: (name, lc.spec)
+        for name, lc in layer_configs.items()
+        if name.endswith(".attn")
+        and issubclass(lc.manager_cls, FullAttentionManager)
+        and isinstance(lc.spec, AttentionSpec)
+        and not isinstance(lc.spec, MLAAttentionSpec)
     }
     all_compressed = {
-        name[: -len(".indexer.compressed_key_cache")]: (name, spec)
-        for name, spec in kv_cache_spec.items()
+        name[: -len(".indexer.compressed_key_cache")]: (name, lc.spec)
+        for name, lc in layer_configs.items()
         if name.endswith(".indexer.compressed_key_cache")
-        and isinstance(spec, MLAAttentionSpec)
-        and get_kv_cache_compression_ratio(spec) > 1
+        and isinstance(lc.spec, MLAAttentionSpec)
+        and int(lc.spec.tokens_per_state) > 1
     }
     missing_main = set(raw) - set(all_main)
     missing_compressed = set(raw) - set(all_compressed)
@@ -908,7 +906,7 @@ def _prepare_qsa_composite_groups(
         )
     main = {source: all_main[source] for source in raw}
     compressed = {source: all_compressed[source] for source in raw}
-    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in kv_cache_spec.values()):
+    if not any(isinstance(lc.spec, MambaSpec) and len(lc.spec.shapes) == 2 for lc in layer_configs.values()):
         raise ValueError("Qwen4 QSA cache layout requires GDN state specs")
 
     main_names: set[str] = set()
@@ -918,10 +916,10 @@ def _prepare_qsa_composite_groups(
         main_name, main_spec = main[source]
         compressed_name, compressed_spec = compressed[source]
         raw_name, raw_spec = raw[source]
-        assert isinstance(main_spec, FullAttentionSpec)
+        assert isinstance(main_spec, AttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
-        assert isinstance(raw_spec, CircularBufferSpec)
-        ratio = get_kv_cache_compression_ratio(compressed_spec)
+        assert isinstance(raw_spec, AttentionSpec)
+        ratio = int(compressed_spec.tokens_per_state)
         if main_spec.block_size != compressed_spec.block_size:
             raise ValueError(
                 f"{main_name} block_size={main_spec.block_size} does not match "
@@ -942,22 +940,21 @@ def _prepare_qsa_composite_groups(
 
 
 def _merge_qsa_composite_groups(
-    groups: list[KVCacheGroupSpec],
-    kv_cache_spec: dict[str, KVCacheSpec],
+    groups: list[KVCacheGroup],
+    layer_configs: dict[str, KVCacheLayerConfig],
     main_names: set[str],
     compressed_names: set[str],
     raw_names: set[str],
-) -> list[KVCacheGroupSpec]:
+) -> list[KVCacheGroup]:
     """Give QSA aliases the block-table lifetimes their backing requires."""
 
     def merge_owners(
-        current: list[KVCacheGroupSpec],
+        current: list[KVCacheGroup],
         owner_names: set[str],
         description: str,
         ordered_names: list[str] | None = None,
-    ) -> list[KVCacheGroupSpec]:
+    ) -> list[KVCacheGroup]:
         consumed: list[int] = []
-        eagle = False
         for index, group in enumerate(current):
             members = set(group.layer_names)
             if not members & owner_names:
@@ -965,23 +962,18 @@ def _merge_qsa_composite_groups(
             if not members <= owner_names:
                 raise ValueError(f"QSA {description} owners were mixed with another cache role")
             consumed.append(index)
-            eagle = eagle or group.is_eagle_group
         if not consumed:
             raise ValueError(f"QSA {description} owners were not grouped")
         covered = set().union(*(set(current[index].layer_names) for index in consumed))
         if covered != owner_names:
             raise ValueError(f"QSA {description} grouping lost cache owners")
-        ordered = ordered_names or [name for name in kv_cache_spec if name in owner_names]
+        ordered = ordered_names or [name for name in layer_configs if name in owner_names]
         if set(ordered) != owner_names or len(ordered) != len(owner_names):
             raise ValueError(f"QSA {description} owner order does not match its cache owners")
-        uniform = UniformTypeKVCacheSpecs.from_specs({name: kv_cache_spec[name] for name in ordered})
-        if uniform is None:
+        member_configs = {name: layer_configs[name] for name in ordered}
+        if not can_share_block_table(member_configs):
             raise ValueError(f"QSA {description} owners do not have one lifetime")
-        merged = KVCacheGroupSpec(
-            ordered,
-            uniform,
-            is_eagle_group=eagle,
-        )
+        merged = KVCacheGroup.from_layers(member_configs)
         first = min(consumed)
         return [
             merged if index == first else group
@@ -993,35 +985,31 @@ def _merge_qsa_composite_groups(
         groups,
         main_names | compressed_names,
         "main/compressed",
-        [name for name in kv_cache_spec if name in main_names]
-        + [name for name in kv_cache_spec if name in compressed_names],
+        [name for name in layer_configs if name in main_names]
+        + [name for name in layer_configs if name in compressed_names],
     )
     return merge_owners(result, raw_names, "raw circular")
 
 
 def _merge_mamba_state_groups(
-    groups: list[KVCacheGroupSpec],
+    groups: list[KVCacheGroup],
+    layer_configs: dict[str, KVCacheLayerConfig],
     slot_count: int,
-) -> list[KVCacheGroupSpec]:
+) -> list[KVCacheGroup]:
     """Pack compatible state layers into groups bounded by the QSA slot count.
 
     Each group gets a separate scheduler block table and reuses slot ordinals.
     Geometry and draft/target boundaries remain separate allocation domains.
     """
-    buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
+    buckets: dict[tuple, list[tuple[int, str, KVCacheLayerConfig]]] = {}
     for index, group in enumerate(groups):
-        spec = group.kv_cache_spec
-        layer_specs = (
-            spec.kv_cache_specs
-            if isinstance(spec, UniformTypeKVCacheSpecs)
-            else {name: spec for name in group.layer_names}
-        )
-        if not all(isinstance(member, MambaSpec) for member in layer_specs.values()):
+        if not all(isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values()):
             continue
-        for name, member in layer_specs.items():
-            key = (member, group.is_eagle_group)
-            buckets.setdefault(key, []).append((index, name, member))
-    replacements: dict[int, list[KVCacheGroupSpec]] = {}
+        for name, spec in group.kv_cache_specs.items():
+            lc = replace(layer_configs[name], manager_config=group.manager_config, spec=spec)
+            key = (lc.manager_config, lc.spec, lc.is_draft)
+            buckets.setdefault(key, []).append((index, name, lc))
+    replacements: dict[int, list[KVCacheGroup]] = {}
     drop: set[int] = set()
     for members in buckets.values():
         first = members[0][0]
@@ -1031,17 +1019,8 @@ def _merge_mamba_state_groups(
         num_groups = cdiv(len(members), slot_count)
         for i in range(num_groups):
             chunk = members[i::num_groups]
-            specs = {name: spec for _, name, spec in chunk}
-            uniform = UniformTypeKVCacheSpecs.from_specs(specs)
-            assert uniform is not None
-            replacements.setdefault(first, []).append(
-                KVCacheGroupSpec(
-                    list(specs),
-                    chunk[0][2] if len(chunk) == 1 else uniform,
-                    is_eagle_group=groups[first].is_eagle_group,
-                )
-            )
-    result: list[KVCacheGroupSpec] = []
+            replacements.setdefault(first, []).append(KVCacheGroup.from_layers({name: lc for _, name, lc in chunk}))
+    result: list[KVCacheGroup] = []
     for index, group in enumerate(groups):
         result.extend(replacements.get(index, []))
         if index not in drop:
@@ -1063,7 +1042,7 @@ def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
 
 
 def get_qwen4_exp_pool_bytes_per_block(
-    kv_cache_groups: list[KVCacheGroupSpec],
+    kv_cache_groups: list[KVCacheGroup],
 ) -> int | None:
     """Charge shared slots once, plus one private bank per PLE/hidden owner."""
     layout = build_qwen4_kv_cache_layout(kv_cache_groups, num_blocks=1)
@@ -1075,35 +1054,35 @@ def get_qwen4_exp_pool_bytes_per_block(
 
 def get_qwen4_exp_kv_cache_groups(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-    get_default_groups: Callable[[VllmConfig, dict[str, KVCacheSpec]], list[KVCacheGroupSpec]],
-) -> list[KVCacheGroupSpec] | None:
+    layer_configs: dict[str, KVCacheLayerConfig],
+    default_groups: Callable[[VllmConfig, dict[str, KVCacheLayerConfig]], list[KVCacheGroup]],
+) -> list[KVCacheGroup] | None:
     """Build model-specific alias lifetimes on top of upstream grouping."""
-    owners = _prepare_qsa_composite_groups(kv_cache_spec)
+    owners = _prepare_qsa_composite_groups(layer_configs)
     if owners is None:
         return None
-    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
-    # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
+    # Platform._align_hybrid_block_size only aligns the main AttentionSpec
+    # with MambaSpec. Upstream QSA side caches (CircularBufferManager and
     # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
-    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # mamba_page_size; pad them here before upstream default_groups runs
     # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
     # with NotImplementedError and would scale a circular buffer's block_size).
     # No-op when specs are already padded.
     mamba_page_size = max(
-        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
+        (lc.spec.page_size_bytes for lc in layer_configs.values() if isinstance(lc.spec, MambaSpec)),
         default=0,
     )
-    aligned_specs = {
+    aligned_configs = {
         name: (
-            replace(spec, page_size_padded=mamba_page_size)
-            if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
-            else spec
+            replace(lc, spec=replace(lc.spec, page_size_padded=mamba_page_size))
+            if isinstance(lc.spec, AttentionSpec) and lc.spec.page_size_bytes < mamba_page_size
+            else lc
         )
-        for name, spec in kv_cache_spec.items()
+        for name, lc in layer_configs.items()
     }
-    groups = get_default_groups(vllm_config, aligned_specs)
-    groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
-    groups = _merge_mamba_state_groups(groups, len(owners[0]))
+    groups = default_groups(vllm_config, aligned_configs)
+    groups = _merge_qsa_composite_groups(groups, aligned_configs, *owners)
+    groups = _merge_mamba_state_groups(groups, aligned_configs, len(owners[0]))
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
         len(owners[0]) + len(owners[1]),
@@ -1115,10 +1094,8 @@ def get_qwen4_exp_kv_cache_groups(
 
 def get_qwen4_exp_kv_cache_config(
     vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroupSpec],
-    available_memory: int,
-    *,
-    num_blocks: int | None = None,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
 ) -> KVCacheConfig | None:
     """Plan state slabs and block-packed K/V-or-SSM pages per ordinal slot.
 
@@ -1129,41 +1106,22 @@ def get_qwen4_exp_kv_cache_config(
     deliberately alias the same allocation because a physical block ID is
     owned by only one group at a time.
     """
-    probe = build_qwen4_kv_cache_layout(
-        kv_cache_groups,
-        num_blocks=1,
-    )
-    if probe is None:
-        return None
-
-    private_owners = [owner for owner in probe.owners if owner.role in (HIDDEN, PLE)]
-    private_bytes_per_block = sum(_private_page_bytes(owner) for owner in private_owners)
-    slab_bytes_per_block = probe.slot_backing_size
-    bytes_per_block = probe.backing_size + private_bytes_per_block
-    candidate = available_memory // bytes_per_block if num_blocks is None else 0
-    while candidate > 0:
-        candidate_layout = build_qwen4_kv_cache_layout(
-            kv_cache_groups,
-            num_blocks=candidate,
-        )
-        assert candidate_layout is not None
-        required = candidate_layout.backing_size + private_bytes_per_block * candidate
-        if required <= available_memory:
-            break
-        candidate -= 1
-    if num_blocks is None:
-        num_blocks = may_override_num_blocks(vllm_config, candidate)
     layout = build_qwen4_kv_cache_layout(
         kv_cache_groups,
         num_blocks=num_blocks,
     )
-    assert layout is not None
+    if layout is None:
+        return None
+
+    private_owners = [owner for owner in layout.owners if owner.role in (HIDDEN, PLE)]
+    private_bytes_per_block = sum(_private_page_bytes(owner) for owner in private_owners)
+    slab_bytes_per_block = layout.slot_backing_size // num_blocks
+    bytes_per_block = layout.backing_size // num_blocks + private_bytes_per_block
     logger.info_once(
-        "Qwen4 cache pool: %d blocks, slot bytes per block %d, pool block %d bytes, available %d bytes",
+        "Qwen4 cache pool: %d blocks, slot bytes per block %d, pool block %d bytes",
         num_blocks,
         slab_bytes_per_block,
         bytes_per_block,
-        available_memory,
     )
 
     tensors: list[KVCacheTensor] = []

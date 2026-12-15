@@ -10,9 +10,16 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayerConfig,
+    KVCacheSpec,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
@@ -60,7 +67,9 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
     reserved = [t for t in device_tensors if isinstance(t, AlignedKVCacheTensor)]
     if not reserved:
         if any(
-            getattr(get_group_layout(g), "requires_aligned_device_slab", False) for g in kv_cache_config.kv_cache_groups
+            getattr(spec, "requires_aligned_device_slab", False)
+            for g in kv_cache_config.kv_cache_groups
+            for spec in g.kv_cache_specs.values()
         ):
             raise RuntimeError("HiSparse AscendStore device views require a slab alignment reservation.")
         return []
@@ -158,22 +167,19 @@ def align_hisparse_indexer_specs(
 
 def resolve_ascend_hisparse_specs(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
+    configs: dict[str, KVCacheLayerConfig],
     attn_layers: Mapping[str, Any],
-    configs: dict[str, Any],
-) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
+) -> dict[str, KVCacheLayerConfig]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
-    layout = get_hisparse_layout(kv_cache_spec.values())
-    c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
-    resolved_specs, resolved_configs = layout.resolve_specs(
-        vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
-    )
+    layout = get_hisparse_layout([config.spec for config in configs.values()])
+    c8_sources = {name: config.spec for name, config in configs.items() if is_hisparse_c8_source_spec(config.spec)}
+    resolved_configs = layout.resolve_specs(vllm_config, configs, attn_layers, c8_sources)
+    resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
     aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
-    resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
-    return final_specs, resolved_configs
+    return {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
 
 
 def get_hisparse_indexer_specs(
@@ -182,7 +188,7 @@ def get_hisparse_indexer_specs(
     """Collect the Ascend indexer specs keyed by layer."""
     indexer_specs = {}
     for group in kv_cache_config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
+        for name, spec in group.kv_cache_specs.items():
             if isinstance(spec, AscendSFAIndexerCacheSpec):
                 indexer_specs[name] = spec
 
@@ -325,10 +331,14 @@ def _bind_dspark_views(
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     for group in kv_cache_config.kv_cache_groups:
-        if not getattr(group, "draft_prefix_only", False) or group.host_resident:
+        if (
+            not getattr(group, "draft_prefix_only", False)
+            or group.host_resident
+            or not issubclass(group.manager_cls, SlidingWindowManager)
+        ):
             continue
-        for name, spec in get_group_layer_layouts(group).items():
-            if not isinstance(spec, SlidingWindowSpec) or spec.dtype != torch.bfloat16:
+        for name, spec in group.kv_cache_specs.items():
+            if not isinstance(spec, AttentionSpec) or spec.dtype != torch.bfloat16:
                 continue
             layer = forward_context.get(name)
             backend = layer.get_attn_backend() if layer is not None else None

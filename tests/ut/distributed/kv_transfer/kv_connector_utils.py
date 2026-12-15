@@ -24,12 +24,11 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
-
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 
 EOS_TOKEN_ID = 50256
 
@@ -154,12 +153,16 @@ def create_scheduler(
 ) -> Scheduler:
     """Initialize Scheduler For Testing."""
     block_size = vllm_config.cache_config.block_size
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float16)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"], FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float16)
+            KVCacheGroup(
+                kv_cache_specs={"layer": spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=block_size,
+                dcp_sharded=spec.dcp_sharded,
             )
         ],
     )

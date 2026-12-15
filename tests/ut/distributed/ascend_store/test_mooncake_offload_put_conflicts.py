@@ -8,6 +8,10 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import block_key_offload
 
 
@@ -79,7 +83,18 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         group_uses_align_state=[False],
         group_block_len=[[128]],
         group_num_layers={0: 1},
-        kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=127))]),
+        kv_cache_config=NS(
+            kv_cache_groups=[
+                KVCacheGroup.from_layers(
+                    {
+                        "layer.0": SlidingWindowManager.layer_config(
+                            AttentionSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.uint8),
+                            sliding_window=128,
+                        )
+                    }
+                )
+            ]
+        ),
     )
     request = NS(
         req_id="r",

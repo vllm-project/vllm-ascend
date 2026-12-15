@@ -6,13 +6,19 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheTensor, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -39,8 +45,8 @@ def make_kv_cache_tensor(
     return KVCacheTensor(size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride, offset=offset)
 
 
-def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttentionSpec:
-    return FullAttentionSpec(
+def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=8,
@@ -49,32 +55,32 @@ def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttention
     )
 
 
-def make_sliding_spec(block_size: int = 16) -> SlidingWindowSpec:
-    return SlidingWindowSpec(
+def make_sliding_spec(block_size: int = 16) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float16,
-        sliding_window=64,
         dcp_sharded=False,
     )
 
 
 def make_mamba_spec(block_size: int = 16) -> MambaSpec:
-    return LegacyMambaSpec(
+    return MambaSpec(
         block_size=block_size,
         shapes=((3, 16), (2, 4, 4)),
         dtypes=(torch.float16, torch.float16),
     )
 
 
-def make_circular_spec(block_size: int = 16) -> CircularBufferSpec:
-    return CircularBufferSpec(
+def make_circular_spec(block_size: int = 16) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=8,
         head_size_v=0,
         dtype=torch.float32,
+        dcp_sharded=False,
     )
 
 
@@ -85,8 +91,84 @@ def make_kpool_tail_spec(block_size: int = 16) -> AscendIndexerKPoolTailSpec:
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float32,
-        sliding_window=8,
         compress_ratio=8,
+    )
+
+
+def make_full_group(
+    layer_names: list[str] | None = None,
+    *,
+    block_size: int = 16,
+    num_kv_heads: int = 1,
+    spec: AttentionSpec | None = None,
+) -> KVCacheGroup:
+    names = layer_names or ["model.layers.0.self_attn"]
+    spec = spec or make_full_spec(block_size=block_size, num_kv_heads=num_kv_heads)
+    return KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(names, spec),
+        manager_config=FullAttentionManager.config(),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
+
+
+def make_sliding_group(
+    layer_names: list[str] | None = None,
+    *,
+    block_size: int = 16,
+    sliding_window: int = 64,
+    extra_retained_tokens: int = 0,
+    spec: AttentionSpec | None = None,
+) -> KVCacheGroup:
+    names = layer_names or ["model.layers.0.swa_attn"]
+    spec = spec or make_sliding_spec(block_size=block_size)
+    return KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(names, spec),
+        manager_config=SlidingWindowManager.config(
+            sliding_window=sliding_window,
+            extra_retained_tokens=extra_retained_tokens,
+        ),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
+
+
+def make_mamba_group(
+    layer_names: list[str] | None = None,
+    *,
+    block_size: int = 16,
+    enable_prefix_caching: bool = False,
+    num_speculative_blocks: int = 0,
+    spec: MambaSpec | None = None,
+) -> KVCacheGroup:
+    names = layer_names or ["model.layers.0.mamba"]
+    spec = spec or make_mamba_spec(block_size=block_size)
+    return KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(names, spec),
+        manager_config=MambaManager.config(
+            enable_prefix_caching=enable_prefix_caching,
+            num_speculative_blocks=num_speculative_blocks,
+        ),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
+    )
+
+
+def make_circular_group(
+    layer_names: list[str] | None = None,
+    *,
+    block_size: int = 16,
+    spec: AttentionSpec | None = None,
+    zeroes_new_blocks: bool = False,
+) -> KVCacheGroup:
+    names = layer_names or ["model.layers.0.circular"]
+    spec = spec or make_circular_spec(block_size=block_size)
+    manager_cls = AscendCircularBufferManager if zeroes_new_blocks else CircularBufferManager
+    return KVCacheGroup(
+        kv_cache_specs=dict.fromkeys(names, spec),
+        manager_config=manager_cls.config(),
+        block_size=spec.block_size,
+        dcp_sharded=spec.dcp_sharded,
     )
 
 

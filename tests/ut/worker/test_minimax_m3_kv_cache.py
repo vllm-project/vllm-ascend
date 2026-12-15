@@ -7,14 +7,9 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    get_group_layer_layouts,
-)
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
@@ -44,7 +39,7 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup({name: spec}, FullAttentionManager.config(), spec.block_size)],
     )
     group = SimpleNamespace(
         kernel_block_size=None,
@@ -84,20 +79,17 @@ def _minimax_groups(config, tp):
         num_kv_heads=1, head_dim=128, kv_cache_torch_dtype=torch.bfloat16, kv_cache_dtype="auto"
     )
     shards = tp if config.attention_config.indexer_decode_cp else 1
-    specs = {
-        "main": MiniMaxM3SparseAttention.get_kv_cache_spec(attention, config),
-        "draft": SlidingWindowSpec(block_size=128, sliding_window=128, **args),
-        "main.index_cache": AscendSFAIndexerCacheSpec(
-            block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args
+    layer_configs = {
+        "main": MiniMaxM3SparseAttention.get_kv_cache_config(attention, config),
+        "draft": SlidingWindowManager.layer_config(AttentionSpec(block_size=128, **args), sliding_window=128),
+        "main.index_cache": FullAttentionManager.layer_config(
+            AscendSFAIndexerCacheSpec(block_size=128 * shards, indexer_cp_size=shards, max_tp_shards=shards, **args)
         ),
     }
-    assert specs["main"].block_size == (
+    assert layer_configs["main"].spec.block_size == (
         128 * shards if config.scheduler_config.disable_hybrid_kv_cache_manager else 128
     )
-    draft = specs["draft"]
-    specs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
-    specs["draft"] = SlidingWindowManager.layer_config(draft, sliding_window=128)
-    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs, resolve_dcp_interleave=False)
+    return AscendKVCacheConfigBuilder().get_kv_cache_groups(config, layer_configs, resolve_dcp_interleave=False)
 
 
 def _config(tp, max_len):
@@ -144,7 +136,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
     config.cache_config.get_resolved_kv_cache_layout = lambda: layout
     shards = tp if enabled else 1
     groups = _minimax_groups(config, tp)
-    layouts = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    layouts = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     by_name = {name: group for group in groups for name in group.layer_names}
     page_bytes = 128 * 128 * torch.bfloat16.itemsize
     if not hybrid:
@@ -156,7 +148,12 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         }
     else:
         assert by_name["draft"] is not by_name["main"]
-        assert layouts["main"].block_size == layouts["draft"].block_size == layouts["draft"].sliding_window == 128
+        assert (
+            layouts["main"].block_size
+            == layouts["draft"].block_size
+            == by_name["draft"].manager_config.params.sliding_window
+            == 128
+        )
         assert issubclass(by_name["main"].manager_cls, FullAttentionManager)
         assert issubclass(by_name["draft"].manager_cls, SlidingWindowManager)
         if layout == KVCacheLayout.LBNHC:

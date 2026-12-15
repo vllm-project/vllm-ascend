@@ -15,9 +15,12 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
@@ -41,19 +44,24 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 class TestMooncakeOffload(unittest.TestCase):
     def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, *, store=None, **ranks):
         names = [f"model.layers.{layer}.kv" for layer in range(4)]
-        spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
+        spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         if native_mtp:
             names.append("model.layers.4.kv")
         config = SimpleNamespace(
             num_blocks=num_blocks,
-            kv_cache_groups=[KVCacheGroupSpec(names, spec)],
+            kv_cache_groups=[
+                KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names})
+            ],
             prefix_cache_retention_interval=None,
         )
         if hybrid:
-            recurrent = LegacyMambaSpec(
-                block_size=block_size, shapes=((block_size * 2,),), dtypes=("uint8",), mamba_cache_mode="align"
-            )
-            config.kv_cache_groups = [KVCacheGroupSpec(names[::2], spec), KVCacheGroupSpec(names[1::2], recurrent)]
+            recurrent = MambaSpec(block_size=block_size, shapes=((block_size * 2,),), dtypes=(torch.uint8,))
+            config.kv_cache_groups = [
+                KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names[::2]}),
+                KVCacheGroup.from_layers(
+                    {name: MambaManager.layer_config(recurrent, enable_prefix_caching=True) for name in names[1::2]}
+                ),
+            ]
         step = 2 if hybrid else buffers
         layout = LayerwiseReuseLayout(
             layers=(0, 1, 2, 3),

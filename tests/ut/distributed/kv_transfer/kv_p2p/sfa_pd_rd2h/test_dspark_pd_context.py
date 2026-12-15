@@ -9,9 +9,9 @@ from unittest.mock import Mock, patch
 import msgspec
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
@@ -36,7 +36,7 @@ def _descriptor(request_id="request", generation="allocation-1", prompt_tokens=6
     return DSparkContextDescriptor(request_id, generation, prompt_tokens, (2, 22, 38, 58, 74), 4)
 
 
-def _context_scheduler(draft_spec, *, method="dspark", wrapped=False):
+def _context_scheduler(draft_spec, *, method="dspark"):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler import SFAPDRD2HScheduler
 
     scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
@@ -49,29 +49,35 @@ def _context_scheduler(draft_spec, *, method="dspark", wrapped=False):
     )
     scheduler.kv_cache_config = SimpleNamespace(
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=host_spec),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace()),
-            SimpleNamespace(
-                kv_cache_spec=SimpleNamespace(kv_cache_specs={"draft": draft_spec}) if wrapped else draft_spec
+            KVCacheGroup(
+                kv_cache_specs={"target": host_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=128,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"indexer": SimpleNamespace()},
+                manager_config=FullAttentionManager.config(),
+                block_size=128,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"draft": draft_spec},
+                manager_config=FullAttentionManager.config(),
+                block_size=128,
             ),
         ]
     )
     return scheduler
 
 
-@pytest.mark.parametrize("non_causal", [False, True])
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_scheduler_discovers_resident_mla_independent_of_attention_causality(non_causal, wrapped):
+def test_scheduler_discovers_resident_mla_group():
     spec = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=576,
         dtype=torch.bfloat16,
         store_on_host=False,
-        non_causal_multi_token_decode=non_causal,
     )
-    assert _context_scheduler(spec, wrapped=wrapped)._find_dspark_context_groups() == (2,)
-    assert spec.non_causal_multi_token_decode is non_causal
+    assert _context_scheduler(spec)._find_dspark_context_groups() == (2,)
 
 
 @pytest.mark.parametrize("method", [None, "mtp"])
@@ -80,38 +86,36 @@ def test_scheduler_does_not_require_dspark_groups_on_legacy_paths(method):
 
 
 def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     host_spec = AscendMLAAttentionSpec(
         block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, store_on_host=True
     )
-    draft_spec = replace(host_spec, store_on_host=False, is_draft=True)
-    uniform = UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs={"target": host_spec, "draft": draft_spec})
-    config = KVCacheConfig(
-        num_blocks=8,
-        kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["target", "draft"], kv_cache_spec=uniform)],
-    )
+    draft_spec = replace(host_spec, store_on_host=False)
+    specs = {"target": host_spec, "draft": draft_spec}
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    layers = make_layer_cache_configs(uniform.kv_cache_specs)
+    layers = make_layer_cache_configs(specs, draft_names={"draft"})
     group = KVCacheGroup.from_layers(layers)
     builder = AscendKVCacheConfigBuilder()
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=[group]):
         groups = builder.get_kv_cache_groups(vllm_config, layers)
+    config = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+    )
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=config):
         physical = builder.get_kv_cache_config_from_groups(vllm_config, groups, 8)
-    assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
+    assert physical.kv_cache_groups[0].kv_cache_specs == specs
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
     scheduler_config = generate_scheduler_kv_cache_config([physical])
@@ -335,7 +339,7 @@ def test_cache_metadata_uses_registered_draft_layer_names():
     config = SimpleNamespace(
         num_blocks=3,
         dspark_draft_layer_names=("draft.self_attn",),
-        kv_cache_groups=[SimpleNamespace(layer_names=["draft.self_attn"], kv_cache_spec=SimpleNamespace(block_size=4))],
+        kv_cache_groups=[SimpleNamespace(layer_names=["draft.self_attn"], block_size=4)],
     )
     metadata = build_draft_kv_metadata(config, {"draft.self_attn": torch.empty((3, 4, 2), dtype=torch.bfloat16)})
     item = metadata["draft.self_attn"]

@@ -43,6 +43,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -50,7 +51,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -1442,6 +1442,9 @@ class MooncakeConnectorScheduler:
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
 
         self.kv_cache_specs = []
+        self.is_circular_group = [
+            issubclass(group.manager_cls, CircularBufferManager) for group in kv_cache_config.kv_cache_groups
+        ]
         self.need_truncate = self.use_compress
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
@@ -1521,9 +1524,9 @@ class MooncakeConnectorScheduler:
 
     def _compute_transfer_block_ids(self, block_ids: BlockIds, prompt_len: int) -> BlockIds:
         transfer_block_ids = []
-        kv_cache_specs = getattr(self, "kv_cache_specs", ())
+        is_circular_group = getattr(self, "is_circular_group", ())
         for i, blocks in enumerate(block_ids):
-            if i < len(kv_cache_specs) and all(is_circular_kv_cache_spec(spec) for spec in kv_cache_specs[i]):
+            if i < len(is_circular_group) and is_circular_group[i]:
                 transfer_block_ids.append(blocks)
                 continue
             group_token_len = prompt_len

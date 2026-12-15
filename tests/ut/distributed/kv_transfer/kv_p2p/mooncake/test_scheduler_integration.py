@@ -23,7 +23,12 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -33,13 +38,7 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_vllm_config,
 )
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    KVCacheSpecRegistry,
-    register_all_kvcache_specs,
-)
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
 # Factory registration names -> registered class, mirroring
 # vllm_ascend/distributed/kv_transfer/__init__.py: both load the same V2
@@ -56,15 +55,10 @@ HIT_BOUNDARY_BLOCKS = 4
 
 @pytest.fixture(autouse=True)
 def _preserve_global_kv_state():
-    """Restore the KVCacheSpec registry and prefix-cache hash state on exit."""
-    registries = (KVCacheSpecRegistry._managers, KVCacheSpecRegistry._uniform_types)
-    saved_registries = [registry.copy() for registry in registries]
+    """Restore prefix-cache hash state on exit."""
     none_hash_seed = kv_cache_utils._NONE_HASH_SEED
     none_hash = getattr(kv_cache_utils, "NONE_HASH", None)
     yield
-    for registry, saved in zip(registries, saved_registries, strict=True):
-        registry.clear()
-        registry.update(saved)
     kv_cache_utils._NONE_HASH_SEED = none_hash_seed
     if none_hash is not None:
         kv_cache_utils.NONE_HASH = none_hash
@@ -93,24 +87,43 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
     config.model_config.hf_config.compress_ratios = [1, 2]
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     full = AscendMLAAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
-    swa = AscendSlidingWindowMLASpec(
-        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, sliding_window=block_size
+    swa = AscendMLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, dcp_sharded=False
     )
-    ring = CircularBufferSpec(
-        block_size=RING_BLOCK_SIZE, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32
+    ring = AttentionSpec(
+        block_size=RING_BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=16,
+        head_size_v=0,
+        dtype=torch.float32,
+        dcp_sharded=False,
     )
     plan = KVCacheConfig(
         num_blocks=128,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["full"], full),
-            KVCacheGroupSpec(["state"], ring),
-            KVCacheGroupSpec(["swa"], swa, is_eagle_group=speculative_method is not None),
+            KVCacheGroup(
+                kv_cache_specs={"full": full},
+                manager_config=FullAttentionManager.config(),
+                block_size=block_size,
+                dcp_sharded=full.dcp_sharded,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"state": ring},
+                manager_config=CircularBufferManager.config(),
+                block_size=RING_BLOCK_SIZE,
+                dcp_sharded=ring.dcp_sharded,
+            ),
+            KVCacheGroup(
+                kv_cache_specs={"swa": swa},
+                manager_config=SlidingWindowManager.config(sliding_window=block_size),
+                block_size=block_size,
+                dcp_sharded=swa.dcp_sharded,
+            ),
         ],
     )
     plan.kv_transfer_config = config.kv_transfer_config
     config.cache_config.num_gpu_blocks = plan.num_blocks
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
     resolved_block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     # Match EngineCore initialization because the connector reads the cache config.

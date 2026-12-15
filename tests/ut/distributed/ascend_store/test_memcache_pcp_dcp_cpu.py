@@ -34,13 +34,20 @@ class _MambaSpec:
     dcp_sharded = False
 
 
-class _UniformSpecs:
-    def __init__(self, spec):
-        self.kv_cache_specs = {"layer": spec}
+@dataclass
+class _Group:
+    kv_cache_specs: dict[str, Any]
+    block_size: int
+    dcp_sharded: bool = False
+    unprojected_specs: tuple[Any, ...] = ()
 
+    @property
+    def layer_names(self):
+        return list(self.kv_cache_specs)
 
-class _NativeKVCacheGroup:
-    """Stand-in for the upstream type; these fixtures use Ascend group views."""
+    @property
+    def distinct_specs(self):
+        return self.unprojected_specs or tuple(dict.fromkeys(self.kv_cache_specs.values()))
 
 
 def _config_hash(config):
@@ -55,8 +62,9 @@ def _load_production():
         "np": np,
         "logger": logging.getLogger(__name__),
         "MambaSpec": _MambaSpec,
-        "UniformTypeKVCacheSpecs": _UniformSpecs,
-        "kvi": SimpleNamespace(KVCacheGroup=_NativeKVCacheGroup),
+        "resolve_dcp_kv_block_size": lambda group, dcp_size: (
+            group.block_size * dcp_size if group.dcp_sharded else group.block_size
+        ),
         "hashlib": hashlib,
         "json": json,
         "copy": copy,
@@ -82,10 +90,6 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load(
-        str(_ROOT / "vllm_ascend/core/kv_cache_compat.py"),
-        {"get_group_layer_layouts", "get_group_layout"},
-    )
     load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
@@ -158,10 +162,15 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def groups(self, *, mamba=True):
         specs = [
-            SimpleNamespace(layer_names=["attention"], kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=True))
+            _Group(
+                {"attention": SimpleNamespace(block_size=16, dcp_sharded=True)},
+                block_size=16,
+                dcp_sharded=True,
+            )
         ]
         if mamba:
-            specs.append(SimpleNamespace(layer_names=["state"], kv_cache_spec=_MambaSpec()))
+            state = _MambaSpec()
+            specs.append(_Group({"state": state}, block_size=state.block_size, dcp_sharded=False))
         return specs
 
     def bind(self, *, pcp=8, dcp=8, tp=1, pp=4, mamba=True, **kwargs):
@@ -292,10 +301,11 @@ class TestMemcachePCPDCP(unittest.TestCase):
             self.assertEqual(builder.make_hit_check_keys(0, "hash", 1), [f"model@pp{s}@hash@0" for s in range(4)])
             self.assertEqual(builder.make_partial_key("model", "r", 0, 1, 20, 0), "model@partial@r@0@1@20@pp0@0")
 
-    def test_dcp_scales_only_sharded_groups_for_plain_and_uniform_layouts(self):
+    def test_dcp_scales_only_sharded_groups_for_plain_and_projected_layouts(self):
         groups = self.groups()
-        groups.append(SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=False)))
-        groups.append(SimpleNamespace(kv_cache_spec=_UniformSpecs(_MambaSpec())))
+        groups.append(_Group({"unsharded": SimpleNamespace(block_size=16, dcp_sharded=False)}, block_size=16))
+        state = _MambaSpec()
+        groups.append(_Group({}, block_size=state.block_size, unprojected_specs=(state,)))
         infer = self.production["infer_group_block_sizes"]
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
@@ -306,7 +316,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
     def test_state_round_trip_restores_the_core_checkpoint_column(self):
         state = _MambaSpec()
         state.block_size = 1536
-        group = SimpleNamespace(kv_cache_spec=state)
+        group = _Group({"state": state}, block_size=1536, dcp_sharded=False)
         for dcp in (1, 2, 4, 8):
             with self.subTest(dcp=dcp):
                 tokens = 1536 * dcp
@@ -349,7 +359,12 @@ class TestMemcachePCPDCP(unittest.TestCase):
         config = self.config()
         groups = self.groups()
         worker_groups = [
-            SimpleNamespace(layer_names=["stage.layer"], kv_cache_spec=_UniformSpecs(group.kv_cache_spec))
+            _Group(
+                {"stage.layer": next(iter(group.kv_cache_specs.values()))},
+                block_size=group.block_size,
+                dcp_sharded=group.dcp_sharded,
+                unprojected_specs=group.distinct_specs,
+            )
             for group in groups
         ]
         sizes = self.production["infer_group_block_sizes"](16, groups, dcp_size=8)

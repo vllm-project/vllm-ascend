@@ -12,6 +12,7 @@ from tests.ut.kvpp_utils import (
     make_dspark_kvpp_case,
     make_kvpp_config,
     make_kvpp_specs,
+    make_layer_cache_configs,
 )
 from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_plan
 from vllm_ascend.worker import kvpp_cache
@@ -27,7 +28,7 @@ class TestKVPPAllocation(TestCase):
     def check_allocation(self, num_blocks):
         specs = make_kvpp_specs()
         config = make_kvpp_config()
-        plan = create_kvpp_cache_allocation_plan(config, specs, 1)
+        plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 1)
         caches = kvpp_cache.allocate_kvpp_cache(config, make_cache_config(specs, num_blocks), torch.device("cpu"))
         assert set(caches) == set(specs)
         storages = {

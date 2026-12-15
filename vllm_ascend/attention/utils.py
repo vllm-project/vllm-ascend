@@ -26,12 +26,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    CrossAttentionSpec,
-    FullAttentionSpec,
-    SlidingWindowMLASpec,
-)
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
+from vllm_ascend.core.kv_cache_interface import supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
@@ -129,12 +124,10 @@ def supports_strided_mla_cache(
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
     """
-    if not isinstance(attn_module, MLAAttention) or not isinstance(
-        kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
-    ):
+    if not isinstance(attn_module, MLAAttention) or not isinstance(kv_cache_spec, MLAAttentionSpec):
         return False
     if (
-        get_kv_cache_compression_ratio(kv_cache_spec) != 1
+        kv_cache_spec.tokens_per_state != 1
         or getattr(kv_cache_spec, "model_version", None) is not None
         or getattr(attn_module, "model_version", None) is not None
         or getattr(kv_cache_spec, "indexes_kv_by_block_stride", False)
@@ -353,7 +346,7 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
 
 
-def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
@@ -792,7 +785,10 @@ def _select_seq_lens(
     else:
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
-    if isinstance(kv_cache_spec, CrossAttentionSpec):
+    # CrossAttentionBuilder populates encoder_seq_lens (and zeroes
+    # encoder_seq_lens_cpu on decode steps to skip slot-mapping writes) while
+    # setting common_attn_metadata.seq_lens to the true encoder lengths.
+    if common_attn_metadata.encoder_seq_lens is not None or common_attn_metadata.encoder_seq_lens_cpu is not None:
         seq_lens = common_attn_metadata.seq_lens
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.

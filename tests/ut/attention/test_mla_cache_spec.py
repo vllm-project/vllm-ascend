@@ -16,12 +16,11 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
-from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 
 
-def _mock_parent_cache_spec(monkeypatch, source):
-    config = make_layer_cache_configs({"layer": source})["layer"]
+def _mock_parent_cache_spec(monkeypatch, source, *, is_draft: bool = False):
+    config = make_layer_cache_configs({"layer": source}, draft_names={"layer"} if is_draft else ())["layer"]
     monkeypatch.setattr(MLAAttention, "get_kv_cache_config", lambda *_: config)
 
 
@@ -38,7 +37,7 @@ def _mock_parent_cache_spec(monkeypatch, source):
     ],
 )
 def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num_head_slots, query_heads):
-    source = LegacyMLAAttentionSpec(
+    source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         num_head_slots=num_head_slots,
@@ -48,30 +47,30 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
         page_size_padded=128 * 1152 + 256,
         tokens_per_state=2,
         topk_buffer_width=2048,
-        is_draft=True,
         dcp_sharded=True,
         state_content_bytes=1152,
         block_stride_alignment=256,
-        non_causal_multi_token_decode=True,
         cache_role=SparseCacheRole.SPARSE,
         is_index_group_leader=True,
     )
-    _mock_parent_cache_spec(monkeypatch, source)
+    _mock_parent_cache_spec(monkeypatch, source, is_draft=True)
     layer = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(layer)
     layer.attn_backend = AscendMLABackend
+    layer.is_draft_layer = True
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
     layer.num_heads = 12
     layer.model_version = None
-    layer.non_causal_multi_token_decode = True
     layer.indexes_kv_by_block_stride = True
     layer.impl = AscendMLAImpl.__new__(AscendMLAImpl)
     layer.impl.fa_quant_layer = False
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
     )
-    actual = layer.get_kv_cache_spec(config)
+    layer_config = layer.get_kv_cache_config(config)
+    assert layer_config.is_draft is True
+    actual = layer_config.spec
     assert isinstance(actual, AscendMLAAttentionSpec)
     assert actual.num_heads == source.num_heads == (num_head_slots or 1)
     assert actual.num_query_heads == query_heads
@@ -85,11 +84,9 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
         "topk_buffer_width",
         "head_size",
         "dtype",
-        "is_draft",
         "dcp_sharded",
         "state_content_bytes",
         "block_stride_alignment",
-        "non_causal_multi_token_decode",
         "cache_role",
         "is_index_group_leader",
     ):
@@ -100,7 +97,7 @@ def _make_owner(impl, backend, rope_dim=64):
     layer = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(layer)
     layer.impl = impl
-    layer.non_causal_multi_token_decode = False
+    layer.is_draft_layer = False
     layer.attn_backend = backend
     layer.num_heads = 12
     layer.kv_lora_rank = 512
@@ -109,7 +106,7 @@ def _make_owner(impl, backend, rope_dim=64):
 
 
 def _get_owner_spec(monkeypatch, layer):
-    source = LegacyMLAAttentionSpec(
+    source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=layer.kv_lora_rank + layer.qk_rope_head_dim,
@@ -119,7 +116,7 @@ def _get_owner_spec(monkeypatch, layer):
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
     )
-    return layer.get_kv_cache_spec(config)
+    return layer.get_kv_cache_config(config).spec
 
 
 @pytest.mark.parametrize(
@@ -196,9 +193,6 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
     )
 
     class Owner(MLAAttention):
-        def get_kv_cache_spec(self, _config):
-            return source
-
         def get_kv_cache_config(self, _config):
             return make_layer_cache_configs({"main": source})["main"]
 
@@ -209,6 +203,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
     layer = Owner.__new__(Owner)
     torch.nn.Module.__init__(layer)
     layer.attn_backend = backend
+    layer.is_draft_layer = False
     calls = []
 
     def customize(spec):
@@ -221,7 +216,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
     )
-    actual = attn_utils.get_kv_cache_spec(config)["main"]
+    actual = attn_utils.get_kv_cache_layer_configs(config)["main"].spec
     assert calls == [source]
     assert actual.head_size == source.head_size + 1
     expected_alignment = alignment if alignment is not None else MultipleOf(128)
@@ -254,7 +249,7 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v3")),
     )
 
-    owner_spec = layer.get_kv_cache_spec(config)
+    owner_spec = layer.get_kv_cache_config(config).spec
     assert type(owner_spec) is MLAAttentionSpec
     assert owner_spec.is_index_group_leader is is_leader
     assert owner_spec.block_stride_alignment is None
@@ -281,4 +276,4 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     dense_impl.fa_quant_layer = False
     dense_layer = _make_owner(dense_impl, AscendMLABackend)
     dense_layer.hisparse_cache = None
-    assert isinstance(dense_layer.get_kv_cache_spec(config), AscendMLAAttentionSpec)
+    assert isinstance(dense_layer.get_kv_cache_config(config).spec, AscendMLAAttentionSpec)

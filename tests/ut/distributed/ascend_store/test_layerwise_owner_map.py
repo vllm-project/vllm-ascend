@@ -9,20 +9,26 @@ from types import SimpleNamespace
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
 
 class TestLayerwiseOwnerMapBinding(unittest.TestCase):
     def test_global_unique_group_uses_its_real_pp_stage(self):
         config = self.make_config(4)
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         cache = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    ["model.layers.0.kv"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                KVCacheGroup.from_layers({"model.layers.0.kv": FullAttentionManager.layer_config(spec)}),
+                KVCacheGroup(
+                    kv_cache_specs={},
+                    manager_config=FullAttentionManager.config(),
+                    block_size=16,
+                    dcp_sharded=True,
                 ),
-                KVCacheGroupSpec([], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")),
             ],
             pp_group_owner_stages={0: (0, 1, 2, 3), 1: (2,)},
         )

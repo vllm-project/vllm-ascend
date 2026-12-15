@@ -24,15 +24,12 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
 )
 from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
@@ -164,11 +161,11 @@ def allocate_kv_offload_topk_buffer_pair(
 
 
 def allocate_kv_offload_topk_profile_buffers(
-    kv_cache_spec: dict[str, KVCacheSpec],
+    layer_configs: dict[str, KVCacheLayerConfig],
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    num_offload_layers = sum(bool(getattr(spec, "store_on_host", False)) for spec in kv_cache_spec.values())
+    num_offload_layers = sum(bool(getattr(cfg.spec, "store_on_host", False)) for cfg in layer_configs.values())
     if num_offload_layers == 0:
         raise RuntimeError("Sparse KV offload profile did not find any host-resident SFA KV cache layers.")
 
@@ -231,41 +228,41 @@ class SparseKVOffloadMemoryBudget:
 
 
 def _split_host_device_kv_specs(
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> tuple[list[KVCacheSpec], list[KVCacheSpec]]:
-    if not kv_cache_spec:
-        raise ValueError("Sparse KV offload requires a non-empty kv_cache_spec")
-    host_specs: list[KVCacheSpec] = []
-    device_specs: list[KVCacheSpec] = []
-    for spec in kv_cache_spec.values():
-        if getattr(spec, "store_on_host", False):
-            host_specs.append(spec)
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> tuple[list[KVCacheLayerConfig], list[KVCacheLayerConfig]]:
+    if not layer_configs:
+        raise ValueError("Sparse KV offload requires a non-empty layer_configs")
+    host_configs: list[KVCacheLayerConfig] = []
+    device_configs: list[KVCacheLayerConfig] = []
+    for cfg in layer_configs.values():
+        if getattr(cfg.spec, "store_on_host", False):
+            host_configs.append(cfg)
         else:
-            device_specs.append(spec)
-    if not host_specs:
+            device_configs.append(cfg)
+    if not host_configs:
         raise ValueError("Sparse KV offload requires at least one host KV cache spec")
-    if not device_specs:
+    if not device_configs:
         raise ValueError("Sparse KV offload requires at least one device KV cache spec")
-    block_sizes = {spec.block_size for spec in host_specs + device_specs}
+    block_sizes = {cfg.spec.block_size for cfg in host_configs + device_configs}
     if len(block_sizes) != 1:
         raise ValueError(f"Sparse KV offload memory planning requires one shared block size, got {sorted(block_sizes)}")
-    return host_specs, device_specs
+    return host_configs, device_configs
 
 
 def plan_sparse_kv_offload_memory(
-    kv_cache_spec: dict[str, KVCacheSpec],
+    layer_configs: dict[str, KVCacheLayerConfig],
     vllm_config: VllmConfig,
     available_device_memory_bytes: int,
     dram_limit_bytes: int,
     keep_device_kv_cache: bool,
 ) -> SparseKVOffloadMemoryBudget:
     """Bound sparse KV offload blocks by NPU, DRAM, and active demand."""
-    host_specs, device_specs = _split_host_device_kv_specs(kv_cache_spec)
-    host_page_size_bytes = sum(spec.page_size_bytes for spec in host_specs)
-    device_page_size_bytes = sum(spec.page_size_bytes for spec in device_specs)
+    host_configs, device_configs = _split_host_device_kv_specs(layer_configs)
+    host_page_size_bytes = sum(cfg.spec.page_size_bytes for cfg in host_configs)
+    device_page_size_bytes = sum(cfg.spec.page_size_bytes for cfg in device_configs)
     total_page_size_bytes = host_page_size_bytes + device_page_size_bytes
 
-    host_alignment_reserve_bytes = len(host_specs) * _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
+    host_alignment_reserve_bytes = len(host_configs) * _CPU_CACHE_MAX_ALIGNMENT_OVERHEAD_PER_LAYER
     usable_dram_bytes = max(dram_limit_bytes - host_alignment_reserve_bytes, 0)
     dram_limit_blocks = usable_dram_bytes // host_page_size_bytes
 
@@ -274,10 +271,10 @@ def plan_sparse_kv_offload_memory(
 
     max_blocks_per_request = max(
         cdiv(
-            spec.max_memory_usage_bytes(vllm_config),
-            spec.page_size_bytes,
+            cfg.max_memory_usage_bytes(vllm_config),
+            cfg.spec.page_size_bytes,
         )
-        for spec in host_specs + device_specs
+        for cfg in host_configs + device_configs
     )
     workload_limit_blocks = max_blocks_per_request * vllm_config.scheduler_config.max_num_seqs + _VLLM_NULL_BLOCK_COUNT
 
@@ -321,10 +318,7 @@ def get_sparse_kv_offload_cpu_pool_size_bytes(
     """Return a safe upper bound for aligned host KV allocations."""
     layer_specs: dict[str, KVCacheSpec] = {}
     for group in kv_cache_config.kv_cache_groups:
-        if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-            layer_specs.update(get_group_layout(group).kv_cache_specs)
-        else:
-            layer_specs.update((layer_name, get_group_layout(group)) for layer_name in group.layer_names)
+        layer_specs.update(group.kv_cache_specs)
     host_specs = [spec for spec in layer_specs.values() if getattr(spec, "store_on_host", False)]
     if not host_specs:
         raise ValueError("Sparse KV offload requires host-resident KV cache specs")
@@ -620,7 +614,7 @@ class SparseKVOffloadManager:
         self,
         kv_cache_config: KVCacheConfig,
     ) -> int:
-        block_sizes = {get_group_layout(group).block_size for group in kv_cache_config.kv_cache_groups}
+        block_sizes = {group.block_size for group in kv_cache_config.kv_cache_groups}
         if len(block_sizes) != 1:
             raise ValueError("Sparse KV offload requires one shared block size across target and draft groups.")
         return block_sizes.pop()
@@ -632,14 +626,12 @@ class SparseKVOffloadManager:
         return tuple(cache_or_caches)
 
     def _register_offload_layers(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        host_layer_names = set()
-        for group in self.kv_cache_config.kv_cache_groups:
-            for layer_name in group.layer_names:
-                spec = get_group_layout(group)
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = spec.kv_cache_specs[layer_name]
-                if getattr(spec, "store_on_host", False):
-                    host_layer_names.add(layer_name)
+        host_layer_names = {
+            layer_name
+            for group in self.kv_cache_config.kv_cache_groups
+            for layer_name, spec in group.kv_cache_specs.items()
+            if getattr(spec, "store_on_host", False)
+        }
         self.offload_layer_names = [layer_name for layer_name in kv_caches if layer_name in host_layer_names]
         if not self.offload_layer_names:
             raise ValueError("Sparse KV offload did not find SFA KV cache layers.")
@@ -1567,14 +1559,11 @@ class SparseKVOffloadManager:
     # ===== Delayed batch D2H (merged 2026-10-22) =====
     @staticmethod
     def _infer_host_kv_cache_group_id(kv_cache_config: KVCacheConfig) -> int:
-        host_group_ids = []
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-            group_spec = get_group_layout(group)
-            specs = (
-                group_spec.kv_cache_specs.values() if isinstance(group_spec, UniformTypeKVCacheSpecs) else (group_spec,)
-            )
-            if any(getattr(spec, "store_on_host", False) for spec in specs):
-                host_group_ids.append(group_id)
+        host_group_ids = [
+            group_id
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            if any(getattr(spec, "store_on_host", False) for spec in group.distinct_specs)
+        ]
         if len(host_group_ids) != 1:
             raise ValueError(
                 f"Sparse KV offload requires exactly one Host KV cache group, got group ids {host_group_ids}"

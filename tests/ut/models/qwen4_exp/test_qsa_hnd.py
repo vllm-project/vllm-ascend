@@ -164,29 +164,34 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
 
 
 def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr(cache_config.envs_vllm, "VLLM_KV_CACHE_LAYOUT", "NHD")
 
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=256,
         num_kv_heads=2,
         head_size=64,
         head_size_v=64,
         dtype=torch.bfloat16,
     )
-    raw_spec = CircularBufferSpec(
+    raw_spec = AttentionSpec(
         block_size=8,
         num_kv_heads=1,
         head_size=32,
         head_size_v=0,
         dtype=torch.bfloat16,
+        dcp_sharded=False,
     )
     compressed_spec = MLAAttentionSpec(
         block_size=256,
@@ -201,10 +206,24 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
         dtypes=(torch.bfloat16, torch.bfloat16),
     )
     kv_cache_groups = [
-        KVCacheGroupSpec(["language_model.model.layers.3.self_attn.attn"], main_spec),
-        KVCacheGroupSpec(["language_model.model.layers.3.self_attn.indexer.raw_key_cache"], raw_spec),
-        KVCacheGroupSpec(["language_model.model.layers.3.self_attn.indexer.compressed_key_cache"], compressed_spec),
-        KVCacheGroupSpec(["language_model.model.layers.0.linear_attn"], gdn_spec),
+        KVCacheGroup.from_layers(
+            {"language_model.model.layers.3.self_attn.attn": FullAttentionManager.layer_config(main_spec)}
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "language_model.model.layers.3.self_attn.indexer.raw_key_cache": CircularBufferManager.layer_config(
+                    raw_spec
+                )
+            }
+        ),
+        KVCacheGroup.from_layers(
+            {
+                "language_model.model.layers.3.self_attn.indexer.compressed_key_cache": (
+                    FullAttentionManager.layer_config(compressed_spec)
+                )
+            }
+        ),
+        KVCacheGroup.from_layers({"language_model.model.layers.0.linear_attn": MambaManager.layer_config(gdn_spec)}),
     ]
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -215,13 +234,13 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
         ),
         kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
     )
-    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, available_memory=1 << 30)
+    kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=3)
     assert kv_cache_config is not None
     # Simulate connector-selected HND resolved onto KVCacheConfig without env override.
     kv_cache_config.kv_cache_layout = KVCacheLayout.BLHNC
 
     block_sizes = [
-        128 if any(name.endswith(".self_attn.attn") for name in group.layer_names) else group.kv_cache_spec.block_size
+        128 if any(name.endswith(".self_attn.attn") for name in group.layer_names) else group.block_size
         for group in kv_cache_config.kv_cache_groups
     ]
     backend = SimpleNamespace(
@@ -236,7 +255,7 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
         SimpleNamespace(
             kernel_block_size=None,
             kv_cache_group_id=i,
-            kv_cache_spec=group.kv_cache_spec,
+            kv_cache_spec=group.distinct_specs[0],
             layer_names=group.layer_names,
             backend=backend,
         )

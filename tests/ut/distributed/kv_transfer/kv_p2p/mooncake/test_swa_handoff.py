@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression for SWA page retirement at the P/D handoff."""
 
-from dataclasses import replace
 from types import SimpleNamespace
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeBaseConnectorScheduler
 
@@ -14,19 +14,16 @@ from .helpers import make_request, make_sliding_spec
 
 def test_swa_handoff_retains_history_for_last_prompt_token() -> None:
     block_size, window_size, prompt_len = 128, 512, 1023
-    spec = replace(make_sliding_spec(block_size), sliding_window=window_size)
-    assert spec.extra_retained_tokens == 0
+    spec = make_sliding_spec(block_size)
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     scheduler.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace()), num_hash_lookahead_tokens=0
     )
     scheduler.kv_cache_config = SimpleNamespace(hash_block_size=block_size)
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     group = KVCacheGroup.from_layers({"layer": SlidingWindowManager.layer_config(spec, sliding_window=window_size)})
+    assert group.manager_config.params.extra_retained_tokens == 0
     scheduler.kv_cache_groups = [group]
     manager_config = {"kv_cache_group": group}
-    scheduler.group_unique_specs = [[spec]]
     scheduler.need_truncate = scheduler._needs_prefill_token_truncation()
     tokens = list(range(prompt_len))
     producer = make_request(

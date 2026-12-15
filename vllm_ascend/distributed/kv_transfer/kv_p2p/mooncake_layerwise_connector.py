@@ -52,12 +52,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -872,7 +866,7 @@ class MooncakeLayerwiseConnectorScheduler:
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
-        self.block_size = [get_group_layout(group).block_size for group in kv_cache_config.kv_cache_groups]
+        self.block_size = [group.block_size for group in kv_cache_config.kv_cache_groups]
         self.engine_id = engine_id
         logger.info("Initializing Mooncake Scheduler %s", engine_id)
 
@@ -915,11 +909,7 @@ class MooncakeLayerwiseConnectorScheduler:
     @staticmethod
     def _iter_kv_cache_specs(kv_cache_config: KVCacheConfig):
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = get_group_layout(kv_cache_group)
-            if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-                yield from kv_cache_spec.kv_cache_specs.values()
-            else:
-                yield kv_cache_spec
+            yield from kv_cache_group.distinct_specs
 
     @classmethod
     def _has_attn_mamba_hybrid_cache(cls, kv_cache_config: KVCacheConfig) -> bool:
@@ -1218,7 +1208,7 @@ class MooncakeLayerwiseConnectorWorker:
         self.kv_cache_config = kv_cache_config
         self.num_kv_cache_groups = len(self.kv_cache_config.kv_cache_groups)
         self.kv_cache_specs: list[KVCacheSpec] = [
-            get_group_layout(group) for group in self.kv_cache_config.kv_cache_groups
+            group.distinct_specs[0] for group in self.kv_cache_config.kv_cache_groups
         ]
         self.local_engine_id: str = " "
         self.engine_id = engine_id
@@ -1263,7 +1253,7 @@ class MooncakeLayerwiseConnectorWorker:
         self._pending_reuse_layers: set[int] = set()
         self._cache_write_events: list[torch.npu.Event | None] = [None] * self.total_layers
 
-        self.block_size: list[int] = [spec.block_size for spec in self.kv_cache_specs]
+        self.block_size: list[int] = [group.block_size for group in self.kv_cache_config.kv_cache_groups]
         self.kernel_block_size_scale: list[int] = [1 for _ in range(self.num_kv_cache_groups)]
         self.layer_metadata: dict[str, LayerMetadata] = {}
         self.sparse_sfa_c8_layers: set[str] = set()
@@ -1397,7 +1387,7 @@ class MooncakeLayerwiseConnectorWorker:
         conv_total_padding_size = 0
         for kv_cache_tensor in self.kv_cache_config.kv_cache_tensors:
             for layer_name in get_kv_cache_tensor_layers(kv_cache_tensor):
-                layer_kv_cache_spec = self.kv_cache_specs[layer2group_ids[layer_name]]
+                layer_kv_cache_spec = kv_cache_groups[layer2group_ids[layer_name]].kv_cache_specs[layer_name]
                 if isinstance(layer_kv_cache_spec, MambaSpec):
                     use_mamba = True
                     conv_shape, conv_dtype = layer_kv_cache_spec.shapes[0], layer_kv_cache_spec.dtypes[0]
@@ -1418,9 +1408,7 @@ class MooncakeLayerwiseConnectorWorker:
             if isinstance(kv_cache_tuple, (list, tuple)) is False:
                 kv_cache_tuple = [kv_cache_tuple]
             layer_kv_group_id = layer2group_ids[layer_name]
-            layer_kv_cache_spec = get_group_layout(kv_cache_groups[layer_kv_group_id])
-            if isinstance(layer_kv_cache_spec, UniformTypeKVCacheSpecs):
-                layer_kv_cache_spec = layer_kv_cache_spec.kv_cache_specs[layer_name]
+            layer_kv_cache_spec = kv_cache_groups[layer_kv_group_id].kv_cache_specs[layer_name]
             # Read the layout flags directly: some Ascend versions expose the
             # cache spec flags without the corresponding utils helpers.
             is_mla = isinstance(layer_kv_cache_spec, MLAAttentionSpec)
@@ -1440,10 +1428,7 @@ class MooncakeLayerwiseConnectorWorker:
                 not sparse_sfa_c8
                 and "indexer" not in layer_name.lower()
                 and (
-                    (
-                        self.pd_head_ratio > 1
-                        and (isinstance(layer_kv_cache_spec, (FullAttentionSpec, SlidingWindowSpec)))
-                    )
+                    (self.pd_head_ratio > 1 and isinstance(layer_kv_cache_spec, AttentionSpec) and not is_mla)
                     or self.enable_kv_quant
                     or self.enable_c8_quant
                 )
@@ -1918,6 +1903,7 @@ class MooncakeLayerwiseConnectorWorker:
                 cache_write_event.record()
             send_task = connector_metadata.send_task
             layer_group_idx = self.layer_metadata[layer_name].tensor_group_idx[0]
+            layer_kv_cache_spec = self.kv_cache_config.kv_cache_groups[layer_group_idx].kv_cache_specs[layer_name]
             keys = None
             values = None
             quant_keys = None
@@ -1925,7 +1911,8 @@ class MooncakeLayerwiseConnectorWorker:
             if layer_name not in self.sparse_sfa_c8_layers and (
                 (
                     self.pd_head_ratio != 1
-                    and (isinstance(self.kv_cache_specs[layer_group_idx], (FullAttentionSpec, SlidingWindowSpec)))
+                    and isinstance(layer_kv_cache_spec, AttentionSpec)
+                    and not isinstance(layer_kv_cache_spec, MLAAttentionSpec)
                     and send_task.group_num_blocks[layer_group_idx] > 0
                 )
                 or (self.enable_c8_quant and self.current_layer in self.vllm_config.quant_config.c8_quant_layers)

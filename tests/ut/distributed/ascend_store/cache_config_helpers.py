@@ -6,24 +6,27 @@ from types import SimpleNamespace
 
 import torch
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
-
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 
 def make_resolved_cache_config(config, cache=None):
     cache = copy(cache)
     if cache is None:
         num_layers = config.model_config.get_num_layers(config.parallel_config)
+        spec = AttentionSpec(
+            block_size=config.cache_config.block_size,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
         cache = SimpleNamespace(
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    [f"model.layers.{index}.attn" for index in range(num_layers)],
-                    FullAttentionSpec(
-                        block_size=config.cache_config.block_size,
-                        num_kv_heads=1,
-                        head_size=1,
-                        dtype=torch.float32,
-                    ),
+                KVCacheGroup(
+                    kv_cache_specs={f"model.layers.{index}.attn": spec for index in range(num_layers)},
+                    manager_config=FullAttentionManager.config(),
+                    block_size=spec.block_size,
+                    dcp_sharded=spec.dcp_sharded,
                 )
             ],
             num_blocks=4,

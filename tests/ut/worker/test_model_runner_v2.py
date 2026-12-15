@@ -1017,7 +1017,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     profiling = False
     profile_count = 0
     layers = runner.compilation_config.static_forward_context
-    runner.get_kv_cache_spec = Mock(side_effect=AssertionError("Loading must not inspect cache allocation"))
+    runner.get_kv_cache_layer_configs = Mock(side_effect=AssertionError("Loading must not inspect cache allocation"))
 
     def load_attention(name):
         layer = MLAAttention.__new__(MLAAttention)
@@ -1046,7 +1046,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
         layer.kv_cache_dtype = "auto"
         layer.head_size = 3
         # Set by ``MLAAttention.__init__`` on vLLM main; this stub bypasses
-        # ``__init__`` but ``get_kv_cache_spec`` reads it.
+        # ``__init__`` but ``get_kv_cache_config`` reads it.
         layer.topk_buffer_width = None
         layer.sliding_window = None
         layer.non_causal_multi_token_decode = False
@@ -1108,7 +1108,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     assert set(layers) == ({"target.attn", "draft.attn"} if with_draft else {"target.attn"})
     assert profile_count == 1
     assert runner.model_memory_usage == 1024 + 32 * len(layers)
-    runner.get_kv_cache_spec.assert_not_called()
+    runner.get_kv_cache_layer_configs.assert_not_called()
     for layer in layers.values():
         layer.impl._build_prolog_v3_weights.assert_called_once_with()
 
@@ -1995,7 +1995,7 @@ def test_profile_run_reserves_sparse_offload_topk_buffers():
     runner = _make_runner()
     sparse_cfg = SimpleNamespace(enabled=True)
     runner.ascend_config.sparse_kv_offload_config = sparse_cfg
-    runner.get_kv_cache_spec = MagicMock(return_value={"layer.0": "host-spec"})
+    runner.get_kv_cache_layer_configs = MagicMock(return_value={"layer.0": "host-config"})
     with (
         patch("vllm_ascend.worker.v2.model_runner.allocate_kv_offload_topk_profile_buffers") as reserve,
         patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=None),
@@ -2004,7 +2004,7 @@ def test_profile_run_reserves_sparse_offload_topk_buffers():
     ):
         runner.profile_run()
 
-    reserve.assert_called_once_with({"layer.0": "host-spec"}, runner.vllm_config, sparse_cfg)
+    reserve.assert_called_once_with({"layer.0": "host-config"}, runner.vllm_config, sparse_cfg)
 
 
 def test_register_sparse_kv_caches_binds_fused_target_and_draft_layers():

@@ -12,6 +12,8 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.worker.utils import select_common_block_size
 
 from vllm_ascend.attention.attention_v1 import AscendCommonAttentionMetadata
@@ -21,18 +23,14 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, KVCacheSpecRegistry, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
-    get_kv_cache_compression_ratio,
-    is_prefix_cacheable,
-    register_ascend_kv_cache_specs,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextIndexerCache,
     Glm5NextTailCache,
-    KpoolTailManager,
     format_indexer_kpool_slot_mapping,
     get_kpool_tail_ring_capacity,
 )
@@ -70,15 +68,9 @@ def test_tail_ring_capacity_retains_speculative_lookahead(pool, lookahead, capac
 
 @pytest.mark.parametrize("capacity", [4, 9, 12])
 def test_tail_uses_one_full_precision_page(capacity):
-    # Register built-in specs first; register_ascend_kv_cache_specs() alone
-    # leaves the global registry partially populated, which breaks later
-    # lookups of built-in specs on fresh xdist workers.
-    register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=capacity,
-        sliding_window=4,
         compress_ratio=4,
         num_kv_heads=1,
         head_size=128,
@@ -88,7 +80,7 @@ def test_tail_uses_one_full_precision_page(capacity):
     assert spec.block_size == spec.compress_ratio == 4
     assert spec.num_states == spec.get_num_kernel_states(4) == capacity
     assert not spec.dcp_sharded
-    assert spec.uses_slot_mapping
+    assert not spec.uses_slot_mapping
     kernel_block_size = select_common_block_size(4, [AscendIndexerKPoolTailBackend], [spec])
     assert kernel_block_size == 4
     assert spec.copy_with_new_block_size(kernel_block_size) == spec
@@ -98,22 +90,11 @@ def test_tail_uses_one_full_precision_page(capacity):
     assert padded_spec.real_page_size_bytes == padded_spec.unpadded_page_size_bytes == spec.page_size_bytes
     with pytest.raises(AssertionError):
         _ = replace(spec, page_size_padded=spec.page_size_bytes - 1).page_size_bytes
-    merged_spec = AscendIndexerKPoolTailSpec.merge([spec, replace(spec)])
-    assert merged_spec == spec and merged_spec is not spec
-    with pytest.raises(AssertionError):
-        AscendIndexerKPoolTailSpec.merge([spec, padded_spec])
-    larger_ring = replace(spec, ring_capacity=capacity + 1)
-    assert not spec.is_uniform_with_collection({"larger_ring": larger_ring})
-    with pytest.raises(AssertionError):
-        AscendIndexerKPoolTailSpec.merge([spec, larger_ring])
-    with pytest.raises(AssertionError):
-        AscendIndexerKPoolTailSpec.merge([object()])
-    assert KVCacheSpecRegistry.get_manager_class(spec) is KpoolTailManager
-    assert spec.max_admission_blocks_per_request(16, 1024) == 1
-    assert spec.max_admission_blocks_per_request(8192, 131072) == 1
-    assert not spec.prefix_cacheable
-    assert not is_prefix_cacheable(spec)
-    assert spec.is_circular
+    layer_config = AscendCircularBufferManager.layer_config(spec)
+    group = KVCacheGroup.from_layers({"tail": layer_config})
+    assert AscendCircularBufferManager.zeroes_new_blocks
+    assert not group.prefix_cacheable
+    assert not group.uses_slot_mapping
     context_parallel_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=1024),
         parallel_config=ParallelConfig(
@@ -121,22 +102,23 @@ def test_tail_uses_one_full_precision_page(capacity):
             prefill_context_parallel_size=2,
         ),
     )
-    assert spec.max_memory_usage_bytes(context_parallel_config) == spec.page_size_bytes
+    assert layer_config.max_memory_usage_bytes(context_parallel_config) == spec.page_size_bytes
+    assert group.max_allocated_blocks_per_request(context_parallel_config) == 1
+    assert group.max_num_blocks_per_req(context_parallel_config) == 1
 
 
 @pytest.mark.parametrize(
-    ("dtype", "block_size", "sliding_window"),
+    ("dtype", "ring_capacity"),
     [
-        (torch.bfloat16, 4, 4),
-        (torch.float32, 2, 4),
+        (torch.bfloat16, 4),
+        (torch.float32, 2),
     ],
 )
-def test_invalid_state_layout_is_rejected(dtype, block_size, sliding_window):
+def test_invalid_state_layout_is_rejected(dtype, ring_capacity):
     with pytest.raises(ValueError):
         AscendIndexerKPoolTailSpec(
             block_size=4,
-            ring_capacity=block_size,
-            sliding_window=sliding_window,
+            ring_capacity=ring_capacity,
             compress_ratio=4,
             num_kv_heads=1,
             head_size=256,
@@ -155,15 +137,14 @@ def test_tail_manager_retains_one_private_block_until_free():
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=4,
-        sliding_window=4,
         compress_ratio=4,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.float32,
     )
     pool = BlockPool(12, True, 4)
-    layout = KVCacheGroupSpec(["tail"], spec)
-    manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16)
+    layout = KVCacheGroup.from_layers({"tail": AscendCircularBufferManager.layer_config(spec)})
+    manager = AscendCircularBufferManager(layout, pool, True, 1, scheduler_block_size=16)
     initially_free = pool.get_num_free_blocks()
     assert manager.get_num_blocks_to_allocate("a", 1000, [], 0, 0, 1000, prefill_end=1000) == 1
     a = manager.allocate_new_blocks("a", 1000, 1000)
@@ -194,22 +175,21 @@ def test_tail_manager_prefix_hit_has_no_shared_blocks():
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=4,
-        sliding_window=4,
         compress_ratio=4,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.float32,
     )
     pool = BlockPool(8, True, 4)
-    layout = KVCacheGroupSpec(["tail"], spec)
-    manager = KpoolTailManager(layout, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
+    layout = KVCacheGroup.from_layers({"tail": AscendCircularBufferManager.layer_config(spec)})
+    manager = AscendCircularBufferManager(layout, pool, True, 1, scheduler_block_size=16, needs_kv_cache_zeroing=True)
     blocks, hit = manager.find_longest_cache_hit(
         [],
         4096,
         [1, 3],
         pool,
         block_size=spec.block_size,
-        manager_config=KpoolTailManager.config(),
+        manager_config=AscendCircularBufferManager.config(),
         alignment_tokens=16,
     )
     assert blocks == ([], []) and hit == 0
@@ -321,13 +301,17 @@ def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
             ring_capacity=16 + lookahead,
         )
 
-    indexer_spec = indexer.get_kv_cache_spec(None)
-    state_spec = state.get_kv_cache_spec(None)
+    indexer_config = indexer.get_kv_cache_config(None)
+    state_config = state.get_kv_cache_config(None)
+    assert indexer_config.manager_cls is FullAttentionManager
+    assert state_config.manager_cls is AscendCircularBufferManager
+    indexer_spec = indexer_config.spec
+    state_spec = state_config.spec
     assert len(indexer.kv_cache) == len(state.kv_cache) == 2
     assert isinstance(indexer_spec, AscendMLAAttentionSpec)
     assert indexer_spec.block_size == 256
     assert indexer_spec.num_states == 16
-    assert get_kv_cache_compression_ratio(indexer_spec) == 16
+    assert int(indexer_spec.tokens_per_state) == 16
     assert indexer_spec.model_version == "glm5_next"
     assert indexer_spec.indexes_kv_by_block_stride
     assert indexer_spec.dtype == dtype
@@ -335,7 +319,7 @@ def test_model_cache_layers_publish_source_compatible_specs(dtype, lookahead):
     if dtype == torch.float8_e4m3fn:
         assert indexer_spec.scale_dtype == torch.float32
         assert indexer_spec.real_page_size_bytes == 16 * (128 + 4)
-    assert state_spec.block_size == state_spec.sliding_window == 16
+    assert state_spec.block_size == state_spec.compress_ratio == 16
     assert state_spec.ring_capacity == state_spec.num_states == 16 + lookahead
     assert state_spec.head_size == 128
     assert state_spec.dtype == torch.float32
@@ -521,7 +505,6 @@ def test_pcp_kpool_metadata_writes_global_token_order(keypool_kernels, capture, 
         AscendIndexerKPoolTailSpec(
             block_size=4,
             ring_capacity=4,
-            sliding_window=4,
             compress_ratio=4,
             num_kv_heads=1,
             head_size=128,
@@ -879,7 +862,6 @@ def test_tail_inputs_pass_page_stride_and_isolate_step_buffers(
         num_kv_heads=1,
         head_size=128,
         dtype=torch.float32,
-        sliding_window=4,
         compress_ratio=4,
         page_size_padded=81920,
     )

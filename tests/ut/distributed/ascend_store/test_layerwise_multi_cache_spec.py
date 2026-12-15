@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import plan_layerwise_cache_reuse
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_kv_cache_specs,
@@ -29,9 +29,9 @@ def test_deepseek_v4_native_groups_keep_every_cache_entry(components):
     tensors = []
     specs = {}
     for index, component in enumerate(components):
-        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8 * (index + 1), dtype=torch.int8)
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8 * (index + 1), dtype=torch.int8)
         names = [f"model.layers.{layer}.self_attn.{component}" for layer in range(4)]
-        groups.append(KVCacheGroupSpec(names, spec))
+        groups.append(KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names}))
         for name in names:
             specs[name] = spec
             tensors.append(

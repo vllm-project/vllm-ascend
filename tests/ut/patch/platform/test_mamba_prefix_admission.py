@@ -5,16 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    register_all_kvcache_specs,
-)
-from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
@@ -26,18 +19,30 @@ def upstream_reservation(manager, **kwargs):
 
 
 def make_coordinator():
-    register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
-    specs = [
-        FullAttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16) for b in (251904, 50688)
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                str(i): FullAttentionManager.layer_config(
+                    AttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+                )
+            }
+        )
+        for i, b in enumerate((251904, 50688))
     ] + [
-        LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
-        for _ in range(3)
+        KVCacheGroup.from_layers(
+            {
+                str(i): MambaManager.layer_config(
+                    MambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,)),
+                    enable_prefix_caching=True,
+                )
+            }
+        )
+        for i in range(2, 5)
     ]
     config = KVCacheConfig(
         num_blocks=12,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec([str(i)], spec) for i, spec in enumerate(specs)],
+        kv_cache_groups=groups,
     )
     return AscendHybridKVCacheCoordinator(
         config,
@@ -120,16 +125,29 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
-    register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
-    specs = [FullAttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)] + [
-        LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
-        for _ in range(3)
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                "0": FullAttentionManager.layer_config(
+                    AttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+                )
+            }
+        )
+    ] + [
+        KVCacheGroup.from_layers(
+            {
+                str(i): MambaManager.layer_config(
+                    MambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,)),
+                    enable_prefix_caching=True,
+                )
+            }
+        )
+        for i in range(1, 4)
     ]
     config = KVCacheConfig(
         num_blocks=64,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec([str(i)], spec) for i, spec in enumerate(specs)],
+        kv_cache_groups=groups,
     )
     coordinator = AscendHybridKVCacheCoordinator(
         config,

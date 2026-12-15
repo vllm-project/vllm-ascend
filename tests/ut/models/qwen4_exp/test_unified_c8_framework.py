@@ -14,7 +14,6 @@ import torch
 from vllm.config import KVTransferConfig
 
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout
@@ -29,7 +28,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
 from vllm_ascend.models.qwen4_exp.cache_config import (
     build_qwen4_kv_cache_layout,
     get_qwen4_exp_kv_cache_config,
-    get_qwen4_exp_pool_bytes_per_block,
 )
 from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
@@ -152,10 +150,11 @@ def test_dcp_rejects_mismatched_compression_ratio(monkeypatch):
 def test_bf16_qsa_cache_planning(monkeypatch):
     layer, config = _make_qsa(monkeypatch, cache_dtype="auto")
     config.compilation_config = SimpleNamespace(static_forward_context={"target": layer})
-    spec = attn_utils_v2.get_kv_cache_spec(config)["target"]
-    assert spec.dtype == torch.bfloat16 and not spec.is_draft
+    layer_config = attn_utils_v2.get_kv_cache_layer_configs(config)["target"]
+    spec = layer_config.spec
+    assert spec.dtype == torch.bfloat16 and not layer_config.is_draft
     assert spec.num_head_slots == 2 and spec.state_content_bytes == 256 * 2
-    assert layer.get_kv_cache_spec(config).dtype == torch.bfloat16
+    assert layer.get_kv_cache_config(config).spec.dtype == torch.bfloat16
 
 
 @pytest.mark.parametrize(
@@ -170,28 +169,27 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format,
     draft, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, draft=True)
     draft.is_draft_layer = True
     config.compilation_config = SimpleNamespace(static_forward_context={"target": target, "draft": draft})
-    specs = attn_utils_v2.get_kv_cache_spec(config)
+    layer_configs = attn_utils_v2.get_kv_cache_layer_configs(config)
 
     assert config.cache_config.cache_dtype == cache_dtype
     assert target.qsa_kv_format is kv_format
     assert target.indexer.qsa_indexer_format is index_fmt
-    assert isinstance(specs["target"], spec)
-    assert not specs["target"].supports_layerwise_reuse
+    assert isinstance(layer_configs["target"].spec, spec)
+    assert not layer_configs["target"].spec.supports_layerwise_reuse
     cache = target.indexer.compressed_key_cache
     assert (cache.dtype, cache.head_size) == (torch.uint8, index_bytes)
 
     assert draft.qsa_kv_format is QSAKVCacheFormat.BF16
     assert draft.indexer.qsa_indexer_format is QSAIndexerFormat.BF16
-    assert specs["draft"].is_draft and specs["draft"].dtype == torch.bfloat16
-    assert not isinstance(specs["draft"], spec)
+    assert layer_configs["draft"].is_draft and layer_configs["draft"].spec.dtype == torch.bfloat16
+    assert not isinstance(layer_configs["draft"].spec, spec)
     cache = draft.indexer.compressed_key_cache
     assert (cache.dtype, cache.head_size) == (torch.bfloat16, 128)
 
 
 def _three_block_config(groups):
     cache = SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
-    budget = 3 * get_qwen4_exp_pool_bytes_per_block(groups)
-    config = get_qwen4_exp_kv_cache_config(SimpleNamespace(cache_config=cache), groups, budget)
+    config = get_qwen4_exp_kv_cache_config(SimpleNamespace(cache_config=cache), groups, num_blocks=3)
     assert config is not None and config.num_blocks == 3
     return config
 
@@ -200,8 +198,10 @@ def _three_block_config(groups):
 def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtype, width):
     groups = _groups()
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
-    groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
-    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (384, 128)))
+    qsa_spec = layer.get_kv_cache_config(config).spec
+    groups[0] = replace(groups[0], kv_cache_specs=dict.fromkeys(groups[0].layer_names, qsa_spec))
+    gdn_spec = replace(groups[3].distinct_specs[0], shapes=((64, 4), (384, 128)))
+    groups[3] = replace(groups[3], kv_cache_specs=dict.fromkeys(groups[3].layer_names, gdn_spec))
     config = _three_block_config(groups)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     for name in groups[0].layer_names:
@@ -220,7 +220,7 @@ def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtyp
     conv[0].fill_(7)
     ssm[0].fill_(9)
     for tag, (src, dst) in enumerate(zip(caches[name], receiver[name], strict=True), start=1):
-        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_spec, src)
+        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(groups[0].kv_cache_specs[name], src)
         page_bytes = src[0].numel() * src.element_size()
         assert shape[0] == 1
         stride = src.stride(0) * src.element_size()
@@ -252,15 +252,15 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
     groups = _groups()
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, heads=2)
     main = groups[0]
-    bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
-    specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
+    bf16 = replace(main.distinct_specs[0], head_size=256, head_size_v=256)
+    specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_config(config).spec)
     assert specs[main.layer_names[0]].state_content_bytes == 2 * (width + 8)
-    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
+    groups[0] = replace(main, kv_cache_specs=specs.copy())
     all_mxfp = build_qwen4_kv_cache_layout(groups, num_blocks=3)
     assert all_mxfp is not None
     for name in main.layer_names[1:]:
         specs[name] = bf16
-    groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+    groups[0] = replace(main, kv_cache_specs=specs)
     config = _three_block_config(groups)
     monkeypatch.setattr(config, "kv_cache_layout", "HND", raising=False)
     _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
@@ -386,7 +386,7 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
     )
     builder = qsa.AscendQSAMetadataBuilder.__new__(qsa.AscendQSAMetadataBuilder)
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
-    builder.kv_cache_spec = layer.get_kv_cache_spec(config)
+    builder.kv_cache_spec = layer.get_kv_cache_config(config).spec
     config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnector", kv_role=role) if role else None
     builder.vllm_config = config
     monkeypatch.setattr(

@@ -266,15 +266,12 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         self.cache_enabled = True
         get_current_vllm_config().compilation_config.static_forward_context[self.prefix] = self
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec | None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         if not self.cache_enabled:
             return None
         # mypy --follow-imports skip cannot see the upstream dataclass fields.
-        return replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
-
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
-        spec = self.get_kv_cache_spec(vllm_config)
-        return None if spec is None else FullAttentionManager.layer_config(spec)
+        spec = replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
+        return FullAttentionManager.layer_config(spec)
 
     def get_attn_backend(self):
         return self.backend_cls

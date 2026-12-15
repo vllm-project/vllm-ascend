@@ -73,7 +73,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, SlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -189,11 +189,6 @@ class AscendMLAAttention(MLAAttention):
         spec = self._get_ascend_cache_layout(vllm_config, config.spec, is_draft)
         manager_config = config.manager_config
         if isinstance(spec, AscendMLAAttentionSpec):
-            spec = replace(
-                spec,
-                is_draft=is_draft,
-                non_causal_multi_token_decode=self.non_causal_multi_token_decode,
-            )
             speculative_config = getattr(vllm_config, "speculative_config", None)
             if (
                 is_draft
@@ -204,21 +199,11 @@ class AscendMLAAttention(MLAAttention):
                 manager_config = FullAttentionManager.config()
         return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
-        """Publish the complete cache demand using the selected execution format."""
-        return self.get_kv_cache_config(vllm_config).spec
-
     def _get_ascend_cache_layout(self, vllm_config: VllmConfig, spec: MLAAttentionSpec, is_draft: bool):
         if (hisparse_cache := getattr(self, "hisparse_cache", None)) is not None:
             assert isinstance(spec, MLAAttentionSpec)
             return self._get_hisparse_kv_cache_spec(spec, hisparse_cache)
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
-        if isinstance(spec, SlidingWindowMLASpec):
-            # DFlash precomputes every context row. Retain the full KV cache
-            # and apply the window in the selected decode attention kernel.
-            # Only pass fields declared by the full-retention Ascend spec.
-            allowed = {field.name for field in fields(AscendMLAAttentionSpec) if field.init}
-            values = {name: value for name, value in values.items() if name in allowed}
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
         query_heads = self.num_heads
         if model_type == "kimi_linear":

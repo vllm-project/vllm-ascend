@@ -43,6 +43,7 @@ if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
     _torch.Tensor = MagicMock  # type: ignore[attr-defined]
     _torch.bool = "bool"  # type: ignore[attr-defined]
     _torch.float16 = "float16"  # type: ignore[attr-defined]
+    _torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
     _torch.float32 = "float32"  # type: ignore[attr-defined]
     _torch.int8 = "int8"  # type: ignore[attr-defined]
     _torch.dtype = str  # type: ignore[attr-defined]
@@ -117,6 +118,7 @@ _vllm_mock_modules = [
     "vllm.v1.attention.backend",
     "vllm.v1.core",
     "vllm.v1.core.block_pool",
+    "vllm.v1.core.kv_cache_coordinator",
     "vllm.v1.core.kv_cache_manager",
     "vllm.v1.core.kv_cache_planning",
     "vllm.v1.core.kv_cache_utils",
@@ -124,7 +126,6 @@ _vllm_mock_modules = [
     "vllm.v1.core.sched.output",
     "vllm.v1.core.single_type_kv_cache_manager",
     "vllm.v1.kv_cache_interface",
-    "vllm.v1.kv_cache_spec_registry",
     "vllm.v1.metrics",
     "vllm.v1.metrics.utils",
     "vllm.v1.outputs",
@@ -161,9 +162,17 @@ if _MOCK_VLLM_DEPS:
     sys.modules["vllm.logger"].logger = logging.getLogger("vllm")  # type: ignore[attr-defined]
     sys.modules["vllm.utils.torch_utils"].get_dtype_size = lambda dtype: {  # type: ignore[attr-defined]
         "int8": 1,
+        "uint8": 1,
         "float16": 2,
+        "bfloat16": 2,
         "float32": 4,
     }[dtype]
+    sys.modules["vllm.v1.core.kv_cache_coordinator"].replay_boundaries = (  # type: ignore[attr-defined]
+        lambda num_prompt_tokens, num_hash_lookahead_tokens: (
+            max(0, num_prompt_tokens - max(1, num_hash_lookahead_tokens)),
+            num_prompt_tokens,
+        )
+    )
 
 _base_mod: Any = (
     sys.modules["vllm.distributed.kv_transfer.kv_connector.v1.base"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
@@ -252,6 +261,8 @@ class _FakeKVCacheBlock:
 
 
 class _FakeKVCacheSpec:
+    dcp_sharded = False
+
     def __init__(self, block_size=16, **kwargs):
         self.block_size = block_size
         for key, value in kwargs.items():
@@ -259,6 +270,9 @@ class _FakeKVCacheSpec:
 
     def __eq__(self, other):
         return type(self) is type(other) and self.__dict__ == getattr(other, "__dict__", {})
+
+    def __hash__(self):
+        return hash((type(self), tuple(sorted(self.__dict__.items()))))
 
     def copy_with_new_block_size(self, block_size):
         kwargs = self.__dict__.copy()
@@ -278,47 +292,95 @@ class _FakeKVCacheSpec:
 
 class _FakeAttentionSpec(_FakeKVCacheSpec):
     dcp_sharded = True
+    max_tp_shards = None
 
 
-class _FakeFullAttentionSpec(_FakeAttentionSpec):
-    pass
-
-
-class _FakeSlidingWindowSpec(_FakeKVCacheSpec):
-    def __init__(self, block_size=16, sliding_window=32, num_retained_tokens=None, **kwargs):
-        super().__init__(block_size=block_size, sliding_window=sliding_window, **kwargs)
-        # The window-continuation path reads the retained-token budget that
-        # Core derives from sliding_window when it is absent.
-        self.num_retained_tokens = num_retained_tokens if num_retained_tokens is not None else sliding_window - 1
+class _FakeMLAAttentionSpec(_FakeAttentionSpec):
+    head_size_v = 0
 
 
 class _FakeMambaSpec(_FakeKVCacheSpec):
-    def __init__(self, block_size=16, **kwargs):
-        super().__init__(block_size=block_size, **kwargs)
-        self.num_speculative_blocks = getattr(self, "num_speculative_blocks", 0)
+    tp_replicated = False
 
 
-class _FakeUniformTypeKVCacheSpecs(_FakeKVCacheSpec):
-    def __init__(self, block_size=16, kv_cache_specs=None, **kwargs):
-        super().__init__(block_size=block_size, **kwargs)
-        self.kv_cache_specs = kv_cache_specs or {}
+@dataclass(frozen=True)
+class _FakeManagerConfig:
+    manager_cls: type
+    params: Any
+
+    def replace_params(self, **changes):
+        from dataclasses import replace
+
+        return _FakeManagerConfig(self.manager_cls, replace(self.params, **changes))
+
+
+@dataclass(frozen=True)
+class _FakeKVCacheLayerConfig:
+    manager_config: _FakeManagerConfig
+    spec: Any
+    is_draft: bool = field(default=False, kw_only=True, compare=False)
+
+    @property
+    def manager_cls(self):
+        return self.manager_config.manager_cls
+
+
+@dataclass
+class _FakeKVCacheGroup:
+    kv_cache_specs: dict[str, Any]
+    manager_config: _FakeManagerConfig
+    block_size: int
+    dcp_sharded: bool = False
+    host_resident: bool = False
+    enable_kv_transfer: bool = True
+    role: str = "default"
+    unprojected_specs: tuple[Any, ...] = field(default=(), compare=False)
 
     @classmethod
-    def from_specs(cls, kv_cache_specs):
-        if not kv_cache_specs:
-            return None
-        first_spec = next(iter(kv_cache_specs.values()))
+    def from_layers(cls, layer_configs, **kwargs):
+        first = next(iter(layer_configs.values()))
         return cls(
-            block_size=getattr(first_spec, "block_size", 16),
-            kv_cache_specs=kv_cache_specs,
+            {name: lc.spec for name, lc in layer_configs.items()},
+            first.manager_config,
+            first.spec.block_size,
+            first.spec.dcp_sharded,
+            **kwargs,
         )
 
+    @property
+    def layer_names(self):
+        return list(self.kv_cache_specs)
 
-class _FakeKVCacheGroupSpec:
-    def __init__(self, layer_names=None, kv_cache_spec=None, is_eagle_group=False):
-        self.layer_names = layer_names or []
-        self.kv_cache_spec = kv_cache_spec or _FakeFullAttentionSpec()
-        self.is_eagle_group = is_eagle_group
+    @property
+    def distinct_specs(self):
+        return self.unprojected_specs or tuple(dict.fromkeys(self.kv_cache_specs.values()))
+
+    @property
+    def page_size_bytes(self):
+        return sum(spec.page_size_bytes for spec in self.kv_cache_specs.values())
+
+    @property
+    def manager_cls(self):
+        return self.manager_config.manager_cls
+
+    @property
+    def prefix_cacheable(self):
+        return self.manager_cls.prefix_cacheable(self.manager_config)
+
+    @property
+    def sliding_window_reach(self):
+        return self.manager_cls.sliding_window_reach(self.manager_config)
+
+
+@dataclass(frozen=True)
+class _FakePrefixLookupGroup:
+    manager_config: _FakeManagerConfig
+    block_size: int
+    group_ids: list[int]
+
+    @property
+    def manager_cls(self):
+        return self.manager_config.manager_cls
 
 
 class _FakeKVCacheConfig:
@@ -360,6 +422,26 @@ if _MOCK_VLLM_DEPS:
 
 
 class _FakeSingleTypeKVCacheManager:
+    @dataclass(frozen=True)
+    class Params:
+        pass
+
+    @classmethod
+    def config(cls, **kwargs):
+        return _FakeManagerConfig(cls, cls.Params(**kwargs))
+
+    @classmethod
+    def layer_config(cls, spec, **kwargs):
+        return _FakeKVCacheLayerConfig(cls.config(**kwargs), spec)
+
+    @classmethod
+    def prefix_cacheable(cls, config):
+        return True
+
+    @classmethod
+    def sliding_window_reach(cls, config):
+        return 0
+
     def __init__(self, *args, **kwargs):
         self._mock = MagicMock()
 
@@ -372,10 +454,12 @@ class _FakeSingleTypeKVCacheManager:
         start_block,
         end_block,
         alignment_tokens,
-        kv_cache_spec,
-        use_eagle,
+        block_size,
+        manager_config,
         retention_interval=None,
-        num_prompt_tokens=None,
+        reachable_boundaries=(),
+        dcp_world_size=1,
+        final_segment_end_block=None,
     ):
         return None
 
@@ -386,17 +470,18 @@ class _FakeSingleTypeKVCacheManager:
         max_length,
         kv_cache_group_ids,
         block_pool,
-        kv_cache_spec,
+        block_size,
+        manager_config,
         drop_eagle_block=False,
         alignment_tokens=16,
         dcp_world_size=1,
         pcp_world_size=1,
     ):
         computed: tuple[list[object], ...] = tuple([] for _ in kv_cache_group_ids)
-        scale = kv_cache_spec.block_size // block_pool.hash_block_size
+        scale = block_size // block_pool.hash_block_size
         if scale > 1:
             block_hashes = [block_hashes[i] for i in range(scale - 1, len(block_hashes), scale)]
-        max_blocks = max_length // kv_cache_spec.block_size
+        max_blocks = max_length // block_size
         for block_hash in list(block_hashes)[:max_blocks]:
             cached = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
             if not cached:
@@ -406,69 +491,99 @@ class _FakeSingleTypeKVCacheManager:
         if drop_eagle_block and computed and computed[0]:
             for blocks in computed:
                 blocks.pop()
-        return computed, len(computed[0]) * kv_cache_spec.block_size
+        return computed, len(computed[0]) * block_size
+
+
+class _FakeFullAttentionManager(_FakeSingleTypeKVCacheManager):
+    pass
+
+
+class _FakeRSWAManager(_FakeFullAttentionManager):
+    @dataclass(frozen=True)
+    class Params(_FakeSingleTypeKVCacheManager.Params):
+        rswa_window: int = 32
 
 
 class _FakeSlidingWindowManager(_FakeSingleTypeKVCacheManager):
+    @dataclass(frozen=True)
+    class Params(_FakeSingleTypeKVCacheManager.Params):
+        sliding_window: int = 32
+        extra_retained_tokens: int = 0
+        bounded_replay: bool = False
+        rebuilt_by_replay: bool = False
+
+    @classmethod
+    def prefix_cacheable(cls, config):
+        return not (config.params.bounded_replay or config.params.rebuilt_by_replay)
+
+    @classmethod
+    def sliding_window_reach(cls, config):
+        return config.params.sliding_window - 1 + config.params.extra_retained_tokens
+
     @classmethod
     def reachable_block_mask(
         cls,
         start_block,
         end_block,
         alignment_tokens,
-        kv_cache_spec,
-        use_eagle,
+        block_size,
+        manager_config,
         retention_interval=None,
-        num_prompt_tokens=None,
+        reachable_boundaries=(),
+        dcp_world_size=1,
+        final_segment_end_block=None,
     ):
         if alignment_tokens is None:
             return None
-        per_segment = max(alignment_tokens // kv_cache_spec.block_size, 1)
+        per_segment = max(alignment_tokens // block_size, 1)
         return [(idx + 1) % per_segment == 0 for idx in range(start_block, end_block)]
+
+
+class _FakeMambaManager(_FakeSingleTypeKVCacheManager):
+    @dataclass(frozen=True)
+    class Params(_FakeSingleTypeKVCacheManager.Params):
+        enable_prefix_caching: bool = False
+        num_speculative_blocks: int = 0
+        num_prefill_checkpoint_blocks: int = 0
+        prefill_checkpoint_alignment: int | None = None
+
+
+class _FakeCircularBufferManager(_FakeSingleTypeKVCacheManager):
+    @classmethod
+    def prefix_cacheable(cls, config):
+        return False
 
 
 _single_type_mod: Any = (
     sys.modules["vllm.v1.core.single_type_kv_cache_manager"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
 )
 _single_type_mod.SingleTypeKVCacheManager = _FakeSingleTypeKVCacheManager  # type: ignore[attr-defined]
-_single_type_mod.FullAttentionManager = _FakeSingleTypeKVCacheManager  # type: ignore[attr-defined]
+_single_type_mod.FullAttentionManager = _FakeFullAttentionManager  # type: ignore[attr-defined]
 _single_type_mod.SlidingWindowManager = _FakeSlidingWindowManager  # type: ignore[attr-defined]
-_single_type_mod.MambaManager = _FakeSingleTypeKVCacheManager  # type: ignore[attr-defined]
-_single_type_mod.spec_manager_map = {  # type: ignore[attr-defined]
-    _FakeFullAttentionSpec: _FakeSingleTypeKVCacheManager,
-    _FakeSlidingWindowSpec: _FakeSlidingWindowManager,
-    _FakeMambaSpec: _FakeSingleTypeKVCacheManager,
-}
+_single_type_mod.RSWAManager = _FakeRSWAManager  # type: ignore[attr-defined]
+_single_type_mod.MambaManager = _FakeMambaManager  # type: ignore[attr-defined]
+_single_type_mod.CircularBufferManager = _FakeCircularBufferManager  # type: ignore[attr-defined]
+
+_kv_cache_utils_mod.is_mamba_group = lambda group: issubclass(group.manager_cls, _FakeMambaManager)  # type: ignore[attr-defined]
+_kv_cache_utils_mod.is_mamba_prefix_caching_group = (  # type: ignore[attr-defined]
+    lambda group: issubclass(group.manager_cls, _FakeMambaManager) and group.manager_config.params.enable_prefix_caching
+)
+_kv_cache_utils_mod.resolve_dcp_kv_block_size = (  # type: ignore[attr-defined]
+    lambda group, dcp_size: group.block_size * dcp_size if group.dcp_sharded else group.block_size
+)
 
 _kv_interface_mod: Any = sys.modules["vllm.v1.kv_cache_interface"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
 _kv_interface_mod.KVCacheSpec = _FakeKVCacheSpec  # type: ignore[attr-defined]
 _kv_interface_mod.AttentionSpec = _FakeAttentionSpec  # type: ignore[attr-defined]
-_kv_interface_mod.FullAttentionSpec = _FakeFullAttentionSpec  # type: ignore[attr-defined]
-_kv_interface_mod.MLAAttentionSpec = _FakeFullAttentionSpec  # type: ignore[attr-defined]
-_kv_interface_mod.SlidingWindowMLASpec = _FakeSlidingWindowSpec  # type: ignore[attr-defined]
-_kv_interface_mod.CircularBufferSpec = type(  # type: ignore[attr-defined]
-    "CircularBufferSpec", (_FakeKVCacheSpec,), {"prefix_cacheable": False}
-)
-_kv_interface_mod.SlidingWindowSpec = _FakeSlidingWindowSpec  # type: ignore[attr-defined]
+_kv_interface_mod.MLAAttentionSpec = _FakeMLAAttentionSpec  # type: ignore[attr-defined]
 _kv_interface_mod.MambaSpec = _FakeMambaSpec  # type: ignore[attr-defined]
-_kv_interface_mod.RSWASpec = type("RSWASpec", (_FakeSlidingWindowSpec,), {})
-_kv_interface_mod.HiddenStateCacheSpec = type("HiddenStateCacheSpec", (_FakeKVCacheSpec,), {})
-_kv_interface_mod.UniformTypeKVCacheSpecs = _FakeUniformTypeKVCacheSpecs  # type: ignore[attr-defined]
-_kv_interface_mod.KVCacheGroupSpec = _FakeKVCacheGroupSpec  # type: ignore[attr-defined]
+_kv_interface_mod.HiddenStateCacheSpec = type("HiddenStateCacheSpec", (_FakeMLAAttentionSpec,), {})
+_kv_interface_mod.ManagerConfig = _FakeManagerConfig  # type: ignore[attr-defined]
+_kv_interface_mod.KVCacheLayerConfig = _FakeKVCacheLayerConfig  # type: ignore[attr-defined]
+_kv_interface_mod.KVCacheGroup = _FakeKVCacheGroup  # type: ignore[attr-defined]
+_kv_interface_mod.PrefixLookupGroup = _FakePrefixLookupGroup  # type: ignore[attr-defined]
 _kv_interface_mod.KVCacheConfig = _FakeKVCacheConfig  # type: ignore[attr-defined]
 _kv_interface_mod.KVCacheTensor = _FakeKVCacheTensor  # type: ignore[attr-defined]
-
-
-class _FakeKVCacheSpecRegistry:
-    @classmethod
-    def get_manager_class(cls, kv_cache_spec):
-        if isinstance(kv_cache_spec, _FakeSlidingWindowSpec):
-            return _FakeSlidingWindowManager
-        return _FakeSingleTypeKVCacheManager
-
-
-if _MOCK_VLLM_DEPS:
-    sys.modules["vllm.v1.kv_cache_spec_registry"].KVCacheSpecRegistry = _FakeKVCacheSpecRegistry  # type: ignore[attr-defined]
 
 _sched_output_mod: Any = sys.modules["vllm.v1.core.sched.output"] if _MOCK_VLLM_DEPS else types.SimpleNamespace()
 _sched_output_mod.NewRequestData = MagicMock  # type: ignore[attr-defined]

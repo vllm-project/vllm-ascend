@@ -1,34 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
 from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
-from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-)
-
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    KVCacheSpecRegistry,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    legacy_allocation_blocks,
-    legacy_block_table_width,
 )
 
 
@@ -38,51 +25,6 @@ class AlignedKVCacheTensor(KVCacheTensor):
 
     logical_size: int
     alignment: int
-
-
-def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
-    """Apply the configured override when an Ascend caller starts from bytes."""
-    override = vllm_config.cache_config.num_gpu_blocks_override
-    return num_blocks if override is None else override
-
-
-def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
-    """Return the MLA compression ratio across vLLM cache-spec APIs."""
-    return kv_cache_spec.tokens_per_state
-
-
-def is_circular_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
-    """Resolve the fixed-block addressing capability through grouped specs."""
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        specs = tuple(kv_cache_spec.kv_cache_specs.values())
-        return bool(specs) and all(is_circular_kv_cache_spec(spec) for spec in specs)
-    return isinstance(kv_cache_spec, CircularBufferSpec) or getattr(kv_cache_spec, "is_circular", False)
-
-
-def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
-    """Resolve cacheability through uniform wrappers.
-
-    ``prefix_cacheable`` is the upstream API on the lanes that define it; the
-    release lane predates it, so an unset attribute means cacheable.
-    """
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        return all(is_prefix_cacheable(spec) for spec in kv_cache_spec.kv_cache_specs.values())
-    return bool(getattr(kv_cache_spec, "prefix_cacheable", True)) and bool(
-        getattr(kv_cache_spec, "participates_in_prefix_caching", True)
-    )
-
-
-def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
-    """Spell one optional field out for a constructor that declares it.
-
-    Used for the fields upstream adds to the sliding-window specs and their
-    caches over time -- ``extra_retained_tokens`` on the spec, ``bounded_replay``
-    on both the spec and the SWA cache (vLLM #56227). Naming such a keyword
-    unconditionally is a ``TypeError`` on a lane that does not have it, and this
-    repository supports two: main, which grows the fields, and the release tag,
-    which never does. Probing the owner keeps that decision in one place.
-    """
-    return {name: value} if name in inspect.signature(owner).parameters else {}
 
 
 # The architectures bounded replay was written for. Upstream wires the feature
@@ -128,16 +70,15 @@ def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | 
     ``build_replay_swa_visible_lens`` in ``attention/dsa_v41.py`` for the read
     side and ``npu_sparse_flash_mla``'s band path for the clamp.
     """
-    if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
+    if not supports_bounded_replay(vllm_config.model_config):
         # Upstream wires the feature into the DeepSeek-V4.1 tree only -- the V4
         # tree's attention layer never reads the switch -- so a V4 model is
         # silent here too: the feature is not part of this model, and no user
         # can have turned it on for it.
         return False
-    # The switch is absent from release lanes without bounded replay. PCP and
-    # DP share the same cache contract; decoder batch coordination is handled
-    # by DecoderReplayState rather than disabling the cache feature here.
-    return bool(getattr(cache_config, "swa_bounded_replay", False))
+    # PCP and DP share the same cache contract; decoder batch coordination is
+    # handled by DecoderReplayState rather than disabling the cache feature here.
+    return bool(cache_config.swa_bounded_replay) if cache_config is not None else False
 
 
 def requires_padded_page_layout(kv_cache_specs: Iterable[KVCacheSpec]) -> bool:
@@ -159,7 +100,7 @@ def requires_padded_page_layout(kv_cache_specs: Iterable[KVCacheSpec]) -> bool:
     state_specs = [spec for spec in specs if isinstance(spec, MambaSpec)]
     if not state_specs:
         return False
-    if not any(getattr(spec, "page_size_padded", None) is not None for spec in state_specs):
+    if not any(spec.page_size_padded is not None for spec in state_specs):
         return False
     return any(getattr(spec, "indexes_kv_by_block_stride", False) for spec in specs)
 
@@ -222,8 +163,6 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
     # TP ranks hold the full latent vector, including quantization scales.
     max_tp_shards: int | None = 1
-    is_draft: bool = field(default=False, compare=False)
-    non_causal_multi_token_decode: bool = False
 
     # Query-head metadata must not shadow upstream num_heads, which describes
     # physical cache heads (1 for MLA) and drives layout stride calculation.
@@ -269,7 +208,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     def supports_single_raw_backing(self) -> bool:
         """Whether this geometry can be exposed from one raw MLA backing."""
         return (
-            get_kv_cache_compression_ratio(self) == 1
+            self.tokens_per_state == 1
             and self.model_version is None
             and not self.indexes_kv_by_block_stride
             and not self.cache_sparse_sfa_c8
@@ -288,60 +227,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     def unpadded_page_size_bytes(self) -> int:
         return self.real_page_size_bytes
 
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        # Uniformity probes may include indexer specs, which share the upstream
-        # MLA base class but do not have the main cache's layout metadata.
-        assert all(isinstance(spec, AscendMLAAttentionSpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be AscendMLAAttentionSpec."
-        )
-        ascend_layouts = {
-            (
-                spec.scale_dim,
-                spec.num_query_heads,
-                spec.kv_lora_rank,
-                spec.qk_rope_head_dim,
-                spec.scale_dtype,
-                spec.cache_sparse_sfa_c8,
-                spec.cache_sparse_sfa_turboquant,
-                spec.cache_sparse_sfa_hif8,
-                spec.store_on_host,
-                spec.alignment,
-                get_kv_cache_compression_ratio(spec),
-                spec.indexes_kv_by_block_stride,
-                spec.dcp_sharded,
-            )
-            for spec in specs
-        }
-        assert len(ascend_layouts) == 1, (
-            "All attention layers in the same KV cache group must use the same Ascend KV cache layout."
-        )
-        non_causal_multi_token_decode_set = set(spec.non_causal_multi_token_decode for spec in specs)
-        assert len(non_causal_multi_token_decode_set) == 1, (
-            "Causal target layers and non-causal multi-token draft layers must use separate KV cache groups."
-        )
-        first_spec = specs[0]
-        assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
-        # A merged mixed group must remain in the target lookup. Per-layer
-        # draft ownership is retained by UniformTypeKVCacheSpecs where
-        # target and draft have distinct physical layouts.
-        return replace(first_spec, is_draft=all(spec.is_draft for spec in specs))
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        max_model_len = vllm_config.model_config.max_model_len
-        dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-        # Note(hc): each dcp rank only need save
-        # (max_model_len//dcp_world_size) tokens locally.
-        if self.dcp_sharded and dcp_world_size > 1:
-            max_model_len = cdiv(max_model_len, dcp_world_size)
-        return cdiv(max_model_len, self.block_size) * self.page_size_bytes
-
 
 @dataclass(frozen=True, kw_only=True)
-class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
+class AscendPackedAttentionSpec(AttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""
 
     @abstractmethod
@@ -372,13 +260,9 @@ class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     """KV cache spec for SFA indexer K/scale cache.
 
-    The scheduler should treat this as a full-attention-compatible cache so it
-    can share block ids with the MLA cache in the same UniformType group. The
-    indexer retains its own physical cache region, separate from the MLA cache.
+    Shares block IDs with the MLA cache when paired under the same manager
+    policy while keeping its own physical cache region.
     """
-
-    is_draft: bool = field(default=False, compare=False)
-    non_causal_multi_token_decode: bool = False
 
     # Indexer keys and their scales are replicated across TP ranks.
     max_tp_shards: int | None = 1
@@ -392,12 +276,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(
@@ -423,85 +301,9 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         num_heads_per_page = (self.block_size // self.indexer_cp_size) * self.num_kv_heads
         return num_heads_per_page * self.state_content_size_bytes
 
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be AscendSFAIndexerCacheSpec."
-        )
-        scale_dim_set = set(spec.scale_dim for spec in specs)
-        scale_dtype_set = set(spec.scale_dtype for spec in specs)
-        cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
-        cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
-        sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
-        assert len({(spec.dcp_sharded, spec.indexer_cp_size) for spec in specs}) == 1
-        assert (
-            len(scale_dim_set) == 1
-            and len(scale_dtype_set) == 1
-            and len(cache_sparse_li_c8_set) == 1
-            and len(cache_sparse_li_c4_set) == 1
-            and len(sfa_dcp_replicated_indexer_size_set) == 1
-        ), (
-            "All SFA indexer cache layers in the same KV cache group must use "
-            "the same dtype, scale layout, quantization method, LI quant flags "
-            "and DCP replication size."
-        )
-        # Preserve Core's role, padding and stride alignment, and reuse its
-        # standard-field validation before restoring the Ascend-only fields.
-        merged = specs[0]
-        assert all(spec == merged for spec in specs), "All SFA indexer layers must use the same cache layout."
-        return replace(
-            merged,
-            scale_dim=scale_dim_set.pop(),
-            scale_dtype=scale_dtype_set.pop(),
-            cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
-            cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
-            sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
-            indexer_cp_size=specs[0].indexer_cp_size,
-        )
-
 
 @dataclass(frozen=True, kw_only=True)
-class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
-    """Sliding window attention with MLA cache format."""
-
-    cache_dtype_str: str | None = None
-    # DeepseekV4-only: see MLAAttentionSpec.model_version.
-    alignment: int | None = None  # Default to None for no padding.
-    model_version: str | None = None
-    indexes_kv_by_block_stride: bool = False
-    bounded_replay: bool = False
-    is_draft: bool = False
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return not self.bounded_replay
-
-    @property
-    def prefix_replay_tokens(self) -> int:
-        return self.sliding_window if self.bounded_replay else 0
-
-    def __post_init__(self):
-        pass
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be AscendSlidingWindowMLASpec."
-        )
-        assert len({spec.alignment for spec in specs}) == 1
-        assert len({spec.indexes_kv_by_block_stride for spec in specs}) == 1
-        assert len({spec.bounded_replay for spec in specs}) == 1, (
-            "All sliding-window layers must use the same replay policy."
-        )
-        assert len({spec.extra_retained_tokens for spec in specs}) == 1, (
-            "All sliding-window layers must use the same retained token count."
-        )
-        assert all(spec == specs[0] for spec in specs), "All sliding-window layers must use the same cache layout."
-        return specs[0]
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
+class AscendIndexerKPoolTailSpec(AttentionSpec):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
     ``block_size`` is the logical pool size (``compress_ratio``), while
@@ -513,15 +315,11 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     ring_capacity: int
     dcp_sharded: bool = False
     model_version: str = "glm5_next"
-    cache_role: str = "indexer_tail"
+    cache_role: str = "indexer_tail"  # type: ignore[assignment]
     indexes_kv_by_block_stride: bool = True
 
     @property
-    def is_circular(self) -> bool:
-        return True
-
-    @property
-    def prefix_cacheable(self) -> bool:
+    def uses_slot_mapping(self) -> bool:
         return False
 
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
@@ -543,77 +341,3 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
             raise ValueError("Tail ring capacity must be at least the compression ratio, which must exceed one.")
         if self.block_size != self.compress_ratio:
             raise ValueError("Tail logical block size must equal the compression ratio.")
-        if self.sliding_window != self.compress_ratio:
-            raise ValueError("Tail sliding_window describes the logical pool size and must equal compress_ratio.")
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, cls) for spec in specs)
-        first = specs[0]
-        assert all(spec == first for spec in specs), "All indexer tails must use the same cache layout."
-        return replace(first)
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        del vllm_config
-        return self.page_size_bytes
-
-    def max_admission_blocks_per_request(self, max_in_flight_tokens: int, max_model_len: int) -> int:
-        return 1
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return 1
-
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(
-            isinstance(spec, AscendIndexerKPoolTailSpec)
-            and spec.block_size == self.block_size
-            and spec.compress_ratio == self.compress_ratio
-            and spec.ring_capacity == self.ring_capacity
-            for spec in kv_cache_specs.values()
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendCircularBufferSpec(CircularBufferSpec):
-    """Circular state whose physical pages participate in Ascend KV zeroing."""
-
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
-
-
-def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendCircularBufferSpec,
-        manager_class=AscendCircularBufferManager,
-        uniform_type_base_spec=AscendCircularBufferSpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMLAAttentionSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSFAIndexerCacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSlidingWindowMLASpec,
-        manager_class=SlidingWindowManager,
-        uniform_type_base_spec=SlidingWindowMLASpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendIndexerKPoolTailSpec,
-        manager_class=KpoolTailManager,
-        uniform_type_base_spec=AscendIndexerKPoolTailSpec,
-    )
