@@ -150,40 +150,23 @@ def test_deep_ep_host_storage_probe(monkeypatch, mode, expected):
     if mode == "missing":
         monkeypatch.setitem(sys.modules, "deep_ep", None)
     else:
-        if mode == "flag_true":
+        buffer_cls: type
+        if mode in ("flag_true", "flag_false"):
 
-            class Buf:
-                SUPPORTS_CPU_RDMA_STORAGE = True
+            class FlaggedBuffer:
+                SUPPORTS_CPU_RDMA_STORAGE = mode == "flag_true"
 
-        elif mode == "flag_false":
-
-            class Buf:
-                SUPPORTS_CPU_RDMA_STORAGE = False
-
-        elif mode == "hbm_only":
-
-            class Buf:
-                def __init__(
-                    self,
-                    group,
-                    num_gpu_bytes,
-                    num_rdma_storage_bytes,
-                    use_cpu_rdma_storage,
-                    num_allocated_qps,
-                    qp_depth,
-                ):
-                    if use_cpu_rdma_storage:
-                        raise NotImplementedError
-
+            buffer_cls = FlaggedBuffer
         elif mode == "legacy_no_kwarg":
 
-            class Buf:
+            class LegacyBuffer:
                 def __init__(self, group, num_gpu_bytes, num_rdma_storage_bytes, num_allocated_qps, qp_depth):
                     pass
 
+            buffer_cls = LegacyBuffer
         else:
 
-            class Buf:
+            class ProbeBuffer:
                 def __init__(
                     self,
                     group,
@@ -193,10 +176,14 @@ def test_deep_ep_host_storage_probe(monkeypatch, mode, expected):
                     num_allocated_qps,
                     qp_depth,
                 ):
+                    if mode == "hbm_only" and use_cpu_rdma_storage:
+                        raise NotImplementedError
                     assert num_gpu_bytes > 0
 
+            buffer_cls = ProbeBuffer
+
         monkeypatch.setitem(
-            sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=Buf, get_physical_domain_size=lambda _: (1, 8))
+            sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=buffer_cls, get_physical_domain_size=lambda _: (1, 8))
         )
 
     assert deep_ep_host_storage_supported() is expected
