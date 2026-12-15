@@ -245,33 +245,22 @@ class TestGumbelSampling:
             f"Low temp winner count ({low_temp_winner_count}/{num_trials}) should be >90%"
         )
 
-    @pytest.mark.parametrize(
-        "num_tokens,num_reqs,vocab_size",
-        [
-            (4, 4, 32000),
-            (8, 4, 32000),
-        ],
-    )
-    def test_gumbel_sample_mixed_temperature(self, num_tokens, num_reqs, vocab_size):
-        """Mix of temp=0 and temp>0: temp=0 tokens must be greedy."""
+    def test_gumbel_sample_mixed_temperature(self):
+        """Repeated request slots must select the right temperature and seed for every token."""
         torch.manual_seed(11)
-        logits = torch.randn(num_tokens, vocab_size, dtype=torch.float32, device=DEVICE)
-        # identity mapping: token i -> request i (for simplicity)
-        expanded_idx_mapping = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
-        temperature = torch.rand(num_tokens, dtype=torch.float32, device=DEVICE) + 0.5
-        # force first half to greedy
-        temperature[: num_tokens // 2] = 0.0
-        seed = torch.randint(0, 2**31, (num_tokens,), dtype=torch.int64, device=DEVICE)
-        pos = torch.arange(num_tokens, dtype=torch.int32, device=DEVICE)
+        mapping = torch.tensor([2, 0, 3, 1, 2, 0, 3, 1], dtype=torch.int32, device=DEVICE)
+        temperature = torch.tensor([0.0, 0.0, 0.7, 1.3], dtype=torch.float32, device=DEVICE)
+        seed = torch.tensor([11, 23, 37, 41], dtype=torch.int64, device=DEVICE)
+        logits = torch.randn(mapping.numel(), 32000, dtype=torch.float32, device=DEVICE)
+        pos = torch.arange(mapping.numel(), dtype=torch.int32, device=DEVICE)
 
-        sampled = gumbel_sample(logits, expanded_idx_mapping, temperature, seed, pos, apply_temperature=False)
-        torch.npu.synchronize()
-
-        greedy = logits.argmax(dim=-1)
-        for tok in range(num_tokens // 2):
-            assert sampled[tok].item() == greedy[tok].item(), (
-                f"Token {tok} (temp=0) should be greedy: got {sampled[tok].item()}, expected {greedy[tok].item()}"
-            )
+        sampled = gumbel_sample(logits, mapping, temperature, seed, pos, apply_temperature=True)
+        # Materialize one request per token, keeping its seed and position unchanged.
+        per_token_temp = temperature[mapping]
+        expected = gumbel_sample(logits, pos, per_token_temp, seed[mapping], pos, apply_temperature=True)
+        assert torch.equal(sampled, expected)
+        greedy = per_token_temp == 0
+        assert torch.equal(sampled[greedy], logits.argmax(dim=-1)[greedy])
 
     def test_gumbel_sample_expanded_idx_mapping(self):
         """Multiple tokens mapping to the same request must work correctly."""

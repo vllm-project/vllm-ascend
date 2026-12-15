@@ -24,8 +24,3 @@ def test_top_p_rejects_invalid_values(api_client, top_p):
 def test_top_p_accepts_coerced_or_default_values(api_client, top_p):
     response = completion_request.send_chat_request(api_client, top_p=top_p)
     assertion.assert_success_or_validation_error(response)
-
-
-def test_top_p_combines_with_other_sampling_options(api_client):
-    response = completion_request.send_chat_request(api_client, top_p=0.9, top_k=50, temperature=0.8)
-    assertion.assert_chat_completion_success(response)

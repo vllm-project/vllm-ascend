@@ -1,0 +1,6 @@
+pr: 26008
+entries:
+  - category: bugfix
+    text: Top-k filtering on Ascend now applies a custom `mask_value` to excluded
+      negative infinities even when the smallest finite logit is at the cutoff.
+      Sampling with the default mask is unchanged.

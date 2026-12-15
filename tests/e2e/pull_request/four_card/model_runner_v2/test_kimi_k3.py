@@ -2,11 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Kimi-K3 Model Runner V2 PR smoke coverage.
 
-The MRV1 Kimi-K3 tests already build the smallest useful local model and cover
-the model-specific execution paths.  Reuse the model builder and scenario helpers here
-so MRV1 and MRV2 keep the same functional coverage.  These are deliberately
-functional smoke tests: the local models use dummy weights and do not replace
-the full-checkpoint nightly GPQA or AISBench jobs.
+The four-card Kimi module provides the model builder and shared scenarios.
+Run each smoke scenario here once with dummy weights. The nightly GPQA and
+AISBench jobs use full checkpoints to measure accuracy.
 """
 
 import json

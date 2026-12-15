@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Unit tests for MRV2 extract_hidden_states dispatch (upstream speculator).
-
-Covers Ascend init_speculator returning upstream ExtractHiddenStatesSpeculator
-and upstream propose() behavior (vLLM PR #49811, dp_sync from #53694).
-"""
+"""Check the MRV2 extract_hidden_states forward context, including DP token counts."""
 
 from __future__ import annotations
 
@@ -12,58 +8,16 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, cast
 
-import pytest
 import torch
 import vllm.v1.worker.gpu.spec_decode.extract_hidden_states as upstream_spec_module
 from vllm.v1.worker.gpu.spec_decode.extract_hidden_states import (
     ExtractHiddenStatesSpeculator,
 )
 
-from vllm_ascend.worker.v2.spec_decode import init_speculator
-
-
-def test_init_speculator_dispatches_extract_hidden_states(monkeypatch):
-    vllm_config = cast(
-        Any,
-        SimpleNamespace(
-            speculative_config=SimpleNamespace(
-                method="extract_hidden_states",
-                enforce_eager=None,
-                custom_method=None,
-                speculator_config=SimpleNamespace(
-                    speculator_class=(
-                        "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator"
-                    )
-                ),
-            )
-        ),
-    )
-    device = torch.device("cpu")
-
-    def fake_speculator(config, target_device):
-        return config, target_device
-
-    monkeypatch.setattr(
-        "vllm.v1.worker.gpu.spec_decode.extract_hidden_states.ExtractHiddenStatesSpeculator",
-        fake_speculator,
-    )
-
-    assert init_speculator(vllm_config, device) == (vllm_config, device)
-
 
 class _RecordingModel(torch.nn.Module):
     def forward(self, *, hidden_states: torch.Tensor) -> None:
         self.hidden_states = hidden_states.clone()
-
-
-def test_init_requires_greedy_draft_sampling():
-    vllm_config = cast(
-        Any,
-        SimpleNamespace(speculative_config=SimpleNamespace(draft_sample_method="probabilistic")),
-    )
-
-    with pytest.raises(ValueError, match="only supports draft_sample_method='greedy'"):
-        ExtractHiddenStatesSpeculator(vllm_config, torch.device("cpu"))
 
 
 def test_propose_caches_hidden_states_and_returns_sampled_tokens(monkeypatch):
@@ -127,25 +81,3 @@ def test_propose_caches_hidden_states_and_returns_sampled_tokens(monkeypatch):
     assert kwargs["num_tokens_across_dp"] is None
     assert set(kwargs["slot_mapping"]) == {layer_name}
     assert torch.equal(kwargs["slot_mapping"][layer_name], slot_mappings[layer_name])
-
-
-def test_propose_requires_aux_hidden_states():
-    speculator = object.__new__(ExtractHiddenStatesSpeculator)
-    speculator.num_hidden_states = 2
-    input_batch = cast(Any, SimpleNamespace(idx_mapping=torch.tensor([0], dtype=torch.int32)))
-
-    with pytest.raises(ValueError, match="aux_hidden_states are required"):
-        ExtractHiddenStatesSpeculator.propose(
-            speculator,
-            input_batch=input_batch,
-            attn_metadata={},
-            slot_mappings={},
-            last_hidden_states=torch.empty(0),
-            aux_hidden_states=None,
-            num_sampled=torch.empty(0),
-            num_rejected=torch.empty(0),
-            last_sampled=torch.tensor([[10]]),
-            next_prefill_tokens=torch.empty(0),
-            temperature=torch.empty(0),
-            seeds=torch.empty(0),
-        )

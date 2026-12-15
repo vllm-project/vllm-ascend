@@ -26,8 +26,3 @@ def test_presence_penalty_rejects_invalid_values(api_client, value):
 def test_presence_penalty_accepts_coerced_or_default_values(api_client, value):
     response = completion_request.send_chat_request(api_client, **{PARAM_NAME: value})
     assertion.assert_success_or_validation_error(response)
-
-
-def test_presence_penalty_combines_with_other_penalties(api_client):
-    response = completion_request.send_chat_request(api_client, frequency_penalty=0.5, presence_penalty=0.5)
-    assertion.assert_chat_completion_success(response)

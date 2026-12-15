@@ -300,9 +300,9 @@ class TestC8MXFPPerStepDerivations(TestBase):
         self.assertIs(first[1], second[1])
 
     def test_lengths_are_sanitized(self):
-        # -1 padding clamps to 0, and cummax keeps the boundaries monotonic
-        # so cu_seqlens_q[-1] still equals the token total.
-        self.attn_metadata.query_start_loc_gpu = torch.tensor([0, 4, 8, -1, -1], dtype=torch.int32)
+        # A stale boundary from a larger batch must clamp to the current
+        # token count before cummax repairs the trailing -1 padding.
+        self.attn_metadata.query_start_loc_gpu = torch.tensor([0, 4, 8, 16, -1], dtype=torch.int32)
         self.attn_metadata.seq_lens_gpu = torch.tensor([10, 20, 0, 0], dtype=torch.int32)
         cu_seqlens_q, seqused_kv = self.impl._qfa_step_lengths(self.attn_metadata, 8)
         self.assertEqual(cu_seqlens_q.tolist(), [0, 4, 8, 8, 8])
@@ -377,17 +377,6 @@ class TestC8MXFPQfaMetadataPlan(TestBase):
         return plans, invocations
 
     def test_one_plan_serves_every_layer(self):
-        plans, invocations = self._plans([{}] * self.LAYERS_PER_STEP)
-        self.assertEqual(len(invocations), 1)
-        for plan in plans[1:]:
-            self.assertIs(plan, plans[0])
-
-    def test_capture_shares_the_plan_too(self):
-        # Regression guard for the code this replaced: the old design
-        # bypassed the cache whenever a capture was in flight, which put one
-        # AICPU op per layer into the captured graph and replayed all of
-        # them every step. The shared derivation now runs inside the
-        # captured region by construction -- there is no bypass path left.
         plans, invocations = self._plans([{}] * self.LAYERS_PER_STEP)
         self.assertEqual(len(invocations), 1)
         for plan in plans[1:]:
