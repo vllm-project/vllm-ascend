@@ -54,7 +54,7 @@
 /.github/agent-review/L2/model-tutorial/ @liqian79
 /.github/agent-review/L2/feature-guide/ @liqian79
 /.github/agent-review/L2/release-note/ @wangxiyuan
-/.github/agent-review/L2/rl/ @Ronald1995 @Liccol
+/.github/agent-review/L2/rl/ @Ronald1995 @Annarine @Liccol
 /.github/agent-review/L2/speculative-decoding-common/ @drslark @slippersss @ShyRa1n @Biuapha @lijiahang226
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
 /.github/agent-review/L2/replay-ssm/ @drslark @ShyRa1n @Biuapha @lijiahang226
@@ -81,7 +81,7 @@
 
 # examples
 /examples/ @MrZ20 @wangxiaoteng888 @nwpu-zxr
-/examples/rl/ @Ronald1995 @Liccol
+/examples/rl/ @Ronald1995 @Annarine @Liccol
 /examples/rfork/ @yangsonglin13
 
 # c++ source code
@@ -339,7 +339,7 @@
 # tests
 /tests/ @wenjun91 @CuixyHW
 # RLHF e2e tests
-/tests/e2e/common/rlhf/ @Ronald1995 @Liccol
+/tests/e2e/common/rlhf/ @Ronald1995 @Annarine @Liccol
 /tests/e2e/nightly @wenjun91 @CuixyHW
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
