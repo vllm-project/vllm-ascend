@@ -2369,30 +2369,20 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     models = get_current_hardware_profile().flash_attn_npu_3_models
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
         return True
-    if QWEN_FA3_TARGETS.isdisjoint(architectures):
+    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
-
-    # The loaders retain the target model config while constructing the draft.
     model_tag = getattr(backends, "model_tag", None)
-    spec = config.speculative_config
-    draft = getattr(spec, "draft_model_config", None)
-    draft_architectures = (draft.architectures or ()) if draft is not None else ()
-    method = getattr(spec, "method", None)
-
-    # A2 keeps the existing DFlash2 target and draft routes.
-    if FlashAttentionNpu3Model.QWEN_DFLASH2_ONLY in models:
-        return (
-            model_tag in ("backbone", "dflash_head")
-            and method == "dflash"
-            and "DFlash2DraftModel" in draft_architectures
-        )
-    if FlashAttentionNpu3Model.QWEN not in models:
-        return False
     if model_tag == "backbone":
         return True
-    if model_tag == "dflash_head" and method == "dflash":
+
+    # Both loaders retain the target model config while constructing the draft.
+    spec = config.speculative_config
+    if spec is None or spec.draft_model_config is None:
+        return False
+    draft_architectures = spec.draft_model_config.architectures or ()
+    if model_tag == "dflash_head" and spec.method == "dflash":
         return bool({"DFlashDraftModel", "DFlash2DraftModel"}.intersection(draft_architectures))
-    return model_tag == "dspark_head" and method == "dspark" and "Qwen3DSparkModel" in draft_architectures
+    return model_tag == "dspark_head" and spec.method == "dspark" and "Qwen3DSparkModel" in draft_architectures
 
 
 def _validate_fa3_backend(key, _attn_selector_config):

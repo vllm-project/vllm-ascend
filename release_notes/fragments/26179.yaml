@@ -2,9 +2,8 @@ pr: 26179
 entries:
   - category: config
     text: >-
-      Supported Qwen targets on A3 now default to FA3 for full
+      Supported Qwen targets on A2 and A3 now default to FA3 for full
       attention regardless of speculative decoding method. Compatible
       DFlash, DFlash2 and Qwen DSpark draft layers also use FA3 when
       flash_attn_npu_3 and a compatible KV cache are available. Greedy
-      token choices can differ from earlier FIA runs. A2 keeps its existing
-      DFlash2 support.
+      token choices can differ from earlier FIA runs.

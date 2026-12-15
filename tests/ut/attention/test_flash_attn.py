@@ -372,11 +372,11 @@ def test_qwen_dflash2_keeps_fa3(select_qwen_backend, device, tag, target):
     assert select_qwen_backend(device, target, "dflash", "DFlash2DraftModel", tag) == FA3
 
 
+@pytest.mark.parametrize("device", ["A2", "A3"])
 @pytest.mark.parametrize(
     "target,method,draft,tag",
     [
         ("Qwen3_5ForConditionalGeneration", None, None, "backbone"),
-        ("Qwen3ForCausalLM", None, None, "backbone"),
         ("Qwen3_5MoeForConditionalGeneration", None, None, "backbone"),
         ("Qwen4ExpForCausalLM", None, None, "backbone"),
         ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "backbone"),
@@ -385,13 +385,23 @@ def test_qwen_dflash2_keeps_fa3(select_qwen_backend, device, tag, target):
         ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dspark_head"),
         ("Qwen3_5ForConditionalGeneration", "mtp", "Qwen3_5MTP", "backbone"),
         ("Qwen3_5ForConditionalGeneration", "ngram", None, "backbone"),
-        ("Qwen3ForCausalLM", "dflash", "DFlashDraftModel", "dflash_head"),
-        ("Qwen3ForCausalLM", "dspark", "Qwen3DSparkModel", "dspark_head"),
     ],
 )
-def test_qwen_fa3_expansion_is_a3_only(select_qwen_backend, target, method, draft, tag):
-    assert select_qwen_backend("A3", target, method, draft, tag) == FA3
-    assert select_qwen_backend("A2", target, method, draft, tag) == FIA
+def test_qwen_prefers_fa3(select_qwen_backend, device, target, method, draft, tag):
+    assert select_qwen_backend(device, target, method, draft, tag) == FA3
+
+
+@pytest.mark.parametrize("device,expected", [("A2", FIA), ("A3", FA3)])
+@pytest.mark.parametrize(
+    "method,draft,tag",
+    [
+        (None, None, "backbone"),
+        ("dflash", "DFlashDraftModel", "dflash_head"),
+        ("dspark", "Qwen3DSparkModel", "dspark_head"),
+    ],
+)
+def test_qwen3_respects_hardware_profile(select_qwen_backend, device, expected, method, draft, tag):
+    assert select_qwen_backend(device, "Qwen3ForCausalLM", method, draft, tag) == expected
 
 
 @pytest.mark.parametrize("device", ["A2", "A3"])
