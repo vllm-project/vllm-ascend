@@ -490,15 +490,8 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
 
 
 @pytest.mark.parametrize("local_batch", [False, True])
-def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch, local_batch):
-    state.config.parallel_config.data_parallel_size = 2
-    monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
-    monkeypatch.setattr(replay_mod, "get_dp_group", lambda: SimpleNamespace(rank_in_group=0, cpu_group=None))
-
-    def agree(values, group):
-        values[:, 1] = torch.tensor([1, 2])
-
-    monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)
+def test_idle_dp_rank_participates_when_peer_trims(synchronized_dp, local_batch):
+    state = synchronized_dp
     with skip_dp_batch_metadata() if local_batch else nullcontext():
         state.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
     assert state.layers.rows is None
