@@ -30,6 +30,7 @@ kernel, verifying the optimized parameter contract:
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase, main
+from unittest.mock import patch
 
 import torch
 import vllm  # noqa: F401 - Initialize vLLM before Ascend adaptors.
@@ -73,6 +74,41 @@ def make_state(slots=STATE_SLOTS, dtype=torch.bfloat16, fill=5.0):
 
 class TestFlaGdnPrefillAdaptor(TestCase):
     """Verify BaseDeviceAdaptor.fla_gdn_prefill forwards the kernel contract."""
+
+    def test_chunk64_layouts_keep_external_vk_state(self):
+        from vllm_ascend.device.device_op import BaseDeviceAdaptor
+
+        state = torch.arange(16 * 128 * 128, dtype=torch.float32).reshape(1, 16, 128, 128)
+        for tokens, supported, bht in (
+            (4095, True, False),
+            (4096, False, False),
+            (4096, True, False),
+            (4096, True, True),
+        ):
+            with (
+                self.subTest(tokens=tokens, supported=supported, bht=bht),
+                patch("vllm_ascend.device.device_op.get_current_hardware_profile") as profile,
+            ):
+                profile.return_value.supports.return_value = supported
+                q = torch.empty(1, 4, tokens, 128, dtype=torch.bfloat16).transpose(1, 2)
+                v = torch.empty(1, 16, tokens, 128, dtype=torch.bfloat16).transpose(1, 2)
+                gates = torch.zeros((1, 16, tokens) if bht else (1, tokens, 16))
+                use_kv = supported and tokens >= 4096
+
+                def fused(q, k, v, g, beta, use_kv=use_kv, bht=bht, **kwargs):
+                    self.assertEqual(kwargs["state_v_first"], not use_kv)
+                    self.assertEqual(beta.dtype, torch.float32 if bht else torch.bfloat16)
+                    internal = kwargs["initial_state"]
+                    self.assertTrue(internal.is_contiguous())
+                    torch.testing.assert_close(internal, state.transpose(-1, -2) if use_kv else state)
+                    return v, internal + 1
+
+                fused.supports_chunk64_bht = bht
+                _, final = BaseDeviceAdaptor.fla_gdn_prefill(
+                    q, q, v, gates, gates, state, 0.125, make_meta((0, tokens)), fused
+                )
+                self.assertTrue(final.is_contiguous())
+                torch.testing.assert_close(final, state + 1)
 
     # ------------------------------------------------------------------ #
     # 1. Kernel contract: all parameters match the A2/A3 optimized path.  #
