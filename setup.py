@@ -444,7 +444,7 @@ if envs.COMPILE_CUSTOM_KERNELS:
     ext_modules.append(
         Extension(
             "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
-            sources=["csrc/observability/runtime_guard/token_repeat/pattern_native.cpp"],
+            sources=["csrc/observability/token_repeat/pattern_native.cpp"],
             language="c++",
             # -fvisibility=hidden (pybind11 recommendation): smaller symbol
             # table; pybind module attrs are exported explicitly.
