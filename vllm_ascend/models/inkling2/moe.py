@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-
 import torch
 from torch import nn
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -11,6 +9,9 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import dequant_mx
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import dequantize_to_dtype
 from vllm.models.inkling2.quant_config import Inkling2QuantConfig
 
+from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
+from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 
@@ -97,14 +98,18 @@ class AscendInkling2MoE(nn.Module):
         rows = order // ids.shape[1]
         counts = flat.new_zeros(self.count)
         counts.scatter_add_(0, flat, torch.ones_like(flat))
-        group = SimpleNamespace(
+        weights = self.scheme.get_mlp_weights(self.layer)
+        if not isinstance(weights, MoEWeights):
+            weights = MoEWeights(w1=weights[0], w2=weights[1])
+        group = MoEMlpComputeInput(
             hidden_states=x[rows],
             layer=self.layer,
+            weights=weights,
+            quant=MoEQuantParams(quant_type=self.scheme.quant_type),
+            fusion=False,
             dynamic_scale=None,
             group_list=counts.cumsum(0),
             group_list_type=0,
-            need_trans=False,
-            lora_context=None,
             topk_scales=None,
         )
         gate, up = self.scheme.apply_gmm1(group).float().chunk(2, -1)
