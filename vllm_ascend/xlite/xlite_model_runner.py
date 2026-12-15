@@ -25,12 +25,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 from vllm.config import get_layers_from_vllm_config
-from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import is_hidden_state_cache_spec
 from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
@@ -104,10 +104,28 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
-        enable_sparse_sfa_c8 = self.vllm_config.cache_config.cache_dtype in ["fp8", "int8"]
-        enable_sparse_li_c8 = self.vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
-        if enable_sparse_sfa_c8 or enable_sparse_li_c8:
-            logger.error("xlite does not currently support Sparse SFA/LI C8.")
+        ascend = self.ascend_config
+        sfa_c8, li_c8 = ascend.enable_sparse_sfa_c8, ascend.enable_sparse_li_c8
+        if not (sfa_c8 or li_c8):
+            return
+
+        config = self.vllm_config
+        kv_dtype = config.cache_config.cache_dtype
+        index_dtype = config.attention_config.indexer_kv_dtype
+        if kv_dtype not in ("auto", "bfloat16", "int8") or index_dtype not in ("auto", "bf16", "int8"):
+            raise ValueError("xlite: only INT8 quantized caches are supported.")
+        if (
+            config.model_config.hf_text_config.model_type != "glm_moe_dsa"
+            or not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+        ):
+            raise ValueError("xlite: sparse C8 requires GLM DSA on A3.")
+        parallel = config.parallel_config
+        if parallel.prefill_context_parallel_size > 1 or parallel.decode_context_parallel_size > 1:
+            raise ValueError("xlite: sparse C8 does not support context parallelism.")
+        if config.attention_config.hisparse_config is not None or (li_c8 and ascend.sparse_kv_offload_config.enabled):
+            raise ValueError("xlite: sparse C8 does not support KV offload or HiSparse.")
+        if sfa_c8 and config.kv_transfer_config is not None:
+            raise ValueError("xlite: SFA-C8 does not support KV transfer.")
 
     @property
     def uniform_decode_query_len(self) -> int:
@@ -173,6 +191,10 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
             if is_hidden_state_cache_spec(spec)
         }
         by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
+        # DSA passes one slot mapping and block table for both cache families.
+        if self.ascend_config.enable_sparse_sfa_c8 or self.ascend_config.enable_sparse_li_c8:
+            if not (self.kv_caches_by_layer.keys() - drop).issubset(kv_cache_config.kv_cache_groups[0].layer_names):
+                raise ValueError("xlite: sparse C8 requires a shared block table for MLA and Indexer.")
         for name, cache in self.kv_caches_by_layer.items():
             if name in drop:
                 continue

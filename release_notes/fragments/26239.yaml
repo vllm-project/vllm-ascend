@@ -1,0 +1,8 @@
+pr: 26239
+entries:
+  - category: feature
+    text: >-
+      GLM DSA users on Ascend A3 can now enable INT8 caches with the XLite backend.
+      Use `--attention_config.indexer_kv_dtype int8` for the Lightning Indexer and
+      `--kv-cache-dtype int8` for sparse attention, independently or together.
+      Both options are opt-in; sparse attention requires an XLite build with packed SFA-C8 support.
