@@ -10,7 +10,11 @@ from collections.abc import Callable
 import torch
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import (
+    CUDAGraphMode,
+    decode_cudagraph_capture_max_tokens,
+    decode_cudagraph_capture_shapes,
+)
 from vllm.distributed.parallel_state import get_node_count
 
 from vllm_ascend.ascend_config import AscendCompilationConfig
@@ -26,6 +30,19 @@ STATIC_KERNEL_BLACKLIST = (
     "QuantLightningIndexer",  # glm5.2 950
     "PoolKeyIndexer",  # glm5.3-flash
 )
+
+
+def get_uniform_draft_capture_sizes(
+    vllm_config: VllmConfig, num_query_per_req: int, max_num_reqs: int
+) -> tuple[int, ...]:
+    """Resolve the token sizes for a draft with one uniform query width."""
+    compilation_config = vllm_config.compilation_config
+    shapes = decode_cudagraph_capture_shapes(
+        compilation_config.decode_cudagraph_capture_request_sizes or (),
+        {num_query_per_req: max_num_reqs},
+        decode_cudagraph_capture_max_tokens(compilation_config),
+    )
+    return tuple(num_reqs * query_len for num_reqs, query_len in shapes)
 
 
 def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool = False) -> None:

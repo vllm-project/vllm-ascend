@@ -31,6 +31,7 @@ from torch._inductor.decomposition import select_decomp_table
 from torch.fx import GraphModule
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import Range
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
@@ -102,6 +103,17 @@ def _compute_decode_cudagraph_batch_sizes(vllm_config: VllmConfig) -> list[int]:
     return sorted(x for x in capture_sizes if max_num_tokens >= x >= uniform_decode_query_len)
 
 
+def _static_kernel_decode_sizes(
+    vllm_config: VllmConfig, ascend_compilation_config: AscendCompilationConfig
+) -> list[int]:
+    sizes = _compute_decode_cudagraph_batch_sizes(vllm_config)
+    if vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY:
+        draft_sizes = ascend_compilation_config._draft_static_kernel_capture_sizes
+        if draft_sizes:
+            sizes = sorted(set(sizes).union(draft_sizes))
+    return sizes
+
+
 def _configure_backend(
     config: Any,
     ascend_compilation_config: AscendCompilationConfig,
@@ -140,7 +152,9 @@ def _configure_backend(
                     sym_range.extend(size for size in decode_sizes or [] if size not in sym_range)
                 options["_vllm_aclnn_static_kernel_sym_range"] = sym_range
             else:
-                options["_vllm_aclnn_static_kernel_sym_range"] = _compute_decode_cudagraph_batch_sizes(vllm_config)
+                options["_vllm_aclnn_static_kernel_sym_range"] = _static_kernel_decode_sizes(
+                    vllm_config, ascend_compilation_config
+                )
             if ascend_compilation_config.enable_super_kernel:
                 options["super_kernel_optimize"] = True
         process_kwargs_options(config, {"options": options})
@@ -154,7 +168,7 @@ def _configure_backend(
         if ascend_compilation_config.enable_static_kernel:
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
             config.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range = (
-                _compute_decode_cudagraph_batch_sizes(vllm_config)
+                _static_kernel_decode_sizes(vllm_config, ascend_compilation_config)
             )
 
 

@@ -30,6 +30,7 @@ except ImportError:
     )
 
 from vllm_ascend.compilation.compiler_interface import _configure_backend  # noqa: E402
+from vllm_ascend.compilation.static_kernel import get_uniform_draft_capture_sizes  # noqa: E402
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -48,6 +49,7 @@ def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
     ascend_compilation_config = SimpleNamespace(
         enable_static_kernel=True,
         enable_super_kernel=enable_super_kernel,
+        _draft_static_kernel_capture_sizes=None,
     )
     options = {}
 
@@ -119,6 +121,39 @@ def test_sym_range_covers_split_prefill_and_decode_grids():
 
     _configure_backend(SimpleNamespace(), ascend_compilation_config, vllm_config, process_kwargs_options)
     assert captured["_vllm_aclnn_static_kernel_sym_range"] == [1024, 2048, 16]
+
+
+@pytest.mark.parametrize("legacy_token_sizes", [[4, 8], [1, 2, 4, 8]])
+def test_full_decode_static_kernel_covers_target_and_uniform_draft(legacy_token_sizes):
+    """Use the resolved request grid even when the legacy token grid differs."""
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=legacy_token_sizes,
+            max_cudagraph_capture_size=8,
+            decode_cudagraph_capture_request_sizes=[1, 2, 4],
+            max_decode_cudagraph_capture_tokens=8,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    # At most two requests fit the draft token budget, even though the grid
+    # includes four. Two requests capture six draft tokens and eight target tokens.
+    draft_sizes = get_uniform_draft_capture_sizes(vllm_config, num_query_per_req=3, max_num_reqs=4)
+    assert draft_sizes == (3, 6)
+
+    config = SimpleNamespace(
+        enable_static_kernel=True,
+        enable_super_kernel=False,
+        _draft_static_kernel_capture_sizes=draft_sizes,
+    )
+    captured = {}
+
+    def process_kwargs_options(backend_config, payload):
+        captured.update(payload["options"])
+
+    _configure_backend(SimpleNamespace(), config, vllm_config, process_kwargs_options)
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [3, 4, 6, 8]
 
 
 def test_super_kernel_options_enabled():
