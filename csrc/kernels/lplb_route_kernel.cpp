@@ -77,25 +77,12 @@ __aicore__ inline void CopyInInt64(const LocalTensor<int64_t>& dst,
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// count_idx
-//
-// The two stream-ordered launches below replace a one-kernel
-// "every block rescans [0, its prefix end)" design.  The original spent
-// O(n * n_sms / 2) scalar histogram updates with the slowest block scanning
-// the whole input, which dominated the measured 59-840 us service range.  The
-// split keeps the observable contract identical (inclusive-prefix matrix rows
-// + grand total, segment semantics of ``split_and_align`` unchanged):
-//
-//  1. ``LplbCountSegKernel`` (grid = n_sms): block ``pid`` histograms ONLY its
-//     own segment ``[split(pid), split(pid + 1))`` into matrix row ``pid``;
-//     the segments chain exactly (``split(pid)`` is ``split(pid + 1)`` of the
-//     previous block), so the per-segment rows partition every prefix.
-//  2. ``LplbCountPrefixKernel`` (grid = 1): inclusive row prefix over the
-//     matrix (batched in the unified buffer, vector int32 adds) so row ``p``
-//     becomes the histogram of ``[0, split(p + 1))``; the last row is the
-//     total.  The launch boundary provides the cross-block ordering.
-// ---------------------------------------------------------------------------
+// The two stream-ordered launches below replace a one-kernel design where
+// every block rescanned ``[0, its prefix end)``: the slowest block scanned
+// the whole input (O(n * n_sms / 2) scalar updates), dominating the measured
+// 59-840 us service range.  The split keeps the observable contract
+// identical: per-segment rows partition every prefix because the segments
+// chain exactly (``split(pid)`` is the previous block's ``split(pid + 1)``).
 template <int32_t N_LOGICAL>
 __global__ __aicore__ void LplbCountSegKernel(GM_ADDR idx_addr, GM_ADDR matrix_addr,
                                               int32_t n_elements, int32_t n_sms, int32_t align)
@@ -221,9 +208,6 @@ __global__ __aicore__ void LplbCountPrefixKernel(GM_ADDR matrix_addr, GM_ADDR to
     DataCopyPad(total_gm, acc, copy_total);
 }
 
-// ---------------------------------------------------------------------------
-// map_idx
-// ---------------------------------------------------------------------------
 template <int32_t GROUP_SIZE, int32_t DUP_PER_RANK, bool Translate = false>
 __global__ __aicore__ void LplbMapIdxKernel(GM_ADDR mapping_idx_addr, GM_ADDR o_weight_addr,
                                             GM_ADDR workload_by_sm_addr, GM_ADDR o2r_addr,
@@ -413,9 +397,6 @@ __global__ __aicore__ void LplbMapIdxKernel(GM_ADDR mapping_idx_addr, GM_ADDR o_
     }
 }
 
-// ---------------------------------------------------------------------------
-// Launch wrappers (regular C functions, callable from the g++ plugin)
-// ---------------------------------------------------------------------------
 extern "C" {
 
 void launch_lplb_count_idx(GM_ADDR idx, GM_ADDR matrix_out, GM_ADDR total_out, int32_t n_elements,
@@ -634,25 +615,6 @@ extern "C" void ordered_map(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR 
     RealRoutesKernel<true,true><<<24,nullptr,stream>>>(ids,matrix,table,limits,out,n,experts,0);
 }
 
-// ---------------------------------------------------------------------------
-// Multi-replica weighted map (K replicas per expert, K in [2, 4]).
-//
-// Token-level band selection over per-replica cumulative weights: hash j into
-// [0, 1) with a golden-ratio multiplier, then pick the replica band whose
-// cumulative weight covers the hash.  Deviation from the exact weight split
-// was calibrated on mix7525 workloads over 30 rounds: slot-level max/mean
-// delta +0.0016, median per-slot relative deviation 1.8%.
-//
-// dav_c220 constraints (carried over from the v4 lessons):
-// - threshold comparisons run in the float domain (int32 vcmpvs only trusts
-//   EQ); Select only uses float-domain TENSOR_TENSOR; no cmpmask / scalar
-//   Select interference;
-// - Gather per-lane offsets are in BYTES, so every index is scaled by 4;
-// - stale lanes of the tail tile: the clamped index keeps gather in bounds
-//   and garbage-lane results never reach GM;
-// - phy value-domain contract: physical slot ids are small integers
-//   (|phy| < 2^24), lossless through a float-domain round-trip.
-// ---------------------------------------------------------------------------
 constexpr int32_t kV5HashA = static_cast<int32_t>(0x9E3779B1u);  // golden-ratio odd multiplier
 constexpr int32_t kV5InfBits = 0x7F800000;                        // float +INF bit pattern
 __global__ __aicore__ void RealRoutesMultiKernelV5(GM_ADDR ids_addr, GM_ADDR prefix_addr,

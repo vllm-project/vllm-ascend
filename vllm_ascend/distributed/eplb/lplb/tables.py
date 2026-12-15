@@ -260,16 +260,11 @@ def build_layer_tables(
     )
 
 
-# ---------------------------------------------------------------------------
-# Edge orientation and mappability.
-#
-# Kernel contract: every column of ``r2o`` is a full permutation, which is
-# equivalent to a maximum one-side degree of MAX_SIDE_DEG in the (origin
-# rank x copy rank) bipartite graph.  Orientation is a free variable (the
-# solver is symmetric in origin/copy), so an orientation exists iff the
-# undirected graph is balance-orientable.
-# ---------------------------------------------------------------------------
-
+# Kernel contract: every column of ``r2o`` is a full permutation, i.e. a
+# one-side degree of at most MAX_SIDE_DEG in the (origin rank x copy rank)
+# bipartite graph.  Orientation is a free variable (the solver is symmetric
+# in origin/copy), so an orientation exists iff the undirected graph is
+# balance-orientable.
 # One-side degree cap of an orientable edge set (kernel instantiates D=2).
 MAX_SIDE_DEG = 2
 # Edge count below which orientation is solved by exhaustive search (2^E
@@ -417,26 +412,6 @@ def layer_mappable(dep_layer: torch.Tensor, n_logical: int, ep_size: int) -> boo
     return orient_edges(pairs, ep_size) is not None
 
 
-# ---------------------------------------------------------------------------
-# Legal edge-subset extraction (adaptation-layer relaxation): map arbitrary
-# EPLB placements onto the kernel geometry.
-#
-# Free-form EPLB placements can have undirected incidence 3-7 on the edge
-# bipartite graph, beyond the kernel contract (r2o one-side degree <= 2),
-# which would make whole layers unmappable.  The relaxation: when an edge
-# set does not orient, drop cold edges greedily by heat until it does
-# (measured on real placement tables: 98.2-98.8% of the riding load is
-# retained; everything dropped is cold).  A dropped edge means a dead
-# copy: the physical deployment is untouched, LPLB simply does not ride
-# that edge and all of its traffic keeps the static binding (behaviour
-# identical to "the copy does not exist").
-#
-# Implementation operates on the global_expert_map level: dropping erases
-# the non-static-binding slot of the expert on a cloned map, and
-# ``build_layer_tables`` then demotes it to a single-instance fixed expert
-# automatically (f_mat[static rank] = 1.0, routing unchanged).
-# ---------------------------------------------------------------------------
-
 
 def reduce_to_mappable(
     global_expert_map: torch.Tensor,
@@ -444,6 +419,13 @@ def reduce_to_mappable(
     heat: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, int, int]:
     """Extract a legal edge subset: drop cold edges by heat until orientable.
+
+    Free-form EPLB placements can exceed the kernel contract (one-side
+    degree <= 2), which would make whole layers unmappable; the relaxation
+    keeps only the hot, orientable subset (measured on real placement
+    tables: 98.2-98.8% of the riding load retained, everything dropped is
+    cold).  A dropped edge is a dead copy: the deployment is untouched, its
+    traffic keeps the static binding.
 
     Args:
         global_expert_map: [ep_size, n_logical], values = local slot, -1

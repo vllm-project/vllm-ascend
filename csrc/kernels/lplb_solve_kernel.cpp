@@ -18,55 +18,31 @@
 
 /*!
  * \file lplb_solve_kernel.cpp
- * \brief Ascend C direct-launch implementation of ``kernel_solve``
- *        (LPLB commit 0490f79, ``lplb/resources/csrc-tmpl/minilp.cu`` L28-402).
+ * \brief Ascend C port of ``kernel_solve`` (LPLB commit 0490f79,
+ *        ``lplb/resources/csrc-tmpl/minilp.cu`` L28-402): one five-step
+ *        interior-point LP solve per EP group over the dup=2 edge view.
  *
- * Programming model: the CUDA kernel is a cooperative launch of ``n_group``
- * blocks that first scale the workload with a grid-wide barrier and then run
- * one five-step interior-point solve per block.  The port keeps the same two
- * phases but replaces the grid barrier with two stream-ordered launches:
+ * The reference's cooperative launch (scale phase + grid barrier) becomes two
+ * stream-ordered launches: :cpp:func:`LplbSolveScaleKernel` (grid = 1) writes
+ * ``global_workload = local_workload / max(local_workload)``;
+ * :cpp:func:`LplbSolveGroupsKernel` (grid = ``n_group``) runs one solve per
+ * block, the launch boundary replacing the grid barrier.
  *
- *  1. :cpp:func:`LplbSolveScaleKernel` (grid = 1) writes
- *     ``global_workload = local_workload / max(local_workload)``.
- *  2. :cpp:func:`LplbSolveGroupsKernel` (grid = ``n_group``) runs one EP group
- *     per block; the launch boundary makes the scaled workload of phase 1
- *     visible to every block without any cross-core synchronisation.
+ * Deviations from the CUDA source, all forced by the Vector-unit (SIMD, no
+ * SIMT threads, no device-side ``double``) or the 192 KB unified buffer:
  *
- * The per-group arithmetic is a transcription of the reference: ``dup_w``,
- * ``b``, the ``NC x NV`` constraint matrix (including the Big-M column),
- * ``c``, ``x = 1``, then five iterations of ``ax2 = a x^2``, ``ax2a = ax2 a^T``,
- * ``ax2c = ax2 c``, a ``NC x NC`` solve, ``r = sol a``, ``d = x (c - r)`` with
- * ``alpha = 0.999 / max(d)``, and ``x *= 1 - alpha d``; finally the residual,
- * the availability predicate, the 0.5 fallback and the in-place
- * ``avail_num += available`` accumulation.
+ *  * the ``NC x NC`` solve is a partial-pivot Gauss-Jordan elimination;
+ *  * ``ax2`` is never materialised for all rows at once (row ``i`` is built,
+ *    contracted, and moved into the augmented system immediately), keeping the
+ *    largest geometry (``NC = 96``, ``NV = 162``) inside the unified buffer;
+ *  * ``alpha`` is guarded for ``d_max <= 0`` (the reference divides by zero);
+ *  * ``r = A^T sol`` and the refinement residual use compensated
+ *    ("double-single") arithmetic -- see the compensated-section rationale
+ *    below; plain fp32 dots leave the last Newton step ~1e-2 off the fixed
+ *    point where the tolerance is 1e-3.
  *
- * Deviations from the CUDA source, all required by the confirmed constraints:
- *
- *  * The ``NC x NC`` solve is a partial-pivot Gauss-Jordan elimination built
- *    from Vector-unit primitives (SIMD, no SIMT threads, no device-side
- *    ``double``).
- *  * ``atomicAdd(avail_num, flag)`` becomes ``SetAtomicAdd<int32_t>()`` +
- *    ``DataCopyPad`` + ``DisableDmaAtomic()``; the accumulation is in place and
- *    not reset, as in the reference.
- *  * ``ax2`` is not materialised for all rows at once.  Row ``i`` is built,
- *    contracted against every row of ``a`` and against ``c``, and the results
- *    are moved into the augmented system immediately, which keeps the largest
- *    official geometry (``GROUP_SIZE = 32``, ``DUP_PER_RANK = 2``: ``NC = 96``,
- *    ``NV = 162``) inside the 192 KB unified buffer.
- *  * ``alpha`` is guarded for ``d_max <= 0`` (the reference divides by zero;
- *    the fp64 golden used for verification sets ``alpha = 0`` there).
- *  * The dual residual ``r = A^T sol`` and the residual of one iterative
- *    refinement of the ``NC x NC`` solve are accumulated with compensated
- *    ("double-single") arithmetic; the five-step iteration, the constants and
- *    the fp32 storage of every vector are unchanged.  The reference's plain
- *    fp32 dots leave the last Newton step (``alpha ~ 0.999/d_max`` with
- *    ``d_max ~ 1e-5``) amplifying rounding by ~1e5, which put the analytic
- *    uniform-workload case ~1e-2 away from its fixed point 0.5 instead of the
- *    required 1e-3; with the compensation the same kernel reaches ~1e-6.
- *
- * Structural parameters are compile-time constants per instantiation, covering
- * every confirmed topology: ``(GROUP_SIZE, DUP_PER_RANK)`` in
- * ``{(8,1), (8,2), (16,2), (32,1), (32,2)}``.
+ * Structural parameters are compile-time constants per instantiation:
+ * ``(GROUP_SIZE, DUP_PER_RANK)`` in ``{(8,1), (8,2), (16,2), (32,1), (32,2)}``.
  */
 
 #include "kernel_operator.h"
@@ -137,22 +113,14 @@ __aicore__ inline void SyncEvent()
     WaitFlag<event>(event_id);
 }
 
-// ---------------------------------------------------------------------------
-// Compensated ("double-single") scalar arithmetic
-//
-// The five-step iteration is a Newton method whose last step divides by a
-// ``d_max`` that is already ~1e-5, so it amplifies any rounding error of the
-// dual residual ``r = A^T sol`` by ~1e5.  With plain fp32 dots the analytic
-// uniform-workload case lands ~1e-2 away from its fixed point 0.5, while the
-// fp64 golden reaches 1e-9.  ``r`` and the refinement residual are therefore
-// accumulated with the error-free transformations of Dekker/Knuth: every
-// product and every sum keeps its exact rounding error in a second float, so
-// the residual carries ~48 mantissa bits while the solver stays fp32.
-//
-// The intermediates are ``volatile`` on purpose: a fused multiply-add on
-// ``high * high - product`` would round the error term itself and silently
-// disable the compensation.
-// ---------------------------------------------------------------------------
+// Compensated ("double-single") scalar arithmetic: the last Newton step
+// divides by ``d_max ~ 1e-5`` and thus amplifies rounding by ~1e5; plain
+// fp32 dots leave the uniform-workload fixed point ~1e-2 off where the
+// tolerance is 1e-3.  ``r = A^T sol`` and the refinement residual are
+// therefore accumulated with Dekker/Knuth error-free transformations (a
+// second float carries each product's and sum's exact rounding error, ~48
+// mantissa bits total).  The intermediates are ``volatile`` on purpose: an
+// FMA on ``high * high - product`` would round the error term itself.
 
 //! Veltkamp splitter ``2^12 + 1``.
 constexpr float kSplitFactor = 4097.0f;
@@ -683,9 +651,6 @@ __aicore__ inline bool GaussJordan(const LocalTensor<float>& aug, const LocalTen
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// Phase 1: global_workload = local_workload / max(local_workload)   (grid = 1)
-// ---------------------------------------------------------------------------
 __global__ __aicore__ void LplbSolveScaleKernel(GM_ADDR local_workload_addr,
                                                 GM_ADDR global_workload_addr, int32_t n_experts)
 {
@@ -728,20 +693,6 @@ __global__ __aicore__ void LplbSolveScaleKernel(GM_ADDR local_workload_addr,
     CopyOut1D(global_workload_gm, in_f32, n_experts);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 1 (fused variant): build the local workload in-kernel and normalise it
-//
-// The Python glue this replaces (planner ``_solve_npu``, five device ops per
-// call): ``wk.zero_(); wk[wk_idx] = (w_hist[wk_src] * wk_scale).to(int32)``
-// followed by the max-normalisation of the plain scale kernel.  The arithmetic
-// is bit-identical: the int32→float widening and the fp32 multiply are the same
-// IEEE operations torch launches, and the float→int32 store truncates toward
-// zero exactly like ``Tensor.to(torch.int32)`` (workload counts are
-// non-negative).  The fused variant additionally pre-fills ``o_weight`` with
-// the fallback probability so the groups kernel can scatter the raw view-space
-// ratios into it without a host-side ``fill_`` (the plain path never touches
-// ``o_weight``).
-// ---------------------------------------------------------------------------
 __aicore__ inline void ScatterNormalized(const LocalTensor<float>& local,
     const LocalTensor<int32_t>& hist, const LocalTensor<int32_t>& src_l,
     const LocalTensor<int32_t>& idx_l, const LocalTensor<float>& scale_l,
@@ -775,6 +726,14 @@ __aicore__ inline void ScatterNormalized(const LocalTensor<float>& local,
     }
 }
 
+// Fused variant of the plain scale kernel; bit-identical to the Python glue
+// it replaces (``wk.zero_(); wk[wk_idx] = (w_hist[wk_src] * wk_scale)
+// .to(int32)`` plus the same max-normalisation): the int32->float widening
+// and fp32 multiply are the same IEEE ops torch launches, and the float->int32
+// store truncates toward zero exactly like ``Tensor.to(torch.int32)`` (the
+// counts are non-negative).  It additionally pre-fills ``o_weight`` with the
+// fallback probability so the groups kernel can scatter ratios into it
+// without a host-side ``fill_``.
 template <bool WithPrefix, int Capacity = LPLB_SOLVE_N_LOGICAL>
 __global__ __aicore__ void LplbSolveScaleFusedKernel(GM_ADDR w_hist_addr, GM_ADDR wk_src_addr,
                                                      GM_ADDR wk_idx_addr, GM_ADDR wk_scale_addr,
@@ -857,9 +816,6 @@ __global__ __aicore__ void LplbSolveScaleFusedKernel(GM_ADDR w_hist_addr, GM_ADD
     CopyOut1D(o_weight_gm, ow, n_ow);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 2: one EP group per block, five-step interior point solve
-// ---------------------------------------------------------------------------
 template <int32_t GROUP_SIZE, int32_t DUP_PER_RANK, int Capacity=LPLB_SOLVE_N_LOGICAL, int MaxPhysical=LPLB_SOLVE_MAX_PHY_PER_BLOCK, bool InlineWorkload=false>
 __global__ __aicore__ void LplbSolveGroupsKernel(GM_ADDR global_workload_addr, GM_ADDR r2o_addr,
                                                  GM_ADDR phy2log_addr, GM_ADDR avail_num_addr,
@@ -1509,9 +1465,6 @@ __global__ __aicore__ void LplbSolveGroupsKernel(GM_ADDR global_workload_addr, G
     DisableDmaAtomic();
 }
 
-// ---------------------------------------------------------------------------
-// Launch wrappers (regular C functions, callable from the g++ plugin)
-// ---------------------------------------------------------------------------
 namespace {
 
 //! Five-way geometry dispatch of the groups kernel, shared by the plain and

@@ -180,10 +180,6 @@ __global__ __aicore__ void LplbReliefMultiKernel(GM_ADDR hist_addr, GM_ADDR plan
     DisableDmaAtomic();
 }
 
-// ---------------------------------------------------------------------------
-// Launch wrapper (regular C function, callable from the g++ plugin
-// translation unit).
-// ---------------------------------------------------------------------------
 extern "C" void launch_lplb_relief_route_multi(GM_ADDR hist, GM_ADDR plan, GM_ADDR avail,
                                                GM_ADDR weights, int32_t ranks, int32_t experts,
                                                int32_t entries, int32_t moves, int32_t slots,

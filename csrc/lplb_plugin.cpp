@@ -90,9 +90,6 @@ bool IsInstantiatedGeometry(int64_t group_size, int64_t dup_per_rank)
            (group_size == 32 && dup_per_rank == 2);
 }
 
-// ---------------------------------------------------------------------------
-// lplb_solve
-// ---------------------------------------------------------------------------
 std::tuple<torch::Tensor, torch::Tensor> SolveMeta(const torch::Tensor& local_workload,
                                                    const torch::Tensor& r2o,
                                                    const torch::Tensor& phy2log,
@@ -212,9 +209,6 @@ std::tuple<torch::Tensor, torch::Tensor> SolveNpu(const torch::Tensor& local_wor
     return {probs, global_workload};
 }
 
-// ---------------------------------------------------------------------------
-// lplb_solve_fused
-// ---------------------------------------------------------------------------
 //! Fused single-op variant of the planner's per-call glue: the scale phase
 //! builds ``wk`` from ``w_hist[wk_src] * wk_scale`` scattered at ``wk_idx``
 //! in-kernel, and the groups phase additionally scatters the raw view-space
@@ -387,9 +381,6 @@ std::tuple<torch::Tensor, torch::Tensor> SolveFusedNpu(const torch::Tensor& w_hi
     return {probs, global_workload};
 }
 
-// ---------------------------------------------------------------------------
-// lplb_count_idx
-// ---------------------------------------------------------------------------
 std::tuple<torch::Tensor, torch::Tensor> CountIdxMeta(const torch::Tensor& idx, int64_t n_sms,
                                                       int64_t block_dim)
 {
@@ -429,9 +420,6 @@ std::tuple<torch::Tensor, torch::Tensor> CountIdxNpu(const torch::Tensor& idx, i
     return {total, matrix};
 }
 
-// ---------------------------------------------------------------------------
-// lplb_map_idx / lplb_map_idx_translated
-// ---------------------------------------------------------------------------
 torch::Tensor MapIdxMeta(const torch::Tensor& mapping_idx, const torch::Tensor&,
                          const torch::Tensor&, const torch::Tensor&, const torch::Tensor&,
                          int64_t, int64_t)
@@ -555,10 +543,6 @@ torch::Tensor MapTranslatedMeta(const torch::Tensor& mapping_idx, const torch::T
     return torch::empty_like(mapping_idx, mapping_idx.options().dtype(torch::kInt32));
 }
 
-// ---------------------------------------------------------------------------
-// Unified route: lplb_route / lplb_route_prepare / lplb_route_finish
-// / lplb_route_ordered_map (extern "C" launchers of the route kernels)
-// ---------------------------------------------------------------------------
 extern "C" void real_count(GM_ADDR, GM_ADDR, int, int, int, void*);
 extern "C" void real_prefix(GM_ADDR, GM_ADDR, int, void*);
 extern "C" void real_map(GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, GM_ADDR, int, int, int, void*);
@@ -705,9 +689,6 @@ T ordered(const T& ids, const T& prefix, const T& table, const T& limits)
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// lplb_relief_finish_multi
-// ---------------------------------------------------------------------------
 // Fused hot-path op of the relief arm: solves the multi-replica split
 // weights from the freshly counted histogram, then maps the routed ids
 // through the multi-replica weighted map kernel -- one op call per layer
@@ -786,10 +767,6 @@ std::tuple<torch::Tensor, torch::Tensor> ReliefFinishMultiNpu(
 }  // namespace lplb
 }  // namespace vllm_ascend
 
-// ---------------------------------------------------------------------------
-// Operator registration (schemas + Meta + PrivateUse1 backends) in the
-// ``_C_ascend`` torch library namespace, same as the other direct-launch ops.
-// ---------------------------------------------------------------------------
 TORCH_LIBRARY_FRAGMENT(_C_ascend, m)
 {
     m.def("lplb_solve(Tensor local_workload, Tensor r2o, Tensor phy2log, Tensor avail_num, "
