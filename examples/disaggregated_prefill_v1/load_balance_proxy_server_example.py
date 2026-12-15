@@ -1204,6 +1204,11 @@ async def handle_completions_impl(api: str, request: Request):
     request_released = False
     try:
         req_data = await request.json()
+        if not isinstance(req_data, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Request body must be a JSON object.", "type": "invalid_request_error"}},
+            )
         if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
             # Upstream requests use fresh headers. Preserve the explicit session
             # in vLLM's body field, which takes precedence over the HTTP header.

@@ -360,6 +360,8 @@ class MemcacheBackend(Backend):
     ):
         # SDK support alone does not mean MemCache and the router select the
         # same node. Each connector must explicitly opt in to placement.
+        if extra_config is not None and not isinstance(extra_config, dict):
+            raise ValueError("kv_connector_extra_config must be a dictionary")
         mode = (extra_config or {}).get("session_affinity", "off")
         if mode not in ("off", "request", "session"):
             raise ValueError(

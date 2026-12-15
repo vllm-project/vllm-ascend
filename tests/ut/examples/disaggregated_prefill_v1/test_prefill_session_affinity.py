@@ -159,6 +159,22 @@ def test_endpoint_order_and_python_hash_seed_do_not_affect_routes():
     assert routes[0] == routes[1]
 
 
+@pytest.mark.parametrize("payload", [None, ["chat"]])
+def test_invalid_body_rejected_before_session_header_injection(monkeypatch, payload):
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(payload).encode()}
+
+    assign = AsyncMock()
+    monkeypatch.setattr(proxy, "get_runtime", lambda: None)
+    monkeypatch.setattr(proxy, "get_global_args", lambda: SimpleNamespace(enable_prefill_affinity=True))
+    monkeypatch.setattr(proxy, "assign_instances", assign)
+    request = Request({"type": "http", "headers": [(b"x-session-id", b"chat")]}, receive)
+    response = asyncio.run(proxy.handle_completions_impl("/v1/chat/completions", request))
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["type"] == "invalid_request_error"
+    assign.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "enabled, body_session, expected",
     [(False, None, None), (True, None, "header-session"), (True, "explicit", "explicit")],

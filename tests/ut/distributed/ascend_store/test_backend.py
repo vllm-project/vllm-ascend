@@ -2099,6 +2099,14 @@ class TestMemcacheBackendMethods(unittest.TestCase):
                 b.store.batch_alloc.assert_called_once_with(["k1"], [64], 1, 500)
                 b.store.put_from.assert_called_once_with("k1", 100, 10, MmcDirect.COPY_L2G.value)
 
+    def test_invalid_connector_config_fails_before_reading_affinity(self):
+        invalid_configs: tuple[Any, ...] = ([], "session")
+        with patch.object(MemcacheBackend, "_setup_store") as setup:
+            for invalid in invalid_configs:
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "kv_connector_extra_config"):
+                    MemcacheBackend(MagicMock(), device_id=0, extra_config=invalid)
+            setup.assert_not_called()
+
     def test_invalid_session_affinity_fails_before_store_setup(self):
         with patch.object(MemcacheBackend, "_setup_store") as setup:
             for invalid in (True, None, "unknown"):
