@@ -877,7 +877,7 @@ def test_local_tp_projection_stream_order(monkeypatch, groups, mode, comm_mode, 
         is_qkv = src.shape[-1] == 3 * q_layout.width + q_layout.heads
         mark("QKV_A2A" if is_qkv else "G_A2A")
         if async_op:
-            assert is_qkv and group is q_group.device_group
+            assert is_qkv and q_group is not None and group is q_group.device_group
             out.fill_(float("nan"))
 
             def wait():
