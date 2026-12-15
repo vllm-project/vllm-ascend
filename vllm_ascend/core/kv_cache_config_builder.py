@@ -38,6 +38,7 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
+    get_group_specs,
     legacy_group_view,
 )
 from vllm_ascend.core.kv_cache_interface import may_override_num_blocks
@@ -417,7 +418,7 @@ def _get_native_replicated_draft_pools(groups):
         if (
             not group.dcp_sharded
             and issubclass(group.manager_cls, FullAttentionManager)
-            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs)
+            and all(not isinstance(spec, MLAAttentionSpec) for spec in get_group_specs(group))
             and group.layer_names
         ):
             draft_pools.append([group])
@@ -597,12 +598,13 @@ def _attach_transfer_and_speculation_metadata(
     no native field, and the PD prefill-producer role read back by the kv-cache
     coordinator (see ``patch_kv_cache_coordinator.py``) must ride on the config
     object - the coordinator factory receives ``KVCacheConfig`` but not
-    ``VllmConfig``. The attribute survives the scheduler-side ``copy.deepcopy``
-    in ``generate_scheduler_kv_cache_config`` and is dropped by worker pickle
-    IPC, which never reads it. The hybrid cache coordinator treats a config
-    without the role as standalone and would skip the EAGLE replay block drop
-    used for external cache loads, so the upstream default materializer's
-    result carries it too.
+    ``VllmConfig``. It reaches the scheduler's config, formerly a deep copy of
+    worker 0's and, since vLLM #71176, built by planning (see
+    ``patch_kv_cache_planning.py``), and is dropped by worker pickle IPC, which
+    never reads it. The hybrid cache coordinator treats a config without the
+    role as standalone and would skip the EAGLE replay block drop used for
+    external cache loads, so the upstream default materializer's result carries
+    it too.
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config

@@ -14,6 +14,15 @@ from vllm.v1 import kv_cache_interface as kvi
 
 from vllm_ascend.utils import vllm_version_is
 
+# vLLM #71176 plans the KV cache of the whole model and derives each pipeline
+# stage's config from the plan. A group then describes only the layers its stage
+# holds and no longer carries ``KVCacheGroup.distinct_specs``; the scheduler's
+# config holds every layer and places no tensor.
+KV_CACHE_PLANNED_ACROSS_STAGES = not vllm_version_is("0.34.0") and not hasattr(
+    getattr(kvi, "KVCacheGroup", None),
+    "distinct_specs",
+)
+
 if not TYPE_CHECKING and vllm_version_is("0.34.0"):
     from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec as ChunkedLocalAttentionSpec
     from vllm.v1.kv_cache_interface import (
@@ -486,11 +495,45 @@ def get_group_layer_layouts(group, *, excluded_layers: Collection[str] = ()) -> 
     }
 
 
+def get_group_specs(group: kvi.KVCacheGroup) -> tuple[kvi.KVCacheSpec, ...]:
+    """The distinct layouts among a native group's layers, in first-seen order.
+
+    Before vLLM #71176 a group projected onto a pipeline stage kept the whole
+    group's layouts, and those are returned. Since #71176 the group describes
+    only the layers its stage holds; see ``get_whole_group_specs`` for the rest.
+    """
+    specs = getattr(group, "distinct_specs", None)
+    if specs is not None:
+        return specs
+    return tuple(dict.fromkeys(group.kv_cache_specs.values()))
+
+
+def get_whole_group_specs(kv_cache_config: kvi.KVCacheConfig, group_id: int) -> tuple[kvi.KVCacheSpec, ...]:
+    """The distinct layouts among the layers of the whole group ``group_id``.
+
+    The same on the scheduler and on every pipeline stage, whatever layers the
+    stage holds.
+    """
+    whole_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+    if group_id < len(whole_groups):
+        return tuple(dict.fromkeys(whole_groups[group_id].kv_cache_specs.values()))
+    return get_group_specs(kv_cache_config.kv_cache_groups[group_id])
+
+
+def get_max_stage_bytes_per_block(kv_cache_config: kvi.KVCacheConfig) -> int | None:
+    """Bytes per block of the pipeline stage with the largest blocks.
+
+    ``None`` for a config that describes no pipeline stage.
+    """
+    stages = kv_cache_config.pipeline_stages
+    return max(stage.bytes_per_block for stage in stages) if stages else None
+
+
 def get_group_layout(group) -> kvi.KVCacheSpec:
     """Present a legacy layout to Ascend code that plans physical storage."""
     if vllm_version_is("0.34.0") or not isinstance(group, kvi.KVCacheGroup):
         return group.kv_cache_spec
-    distinct = group.distinct_specs
+    distinct = get_group_specs(group)
     if len(distinct) == 1:
         return _legacy_group_spec(group, distinct[0])
     return UniformTypeKVCacheSpecs(

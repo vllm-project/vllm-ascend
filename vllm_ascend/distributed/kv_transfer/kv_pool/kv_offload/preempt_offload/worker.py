@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_compat import (
+    KV_CACHE_PLANNED_ACROSS_STAGES,
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
@@ -22,7 +23,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.meta
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
-from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.sizing import num_cpu_blocks
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -97,18 +99,10 @@ class PreemptOffloadWorker:
         self.num_gpu_blocks = self.kv_cache_config.num_blocks
         self.block_size_scale = {}
 
-        scheduler_gpu_kv_cache_tensors = []
-        for t in self.kv_cache_config.kv_cache_tensors:
-            if get_kv_cache_tensor_layers(t):
-                scheduler_gpu_kv_cache_tensors.append(t)
-        scheduler_gpu_total_bytes = sum(t.size for t in scheduler_gpu_kv_cache_tensors)
-        if self.cpu_capacity_bytes is None:
-            scheduler_num_cpu_blocks = max(1, int(self.offload_host_memory_ratio * self.num_gpu_blocks))
-        else:
-            scheduler_num_cpu_blocks = max(
-                1,
-                self.num_gpu_blocks * self.cpu_capacity_bytes // scheduler_gpu_total_bytes,
-            )
+        # The count the scheduler derives; the worker aligns to it below.
+        scheduler_num_cpu_blocks = num_cpu_blocks(
+            self.kv_cache_config, self.cpu_capacity_bytes, self.offload_host_memory_ratio
+        )
 
         mamba_layers: dict[str, MambaSpec] = {}
         for group in self.kv_cache_config.kv_cache_groups:
@@ -192,7 +186,8 @@ class PreemptOffloadWorker:
 
         per_tensor_bytes_per_block = [tensor.shape[-1] * tensor.element_size() for tensor in unique_gpu_caches.values()]
         total_bytes_per_block = sum(per_tensor_bytes_per_block)
-        if self.cpu_capacity_bytes is None:
+        if self.cpu_capacity_bytes is None or KV_CACHE_PLANNED_ACROSS_STAGES:
+            # Since vLLM #71176, planning sizes every stage's pool by its largest stage.
             self.num_cpu_blocks = scheduler_num_cpu_blocks
         else:
             self.num_cpu_blocks = max(1, self.cpu_capacity_bytes // total_bytes_per_block)

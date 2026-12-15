@@ -275,7 +275,9 @@ class BaseKVPoolWorker(ABC):
             and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
         )
         self.num_kv_cache_groups = len(self.grouped_block_size)
-        self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
+        self.kv_cache_group_families = infer_group_cache_families(
+            kv_cache_groups, self.compress_ratios, self.hf_config, kv_cache_config=kv_cache_config
+        )
         self.group_uses_align_state = self._infer_group_uses_align_state()
         self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         self.cache_transfer_granularity = infer_cache_transfer_granularity(

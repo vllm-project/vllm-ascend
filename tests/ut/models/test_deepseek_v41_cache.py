@@ -33,6 +33,7 @@ from tests.deepseek_v41_utils import (
     select_candidate_blocks,
     select_index_topk,
 )
+from tests.ut.kv_cache_config_utils import scheduler_kv_cache_config
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.dsa_v41 import (
@@ -518,7 +519,7 @@ def test_upstream_entrypoint_and_admission_use_slot_reservation(runtime):
     assert _pool_bytes_per_block(runtime, groups) == page
     assert _max_memory_usage_bytes_from_groups(runtime, groups) == demand * page
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, config) == 100 / demand
-    scheduler_config = kv_cache_utils.generate_scheduler_kv_cache_config([config])
+    scheduler_config = scheduler_kv_cache_config(config)
     assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(runtime, scheduler_config) == 100 / demand
 
 

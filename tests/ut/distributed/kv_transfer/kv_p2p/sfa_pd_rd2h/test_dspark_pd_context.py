@@ -81,8 +81,7 @@ def test_scheduler_does_not_require_dspark_groups_on_legacy_paths(method):
 
 
 def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
+    from tests.ut.kv_cache_config_utils import scheduler_kv_cache_config
     from vllm_ascend.core import kv_cache_config_builder
 
     host_spec = AscendMLAAttentionSpec(
@@ -132,7 +131,7 @@ def test_scheduler_conversion_retains_resident_draft_in_shared_block_group():
         assert physical.kv_cache_groups[0].kv_cache_specs == uniform.kv_cache_specs
     assert physical.dspark_context_group_ids == (0,)
     assert physical.dspark_draft_only_group_ids == ()
-    scheduler_config = generate_scheduler_kv_cache_config([physical])
+    scheduler_config = scheduler_kv_cache_config(physical)
     scheduler_group = scheduler_config.kv_cache_groups[0]
     if vllm_version_is("0.34.0"):
         assert scheduler_group.kv_cache_spec.store_on_host is True

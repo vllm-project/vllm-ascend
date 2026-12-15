@@ -16,6 +16,7 @@ from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.core.test_dyntra_lb_scheduler import make_dyntra_test_config
 from vllm_ascend.core.kv_cache_compat import (
+    KV_CACHE_PLANNED_ACROSS_STAGES,
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -236,6 +237,10 @@ def test_preempt_offload_connector_scheduler_aligns_sliding_window_blocks():
     assert scheduler._align_group_block_ids(0, [7, 8], 0) == []
 
 
+@pytest.mark.skipif(
+    KV_CACHE_PLANNED_ACROSS_STAGES,
+    reason="Since vLLM #71176 the CPU config derives from the stage geometry (test_preempt_offload_sizing.py).",
+)
 def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -280,6 +285,10 @@ def test_preempt_offload_connector_cpu_config_uses_single_layer_tensor_layout():
     }
 
 
+@pytest.mark.skipif(
+    KV_CACHE_PLANNED_ACROSS_STAGES,
+    reason="Since vLLM #71176 the CPU config derives from the stage geometry (test_preempt_offload_sizing.py).",
+)
 def test_preempt_offload_connector_cpu_config_preserves_layer_stride():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -323,6 +332,10 @@ def test_preempt_offload_connector_cpu_config_preserves_layer_stride():
     }
 
 
+@pytest.mark.skipif(
+    KV_CACHE_PLANNED_ACROSS_STAGES,
+    reason="Since vLLM #71176 the CPU config derives from the stage geometry (test_preempt_offload_sizing.py).",
+)
 def test_preempt_offload_connector_cpu_config_uses_host_memory_ratio():
     gpu_tensor = SimpleNamespace(
         size=1024,
@@ -1066,10 +1079,12 @@ def test_worker_registers_largest_same_pointer_view(reverse, large_scale):
         return zeros(*args, **kwargs)
 
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    # The worker takes the scheduler's CPU block count from `sizing`.
+    sizing = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.sizing"
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+        patch(f"{sizing}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
     ):
         worker.register_kv_caches(caches)
         assert worker.gpu_kv_caches is not None
@@ -1123,10 +1138,12 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
         return zeros(*args, **kwargs)
 
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    # The worker takes the scheduler's CPU block count from `sizing`.
+    sizing = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.sizing"
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+        patch(f"{sizing}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
         patch(f"{module}.torch.npu.synchronize"),
         patch(f"{module}.torch.npu.stream", side_effect=lambda stream: nullcontext()),
         patch(f"{module}.torch.npu.Event"),
@@ -1251,10 +1268,12 @@ def test_worker_only_deduplicates_identical_mamba_state_views(difference):
         return zeros(*args, **kwargs)
 
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    # The worker takes the scheduler's CPU block count from `sizing`.
+    sizing = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.sizing"
     with (
         patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
         patch(f"{module}.torch.npu.Stream"),
-        patch(f"{module}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
+        patch(f"{sizing}.get_kv_cache_tensor_layers", side_effect=lambda t: t.layers),
     ):
         worker.register_kv_caches(caches)
         assert worker.gpu_kv_caches is not None

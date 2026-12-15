@@ -15,6 +15,8 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
+    get_group_specs,
+    get_whole_group_specs,
 )
 from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.utils import vllm_version_is
@@ -142,10 +144,9 @@ def _get_layer_compress_ratio(
     return compress_ratios[extract_layer_index(layer_name)]
 
 
-def _get_group_spec_ratios(group: object) -> set[int | None]:
-    if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
-        # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
+def _get_group_spec_ratios(group: object, whole_specs: Sequence[object] | None = None) -> set[int | None]:
+    if whole_specs is not None:
+        return {getattr(spec, "compress_ratio", None) for spec in whole_specs}
     kv_cache_spec = getattr(group, "kv_cache_spec", None)
     if kv_cache_spec is None:
         return set()
@@ -159,13 +160,20 @@ def infer_group_cache_families(
     kv_cache_groups: Sequence[object] | None,
     compress_ratios: Sequence[int] | None,
     hf_config: Any | None = None,
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> list[str]:
     if kv_cache_groups is None:
         return ["default"]
 
     families: list[str] = []
-    for group in kv_cache_groups:
-        spec_ratios = _get_group_spec_ratios(group)
+    for group_id, group in enumerate(kv_cache_groups):
+        whole_specs = None
+        if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
+            # Projected PP groups still need the whole group's physical layouts.
+            whole_specs = get_group_specs(group)
+            if kv_cache_config is not None:
+                whole_specs = get_whole_group_specs(kv_cache_config, group_id)
+        spec_ratios = _get_group_spec_ratios(group, whole_specs)
         if len(spec_ratios) == 1:
             families.append(infer_cache_family_from_ratio(next(iter(spec_ratios))))
             continue

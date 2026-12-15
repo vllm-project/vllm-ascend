@@ -10,6 +10,7 @@ from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build_offloading_config
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from tests.ut.kv_cache_config_utils import as_single_stage
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.utils import refresh_block_size
 
@@ -55,6 +56,7 @@ def test_offloading_chunk_matches_effective_npu_block_size() -> None:
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["model.layers.0.self_attn"], kv_cache_spec=spec)],
     )
+    as_single_stage(kv_cache_config)
     with pytest.raises(ValueError, match=rf"must be a multiple.*\({NPU_BLOCK_SIZE} tokens\)"):
         build_offloading_config(vllm_config, kv_cache_config)
 

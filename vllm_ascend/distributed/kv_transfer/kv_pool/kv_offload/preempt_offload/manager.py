@@ -4,7 +4,7 @@
 
 import contextlib
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -25,11 +25,14 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_ascend.core.kv_cache_compat import (
+    KV_CACHE_PLANNED_ACROSS_STAGES,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
+    get_max_stage_bytes_per_block,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload import sizing
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.metadata import (
     MambaConvLoadMeta,
     PreemptOffloadMetadata,
@@ -92,6 +95,13 @@ class PreemptOffloadScheduler:
             offload_host_memory_ratio,
         )
         self.num_cpu_blocks = self.cpu_kv_cache_config.num_blocks
+        # Since vLLM #71176 the CPU config places no tensor either.
+        largest_stage_bytes = get_max_stage_bytes_per_block(kv_cache_config) if KV_CACHE_PLANNED_ACROSS_STAGES else None
+        cpu_pool_bytes = (
+            self.num_cpu_blocks * largest_stage_bytes
+            if largest_stage_bytes is not None
+            else sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors)
+        )
         self._group_is_sliding_window = self._get_group_is_sliding_window(kv_cache_config)
         self._group_is_mamba = self._get_group_is_mamba(kv_cache_config)
         self._group_has_mamba_conv = self._get_group_has_mamba_conv(kv_cache_config)
@@ -102,7 +112,7 @@ class PreemptOffloadScheduler:
         logger.info(
             "PreemptOffloadScheduler: allocating %d CPU blocks (%.2f GB) for preempt offload, prefix caching=%s",
             self.num_cpu_blocks,
-            sum(t.size for t in self.cpu_kv_cache_config.kv_cache_tensors) / (1024**3),
+            cpu_pool_bytes / (1024**3),
             self.enable_offload_prefix_caching,
         )
 
@@ -195,6 +205,13 @@ class PreemptOffloadScheduler:
         from vllm.v1.kv_cache_interface import KVCacheConfig as KVCacheConfigCls
         from vllm.v1.kv_cache_interface import KVCacheTensor
 
+        if KV_CACHE_PLANNED_ACROSS_STAGES:
+            # The scheduler's config places no tensor, and the CPU pool needs none.
+            # Module-qualified: `num_cpu_blocks` below is this function's own variable.
+            return replace(
+                gpu_config,
+                num_blocks=sizing.num_cpu_blocks(gpu_config, cpu_capacity_bytes, offload_host_memory_ratio),
+            )
         assert gpu_config.kv_cache_tensors
         gpu_kv_cache_tensors = []
         for t in gpu_config.kv_cache_tensors:

@@ -32,6 +32,7 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.kv_cache_config_utils import worker_kv_cache_configs
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
@@ -41,6 +42,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     get_group_layout,
+    get_group_specs,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
@@ -247,7 +249,7 @@ def test_hybrid_hisparse_preserves_recurrent_manager_policy():
     inputs["state.1"] = replace(inputs["state.1"], manager_config=second)
 
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(make_hisparse_runtime(), inputs)
-    assert [(group.layer_names, group.manager_config) for group in groups if state in group.distinct_specs] == [
+    assert [(group.layer_names, group.manager_config) for group in groups if state in get_group_specs(group)] == [
         (["state.0"], first),
         (["state.1"], second),
     ]
@@ -670,11 +672,17 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     builder = AscendKVCacheConfigBuilder()
     config = make_runtime()
     config.cache_config = SimpleNamespace(
-        num_gpu_blocks_override=override, prefix_cache_retention_interval=None, enable_extensible_kv_cache=False
+        num_gpu_blocks_override=override,
+        prefix_cache_retention_interval=None,
+        enable_extensible_kv_cache=False,
+        kv_cache_layout=None,
     )
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
-    config.parallel_config = SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1)
+    # Planning sizes one stage at a time and reports the resolved layout on every config.
+    config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+    )
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
     )
@@ -691,7 +699,7 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
         monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
     p = builder._get_pool_bytes_per_block(config, groups)
-    results = kv_cache_planning.get_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
+    results = worker_kv_cache_configs(config, [specs, specs], [100 * p, 80 * p], groups)
     expected_n = override if override is not None else 80
     expected = builder.get_kv_cache_config_from_groups(config, groups, expected_n)
     assert [result.num_blocks for result in results] == [expected_n, expected_n]

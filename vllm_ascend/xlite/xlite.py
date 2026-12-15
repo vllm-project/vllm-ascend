@@ -52,6 +52,7 @@ from xlite._C import (
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.core.kv_cache_compat import get_group_specs
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, get_kv_cache_compression_ratio
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding
 from vllm_ascend.utils import vllm_version_is
@@ -856,7 +857,7 @@ class HybridXliteBase(StandardXliteModel):
         groups = list(enumerate(kv_cache_groups))
 
         def is_mamba(group: Any) -> bool:
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else get_group_specs(group)
             return any(isinstance(spec, MambaSpec) for spec in specs)
 
         main_gid = next(
@@ -1493,7 +1494,7 @@ class Glm5NextXliteModel(HybridXliteBase, DeepseekV32XliteModel):
         tail_gid: int | None = None
 
         for gid, group in enumerate(kv_cache_groups):
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else get_group_specs(group)
             if any(isinstance(spec, MambaSpec) for spec in specs):
                 mamba_gids.append(gid)
             elif any(
@@ -1855,7 +1856,7 @@ class XliteWrapper:
                 f"xlite hybrid: extra group {gid} gained a kernel block expansion; its table needs mapping"
             )
             group = kv_cache_groups[gid]
-            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else group.distinct_specs
+            specs = _legacy_group_specs(group) if vllm_version_is("0.34.0") else get_group_specs(group)
             mamba_spec = next((spec for spec in specs if isinstance(spec, MambaSpec)), None)
             if mamba_spec is not None:
                 if vllm_version_is("0.34.0"):

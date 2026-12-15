@@ -14,7 +14,6 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseResidentManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -27,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request
 
+from tests.ut.kv_cache_config_utils import scheduler_kv_cache_config
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
@@ -120,7 +120,7 @@ def _cache_configs(
 def _cache_manager(config, cache):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
     return KVCacheManager(
-        generate_scheduler_kv_cache_config([cache]),
+        scheduler_kv_cache_config(cache),
         max_model_len=config.model_config.max_model_len,
         scheduler_block_size=block_size,
         hash_block_size=block_size,

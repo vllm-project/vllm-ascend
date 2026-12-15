@@ -263,8 +263,8 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
 def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
     draft_first, non_causal, empty_pp_layers
 ):
-    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
+    from tests.ut.kv_cache_config_utils import scheduler_kv_cache_config
+    from vllm_ascend.core.kv_cache_compat import KV_CACHE_PLANNED_ACROSS_STAGES
     from vllm_ascend.utils import vllm_version_is
 
     target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -284,12 +284,16 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     else:
         result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
-    scheduler_config = generate_scheduler_kv_cache_config([result])
+    scheduler_config = scheduler_kv_cache_config(result)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
-    assert scheduler_config.kv_cache_groups[0].layer_names == []
     if vllm_version_is("0.34.0"):
+        assert scheduler_config.kv_cache_groups[0].layer_names == []
         assert scheduler_config.kv_cache_groups[1].kv_cache_spec == next(iter(layer_specs.values()))
+    elif KV_CACHE_PLANNED_ACROSS_STAGES:
+        # The scheduler's config describes the whole model, not this stage's share of it.
+        assert scheduler_config.kv_cache_groups[1].kv_cache_specs == layer_specs
     else:
+        assert scheduler_config.kv_cache_groups[0].layer_names == []
         assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
     assert result.kv_cache_groups == original_groups
 
@@ -346,9 +350,10 @@ def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_
 
 
 def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
-    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _project_kv_cache_groups_to_worker
+    from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
+    from tests.ut.kv_cache_config_utils import record_whole_groups, stage_groups
     from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
@@ -365,12 +370,12 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
         annotated = builder.get_kv_cache_groups(config, layer_configs)
     worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
-    projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
+    projected = stage_groups(annotated, worker_names)
     before = copy.deepcopy(projected)
     planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
         result = builder.get_kv_cache_config_from_groups(config, projected, 4)
-    return result, before
+    return record_whole_groups(result, annotated), before
 
 
 def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
