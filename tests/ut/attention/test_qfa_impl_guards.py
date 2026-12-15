@@ -36,17 +36,41 @@ def _config(pcp=1, skip_layers=()):
     )
 
 
-def test_supported_config_passes():
+@pytest.mark.parametrize("pcp", [1, 2])
+def test_supported_config_passes(pcp):
     with patch(PROFILE_PATCH, return_value=_profile(True)):
-        _impl_with(_config())._validate_supported_config()
+        _impl_with(_config(pcp=pcp))._validate_supported_config()
 
 
-def test_rejects_prefill_context_parallelism():
+def test_pcp_gathers_kv_before_int8_scatter():
+    impl = _impl_with(_config(pcp=2))
+    impl.is_pcp_decode_sharded = False
+    metadata = SimpleNamespace(
+        uses_pcp_sharded_layout=True,
+        pcp_local_num_input_tokens=3,
+        num_actual_tokens=2,
+        num_decode_tokens=1,
+        slot_mapping=torch.tensor([1, 2, -1, 1, 3, -1]),
+    )
+    x = torch.arange(4.0).view(4, 1, 1)
+    cache = torch.empty(1, 1, 1, 128, 1)
     with (
-        patch(PROFILE_PATCH, return_value=_profile(True)),
-        pytest.raises(NotImplementedError, match="prefill context parallelism"),
+        patch("vllm.v1.attention.ops.pcp.get_pcp_group") as group,
+        patch("torch_npu.npu_dynamic_quant", side_effect=lambda k, **kw: (k, k.squeeze(-1)), create=True),
+        patch("torch_npu.npu_quantize", side_effect=lambda v, *a, **kw: v, create=True),
+        patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_kv_payload") as payload,
+        patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_k_descale") as scale,
+        patch("vllm_ascend.attention.attention_int8_gqa.notify_kv_cache_written"),
     ):
-        _impl_with(_config(pcp=2))._validate_supported_config()
+        group.return_value.world_size = 2
+        group.return_value.all_gather.side_effect = lambda t, dim: torch.cat((t, t + 10))
+        impl.reshape_and_cache(x, x, x + 20, (cache,) * 3, metadata, v_scale=torch.ones(1))
+
+    expected = torch.tensor([0.0, 1.0, 2.0, 11.0, 12.0])
+    torch.testing.assert_close(payload.call_args_list[0].args[0].flatten(), expected)
+    torch.testing.assert_close(payload.call_args_list[1].args[0].flatten(), expected + 20)
+    torch.testing.assert_close(scale.call_args.args[0].flatten(), expected)
+    assert scale.call_args.args[2][1].tolist() == [1, 2, 0, 3, 0]
 
 
 def test_rejects_skip_layers():
