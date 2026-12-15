@@ -967,8 +967,8 @@ def test_arch22_shuffled_lru(topk):
 
 
 @pytest.mark.skipif(not IS_A3, reason="Arch22 MTP3 compaction")
-@pytest.mark.parametrize("miss", [False, True])
-def test_arch22_compaction_with_holes(miss):
+@pytest.mark.parametrize(("miss", "with_resident"), [(False, False), (True, False), (True, True)])
+def test_arch22_compaction_with_holes(miss, with_resident):
     topk = 2048
     hot = 10240
     kw = {"device": "npu:0", "dtype": torch.int32}
@@ -981,6 +981,10 @@ def test_arch22_compaction_with_holes(miss):
     table = torch.arange(hot // 128, **kw).view(1, -1)
     source = torch.arange(1, 2049, **kw).view(1, -1)
     resident = torch.zeros_like(source)
+    if with_resident:
+        # Mix a direct resident reference with invalid lanes and repeated misses.
+        logical[0, 256] = topk + 7
+        resident[0, topk // 128] = 32
     requests = torch.zeros(4, **kw)
     states = torch.zeros(1, **kw)
     valid = torch.tensor([4], **kw)
@@ -1038,12 +1042,16 @@ def test_arch22_compaction_with_holes(miss):
     torch.testing.assert_close(lru[0].cpu(), expected_lru)
     assert not errors[:, 0].any()
     assert errors[:, 2].sum().item() == int(miss)
-    assert errors[:, 1].sum().item() == counts.sum().item() - int(miss)
+    assert errors[:, 1].sum().item() == counts.sum().item() - int(miss) - int(with_resident)
     for row, tokens in enumerate(logical.cpu()):
         valid_tokens = (tokens >= 0) & (tokens < topk)
         mapped = torch.where(valid_tokens, tokens, -1)
         if miss:
             mapped[tokens == 0] = hot - 1
+        if with_resident:
+            direct = tokens == topk + 7
+            mapped[direct] = 32 * 128 + 7
+            valid_tokens |= direct
         torch.testing.assert_close(physical[row].cpu(), mapped)
         kept = mapped[valid_tokens]
         assert counts[row].item() == kept.numel()

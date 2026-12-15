@@ -1064,6 +1064,9 @@ public:
 
     __aicore__ __attribute__((noinline)) bool PublishMixed(int32_t hits)
     {
+        if (int64_t(references) != int64_t(end - first) * topk) {
+            return Publish<false, true, false, true>(true, true, hits == 0, hot - hits);
+        }
         return Publish<false, true>(true, true, hits == 0, hot - hits);
     }
 
@@ -1251,7 +1254,7 @@ public:
         Publish<false, false, true>(true, true);
     }
 
-    template <bool recoverHost = false, bool allowSwitch = false, bool holes = false>
+    template <bool recoverHost = false, bool allowSwitch = false, bool holes = false, bool mixedRefs = false>
     __aicore__ inline bool Publish(bool valid, bool inlineAssign = false, bool noHits = false, int32_t spare = 0)
     {
         // Recompute translations; never read another program's output or
@@ -1480,10 +1483,19 @@ public:
                         count += device >= 0;
                     }
                 } else if (!recoverHost && inlineAssign && overlap && misses && compact &&
-                           blockSpan == 128 && int64_t(references) == int64_t(end - first) * topk) {
-                    // Valid hash references only. Preserve first-appearance order across tiles and rows.
+                           blockSpan == 128 && (mixedRefs || int64_t(references) == int64_t(end - first) * topk)) {
+                    // Preserve first-appearance order across tiles and rows.
                     for (int32_t i = 0; i < extent; ++i) {
                         const int32_t h = io.GetValue(i);
+                        if constexpr (mixedRefs) {
+                            if (h < 0 || h == INT32_MAX) {
+                                const int32_t device = h < 0 ? ~h : -1;
+                                io.SetValue(i, device);
+                                io.SetValue(kTile + i, -1);
+                                if (uint32_t(device) > maxRow) maxRow = uint32_t(device);
+                                continue;
+                            }
+                        }
                         int32_t entry = values.GetValue(h);
                         int32_t plan = -1;
                         if (entry >= 0) {
