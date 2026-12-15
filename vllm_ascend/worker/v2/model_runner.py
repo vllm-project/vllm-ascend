@@ -1065,9 +1065,7 @@ class NPUModelRunner(GPUModelRunner):
             # Read the scheduler-populated CPU counts in the final batch order.
             # Async speculation can make them optimistic, so use them only for
             # cost. Input preparation still uses the corrected device lengths.
-            cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np].astype(
-                np.int64, copy=False
-            )
+            cost_context_lens = self.req_states.num_computed_tokens_np[batch_state.idx_mapping_np]
             self.pcp_manager.prepare_decode_partition(
                 batch_state.req_ids,
                 batch_state.num_scheduled_tokens,
