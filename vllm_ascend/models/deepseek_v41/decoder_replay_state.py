@@ -18,7 +18,12 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ascend_forward_context import get_mc2_mask, get_mrv2_in_profile_run, should_skip_dp_execution_sync
+from vllm_ascend.ascend_forward_context import (
+    get_dp_batch_metadata,
+    get_mc2_mask,
+    get_mrv2_in_profile_run,
+    should_skip_dp_execution_sync,
+)
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -338,11 +343,17 @@ class DecoderReplayState:
         dp_group = get_dp_group()
         # Each rank writes its own column; reduction shares all replicas' values.
         # Row 0 records compaction flags; row 1 records padded execution lengths.
-        replica_info = torch.zeros((2, dp_size), dtype=torch.int32)
-        replica_info[:, dp_group.rank_in_group] = torch.tensor(
-            [plan.requires_compaction, plan.num_tokens], dtype=torch.int32
-        )
+        values = [plan.requires_compaction, plan.num_tokens]
+        metadata = get_dp_batch_metadata()
+        if metadata is not None and metadata.skip_drafts is not None:
+            values.extend((metadata.skip_drafts, plan.replay_inputs.batch.num_reqs))
+        replica_info = torch.zeros((len(values), dp_size), dtype=torch.int32)
+        replica_info[:, dp_group.rank_in_group] = torch.tensor(values, dtype=torch.int32)
         dist.all_reduce(replica_info, group=dp_group.cpu_group)
+        if metadata is not None and metadata.skip_drafts is not None:
+            # Match MRv2 dispatch even when no rank needs compaction.
+            metadata.skip_drafts = bool(replica_info[2].all())
+            metadata.num_reqs = int(replica_info[3].max())
         self.dp_tokens = replica_info[1]
         return bool(replica_info[0].any())
 

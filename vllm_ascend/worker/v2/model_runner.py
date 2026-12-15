@@ -64,8 +64,10 @@ from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
+    DPBatchMetadata,
     MoECommType,
     get_mc2_tokens_capacity,
+    get_mrv2_in_profile_run,
     override_mrv2_in_profile_run,
     select_moe_comm_method,
     set_mc2_mask,
@@ -134,6 +136,7 @@ from vllm_ascend.utils import (
     requires_lmhead_dp_sync,
     set_potential_max_tokens,
     should_skip_allreduce_across_dp_group,
+    use_replay_draft_sync,
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
@@ -170,13 +173,30 @@ if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
 
 
-def _dp_coordination_context(vllm_config: VllmConfig, *, allow_local_batch: bool) -> AbstractContextManager:
+def _apply_dp_draft_vote(state: ExecuteModelState, vote: DPBatchMetadata, num_spec_tokens: int) -> ExecuteModelState:
+    """Reconcile the local dispatch decision with the DP vote before sampling."""
+    sync = state.dp_sync_state
+    assert sync is not None and vote.num_reqs is not None and vote.skip_drafts is not None
+    if sync.skip_drafts == vote.skip_drafts and sync.num_reqs == vote.num_reqs:
+        return state
+    return state._replace(
+        dp_sync_state=replace(sync, skip_drafts=vote.skip_drafts, num_reqs=vote.num_reqs),
+        num_spec_tokens_to_schedule=0 if vote.skip_drafts else num_spec_tokens,
+    )
+
+
+def _dp_coordination_context(
+    vllm_config: VllmConfig, scheduler_output: SchedulerOutput, *, allow_local_batch: bool
+) -> AbstractContextManager:
     # Reduced LMHead padding needs synchronized token buckets even with MC2.
     if not should_skip_allreduce_across_dp_group(
         vllm_config, includes_draft_vote=True, allow_local_batch=allow_local_batch
     ) or requires_lmhead_dp_sync(vllm_config):
         return nullcontext()
-    return skip_dp_batch_metadata() if allow_local_batch else skip_dp_coordination()
+    if not allow_local_batch:
+        return skip_dp_coordination()
+    vote = scheduler_output.skip_drafts if use_replay_draft_sync(vllm_config) else None
+    return skip_dp_batch_metadata(vote)
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -962,10 +982,14 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        allow_local_batch = not is_profile and getattr(self.model_state, "supports_local_dp_batch", False)
+        allow_local_batch = (
+            not is_profile
+            and getattr(self.model_state, "supports_local_dp_batch", False)
+            and not get_mrv2_in_profile_run()
+        )
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with _dp_coordination_context(self.vllm_config, allow_local_batch=allow_local_batch):
+        with _dp_coordination_context(self.vllm_config, scheduler_output, allow_local_batch=allow_local_batch) as vote:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
@@ -990,6 +1014,10 @@ class NPUModelRunner(GPUModelRunner):
                     valid_dummy_state_slots=valid_dummy_state_slots,
                     **profile_kwargs,
                 )
+                if vote is not None and self.execute_model_state is not None:
+                    self.execute_model_state = _apply_dp_draft_vote(
+                        self.execute_model_state, vote, scheduler_output.num_spec_tokens_to_schedule
+                    )
                 forward_failed = False
             finally:
                 if dummy_buffers is not None:

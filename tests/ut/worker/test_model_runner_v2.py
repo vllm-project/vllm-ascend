@@ -3534,3 +3534,18 @@ def test_supports_v2_triton_warmup():
             assert runner.supports_v2_triton_warmup() is expected, (
                 f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )
+
+
+def test_dp_peer_can_require_drafting_after_local_skip():
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+
+    from vllm_ascend.ascend_forward_context import DPBatchMetadata
+    from vllm_ascend.worker.v2.model_runner import _apply_dp_draft_vote
+
+    sync = DPSyncState(torch.tensor([1]), None, None, eager=True, num_reqs=1, skip_drafts=True)
+    state = ExecuteModelState(None, None, None, None, None, sync, set(), None, None, 0)
+    vote = DPBatchMetadata(skip_drafts=False, num_reqs=3)
+    result = _apply_dp_draft_vote(state, vote, 5)
+    assert not result.dp_sync_state.skip_drafts
+    assert result.dp_sync_state.num_reqs == 3
+    assert result.num_spec_tokens_to_schedule == 5

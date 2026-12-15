@@ -1,6 +1,7 @@
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -33,7 +34,13 @@ class MoECommType(Enum):
     FUSED_MC2 = 3
 
 
-_DP_BATCH_ONLY: ContextVar[bool] = ContextVar("_DP_BATCH_ONLY", default=False)
+@dataclass
+class DPBatchMetadata:
+    skip_drafts: bool | None = None
+    num_reqs: int | None = None
+
+
+_DP_BATCH_ONLY: ContextVar[DPBatchMetadata | None] = ContextVar("_DP_BATCH_ONLY", default=None)
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 _MRV2_DRAFT_ROUTING_CONFIG: ContextVar[VllmConfig | None] = ContextVar("_MRV2_DRAFT_ROUTING_CONFIG", default=None)
 
@@ -68,24 +75,29 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     return bool(getattr(scheduler_config, "recompute_scheduler_enable", False))
 
 
+def get_dp_batch_metadata() -> DPBatchMetadata | None:
+    return _DP_BATCH_ONLY.get()
+
+
 @contextmanager
-def skip_dp_batch_metadata():
+def skip_dp_batch_metadata(skip_drafts: bool | None = None):
     """Skip MRv2 dispatch metadata while preserving model collectives."""
     if should_skip_dp_coordination():
         # Respect an enclosing scope that already disabled coordination.
         yield
         return
 
-    token = _DP_BATCH_ONLY.set(True)
+    metadata = DPBatchMetadata(skip_drafts)
+    token = _DP_BATCH_ONLY.set(metadata)
     try:
         with skip_dp_coordination():
-            yield
+            yield metadata if skip_drafts is not None else None
     finally:
         _DP_BATCH_ONLY.reset(token)
 
 
 def should_skip_dp_execution_sync() -> bool:
-    return should_skip_dp_coordination() and not _DP_BATCH_ONLY.get()
+    return should_skip_dp_coordination() and _DP_BATCH_ONLY.get() is None
 
 
 @contextmanager

@@ -293,7 +293,8 @@ def megamoe_producer(monkeypatch):
     config = _make_vllm_config(max_num_batched_tokens=8192)
     config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
     config.parallel_config.data_parallel_size = 8
-    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False)
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
     config.speculative_config = None
     ascend = SimpleNamespace(
         get_mc2_comm_alg=lambda: "fullmesh",
@@ -325,7 +326,7 @@ def test_megamoe_skips_only_batch_metadata(megamoe_producer, kv_transfer):
         ("compilation_config", "cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE),
         ("parallel_config", "enable_expert_parallel", False),
         ("kernel_config", "moe_backend", "auto"),
-        (None, "speculative_config", SimpleNamespace(draft_model_config=SimpleNamespace())),
+        (None, "speculative_config", SimpleNamespace(method="eagle", draft_model_config=SimpleNamespace())),
         (None, "lora_config", SimpleNamespace()),
     ],
 )
@@ -334,6 +335,29 @@ def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, monkeypatch, se
     target = getattr(megamoe_producer, section) if section else megamoe_producer
     setattr(target, field, value)
     assert not _skip_batch_metadata(megamoe_producer)
+
+
+def test_dspark_producer_defers_draft_vote_only_with_replay(megamoe_producer, monkeypatch):
+    config = megamoe_producer
+    config.speculative_config = SimpleNamespace(
+        method="dspark",
+        enforce_eager=True,
+        draft_model_config=SimpleNamespace(),
+        uses_dynamic_speculative_decoding=lambda: False,
+        enable_adaptive_verification=False,
+    )
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    assert _skip_batch_metadata(config)
+    assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True)
+    assert not utils.should_skip_allreduce_across_dp_group(config)
+    config.speculative_config.uses_dynamic_speculative_decoding = lambda: True
+    assert not _skip_batch_metadata(config)
+    config.speculative_config.uses_dynamic_speculative_decoding = lambda: False
+    config.speculative_config.enable_adaptive_verification = True
+    assert not _skip_batch_metadata(config)
+    config.speculative_config.enable_adaptive_verification = False
+    config.kv_transfer_config = None
+    assert not _skip_batch_metadata(config)
 
 
 def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):

@@ -1600,15 +1600,36 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
+def use_replay_draft_sync(vllm_config: VllmConfig) -> bool:
+    """Only eager DSpark on a pure KV producer can defer its vote to decoder replay."""
+    kv = vllm_config.kv_transfer_config
+    if kv is None or kv.is_kv_consumer:
+        return False
+    spec = vllm_config.speculative_config
+    parallel = vllm_config.parallel_config
+    return (
+        spec is not None
+        and spec.method == "dspark"
+        and kv.is_kv_producer
+        and spec.enforce_eager is True
+        # Dynamic K and adaptive verification can consume rank-dependent
+        # scheduling information before the replay vote is available.
+        and not spec.uses_dynamic_speculative_decoding()
+        and not spec.enable_adaptive_verification
+        and parallel.data_parallel_size > 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+    )
+
+
 def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
-    """Allow unequal local batches only for eager DeepGEMM MegaMoE without speculative decoding."""
+    """Allow unequal local batches only for eager DeepGEMM MegaMoE with coordinated drafting."""
     from vllm.config import CUDAGraphMode
 
     from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
 
     return (
-        # Even a dense drafter can use collectives that require a shared skip_drafts vote.
-        vllm_config.speculative_config is None
+        (vllm_config.speculative_config is None or use_replay_draft_sync(vllm_config))
         and vllm_config.model_config.enforce_eager
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         and use_deepgemm_megamoe(vllm_config)
@@ -1630,7 +1651,7 @@ def should_skip_allreduce_across_dp_group(
     ``allow_skip_drafts`` vote. MRV2 target dispatch uses False and True,
     respectively: the target step decides whether all ranks can skip the
     subsequent draft. A MoE drafter using EP across DP ranks needs this vote.
-    MC2 capacity selection and decoder replay do not carry it.
+    Eager DSpark producers can carry this vote in the replay reduction.
 
     Only MRv2 sets ``allow_local_batch`` for non-profile batch metadata.
     Replay lengths and MC2 capacity retain the KV consumer requirement.
@@ -1649,6 +1670,7 @@ def should_skip_allreduce_across_dp_group(
     computed once in init, and select_moe_comm_method is just config lookups, so
     this is cheap and avoids id-reuse / stale-cache / init-ordering hazards.
     """
+    local_batch = allow_local_batch and _can_use_local_dp_batch(vllm_config)
     # MRV2 target dispatch carries upstream's skip_drafts vote in the DP
     # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
     if (
@@ -1658,6 +1680,7 @@ def should_skip_allreduce_across_dp_group(
         and vllm_config.parallel_config.data_parallel_size > 1
         and vllm_config.parallel_config.enable_expert_parallel
         and is_drafter_moe_model(vllm_config)
+        and not local_batch
     ):
         return False
 
@@ -1680,7 +1703,7 @@ def should_skip_allreduce_across_dp_group(
         return False
 
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer and not (allow_local_batch and _can_use_local_dp_batch(vllm_config)):
+    if not is_kv_consumer and not local_batch:
         return False
 
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.

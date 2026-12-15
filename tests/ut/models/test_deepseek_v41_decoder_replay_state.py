@@ -502,6 +502,20 @@ def test_idle_dp_rank_participates_when_peer_trims(synchronized_dp, local_batch)
     state._build_metadata.assert_not_called()
 
 
+@pytest.mark.parametrize("peer_skip", [False, True])
+def test_replay_syncs_draft_vote_without_compaction(synchronized_dp, monkeypatch, peer_skip):
+    def agree(values, group):
+        assert values[:, 0].tolist() == [0, 16, 1, 3]
+        values[:, 1] = torch.tensor([0, 2, peer_skip, 5])
+
+    monkeypatch.setattr(replay_mod.dist, "all_reduce", agree)
+    with skip_dp_batch_metadata(skip_drafts=True) as vote:
+        synchronized_dp.prepare(inputs(dummy=True), CUDAGraphMode.NONE)
+    assert vote.skip_drafts is peer_skip
+    assert vote.num_reqs == 5
+    assert synchronized_dp.dp_tokens.tolist() == [16, 2]
+
+
 def test_unsynchronized_dp_does_not_trim(state, monkeypatch):
     state.config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: True)
