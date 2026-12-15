@@ -38,8 +38,9 @@ def _fill_logprob_token_ids_kernel(
 
     # Bound each branch loop by its actual column count and keep tl.store
     # inside each branch so Triton-Ascend sees a direct prefix mask
-    # (col < limit) and lowers to bounded subview stores instead of a
-    # full-block read-modify-write fallback.
+    # (col < limit) and lowers to bounded subview stores instead of
+    # falling back to full-block read-modify-write (e.g., on A2/A3) or
+    # masked indirect stores (e.g., on A5).
     if num_custom > 0:
         # Override topk with per-request custom tokens.
         src = per_req_token_ids_ptr + req_state_idx * per_req_token_ids_stride

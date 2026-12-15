@@ -87,11 +87,10 @@
 - Ascend hoists the `num_custom > 0` / `NUM_TOPK > 0` dispatch outside the
   block loop and keeps both `tl.load` and `tl.store` inside each branch with
   branch-local loop bounds. This avoids runtime-selected pointers and ensures
-  Triton-Ascend sees a direct prefix mask (`col < limit`) at each `tl.store`
-  so it lowers to bounded subview stores instead of a full-block
-  read-modify-write fallback (which would otherwise read and write past
-  `num_cols` when `PADDED_COLS > num_cols`). The output semantics match
-  upstream.
+  Triton-Ascend sees a direct prefix mask (`col < limit`) at each `tl.store`,
+  lowering to bounded subview stores instead of fallback paths (such as
+  full-block read-modify-write on A2/A3 or masked indirect stores on A5 under
+  Triton-Ascend 3.6.0.post2). The output semantics match upstream.
 - The kernel processes candidate columns in blocks to limit Unified Buffer (UB)
   use. Blocks of 8192 columns overflowed UB in the A5 large-candidate tests.
   Blocks of 4096 passed on both A3 and A5, so `COL_BLOCK_SIZE` defaults to 4096.
