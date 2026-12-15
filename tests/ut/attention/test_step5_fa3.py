@@ -99,6 +99,7 @@ def test_step5_mtp_graph_padding_bounds_scheduler_batch(fa3, num_reqs):
     spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, None)
     builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
     common = NS(
+        pcp_partitioned=False,
         num_reqs=num_reqs,
         num_actual_tokens=16,
         num_input_tokens=16,
