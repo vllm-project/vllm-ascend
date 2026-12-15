@@ -48,6 +48,7 @@
 /.github/agent-review/L2/model-tutorial/ @liqian79
 /.github/agent-review/L2/feature-guide/ @liqian79
 /.github/agent-review/L2/release-note/ @wangxiyuan
+/.github/agent-review/L2/speculative-decoding-common/ @drslark @slippersss @ShyRa1n @Biuapha @lijiahang226
 /.github/agent-review/L2/speculative-decoding/ @drslark @slippersss
 /.github/agent-review/L2/triton/ @ShyRa1n
 /.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
@@ -346,4 +347,3 @@
 # SKIP(owner): /tests/deepseek_v41_utils.py
 # SKIP(owner): /tests/ut/
 # SKIP(owner): /tests/e2e/pull_request/
-/.github/agent-review/L2/speculative-decoding-common/ @drslark @slippersss @ShyRa1n @Biuapha @lijiahang226
