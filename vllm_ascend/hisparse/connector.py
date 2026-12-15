@@ -37,9 +37,12 @@ class HiSparseConnector(CoreHiSparseConnector):
             return
         assert self.connector_scheduler is not None
         coordinator = self.connector_scheduler.coordinator
-        pending = {p.page[0] for p in coordinator.pending_spills.values() if p.restore}
-        received = connector_output.finished_recving or set()
-        ready = waiting - pending
-        waiting.intersection_update(pending)
-        waiting.update(received & pending)
-        connector_output.finished_recving = (received - waiting) | ready or None
+        waiting.update(connector_output.finished_recving or ())
+        ready = set()
+        for request_id in waiting:
+            state = coordinator.request_states.get(request_id)
+            # Ordinary spills do not block decode.
+            if state is None or not any(coordinator.pending_spills[i].restore for i in state.pending_pages.values()):
+                ready.add(request_id)
+        waiting.difference_update(ready)
+        connector_output.finished_recving = ready or None
