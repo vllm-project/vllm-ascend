@@ -1,0 +1,5 @@
+pr: 26251
+entries:
+  - category: feature
+    text: Added prefill context parallelism for MXFP8 grouped-query attention on A5 with `--kv-cache-dtype mxfp8`.
+    hardware: [A5]
