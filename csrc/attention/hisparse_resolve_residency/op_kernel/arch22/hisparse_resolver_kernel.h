@@ -729,6 +729,7 @@ public:
                     weight = 4;
                 }
                 const int64_t offset = int64_t(row)*stride + base;
+                int32_t tileRefs = 0;
                 for (int32_t i = 0; i < width; i += 4, pos += 4) {
                     const uint32_t t0 = uint32_t(Read<int32_t>(logicalBase, offset + i + 0));
                     const uint32_t t1 = uint32_t(Read<int32_t>(logicalBase, offset + i + 1));
@@ -745,7 +746,7 @@ public:
                             if ((token >> 7) < uint32_t(cols)) {
                                 ref = Lookup(order.GetValue(token >> 7) + int32_t(token & 127), true, pos+lane);
                                 if (ref < 0) error = -1;
-                                references += weight;
+                                ++tileRefs;
                             }
                             io.SetValue(i + lane, ref);
                         }
@@ -760,12 +761,13 @@ public:
                     const int32_t ref2 = !linear || valid2 ? Lookup(h2, true, pos + 2) : INT32_MAX;
                     const int32_t ref3 = !linear || valid3 ? Lookup(h3, true, pos + 3) : INT32_MAX;
                     if ((ref0 | ref1 | ref2 | ref3) < 0) error = -1;
-                    references += weight * (linear ? int32_t(valid0) + int32_t(valid1) + int32_t(valid2) + int32_t(valid3) : 4);
+                    tileRefs += (linear ? int32_t(valid0) + int32_t(valid1) + int32_t(valid2) + int32_t(valid3) : 4);
                     io.SetValue(i + 0, ref0);
                     io.SetValue(i + 1, ref1);
                     io.SetValue(i + 2, ref2);
                     io.SetValue(i + 3, ref3);
                 }
+                references += weight * tileRefs;
                 for (int32_t target = row; target < row + weight; ++target) {
                     Store(d.pointers[8], int64_t(target)*2048 + base - (target-row)*shift, io, width);
                 }
