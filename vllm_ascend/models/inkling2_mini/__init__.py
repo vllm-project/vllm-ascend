@@ -17,6 +17,11 @@ def is_inkling2_mini(vllm_config: VllmConfig) -> bool:
 
 
 def configure_inkling2_mini(vllm_config: VllmConfig) -> None:
+    """Configure Mini without overriding the user's target graph mode.
+
+    Target replay requires VLLM_USE_BREAKABLE_CUDAGRAPH=1 and
+    --compilation-config '{"cudagraph_mode":"PIECEWISE"}' at startup.
+    """
     if not is_inkling2_mini(vllm_config):
         return
 
