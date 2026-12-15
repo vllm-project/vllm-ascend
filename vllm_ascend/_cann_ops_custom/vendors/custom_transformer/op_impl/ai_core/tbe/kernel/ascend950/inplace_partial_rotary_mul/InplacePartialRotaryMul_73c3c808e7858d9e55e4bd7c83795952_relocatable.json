@@ -1,0 +1,267 @@
+{
+ "binFileName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 504,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "4ff607477dbea5ba57455bec00136c2f8af12a7b362337619ea6106f9bd04ecf",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20010"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20011"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20020"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20030"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20040"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20041"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20220"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20120"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20210"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20110"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20211"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20111"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20240"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20140"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20241"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20141"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20230"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20130"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "sub_operator_op_type": "InplacePartialRotaryMul",
+ "sub_operator_params": [
+  "x_in__",
+  "cos_in__",
+  "sin_in__",
+  "x_out_",
+  "workspace",
+  "tiling"
+ ],
+ "sub_operator_kernel_type": "",
+ "sub_operator_kernel_name": {
+  "dynamic_func_names": {
+   "20010": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20010",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20011": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20011",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20020": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20020",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20030": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20030",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20040": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20040",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20041": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20041",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20220": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20220",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20120": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20120",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20210": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20210",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20110": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20110",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20211": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20211",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20111": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20111",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20240": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20240",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20140": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20140",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20241": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20241",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20141": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20141",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20230": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20230",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20130": {
+    "AiCore": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable_20130",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   }
+  }
+ },
+ "sub_operator_early_start_set_flag": false,
+ "sub_operator_early_start_wait_flag": false,
+ "sub_operator_call_dcci_before_kernel_start": true,
+ "sub_operator_call_dcci_after_kernel_end": true,
+ "sub_operator_call_dcci_disable_on_kernel": false,
+ "sub_op_with_sync_all": false,
+ "compileInfo": {},
+ "feature_list": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "InplacePartialRotaryMul/d=0,p=1/27,2/27,2/27,2/27,2",
+   "InplacePartialRotaryMul/d=0,p=0/27,2/27,2/27,2/27,2",
+   "InplacePartialRotaryMul/d=1,p=1/27,2/27,2/27,2/27,2",
+   "InplacePartialRotaryMul/d=1,p=0/27,2/27,2/27,2/27,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "778cf4cf337b6fc40eb5245a3f51ce7f95d7b8129ddb082ce91f71c3306c6b07,a4a87af490679e0dc7964d9b9269385c54e950fe394f96fbc69a3385096539ca",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cos",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "sin",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "partial_slice",
+    "dtype": "list_int",
+    "value": []
+   },
+   {
+    "name": "negate_sin",
+    "dtype": "bool",
+    "value": false
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/inplace_partial_rotary_mul/InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable.json"
+}

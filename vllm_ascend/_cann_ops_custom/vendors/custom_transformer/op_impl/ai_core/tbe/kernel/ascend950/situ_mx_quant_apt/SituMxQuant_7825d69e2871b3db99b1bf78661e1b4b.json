@@ -1,0 +1,130 @@
+{
+ "binFileName": "SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 120,
+ "parameters": [
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "fe13a0cc349d12df37a41427a1e02628988b7fde6652085c67e9c919c185286c",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b_0"
+  },
+  {
+   "kernelName": "SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b_4"
+  },
+  {
+   "kernelName": "SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b_1"
+  },
+  {
+   "kernelName": "SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b_5"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "SituMxQuant/d=0,p=1/27,2/36,2/37,2",
+   "SituMxQuant/d=0,p=0/27,2/36,2/37,2",
+   "SituMxQuant/d=1,p=1/27,2/36,2/37,2",
+   "SituMxQuant/d=1,p=0/27,2/36,2/37,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "e0fb8d847ef6f2cd7ff1f06e0b89ed27beabe67c1a08f5ace6f6769976a2a7de,a2dade9265cc403bdbe457c91c6722a85683419eb1b7dadedb63a643c54f9619",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "y",
+    "index": 0,
+    "dtype": "float8_e4m3fn",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "mxscale",
+    "index": 1,
+    "dtype": "float8_e8m0",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "beta",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "linear_beta",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "activate_left",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "axis",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "dst_type",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/situ_mx_quant_apt/SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b.json"
+}

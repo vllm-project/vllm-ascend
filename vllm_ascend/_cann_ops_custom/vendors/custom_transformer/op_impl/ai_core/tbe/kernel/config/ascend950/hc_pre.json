@@ -1,0 +1,148 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "HcPre/d=0,p=1/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+        "HcPre/d=0,p=0/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+        "HcPre/d=1,p=1/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+        "HcPre/d=1,p=0/27,2/0,2/0,2/0,2/27,2/0,2/0,2"
+      ],
+      "staticKey": "3fe69bdbed3854f21722fb8e583eaf31c6495bc2708a9b89cecca725c413596a,888a1eebe084d27b5f6cdc69a80794eb4feb047d9f63f56ba1385af0a6e9862e",
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "hc_fn",
+          "index": 1,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "hc_scale",
+          "index": 2,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "hc_base",
+          "index": 3,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "pre_mix",
+          "index": 4,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "post",
+          "index": 1,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "comb_frag",
+          "index": 2,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "pre",
+          "index": 3,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "hc_mult",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "hc_sinkhorn_iters",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "hc_eps",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "norm_eps",
+          "dtype": "float",
+          "value": 0.0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/hc_pre/HcPre_6c9f0fa710253eff38b1c0e6be6a67be.json"
+      }
+    }
+  ]
+}

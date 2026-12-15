@@ -1,0 +1,1381 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "cbc6390dd8e6f46576916972da9441f71fee460db8d75dbeca7d74a014a9d36a,dd740915864596e23326ced84384d2a087b39a929ac6fbb1ac902c46854dd0ae",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_1f8a15098122526a23bdf85fa27db8bb.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "c8c966cc74d9b34bb8c8d92e53e6b22e4eeb969521308fd0d4e352f866343836,19a93baaa99bf1c0c2cb3925270e6acd1001727e00054c54829800c6f40049ea",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_395a426552cc3cdc2fa1f484b5296a75.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "6a11e2ce471277886390ab8d26378640c3e870eeeeac530121226e81b63b4c30,9a47266c500ebd10ca2f3ce57691fd88f092326bd7a65a2e64dd5d1a608d7815",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_49f6b5c34de2efea202c8130b57aa098.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "c23c1264e929bf02c4dbe4bd5b445c64c1f1dfcd9b6b0f6e6ddffebd957adb53,e179073a5c911509dbfbd2f0c7b34b3090f7595e703721490792877a5c2cedaf",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_52e05ed541105dc9b5ec498482856400.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "f4014a6e6bdbb0c25933f2e922adac6551e81a031a6ad48adf68c38f5f7528ce,eb1b2af35bc95d0f5a745b7c2f4081dc7f2489d047329f266f4a74bbb6eee0d2",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_62191b95f6b35de958327e53382edca7.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "a963e3c2bd550472ecbec9637662a0048170e8724cecaf615e70ae09990979ae,d14cf50e9066cd49c3b8b82321331912c7da2ff79001741f36bb075f5b6ef1f4",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_676f46d131fbac7ff226457d9d07ee5d.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "fa812af75403bea695bb198f414a2bb8caa336a97b2ab0aef674d98974f7e7a5,5afb0cbe49e014caabeeb5d90bd8c25948aa50b4bc4a75ebf7213b300341331e",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_72d6d2310d5ad5b18dc25e74614b86e0.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "fe600f84fa8fe503fa618b211731ae19f1f3d16b8391d3a5665a41a2b02ca293,b247c8852da92c789ed1a8f8d75f10fe17a09c3d4c10cfd71d1ab479d2ce133a",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_d6c74d3d592498bdc84258ea041d50a5.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerRegionScore/d=0,p=1/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=0,p=0/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=1/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2",
+        "IndexerRegionScore/d=1,p=0/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2"
+      ],
+      "staticKey": "70c4e2674f792b859d1288f10bcd457b553118aff06c63cc2b5756089cee070e,63d604e7ee49e370f69f6963cb53e255ee876cfc99a865b0021c13c54269584d",
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "top_k",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "region_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "head_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cache_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "sort_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_score",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_region_score/IndexerRegionScore_e2acd374f3690fdad947f9d91a4d769e.json"
+      }
+    }
+  ]
+}

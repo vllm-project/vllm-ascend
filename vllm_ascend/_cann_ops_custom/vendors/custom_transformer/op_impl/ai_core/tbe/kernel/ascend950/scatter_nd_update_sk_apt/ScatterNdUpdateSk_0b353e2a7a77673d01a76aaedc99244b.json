@@ -1,0 +1,121 @@
+{
+ "binFileName": "ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 520,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "fce9faaaf4c98091c6791faba25415105f1f3f507150e6ead2882d78c27852e0",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b_100"
+  },
+  {
+   "kernelName": "ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b_200"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "ScatterNdUpdateSk/d=0,p=1/2,2/9,2/2,2/2,2",
+   "ScatterNdUpdateSk/d=0,p=0/2,2/9,2/2,2/2,2",
+   "ScatterNdUpdateSk/d=1,p=1/2,2/9,2/2,2/2,2",
+   "ScatterNdUpdateSk/d=1,p=0/2,2/9,2/2,2/2,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "cda96b292cd3408c091c997f22166d4d961a01ef52b73ce70e2e1843ec99b963,f371d5acc827a0bf5f56bfc0a6863bb29efcb2e4924108cfb0efc6af561f0093",
+  "inputs": [
+   {
+    "name": "var",
+    "index": 0,
+    "dtype": "int8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "indices",
+    "index": 1,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "updates",
+    "index": 2,
+    "dtype": "int8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "var",
+    "index": 0,
+    "dtype": "int8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "strides",
+    "dtype": "list_int",
+    "value": []
+   },
+   {
+    "name": "use_locking",
+    "dtype": "bool",
+    "value": false
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/scatter_nd_update_sk_apt/ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b.json"
+}

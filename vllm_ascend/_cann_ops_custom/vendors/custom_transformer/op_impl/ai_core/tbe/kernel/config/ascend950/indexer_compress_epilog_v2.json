@@ -1,0 +1,162 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerCompressEpilogV2/d=0,p=1/4,2/27,2/3,2/4,2",
+        "IndexerCompressEpilogV2/d=0,p=0/4,2/27,2/3,2/4,2",
+        "IndexerCompressEpilogV2/d=1,p=1/4,2/27,2/3,2/4,2",
+        "IndexerCompressEpilogV2/d=1,p=0/4,2/27,2/3,2/4,2"
+      ],
+      "staticKey": "f532ec4522f07e83dbcff52374fe2641de2880d05f08a2942196723e8aa7151a,f43857e5b02ec868a1b5fd6645daac46d854ae4a016b48922189ebe2ca75bd0a",
+      "inputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "layout",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_b38f78030f3097c0b858ee95e1a00f8d.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "IndexerCompressEpilogV2/d=0,p=1/4,2/1,2/3,2/4,2",
+        "IndexerCompressEpilogV2/d=0,p=0/4,2/1,2/3,2/4,2",
+        "IndexerCompressEpilogV2/d=1,p=1/4,2/1,2/3,2/4,2",
+        "IndexerCompressEpilogV2/d=1,p=0/4,2/1,2/3,2/4,2"
+      ],
+      "staticKey": "fca01a3375859a2b1a75002472f21eca0941b622a09ba0e1d134eb00a017c32b,46b210857b15914c18a9755f26fd2c6608b126c1eef40aed5a0c990b5702d4e5",
+      "inputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "layout",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892.json"
+      }
+    }
+  ]
+}

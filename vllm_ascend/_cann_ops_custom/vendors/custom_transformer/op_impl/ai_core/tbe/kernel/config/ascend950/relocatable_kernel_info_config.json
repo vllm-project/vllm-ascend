@@ -1,0 +1,1086 @@
+{
+  "Compressor": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "wkv",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "wgate",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state_cache",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ape",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "norm_weight",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "rope_sin",
+          "index": 6,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "rope_cos",
+          "index": 7,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state_block_table",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "start_pos",
+          "index": 11,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cmp_kv",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state_cache",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "rope_head_dim"
+        },
+        {
+          "name": "cmp_ratio"
+        },
+        {
+          "name": "coff"
+        },
+        {
+          "name": "norm_eps"
+        },
+        {
+          "name": "rotary_mode"
+        },
+        {
+          "name": "cache_mode"
+        },
+        {
+          "name": "state_cache_stride_dim0"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "Compressor/d=0,p=1/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2",
+          "Compressor/d=0,p=0/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2",
+          "Compressor/d=1,p=1/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2",
+          "Compressor/d=1,p=0/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/compressor/Compressor_bef03b9219f6b8f43c9980287f972446_relocatable.o",
+        "jsonPath": "ascend950/compressor/Compressor_bef03b9219f6b8f43c9980287f972446_relocatable.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "Compressor/d=0,p=1/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2",
+          "Compressor/d=0,p=0/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2",
+          "Compressor/d=1,p=1/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2",
+          "Compressor/d=1,p=0/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/compressor/Compressor_fee6dd135af0359268b769125398b3d2_relocatable.o",
+        "jsonPath": "ascend950/compressor/Compressor_fee6dd135af0359268b769125398b3d2_relocatable.json"
+      }
+    ]
+  },
+  "CompressorMetadata": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "ropeCos",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ropeSin",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cuSeqlens",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "startPos",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "kvBlockTable",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "compressCos",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "compressSin",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slotMapping",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "kvBlockSize"
+        },
+        {
+          "name": "slotMappingFormat"
+        },
+        {
+          "name": "cmpRatio"
+        },
+        {
+          "name": "actualNumReqs"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "CompressorMetadata/d=0,p=1/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+          "CompressorMetadata/d=0,p=0/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+          "CompressorMetadata/d=1,p=1/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+          "CompressorMetadata/d=1,p=0/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2"
+        ],
+        "binPath": "ascend950/compressor_metadata/CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable.o",
+        "jsonPath": "ascend950/compressor_metadata/CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "CompressorMetadata/d=0,p=1/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2",
+          "CompressorMetadata/d=0,p=0/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2",
+          "CompressorMetadata/d=1,p=1/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2",
+          "CompressorMetadata/d=1,p=0/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2"
+        ],
+        "binPath": "ascend950/compressor_metadata/CompressorMetadata_152c4baeee722882a4f94b479159b76c_relocatable.o",
+        "jsonPath": "ascend950/compressor_metadata/CompressorMetadata_152c4baeee722882a4f94b479159b76c_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "CompressorMetadata/d=0,p=1/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2",
+          "CompressorMetadata/d=0,p=0/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2",
+          "CompressorMetadata/d=1,p=1/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2",
+          "CompressorMetadata/d=1,p=0/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2"
+        ],
+        "binPath": "ascend950/compressor_metadata/CompressorMetadata_8ccf83a3be9b66d739e408b3044ff751_relocatable.o",
+        "jsonPath": "ascend950/compressor_metadata/CompressorMetadata_8ccf83a3be9b66d739e408b3044ff751_relocatable.json"
+      }
+    ]
+  },
+  "HcPost": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "residual",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "post",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "comb",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/1,2/1,2/27,2/27,2/1,2",
+          "HcPost/d=0,p=0/1,2/1,2/27,2/27,2/1,2",
+          "HcPost/d=1,p=1/1,2/1,2/27,2/27,2/1,2",
+          "HcPost/d=1,p=0/1,2/1,2/27,2/27,2/1,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_2e5303ac4dede76effa18248fd20ec57_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_2e5303ac4dede76effa18248fd20ec57_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/0,2/0,2/27,2/27,2/0,2",
+          "HcPost/d=0,p=0/0,2/0,2/27,2/27,2/0,2",
+          "HcPost/d=1,p=1/0,2/0,2/27,2/27,2/0,2",
+          "HcPost/d=1,p=0/0,2/0,2/27,2/27,2/0,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_be2dcafbf0c8af390bf57177141bf669_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_be2dcafbf0c8af390bf57177141bf669_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/27,2/27,2/0,2/0,2/27,2",
+          "HcPost/d=0,p=0/27,2/27,2/0,2/0,2/27,2",
+          "HcPost/d=1,p=1/27,2/27,2/0,2/0,2/27,2",
+          "HcPost/d=1,p=0/27,2/27,2/0,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_d2fe6614722b27afa6f8d964c215447e_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_d2fe6614722b27afa6f8d964c215447e_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/0,2/0,2/1,2/1,2/0,2",
+          "HcPost/d=0,p=0/0,2/0,2/1,2/1,2/0,2",
+          "HcPost/d=1,p=1/0,2/0,2/1,2/1,2/0,2",
+          "HcPost/d=1,p=0/0,2/0,2/1,2/1,2/0,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_d7d8f653fdae4af65c2dc961400185bd_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_d7d8f653fdae4af65c2dc961400185bd_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/0,2/0,2/0,2/0,2/0,2",
+          "HcPost/d=0,p=0/0,2/0,2/0,2/0,2/0,2",
+          "HcPost/d=1,p=1/0,2/0,2/0,2/0,2/0,2",
+          "HcPost/d=1,p=0/0,2/0,2/0,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_d980ed89966470aa6bbdc62419309139_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_d980ed89966470aa6bbdc62419309139_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/1,2/1,2/0,2/0,2/1,2",
+          "HcPost/d=0,p=0/1,2/1,2/0,2/0,2/1,2",
+          "HcPost/d=1,p=1/1,2/1,2/0,2/0,2/1,2",
+          "HcPost/d=1,p=0/1,2/1,2/0,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_dffc3b13070cacc52a1006b48c22063b_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_dffc3b13070cacc52a1006b48c22063b_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/27,2/27,2/27,2/27,2/27,2",
+          "HcPost/d=0,p=0/27,2/27,2/27,2/27,2/27,2",
+          "HcPost/d=1,p=1/27,2/27,2/27,2/27,2/27,2",
+          "HcPost/d=1,p=0/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_e2220bcfb1da2706e99e1c9e5e9ab203_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_e2220bcfb1da2706e99e1c9e5e9ab203_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/1,2/1,2/1,2/1,2/1,2",
+          "HcPost/d=0,p=0/1,2/1,2/1,2/1,2/1,2",
+          "HcPost/d=1,p=1/1,2/1,2/1,2/1,2/1,2",
+          "HcPost/d=1,p=0/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_e4c4ea08fc7875f3275751adc399868d_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_e4c4ea08fc7875f3275751adc399868d_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/27,2/27,2/1,2/1,2/27,2",
+          "HcPost/d=0,p=0/27,2/27,2/1,2/1,2/27,2",
+          "HcPost/d=1,p=1/27,2/27,2/1,2/1,2/27,2",
+          "HcPost/d=1,p=0/27,2/27,2/1,2/1,2/27,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_f8d6568802bb9bf815c79fd66277cb55_relocatable.o",
+        "jsonPath": "ascend950/hc_post/HcPost_f8d6568802bb9bf815c79fd66277cb55_relocatable.json"
+      }
+    ]
+  },
+  "HcPre": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hc_fn",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hc_scale",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hc_base",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "pre_mix",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "post",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "comb_frag",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "pre",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "hc_mult"
+        },
+        {
+          "name": "hc_sinkhorn_iters"
+        },
+        {
+          "name": "hc_eps"
+        },
+        {
+          "name": "norm_eps"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "HcPre/d=0,p=1/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+          "HcPre/d=0,p=0/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+          "HcPre/d=1,p=1/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+          "HcPre/d=1,p=0/27,2/0,2/0,2/0,2/27,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/hc_pre/HcPre_6c9f0fa710253eff38b1c0e6be6a67be_relocatable.o",
+        "jsonPath": "ascend950/hc_pre/HcPre_6c9f0fa710253eff38b1c0e6be6a67be_relocatable.json"
+      }
+    ]
+  },
+  "IndexerCompressEpilogV2": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "layout"
+        },
+        {
+          "name": "block_stride"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "IndexerCompressEpilogV2/d=0,p=1/4,2/27,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=0,p=0/4,2/27,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=1/4,2/27,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=0/4,2/27,2/3,2/4,2"
+        ],
+        "binPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_b38f78030f3097c0b858ee95e1a00f8d_relocatable.o",
+        "jsonPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_b38f78030f3097c0b858ee95e1a00f8d_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "IndexerCompressEpilogV2/d=0,p=1/4,2/1,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=0,p=0/4,2/1,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=1/4,2/1,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=0/4,2/1,2/3,2/4,2"
+        ],
+        "binPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable.o",
+        "jsonPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable.json"
+      }
+    ]
+  },
+  "InplacePartialRotaryMul": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cos",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sin",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "mode"
+        },
+        {
+          "name": "partial_slice"
+        },
+        {
+          "name": "negate_sin"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/27,2/0,2/0,2/27,2",
+          "InplacePartialRotaryMul/d=0,p=0/27,2/0,2/0,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=1/27,2/0,2/0,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=0/27,2/0,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_1c4c3bc715e522ab90c93fa051e157f4_relocatable.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_1c4c3bc715e522ab90c93fa051e157f4_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/1,2/0,2/0,2/1,2",
+          "InplacePartialRotaryMul/d=0,p=0/1,2/0,2/0,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=1/1,2/0,2/0,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=0/1,2/0,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_2bb7d05817b635f94e59fb2a6a4c619a_relocatable.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_2bb7d05817b635f94e59fb2a6a4c619a_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/0,2/0,2/0,2/0,2",
+          "InplacePartialRotaryMul/d=0,p=0/0,2/0,2/0,2/0,2",
+          "InplacePartialRotaryMul/d=1,p=1/0,2/0,2/0,2/0,2",
+          "InplacePartialRotaryMul/d=1,p=0/0,2/0,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_6cdd57ddc96e0b884623c08b477a860f_relocatable.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_6cdd57ddc96e0b884623c08b477a860f_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/27,2/27,2/27,2/27,2",
+          "InplacePartialRotaryMul/d=0,p=0/27,2/27,2/27,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=1/27,2/27,2/27,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=0/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/1,2/1,2/1,2/1,2",
+          "InplacePartialRotaryMul/d=0,p=0/1,2/1,2/1,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=1/1,2/1,2/1,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=0/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_76beaf4fb204e1cd357937a02cee4faf_relocatable.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_76beaf4fb204e1cd357937a02cee4faf_relocatable.json"
+      }
+    ]
+  },
+  "KvCompressEpilogV2": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size"
+        },
+        {
+          "name": "quant_mode"
+        },
+        {
+          "name": "round_scale"
+        },
+        {
+          "name": "x_scale"
+        },
+        {
+          "name": "block_stride"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/36,2/27,2/3,2/36,2",
+          "KvCompressEpilogV2/d=0,p=0/36,2/27,2/3,2/36,2",
+          "KvCompressEpilogV2/d=1,p=1/36,2/27,2/3,2/36,2",
+          "KvCompressEpilogV2/d=1,p=0/36,2/27,2/3,2/36,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_034713fd85e1468f81ae0379d0db5408_relocatable.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_034713fd85e1468f81ae0379d0db5408_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/36,2/27,2/9,2/36,2",
+          "KvCompressEpilogV2/d=0,p=0/36,2/27,2/9,2/36,2",
+          "KvCompressEpilogV2/d=1,p=1/36,2/27,2/9,2/36,2",
+          "KvCompressEpilogV2/d=1,p=0/36,2/27,2/9,2/36,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_094937579773dfd656b6b9bc910ee2be_relocatable.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_094937579773dfd656b6b9bc910ee2be_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/4,2/27,2/9,2/4,2",
+          "KvCompressEpilogV2/d=0,p=0/4,2/27,2/9,2/4,2",
+          "KvCompressEpilogV2/d=1,p=1/4,2/27,2/9,2/4,2",
+          "KvCompressEpilogV2/d=1,p=0/4,2/27,2/9,2/4,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_8814e84897157ecfc3c22f04ba3212e9_relocatable.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_8814e84897157ecfc3c22f04ba3212e9_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/35,2/27,2/3,2/35,2",
+          "KvCompressEpilogV2/d=0,p=0/35,2/27,2/3,2/35,2",
+          "KvCompressEpilogV2/d=1,p=1/35,2/27,2/3,2/35,2",
+          "KvCompressEpilogV2/d=1,p=0/35,2/27,2/3,2/35,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_92d14461816c719fbaa55f3918f72574_relocatable.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_92d14461816c719fbaa55f3918f72574_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/4,2/27,2/3,2/4,2",
+          "KvCompressEpilogV2/d=0,p=0/4,2/27,2/3,2/4,2",
+          "KvCompressEpilogV2/d=1,p=1/4,2/27,2/3,2/4,2",
+          "KvCompressEpilogV2/d=1,p=0/4,2/27,2/3,2/4,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_d355a89d13dfd4c6b9e2e58364e799a5_relocatable.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_d355a89d13dfd4c6b9e2e58364e799a5_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/35,2/27,2/9,2/35,2",
+          "KvCompressEpilogV2/d=0,p=0/35,2/27,2/9,2/35,2",
+          "KvCompressEpilogV2/d=1,p=1/35,2/27,2/9,2/35,2",
+          "KvCompressEpilogV2/d=1,p=0/35,2/27,2/9,2/35,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_f4cdb5e5ba7f8425b7afac71ed95c4b3_relocatable.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_f4cdb5e5ba7f8425b7afac71ed95c4b3_relocatable.json"
+      }
+    ]
+  },
+  "MoeGatingTopKHash": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "bias",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "input_ids",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "tid2eid",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "bias_vl",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "expert_replica_routing_table",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "expert_idx",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "out",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "k"
+        },
+        {
+          "name": "k_group"
+        },
+        {
+          "name": "group_count"
+        },
+        {
+          "name": "group_select_mode"
+        },
+        {
+          "name": "renorm"
+        },
+        {
+          "name": "norm_type"
+        },
+        {
+          "name": "out_flag"
+        },
+        {
+          "name": "routed_scaling_factor"
+        },
+        {
+          "name": "eps"
+        },
+        {
+          "name": "image_sentinel_lo"
+        },
+        {
+          "name": "image_sentinel_count"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "MoeGatingTopKHash/d=0,p=1/27,2/27,2/3,2/0,2",
+          "MoeGatingTopKHash/d=0,p=0/27,2/27,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=1/27,2/27,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=0/27,2/27,2/3,2/0,2"
+        ],
+        "binPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable.o",
+        "jsonPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "MoeGatingTopKHash/d=0,p=1/1,2/1,2/3,2/0,2",
+          "MoeGatingTopKHash/d=0,p=0/1,2/1,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=1/1,2/1,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=0/1,2/1,2/3,2/0,2"
+        ],
+        "binPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_3b11f651c6962d66c45dd3fc9d3acf47_relocatable.o",
+        "jsonPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_3b11f651c6962d66c45dd3fc9d3acf47_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "MoeGatingTopKHash/d=0,p=1/0,2/0,2/3,2/0,2",
+          "MoeGatingTopKHash/d=0,p=0/0,2/0,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=1/0,2/0,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=0/0,2/0,2/3,2/0,2"
+        ],
+        "binPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_6e74bf85f7358e9f997b5500c7ec8a86_relocatable.o",
+        "jsonPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_6e74bf85f7358e9f997b5500c7ec8a86_relocatable.json"
+      }
+    ]
+  },
+  "SwigluGroupQuant": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "topk_weight",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "group_index",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "scale",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "y_origin",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "dst_type"
+        },
+        {
+          "name": "quant_mode"
+        },
+        {
+          "name": "group_size"
+        },
+        {
+          "name": "round_scale"
+        },
+        {
+          "name": "ue8m0_scale"
+        },
+        {
+          "name": "output_origin"
+        },
+        {
+          "name": "group_list_type"
+        },
+        {
+          "name": "clamp_value"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/35,2/37,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/35,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/35,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/35,2/37,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/36,2/0,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/36,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/36,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/36,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_18fcbe6d5d11a6bb17d1249acfec5a01_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_18fcbe6d5d11a6bb17d1249acfec5a01_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/36,2/0,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/36,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/36,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/36,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_1df42471c05b03f5ef9588ff119adb9a_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_1df42471c05b03f5ef9588ff119adb9a_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/36,2/37,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/36,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/36,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/36,2/37,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_240cde4c3c56fb6032e7e1a94906df35_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_240cde4c3c56fb6032e7e1a94906df35_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/35,2/0,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/35,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/35,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/35,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_24fb44829d9e2da75787e6c0157c82b6_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_24fb44829d9e2da75787e6c0157c82b6_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/35,2/37,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/35,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/35,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/35,2/37,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_8c09f79e9134b5ec04883638a770bad3_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_8c09f79e9134b5ec04883638a770bad3_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/36,2/37,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/36,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/36,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/36,2/37,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/35,2/0,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/35,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/35,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/35,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_dede0fb9de7b00a2ceb87a9a229a219c_relocatable.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_dede0fb9de7b00a2ceb87a9a229a219c_relocatable.json"
+      }
+    ]
+  }
+}

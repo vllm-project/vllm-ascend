@@ -1,0 +1,257 @@
+{
+ "binFileName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "MIX",
+ "intercoreSync": 1,
+ "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF",
+ "memoryStamping": [],
+ "opParaSize": 128,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "f63f04547fd11036062a29692c1e221bb472667bc15de5d75d746898334b6d48",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "tilingKey": 40040,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "0:1",
+   "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf_40040"
+  },
+  {
+   "tilingKey": 40030,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "0:1",
+   "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf_40030"
+  },
+  {
+   "tilingKey": 40010,
+   "kernelType": "MIX_AIC",
+   "taskRation": "0:1",
+   "crossCoreSync": 0,
+   "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf_40010"
+  },
+  {
+   "tilingKey": 40020,
+   "kernelType": "MIX_AIC",
+   "taskRation": "0:1",
+   "crossCoreSync": 0,
+   "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf_40020"
+  },
+  {
+   "tilingKey": 40011,
+   "kernelType": "MIX_AIC",
+   "taskRation": "0:1",
+   "crossCoreSync": 0,
+   "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf_40011"
+  },
+  {
+   "tilingKey": 40021,
+   "kernelType": "MIX_AIC",
+   "taskRation": "0:1",
+   "crossCoreSync": 0,
+   "kernelName": "AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf_40021"
+  }
+ ],
+ "taskRation": "tilingKey",
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "AttnResFwd/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+   "AttnResFwd/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+   "AttnResFwd/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+   "AttnResFwd/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "9d8fdb57b263260c704942c8a2b6b5d5bdea5b34f23d7b78a1880f20aedd9d65,7768f95f796dcd319429204da93d196d48205c78df152e687ca09a196cca4f4c",
+  "inputs": [
+   {
+    "name": "prefix_sum",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "block_residual",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "proj_weight",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "norm_weight",
+    "index": 3,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "addend",
+    "index": 4,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "output_norm",
+    "index": 5,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "hidden_states",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "prefix_out",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "materialized",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "norm_eps",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "need_backward",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "valid_blocks",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "block_token_stride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "block_write_idx",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "output_norm_eps",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "save_materialized",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "mix",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "fuse_add",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "optimize_prefill",
+    "dtype": "bool",
+    "value": false
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/attn_res_fwd_apt/AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf.json"
+}

@@ -490,12 +490,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         )
 
     @staticmethod
-    def _get_transfer_block_shape(
-        spec: KVCacheSpec,
-        cache: torch.Tensor,
-        tp_size: int | None = None,
-    ) -> tuple[int, ...]:
-        """Describe a contiguous NHD block as byte-equivalent HND when safe."""
+    def _get_transfer_block_shape(spec: KVCacheSpec, cache: torch.Tensor) -> tuple[int, ...]:
+        """Describe single-head NHD as byte-equivalent HND without changing the cache."""
         shape = tuple(cache.shape[1:])
         if (
             not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
@@ -526,16 +522,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             return shape  # HND
         if shape[1] != heads:
             raise ValueError(f"MooncakeConnector KV block shape {shape} does not match the spec's {heads} KV heads.")
+        if heads != 1:
+            raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
         if not cache[0].is_contiguous():
-            raise ValueError("MooncakeConnector NHD requires contiguous bytes within each KV block.")
-        if heads == 1:
-            return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
-        if tp_size == 1:
-            # With TP1 there is no cross-rank head sharding. Advertise the
-            # contiguous NHD block as one byte-equivalent transfer shard so
-            # Mooncake copies the complete physical block unchanged.
-            return (1, shape[0] * shape[1], shape[2])
-        raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
+            raise ValueError("MooncakeConnector single-head NHD requires contiguous bytes within each KV block.")
+        return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
 
     def _validate_kv_sharing_layers(
         self,
@@ -675,7 +666,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache, self.tp_size)
+                        block_shape = self._get_transfer_block_shape(spec, cache)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)

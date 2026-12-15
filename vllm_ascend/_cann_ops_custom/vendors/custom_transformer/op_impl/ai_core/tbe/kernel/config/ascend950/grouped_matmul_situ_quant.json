@@ -1,0 +1,126 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "GroupedMatmulSituQuant/d=0,p=1/36,2/37,2/40,50/37,2/9,2/36,2/37,2",
+        "GroupedMatmulSituQuant/d=0,p=0/36,2/37,2/40,50/37,2/9,2/36,2/37,2",
+        "GroupedMatmulSituQuant/d=1,p=1/36,2/37,2/40,50/37,2/9,2/36,2/37,2",
+        "GroupedMatmulSituQuant/d=1,p=0/36,2/37,2/40,50/37,2/9,2/36,2/37,2"
+      ],
+      "dynamicParamMode": "folded_with_desc",
+      "staticKey": "db02f7af3d20317bf7cb83bb900c55b96c2df01806827f48f57ac68ff11bab9d,7e7d4f9a1064858fee47764497901fd2a39594d8b9e0f5f241385fe7db5f7813",
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x_scale",
+          "index": 1,
+          "dtype": "float8_e8m0",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        [
+          {
+            "name": "weight",
+            "index": 2,
+            "dtype": "float4_e2m1",
+            "format": "FRACTAL_NZ_C0_16",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        [
+          {
+            "name": "weight_scale",
+            "index": 3,
+            "dtype": "float8_e8m0",
+            "format": "ND",
+            "paramType": "dynamic",
+            "shape": [
+              -2
+            ],
+            "format_match_mode": "FormatAgnostic"
+          }
+        ],
+        {
+          "name": "group_list",
+          "index": 4,
+          "dtype": "int64",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "y_scale",
+          "index": 1,
+          "dtype": "float8_e8m0",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "group_list_type",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "beta",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "linear_beta",
+          "dtype": "float",
+          "value": 0.0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/grouped_matmul_situ_quant/GroupedMatmulSituQuant_4c76019348cb3c2039ced307f112222f.json"
+      }
+    }
+  ]
+}

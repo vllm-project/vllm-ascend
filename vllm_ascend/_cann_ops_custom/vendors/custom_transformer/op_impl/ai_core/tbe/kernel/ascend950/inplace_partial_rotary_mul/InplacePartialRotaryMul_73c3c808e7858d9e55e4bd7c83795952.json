@@ -1,0 +1,174 @@
+{
+ "binFileName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 504,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "635e11bd29f3968d67e6b1fe1338abb49e7b789cb0c3958e676cb5b77c67dc67",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20010"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20011"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20020"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20030"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20040"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20041"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20220"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20120"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20210"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20110"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20211"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20111"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20240"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20140"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20241"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20141"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20230"
+  },
+  {
+   "kernelName": "InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952_20130"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "InplacePartialRotaryMul/d=0,p=1/27,2/27,2/27,2/27,2",
+   "InplacePartialRotaryMul/d=0,p=0/27,2/27,2/27,2/27,2",
+   "InplacePartialRotaryMul/d=1,p=1/27,2/27,2/27,2/27,2",
+   "InplacePartialRotaryMul/d=1,p=0/27,2/27,2/27,2/27,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "778cf4cf337b6fc40eb5245a3f51ce7f95d7b8129ddb082ce91f71c3306c6b07,a4a87af490679e0dc7964d9b9269385c54e950fe394f96fbc69a3385096539ca",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cos",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "sin",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "partial_slice",
+    "dtype": "list_int",
+    "value": []
+   },
+   {
+    "name": "negate_sin",
+    "dtype": "bool",
+    "value": false
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/inplace_partial_rotary_mul/InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952.json"
+}

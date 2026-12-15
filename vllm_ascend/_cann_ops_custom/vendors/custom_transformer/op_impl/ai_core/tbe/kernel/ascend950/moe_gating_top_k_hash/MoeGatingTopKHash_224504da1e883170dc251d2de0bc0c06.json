@@ -1,0 +1,256 @@
+{
+ "binFileName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 248,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "75220b1268bf8d5f9d2079925b46100e38673969b870cc56a0fee99d49992cca",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_0"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_1"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_3"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_4"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_5"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_6"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_2"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_10000"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_10001"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_10002"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_10003"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_10004"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "MoeGatingTopKHash/d=0,p=1/27,2/27,2/3,2/0,2",
+   "MoeGatingTopKHash/d=0,p=0/27,2/27,2/3,2/0,2",
+   "MoeGatingTopKHash/d=1,p=1/27,2/27,2/3,2/0,2",
+   "MoeGatingTopKHash/d=1,p=0/27,2/27,2/3,2/0,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "f4fdd3a92d4654016e01040f1845131143acbacdbb1f289938c125a306543c19,7135a43437cfc0ee133d3a091daaf8ff7a1df1740dc4d8b18d099e2a215b5d39",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "bias",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "input_ids",
+    "index": 2,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "tid2eid",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "bias_vl",
+    "index": 4,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "expert_replica_routing_table",
+    "index": 5,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "y",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "expert_idx",
+    "index": 1,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "out",
+    "index": 2,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "k",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "k_group",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "group_count",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "group_select_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "renorm",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "norm_type",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "out_flag",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "routed_scaling_factor",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "eps",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "image_sentinel_lo",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "image_sentinel_count",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/moe_gating_top_k_hash/MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06.json"
+}

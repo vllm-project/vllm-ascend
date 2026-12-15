@@ -1,0 +1,200 @@
+{
+ "binFileName": "IndexerRegionScore_62191b95f6b35de958327e53382edca7",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "MIX",
+ "intercoreSync": 1,
+ "kernelName": "IndexerRegionScore_62191b95f6b35de958327e53382edca7",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF",
+ "memoryStamping": [],
+ "opParaSize": 208,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "f3e49a4a1da57370a7a5a59742293cba7a9b9cdd183b859cd36ffed210ac3b63",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "tilingKey": 13,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "IndexerRegionScore_62191b95f6b35de958327e53382edca7_13"
+  }
+ ],
+ "taskRation": "tilingKey",
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "IndexerRegionScore/d=0,p=1/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+   "IndexerRegionScore/d=0,p=0/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+   "IndexerRegionScore/d=1,p=1/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+   "IndexerRegionScore/d=1,p=0/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "f4014a6e6bdbb0c25933f2e922adac6551e81a031a6ad48adf68c38f5f7528ce,eb1b2af35bc95d0f5a745b7c2f4081dc7f2489d047329f266f4a74bbb6eee0d2",
+  "inputs": [
+   {
+    "name": "query",
+    "index": 0,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "weights",
+    "index": 1,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "key_summary",
+    "index": 2,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "actual_kv_lengths",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "block_table",
+    "index": 4,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cu_seq_lens",
+    "index": 5,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "output",
+    "index": 0,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "selected_region_ids",
+    "index": 1,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "max_region_len",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "top_k",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "region_size",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "head_scale",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "cache_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "mask_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "sort_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "return_score",
+    "dtype": "bool",
+    "value": false
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/indexer_region_score/IndexerRegionScore_62191b95f6b35de958327e53382edca7.json"
+}

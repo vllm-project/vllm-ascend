@@ -1,0 +1,494 @@
+{
+ "binFileName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "MIX",
+ "intercoreSync": 1,
+ "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF",
+ "memoryStamping": [],
+ "opParaSize": 104,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "4b5af8b870f3b2e96a985bf7833488b1732f8dd1b19729244ac87a0d19b901f8",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "tilingKey": 1090724900,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1090724900"
+  },
+  {
+   "tilingKey": 1124279332,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1124279332"
+  },
+  {
+   "tilingKey": 205860,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_205860"
+  },
+  {
+   "tilingKey": 570631204,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_570631204"
+  },
+  {
+   "tilingKey": 1090724386,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1090724386"
+  },
+  {
+   "tilingKey": 1124278818,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1124278818"
+  },
+  {
+   "tilingKey": 205346,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_205346"
+  },
+  {
+   "tilingKey": 570630690,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_570630690"
+  },
+  {
+   "tilingKey": 1090725928,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1090725928"
+  },
+  {
+   "tilingKey": 1124280360,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1124280360"
+  },
+  {
+   "tilingKey": 206888,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_206888"
+  },
+  {
+   "tilingKey": 570632232,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_570632232"
+  },
+  {
+   "tilingKey": 1090716162,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1090716162"
+  },
+  {
+   "tilingKey": 1124270594,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_1124270594"
+  },
+  {
+   "tilingKey": 197122,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_197122"
+  },
+  {
+   "tilingKey": 570622466,
+   "kernelType": "MIX_AIC",
+   "crossCoreSync": 1,
+   "taskRation": "1:2",
+   "kernelName": "VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43_570622466"
+  }
+ ],
+ "taskRation": "tilingKey",
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "VllmAscendQuantLightningIndexerV2/d=0,p=1/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+   "VllmAscendQuantLightningIndexerV2/d=0,p=0/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+   "VllmAscendQuantLightningIndexerV2/d=1,p=1/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+   "VllmAscendQuantLightningIndexerV2/d=1,p=0/36,2/36,2/0,2/0,2/0,2/3,2/27,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "6e30cd97ee239da48ad785dba5fe567b735f494f32ddafef4420e46f12276e13,2569cef80308d21b989fda496d62c5828bdb449a29e8cca3ce6bc281eb48643e",
+  "inputs": [
+   {
+    "name": "q",
+    "index": 0,
+    "dtype": "float8_e4m3fn",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "k",
+    "index": 1,
+    "dtype": "float8_e4m3fn",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "w",
+    "index": 2,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "q_descale",
+    "index": 3,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "k_descale",
+    "index": 4,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cu_seqlens_q",
+    "index": 5,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cu_seqlens_k",
+    "index": 6,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "seqused_q",
+    "index": 7,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "seqused_k",
+    "index": 8,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cmp_residual_k",
+    "index": 9,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "block_table",
+    "index": 10,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "output_idx_offset",
+    "index": 11,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "metadata",
+    "index": 12,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "candidate_topk_index",
+    "index": 13,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "candidate_block_length",
+    "index": 14,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "causal_seqlens_kv_global",
+    "index": 15,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "sparse_indices",
+    "index": 0,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "sparse_values",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "candidate_topk_index_out",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "candidate_block_length_out",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "topk",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "quant_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "max_seqlen_q",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "layout_q",
+    "dtype": "str",
+    "value": ""
+   },
+   {
+    "name": "layout_k",
+    "dtype": "str",
+    "value": ""
+   },
+   {
+    "name": "mask_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "cmp_ratio",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "return_value",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "candidate_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "candidate_topk_blocks",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "candidate_block_size",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "key_stride0",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "key_dequant_scale_stride0",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "enable_dcp",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "cp_world",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "cp_rank",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "cp_kv_cache_interleave_size",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43.json"
+}

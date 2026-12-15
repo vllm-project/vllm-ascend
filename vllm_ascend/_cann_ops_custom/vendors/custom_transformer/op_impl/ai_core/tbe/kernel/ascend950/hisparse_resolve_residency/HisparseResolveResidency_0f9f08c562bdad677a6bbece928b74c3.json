@@ -1,0 +1,363 @@
+{
+ "binFileName": "HisparseResolveResidency_0f9f08c562bdad677a6bbece928b74c3",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "HisparseResolveResidency_0f9f08c562bdad677a6bbece928b74c3",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 216,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "c5c5a84f3b01bef9f57f2a13338631a113936e99d37c7cbc904e6e8d1302d486",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "HisparseResolveResidency_0f9f08c562bdad677a6bbece928b74c3_0"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "HisparseResolveResidency/d=0,p=1",
+   "HisparseResolveResidency/d=0,p=0",
+   "HisparseResolveResidency/d=1,p=1",
+   "HisparseResolveResidency/d=1,p=0"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "06e74007638bff72a4289ad64bff9c4db1de2b79d043d0077be8f9648ad4aa97,a36d97eaf890e1f71b5eaf9248e4271f8cc02e69dc81c55ade3bfc4b65a17164",
+  "inputs": [
+   {
+    "name": "logical",
+    "index": 0,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "hot_table",
+    "index": 1,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "requests",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "states",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "source",
+    "index": 4,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "resident",
+    "index": 5,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "valid_rows",
+    "index": 6,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "tags",
+    "index": 0,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "lru",
+    "index": 1,
+    "dtype": "int16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "physical",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "resolved",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "errors",
+    "index": 4,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "attention",
+    "index": 5,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "counts",
+    "index": 6,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "swap_host",
+    "index": 7,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "swap_device",
+    "index": 8,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "swap_counts",
+    "index": 9,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "miss_mask",
+    "index": 10,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "stats",
+    "index": 11,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "hostRows",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "hotBlockSize",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "sourceBlockSize",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "residentBlockSize",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "residentNullBlock",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "attentionBlockStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "maxUnionRows",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "attentionCapacity",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "logicalStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "sourceStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "residentStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "hotTableStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "attentionStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "countsStride",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "byteMissMask",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/hisparse_resolve_residency/HisparseResolveResidency_0f9f08c562bdad677a6bbece928b74c3.json"
+}

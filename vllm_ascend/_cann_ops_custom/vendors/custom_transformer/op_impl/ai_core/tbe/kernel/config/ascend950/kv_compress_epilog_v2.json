@@ -1,0 +1,568 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvCompressEpilogV2/d=0,p=1/36,2/27,2/3,2/36,2",
+        "KvCompressEpilogV2/d=0,p=0/36,2/27,2/3,2/36,2",
+        "KvCompressEpilogV2/d=1,p=1/36,2/27,2/3,2/36,2",
+        "KvCompressEpilogV2/d=1,p=0/36,2/27,2/3,2/36,2"
+      ],
+      "staticKey": "d11c0fa23a49f456cee733c55ec5d348491cc72ba78d49bd20f828e1b800afd4,0e1d6d63bd72946214f3ec02f35b562d55463c317d947dd0fb8b1cf5214ca001",
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "round_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "x_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_034713fd85e1468f81ae0379d0db5408.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvCompressEpilogV2/d=0,p=1/36,2/27,2/9,2/36,2",
+        "KvCompressEpilogV2/d=0,p=0/36,2/27,2/9,2/36,2",
+        "KvCompressEpilogV2/d=1,p=1/36,2/27,2/9,2/36,2",
+        "KvCompressEpilogV2/d=1,p=0/36,2/27,2/9,2/36,2"
+      ],
+      "staticKey": "e0653c546505027e2df334c609e39962a016f46a6b0b258ca1006831a9cc7dc8,96fd2c35303a91c079871d0d35bff5f1c0bdd3780ff96c46e2604309db7bc5af",
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int64",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "round_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "x_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_094937579773dfd656b6b9bc910ee2be.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvCompressEpilogV2/d=0,p=1/4,2/27,2/9,2/4,2",
+        "KvCompressEpilogV2/d=0,p=0/4,2/27,2/9,2/4,2",
+        "KvCompressEpilogV2/d=1,p=1/4,2/27,2/9,2/4,2",
+        "KvCompressEpilogV2/d=1,p=0/4,2/27,2/9,2/4,2"
+      ],
+      "staticKey": "2bbd09e965d8a6ef140faa6bbefc8f464663e88ccc7800d03aaa330270d98ac0,991f9110238a253391e0c83aa7229f18b0e3a1743baae393a2c37042f3156a8d",
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int64",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "round_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "x_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_8814e84897157ecfc3c22f04ba3212e9.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvCompressEpilogV2/d=0,p=1/35,2/27,2/3,2/35,2",
+        "KvCompressEpilogV2/d=0,p=0/35,2/27,2/3,2/35,2",
+        "KvCompressEpilogV2/d=1,p=1/35,2/27,2/3,2/35,2",
+        "KvCompressEpilogV2/d=1,p=0/35,2/27,2/3,2/35,2"
+      ],
+      "staticKey": "80ded1e4853b08f7943344af37139699ca6efb4deba40f394d63105d722e4475,27045e98a52e7ef87a1253d621d051e353d75f862c664af5bc2f546769e01a8d",
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e5m2",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e5m2",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "round_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "x_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_92d14461816c719fbaa55f3918f72574.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvCompressEpilogV2/d=0,p=1/4,2/27,2/3,2/4,2",
+        "KvCompressEpilogV2/d=0,p=0/4,2/27,2/3,2/4,2",
+        "KvCompressEpilogV2/d=1,p=1/4,2/27,2/3,2/4,2",
+        "KvCompressEpilogV2/d=1,p=0/4,2/27,2/3,2/4,2"
+      ],
+      "staticKey": "9e0db00a12867d749ececcc55caf7e12be3a7f48b257d2ddfe4565c4ea089bcf,11a7f9268615d71a553c0cde70f836ed8afe834c11b9429131db0b0b935dd4fe",
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "uint8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "round_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "x_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_d355a89d13dfd4c6b9e2e58364e799a5.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvCompressEpilogV2/d=0,p=1/35,2/27,2/9,2/35,2",
+        "KvCompressEpilogV2/d=0,p=0/35,2/27,2/9,2/35,2",
+        "KvCompressEpilogV2/d=1,p=1/35,2/27,2/9,2/35,2",
+        "KvCompressEpilogV2/d=1,p=0/35,2/27,2/9,2/35,2"
+      ],
+      "staticKey": "a329cd59d565814de06f36b3cdf16fb02c446fbc700f02e0f0834d377127bf62,44c8aee8680047eb2b342368be36e4caa5de583498775721ce52150ab275c83c",
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e5m2",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "dtype": "int64",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "dtype": "float8_e5m2",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "round_scale",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "x_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "block_stride",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_f4cdb5e5ba7f8425b7afac71ed95c4b3.json"
+      }
+    }
+  ]
+}

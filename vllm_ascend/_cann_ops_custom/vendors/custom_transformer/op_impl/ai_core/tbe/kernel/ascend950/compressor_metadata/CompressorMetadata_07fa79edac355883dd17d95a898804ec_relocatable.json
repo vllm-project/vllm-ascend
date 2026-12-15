@@ -1,0 +1,219 @@
+{
+ "binFileName": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 64,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "078802b82e682aeb696e88458c665b216a11ce8ec5eb5798cd64dd8bc0d27356",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable_1"
+  },
+  {
+   "kernelName": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable_2"
+  },
+  {
+   "kernelName": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable_3"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "sub_operator_op_type": "CompressorMetadata",
+ "sub_operator_params": [
+  "ropeCos_in__",
+  "ropeSin_in__",
+  "cuSeqlens_in__",
+  "startPos_in__",
+  "kvBlockTable_in__",
+  "compressCos_out_",
+  "compressSin_out_",
+  "slotMapping_out_",
+  "workspace",
+  "tiling"
+ ],
+ "sub_operator_kernel_type": "KERNEL_TYPE_AIV_ONLY",
+ "sub_operator_kernel_name": {
+  "dynamic_func_names": {
+   "1": {
+    "AiCore": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable_1",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "2": {
+    "AiCore": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable_2",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "3": {
+    "AiCore": "CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable_3",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   }
+  }
+ },
+ "sub_operator_early_start_set_flag": false,
+ "sub_operator_early_start_wait_flag": false,
+ "sub_operator_call_dcci_before_kernel_start": true,
+ "sub_operator_call_dcci_after_kernel_end": true,
+ "sub_operator_call_dcci_disable_on_kernel": false,
+ "sub_op_with_sync_all": false,
+ "compileInfo": {},
+ "feature_list": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "CompressorMetadata/d=0,p=1/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+   "CompressorMetadata/d=0,p=0/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+   "CompressorMetadata/d=1,p=1/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+   "CompressorMetadata/d=1,p=0/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "5328e976f25d04f6567296b44235c8fa6f9bfd9fa054c0c201f0906b84b1c109,7cae6e8c90522b1c8a07d434aa091888eb8aadfdb5aa977064673148746daabe",
+  "inputs": [
+   {
+    "name": "ropeCos",
+    "index": 0,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "ropeSin",
+    "index": 1,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "cuSeqlens",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "startPos",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "kvBlockTable",
+    "index": 4,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "compressCos",
+    "index": 0,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "compressSin",
+    "index": 1,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "slotMapping",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "kvBlockSize",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "slotMappingFormat",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "cmpRatio",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "actualNumReqs",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/compressor_metadata/CompressorMetadata_07fa79edac355883dd17d95a898804ec_relocatable.json"
+}

@@ -1,0 +1,220 @@
+{
+ "binFileName": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 216,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "5a95de766ec14048e15dd31c6db77f4362bcf5a2bf5c868b1657cb7be26cf177",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_1"
+  },
+  {
+   "kernelName": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_2"
+  },
+  {
+   "kernelName": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_31"
+  },
+  {
+   "kernelName": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_32"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "sub_operator_op_type": "SwigluGroupQuant",
+ "sub_operator_params": [
+  "x_in__",
+  "topk_weight_in__",
+  "group_index_in__",
+  "y_out_",
+  "scale_out_",
+  "y_origin_out_",
+  "workspace",
+  "tiling"
+ ],
+ "sub_operator_kernel_type": "",
+ "sub_operator_kernel_name": {
+  "dynamic_func_names": {
+   "1": {
+    "AiCore": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_1",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "2": {
+    "AiCore": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_2",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "31": {
+    "AiCore": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_31",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "32": {
+    "AiCore": "SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable_32",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   }
+  }
+ },
+ "sub_operator_early_start_set_flag": false,
+ "sub_operator_early_start_wait_flag": false,
+ "sub_operator_call_dcci_before_kernel_start": true,
+ "sub_operator_call_dcci_after_kernel_end": true,
+ "sub_operator_call_dcci_disable_on_kernel": false,
+ "sub_op_with_sync_all": false,
+ "compileInfo": {},
+ "feature_list": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "SwigluGroupQuant/d=0,p=1/27,2/36,2/37,2/27,2",
+   "SwigluGroupQuant/d=0,p=0/27,2/36,2/37,2/27,2",
+   "SwigluGroupQuant/d=1,p=1/27,2/36,2/37,2/27,2",
+   "SwigluGroupQuant/d=1,p=0/27,2/36,2/37,2/27,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "144fd34094b3d0cb4bb8f74dadf7cc38350d67ceefee98dc54df40de4d244374,d79531785771810684148945a1debf965c0e799c87de5b76f50d95e4b4cfaf5c",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "topk_weight",
+    "index": 1,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "group_index",
+    "index": 2,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "y",
+    "index": 0,
+    "dtype": "float8_e4m3fn",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "scale",
+    "index": 1,
+    "dtype": "float8_e8m0",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "y_origin",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "dst_type",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "quant_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "group_size",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "round_scale",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "ue8m0_scale",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "output_origin",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "group_list_type",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "clamp_value",
+    "dtype": "float",
+    "value": 0.0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/swiglu_group_quant/SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4_relocatable.json"
+}

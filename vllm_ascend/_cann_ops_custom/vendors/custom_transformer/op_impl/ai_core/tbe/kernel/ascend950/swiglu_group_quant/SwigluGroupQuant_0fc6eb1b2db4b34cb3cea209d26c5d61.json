@@ -1,0 +1,181 @@
+{
+ "binFileName": "SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 216,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "2e285a85352ce52fa9a84fb873ad72a019a82b53b799e1155c71e2fd488059f8",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61_1"
+  },
+  {
+   "kernelName": "SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61_2"
+  },
+  {
+   "kernelName": "SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61_31"
+  },
+  {
+   "kernelName": "SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61_32"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "compileInfo": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "SwigluGroupQuant/d=0,p=1/27,2/35,2/37,2/27,2",
+   "SwigluGroupQuant/d=0,p=0/27,2/35,2/37,2/27,2",
+   "SwigluGroupQuant/d=1,p=1/27,2/35,2/37,2/27,2",
+   "SwigluGroupQuant/d=1,p=0/27,2/35,2/37,2/27,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "1d369a3ae37eade467eb78c458421d4898f99bad204fbca80cfa46717ea735aa,2890a78f5e7873874377ad8967dadbda9ca8e03aba7b418a3299ecd66bb7efd4",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "topk_weight",
+    "index": 1,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "group_index",
+    "index": 2,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "y",
+    "index": 0,
+    "dtype": "float8_e5m2",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "scale",
+    "index": 1,
+    "dtype": "float8_e8m0",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "y_origin",
+    "index": 2,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "dst_type",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "quant_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "group_size",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "round_scale",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "ue8m0_scale",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "output_origin",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "group_list_type",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "clamp_value",
+    "dtype": "float",
+    "value": 0.0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/swiglu_group_quant/SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61.json"
+}

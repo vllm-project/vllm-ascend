@@ -1,0 +1,275 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "KvQuantSparseAttnSharedkv/d=0,p=1/27,2/27,2/0,2",
+        "KvQuantSparseAttnSharedkv/d=0,p=0/27,2/27,2/0,2",
+        "KvQuantSparseAttnSharedkv/d=1,p=1/27,2/27,2/0,2",
+        "KvQuantSparseAttnSharedkv/d=1,p=0/27,2/27,2/0,2"
+      ],
+      "staticKey": "f41fd98fc6a3b7fc89166e436a4bfd0d60961769a1bd8388f08f434d3e39297a,7ea892d097e71942a011d72521a7283004f7c14c0648983f0d706644f5cd8372",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "ori_kv",
+          "index": 1,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_kv",
+          "index": 2,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "ori_sparse_indices",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_sparse_indices",
+          "index": 4,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "ori_block_table",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_block_table",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 7,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_ori_kv",
+          "index": 8,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_cmp_kv",
+          "index": 9,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 10,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_kv",
+          "index": 11,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "sinks",
+          "index": 12,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 13,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "attn_out",
+          "index": 0,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "softmax_lse",
+          "index": 1,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "kv_quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "tile_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "rope_head_dim",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "softmax_scale",
+          "dtype": "float",
+          "value": 0.0
+        },
+        {
+          "name": "cmp_ratio",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "ori_mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "ori_win_left",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "ori_win_right",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "layout_q",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "layout_kv",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "ori_kv_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_kv_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_softmax_lse",
+          "dtype": "bool",
+          "value": false
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/kv_quant_sparse_attn_sharedkv/KvQuantSparseAttnSharedkv_c4549f9de9ab41095f092c1e0d6fc065.json"
+      }
+    }
+  ]
+}

@@ -7,9 +7,7 @@ from vllm.triton_utils import tl, triton
 @triton.jit
 def _whole_rows(header):
     i = tl.arange(0, 16)
-    known = (
-        (tl.load(header) == 0x5341534D) & (tl.load(header + 1) == 8) & (tl.load(header + 2) == 272)
-    )
+    known = (tl.load(header) == 0x5341534D) & (tl.load(header + 1) == 8) & (tl.load(header + 2) == 272)
     flags = tl.load(header + 8)
     # Under v8, the non-FD schedule uses the original SA task count at index 4.
     # The regular kernel distributes those complete queries across the physical cores.

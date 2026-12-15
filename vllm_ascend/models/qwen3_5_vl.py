@@ -175,7 +175,7 @@ class _AscendProcessorMixin:
         # shared by processor and worker) restores the complete stock CPU
         # pipeline; the worker follows the emitted keys.
         processor = super().get_hf_processor(**kwargs)
-        # Keep stock CPU Qwen2VLImageProcessor so rollout and actor use bitwise-identical uint8 resize.
+        # align60: Keep stock CPU Qwen2VLImageProcessor so rollout and actor use bitwise-identical uint8 resize.
         # (CANN NPU float32 F.interpolate bicubic differs by +/-1 on ~1-137 pixels for upscaled small images.)
         return processor
 

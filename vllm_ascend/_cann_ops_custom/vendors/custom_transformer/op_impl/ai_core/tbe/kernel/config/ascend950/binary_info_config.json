@@ -1,0 +1,3484 @@
+{
+  "AddRmsNormBias": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x1",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x2",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "gamma",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "beta",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "rstd",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "epsilon"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "AddRmsNormBias/d=0,p=1/0,2/0,2/0,2/0,2/0,2/0,2",
+          "AddRmsNormBias/d=0,p=0/0,2/0,2/0,2/0,2/0,2/0,2",
+          "AddRmsNormBias/d=1,p=1/0,2/0,2/0,2/0,2/0,2/0,2",
+          "AddRmsNormBias/d=1,p=0/0,2/0,2/0,2/0,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/add_rms_norm_bias_apt/AddRmsNormBias_19e35017264aa50680f35d13d8badd71.o",
+        "jsonPath": "ascend950/add_rms_norm_bias_apt/AddRmsNormBias_19e35017264aa50680f35d13d8badd71.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "AddRmsNormBias/d=0,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "AddRmsNormBias/d=0,p=0/27,2/27,2/27,2/27,2/0,2/27,2",
+          "AddRmsNormBias/d=1,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "AddRmsNormBias/d=1,p=0/27,2/27,2/27,2/27,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/add_rms_norm_bias_apt/AddRmsNormBias_352d2859a07d64c080e8dfc836d9897f.o",
+        "jsonPath": "ascend950/add_rms_norm_bias_apt/AddRmsNormBias_352d2859a07d64c080e8dfc836d9897f.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "AddRmsNormBias/d=0,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "AddRmsNormBias/d=0,p=0/1,2/1,2/1,2/1,2/0,2/1,2",
+          "AddRmsNormBias/d=1,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "AddRmsNormBias/d=1,p=0/1,2/1,2/1,2/1,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/add_rms_norm_bias_apt/AddRmsNormBias_6dc9d65746f49267d3d534b1b9ba85f9.o",
+        "jsonPath": "ascend950/add_rms_norm_bias_apt/AddRmsNormBias_6dc9d65746f49267d3d534b1b9ba85f9.json"
+      }
+    ]
+  },
+  "AttnResFwd": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "prefix_sum",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_residual",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "proj_weight",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "norm_weight",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "addend",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "output_norm",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "hidden_states",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "prefix_out",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "materialized",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "norm_eps"
+        },
+        {
+          "name": "need_backward"
+        },
+        {
+          "name": "valid_blocks"
+        },
+        {
+          "name": "block_token_stride"
+        },
+        {
+          "name": "block_write_idx"
+        },
+        {
+          "name": "output_norm_eps"
+        },
+        {
+          "name": "save_materialized"
+        },
+        {
+          "name": "mix"
+        },
+        {
+          "name": "fuse_add"
+        },
+        {
+          "name": "optimize_prefill"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "AttnResFwd/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+          "AttnResFwd/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+          "AttnResFwd/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2",
+          "AttnResFwd/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/attn_res_fwd_apt/AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf.o",
+        "jsonPath": "ascend950/attn_res_fwd_apt/AttnResFwd_9dfad72fc51beb0819dd59ab91fb1abf.json"
+      }
+    ]
+  },
+  "ChunkFwdOVllm": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "h",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "chunk_offsets",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "o",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "scale"
+        },
+        {
+          "name": "chunk_size"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdOVllm/d=0,p=0/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdOVllm/d=1,p=1/1,2/1,2/1,2/1,2/0,2/1,2",
+          "ChunkFwdOVllm/d=1,p=0/1,2/1,2/1,2/1,2/0,2/1,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_18ccd6fd68d0f13e24d81b6b45b8ea53.o",
+        "jsonPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_18ccd6fd68d0f13e24d81b6b45b8ea53.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdOVllm/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdOVllm/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkFwdOVllm/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_3199c7952c2f632bcaf5360f2a7f314a.o",
+        "jsonPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_3199c7952c2f632bcaf5360f2a7f314a.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdOVllm/d=0,p=0/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdOVllm/d=1,p=1/27,2/27,2/27,2/27,2/0,2/27,2",
+          "ChunkFwdOVllm/d=1,p=0/27,2/27,2/27,2/27,2/0,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_779d5cc3a57004328591f44772fc01b8.o",
+        "jsonPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_779d5cc3a57004328591f44772fc01b8.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkFwdOVllm/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdOVllm/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdOVllm/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkFwdOVllm/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_a64f986ebe20f72e8e871957ec3f3b0a.o",
+        "jsonPath": "ascend950/chunk_fwd_o_vllm/ChunkFwdOVllm_a64f986ebe20f72e8e871957ec3f3b0a.json"
+      }
+    ]
+  },
+  "ChunkGatedDeltaRuleFwdHVllm": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "k",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "w",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "u",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "g",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "gk",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "inital_state",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "chunk_indices",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "h",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "v_new",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "final_state",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "output_final_state"
+        },
+        {
+          "name": "chunk_size"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/1,2/1,2/1,2/1,2/1,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/1,2/1,2/1,2/1,2/1,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_19fc4be369d63985b4ec5647a0933b43.o",
+        "jsonPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_19fc4be369d63985b4ec5647a0933b43.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/1,2/1,2/1,2/1,2/1,2/1,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/1,2/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_697b00ca76a27640a52cd32c3ee23de6.o",
+        "jsonPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_697b00ca76a27640a52cd32c3ee23de6.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/27,2/27,2/27,2/27,2/27,2/27,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/27,2/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_b7d4fb53873673469181120e94891830.o",
+        "jsonPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_b7d4fb53873673469181120e94891830.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=1/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=0,p=0/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=1/27,2/27,2/27,2/27,2/27,2/0,2",
+          "ChunkGatedDeltaRuleFwdHVllm/d=1,p=0/27,2/27,2/27,2/27,2/27,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_cb18b540a6af979d8765a3622f83dc41.o",
+        "jsonPath": "ascend950/chunk_gated_delta_rule_fwd_h_vllm/ChunkGatedDeltaRuleFwdHVllm_cb18b540a6af979d8765a3622f83dc41.json"
+      }
+    ]
+  },
+  "Compressor": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "wkv",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "wgate",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state_cache",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ape",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "norm_weight",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "rope_sin",
+          "index": 6,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "rope_cos",
+          "index": 7,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state_block_table",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "start_pos",
+          "index": 11,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cmp_kv",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "state_cache",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "rope_head_dim"
+        },
+        {
+          "name": "cmp_ratio"
+        },
+        {
+          "name": "coff"
+        },
+        {
+          "name": "norm_eps"
+        },
+        {
+          "name": "rotary_mode"
+        },
+        {
+          "name": "cache_mode"
+        },
+        {
+          "name": "state_cache_stride_dim0"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "Compressor/d=0,p=1/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2",
+          "Compressor/d=0,p=0/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2",
+          "Compressor/d=1,p=1/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2",
+          "Compressor/d=1,p=0/1,2/1,2/1,2/0,2/0,2/0,2/0,2/0,2/1,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/compressor/Compressor_bef03b9219f6b8f43c9980287f972446.o",
+        "jsonPath": "ascend950/compressor/Compressor_bef03b9219f6b8f43c9980287f972446.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "Compressor/d=0,p=1/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2",
+          "Compressor/d=0,p=0/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2",
+          "Compressor/d=1,p=1/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2",
+          "Compressor/d=1,p=0/27,2/27,2/27,2/0,2/0,2/0,2/0,2/0,2/27,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/compressor/Compressor_fee6dd135af0359268b769125398b3d2.o",
+        "jsonPath": "ascend950/compressor/Compressor_fee6dd135af0359268b769125398b3d2.json"
+      }
+    ]
+  },
+  "CompressorMetadata": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "ropeCos",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ropeSin",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cuSeqlens",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "startPos",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "kvBlockTable",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "compressCos",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "compressSin",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slotMapping",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "kvBlockSize"
+        },
+        {
+          "name": "slotMappingFormat"
+        },
+        {
+          "name": "cmpRatio"
+        },
+        {
+          "name": "actualNumReqs"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "CompressorMetadata/d=0,p=1/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+          "CompressorMetadata/d=0,p=0/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+          "CompressorMetadata/d=1,p=1/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2",
+          "CompressorMetadata/d=1,p=0/1,2/1,2/3,2/3,2/3,2/1,2/1,2/3,2"
+        ],
+        "binPath": "ascend950/compressor_metadata/CompressorMetadata_07fa79edac355883dd17d95a898804ec.o",
+        "jsonPath": "ascend950/compressor_metadata/CompressorMetadata_07fa79edac355883dd17d95a898804ec.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "CompressorMetadata/d=0,p=1/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2",
+          "CompressorMetadata/d=0,p=0/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2",
+          "CompressorMetadata/d=1,p=1/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2",
+          "CompressorMetadata/d=1,p=0/0,2/0,2/3,2/3,2/3,2/0,2/0,2/3,2"
+        ],
+        "binPath": "ascend950/compressor_metadata/CompressorMetadata_152c4baeee722882a4f94b479159b76c.o",
+        "jsonPath": "ascend950/compressor_metadata/CompressorMetadata_152c4baeee722882a4f94b479159b76c.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "CompressorMetadata/d=0,p=1/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2",
+          "CompressorMetadata/d=0,p=0/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2",
+          "CompressorMetadata/d=1,p=1/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2",
+          "CompressorMetadata/d=1,p=0/27,2/27,2/3,2/3,2/3,2/27,2/27,2/3,2"
+        ],
+        "binPath": "ascend950/compressor_metadata/CompressorMetadata_8ccf83a3be9b66d739e408b3044ff751.o",
+        "jsonPath": "ascend950/compressor_metadata/CompressorMetadata_8ccf83a3be9b66d739e408b3044ff751.json"
+      }
+    ]
+  },
+  "GroupedMatmulSituQuant": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x_scale",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        [
+          {
+            "name": "weight",
+            "index": 2,
+            "paramType": "dynamic",
+            "formatMode": "static_nd_agnostic"
+          }
+        ],
+        [
+          {
+            "name": "weight_scale",
+            "index": 3,
+            "paramType": "dynamic",
+            "formatMode": "static_nd_agnostic"
+          }
+        ],
+        {
+          "name": "group_list",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "y_scale",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "group_list_type"
+        },
+        {
+          "name": "beta"
+        },
+        {
+          "name": "linear_beta"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "GroupedMatmulSituQuant/d=0,p=1/36,2/37,2/40,50/37,2/9,2/36,2/37,2",
+          "GroupedMatmulSituQuant/d=0,p=0/36,2/37,2/40,50/37,2/9,2/36,2/37,2",
+          "GroupedMatmulSituQuant/d=1,p=1/36,2/37,2/40,50/37,2/9,2/36,2/37,2",
+          "GroupedMatmulSituQuant/d=1,p=0/36,2/37,2/40,50/37,2/9,2/36,2/37,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/grouped_matmul_situ_quant/GroupedMatmulSituQuant_4c76019348cb3c2039ced307f112222f.o",
+        "jsonPath": "ascend950/grouped_matmul_situ_quant/GroupedMatmulSituQuant_4c76019348cb3c2039ced307f112222f.json"
+      }
+    ]
+  },
+  "HcPost": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "residual",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "post",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "comb",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/1,2/1,2/27,2/27,2/1,2",
+          "HcPost/d=0,p=0/1,2/1,2/27,2/27,2/1,2",
+          "HcPost/d=1,p=1/1,2/1,2/27,2/27,2/1,2",
+          "HcPost/d=1,p=0/1,2/1,2/27,2/27,2/1,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_2e5303ac4dede76effa18248fd20ec57.o",
+        "jsonPath": "ascend950/hc_post/HcPost_2e5303ac4dede76effa18248fd20ec57.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/0,2/0,2/27,2/27,2/0,2",
+          "HcPost/d=0,p=0/0,2/0,2/27,2/27,2/0,2",
+          "HcPost/d=1,p=1/0,2/0,2/27,2/27,2/0,2",
+          "HcPost/d=1,p=0/0,2/0,2/27,2/27,2/0,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_be2dcafbf0c8af390bf57177141bf669.o",
+        "jsonPath": "ascend950/hc_post/HcPost_be2dcafbf0c8af390bf57177141bf669.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/27,2/27,2/0,2/0,2/27,2",
+          "HcPost/d=0,p=0/27,2/27,2/0,2/0,2/27,2",
+          "HcPost/d=1,p=1/27,2/27,2/0,2/0,2/27,2",
+          "HcPost/d=1,p=0/27,2/27,2/0,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_d2fe6614722b27afa6f8d964c215447e.o",
+        "jsonPath": "ascend950/hc_post/HcPost_d2fe6614722b27afa6f8d964c215447e.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/0,2/0,2/1,2/1,2/0,2",
+          "HcPost/d=0,p=0/0,2/0,2/1,2/1,2/0,2",
+          "HcPost/d=1,p=1/0,2/0,2/1,2/1,2/0,2",
+          "HcPost/d=1,p=0/0,2/0,2/1,2/1,2/0,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_d7d8f653fdae4af65c2dc961400185bd.o",
+        "jsonPath": "ascend950/hc_post/HcPost_d7d8f653fdae4af65c2dc961400185bd.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/0,2/0,2/0,2/0,2/0,2",
+          "HcPost/d=0,p=0/0,2/0,2/0,2/0,2/0,2",
+          "HcPost/d=1,p=1/0,2/0,2/0,2/0,2/0,2",
+          "HcPost/d=1,p=0/0,2/0,2/0,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_d980ed89966470aa6bbdc62419309139.o",
+        "jsonPath": "ascend950/hc_post/HcPost_d980ed89966470aa6bbdc62419309139.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/1,2/1,2/0,2/0,2/1,2",
+          "HcPost/d=0,p=0/1,2/1,2/0,2/0,2/1,2",
+          "HcPost/d=1,p=1/1,2/1,2/0,2/0,2/1,2",
+          "HcPost/d=1,p=0/1,2/1,2/0,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_dffc3b13070cacc52a1006b48c22063b.o",
+        "jsonPath": "ascend950/hc_post/HcPost_dffc3b13070cacc52a1006b48c22063b.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/27,2/27,2/27,2/27,2/27,2",
+          "HcPost/d=0,p=0/27,2/27,2/27,2/27,2/27,2",
+          "HcPost/d=1,p=1/27,2/27,2/27,2/27,2/27,2",
+          "HcPost/d=1,p=0/27,2/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_e2220bcfb1da2706e99e1c9e5e9ab203.o",
+        "jsonPath": "ascend950/hc_post/HcPost_e2220bcfb1da2706e99e1c9e5e9ab203.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/1,2/1,2/1,2/1,2/1,2",
+          "HcPost/d=0,p=0/1,2/1,2/1,2/1,2/1,2",
+          "HcPost/d=1,p=1/1,2/1,2/1,2/1,2/1,2",
+          "HcPost/d=1,p=0/1,2/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_e4c4ea08fc7875f3275751adc399868d.o",
+        "jsonPath": "ascend950/hc_post/HcPost_e4c4ea08fc7875f3275751adc399868d.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HcPost/d=0,p=1/27,2/27,2/1,2/1,2/27,2",
+          "HcPost/d=0,p=0/27,2/27,2/1,2/1,2/27,2",
+          "HcPost/d=1,p=1/27,2/27,2/1,2/1,2/27,2",
+          "HcPost/d=1,p=0/27,2/27,2/1,2/1,2/27,2"
+        ],
+        "binPath": "ascend950/hc_post/HcPost_f8d6568802bb9bf815c79fd66277cb55.o",
+        "jsonPath": "ascend950/hc_post/HcPost_f8d6568802bb9bf815c79fd66277cb55.json"
+      }
+    ]
+  },
+  "HcPre": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hc_fn",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hc_scale",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hc_base",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "pre_mix",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "post",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "comb_frag",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "pre",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "hc_mult"
+        },
+        {
+          "name": "hc_sinkhorn_iters"
+        },
+        {
+          "name": "hc_eps"
+        },
+        {
+          "name": "norm_eps"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "HcPre/d=0,p=1/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+          "HcPre/d=0,p=0/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+          "HcPre/d=1,p=1/27,2/0,2/0,2/0,2/27,2/0,2/0,2",
+          "HcPre/d=1,p=0/27,2/0,2/0,2/0,2/27,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/hc_pre/HcPre_6c9f0fa710253eff38b1c0e6be6a67be.o",
+        "jsonPath": "ascend950/hc_pre/HcPre_6c9f0fa710253eff38b1c0e6be6a67be.json"
+      }
+    ]
+  },
+  "HisparseResolveResidency": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "logical",
+          "index": 0,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "hot_table",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "requests",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "states",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "source",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "resident",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "valid_rows",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "tags",
+          "index": 0,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "lru",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "physical",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "resolved",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "errors",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "attention",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "counts",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "swap_host",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "swap_device",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "swap_counts",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "miss_mask",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "stats",
+          "index": 11,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "hostRows"
+        },
+        {
+          "name": "hotBlockSize"
+        },
+        {
+          "name": "sourceBlockSize"
+        },
+        {
+          "name": "residentBlockSize"
+        },
+        {
+          "name": "residentNullBlock"
+        },
+        {
+          "name": "attentionBlockStride"
+        },
+        {
+          "name": "maxUnionRows"
+        },
+        {
+          "name": "attentionCapacity"
+        },
+        {
+          "name": "logicalStride"
+        },
+        {
+          "name": "sourceStride"
+        },
+        {
+          "name": "residentStride"
+        },
+        {
+          "name": "hotTableStride"
+        },
+        {
+          "name": "attentionStride"
+        },
+        {
+          "name": "countsStride"
+        },
+        {
+          "name": "byteMissMask"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "HisparseResolveResidency/d=0,p=1",
+          "HisparseResolveResidency/d=0,p=0",
+          "HisparseResolveResidency/d=1,p=1",
+          "HisparseResolveResidency/d=1,p=0"
+        ],
+        "binPath": "ascend950/hisparse_resolve_residency/HisparseResolveResidency_0f9f08c562bdad677a6bbece928b74c3.o",
+        "jsonPath": "ascend950/hisparse_resolve_residency/HisparseResolveResidency_0f9f08c562bdad677a6bbece928b74c3.json"
+      }
+    ]
+  },
+  "IndexerCompressEpilogV2": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "indexer_compress_cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "layout"
+        },
+        {
+          "name": "block_stride"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "IndexerCompressEpilogV2/d=0,p=1/4,2/27,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=0,p=0/4,2/27,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=1/4,2/27,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=0/4,2/27,2/3,2/4,2"
+        ],
+        "binPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_b38f78030f3097c0b858ee95e1a00f8d.o",
+        "jsonPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_b38f78030f3097c0b858ee95e1a00f8d.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "IndexerCompressEpilogV2/d=0,p=1/4,2/1,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=0,p=0/4,2/1,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=1/4,2/1,2/3,2/4,2",
+          "IndexerCompressEpilogV2/d=1,p=0/4,2/1,2/3,2/4,2"
+        ],
+        "binPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892.o",
+        "jsonPath": "ascend950/indexer_compress_epilog_v2/IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892.json"
+      }
+    ]
+  },
+  "IndexerRegionScore": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "weights",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key_summary",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "actual_kv_lengths",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seq_lens",
+          "index": 5,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "selected_region_ids",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "max_region_len"
+        },
+        {
+          "name": "top_k"
+        },
+        {
+          "name": "region_size"
+        },
+        {
+          "name": "head_scale"
+        },
+        {
+          "name": "cache_mode"
+        },
+        {
+          "name": "mask_mode"
+        },
+        {
+          "name": "sort_mode"
+        },
+        {
+          "name": "return_score"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/36,2/1,2/36,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_1f8a15098122526a23bdf85fa27db8bb.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_1f8a15098122526a23bdf85fa27db8bb.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/27,2/27,2/27,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_395a426552cc3cdc2fa1f484b5296a75.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_395a426552cc3cdc2fa1f484b5296a75.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/27,2/0,2/27,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_49f6b5c34de2efea202c8130b57aa098.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_49f6b5c34de2efea202c8130b57aa098.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/27,2/1,2/27,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_52e05ed541105dc9b5ec498482856400.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_52e05ed541105dc9b5ec498482856400.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/1,2/0,2/1,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_62191b95f6b35de958327e53382edca7.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_62191b95f6b35de958327e53382edca7.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/1,2/27,2/1,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_676f46d131fbac7ff226457d9d07ee5d.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_676f46d131fbac7ff226457d9d07ee5d.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/1,2/1,2/1,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_72d6d2310d5ad5b18dc25e74614b86e0.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_72d6d2310d5ad5b18dc25e74614b86e0.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/36,2/27,2/36,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_d6c74d3d592498bdc84258ea041d50a5.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_d6c74d3d592498bdc84258ea041d50a5.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "IndexerRegionScore/d=0,p=1/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=0,p=0/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=1/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2",
+          "IndexerRegionScore/d=1,p=0/36,2/0,2/36,2/3,2/3,2/3,2/0,2/3,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/indexer_region_score/IndexerRegionScore_e2acd374f3690fdad947f9d91a4d769e.o",
+        "jsonPath": "ascend950/indexer_region_score/IndexerRegionScore_e2acd374f3690fdad947f9d91a4d769e.json"
+      }
+    ]
+  },
+  "InplacePartialRotaryMul": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cos",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sin",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "mode"
+        },
+        {
+          "name": "partial_slice"
+        },
+        {
+          "name": "negate_sin"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/27,2/0,2/0,2/27,2",
+          "InplacePartialRotaryMul/d=0,p=0/27,2/0,2/0,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=1/27,2/0,2/0,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=0/27,2/0,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_1c4c3bc715e522ab90c93fa051e157f4.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_1c4c3bc715e522ab90c93fa051e157f4.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/1,2/0,2/0,2/1,2",
+          "InplacePartialRotaryMul/d=0,p=0/1,2/0,2/0,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=1/1,2/0,2/0,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=0/1,2/0,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_2bb7d05817b635f94e59fb2a6a4c619a.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_2bb7d05817b635f94e59fb2a6a4c619a.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/0,2/0,2/0,2/0,2",
+          "InplacePartialRotaryMul/d=0,p=0/0,2/0,2/0,2/0,2",
+          "InplacePartialRotaryMul/d=1,p=1/0,2/0,2/0,2/0,2",
+          "InplacePartialRotaryMul/d=1,p=0/0,2/0,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_6cdd57ddc96e0b884623c08b477a860f.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_6cdd57ddc96e0b884623c08b477a860f.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/27,2/27,2/27,2/27,2",
+          "InplacePartialRotaryMul/d=0,p=0/27,2/27,2/27,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=1/27,2/27,2/27,2/27,2",
+          "InplacePartialRotaryMul/d=1,p=0/27,2/27,2/27,2/27,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_73c3c808e7858d9e55e4bd7c83795952.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "InplacePartialRotaryMul/d=0,p=1/1,2/1,2/1,2/1,2",
+          "InplacePartialRotaryMul/d=0,p=0/1,2/1,2/1,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=1/1,2/1,2/1,2/1,2",
+          "InplacePartialRotaryMul/d=1,p=0/1,2/1,2/1,2/1,2"
+        ],
+        "binPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_76beaf4fb204e1cd357937a02cee4faf.o",
+        "jsonPath": "ascend950/inplace_partial_rotary_mul/InplacePartialRotaryMul_76beaf4fb204e1cd357937a02cee4faf.json"
+      }
+    ]
+  },
+  "K2qCsrHist": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q2k",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "scratch",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scratch",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "total_rows"
+        },
+        {
+          "name": "max_kv"
+        },
+        {
+          "name": "use_simt"
+        },
+        {
+          "name": "batch"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "K2qCsrHist/d=0,p=1/3,2/3,2/3,2",
+          "K2qCsrHist/d=0,p=0/3,2/3,2/3,2",
+          "K2qCsrHist/d=1,p=1/3,2/3,2/3,2",
+          "K2qCsrHist/d=1,p=0/3,2/3,2/3,2"
+        ],
+        "binPath": "ascend950/k2q_csr_hist_apt/K2qCsrHist_dfd8419b1e0e08d80d24f73e3ce9e0f8.o",
+        "jsonPath": "ascend950/k2q_csr_hist_apt/K2qCsrHist_dfd8419b1e0e08d80d24f73e3ce9e0f8.json"
+      }
+    ]
+  },
+  "K2qCsrMeta": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "cu_seqlens",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_block_lens",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "scratch",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scratch",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "order_method"
+        },
+        {
+          "name": "total_rows"
+        },
+        {
+          "name": "max_kv"
+        },
+        {
+          "name": "num_heads"
+        },
+        {
+          "name": "num_tokens"
+        },
+        {
+          "name": "topk"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "K2qCsrMeta/d=0,p=1/3,2/3,2/3,2/3,2",
+          "K2qCsrMeta/d=0,p=0/3,2/3,2/3,2/3,2",
+          "K2qCsrMeta/d=1,p=1/3,2/3,2/3,2/3,2",
+          "K2qCsrMeta/d=1,p=0/3,2/3,2/3,2/3,2"
+        ],
+        "binPath": "ascend950/k2q_csr_meta_apt/K2qCsrMeta_a244802d61acb4a4cb052b8eb01d1d0f.o",
+        "jsonPath": "ascend950/k2q_csr_meta_apt/K2qCsrMeta_a244802d61acb4a4cb052b8eb01d1d0f.json"
+      }
+    ]
+  },
+  "K2qCsrRowPrefix": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "scratch",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "row_ptr",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "total_rows"
+        },
+        {
+          "name": "max_kv"
+        },
+        {
+          "name": "use_simt"
+        },
+        {
+          "name": "num_heads"
+        },
+        {
+          "name": "num_tokens"
+        },
+        {
+          "name": "topk"
+        },
+        {
+          "name": "batch"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "K2qCsrRowPrefix/d=0,p=1/3,2/3,2",
+          "K2qCsrRowPrefix/d=0,p=0/3,2/3,2",
+          "K2qCsrRowPrefix/d=1,p=1/3,2/3,2",
+          "K2qCsrRowPrefix/d=1,p=0/3,2/3,2"
+        ],
+        "binPath": "ascend950/k2q_csr_row_prefix_apt/K2qCsrRowPrefix_a4861e10541be14cc1e79f84c3a0215c.o",
+        "jsonPath": "ascend950/k2q_csr_row_prefix_apt/K2qCsrRowPrefix_a4861e10541be14cc1e79f84c3a0215c.json"
+      }
+    ]
+  },
+  "K2qCsrScatter": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q2k",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "scratch",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "q_ind",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slot",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "total_rows"
+        },
+        {
+          "name": "max_kv"
+        },
+        {
+          "name": "use_simt"
+        },
+        {
+          "name": "q_global_offset"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "K2qCsrScatter/d=0,p=1/3,2/3,2/3,2/3,2/3,2",
+          "K2qCsrScatter/d=0,p=0/3,2/3,2/3,2/3,2/3,2",
+          "K2qCsrScatter/d=1,p=1/3,2/3,2/3,2/3,2/3,2",
+          "K2qCsrScatter/d=1,p=0/3,2/3,2/3,2/3,2/3,2"
+        ],
+        "binPath": "ascend950/k2q_csr_scatter_apt/K2qCsrScatter_74330bc29358b5921b14b1acc00c50b0.o",
+        "jsonPath": "ascend950/k2q_csr_scatter_apt/K2qCsrScatter_74330bc29358b5921b14b1acc00c50b0.json"
+      }
+    ]
+  },
+  "K2qCsrTilePrefix": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "scratch",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "row_ptr",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "scratch",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "total_rows"
+        },
+        {
+          "name": "max_kv"
+        },
+        {
+          "name": "use_simt"
+        },
+        {
+          "name": "num_heads"
+        },
+        {
+          "name": "num_tokens"
+        },
+        {
+          "name": "topk"
+        },
+        {
+          "name": "batch"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "K2qCsrTilePrefix/d=0,p=1/3,2/3,2/3,2",
+          "K2qCsrTilePrefix/d=0,p=0/3,2/3,2/3,2",
+          "K2qCsrTilePrefix/d=1,p=1/3,2/3,2/3,2",
+          "K2qCsrTilePrefix/d=1,p=0/3,2/3,2/3,2"
+        ],
+        "binPath": "ascend950/k2q_csr_tile_prefix_apt/K2qCsrTilePrefix_dfe2675b91d552a17b3a927ff9428742.o",
+        "jsonPath": "ascend950/k2q_csr_tile_prefix_apt/K2qCsrTilePrefix_dfe2675b91d552a17b3a927ff9428742.json"
+      }
+    ]
+  },
+  "KvCompressEpilogV2": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "x",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "slot_mapping",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "cache",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "quant_group_size"
+        },
+        {
+          "name": "quant_mode"
+        },
+        {
+          "name": "round_scale"
+        },
+        {
+          "name": "x_scale"
+        },
+        {
+          "name": "block_stride"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/36,2/27,2/3,2/36,2",
+          "KvCompressEpilogV2/d=0,p=0/36,2/27,2/3,2/36,2",
+          "KvCompressEpilogV2/d=1,p=1/36,2/27,2/3,2/36,2",
+          "KvCompressEpilogV2/d=1,p=0/36,2/27,2/3,2/36,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_034713fd85e1468f81ae0379d0db5408.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_034713fd85e1468f81ae0379d0db5408.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/36,2/27,2/9,2/36,2",
+          "KvCompressEpilogV2/d=0,p=0/36,2/27,2/9,2/36,2",
+          "KvCompressEpilogV2/d=1,p=1/36,2/27,2/9,2/36,2",
+          "KvCompressEpilogV2/d=1,p=0/36,2/27,2/9,2/36,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_094937579773dfd656b6b9bc910ee2be.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_094937579773dfd656b6b9bc910ee2be.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/4,2/27,2/9,2/4,2",
+          "KvCompressEpilogV2/d=0,p=0/4,2/27,2/9,2/4,2",
+          "KvCompressEpilogV2/d=1,p=1/4,2/27,2/9,2/4,2",
+          "KvCompressEpilogV2/d=1,p=0/4,2/27,2/9,2/4,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_8814e84897157ecfc3c22f04ba3212e9.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_8814e84897157ecfc3c22f04ba3212e9.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/35,2/27,2/3,2/35,2",
+          "KvCompressEpilogV2/d=0,p=0/35,2/27,2/3,2/35,2",
+          "KvCompressEpilogV2/d=1,p=1/35,2/27,2/3,2/35,2",
+          "KvCompressEpilogV2/d=1,p=0/35,2/27,2/3,2/35,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_92d14461816c719fbaa55f3918f72574.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_92d14461816c719fbaa55f3918f72574.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/4,2/27,2/3,2/4,2",
+          "KvCompressEpilogV2/d=0,p=0/4,2/27,2/3,2/4,2",
+          "KvCompressEpilogV2/d=1,p=1/4,2/27,2/3,2/4,2",
+          "KvCompressEpilogV2/d=1,p=0/4,2/27,2/3,2/4,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_d355a89d13dfd4c6b9e2e58364e799a5.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_d355a89d13dfd4c6b9e2e58364e799a5.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "KvCompressEpilogV2/d=0,p=1/35,2/27,2/9,2/35,2",
+          "KvCompressEpilogV2/d=0,p=0/35,2/27,2/9,2/35,2",
+          "KvCompressEpilogV2/d=1,p=1/35,2/27,2/9,2/35,2",
+          "KvCompressEpilogV2/d=1,p=0/35,2/27,2/9,2/35,2"
+        ],
+        "binPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_f4cdb5e5ba7f8425b7afac71ed95c4b3.o",
+        "jsonPath": "ascend950/kv_compress_epilog_v2/KvCompressEpilogV2_f4cdb5e5ba7f8425b7afac71ed95c4b3.json"
+      }
+    ]
+  },
+  "KvQuantSparseAttnSharedkv": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ori_kv",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cmp_kv",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ori_sparse_indices",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cmp_sparse_indices",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "ori_block_table",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cmp_block_table",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_ori_kv",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_cmp_kv",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused_kv",
+          "index": 11,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sinks",
+          "index": 12,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 13,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "attn_out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "softmax_lse",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "kv_quant_mode"
+        },
+        {
+          "name": "tile_size"
+        },
+        {
+          "name": "rope_head_dim"
+        },
+        {
+          "name": "softmax_scale"
+        },
+        {
+          "name": "cmp_ratio"
+        },
+        {
+          "name": "ori_mask_mode"
+        },
+        {
+          "name": "cmp_mask_mode"
+        },
+        {
+          "name": "ori_win_left"
+        },
+        {
+          "name": "ori_win_right"
+        },
+        {
+          "name": "layout_q"
+        },
+        {
+          "name": "layout_kv"
+        },
+        {
+          "name": "ori_kv_stride0"
+        },
+        {
+          "name": "cmp_kv_stride0"
+        },
+        {
+          "name": "return_softmax_lse"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseAttnSharedkv/d=0,p=1/27,2/27,2/0,2",
+          "KvQuantSparseAttnSharedkv/d=0,p=0/27,2/27,2/0,2",
+          "KvQuantSparseAttnSharedkv/d=1,p=1/27,2/27,2/0,2",
+          "KvQuantSparseAttnSharedkv/d=1,p=0/27,2/27,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_attn_sharedkv/KvQuantSparseAttnSharedkv_c4549f9de9ab41095f092c1e0d6fc065.o",
+        "jsonPath": "ascend950/kv_quant_sparse_attn_sharedkv/KvQuantSparseAttnSharedkv_c4549f9de9ab41095f092c1e0d6fc065.json"
+      }
+    ]
+  },
+  "KvQuantSparseFlashAttentionVllm": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "value",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sparse_indices",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key_dequant_scale",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "value_dequant_scale",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "actual_seq_lengths_query",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "actual_seq_lengths_kv",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "attention_out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "softmax_max",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "softmax_sum",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "scale_value"
+        },
+        {
+          "name": "key_quant_mode"
+        },
+        {
+          "name": "value_quant_mode"
+        },
+        {
+          "name": "sparse_block_size"
+        },
+        {
+          "name": "layout_query"
+        },
+        {
+          "name": "layout_kv"
+        },
+        {
+          "name": "sparse_mode"
+        },
+        {
+          "name": "pre_tokens"
+        },
+        {
+          "name": "next_tokens"
+        },
+        {
+          "name": "attention_mode"
+        },
+        {
+          "name": "quant_scale_repo_mode"
+        },
+        {
+          "name": "tile_size"
+        },
+        {
+          "name": "rope_head_dim"
+        },
+        {
+          "name": "return_softmax_lse"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseFlashAttentionVllm/d=0,p=1/27,2/34,2/34,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=0,p=0/27,2/34,2/34,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=1/27,2/34,2/34,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=0/27,2/34,2/34,2/3,2/27,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_0d9c383bd5934f783b0ebfcf5bbc0dfc.o",
+        "jsonPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_0d9c383bd5934f783b0ebfcf5bbc0dfc.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseFlashAttentionVllm/d=0,p=1/27,2/2,2/2,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=0,p=0/27,2/2,2/2,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=1/27,2/2,2/2,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=0/27,2/2,2/2,2/3,2/27,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_63e953aedda0d368f96222b035a0594c.o",
+        "jsonPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_63e953aedda0d368f96222b035a0594c.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseFlashAttentionVllm/d=0,p=1/1,2/2,2/2,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=0,p=0/1,2/2,2/2,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=1/1,2/2,2/2,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=0/1,2/2,2/2,2/3,2/1,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_6950f03d986f7b9d2d9d23fcc2b55b26.o",
+        "jsonPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_6950f03d986f7b9d2d9d23fcc2b55b26.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseFlashAttentionVllm/d=0,p=1/27,2/36,2/36,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=0,p=0/27,2/36,2/36,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=1/27,2/36,2/36,2/3,2/27,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=0/27,2/36,2/36,2/3,2/27,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_864730273c710e2b0c30576585c0e682.o",
+        "jsonPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_864730273c710e2b0c30576585c0e682.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseFlashAttentionVllm/d=0,p=1/1,2/36,2/36,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=0,p=0/1,2/36,2/36,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=1/1,2/36,2/36,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=0/1,2/36,2/36,2/3,2/1,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_b6f5a16819b8df49d9a459b09b370248.o",
+        "jsonPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_b6f5a16819b8df49d9a459b09b370248.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "KvQuantSparseFlashAttentionVllm/d=0,p=1/1,2/34,2/34,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=0,p=0/1,2/34,2/34,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=1/1,2/34,2/34,2/3,2/1,2/0,2/0,2",
+          "KvQuantSparseFlashAttentionVllm/d=1,p=0/1,2/34,2/34,2/3,2/1,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_c9c7d18ec50ac0f9b6a68a0e4c9a1a8a.o",
+        "jsonPath": "ascend950/kv_quant_sparse_flash_attention_vllm/KvQuantSparseFlashAttentionVllm_c9c7d18ec50ac0f9b6a68a0e4c9a1a8a.json"
+      }
+    ]
+  },
+  "MoeGatingTopKHash": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "bias",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "input_ids",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "tid2eid",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "bias_vl",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "expert_replica_routing_table",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "expert_idx",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "out",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "k"
+        },
+        {
+          "name": "k_group"
+        },
+        {
+          "name": "group_count"
+        },
+        {
+          "name": "group_select_mode"
+        },
+        {
+          "name": "renorm"
+        },
+        {
+          "name": "norm_type"
+        },
+        {
+          "name": "out_flag"
+        },
+        {
+          "name": "routed_scaling_factor"
+        },
+        {
+          "name": "eps"
+        },
+        {
+          "name": "image_sentinel_lo"
+        },
+        {
+          "name": "image_sentinel_count"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "MoeGatingTopKHash/d=0,p=1/27,2/27,2/3,2/0,2",
+          "MoeGatingTopKHash/d=0,p=0/27,2/27,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=1/27,2/27,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=0/27,2/27,2/3,2/0,2"
+        ],
+        "binPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06.o",
+        "jsonPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "MoeGatingTopKHash/d=0,p=1/1,2/1,2/3,2/0,2",
+          "MoeGatingTopKHash/d=0,p=0/1,2/1,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=1/1,2/1,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=0/1,2/1,2/3,2/0,2"
+        ],
+        "binPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_3b11f651c6962d66c45dd3fc9d3acf47.o",
+        "jsonPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_3b11f651c6962d66c45dd3fc9d3acf47.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "MoeGatingTopKHash/d=0,p=1/0,2/0,2/3,2/0,2",
+          "MoeGatingTopKHash/d=0,p=0/0,2/0,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=1/0,2/0,2/3,2/0,2",
+          "MoeGatingTopKHash/d=1,p=0/0,2/0,2/3,2/0,2"
+        ],
+        "binPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_6e74bf85f7358e9f997b5500c7ec8a86.o",
+        "jsonPath": "ascend950/moe_gating_top_k_hash/MoeGatingTopKHash_6e74bf85f7358e9f997b5500c7ec8a86.json"
+      }
+    ]
+  },
+  "QsaUnionInputs": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "compact_indices",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "visible_lengths",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "group_row_map",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "union_idx",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "union_count",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "exact_mask",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "QsaUnionInputs/d=0,p=1/3,2/3,2/3,2/3,2/3,2/3,2",
+          "QsaUnionInputs/d=0,p=0/3,2/3,2/3,2/3,2/3,2/3,2",
+          "QsaUnionInputs/d=1,p=1/3,2/3,2/3,2/3,2/3,2/3,2",
+          "QsaUnionInputs/d=1,p=0/3,2/3,2/3,2/3,2/3,2/3,2"
+        ],
+        "binPath": "ascend950/qsa_union_inputs/QsaUnionInputs_7a39dc77f4d25280ff707579f665ad5b.o",
+        "jsonPath": "ascend950/qsa_union_inputs/QsaUnionInputs_7a39dc77f4d25280ff707579f665ad5b.json"
+      }
+    ]
+  },
+  "ScatterNdUpdateSk": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "var",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "indices",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "updates",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "var",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "strides"
+        },
+        {
+          "name": "use_locking"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/34,2/3,2/34,2/34,2",
+          "ScatterNdUpdateSk/d=0,p=0/34,2/3,2/34,2/34,2",
+          "ScatterNdUpdateSk/d=1,p=1/34,2/3,2/34,2/34,2",
+          "ScatterNdUpdateSk/d=1,p=0/34,2/3,2/34,2/34,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_09c08b9ba3b44e5d082993290462121d.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_09c08b9ba3b44e5d082993290462121d.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/2,2/9,2/2,2/2,2",
+          "ScatterNdUpdateSk/d=0,p=0/2,2/9,2/2,2/2,2",
+          "ScatterNdUpdateSk/d=1,p=1/2,2/9,2/2,2/2,2",
+          "ScatterNdUpdateSk/d=1,p=0/2,2/9,2/2,2/2,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_0b353e2a7a77673d01a76aaedc99244b.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/1,2/3,2/1,2/1,2",
+          "ScatterNdUpdateSk/d=0,p=0/1,2/3,2/1,2/1,2",
+          "ScatterNdUpdateSk/d=1,p=1/1,2/3,2/1,2/1,2",
+          "ScatterNdUpdateSk/d=1,p=0/1,2/3,2/1,2/1,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_0be86e3b56504af1b118b0d1a2a8e1bc.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_0be86e3b56504af1b118b0d1a2a8e1bc.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/34,2/9,2/34,2/34,2",
+          "ScatterNdUpdateSk/d=0,p=0/34,2/9,2/34,2/34,2",
+          "ScatterNdUpdateSk/d=1,p=1/34,2/9,2/34,2/34,2",
+          "ScatterNdUpdateSk/d=1,p=0/34,2/9,2/34,2/34,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_2a0c8256b88a9678c61638244b2e9d66.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_2a0c8256b88a9678c61638244b2e9d66.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/2,2/3,2/2,2/2,2",
+          "ScatterNdUpdateSk/d=0,p=0/2,2/3,2/2,2/2,2",
+          "ScatterNdUpdateSk/d=1,p=1/2,2/3,2/2,2/2,2",
+          "ScatterNdUpdateSk/d=1,p=0/2,2/3,2/2,2/2,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_38f6c0f42e6dd25f1ba132d7ecf7990f.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_38f6c0f42e6dd25f1ba132d7ecf7990f.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/27,2/3,2/27,2/27,2",
+          "ScatterNdUpdateSk/d=0,p=0/27,2/3,2/27,2/27,2",
+          "ScatterNdUpdateSk/d=1,p=1/27,2/3,2/27,2/27,2",
+          "ScatterNdUpdateSk/d=1,p=0/27,2/3,2/27,2/27,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_3b70bd1dfff14ea76aa6465d526da019.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_3b70bd1dfff14ea76aa6465d526da019.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/4,2/3,2/4,2/4,2",
+          "ScatterNdUpdateSk/d=0,p=0/4,2/3,2/4,2/4,2",
+          "ScatterNdUpdateSk/d=1,p=1/4,2/3,2/4,2/4,2",
+          "ScatterNdUpdateSk/d=1,p=0/4,2/3,2/4,2/4,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_3ccd077fc579c0ff4a985be257231199.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_3ccd077fc579c0ff4a985be257231199.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/0,2/9,2/0,2/0,2",
+          "ScatterNdUpdateSk/d=0,p=0/0,2/9,2/0,2/0,2",
+          "ScatterNdUpdateSk/d=1,p=1/0,2/9,2/0,2/0,2",
+          "ScatterNdUpdateSk/d=1,p=0/0,2/9,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_3e72bf83664ea4d8e3f199080a4bb8ff.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_3e72bf83664ea4d8e3f199080a4bb8ff.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/9,2/3,2/9,2/9,2",
+          "ScatterNdUpdateSk/d=0,p=0/9,2/3,2/9,2/9,2",
+          "ScatterNdUpdateSk/d=1,p=1/9,2/3,2/9,2/9,2",
+          "ScatterNdUpdateSk/d=1,p=0/9,2/3,2/9,2/9,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_4601e4c82b60f31f18761080c39f22c5.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_4601e4c82b60f31f18761080c39f22c5.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/35,2/9,2/35,2/35,2",
+          "ScatterNdUpdateSk/d=0,p=0/35,2/9,2/35,2/35,2",
+          "ScatterNdUpdateSk/d=1,p=1/35,2/9,2/35,2/35,2",
+          "ScatterNdUpdateSk/d=1,p=0/35,2/9,2/35,2/35,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_7013db9187f195a840a08fdd1d4153d2.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_7013db9187f195a840a08fdd1d4153d2.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/12,2/9,2/12,2/12,2",
+          "ScatterNdUpdateSk/d=0,p=0/12,2/9,2/12,2/12,2",
+          "ScatterNdUpdateSk/d=1,p=1/12,2/9,2/12,2/12,2",
+          "ScatterNdUpdateSk/d=1,p=0/12,2/9,2/12,2/12,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_88c022917a975ea96376419907f42954.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_88c022917a975ea96376419907f42954.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/9,2/9,2/9,2/9,2",
+          "ScatterNdUpdateSk/d=0,p=0/9,2/9,2/9,2/9,2",
+          "ScatterNdUpdateSk/d=1,p=1/9,2/9,2/9,2/9,2",
+          "ScatterNdUpdateSk/d=1,p=0/9,2/9,2/9,2/9,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_9410d3eeffdc7af5c09baeba9ba2e992.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_9410d3eeffdc7af5c09baeba9ba2e992.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/12,2/3,2/12,2/12,2",
+          "ScatterNdUpdateSk/d=0,p=0/12,2/3,2/12,2/12,2",
+          "ScatterNdUpdateSk/d=1,p=1/12,2/3,2/12,2/12,2",
+          "ScatterNdUpdateSk/d=1,p=0/12,2/3,2/12,2/12,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_a26c1a31bc6e830d0cebd713347b08b4.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_a26c1a31bc6e830d0cebd713347b08b4.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/4,2/9,2/4,2/4,2",
+          "ScatterNdUpdateSk/d=0,p=0/4,2/9,2/4,2/4,2",
+          "ScatterNdUpdateSk/d=1,p=1/4,2/9,2/4,2/4,2",
+          "ScatterNdUpdateSk/d=1,p=0/4,2/9,2/4,2/4,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_a4757b1f7a10c8df400f4b635a4a8660.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_a4757b1f7a10c8df400f4b635a4a8660.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/1,2/9,2/1,2/1,2",
+          "ScatterNdUpdateSk/d=0,p=0/1,2/9,2/1,2/1,2",
+          "ScatterNdUpdateSk/d=1,p=1/1,2/9,2/1,2/1,2",
+          "ScatterNdUpdateSk/d=1,p=0/1,2/9,2/1,2/1,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_aae10e4ab9a16dc4ad137da13094931d.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_aae10e4ab9a16dc4ad137da13094931d.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/36,2/3,2/36,2/36,2",
+          "ScatterNdUpdateSk/d=0,p=0/36,2/3,2/36,2/36,2",
+          "ScatterNdUpdateSk/d=1,p=1/36,2/3,2/36,2/36,2",
+          "ScatterNdUpdateSk/d=1,p=0/36,2/3,2/36,2/36,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_b1bd65841bfb8112a8feb0ece5f835f8.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_b1bd65841bfb8112a8feb0ece5f835f8.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/0,2/3,2/0,2/0,2",
+          "ScatterNdUpdateSk/d=0,p=0/0,2/3,2/0,2/0,2",
+          "ScatterNdUpdateSk/d=1,p=1/0,2/3,2/0,2/0,2",
+          "ScatterNdUpdateSk/d=1,p=0/0,2/3,2/0,2/0,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_bb9bb5294a78b012e651bca22d8adc9b.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_bb9bb5294a78b012e651bca22d8adc9b.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/35,2/3,2/35,2/35,2",
+          "ScatterNdUpdateSk/d=0,p=0/35,2/3,2/35,2/35,2",
+          "ScatterNdUpdateSk/d=1,p=1/35,2/3,2/35,2/35,2",
+          "ScatterNdUpdateSk/d=1,p=0/35,2/3,2/35,2/35,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_cb27657af4a58c70af4481e3f9308d30.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_cb27657af4a58c70af4481e3f9308d30.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/36,2/9,2/36,2/36,2",
+          "ScatterNdUpdateSk/d=0,p=0/36,2/9,2/36,2/36,2",
+          "ScatterNdUpdateSk/d=1,p=1/36,2/9,2/36,2/36,2",
+          "ScatterNdUpdateSk/d=1,p=0/36,2/9,2/36,2/36,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_e381c7f67ccff85924f3206d62060264.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_e381c7f67ccff85924f3206d62060264.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "ScatterNdUpdateSk/d=0,p=1/27,2/9,2/27,2/27,2",
+          "ScatterNdUpdateSk/d=0,p=0/27,2/9,2/27,2/27,2",
+          "ScatterNdUpdateSk/d=1,p=1/27,2/9,2/27,2/27,2",
+          "ScatterNdUpdateSk/d=1,p=0/27,2/9,2/27,2/27,2"
+        ],
+        "binPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_ea313760ba67acd5000faf33911395ef.o",
+        "jsonPath": "ascend950/scatter_nd_update_sk_apt/ScatterNdUpdateSk_ea313760ba67acd5000faf33911395ef.json"
+      }
+    ]
+  },
+  "SituMxQuant": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "mxscale",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "beta"
+        },
+        {
+          "name": "linear_beta"
+        },
+        {
+          "name": "activate_left"
+        },
+        {
+          "name": "axis"
+        },
+        {
+          "name": "dst_type"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SituMxQuant/d=0,p=1/27,2/35,2/37,2",
+          "SituMxQuant/d=0,p=0/27,2/35,2/37,2",
+          "SituMxQuant/d=1,p=1/27,2/35,2/37,2",
+          "SituMxQuant/d=1,p=0/27,2/35,2/37,2"
+        ],
+        "binPath": "ascend950/situ_mx_quant_apt/SituMxQuant_2523b24ae84b6af089a958e4663dbfe1.o",
+        "jsonPath": "ascend950/situ_mx_quant_apt/SituMxQuant_2523b24ae84b6af089a958e4663dbfe1.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SituMxQuant/d=0,p=1/27,2/36,2/37,2",
+          "SituMxQuant/d=0,p=0/27,2/36,2/37,2",
+          "SituMxQuant/d=1,p=1/27,2/36,2/37,2",
+          "SituMxQuant/d=1,p=0/27,2/36,2/37,2"
+        ],
+        "binPath": "ascend950/situ_mx_quant_apt/SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b.o",
+        "jsonPath": "ascend950/situ_mx_quant_apt/SituMxQuant_7825d69e2871b3db99b1bf78661e1b4b.json"
+      }
+    ]
+  },
+  "SparseFlashAttentionVllm": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "query",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "value",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sparse_indices",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 4,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "actual_seq_lengths_query",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "actual_seq_lengths_kv",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "query_rope",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "key_rope",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "attention_out",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "softmax_max",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "softmax_sum",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "scale_value"
+        },
+        {
+          "name": "sparse_block_size"
+        },
+        {
+          "name": "layout_query"
+        },
+        {
+          "name": "layout_kv"
+        },
+        {
+          "name": "sparse_mode"
+        },
+        {
+          "name": "pre_tokens"
+        },
+        {
+          "name": "next_tokens"
+        },
+        {
+          "name": "attention_mode"
+        },
+        {
+          "name": "return_softmax_lse"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "SparseFlashAttentionVllm/d=0,p=1/1,2/1,2/1,2/3,2/1,2/0,2/0,2",
+          "SparseFlashAttentionVllm/d=0,p=0/1,2/1,2/1,2/3,2/1,2/0,2/0,2",
+          "SparseFlashAttentionVllm/d=1,p=1/1,2/1,2/1,2/3,2/1,2/0,2/0,2",
+          "SparseFlashAttentionVllm/d=1,p=0/1,2/1,2/1,2/3,2/1,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/sparse_flash_attention_vllm/SparseFlashAttentionVllm_ca11fcc1674779105aba94eb75295dfb.o",
+        "jsonPath": "ascend950/sparse_flash_attention_vllm/SparseFlashAttentionVllm_ca11fcc1674779105aba94eb75295dfb.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "SparseFlashAttentionVllm/d=0,p=1/27,2/27,2/27,2/3,2/27,2/0,2/0,2",
+          "SparseFlashAttentionVllm/d=0,p=0/27,2/27,2/27,2/3,2/27,2/0,2/0,2",
+          "SparseFlashAttentionVllm/d=1,p=1/27,2/27,2/27,2/3,2/27,2/0,2/0,2",
+          "SparseFlashAttentionVllm/d=1,p=0/27,2/27,2/27,2/3,2/27,2/0,2/0,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/sparse_flash_attention_vllm/SparseFlashAttentionVllm_d3788ac7d518afb359a1a6fccfbe9da8.o",
+        "jsonPath": "ascend950/sparse_flash_attention_vllm/SparseFlashAttentionVllm_d3788ac7d518afb359a1a6fccfbe9da8.json"
+      }
+    ]
+  },
+  "SwigluGroupQuant": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "x",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "topk_weight",
+          "index": 1,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "group_index",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "y",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "scale",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "y_origin",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "dst_type"
+        },
+        {
+          "name": "quant_mode"
+        },
+        {
+          "name": "group_size"
+        },
+        {
+          "name": "round_scale"
+        },
+        {
+          "name": "ue8m0_scale"
+        },
+        {
+          "name": "output_origin"
+        },
+        {
+          "name": "group_list_type"
+        },
+        {
+          "name": "clamp_value"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/35,2/37,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/35,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/35,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/35,2/37,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_0fc6eb1b2db4b34cb3cea209d26c5d61.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/36,2/0,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/36,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/36,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/36,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_18fcbe6d5d11a6bb17d1249acfec5a01.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_18fcbe6d5d11a6bb17d1249acfec5a01.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/36,2/0,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/36,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/36,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/36,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_1df42471c05b03f5ef9588ff119adb9a.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_1df42471c05b03f5ef9588ff119adb9a.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/36,2/37,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/36,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/36,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/36,2/37,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_240cde4c3c56fb6032e7e1a94906df35.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_240cde4c3c56fb6032e7e1a94906df35.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/35,2/0,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/35,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/35,2/0,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/35,2/0,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_24fb44829d9e2da75787e6c0157c82b6.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_24fb44829d9e2da75787e6c0157c82b6.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/35,2/37,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/35,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/35,2/37,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/35,2/37,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_8c09f79e9134b5ec04883638a770bad3.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_8c09f79e9134b5ec04883638a770bad3.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/27,2/36,2/37,2/27,2",
+          "SwigluGroupQuant/d=0,p=0/27,2/36,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=1/27,2/36,2/37,2/27,2",
+          "SwigluGroupQuant/d=1,p=0/27,2/36,2/37,2/27,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_b54fb9bdfaba9ffc6b0d90e69db73fc4.json"
+      },
+      {
+        "coreType": 2,
+        "simplifiedKey": [
+          "SwigluGroupQuant/d=0,p=1/1,2/35,2/0,2/1,2",
+          "SwigluGroupQuant/d=0,p=0/1,2/35,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=1/1,2/35,2/0,2/1,2",
+          "SwigluGroupQuant/d=1,p=0/1,2/35,2/0,2/1,2"
+        ],
+        "binPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_dede0fb9de7b00a2ceb87a9a229a219c.o",
+        "jsonPath": "ascend950/swiglu_group_quant/SwigluGroupQuant_dede0fb9de7b00a2ceb87a9a229a219c.json"
+      }
+    ]
+  },
+  "VllmAscendQuantLightningIndexerV2": {
+    "dynamicRankSupport": true,
+    "simplifiedKeyMode": 0,
+    "optionalInputMode": "gen_placeholder",
+    "optionalOutputMode": "gen_placeholder",
+    "params": {
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "w",
+          "index": 2,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 5,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cu_seqlens_k",
+          "index": 6,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 7,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "seqused_k",
+          "index": 8,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "cmp_residual_k",
+          "index": 9,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 10,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "output_idx_offset",
+          "index": 11,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 12,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "candidate_topk_index",
+          "index": 13,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "candidate_block_length",
+          "index": 14,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "causal_seqlens_kv_global",
+          "index": 15,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "sparse_indices",
+          "index": 0,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "sparse_values",
+          "index": 1,
+          "paramType": "required",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "candidate_topk_index_out",
+          "index": 2,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        },
+        {
+          "name": "candidate_block_length_out",
+          "index": 3,
+          "paramType": "optional",
+          "formatMode": "static_nd_agnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "topk"
+        },
+        {
+          "name": "quant_mode"
+        },
+        {
+          "name": "max_seqlen_q"
+        },
+        {
+          "name": "layout_q"
+        },
+        {
+          "name": "layout_k"
+        },
+        {
+          "name": "mask_mode"
+        },
+        {
+          "name": "cmp_ratio"
+        },
+        {
+          "name": "return_value"
+        },
+        {
+          "name": "candidate_mode"
+        },
+        {
+          "name": "candidate_topk_blocks"
+        },
+        {
+          "name": "candidate_block_size"
+        },
+        {
+          "name": "key_stride0"
+        },
+        {
+          "name": "key_dequant_scale_stride0"
+        },
+        {
+          "name": "enable_dcp"
+        },
+        {
+          "name": "cp_world"
+        },
+        {
+          "name": "cp_rank"
+        },
+        {
+          "name": "cp_kv_cache_interleave_size"
+        }
+      ]
+    },
+    "binaryList": [
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "VllmAscendQuantLightningIndexerV2/d=0,p=1/36,2/36,2/0,2/37,2/37,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=0,p=0/36,2/36,2/0,2/37,2/37,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=1/36,2/36,2/0,2/37,2/37,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=0/36,2/36,2/0,2/37,2/37,2/3,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_2fcb748e1d9cc2871d04613b6599ed99.o",
+        "jsonPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_2fcb748e1d9cc2871d04613b6599ed99.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "VllmAscendQuantLightningIndexerV2/d=0,p=1/40,2/40,2/0,2/37,2/37,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=0,p=0/40,2/40,2/0,2/37,2/37,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=1/40,2/40,2/0,2/37,2/37,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=0/40,2/40,2/0,2/37,2/37,2/3,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_30307e1fe1bf185199d8dfe9c902c0d5.o",
+        "jsonPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_30307e1fe1bf185199d8dfe9c902c0d5.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "VllmAscendQuantLightningIndexerV2/d=0,p=1/34,2/34,2/0,2/0,2/0,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=0,p=0/34,2/34,2/0,2/0,2/0,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=1/34,2/34,2/0,2/0,2/0,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=0/34,2/34,2/0,2/0,2/0,2/3,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_6e1913074ac6a9fb65f74a31457a9a0a.o",
+        "jsonPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_6e1913074ac6a9fb65f74a31457a9a0a.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "VllmAscendQuantLightningIndexerV2/d=0,p=1/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=0,p=0/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=1/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=0/36,2/36,2/0,2/0,2/0,2/3,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43.o",
+        "jsonPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43.json"
+      },
+      {
+        "coreType": 0,
+        "simplifiedKey": [
+          "VllmAscendQuantLightningIndexerV2/d=0,p=1/2,2/2,2/1,2/1,2/1,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=0,p=0/2,2/2,2/1,2/1,2/1,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=1/2,2/2,2/1,2/1,2/1,2/3,2/27,2",
+          "VllmAscendQuantLightningIndexerV2/d=1,p=0/2,2/2,2/1,2/1,2/1,2/3,2/27,2"
+        ],
+        "multiKernelType": 1,
+        "binPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_ba916332a0c5e83c0a2df8cc10977be4.o",
+        "jsonPath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_ba916332a0c5e83c0a2df8cc10977be4.json"
+      }
+    ]
+  }
+}

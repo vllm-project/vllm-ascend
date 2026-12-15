@@ -16,9 +16,7 @@ def prefill_layout(starts, rows):
     return lengths, indices
 
 
-def q4_recur_prefill(
-    query, key, value, raw_a, raw_b, starts, slots, has_state, state, params, layer, layout=None
-):
+def q4_recur_prefill(query, key, value, raw_a, raw_b, starts, slots, has_state, state, params, layer, layout=None):
     q, k, v = (x.squeeze(0).contiguous() for x in (query, key, value))
     if q.shape[0] == 0:
         return v.unsqueeze(0)
@@ -27,10 +25,7 @@ def q4_recur_prefill(
     else:
         from vllm_ascend.device.device_op import DeviceOperator
         from vllm_ascend.attention.gdn import l2norm_fwd
-
-        g, beta = DeviceOperator.fused_gdn_gating(
-            layer.A_log, raw_a.contiguous(), raw_b.contiguous(), layer.dt_bias
-        )
+        g, beta = DeviceOperator.fused_gdn_gating(layer.A_log, raw_a.contiguous(), raw_b.contiguous(), layer.dt_bias)
         g, beta = g.squeeze(0).contiguous(), beta.squeeze(0).contiguous()
         q, k = [l2norm_fwd(x.unsqueeze(0)).squeeze(0) for x in (q, k)]
     initial = gather_ssm_states(state, slots, has_state).contiguous()
@@ -38,17 +33,7 @@ def q4_recur_prefill(
     # The A5 FLA arch35 kernel reads the leading offset, then individual lengths.
     # The caller provides cumulative token boundaries and persistent state slots.
     lengths, indices = layout if layout is not None else prefill_layout(starts, len(q))
-    out = recurrent_gated_delta_rule(
-        q,
-        k,
-        v,
-        scratch,
-        g=g,
-        beta=beta,
-        scale=k.shape[-1] ** -0.5,
-        actual_seq_lengths=lengths,
-        ssm_state_indices=indices,
-        **params,
-    )
+    out = recurrent_gated_delta_rule(q, k, v, scratch, g=g, beta=beta, scale=k.shape[-1] ** -0.5,
+                                     actual_seq_lengths=lengths, ssm_state_indices=indices, **params)
     scatter_ssm_states_(state, slots, scratch[1:])
     return out.unsqueeze(0)

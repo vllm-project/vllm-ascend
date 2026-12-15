@@ -1,0 +1,150 @@
+{
+ "binFileName": "IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 96,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "0f4a6807d008879535b5f0315453acc76a8796871a050a03d8c61e1f70ca2b7a",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable_20021"
+  },
+  {
+   "kernelName": "IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable_20020"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "sub_operator_op_type": "IndexerCompressEpilogV2",
+ "sub_operator_params": [
+  "indexer_compress_cache_in__",
+  "x_in__",
+  "slot_mapping_in__",
+  "indexer_compress_cache_out_",
+  "workspace",
+  "tiling"
+ ],
+ "sub_operator_kernel_type": "",
+ "sub_operator_kernel_name": {
+  "dynamic_func_names": {
+   "20021": {
+    "AiCore": "IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable_20021",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "20020": {
+    "AiCore": "IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable_20020",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   }
+  }
+ },
+ "sub_operator_early_start_set_flag": false,
+ "sub_operator_early_start_wait_flag": false,
+ "sub_operator_call_dcci_before_kernel_start": true,
+ "sub_operator_call_dcci_after_kernel_end": true,
+ "sub_operator_call_dcci_disable_on_kernel": false,
+ "sub_op_with_sync_all": false,
+ "compileInfo": {},
+ "feature_list": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "IndexerCompressEpilogV2/d=0,p=1/4,2/1,2/3,2/4,2",
+   "IndexerCompressEpilogV2/d=0,p=0/4,2/1,2/3,2/4,2",
+   "IndexerCompressEpilogV2/d=1,p=1/4,2/1,2/3,2/4,2",
+   "IndexerCompressEpilogV2/d=1,p=0/4,2/1,2/3,2/4,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "fca01a3375859a2b1a75002472f21eca0941b622a09ba0e1d134eb00a017c32b,46b210857b15914c18a9755f26fd2c6608b126c1eef40aed5a0c990b5702d4e5",
+  "inputs": [
+   {
+    "name": "indexer_compress_cache",
+    "index": 0,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "x",
+    "index": 1,
+    "dtype": "float16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "slot_mapping",
+    "index": 2,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "indexer_compress_cache",
+    "index": 0,
+    "dtype": "uint8",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "layout",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "block_stride",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/indexer_compress_epilog_v2/IndexerCompressEpilogV2_ce837c75a7a429463dbb81f30a81d892_relocatable.json"
+}

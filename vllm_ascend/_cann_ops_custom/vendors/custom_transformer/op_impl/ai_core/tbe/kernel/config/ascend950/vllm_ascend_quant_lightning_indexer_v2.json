@@ -1,0 +1,1654 @@
+{
+  "binList": [
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "VllmAscendQuantLightningIndexerV2/d=0,p=1/36,2/36,2/0,2/37,2/37,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=0,p=0/36,2/36,2/0,2/37,2/37,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=1/36,2/36,2/0,2/37,2/37,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=0/36,2/36,2/0,2/37,2/37,2/3,2/27,2"
+      ],
+      "staticKey": "dc0533bfc99429924111b0d0c4e03eed1340890b860555c309c7f43ca5f7ddd9,0a49d5c1235bd66c3cc50058461030fdb131b27b8468019c4c92b0d2f5ac4ce6",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "w",
+          "index": 2,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "dtype": "float8_e8m0",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "dtype": "float8_e8m0",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_k",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 7,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_k",
+          "index": 8,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_residual_k",
+          "index": 9,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 10,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "output_idx_offset",
+          "index": 11,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 12,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index",
+          "index": 13,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length",
+          "index": 14,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "causal_seqlens_kv_global",
+          "index": 15,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "sparse_indices",
+          "index": 0,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "sparse_values",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index_out",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length_out",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "topk",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "max_seqlen_q",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "layout_q",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "layout_k",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_ratio",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_value",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_topk_blocks",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_block_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_dequant_scale_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "enable_dcp",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cp_world",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_rank",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_kv_cache_interleave_size",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_2fcb748e1d9cc2871d04613b6599ed99.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "VllmAscendQuantLightningIndexerV2/d=0,p=1/40,2/40,2/0,2/37,2/37,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=0,p=0/40,2/40,2/0,2/37,2/37,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=1/40,2/40,2/0,2/37,2/37,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=0/40,2/40,2/0,2/37,2/37,2/3,2/27,2"
+      ],
+      "staticKey": "e2802cf42ee405aa06c69851f88cdabf5b1a702bdba3e1d706da70dcdcf6ca46,5355f3e45093f986691c2dce972310c9c904d4c5597ee242ebf77713337209dc",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "float4_e2m1",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "float4_e2m1",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "w",
+          "index": 2,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "dtype": "float8_e8m0",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "dtype": "float8_e8m0",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_k",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 7,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_k",
+          "index": 8,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_residual_k",
+          "index": 9,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 10,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "output_idx_offset",
+          "index": 11,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 12,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index",
+          "index": 13,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length",
+          "index": 14,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "causal_seqlens_kv_global",
+          "index": 15,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "sparse_indices",
+          "index": 0,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "sparse_values",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index_out",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length_out",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "topk",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "max_seqlen_q",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "layout_q",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "layout_k",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_ratio",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_value",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_topk_blocks",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_block_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_dequant_scale_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "enable_dcp",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cp_world",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_rank",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_kv_cache_interleave_size",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_30307e1fe1bf185199d8dfe9c902c0d5.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "VllmAscendQuantLightningIndexerV2/d=0,p=1/34,2/34,2/0,2/0,2/0,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=0,p=0/34,2/34,2/0,2/0,2/0,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=1/34,2/34,2/0,2/0,2/0,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=0/34,2/34,2/0,2/0,2/0,2/3,2/27,2"
+      ],
+      "staticKey": "89c71fe76230245cc3714136bf38aa8d16572fe28d79d21443a20e44f5b72e07,a8da83c3b489dcb6758b309e5e2a8b9dc1493f433362779572919a1b5efd26ee",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "hifloat8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "hifloat8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "w",
+          "index": 2,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_k",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 7,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_k",
+          "index": 8,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_residual_k",
+          "index": 9,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 10,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "output_idx_offset",
+          "index": 11,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 12,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index",
+          "index": 13,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length",
+          "index": 14,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "causal_seqlens_kv_global",
+          "index": 15,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "sparse_indices",
+          "index": 0,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "sparse_values",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index_out",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length_out",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "topk",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "max_seqlen_q",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "layout_q",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "layout_k",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_ratio",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_value",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_topk_blocks",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_block_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_dequant_scale_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "enable_dcp",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cp_world",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_rank",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_kv_cache_interleave_size",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_6e1913074ac6a9fb65f74a31457a9a0a.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "VllmAscendQuantLightningIndexerV2/d=0,p=1/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=0,p=0/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=1/36,2/36,2/0,2/0,2/0,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=0/36,2/36,2/0,2/0,2/0,2/3,2/27,2"
+      ],
+      "staticKey": "6e30cd97ee239da48ad785dba5fe567b735f494f32ddafef4420e46f12276e13,2569cef80308d21b989fda496d62c5828bdb449a29e8cca3ce6bc281eb48643e",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "float8_e4m3fn",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "w",
+          "index": 2,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "dtype": "float32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_k",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 7,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_k",
+          "index": 8,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_residual_k",
+          "index": 9,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 10,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "output_idx_offset",
+          "index": 11,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 12,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index",
+          "index": 13,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length",
+          "index": 14,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "causal_seqlens_kv_global",
+          "index": 15,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "sparse_indices",
+          "index": 0,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "sparse_values",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index_out",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length_out",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "topk",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "max_seqlen_q",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "layout_q",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "layout_k",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_ratio",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_value",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_topk_blocks",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_block_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_dequant_scale_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "enable_dcp",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cp_world",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_rank",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_kv_cache_interleave_size",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_8e0b6cc1a3aeaa877ac94f9c9e671b43.json"
+      }
+    },
+    {
+      "implMode": "high_performance",
+      "int64Mode": false,
+      "simplifiedKeyMode": 0,
+      "simplifiedKey": [
+        "VllmAscendQuantLightningIndexerV2/d=0,p=1/2,2/2,2/1,2/1,2/1,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=0,p=0/2,2/2,2/1,2/1,2/1,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=1/2,2/2,2/1,2/1,2/1,2/3,2/27,2",
+        "VllmAscendQuantLightningIndexerV2/d=1,p=0/2,2/2,2/1,2/1,2/1,2/3,2/27,2"
+      ],
+      "staticKey": "3fd1606667cc48489d6338520595bb8a046288e352507a9af1569c89705bce56,98abb3e9945139591e6c4602af2e6c698e41e9470055e9971272becb8ba4b5ad",
+      "inputs": [
+        {
+          "name": "q",
+          "index": 0,
+          "dtype": "int8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k",
+          "index": 1,
+          "dtype": "int8",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "w",
+          "index": 2,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "q_descale",
+          "index": 3,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "k_descale",
+          "index": 4,
+          "dtype": "float16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_q",
+          "index": 5,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cu_seqlens_k",
+          "index": 6,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_q",
+          "index": 7,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "seqused_k",
+          "index": 8,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "cmp_residual_k",
+          "index": 9,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "block_table",
+          "index": 10,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "output_idx_offset",
+          "index": 11,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "metadata",
+          "index": 12,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index",
+          "index": 13,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length",
+          "index": 14,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "causal_seqlens_kv_global",
+          "index": 15,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "sparse_indices",
+          "index": 0,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "sparse_values",
+          "index": 1,
+          "dtype": "bfloat16",
+          "format": "ND",
+          "paramType": "required",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_topk_index_out",
+          "index": 2,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        },
+        {
+          "name": "candidate_block_length_out",
+          "index": 3,
+          "dtype": "int32",
+          "format": "ND",
+          "paramType": "optional",
+          "shape": [
+            -2
+          ],
+          "format_match_mode": "FormatAgnostic"
+        }
+      ],
+      "attrs": [
+        {
+          "name": "topk",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "quant_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "max_seqlen_q",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "layout_q",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "layout_k",
+          "dtype": "str",
+          "value": ""
+        },
+        {
+          "name": "mask_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cmp_ratio",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "return_value",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_mode",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_topk_blocks",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "candidate_block_size",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "key_dequant_scale_stride0",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "enable_dcp",
+          "dtype": "bool",
+          "value": false
+        },
+        {
+          "name": "cp_world",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_rank",
+          "dtype": "int",
+          "value": 0
+        },
+        {
+          "name": "cp_kv_cache_interleave_size",
+          "dtype": "int",
+          "value": 0
+        }
+      ],
+      "opMode": "dynamic",
+      "optionalInputMode": "gen_placeholder",
+      "deterministic": "ignore",
+      "optionalOutputMode": "gen_placeholder",
+      "binInfo": {
+        "jsonFilePath": "ascend950/vllm_ascend_quant_lightning_indexer_v2/VllmAscendQuantLightningIndexerV2_ba916332a0c5e83c0a2df8cc10977be4.json"
+      }
+    }
+  ]
+}

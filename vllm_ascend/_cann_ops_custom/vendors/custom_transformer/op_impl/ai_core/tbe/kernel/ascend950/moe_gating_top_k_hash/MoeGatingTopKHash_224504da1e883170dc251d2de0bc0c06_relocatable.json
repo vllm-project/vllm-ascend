@@ -1,0 +1,330 @@
+{
+ "binFileName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable",
+ "binFileSuffix": ".o",
+ "blockDim": -1,
+ "coreType": "VectorCore",
+ "core_type": "AIV",
+ "intercoreSync": 0,
+ "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable",
+ "magic": "RT_DEV_BINARY_MAGIC_ELF_AIVEC",
+ "memoryStamping": [],
+ "opParaSize": 248,
+ "parameters": [
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null
+ ],
+ "sha256": "d356e9828ac5427800e9ab91853cd8bf7a21ec4f2419fddc423e0f16f4ad1cb6",
+ "workspace": {
+  "num": 1,
+  "size": [
+   -1
+  ],
+  "type": [
+   0
+  ]
+ },
+ "kernelList": [
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_0"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_1"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_3"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_4"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_5"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_6"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_2"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10000"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10001"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10002"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10003"
+  },
+  {
+   "kernelName": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10004"
+  }
+ ],
+ "optionalInputMode": "gen_placeholder",
+ "optionalOutputMode": "gen_placeholder",
+ "supportSuperKernel": 1,
+ "platformInfo": {
+  "deterministicLevel": 0
+ },
+ "sub_operator_op_type": "MoeGatingTopKHash",
+ "sub_operator_params": [
+  "x_in__",
+  "bias_in__",
+  "input_ids_in__",
+  "tid2eid_in__",
+  "bias_vl_in__",
+  "expert_replica_routing_table_in__",
+  "y_out_",
+  "expert_idx_out_",
+  "out_out_",
+  "workspace",
+  "tiling"
+ ],
+ "sub_operator_kernel_type": "KERNEL_TYPE_AIV_ONLY",
+ "sub_operator_kernel_name": {
+  "dynamic_func_names": {
+   "0": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_0",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "1": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_1",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "3": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_3",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "4": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_4",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "5": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_5",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "6": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_6",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "2": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_2",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "10000": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10000",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "10001": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10001",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "10002": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10002",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "10003": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10003",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   },
+   "10004": {
+    "AiCore": "MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable_10004",
+    "kernel_type": "KERNEL_TYPE_AIV_ONLY"
+   }
+  }
+ },
+ "sub_operator_early_start_set_flag": false,
+ "sub_operator_early_start_wait_flag": false,
+ "sub_operator_call_dcci_before_kernel_start": true,
+ "sub_operator_call_dcci_after_kernel_end": true,
+ "sub_operator_call_dcci_disable_on_kernel": false,
+ "sub_op_with_sync_all": false,
+ "compileInfo": {},
+ "feature_list": {},
+ "supportInfo": {
+  "implMode": "high_performance",
+  "int64Mode": false,
+  "simplifiedKeyMode": 0,
+  "simplifiedKey": [
+   "MoeGatingTopKHash/d=0,p=1/27,2/27,2/3,2/0,2",
+   "MoeGatingTopKHash/d=0,p=0/27,2/27,2/3,2/0,2",
+   "MoeGatingTopKHash/d=1,p=1/27,2/27,2/3,2/0,2",
+   "MoeGatingTopKHash/d=1,p=0/27,2/27,2/3,2/0,2"
+  ],
+  "optionalInputMode": "gen_placeholder",
+  "optionalOutputMode": "gen_placeholder",
+  "staticKey": "f4fdd3a92d4654016e01040f1845131143acbacdbb1f289938c125a306543c19,7135a43437cfc0ee133d3a091daaf8ff7a1df1740dc4d8b18d099e2a215b5d39",
+  "inputs": [
+   {
+    "name": "x",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "bias",
+    "index": 1,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "input_ids",
+    "index": 2,
+    "dtype": "int64",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "tid2eid",
+    "index": 3,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "bias_vl",
+    "index": 4,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "expert_replica_routing_table",
+    "index": 5,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "optional",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "y",
+    "index": 0,
+    "dtype": "bfloat16",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "expert_idx",
+    "index": 1,
+    "dtype": "int32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   },
+   {
+    "name": "out",
+    "index": 2,
+    "dtype": "float32",
+    "format": "ND",
+    "paramType": "required",
+    "shape": [
+     -2
+    ],
+    "format_match_mode": "FormatAgnostic"
+   }
+  ],
+  "attrs": [
+   {
+    "name": "k",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "k_group",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "group_count",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "group_select_mode",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "renorm",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "norm_type",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "out_flag",
+    "dtype": "bool",
+    "value": false
+   },
+   {
+    "name": "routed_scaling_factor",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "eps",
+    "dtype": "float",
+    "value": 0.0
+   },
+   {
+    "name": "image_sentinel_lo",
+    "dtype": "int",
+    "value": 0
+   },
+   {
+    "name": "image_sentinel_count",
+    "dtype": "int",
+    "value": 0
+   }
+  ],
+  "opMode": "dynamic",
+  "deterministic": "ignore"
+ },
+ "filePath": "ascend950/bin/moe_gating_top_k_hash/MoeGatingTopKHash_224504da1e883170dc251d2de0bc0c06_relocatable.json"
+}

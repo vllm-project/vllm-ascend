@@ -55,37 +55,25 @@ def plan(spans, rows):
     if cursor < rows:
         layout.append((cursor, rows - cursor, 0, 0))
     from q4_wide_prompt_layout import pack_wide
-
     return pack_wide(tuple(layout))
 
 
 def execute(x, down, up, gate, gamma, channels, eps, save, layout):
     from q4_textgr_chunks import forward
-
     parts = []
     for offset, count, pad, width in layout:
-        block = x[:, offset : offset + count].contiguous()
+        block = x[:, offset:offset+count].contiguous()
         if width:
             if count != width:
                 block = F.pad(block, (0, 0, pad, width - count - pad))
             values = torch.ops.cann_ops_transformer.text_gated_residual(
-                block,
-                down,
-                up,
-                w_gate=gate,
-                channels=channels,
-                gamma=gamma,
-                eps=eps,
-                need_backward=save,
-            )
+                block, down, up, w_gate=gate, channels=channels, gamma=gamma, eps=eps, need_backward=save)
             if count != width:
-                values = tuple(v[:, pad : pad + count] if v.numel() else v for v in values)
+                values = tuple(v[:, pad:pad+count] if v.numel() else v for v in values)
         else:
             values = forward(block, down, up, gate, gamma, channels, eps, save)
         parts.append(values)
     if len(parts) == 1:
         return parts[0]
-    return tuple(
-        torch.cat(tensors, 1) if tensors[0].numel() else tensors[0]
-        for tensors in zip(*parts, strict=True)
-    )
+    return tuple(torch.cat(tensors, 1) if tensors[0].numel() else tensors[0]
+                 for tensors in zip(*parts, strict=True))
