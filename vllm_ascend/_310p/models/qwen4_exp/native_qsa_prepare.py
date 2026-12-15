@@ -32,9 +32,9 @@ def axis_masks(half, sections, device):
     return masks
 
 
-def native_slots(inputs, ratio, ring_width):
+def native_slots(inputs, ratio, ring_width, schedule):
     """All layers in this schedule share page tables, never their KV contents."""
-    pos, raw_page, _, _, group_rows, schedule = inputs
+    pos, raw_page, group_rows = inputs.positions, inputs.raw_pages, inputs.group_rows
     key = ("slots", ratio, ring_width)
     if key not in schedule:
         start = pos - (ratio - 1)

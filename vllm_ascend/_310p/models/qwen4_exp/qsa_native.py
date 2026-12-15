@@ -153,6 +153,7 @@ def native_attention(
 def native_decode(
     indexer,
     inputs,
+    native_schedules,
     index_query,
     token_key,
     position_row,
@@ -167,7 +168,8 @@ def native_decode(
     from .native_decode_schedule import NativeDecodeSchedule, batch_pages, split_page_table
     from .qsa_long import _page_major_index_cache, _write_graph_slots
 
-    pos, _, main_slot, kv_rows, group_rows, native_schedules = inputs
+    pos = inputs.positions
+    main_slot, kv_rows, group_rows = inputs.main_slots, inputs.kv_rows, inputs.group_rows
     physical_groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     groups = physical_groups.flatten(0, 1)
     rope_cache = indexer.raw_key_cache.rope_position_cache

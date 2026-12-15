@@ -389,9 +389,12 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch):
             for i, p in enumerate(raw.logical_positions):
                 main.slot_mapping[i] = main.block_table[i, p // 4] * 4 + p % 4
             state.prepare_attn(batch, CUDAGraphMode.FULL, (), None, [], None)
-            rows = main.qsa_310_long_graph_inputs
-            assert len(rows) == len({id(row[-1]) for row in rows}) == n
-            for i, (pos, page, slot, kv, groups, _) in enumerate(rows):
+            inputs = main.qsa_310_decode_inputs
+            assert inputs.use_native and not inputs.schedules
+            assert len(inputs.rows) == n
+            for i, row in enumerate(inputs.rows):
+                pos, page, slot = row.positions, row.raw_pages, row.main_slots
+                kv, groups = row.kv_rows, row.group_rows
                 p = int(raw.logical_positions[i])
                 assert (pos.item(), page.item(), slot.item()) == (p, i, int(main.slot_mapping[i]))
                 col = torch.arange(13).clamp_max(p)

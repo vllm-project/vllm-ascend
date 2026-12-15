@@ -16,6 +16,7 @@ from vllm_ascend._310p.models.qwen4_exp.native_decode_schedule import (
     split_page_table,
 )
 from vllm_ascend._310p.models.qwen4_exp.native_qsa_prepare import axis_masks, native_slots, rope_schedule
+from vllm_ascend._310p.models.qwen4_exp.qsa_inputs import SparseDecodeBatch, SparseDecodeInputs
 from vllm_ascend.ascend_config import AscendConfig
 
 
@@ -122,10 +123,11 @@ def test_graph_slot_stores_update_physical_pages(width, gap):
 def test_native_slots_shared_only_within_layout(ratio, width):
     rows = torch.arange(2304).flip(0)
     for i in (0, 1, 2, 3, 4, 7, 8, 95, 96, 383, 384, 385, 3071, 3072, 9215):
-        inputs = torch.tensor([i]), torch.tensor([7]), None, None, rows, {}
-        result = native_slots(inputs, ratio, width)
-        assert native_slots(inputs, ratio, width) is result
-        assert native_slots(inputs, ratio, width + 1) is not result
+        inputs = SparseDecodeInputs(torch.tensor([i]), torch.tensor([7]), rows, rows, rows)
+        schedule = {}
+        result = native_slots(inputs, ratio, width, schedule)
+        assert native_slots(inputs, ratio, width, schedule) is result
+        assert native_slots(inputs, ratio, width + 1, schedule) is not result
         start, history, done, slot, raw = result
         assert start.item() == i - ratio + 1
         assert history.tolist() == [7 * width + j % width for j in range(i - ratio + 1, i)]
@@ -160,7 +162,7 @@ def test_native_batch_shapes_and_slots(monkeypatch, bs):
     assert sched.sparse_shape.shape == (2, bs, 512)
     pages = torch.arange(bs) + 5
     rows = torch.arange(bs * 1024)
-    _, hist, done, slot, raw = native_slots((lengths - 1, pages, None, None, rows, {}), 4, 96)
+    _, hist, done, slot, raw = native_slots(SparseDecodeInputs(lengths - 1, pages, rows, rows, rows), 4, 96, {})
     assert torch.equal(slot, torch.arange(bs) * 1024 + (lengths - 1) // 4)
     assert torch.equal(raw, pages * 96 + (lengths - 1) % 96)
     assert torch.equal(done.flatten(), lengths % 4 == 0)
@@ -170,3 +172,15 @@ def test_native_batch_shapes_and_slots(monkeypatch, bs):
     assert table.tolist() == torch.arange(2 * bs).view(bs, 2).tolist()
     assert torch.equal(gather.view(bs, -1)[:, :129], src)
     assert torch.equal(gather.view(bs, -1)[:, 129:], src[:, -1:].expand(-1, 127))
+
+
+def test_sparse_decode_batch_preserves_shard_order_and_reuses_maps():
+    rows = tuple(SparseDecodeInputs(*(torch.tensor([i]) for _ in range(5))) for i in range(33))
+    batch = SparseDecodeBatch(rows, use_native=True)
+    first, first_schedule = batch.native_inputs(0, 32)
+    last, last_schedule = batch.native_inputs(32, 33)
+    assert first.positions.tolist() == list(range(32))
+    assert last.positions.tolist() == [32]
+    assert first_schedule is not last_schedule
+    assert batch.native_inputs(0, 32)[0] is first
+    assert batch.native_inputs(0, 32)[1] is first_schedule

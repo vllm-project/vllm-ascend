@@ -5,6 +5,8 @@
 
 import torch
 
+from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
+
 
 def project_mtp_qkv_gate(
     layer,
@@ -114,7 +116,7 @@ def _shared_key_attention(query, keys, values, allowed, output, scale):
 
 def graph_paged_qsa(query, key, value, cache, output, inputs, scale):
     """Fixed decode batch with GQA and a causal mask per request."""
-    slots, indices, visible = inputs
+    slots, indices, visible = inputs.slots, inputs.indices, inputs.visible
     key_cache, value_cache = (tensor.flatten(0, 1) for tensor in cache)
     key_cache.index_copy_(0, slots, key)
     value_cache.index_copy_(0, slots, value)
@@ -170,8 +172,8 @@ def configure_paged_qsa(self, vllm_config):
 def run_paged_qsa(self, hidden_states, positions, query, key, value, output, metadata, main_metadata, side_metadata):
     if query is None or key is None or value is None:
         raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
-    long_inputs = getattr(main_metadata, "qsa_310_long_graph_inputs", None)
-    if long_inputs is not None:
+    decode_inputs = getattr(main_metadata, "qsa_310_decode_inputs", None)
+    if isinstance(decode_inputs, SparseDecodeBatch):
         from .qsa_long import graph_sparse_paged_qsa
 
         graph_sparse_paged_qsa(
@@ -183,14 +185,13 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
             value,
             self.kv_cache,
             output,
-            long_inputs,
+            decode_inputs,
             self.impl.scale,
             self._dense_qsa_budget,
         )
         return
-    graph_inputs = getattr(main_metadata, "qsa_310_graph_inputs", None)
-    if graph_inputs is not None:
-        graph_paged_qsa(query, key, value, self.kv_cache, output, graph_inputs, self.impl.scale)
+    if isinstance(decode_inputs, DenseDecodeInputs):
+        graph_paged_qsa(query, key, value, self.kv_cache, output, decode_inputs, self.impl.scale)
         return
     if self._long_qsa_310:
         from .qsa_long import sparse_paged_qsa

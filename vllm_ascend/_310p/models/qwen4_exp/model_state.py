@@ -9,6 +9,8 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
+from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch, SparseDecodeInputs
+
 
 def _native_single_ids(token, history, constants, eos, heads):
     """Hash one host token with the same signed wraparound as torch.int64."""
@@ -377,14 +379,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             pages = main.block_table.index_select(0, req).gather(1, col // page)
             indices[:live].copy_(pages * page + col % page)
             slot[:live].copy_(main.slot_mapping[:live])
-        # Share device-produced metadata only within this forward/capture.
-        if long_inputs is not None and get_ascend_config().enable_native_sparse_attention:
-            long_inputs = tuple((*row, {}) for row in long_inputs) if multi else (*long_inputs, {})
+        if long_inputs is None:
+            decode_inputs = DenseDecodeInputs(slot, indices, visible)
+        else:
+            rows = long_inputs if multi else (long_inputs,)
+            decode_inputs = SparseDecodeBatch(
+                tuple(SparseDecodeInputs(*row) for row in rows),
+                use_native=get_ascend_config().enable_native_sparse_attention,
+            )
         for layer in self._graph_qsa_layers:
-            if long_inputs is None:
-                metadata[layer.layer_name].qsa_310_graph_inputs = qsa_inputs
-            else:
-                metadata[layer.layer_name].qsa_310_long_graph_inputs = long_inputs
+            metadata[layer.layer_name].qsa_310_decode_inputs = decode_inputs
         rows = batch.num_reqs_after_padding
         if rows == 0 or tokens % rows or not 1 <= tokens // rows <= self._graph_query_len:
             raise ValueError("310P Qwen4 Decode ACLGraph requires uniform query widths")

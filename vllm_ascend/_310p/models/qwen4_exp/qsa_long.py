@@ -8,6 +8,8 @@ import torch
 
 from vllm_ascend.ascend_config import get_ascend_config
 
+from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
+
 _SPARSE_ROWS_PER_TILE = 8
 
 
@@ -192,60 +194,53 @@ def sparse_paged_qsa(
             output[start:end].copy_(result.reshape_as(output[start:end]))
 
 
-def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget):
-    """Single-query decode with fixed cache gathers and a device-side sparse mask."""
-    if isinstance(inputs[0], tuple):
-        if len(inputs[0]) == 6:
-            # Both 310P Metadata operators accept up to 32 independent requests.
-            for start in range(0, len(inputs), 32):
-                span = slice(start, start + 32)
-                chunk = inputs[span]
-                schedule = chunk[0][-1]
-                if "maps" not in schedule:
-                    schedule["maps"] = tuple(torch.cat(parts) for parts in zip(*(row[:5] for row in chunk)))
-                graph_sparse_paged_qsa(
-                    indexer,
-                    hidden[span],
-                    positions[..., span].contiguous(),
-                    query[span],
-                    key[span],
-                    value[span],
-                    cache,
-                    output[span],
-                    (*schedule["maps"], schedule),
-                    scale,
-                    budget,
-                )
-            return
-        # Unroll at capture. Each request owns its physical maps and per-layer schedule.
-        for row, buffers in enumerate(inputs):
-            span = slice(row, row + 1)
-            graph_sparse_paged_qsa(
-                indexer,
-                hidden[span],
-                positions[..., span].contiguous(),
-                query[span],
-                key[span],
-                value[span],
-                cache,
-                output[span],
-                buffers,
-                scale,
-                budget,
-            )
+def graph_sparse_paged_qsa(
+    indexer, hidden, positions, query, key, value, cache, output, inputs: SparseDecodeBatch, scale, budget
+):
+    """Run fixed-shape long Decode in batches supported by the selected backend."""
+    if len(inputs.rows) == 1:
+        row, schedule = inputs.native_inputs(0, 1) if inputs.use_native else (inputs.rows[0], None)
+        _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, row, scale, budget, schedule)
         return
-    pos, raw_page, main_slot, kv_rows, group_rows = inputs[:5]
+    # Both native Metadata operators accept at most 32 independent requests.
+    chunk_size = 32 if inputs.use_native else 1
+    for start in range(0, len(inputs.rows), chunk_size):
+        end = min(start + chunk_size, len(inputs.rows))
+        span = slice(start, end)
+        if inputs.use_native:
+            rows, schedule = inputs.native_inputs(start, end)
+        else:
+            rows, schedule = inputs.rows[start], None
+        _graph_sparse_chunk(
+            indexer,
+            hidden[span],
+            positions[..., span].contiguous(),
+            query[span],
+            key[span],
+            value[span],
+            cache,
+            output[span],
+            rows,
+            scale,
+            budget,
+            schedule,
+        )
+
+
+def _graph_sparse_chunk(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget, schedule):
+    pos, raw_page = inputs.positions, inputs.raw_pages
+    main_slot, kv_rows, group_rows = inputs.main_slots, inputs.kv_rows, inputs.group_rows
     ratio = indexer.compress_ratio
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)
     ring_width = raw.shape[1]
     raw = raw.flatten(0, 1)
     group_pages = groups
-    if len(inputs) == 6:
+    if schedule is not None:
         from .native_qsa_prepare import native_slots, rope_schedule
 
-        group_start, history_slots, completed, group_slot, raw_slot = native_slots(inputs, ratio, ring_width)
-        with rope_schedule(inputs[-1]):
+        group_start, history_slots, completed, group_slot, raw_slot = native_slots(inputs, ratio, ring_width, schedule)
+        with rope_schedule(schedule):
             index_query, token_key = indexer.project_qk(hidden, positions)
     else:
         index_query, token_key = indexer.project_qk(hidden, positions)
@@ -266,8 +261,8 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
         rope_cache = _page_major_index_cache(rope_cache).flatten(0, 1)
         anchor = rope_cache.index_select(0, history_slots[:: ratio - 1].contiguous()).squeeze(1)
         anchor = torch.where((group_start >= 0)[:, None], anchor, position_row)
-    if len(inputs) == 6:
-        with rope_schedule(inputs[-1]):
+    if schedule is not None:
+        with rope_schedule(schedule):
             compressed_key = indexer.normalize_compressed_keys(pooled, anchor)
     else:
         compressed_key = indexer.normalize_compressed_keys(pooled, anchor)
@@ -282,12 +277,13 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
         previous = group_pages[group_slot // group_width, group_slot % group_width]
     group_value = torch.where(completed, compressed_key, previous)
     _write_graph_slots(group_pages, group_slot, group_value)
-    if len(inputs) == 6:
+    if schedule is not None:
         from .qsa_native import native_decode
 
         native_decode(
             indexer,
             inputs,
+            schedule,
             index_query,
             token_key,
             position_row,
@@ -322,4 +318,4 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     slots = kv_rows.index_select(0, torch.minimum(selected, pos))
     from .qsa import graph_paged_qsa
 
-    graph_paged_qsa(query, key, value, cache, output, (main_slot, slots[None], valid[None]), scale)
+    graph_paged_qsa(query, key, value, cache, output, DenseDecodeInputs(main_slot, slots[None], valid[None]), scale)
