@@ -35,6 +35,15 @@ See [DFlash](#dflash) for draft checkpoint and graph requirements, [Sampling Con
 
     In the rare cases where decode uses FIA with the TND layout, set `num_speculative_tokens` to at most `15`.
 
+On A2 and A3, supported Qwen targets such as Qwen3.8-27B default to FA3
+for full attention independently of the speculative method. Compatible DFlash,
+DFlash2 and Qwen DSpark draft layers also default to FA3. Each layer
+is checked independently. FA3 requires
+`flash_attn_npu_3` and a compatible, unquantized KV cache. Unsupported
+configurations keep their existing backend.
+Changing attention backends can change greedy token choices. Check the
+selected backend when comparing standalone and speculative decoding.
+
 ## Feature Usage
 
 ### Configuration Examples
@@ -340,14 +349,6 @@ The checkpoint's architecture selects the DFlash variant.
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,
 full-vocabulary LM head. The checkpoint supplies the candidate selector
 settings and supported draft lengths.
-
-On A2 and A3, supported Qwen targets such as Qwen3.8-27B default to FA3
-for full attention independently of the speculative method. Draft layers
-are checked separately. FA3 requires
-`flash_attn_npu_3` and a compatible, unquantized KV cache. Unsupported
-configurations keep their existing backend.
-Changing attention backends can change greedy token choices. Check the
-selected backend when comparing standalone and speculative decoding.
 
 **Offline inference**
 

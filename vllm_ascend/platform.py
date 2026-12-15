@@ -2375,15 +2375,14 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     model_tag = getattr(backends, "model_tag", None)
     if model_tag == "backbone":
         return True
-    # DFlash keeps the target model config while loading the draft.
+    # Both loaders retain the target model config while constructing the draft.
     spec = config.speculative_config
-    return (
-        model_tag == "dflash_head"
-        and spec is not None
-        and spec.draft_model_config is not None
-        and spec.method == "dflash"
-        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
-    )
+    if spec is None or spec.draft_model_config is None:
+        return False
+    draft_architectures = spec.draft_model_config.architectures or ()
+    if model_tag == "dflash_head" and spec.method == "dflash":
+        return bool({"DFlashDraftModel", "DFlash2DraftModel"}.intersection(draft_architectures))
+    return model_tag == "dspark_head" and spec.method == "dspark" and "Qwen3DSparkModel" in draft_architectures
 
 
 def _validate_fa3_backend(key, _attn_selector_config):

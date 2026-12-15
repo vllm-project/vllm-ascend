@@ -334,27 +334,36 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
 @pytest.mark.parametrize(
-    "target,draft,tag,installed,c8,expected",
+    "target,method,draft,tag,installed,c8,expected",
     [
-        ("Qwen3_5ForConditionalGeneration", None, "backbone", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", None, "backbone", False, False, FIA),
-        ("Qwen3_5ForConditionalGeneration", None, "backbone", True, True, FIA),
-        ("Qwen3ForCausalLM", None, "backbone", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", None, "dflash_head", True, False, FIA),
-        ("Qwen3_5MoeForConditionalGeneration", None, "backbone", True, False, FA3),
-        ("Qwen4ExpForCausalLM", None, "backbone", True, False, FA3),
-        ("Qwen2ForCausalLM", None, "backbone", True, False, FIA),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", True, False, FA3),
-        ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "dflash_head", True, False, FIA),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP", "backbone", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", "ngram", "backbone", True, False, FA3),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", False, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", True, True, FIA),
+        ("Qwen3ForCausalLM", None, None, "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", None, None, "dflash_head", True, False, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", None, None, "backbone", True, False, FA3),
+        ("Qwen4ExpForCausalLM", None, None, "backbone", True, False, FA3),
+        ("Qwen2ForCausalLM", None, None, "backbone", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlash2DraftModel", "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlash2DraftModel", "dflash_head", True, False, FA3),
+        ("Qwen4ExpForCausalLM", "dflash", "DFlash2DraftModel", "dflash_head", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "dflash_head", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "dflash_head", False, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "UnknownDraft", "dflash_head", True, False, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "backbone", True, False, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dspark_head", True, False, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dspark_head", True, True, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", "dspark", "DSparkDraftModel", "dspark_head", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dflash_head", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "Qwen3DSparkModel", "dspark_head", True, False, FIA),
+        ("Qwen3_5ForConditionalGeneration", "mtp", "Qwen3_5MTP", "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "ngram", None, "backbone", True, False, FA3),
+        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlash2DraftModel", "eagle_head", True, False, FIA),
     ],
 )
-def test_qwen_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, installed, c8, expected):
+@pytest.mark.parametrize("device", ["A2", "A3"])
+def test_qwen_fa3_routing(monkeypatch, dflash2_config, device, target, method, draft, tag, installed, c8, expected):
     from vllm_ascend import platform
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -363,21 +372,22 @@ def test_qwen_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, insta
     config.model_config.hf_config.architectures = [target]
     config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
     config.quant_config = SimpleNamespace(enable_c8_quant=c8)
-    if draft is None:
+    if method is None:
         config.speculative_config = None
-    elif draft == "ngram":
-        config.speculative_config.method = "ngram"
-        config.speculative_config.draft_model_config = None
     else:
-        config.speculative_config.method = "mtp" if draft == "Qwen3_5MTP" else "dflash"
+        config.speculative_config.method = method
         config.speculative_config.target_model_config = config.model_config
-        config.speculative_config.draft_model_config.architectures = [draft]
+        config.speculative_config.draft_model_config = SimpleNamespace(architectures=[draft]) if draft else None
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+    monkeypatch.setattr(
+        platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType[device])
+    )
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if installed else None))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
+    if target == "Qwen3ForCausalLM" and device == "A2":
+        expected = FIA
     assert platform.NPUPlatform._select_attn_backend_cls(selector) == expected
 
 
