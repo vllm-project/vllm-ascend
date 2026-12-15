@@ -14,6 +14,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.hy_v4.common.dfly_speculator import DFlyProposeInputs, HYV4DFlyQueryModel, HYV4DFlySpeculator
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype, set_default_torch_dtype
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -69,7 +70,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self.num_query_per_req = self.num_speculative_steps + 1
         self.offsets = torch.arange(self.num_query_per_req, device=device)
         self._step_cols = self.offsets[:-1].to(torch.int32)
-        self.cudagraph_manager = None
+        self.cudagraph_manager: CudaGraphManager | None = None
         self._draft_vllm_config = copy(vllm_config)
         self._draft_vllm_config.model_config = self.draft_model_config
         self._draft_vllm_config.parallel_config = copy(self.speculative_config.draft_parallel_config)
@@ -81,7 +82,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._storage_validated = False
         self._real_num_reqs: int | None = None
         self._target_attn_metadata: dict[str, Any] | None = None
-        self.query_model = None
+        self.query_model: HYV4DFlyQueryModel | None = None
 
     def _init_query_buffers(self) -> None:
         self.query_capacity = min(self.max_num_reqs, self.max_num_tokens // self.num_query_per_req)
@@ -234,6 +235,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
     def _profile_query_model(self, batch: int) -> None:
         if batch == 0:
             return
+        query_model = self.query_model
+        assert query_model is not None
         positions = self.offsets.repeat(batch)
         if self.vllm_config.model_config.uses_mrope:
             positions = positions.expand(self.vllm_config.model_config.mrope_num_dims, -1)
@@ -242,7 +245,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         # Padding rows never write real request state or draft logits.
         self.idx_mapping[:batch].fill_(-1)
         with self._lmhead_pad_size_context(pad_size=batch):
-            self.query_model(
+            query_model(
                 input_ids=token_ids,
                 positions=positions,
                 target_hidden=self.target_hidden_states[:batch],

@@ -227,7 +227,7 @@ class FlashDFlyDraft(nn.Module):
 
     def _checkpoint_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
         # Only FFN scales arriving before the first matrix need buffering.
-        pending = []
+        pending: list[tuple[str, torch.Tensor]] = []
         for name, weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
