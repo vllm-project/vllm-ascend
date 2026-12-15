@@ -308,8 +308,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         request: "Request",
         token_len: int,
         num_computed_tokens: int,
+        *,
+        track_request: bool = True,
     ) -> int:
-        self._get_or_create_request_tracker(request.request_id)
+        if track_request:
+            self._get_or_create_request_tracker(request.request_id)
         if (
             self.layerwise_offload
             and not self.use_eagle
