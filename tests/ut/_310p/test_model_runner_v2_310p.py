@@ -659,6 +659,26 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(is_release: bool, nu
     assert output.sampled_token_ids.tolist() == [1 if is_release else 2] * num_rows
 
 
+def test_qwen4_runner_flushes_sample_before_input_build_and_prefetch():
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.req_states = object()
+    state = Mock()
+    state._pending_host_sample = object()
+    runner.model_state = state
+    batch = object()
+    runner._prepare_inputs_310p = Mock(return_value=batch)
+    trace = Mock()
+    trace.attach_mock(state._flush_host_sample, "flush")
+    trace.attach_mock(runner._prepare_inputs_310p, "prepare")
+    trace.attach_mock(state.prefetch_decode_ple, "prefetch")
+    scheduler = object()
+    desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
+    assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
+    assert [call[0] for call in trace.mock_calls] == ["flush", "prepare", "prefetch"]
+    state._flush_host_sample.assert_called_once_with(runner.req_states)
+    state.prefetch_decode_ple.assert_called_once_with(batch, runner.req_states)
+
+
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])
 def test_finished_requests_synchronize_before_reusing_layout(finished_req_ids, sync_count) -> None:
     runner = object.__new__(NPUModelRunner310V2)

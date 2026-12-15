@@ -12,7 +12,7 @@ from vllm.config import get_current_vllm_config
 from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLEPinnedHostEmbedding
 
 from vllm_ascend.models.host_offload import register_host_offload_owner
-from vllm_ascend.models.qwen4_exp.ple_embedding import PLECheckpoint, shared_ple_config
+from vllm_ascend.models.qwen4_exp.ple_embedding import PLECheckpoint
 from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
 
 
@@ -84,9 +84,9 @@ class Ascend310PPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
 
     def __init__(self, *args, **kwargs):
         config = get_current_vllm_config()
-        if shared_ple_config(config) is not None or isinstance(
-            kwargs.get("embedding_method"), AscendPLEQuantizedEmbeddingMethod
-        ):
+        if (getattr(config, "additional_config", None) or {}).get("shared_engram"):
+            raise ValueError("310P Qwen4 PLE supports local checkpoint offload only. Disable shared_engram.")
+        if isinstance(kwargs.get("embedding_method"), AscendPLEQuantizedEmbeddingMethod):
             raise ValueError("310P PLE requires a local BF16 safetensors table")
         self._cpu_lookup_dtype = kwargs.get("params_dtype", torch.float16)
         self._cpu_checkpoint = PLECheckpoint310(config.model_config.model)

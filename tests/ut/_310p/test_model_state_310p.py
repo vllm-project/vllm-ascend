@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
@@ -195,6 +196,29 @@ def test_qwen4_ple_ngram_context_uses_accepted_host_tokens():
 
     assert context is state.ngram_context
     assert context.tolist() == [[31, 32], [99, 10], [99, 99], [99, 99]]
+
+
+def test_qwen4_qsa_shared_groups_reject_split_cache_roles():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state._graph_qsa_layers = tuple(
+        SimpleNamespace(
+            layer_name=f"main.{i}",
+            indexer=SimpleNamespace(
+                raw_key_cache=SimpleNamespace(prefix=f"raw.{i}"),
+                compressed_key_cache=SimpleNamespace(prefix=f"compressed.{i}"),
+            ),
+        )
+        for i in range(2)
+    )
+    roles = ("main", "raw", "compressed")
+    groups = [SimpleNamespace(layer_names=[f"{role}.0", f"{role}.1"]) for role in roles]
+    config = SimpleNamespace(kv_cache_groups=groups)
+    state._validate_shared_qsa_cache_groups(config)
+    for i, role in enumerate(roles):
+        split = [groups[j] for j in range(len(groups)) if j != i]
+        split.extend(SimpleNamespace(layer_names=[f"{role}.{layer}"]) for layer in range(2))
+        with pytest.raises(ValueError, match=f"shared {role} QSA cache group"):
+            state._validate_shared_qsa_cache_groups(SimpleNamespace(kv_cache_groups=split))
 
 
 def test_native_replay_refreshes_qsa_tables(monkeypatch):

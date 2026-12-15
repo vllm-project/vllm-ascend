@@ -255,6 +255,8 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     history = raw.index_select(0, history_slots)
     batch = pos.numel()
     history = history.view(batch, ratio - 1, *token_key.shape[1:])
+    # Dummy replay and the first partial group can address stale ring rows.
+    history = torch.where((group_start >= 0).view(batch, 1, 1, 1), history, 0)
     pooled = torch.cat((history, token_key[:, None]), dim=1).float().mean(1).to(token_key.dtype)
     rope_cache = indexer.raw_key_cache.rope_position_cache
     position_row = positions.reshape(-1, 1).expand(-1, 3) if positions.ndim == 1 else positions.T
@@ -263,6 +265,7 @@ def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache,
     else:
         rope_cache = _page_major_index_cache(rope_cache).flatten(0, 1)
         anchor = rope_cache.index_select(0, history_slots[:: ratio - 1].contiguous()).squeeze(1)
+        anchor = torch.where((group_start >= 0)[:, None], anchor, position_row)
     if len(inputs) == 6:
         with rope_schedule(inputs[-1]):
             compressed_key = indexer.normalize_compressed_keys(pooled, anchor)

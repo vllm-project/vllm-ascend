@@ -784,9 +784,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         # vLLM #56456 added the trailing num_active_loras positional
         # argument; the 310P path does not use it.
         del batch_req_state
+        state = getattr(self, "model_state", None)
+        if getattr(state, "_pending_host_sample", None) is not None:
+            state._flush_host_sample(self.req_states)
         batch = self._prepare_inputs_310p(scheduler_output, batch_desc)
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
-            prefetch = getattr(getattr(self, "model_state", None), "prefetch_decode_ple", None)
+            prefetch = getattr(state, "prefetch_decode_ple", None)
             if prefetch is not None:
                 prefetch(batch, self.req_states)
         return batch
@@ -1532,9 +1535,14 @@ class NPUModelRunner310V2(NPUModelRunner):
                 and sampler_output.sampled_token_ids.shape == (input_batch.num_reqs, 1)
             ):
                 state = self.model_state
-                assert getattr(state, "_pending_host_sample", None) is None
+                # Wait for the previous copy before reusing the D2H destination.
+                state._flush_host_sample(self.req_states)
                 ids = sampler_output.sampled_token_ids.detach()
-                host = torch.empty_like(ids, device="cpu", pin_memory=True)
+                staging = getattr(self, "_qwen4_host_sample_staging", None)
+                if staging is None or staging.dtype != ids.dtype:
+                    staging = torch.empty((32, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
+                    self._qwen4_host_sample_staging = staging
+                host = staging[: ids.shape[0]]
                 host.copy_(ids, non_blocking=True)
                 ready = torch.npu.Event()
                 ready.record()

@@ -157,6 +157,26 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             dst[:3] = pos, tables[raw_idx][row, 0], dst[3 + pos]
         self._graph_qsa_storage[: staging.numel()].copy_(staging.flatten(), non_blocking=True)
 
+    def _validate_shared_qsa_cache_groups(self, kv_cache_config) -> None:
+        """Check the page-table sharing contract before capturing or replaying."""
+        layers = self._graph_qsa_layers
+        if len(layers) < 2 or getattr(self, "_validated_qsa_cache_config", None) is kv_cache_config:
+            return
+        roles = (
+            {layer.layer_name for layer in layers},
+            {layer.indexer.raw_key_cache.prefix for layer in layers},
+            {layer.indexer.compressed_key_cache.prefix for layer in layers},
+        )
+        for role, names in zip(("main", "raw", "compressed"), roles, strict=True):
+            matches = [
+                matched
+                for group in kv_cache_config.kv_cache_groups
+                if (matched := names.intersection(group.layer_names))
+            ]
+            if matches != [names]:
+                raise ValueError(f"310P Qwen4 Decode ACLGraph requires one shared {role} QSA cache group")
+        self._validated_qsa_cache_config = kv_cache_config
+
     def _native_replay_layout(self, groups):
         """Cache group indices only. Block tables can change on every replay."""
         cached = getattr(self, "_native_qsa_layout", None)
@@ -188,7 +208,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             return None
         main_name = self._graph_qsa_layers[0].layer_name
         main_ids = [i for i, items in enumerate(groups) for group in items if main_name in group.layer_names]
-        if len(main_ids) != 1:
+        main_names = {layer.layer_name for layer in self._graph_qsa_layers}
+        if len(main_ids) != 1 or not main_names.issubset(
+            name for group in groups[main_ids[0]] for name in group.layer_names
+        ):
             return None
         layout = (filtered, main_ids[0], raw_ids.pop(), compressed_ids.pop())
         self._native_qsa_layout = (groups, layout)
@@ -208,6 +231,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         batch = input_batch
         capture = for_capture
         active = self._decode_graph and (cudagraph_mode == CUDAGraphMode.FULL or capture)
+        if active:
+            self._validate_shared_qsa_cache_groups(kv_cache_config)
         replay_tables = None
         # Single-query native FULL replay reads the captured long QSA buffers.
         # Keep normal indexer metadata for capture, eager, and mixed batches.
@@ -392,7 +417,9 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         return metadata
 
     def _flush_host_sample(self, states):
-        pending = self._pending_host_sample
+        pending = getattr(self, "_pending_host_sample", None)
+        if pending is None:
+            return
         ready, host, slots, ends, _ = pending
         ready.synchronize()
         values = host.numpy()[:, 0]
