@@ -143,9 +143,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     prepare_inputs_signature = signature(dflash_module.prepare_dflash_inputs_triton)
     prepare_inputs = Mock()
     monkeypatch.setattr(dflash_module, "prepare_dflash_inputs_triton", prepare_inputs)
-    prepare_entry = (
-        prepare_inputs if vllm_version_is("0.34.0") else dflash_module._prepare_dflash_inputs_with_block_stride
-    )
+    prepare_entry = dflash_module._prepare_dflash_inputs_with_block_stride
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_entry)
 
     class InputsPrepared(Exception):
@@ -189,14 +187,9 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
 @pytest.fixture
 def cpu_manager_resources(monkeypatch):
     # Replace only device resources so the real manager and budget logic still run.
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(torch.cuda, "Stream", Mock())
-        monkeypatch.setattr(torch.cuda, "Event", Mock())
-        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
-    else:
-        monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
-        monkeypatch.setattr(torch, "Event", Mock())
-        monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
+    monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
+    monkeypatch.setattr(torch, "Event", Mock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
     monkeypatch.setattr(adaptive, "stream", lambda *args: nullcontext())
     monkeypatch.setattr(adaptive, "CpuGpuBuffer", partial(adaptive.CpuGpuBuffer, pin_memory=False))
 
@@ -423,7 +416,7 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert kernel.call_count == int(enabled)
     if enabled:
         prediction_args = kernels["_predict_kernel"].call_args.args
-        if vllm_version_is("0.34.0"):
+        if vllm_version_is("0.35.0"):
             assert prediction_args[4] is speculator.draft_token_confidence_probs
             torch.testing.assert_close(prediction_args[12], prediction_mapping)
             torch.testing.assert_close(prediction_args[14], prediction_step)
@@ -447,7 +440,7 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     # Supply a deterministic profile through the real cost-table builder.
     manager.set_cost_curves([(1, 1.0), (2, 1.0)], [(n, float(n)) for n in range(1, 17)])
     budget_inputs: tuple[dict[str, int], dict[str, list[int]]] | tuple[np.ndarray, np.ndarray, np.ndarray]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         budget_inputs = ({"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]})
     else:
         budget_inputs = (np.array([4, 4]), np.array([3, 3]), np.array([0, 1]))
@@ -462,7 +455,7 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     assert manager.get_num_tokens(*budget_inputs) == 8
     manager.record_confidences(low, batch)
     assert manager.get_num_tokens(*budget_inputs) == 2
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         assert manager._batch_budget == ({"a": 3, "b": 3}, {"a": 1, "b": 1}, 0)
     else:
         drafts, non_drafts, budget = manager._batch_budget

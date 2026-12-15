@@ -273,7 +273,7 @@ def _prompt_embeds_device_readable(self, tensor: torch.Tensor, dtype: torch.dtyp
     return async_tensor_h2d(tensor, device=self.device, dtype=dtype).contiguous()
 
 
-if not vllm_version_is("0.34.0"):
+if not vllm_version_is("0.35.0"):
     from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
 
     PromptEmbedsState._device_readable = _prompt_embeds_device_readable

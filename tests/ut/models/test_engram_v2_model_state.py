@@ -17,7 +17,6 @@ from vllm_ascend.device import device_config
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.engram import model_state as state_mod
 from vllm_ascend.ops.triton import engram_lookback
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture
@@ -184,18 +183,8 @@ def test_hbm_engram_rejects_weight_reload_before_consuming_weights(is_checkpoint
     model._engram_edp_buffer = object()
     checkpoint = Mock()
     reload_args = dict(weights_iterator=checkpoint, weights_path=None, is_checkpoint_format=is_checkpoint_format)
-    if vllm_version_is("0.34.0"):
-        from vllm_ascend.worker.worker import NPUWorker
-
-        worker = NPUWorker.__new__(NPUWorker)
-        worker.model_runner = Mock()
-        worker.model_runner.get_model.return_value = model
-        with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
-            worker.reload_weights(**reload_args)
-        worker.model_runner.reload_weights.assert_not_called()
-    else:
-        with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
-            reload_weights(SimpleNamespace(), model, **reload_args)
+    with pytest.raises(RuntimeError, match="Cross-DP Engram does not support weight reload"):
+        reload_weights(SimpleNamespace(), model, **reload_args)
     assert not checkpoint.mock_calls
 
 

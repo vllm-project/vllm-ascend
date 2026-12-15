@@ -177,19 +177,13 @@ def test_factory_maps_legacy_scaling_to_the_active_native_contract(scale_output,
             divide_shared_output_in_fp16=guard_shared,
         )
     kwargs = original_factory.call_args.kwargs
-    if patch_fused_moe.vllm_version_is("0.34.0"):
-        assert kwargs["apply_routed_scale_to_output"] is scale_output
-        assert "routed_scale_mode" not in kwargs
-        assert "divide_shared_output_in_fp16" not in kwargs
-        scales_output = scale_output
-    else:
-        mode = kwargs["routed_scale_mode"]
-        assert mode.value == (
-            "output_fp16_guard" if scale_output and guard_shared else "output" if scale_output else "router"
-        )
-        assert "apply_routed_scale_to_output" not in kwargs
-        assert "divide_shared_output_in_fp16" not in kwargs
-        scales_output = mode.scales_output
+    mode = kwargs["routed_scale_mode"]
+    assert mode.value == (
+        "output_fp16_guard" if scale_output and guard_shared else "output" if scale_output else "router"
+    )
+    assert "apply_routed_scale_to_output" not in kwargs
+    assert "divide_shared_output_in_fp16" not in kwargs
+    scales_output = mode.scales_output
     assert router_factory.call_args.kwargs["routed_scaling_factor"] == (1.0 if scales_output else 2.0)
 
 
@@ -198,26 +192,18 @@ def test_factory_preserves_native_scaling_modes(mode_name):
     router = _Router()
     router_factory = MagicMock(return_value=router)
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
-    main = not patch_fused_moe.vllm_version_is("0.34.0")
     scaling: dict[str, Any] = {}
-    if main:
-        from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+    from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
-        scaling["routed_scale_mode"] = RoutedScaleMode[mode_name]
-    else:
-        scaling["apply_routed_scale_to_output"] = mode_name != "ROUTER"
+    scaling["routed_scale_mode"] = RoutedScaleMode[mode_name]
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
         patch.object(patch_fused_moe, "create_ascend_fused_moe_router", router_factory),
     ):
         patch_fused_moe._ascend_FusedMoE(num_experts=8, top_k=2, routed_scaling_factor=2.0, **scaling)
     kwargs = original_factory.call_args.kwargs
-    if main:
-        assert kwargs["routed_scale_mode"] is scaling["routed_scale_mode"]
-        assert "apply_routed_scale_to_output" not in kwargs
-    else:
-        assert kwargs["apply_routed_scale_to_output"] is scaling["apply_routed_scale_to_output"]
-        assert "routed_scale_mode" not in kwargs
+    assert kwargs["routed_scale_mode"] is scaling["routed_scale_mode"]
+    assert "apply_routed_scale_to_output" not in kwargs
     assert router_factory.call_args.kwargs["routed_scaling_factor"] == (2.0 if mode_name == "ROUTER" else 1.0)
 
 

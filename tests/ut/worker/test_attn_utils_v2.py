@@ -10,6 +10,7 @@ from vllm.config.attention import AttentionConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -82,13 +83,7 @@ class SparseAttentionBackend(AscendAttentionBackend):
         return True
 
 
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
-
 def _mock_full_cache(spec, *, is_draft=False):
-    if vllm_version_is("0.34.0"):
-        return {"get_kv_cache_spec": lambda _config: spec}
     config = None if spec is None else replace(FullAttentionManager.layer_config(spec), is_draft=is_draft)
     return {"get_kv_cache_config": lambda _config: config}
 
@@ -826,7 +821,6 @@ def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
         kernel_block_sizes=[4],
         static_forward_context=context,
         num_blocks=2,
-        cache_dtype="auto",
     )
 
     assert len(RecordingZeroer.calls) == 2
@@ -893,7 +887,6 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
         "kernel_block_sizes": [4],
         "static_forward_context": {},
         "num_blocks": 2,
-        "cache_dtype": "auto",
         "excluded_cache_components": set(),
     }
 
@@ -932,7 +925,6 @@ def test_v2_zeroer_covers_each_mla_component_view():
         kernel_block_sizes=[128],
         static_forward_context={"layer": SimpleNamespace(kv_cache=(nope, rope))},
         num_blocks=2,
-        cache_dtype="auto",
     )
 
     assert len(zeroer._zeroers) == 2
@@ -941,6 +933,8 @@ def test_v2_zeroer_covers_each_mla_component_view():
 
 
 def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
+    from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
+
     heads, k_dim, v_dim, block = 2, 64, 64, 512
     num_blocks = 3
     k_bytes = heads * block * k_dim
@@ -951,6 +945,9 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     raw = torch.full((128 + num_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], num_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     spec = mxfp_cache_spec(_plain_full_attention_spec())
+    layer = torch.nn.Module()
+    layer.num_kv_heads, layer.head_size_v, layer.kv_cache = heads, v_dim, views
+    AscendC8MXFPKVCacheAttentionMethod({}, "attn").create_weights(layer)
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=[
@@ -962,12 +959,11 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
             )
         ],
         kernel_block_sizes=[512],
-        static_forward_context={"attn": SimpleNamespace(kv_cache=views)},
+        static_forward_context={"attn": layer},
         num_blocks=num_blocks,
-        cache_dtype="mxfp8",
     )
 
-    # The 4-tuple is truncated: only k, v and k_scale components are zeroed.
+    # Only K, V and the dynamic K scale participate in block reuse.
     assert len(zeroer._zeroers) == 3
 
     # CPU runners cannot launch the Triton kernel; replay its segment-table
@@ -1150,6 +1146,7 @@ def test_build_attn_metadata_factory_applies_state(monkeypatch, state_kwargs, fa
         is_prefilling=is_prefilling,
         attn_state=factory_state,
         offload_kwargs={"copy_sfa_draft_index": 2},
+        draft_index=1,
     ):
         metadata = attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(**state_kwargs)
 
@@ -1158,6 +1155,7 @@ def test_build_attn_metadata_factory_applies_state(monkeypatch, state_kwargs, fa
     assert captured_kwargs["is_prefilling"] is is_prefilling
     assert captured_kwargs["attn_state"] == factory_state
     assert captured_kwargs["copy_sfa_draft_index"] == 2
+    assert captured_kwargs["draft_index"] == 1
 
 
 def test_gqa_pcp_cache_keeps_tp_local_kv_heads(monkeypatch):
@@ -1250,23 +1248,16 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
     speculator.draft_attn_layer_names = {name} if is_draft_layer else set()
     runner = SimpleNamespace(vllm_config=vllm_config, speculator=speculator, dcp_size=2)
     expected_blocks = 8 if is_draft_layer else 4
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(upstream_model_runner, "get_kv_cache_spec", attn_utils.get_kv_cache_spec)
-        spec = upstream_model_runner.GPUModelRunner.get_kv_cache_spec(runner)[name]
-        assert spec.is_draft is is_draft_layer
-        assert spec.dcp_sharded is (not is_draft_layer)
-        assert spec.max_num_blocks_per_req(vllm_config, 1024) == expected_blocks
-    else:
-        monkeypatch.setattr(upstream_model_runner, "get_kv_cache_layer_configs", attn_utils.get_kv_cache_layer_configs)
-        config = upstream_model_runner.GPUModelRunner.get_kv_cache_layer_configs(runner)[name]
-        assert config.is_draft is is_draft_layer
-        assert config.spec.dcp_sharded is (not is_draft_layer)
-        assert (
-            config.manager_cls.max_num_blocks_per_req(
-                config.manager_config, config.spec.block_size, config.spec.dcp_sharded, vllm_config, 1024
-            )
-            == expected_blocks
+    monkeypatch.setattr(upstream_model_runner, "get_kv_cache_layer_configs", attn_utils.get_kv_cache_layer_configs)
+    config = upstream_model_runner.GPUModelRunner.get_kv_cache_layer_configs(runner)[name]
+    assert config.is_draft is is_draft_layer
+    assert config.spec.dcp_sharded is (not is_draft_layer)
+    assert (
+        config.manager_cls.max_num_blocks_per_req(
+            config.manager_config, config.spec.block_size, config.spec.dcp_sharded, vllm_config, 1024
         )
+        == expected_blocks
+    )
 
 
 @pytest.mark.parametrize(
@@ -1287,7 +1278,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     dcp_sharded,
     dspark_active,
 ):
-    spec_type = MLAAttentionSpec if vllm_version_is("0.34.0") else AscendMLAAttentionSpec
+    spec_type = AscendMLAAttentionSpec
     source_spec = spec_type(
         block_size=128,
         num_kv_heads=1,
@@ -1428,7 +1419,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     def resolve(_, entries, __):
         # Core can rebuild the recurrent spec when fitting checkpoint blocks.
         resized = replace(state, block_size=64)
-        return {**entries, "state": resized if vllm_version_is("0.34.0") else replace(entries["state"], spec=resized)}
+        return {**entries, "state": replace(entries["state"], spec=resized)}
 
     align = MagicMock(wraps=ascend_binding.align_hisparse_indexer_specs)
     monkeypatch.setattr(ascend_binding, "align_hisparse_indexer_specs", align)
@@ -1450,8 +1441,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
         return
 
     specs, configs = attn_utils._collect_cache_layouts(config)
-    if not vllm_version_is("0.34.0"):
-        assert {name: lc.spec for name, lc in configs.items()} == specs
+    assert {name: lc.spec for name, lc in configs.items()} == specs
     assert specs["indexer"].block_size == block_size
     if hisparse_enabled:
         resolved.assert_called_once()
@@ -1491,7 +1481,6 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         dtype=torch.bfloat16 if quantized else torch.float8_e4m3fn,
         cache_dtype_str=None if quantized else "fp8",
         kv_quant_mode=KVQuantMode.NONE if quantized else KVQuantMode.FP8_PER_TENSOR,
-        **({"non_causal_multi_token_decode": True} if vllm_version_is("0.34.0") else {}),
     )
     layer = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(layer)
@@ -2527,6 +2516,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
         seq_lens_np=np.array([1], dtype=np.int32),
         positions=torch.tensor([0], dtype=torch.int64),
         for_cudagraph_capture=for_cudagraph_capture,
+        draft_index=1,
     )
 
     assert metadata["layer.0"] is is_prefilling
@@ -2534,6 +2524,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     assert builder.common_attn_metadata is not None
     assert builder.common_attn_metadata.pcp_context is pcp_context
     assert builder.common_attn_metadata.pcp_cache_group_idx == 0
+    assert builder.common_attn_metadata.draft_index == 1
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["mla", "sfa-c8"])
@@ -2566,10 +2557,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed):
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
     config.compilation_config.static_forward_context = layers
-    if vllm_version_is("0.34.0"):
-        assert upstream_model_runner.get_kv_cache_spec is patch_attn_utils.get_kv_cache_spec
-    else:
-        assert upstream_model_runner.get_kv_cache_layer_configs is patch_attn_utils.get_kv_cache_layer_configs
+    assert upstream_model_runner.get_kv_cache_layer_configs is patch_attn_utils.get_kv_cache_layer_configs
     assert upstream_model_runner.init_kv_cache is upstream_attn_utils.init_kv_cache
     assert upstream_model_runner.init_kv_cache.__globals__ is vars(upstream_attn_utils)
     assert upstream_attn_utils.allocate_kv_cache is patch_attn_utils.allocate_kv_cache_main
@@ -2628,7 +2616,7 @@ def test_kpool_sfa_c8_main_cache_spec(monkeypatch):
     source_spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=512, dtype=torch.bfloat16)
     _mock_mla_parent(monkeypatch, source_spec)
     layer.__class__ = AscendMLAAttention
-    delattr(layer, "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config")
+    delattr(layer, "get_kv_cache_config")
     layer.attn_backend = AscendSFABackend
     layer.impl.kv_cache_dtype = "int8"
     layer.impl.c8_cache_dtype = torch.int8
@@ -2679,7 +2667,7 @@ def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
     source_spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=192, dtype=torch.bfloat16)
     _mock_mla_parent(monkeypatch, source_spec)
     layer.__class__ = AscendMLAAttention
-    delattr(layer, "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config")
+    delattr(layer, "get_kv_cache_config")
     layer.attn_backend = AscendSFABackend
     layer.impl.store_kv_cache_on_host = True
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {layer_name: layer})
@@ -3158,7 +3146,7 @@ def _c8_mxfp_vllm_config(cache_dtype: str = "mxfp8") -> SimpleNamespace:
 
 
 def _plain_full_attention_spec(head_size_v: int = 64) -> AttentionSpec:
-    spec_type = FullAttentionSpec if vllm_version_is("0.34.0") else AttentionSpec
+    spec_type = AttentionSpec
     return spec_type(
         block_size=512,
         num_kv_heads=2,
@@ -3170,8 +3158,6 @@ def _plain_full_attention_spec(head_size_v: int = 64) -> AttentionSpec:
 
 def _packed_c8_layout(head_size_v: int = 64):
     spec = mxfp_cache_spec(_plain_full_attention_spec(head_size_v))
-    if vllm_version_is("0.34.0"):
-        return spec
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
@@ -4059,10 +4045,12 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     from vllm.config.attention import HiSparseConfig
     from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
 
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as device_suffix
     else:
         from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX as device_suffix
+    from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
+    from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
     from vllm.v1.kv_cache_interface import SparseCacheRole
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -4070,12 +4058,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
-    if vllm_version_is("0.34.0"):
-        from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
-    else:
-        from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
-        from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
 
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.enable_sparse_sfa_c8 = use_c8
@@ -4133,8 +4115,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
 
     specs, resolved_configs = attn_utils._collect_cache_layouts(config)
     assert attn_utils.get_kv_cache_spec(config) == specs
-    if not vllm_version_is("0.34.0"):
-        assert {name: lc.spec for name, lc in resolved_configs.items()} == specs
+    assert {name: lc.spec for name, lc in resolved_configs.items()} == specs
     hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
     resident_name = f"layer_0.self_attn{device_suffix}"
     assert set(specs) == {"layer_0.self_attn", "layer_0.indexer", hot_name, resident_name}
@@ -4165,9 +4146,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     assert isinstance(hot, HiSparseHotSpec)
     assert res.page_size == hot.page_size == src.page_size_bytes
     assert res.get_block_stride_alignment() == (C8_ROW_BYTES if use_c8 else 1)
-    if vllm_version_is("0.34.0"):
-        expected_hot_stride = hot.page_size
-    elif use_c8:
+    if use_c8:
         expected_hot_stride = PA_BLOCK_ALIGNMENT * C8_ROW_BYTES
     else:
         expected_hot_stride = src.page_size_bytes // src.block_size

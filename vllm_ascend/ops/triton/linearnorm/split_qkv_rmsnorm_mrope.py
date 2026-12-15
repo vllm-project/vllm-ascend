@@ -170,7 +170,8 @@ def split_qkv_rmsnorm_mrope_kernel(
         k_bias = tl.load(k_bias_ptr + tl.arange(0, HEAD_SIZE))
 
     for index in range(loop_num):
-        token_id = block_offset + index
+        # int64 so that token_id * stride does not overflow int32 for large batches.
+        token_id = (block_offset + index).to(tl.int64)
         ## load ##
         # q
         in_q_offset = in_qkv_ptr + token_id * INPUT_ROW_SIZE
