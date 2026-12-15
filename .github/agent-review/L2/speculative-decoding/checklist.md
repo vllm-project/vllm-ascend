@@ -51,6 +51,13 @@ through the actual caller on each affected path.
   values. For each predicate, trace the owner, reachable input, and first
   failure it prevents. Spreading the same decision across guards or moving it
   into a helper leaves the finding open.
+- `L2-speculative-decoding#configuration-specific-optimization` [Default: MUST-FIX]:
+  Require removal of fast paths tailored to a single configuration value, input
+  shape, or benchmark workload. Trace dispatch to its owner and check neighboring
+  supported inputs. Use the existing path or a parameterized implementation that
+  covers the supported range. Keep guards required for correctness or kernel
+  compatibility. Require matched measurements across representative supported
+  inputs before using performance to select an algorithm.
 - `L2-speculative-decoding#redundant-validation` [Default: MUST-FIX]: Remove a
   guard, fallback, allowlist, field, helper, or forwarded argument when the
   caller already establishes the guarantee or the addition prevents no
