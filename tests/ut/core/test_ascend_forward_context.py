@@ -276,15 +276,8 @@ def test_select_moe_comm_method_uses_allgather_without_effective_expert_parallel
 
 
 @pytest.mark.parametrize("tokens", [16, 256])
-def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, tokens):
-    _patch_select_moe_comm_method_deps(
-        monkeypatch,
-        device_type=AscendDeviceType.A5,
-        deepgemm_mega_moe=True,
-    )
-    config = _make_vllm_config()
-    config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
-    assert afc.select_moe_comm_method(tokens, config) == MoECommType.FUSED_MC2
+def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(megamoe_producer, tokens):
+    assert afc.select_moe_comm_method(tokens, megamoe_producer) == MoECommType.FUSED_MC2
 
 
 @pytest.fixture
@@ -293,7 +286,6 @@ def megamoe_producer(monkeypatch):
     config = _make_vllm_config(max_num_batched_tokens=8192)
     config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
     config.parallel_config.data_parallel_size = 8
-    config.parallel_config.prefill_context_parallel_size = 1
     config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
     config.speculative_config = None
     ascend = SimpleNamespace(
@@ -337,27 +329,24 @@ def test_local_dp_batch_requires_safe_dispatch(megamoe_producer, monkeypatch, se
     assert not _skip_batch_metadata(megamoe_producer)
 
 
-def test_dspark_producer_defers_draft_vote_only_with_replay(megamoe_producer, monkeypatch):
+@pytest.mark.parametrize(
+    "dynamic, adaptive, producer, expected",
+    [(False, False, True, True), (True, False, True, False), (False, True, True, False), (False, False, False, False)],
+)
+def test_dspark_replay_vote(megamoe_producer, monkeypatch, dynamic, adaptive, producer, expected):
     config = megamoe_producer
+    if not producer:
+        config.kv_transfer_config = None
     config.speculative_config = SimpleNamespace(
         method="dspark",
         enforce_eager=True,
         draft_model_config=SimpleNamespace(),
-        uses_dynamic_speculative_decoding=lambda: False,
-        enable_adaptive_verification=False,
+        uses_dynamic_speculative_decoding=lambda: dynamic,
+        enable_adaptive_verification=adaptive,
     )
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
-    assert _skip_batch_metadata(config)
+    assert _skip_batch_metadata(config) is expected
     assert not utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True)
-    assert not utils.should_skip_allreduce_across_dp_group(config)
-    config.speculative_config.uses_dynamic_speculative_decoding = lambda: True
-    assert not _skip_batch_metadata(config)
-    config.speculative_config.uses_dynamic_speculative_decoding = lambda: False
-    config.speculative_config.enable_adaptive_verification = True
-    assert not _skip_batch_metadata(config)
-    config.speculative_config.enable_adaptive_verification = False
-    config.kv_transfer_config = None
-    assert not _skip_batch_metadata(config)
 
 
 def test_local_dp_batch_requires_ep_support(megamoe_producer, monkeypatch):

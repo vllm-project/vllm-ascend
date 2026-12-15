@@ -1600,17 +1600,29 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
-def use_replay_draft_sync(vllm_config: VllmConfig) -> bool:
-    """Only eager DSpark on a pure KV producer can defer its vote to decoder replay."""
-    kv = vllm_config.kv_transfer_config
-    if kv is None or kv.is_kv_consumer:
+def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
+
+    if not (
+        vllm_config.model_config.enforce_eager
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        and use_deepgemm_megamoe(vllm_config)
+    ):
         return False
+
+    # Only fixed-K DSpark producers can defer the draft vote to replay.
     spec = vllm_config.speculative_config
+    if spec is None:
+        return True
+    kv = vllm_config.kv_transfer_config
     parallel = vllm_config.parallel_config
     return (
-        spec is not None
-        and spec.method == "dspark"
+        kv is not None
         and kv.is_kv_producer
+        and not kv.is_kv_consumer
+        and spec.method == "dspark"
         and spec.enforce_eager is True
         # Dynamic K and adaptive verification can consume rank-dependent
         # scheduling information before the replay vote is available.
@@ -1619,20 +1631,6 @@ def use_replay_draft_sync(vllm_config: VllmConfig) -> bool:
         and parallel.data_parallel_size > 1
         and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
-    )
-
-
-def _can_use_local_dp_batch(vllm_config: VllmConfig) -> bool:
-    """Allow unequal local batches only for eager DeepGEMM MegaMoE with coordinated drafting."""
-    from vllm.config import CUDAGraphMode
-
-    from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
-
-    return (
-        (vllm_config.speculative_config is None or use_replay_draft_sync(vllm_config))
-        and vllm_config.model_config.enforce_eager
-        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-        and use_deepgemm_megamoe(vllm_config)
     )
 
 
@@ -1675,12 +1673,12 @@ def should_skip_allreduce_across_dp_group(
     # metadata reduction. Idle and busy EP peers must agree before MoE drafting.
     if (
         includes_draft_vote
+        and not local_batch
         and vllm_config.speculative_config is not None
         and vllm_config.speculative_config.draft_model_config is not None
         and vllm_config.parallel_config.data_parallel_size > 1
         and vllm_config.parallel_config.enable_expert_parallel
         and is_drafter_moe_model(vllm_config)
-        and not local_batch
     ):
         return False
 

@@ -1,9 +1,9 @@
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -26,6 +26,9 @@ from vllm_ascend.utils import (
     is_moe_model,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import ExecuteModelState
+
 
 class MoECommType(Enum):
     ALLGATHER = 0
@@ -38,6 +41,17 @@ class MoECommType(Enum):
 class DPBatchMetadata:
     skip_drafts: bool | None = None
     num_reqs: int | None = None
+
+    def apply(self, state: "ExecuteModelState", num_spec_tokens: int) -> "ExecuteModelState":
+        """Reconcile MRv2's local draft decision with the replay vote before sampling."""
+        sync = state.dp_sync_state
+        assert sync is not None and self.skip_drafts is not None and self.num_reqs is not None
+        if sync.skip_drafts == self.skip_drafts and sync.num_reqs == self.num_reqs:
+            return state
+        return state._replace(
+            dp_sync_state=replace(sync, skip_drafts=self.skip_drafts, num_reqs=self.num_reqs),
+            num_spec_tokens_to_schedule=0 if self.skip_drafts else num_spec_tokens,
+        )
 
 
 _DP_BATCH_ONLY: ContextVar[DPBatchMetadata | None] = ContextVar("_DP_BATCH_ONLY", default=None)
@@ -75,8 +89,9 @@ def _is_decode_only_node(vllm_config: VllmConfig) -> bool:
     return bool(getattr(scheduler_config, "recompute_scheduler_enable", False))
 
 
-def get_dp_batch_metadata() -> DPBatchMetadata | None:
-    return _DP_BATCH_ONLY.get()
+def get_dp_draft_vote() -> DPBatchMetadata | None:
+    metadata = _DP_BATCH_ONLY.get()
+    return metadata if metadata is not None and metadata.skip_drafts is not None else None
 
 
 @contextmanager
@@ -87,11 +102,10 @@ def skip_dp_batch_metadata(skip_drafts: bool | None = None):
         yield
         return
 
-    metadata = DPBatchMetadata(skip_drafts)
-    token = _DP_BATCH_ONLY.set(metadata)
+    token = _DP_BATCH_ONLY.set(DPBatchMetadata(skip_drafts))
     try:
         with skip_dp_coordination():
-            yield metadata if skip_drafts is not None else None
+            yield get_dp_draft_vote()
     finally:
         _DP_BATCH_ONLY.reset(token)
 
