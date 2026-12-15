@@ -2,7 +2,6 @@ pr: 26179
 entries:
   - category: config
     text: >-
-      On A2 and A3, eligible Qwen3.8-27B deployments now use FA3 for full
-      attention by default even without DFlash2 when flash_attn_npu_3 is
-      installed and the KV cache is unquantized. Greedy output can differ
-      from earlier versions that used FIA for standalone inference.
+      Supported Qwen models on A2 and A3 now default to FA3 for standalone
+      full attention when flash_attn_npu_3 and a compatible KV cache are
+      available. Greedy token choices can differ from earlier FIA runs.

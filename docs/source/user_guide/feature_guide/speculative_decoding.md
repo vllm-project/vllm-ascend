@@ -341,8 +341,10 @@ Use a `DFlash2DraftModel` checkpoint and the target's unquantized,
 full-vocabulary LM head. The checkpoint supplies the candidate selector
 settings and supported draft lengths.
 
-On A2 and A3, Qwen3.8-27B can use FA3 for full attention with or without
-DFlash2 when `flash_attn_npu_3` is installed and the KV cache is unquantized.
+On A2 and A3, supported Qwen targets such as Qwen3.8-27B default to FA3
+for full attention even without a draft model. This requires
+`flash_attn_npu_3` and a compatible, unquantized KV cache. Unsupported
+configurations keep their existing backend.
 Changing attention backends can change greedy token choices. Check the
 selected backend when comparing standalone and speculative decoding.
 
