@@ -525,8 +525,7 @@ class NPUPlatform(Platform):
         if not attn_selector_config.use_pcp and _validate_fa3_backend(key, attn_selector_config):
             return "vllm_ascend.attention.fa3_v1.AscendFABackend"
 
-        # PCP keeps its distributed backend; eligible local draft layers use CANN FlashAttn.
-        if not attn_selector_config.use_pcp and _validate_flash_attn_backend(backend_key, attn_selector_config):
+        if _validate_flash_attn_backend(backend_key, attn_selector_config):
             # vLLM resolves this import path to the backend class.
             return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
 
@@ -2225,7 +2224,9 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
         "DSparkMiniMaxDraftModel",
     }.intersection(spec.draft_model_config.architectures or ()):
         return _validate_minimax_dspark_flash_attn(config, selector)
-    if not _is_supported_flash_attn_draft(spec, model_tag):
+    if "Qwen3ForCausalLM" not in (
+        config.model_config.hf_config.architectures or ()
+    ) and not _is_supported_flash_attn_draft(spec, model_tag):
         return False
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
