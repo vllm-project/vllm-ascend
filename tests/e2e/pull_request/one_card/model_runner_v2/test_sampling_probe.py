@@ -68,7 +68,112 @@ def test_sampling_probe(name, tmp_path):
     )
 
 
+def _moon_controls(k, p, verify):
+    """Change per-row parameters in place after graph capture, then restore them."""
+    import torch
+
+    logits = torch.full((8, VOCAB), -100.0)
+    # All 31 top scores are distinct. Put 24, 25, 26 or 31 on lane zero,
+    # with the rest on lane one. Explicit p=1 keeps every positive weight.
+    scores = -torch.arange(31, dtype=torch.float32) / 32
+    for row, local in enumerate((24, 25, 26, 31)):
+        logits[row, :local] = scores[:local]
+        logits[row, 256 : 256 + 31 - local] = scores[local:]
+    # The third score is sensitive to FP32 prefix arithmetic at p=.95.
+    logits[4:7, :20] = torch.tensor([0.0, -0.9523125290870667, -2.618126630783081, *range(-30, -47, -1)])
+    logits[7].fill_(-200)
+    logits[7, :2] = torch.tensor([0.0, -104.0])
+    k.copy_(torch.tensor([31, 31, 31, 31, 20, 20, 20, 2], dtype=torch.int32))
+    p.copy_(torch.tensor([1.0, 1.0, 1.0, 1.0, 0.9499, 0.95, 0.9501, 1.0]))
+    counts = verify(logits)
+    assert counts[:4].tolist() == [31] * 4
+    assert counts[4] == 2 and counts[6] == 3
+    print("Moon32 concentrated / FP32 boundary / explicit p=1 counts:", counts.tolist(), flush=True)
+
+    # Three distinct reasons to refuse: rank 32 ties, split level, and
+    # an omitted ninth group whose peak equals the twentieth score.
+    logits[:3].fill_(-100)
+    logits[0, :32] = 0
+    logits[1, [0, -1]] = 0
+    logits[2, :12] = -torch.arange(12, dtype=torch.float32)
+    for i in range(1, 9):
+        logits[2, i * 8192] = -11 - i
+    logits[2, 256] = -19
+    k[:4].copy_(torch.tensor([31, 1, 20, 1], dtype=torch.int32))
+    p[1] = 0.25
+    counts = verify(logits, declines=3)
+    assert counts[3] == 1
+    k.fill_(20)
+    p.fill_(0.95)
+
+
+def _time_replays(graphs):
+    import torch
+
+    times = {key: [] for key in graphs}
+    begin = torch.npu.Event(enable_timing=True)
+    end = torch.npu.Event(enable_timing=True)
+    names = list(graphs)
+    for step in range(24):
+        offset = step % len(names)
+        for key in names[offset:] + names[:offset]:
+            begin.record()
+            graphs[key].replay()
+            end.record()
+            end.synchronize()
+            if step >= 4:
+                times[key].append(begin.elapsed_time(end) * 1000)
+    return {key: median(samples) for key, samples in times.items()}
+
+
+def _measure_repair(host, x, dst, status, candidate, stock, stream):
+    """Cost of entering full-batch recovery, excluding the decision to enter it."""
+    import torch
+
+    def repair():
+        fallback = stock(x.clone())
+        dst.copy_(torch.where(status[:, :1] > 0, dst, fallback))
+
+    def complete():
+        candidate()
+        repair()
+
+    for _ in range(2):
+        complete()
+    stream.synchronize()
+    graphs = {}
+    for key, run in (("stock", lambda: stock(x)), ("repair_only", repair), ("moon32_plus_repair", complete)):
+        graph = graphs[key] = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream):
+            output = run()
+        if key == "stock":
+            baseline = output
+
+    for retries in (1, len(host)):
+        batch = host.clone()
+        batch[:retries].zero_()
+        ref = stock(batch.npu()).cpu().view(torch.int32)
+        x.copy_(batch)
+        graphs["stock"].replay()
+        assert torch.equal(baseline.cpu().view(torch.int32), ref)
+        dst.fill_(torch.nan)
+        candidate()
+        flags = status.cpu()[:, 0]
+        assert (flags[:retries] == 0).all() and (flags[retries:] > 0).all()
+        assert dst[:retries].cpu().isnan().all()
+        graphs["repair_only"].replay()
+        assert torch.equal(dst.cpu().view(torch.int32), ref)
+        dst.fill_(torch.nan)
+        graphs["moon32_plus_repair"].replay()
+        assert torch.equal(dst.cpu().view(torch.int32), ref)
+        medians = _time_replays(graphs)
+        assert torch.equal(dst.cpu().view(torch.int32), ref)
+        assert torch.equal(x.cpu().view(torch.int32), batch.view(torch.int32))
+        print(f"Moon32 B={len(host)} retries={retries} recovery body (no IF) median us:", medians, flush=True)
+
+
 def _probe(name, lib, stream, rows):
+    """Check stock and candidate on changing inputs before timing complete replays."""
     import torch
     import torch_npu
 
@@ -130,7 +235,7 @@ def _probe(name, lib, stream, rows):
         with torch.npu.graph(graph, stream=stream):
             outputs[key] = run()
 
-    def verify(batch, decline=False):
+    def verify(batch, declines=0):
         expected = stock(batch.npu()).cpu()
         x.copy_(batch)
         status.fill_(-2)
@@ -141,17 +246,19 @@ def _probe(name, lib, stream, rows):
         assert torch.equal(x.cpu().view(torch.int32), batch.view(torch.int32))
         code = status.cpu()[:, 0]
         result = dst.cpu()
-        start = int(decline)
-        if decline:
-            assert code[0] == (0 if combined else -1)
-            assert result[0].isnan().all()
+        if declines:
+            assert (code[:declines] == (0 if combined else -1)).all()
+            assert result[:declines].isnan().all()
         if combined:
-            assert torch.equal(code[start:].long(), torch.isfinite(expected[start:]).sum(1))
+            assert torch.equal(code[declines:].long(), torch.isfinite(expected[declines:]).sum(1))
         else:
-            assert ((code[start:] >= 0) & (code[start:] < VOCAB)).all()
-        assert torch.equal(result[start:].view(torch.int32), expected[start:].view(torch.int32))
+            assert ((code[declines:] >= 0) & (code[declines:] < VOCAB)).all()
+        assert torch.equal(result[declines:].view(torch.int32), expected[declines:].view(torch.int32))
+        return code
 
     verify(host)
+    if combined and rows == 8:
+        _moon_controls(k, p, verify)
     if not combined:
         # 2047 non-maximum weights in [0.5, 1): the initial exponent
         # band overflows 1024 entries and must be refined before sorting.
@@ -161,25 +268,17 @@ def _probe(name, lib, stream, rows):
         verify(wide)
     overflow = host.clone()
     overflow[0].zero_()
-    verify(overflow, decline=True)
+    verify(overflow, declines=1)
     verify(host)
-    times = {key: [] for key in graphs}
-    begin = torch.npu.Event(enable_timing=True)
-    end = torch.npu.Event(enable_timing=True)
-    for step in range(24):
-        for key in (name, "stock") if step % 2 else ("stock", name):
-            begin.record()
-            graphs[key].replay()
-            end.record()
-            end.synchronize()
-            if step >= 4:
-                times[key].append(begin.elapsed_time(end) * 1000)
+    medians = _time_replays(graphs)
     verify(host)
     print(
         f"{name} B={rows} V={VOCAB} p=.95 k={20 if combined else None} replay median us:",
-        {key: median(samples) for key, samples in times.items()},
+        medians,
         flush=True,
     )
+    if combined and rows in (8, 96):
+        _measure_repair(host, x, dst, status, candidate, stock, stream)
 
 
 if __name__ == "__main__":
@@ -190,5 +289,5 @@ if __name__ == "__main__":
     library = ctypes.CDLL(sys.argv[2])
     npu_stream = torch.npu.Stream()
     with torch.npu.stream(npu_stream):
-        for batch in (1, 8):
+        for batch in (1, 2, 4, 8, 16, 32, 64, 96, 128) if sys.argv[1] == "moon32" else (1, 8):
             _probe(sys.argv[1], library, npu_stream, batch)
