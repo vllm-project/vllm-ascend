@@ -16,9 +16,22 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.hisparse.cache_ops import _cache_layout
 
 
+def is_urma_prefetch_available(vllm_config) -> bool:
+    """Evaluate the current deployment before probing the optional URMA runtime."""
+    if vllm_config is None or vllm_config.attention_config.hisparse_config is None:
+        return False
+    mode = vllm_config.compilation_config.cudagraph_mode
+    if vllm_config.model_config.enforce_eager or mode is None or not mode.has_full_cudagraphs():
+        return False
+
+    from .host_pool import is_memfabric_pd_deployment
+
+    return not is_memfabric_pd_deployment(vllm_config.kv_transfer_config) and _is_urma_runtime_available()
+
+
 @cache
-def is_urma_prefetch_available() -> bool:
-    """Return whether Ascend 950 follower URMA prefetch prerequisites are available."""
+def _is_urma_runtime_available() -> bool:
+    """Cache only the hardware, SDK and SIMT library probe."""
     if not get_current_hardware_profile().supports(HardwareCapability.HISPARSE_URMA_PREFETCH):
         return False
     try:
@@ -35,16 +48,7 @@ def is_urma_prefetch_available() -> bool:
 
 def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
     """Profile only groups that can use rank-local URMA during FULL decode."""
-    from .host_pool import is_memfabric_pd_deployment
-
-    mode = vllm_config.compilation_config.cudagraph_mode
-    if (
-        vllm_config.model_config.enforce_eager
-        or mode is None
-        or not mode.has_full_cudagraphs()
-        or is_memfabric_pd_deployment(vllm_config.kv_transfer_config)
-        or not is_urma_prefetch_available()
-    ):
+    if not is_urma_prefetch_available(vllm_config):
         return
 
     from .urma_prefetch import profile_descriptor_bank

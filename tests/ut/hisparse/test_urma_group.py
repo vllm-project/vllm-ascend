@@ -40,7 +40,7 @@ def _make_case():
     )
     followers = [
         SimpleNamespace(
-            cache_ops=type('_Ops', (), {'urma_group': dispatch})(),
+            cache_ops=type("_Ops", (), {"urma_group": dispatch})(),
         )
         for _ in range(3)
     ]
@@ -128,9 +128,25 @@ def test_standalone_select_swap_in_and_gather_follower():
     assert sum(1 for c in calls if c[0] == "wait") == 3
 
 
+def test_disabled_hisparse_short_circuits_before_runtime_probe():
+    disabled = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    with patch.object(urma_group, "_is_urma_runtime_available", return_value=True) as probe:
+        assert not urma_group.is_urma_prefetch_available(None)
+        assert not urma_group.is_urma_prefetch_available(disabled)
+        probe.assert_not_called()
+
+
 def test_is_urma_prefetch_available_non_a5():
-    urma_group.is_urma_prefetch_available.cache_clear()
+    config = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
+        model_config=SimpleNamespace(enforce_eager=False),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        kv_transfer_config=None,
+    )
+    urma_group._is_urma_runtime_available.cache_clear()
     fake_profile = SimpleNamespace(supports=lambda _cap: False)
-    with patch.object(urma_group, "get_current_hardware_profile", return_value=fake_profile):
-        assert urma_group.is_urma_prefetch_available() is False
-    urma_group.is_urma_prefetch_available.cache_clear()
+    try:
+        with patch.object(urma_group, "get_current_hardware_profile", return_value=fake_profile):
+            assert urma_group.is_urma_prefetch_available(config) is False
+    finally:
+        urma_group._is_urma_runtime_available.cache_clear()

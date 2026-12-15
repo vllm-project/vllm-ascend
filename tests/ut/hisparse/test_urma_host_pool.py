@@ -10,6 +10,7 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 from vllm import config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.hisparse import backend as core_backend
 from vllm.v1.hisparse import runtime
 
@@ -19,13 +20,18 @@ from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
 @pytest.fixture
 def local_pool(monkeypatch):
-    cfg = NS(kv_transfer_config=None)
+    cfg = NS(
+        attention_config=NS(hisparse_config=NS()),
+        model_config=NS(enforce_eager=False),
+        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        kv_transfer_config=None,
+    )
     # Reinstall in isolation even if another test has already run install().
     monkeypatch.setattr(runtime.HiSparseHostPool, "allocate", unwrap(runtime.HiSparseHostPool.allocate))
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
-    monkeypatch.setattr(urma_group, "is_urma_prefetch_available", lambda: True)
+    monkeypatch.setattr(urma_group, "_is_urma_runtime_available", lambda: True)
     monkeypatch.setattr(urma_prefetch, "_device_builder", Mock())
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
@@ -44,6 +50,27 @@ def local_pool(monkeypatch):
     host_pool.install()
     pool = runtime.HiSparseHostPool(cfg, NS(hisparse_shared_host_pool=False))
     return pool, arena, check, mapped
+
+
+@pytest.mark.parametrize("condition", ["disabled", "eager", "piecewise", "no_mode"])
+def test_ineligible_host_pool_skips_probe_and_urma(local_pool, monkeypatch, condition):
+    pool, arena, check, mapped = local_pool
+    cfg = pool.vllm_config
+    if condition == "disabled":
+        cfg.attention_config.hisparse_config = None
+    elif condition == "eager":
+        cfg.model_config.enforce_eager = True
+    elif condition == "piecewise":
+        cfg.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+    else:
+        cfg.compilation_config.cudagraph_mode = None
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(urma_group, "_is_urma_runtime_available", probe)
+    assert pool.allocate(31).numel() == 31
+    probe.assert_not_called()
+    arena.initialize.assert_not_called()
+    check.assert_called_once_with(31)
+    mapped.assert_called_once_with((31,), torch.int8, memfabric=False)
 
 
 def test_rounded_capacity_rejected_but_original_size_fits(local_pool):
