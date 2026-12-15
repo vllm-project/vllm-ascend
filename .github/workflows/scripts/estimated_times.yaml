@@ -60,6 +60,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/model_runner_v2/test_deepseek_v2_lite_w8a8_basic.py: 270
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8b_dflash.py: 570
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8b_draft_model.py: 260
+  tests/e2e/pull_request/one_card/model_runner_v2/test_sampling_probe.py: 90
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8b_dspark.py: 810
   tests/e2e/pull_request/one_card/model_runner_v2/test_llama3_1_8b_eagle.py: 530
   tests/e2e/pull_request/one_card/model_runner_v2/test_deepseek_mtp.py: 420
