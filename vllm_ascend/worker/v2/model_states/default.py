@@ -36,7 +36,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata, ModelState
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -53,9 +53,27 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reset_sparse_kv_offload_request_owners,
     update_sparse_kv_offload_metadata,
 )
-from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, ring_state_update_skipped
+from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
+from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+
+
+class _IdleDPAttnMetadata(ModelSpecificAttnMetadata):
+    """Add the idle DP marker for builders that consume it."""
+
+    def __init__(self, base: ModelSpecificAttnMetadata | None):
+        self.base = base
+
+    def get_extra_common_attn_kwargs(self, cache_group_idx: int, num_reqs: int) -> dict[str, Any]:
+        if self.base is not None:
+            return self.base.get_extra_common_attn_kwargs(cache_group_idx, num_reqs)
+        return {}
+
+    def get_extra_attn_kwargs(self, attn_metadata_builder: Any, num_reqs: int) -> dict[str, Any]:
+        kwargs = self.base.get_extra_attn_kwargs(attn_metadata_builder, num_reqs) if self.base is not None else {}
+        if getattr(attn_metadata_builder, "supports_idle_dp_metadata", False):
+            return {**kwargs, "is_runtime_idle_dp": True}
+        return kwargs
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
@@ -86,6 +104,7 @@ class AscendModelState(DefaultModelState):
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
+    is_runtime_idle_dp_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
     # Annotated locally because mypy (``--follow-imports skip``) may analyze
     # earlier methods before prepare_attn() or skip upstream DefaultModelState.
@@ -362,6 +381,9 @@ class AscendModelState(DefaultModelState):
             slot_mapping=slot_mapping,
             is_padding=outer.is_padding,
         ):
+            # Carry the MoE layer cursor into the new replay context.
+            inner = get_forward_context()
+            inner.moe_layer_index = outer.moe_layer_index
             yield
 
     def remove_request(self, req_id: str) -> None:
@@ -377,7 +399,7 @@ class AscendModelState(DefaultModelState):
         kv_cache_config = getattr(self, "kv_cache_config", None)
         if layer_name is None or kv_cache_config is None:
             return {}
-        if self.kvpp_is_dummy_run or ring_state_update_skipped():
+        if getattr(input_batch, "is_dummy", False) or self.kvpp_is_dummy_run:
             return {}
         group_id = next(
             (
@@ -441,6 +463,22 @@ class AscendModelState(DefaultModelState):
         set_embedding_num_tokens_padded = getattr(self.model, "set_embedding_num_tokens_padded", None)
         if set_embedding_num_tokens_padded is not None:
             set_embedding_num_tokens_padded(input_batch.num_tokens_after_padding)
+        if (
+            not vllm_version_is("0.34.0")
+            and (set_embedding_num_tokens_padded is not None or getattr(self, "supports_mm_inputs", False))
+            and input_batch.num_tokens == 0
+        ):
+            # vLLM #64435 skips embedding lookup for empty local PCP batches.
+            # Ascend must still join the padded token exchange with busy peers.
+            empty_ids = input_batch.input_ids[:0]
+            if self.supports_mm_inputs:
+                self.execute_mm_encoder(scheduled_encoder_inputs)
+                mm_embeds, is_mm_embed = ModelState.gather_mm_embeddings(self, input_batch)
+                inputs_embeds = self.encoder_runner.get_inputs_embeds(empty_ids, mm_embeds, is_mm_embed)
+            else:
+                self.model.embed_input_ids(empty_ids)
+                inputs_embeds = self.inputs_embeds
+            return inputs_embeds[: input_batch.num_tokens_after_padding].zero_()
         return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)
 
     def preprocess_state(
@@ -483,9 +521,16 @@ class AscendModelState(DefaultModelState):
             return prepare_engram_graph_inputs(num_tokens)
         return {}
 
+    def with_idle_dp_attn_metadata(
+        self, metadata: ModelSpecificAttnMetadata | None = None
+    ) -> ModelSpecificAttnMetadata | None:
+        if getattr(self, "is_runtime_idle_dp_run", False):
+            return _IdleDPAttnMetadata(metadata)
+        return metadata
+
     def _check_finegrained_tp_idle_graph_step(self, cudagraph_mode: CUDAGraphMode) -> None:
         if (
-            ring_state_update_skipped()
+            getattr(self, "is_runtime_idle_dp_run", False)
             and cudagraph_mode == CUDAGraphMode.NONE
             and get_ascend_config().finegrained_tp_config.requires_graph(self.vllm_config)
         ):
@@ -656,7 +701,7 @@ class AscendModelState(DefaultModelState):
             if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
             else None
         )
-        # attn_metadata is needed when update_full_graph_params, but no way can get it now.
+        # attn_metadata is needed when for UpdatableGraph task resolution, but no way can get it now.
         # Temporarily store it in model_state.
         self.block_tables = block_tables
         self.slot_mappings = slot_mappings
@@ -693,7 +738,7 @@ class AscendModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             # Same wiring as model_runner_v1
             full_graph_mode=cudagraph_mode == CUDAGraphMode.FULL,
-            model_specific_attn_metadata=model_specific_attn_metadata,
+            model_specific_attn_metadata=self.with_idle_dp_attn_metadata(model_specific_attn_metadata),
             req_ids_tensor=offload_req_ids.gpu[:num_reqs] if offload_req_ids is not None else None,
             token_to_req=offload_token_to_req.gpu[:num_input_tokens] if offload_token_to_req is not None else None,
             offload_dummy=getattr(input_batch, "is_dummy", False),

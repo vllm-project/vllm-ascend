@@ -455,7 +455,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
     def test_marks_layers_only_when_fused_preprocess_type_resolved(
         self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls
     ):
-        for resolved_type, should_mark in ((PreprocessType.MLAPO, True), (None, False)):
+        for resolved_type, should_mark in ((PreprocessType.PROLOG_V3, True), (None, False)):
             with self.subTest(resolved_type=resolved_type):
                 fused_qkv_a_proj = SimpleNamespace()
                 q_proj = SimpleNamespace()

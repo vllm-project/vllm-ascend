@@ -218,7 +218,6 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
-    MLAPO = "mlapo"
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:
@@ -312,28 +311,6 @@ class PagedAttentionGraphParam:
 
     def __iter__(self):
         return iter(self.params)
-
-
-def cache_graph_workspace(
-    graph_params,
-    num_tokens: int,
-    candidate_workspace: torch.Tensor,
-    *,
-    use_max_workspace: bool,
-) -> torch.Tensor:
-    # Most models keep the original first-workspace cache behavior. Models with
-    # mixed attention layer shapes may need the largest workspace for a graph
-    # size because layers can require different FIA workspace sizes.
-    current_workspace = graph_params.workspaces.get(num_tokens)
-    if use_max_workspace:
-        if current_workspace is None or (
-            candidate_workspace.numel() * candidate_workspace.element_size()
-            > current_workspace.numel() * current_workspace.element_size()
-        ):
-            graph_params.workspaces[num_tokens] = candidate_workspace
-    elif current_workspace is None:
-        graph_params.workspaces[num_tokens] = candidate_workspace
-    return graph_params.workspaces[num_tokens]
 
 
 @lru_cache(maxsize=1)
@@ -769,32 +746,6 @@ def get_sparse_flash_mla_plan_buffer_size(device: torch.device) -> int:
         + SPARSE_FLASH_MLA_PLAN_ENTRIES_PER_AIV * properties.vector_core_num
     )
     return round_up(entries, SPARSE_FLASH_MLA_PLAN_ALIGNMENT)
-
-
-def trans_rope_weight(weight, rope_dim):
-    if rope_dim == 0:
-        return weight.contiguous()
-    nope_part = weight[..., :-rope_dim, :]
-    rope_part = weight[..., -rope_dim:, :]
-    reordered_rope_part = torch.cat((rope_part[..., ::2, :], rope_part[..., 1::2, :]), dim=-2)
-    return torch.cat((nope_part, reordered_rope_part), dim=-2).contiguous()
-
-
-def transdata(nd_mat, block_size: tuple = (16, 16)):
-    r = round_up(nd_mat.shape[0], block_size[0])
-    c = round_up(nd_mat.shape[1], block_size[1])
-    r_pad = r - nd_mat.shape[0]
-    c_pad = c - nd_mat.shape[1]
-    nd_mat = F.pad(nd_mat, (0, r_pad, 0, c_pad))
-    nz_mat = torch.permute(
-        torch.reshape(
-            nd_mat,
-            (r // block_size[0], block_size[0], c // block_size[1], block_size[1]),
-        ),
-        [2, 0, 1, 3],
-    )
-    nz_mat = torch.reshape(nz_mat, (nz_mat.shape[0], nz_mat.shape[1] * nz_mat.shape[2], nz_mat.shape[3]))
-    return nz_mat
 
 
 def enabling_mlapo(vllm_config: VllmConfig) -> bool:
