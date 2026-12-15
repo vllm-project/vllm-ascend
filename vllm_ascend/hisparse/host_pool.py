@@ -13,14 +13,17 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import os
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from glob import glob
 from threading import Lock
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -29,12 +32,104 @@ if TYPE_CHECKING:
 share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for_planning", default=False)
 
 _ACL_HOST_REGISTER_MAPPED = 0
+_ACL_HOST_REGISTER_A2_PD = 0x10000002
 _ACL_HAC_AIV = 3
 _LEGACY_MEMFABRIC_POOL = Lock()
 
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
 _shared_owners: list[torch.Tensor] = []
+
+
+def _fault_tp_host_pages(view, nbytes: int, rank: int, tp_size: int) -> None:
+    allowed = os.sched_getaffinity(0)
+    domain_cpus = [
+        min(local)
+        for node in sorted(glob("/sys/devices/system/node/node[0-9]*"))
+        if (local := allowed.intersection(int(n[3:]) for n in os.listdir(node) if n.startswith("cpu") and n[3:].isdigit()))
+    ]
+    page_bytes = 2 << 20
+    with ExitStack() as pin:
+        if len(domain_cpus) > 1:
+            os.sched_setaffinity(0, {domain_cpus[rank % len(domain_cpus)]})
+            pin.callback(os.sched_setaffinity, 0, allowed)
+        for offset in range(rank * page_bytes, nbytes, tp_size * page_bytes):
+            view[offset] = 0
+
+
+class A2SharedHostRegion:
+    """2 MiB memfd Host pool with per-NPU AIV DVA, local DMA VA, and optional leader RDMA alias."""
+
+    def __init__(self, size: int, *, group=None, transport_alias: bool = True) -> None:
+        from vllm.v1.hisparse.runtime import check_hisparse_host_memory
+
+        leader = group is None or group.rank_in_group == 0
+        pool_size = triton.cdiv(size, 1024**3) * 1024**3
+        with ExitStack() as cleanup:
+            path = error = None
+            if leader:
+                try:
+                    check_hisparse_host_memory(pool_size)
+                    fd = os.memfd_create("hisparse-pd", os.MFD_HUGETLB | os.MFD_HUGE_2MB | os.MFD_CLOEXEC)
+                    cleanup.callback(os.close, fd)
+                    os.ftruncate(fd, pool_size)
+                    path = f"/proc/{os.getpid()}/fd/{fd}"
+                except Exception as exc:
+                    error = str(exc)
+            if group is not None:
+                path, error = group.broadcast_object((path, error), src=0)
+            if error:
+                raise RuntimeError(f"Cannot create A2 HiSparse Host pool: {error}")
+            try:
+                if not leader:
+                    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+                    cleanup.callback(os.close, fd)
+                compute = mmap.mmap(fd, pool_size, access=mmap.ACCESS_WRITE)
+                if group is not None:
+                    _fault_tp_host_pages(compute, pool_size, group.rank_in_group, group.world_size)
+            except Exception as exc:
+                error = str(exc)
+            if group is not None:
+                failures = torch.tensor([error is not None], dtype=torch.int32)
+                group.cpu_all_reduce_(failures)
+                if failures.item():
+                    raise RuntimeError(f"A2 Host page placement failed: {error or 'on another TP rank'}")
+            try:
+                if error is not None:
+                    raise RuntimeError(error)
+                compute_addr = ctypes.addressof(ctypes.c_char.from_buffer(compute))
+                acl = ctypes.CDLL("libascendcl.so")
+                acl.aclrtHostRegisterV2.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
+                acl.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
+                acl.aclrtHostGetDevicePointer.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
+                if status := acl.aclrtHostRegisterV2(compute_addr, pool_size, _ACL_HOST_REGISTER_A2_PD):
+                    raise RuntimeError(f"aclrtHostRegisterV2 returned {status}")
+                cleanup.callback(
+                    lambda v=compute: acl.aclrtHostUnregister(ctypes.addressof(ctypes.c_char.from_buffer(v)))
+                )
+                dva = ctypes.c_void_p()
+                if (status := acl.aclrtHostGetDevicePointer(compute_addr, ctypes.byref(dva), 0)) or not dva.value:
+                    raise RuntimeError(f"aclrtHostGetDevicePointer returned {status}, DVA={dva.value}")
+                view = mmap.mmap(fd, pool_size, access=mmap.ACCESS_WRITE) if (leader and transport_alias) else compute
+                owner = torch.frombuffer(view, dtype=torch.int8)
+                mapping = MappedHostTensor(owner, memfabric_device_ptr=dva.value)
+            except Exception as exc:
+                error = str(exc)
+            if group is not None:
+                failures = torch.tensor([error is not None], dtype=torch.int32)
+                group.cpu_all_reduce_(failures)
+                if failures.item():
+                    raise RuntimeError(f"A2 HiSparse Host mapping failed: {error or 'on another TP rank'}")
+            elif error is not None:
+                raise RuntimeError(f"A2 HiSparse Host mapping failed: {error}")
+            mapping._memfabric_cleanup = cleanup.pop_all()
+            owner._hisparse_registration = mapping
+            self.base_tensor = owner
+            _shared_owners.append(owner)
+
+    def cleanup(self) -> None:
+        # TransferEngine MRs retain the backing until process exit.
+        pass
 
 
 def validate_hisparse_pd_order(vllm_config) -> None:
@@ -333,10 +428,28 @@ class AscendHiSparseOffloadManager:
     def __init__(self, size: int, *, shared: bool) -> None:
         from vllm.distributed import get_tp_group
 
+        from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
         group = get_tp_group() if shared else None
-        region = MemFabricSharedHostRegion([size], group=group)
+        device_type = get_ascend_device_type()
+        if device_type == AscendDeviceType.A2:
+            region = A2SharedHostRegion(size, group=group)
+        elif os.getenv("VLLM_ASCEND_HISPARSE_MEMFD_HOST_POOL") == "1":
+            region = A2SharedHostRegion(size, group=group, transport_alias=False)
+        else:
+            try:
+                region = MemFabricSharedHostRegion([size], group=group)
+            except (ImportError, RuntimeError) as exc:
+                if device_type != AscendDeviceType.A3:
+                    raise
+                logger.warning(
+                    "MemFabric shared HiSparse Host pool unavailable on A3 (%s); "
+                    "falling back to 2 MiB memfd via aclrtHostRegisterV2.",
+                    exc,
+                )
+                region = A2SharedHostRegion(size, group=group, transport_alias=False)
         self.shared_region = region if group is not None else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         self.source = region.base_tensor[:size]
