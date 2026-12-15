@@ -19,11 +19,10 @@
 
 import inspect
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -80,7 +79,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -536,90 +534,26 @@ class NPUModelRunner(GPUModelRunner):
             shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
         )
 
-    def _build_kv_zeroer(self, groups: Iterable["AttentionGroup"], context: dict[str, Any]) -> AscendV2KVBlockZeroer:
+    def _zero_null_block(self) -> None:
+        # Dummy GDN state writes can alias the reserved attention block.
+        if self.kv_block_zeroer is not None:
+            self.kv_block_zeroer.zero_block_ids([0])
+
+    def _init_kv_zero_meta(self) -> None:
+        """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
         excluded_cache_components = (
             offload_manager.get_topk_cache_components() if offload_manager is not None else set()
         )
-        return AscendV2KVBlockZeroer(
+        all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
+        self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=groups,
+            attn_groups_iter=(g for groups in all_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
-            static_forward_context=context,
+            static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
             cache_dtype=self.cache_config.cache_dtype,
             excluded_cache_components=excluded_cache_components,
-        )
-
-    def clear_draft_swa_null_pages(self) -> None:
-        """Restore reserved block 0 after startup warmup and graph capture."""
-        speculator = getattr(self, "speculator", None)
-        if not isinstance(speculator, DraftModelSpeculator):
-            return
-        # Dummy GDN state writes can alias draft SWA block 0. Keep startup
-        # bindings separate from the scheduler's recycled-block registry.
-        groups = [
-            group
-            for group_list in speculator.attn_groups
-            for group in group_list
-            if isinstance(group.kv_cache_spec, SlidingWindowSpec)
-            and (
-                group.backend is AscendAttentionBackend
-                or (
-                    callable(getattr(group.backend, "full_cls_name", None))
-                    and group.backend.full_cls_name()
-                    == ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
-                )
-            )
-        ]
-        if not groups:
-            return
-
-        kernel_block_sizes = self.kernel_block_sizes
-        kv_caches = self.kv_caches_by_layer
-        if self.kv_cache_config.num_blocks <= 0:
-            raise RuntimeError("Missing reserved draft SWA block")
-
-        context: dict[str, Any] = {}
-        floating_groups = []
-        # Validate all required layers before launching any clearing. Missing
-        # metadata is not evidence that a sliding-window group is unaffected.
-        for group in groups:
-            group_id = group.kv_cache_group_id
-            if not 0 <= group_id < len(kernel_block_sizes):
-                raise RuntimeError("Invalid draft SWA group index")
-            kernel_bs = kernel_block_sizes[group_id]
-            if kernel_bs <= 0 or group.kv_cache_spec.block_size % kernel_bs:
-                raise RuntimeError("Invalid draft SWA kernel block size")
-            layer_names = []
-            for layer_name in group.layer_names:
-                cache = kv_caches.get(layer_name)
-                if not isinstance(cache, (tuple, list)) or len(cache) < 2:
-                    raise RuntimeError("Invalid draft SWA KV binding")
-                if any(not isinstance(component, torch.Tensor) or component.numel() == 0 for component in cache[:2]):
-                    raise RuntimeError("Invalid draft SWA KV component")
-                # Extra components may be checkpoint scales. Only floating
-                # K/V participate in the NaN fix; preserve integers and scales.
-                components = tuple(component if component.is_floating_point() else None for component in cache[:2])
-                if any(component is not None for component in components):
-                    if any(
-                        component is not None and component.device.type != self.device.type for component in components
-                    ):
-                        raise RuntimeError("Invalid draft SWA KV device")
-                    layer_names.append(layer_name)
-                    context[layer_name] = SimpleNamespace(kv_cache=components)
-            if layer_names:
-                floating_groups.append(replace(group, layer_names=layer_names))
-
-        if floating_groups:
-            zeroer = self._build_kv_zeroer(floating_groups, context)
-            zeroer.zero_block_ids([0])
-            torch.npu.synchronize()
-
-    def _init_kv_zero_meta(self) -> None:
-        """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
-        self.kv_block_zeroer = self._build_kv_zeroer(
-            (g for groups in self.attn_groups for g in groups), self.compilation_config.static_forward_context
         )
         # Only scales stored in shared pages can be overwritten by Mamba.
         entries = [entry for entry in getattr(self, "_c8_mxfp_v_scale_caches", ()) if entry.refill_on_reuse]
@@ -988,8 +922,12 @@ class NPUModelRunner(GPUModelRunner):
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                return super().capture_model()
-            return super().capture_model(profile_only=profile_only)
+                size = super().capture_model()
+            else:
+                size = super().capture_model(profile_only=profile_only)
+        if not profile_only:
+            self._zero_null_block()
+        return size
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -1677,6 +1615,8 @@ class NPUModelRunner(GPUModelRunner):
         # step (v1 parity: v1 finalizes with dump=False at the end of
         # _dummy_run).
         self._finalize_dump_data(dump=False)
+        if not is_profile and not torch.npu.is_current_stream_capturing():
+            self._zero_null_block()
         return output
 
     def initialize_spec_cpu_length_sync(self) -> None:

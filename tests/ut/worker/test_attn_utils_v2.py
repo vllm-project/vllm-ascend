@@ -855,7 +855,8 @@ def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
         }
 
 
-def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
+@pytest.mark.parametrize("speculator", [None, SimpleNamespace(), SimpleNamespace(attn_groups=None)])
+def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch, speculator):
     class RecordingZeroer:
         def __init__(self, *args, **kwargs):
             self.args = args
@@ -877,6 +878,7 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.device = torch.device("cpu")
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
+    runner.speculator = speculator
     runner.attn_groups = [[group]]
     runner.kernel_block_sizes = [4]
     runner.compilation_config = SimpleNamespace(static_forward_context={})

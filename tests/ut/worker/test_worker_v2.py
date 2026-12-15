@@ -44,7 +44,6 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
             supports_v2_triton_warmup=lambda: False,
             _dummy_run=lambda size: events.append(("dummy", size)),
             capture_model=lambda: events.append(("capture",)),
-            clear_draft_swa_null_pages=lambda: events.append(("clear",)),
         ),
     )
     with (
@@ -62,7 +61,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
-    expected.extend([("seed", 0), ("clear",), ("freeze_gc",)])
+    expected.extend([("seed", 0), ("freeze_gc",)])
     assert events == expected
 
 

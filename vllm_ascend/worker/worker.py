@@ -487,6 +487,8 @@ class NPUWorker(GPUWorker):
             if has_kv_transfer_group():
                 get_kv_transfer_group().restore_kv_caches()
             global_te.reregister_buffer()
+            if isinstance(self.model_runner, NPUModelRunner):
+                self.model_runner._zero_null_block()
 
         # Restore only what a sleep tore down: a discard releases the KV pool
         # but leaves HCCL groups and ACL graphs valid.
@@ -1390,10 +1392,6 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
-        # JIT warmup can run execute_model before graph capture dirties block 0.
-        clear_draft_pages = getattr(self.model_runner, "clear_draft_swa_null_pages", None)
-        if clear_draft_pages is not None:
-            clear_draft_pages()
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
         freeze_gc_heap()
         return CompilationTimes(
