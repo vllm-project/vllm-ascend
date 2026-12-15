@@ -8,6 +8,11 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 _MAX_TRITON_CUMSUM_1D_ELEMS = 1024
 
+
+def _triton_cumsum_1d_fake(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
 if HAS_TRITON:
 
     @triton.jit(do_not_specialize=["n"])
@@ -24,12 +29,6 @@ if HAS_TRITON:
         _cumsum_1d_kernel[(1,)](x, out, n, BLOCK=_MAX_TRITON_CUMSUM_1D_ELEMS)
         return out
 
-
-def _triton_cumsum_1d_fake(x: torch.Tensor) -> torch.Tensor:
-    return torch.empty_like(x)
-
-
-if HAS_TRITON:
     direct_register_custom_op(
         op_name="ascend_triton_cumsum_1d",
         op_func=_triton_cumsum_1d_impl,
