@@ -31,11 +31,17 @@ IDs map to review findings:
 
 from __future__ import annotations
 
+import threading
+
 import time
 
 from pathlib import Path
 
+from types import SimpleNamespace
+
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
+
+from vllm_ascend.observability.runtime_guard.state import WaveTracker
 
 
 def test_v4_defaults_bootstrap_loads_and_validates(tmp_path: Path):
@@ -59,6 +65,119 @@ def test_v4_defaults_bootstrap_loads_and_validates(tmp_path: Path):
     assert cfg.dump_enabled() is False
     assert cfg.report_max_prompt_token_ids() == 100000
     assert cfg.report_max_output_token_ids() == 100000
+
+
+def test_v8a_wave_tracker_discard():
+    wt = WaveTracker()
+    wt.advance(has_scheduled_tokens=True)
+    wt.record_sample_waves(["r1"])
+    assert wt.take_sample_wave("r1") == 1
+    wt.record_sample_waves(["r1"])
+    wt.discard("r1")
+    wt.discard("never-seen")  # no raise
+    assert wt._sample_waves == {}
+
+
+def test_v8a3_wave_tracker_fifo_under_async_lag():
+    """W1-3: later record must not erase an untaken earlier stamp."""
+    wt = WaveTracker()
+    wt.advance(has_scheduled_tokens=True)
+    wt.record_sample_waves(["r1"])  # wave 1
+    wt.advance(has_scheduled_tokens=True)
+    wt.record_sample_waves(["r1"])  # wave 2 (must queue, not overwrite)
+    assert wt.take_sample_wave("r1") == 1
+    assert wt.take_sample_wave("r1") == 2
+    assert wt.take_sample_wave("r1") is None
+    assert wt.pending("r1") is False
+
+
+def test_v8a2_wave_tracker_lock_record_take_concurrent():
+    wt = WaveTracker()
+    wt.advance(has_scheduled_tokens=True)
+    errs: list[BaseException] = []
+
+    def _record() -> None:
+        try:
+            for i in range(200):
+                wt.record_sample_waves([f"r{i % 8}"])
+        except BaseException as exc:  # noqa: BLE001 — surface to main thread
+            errs.append(exc)
+
+    def _take() -> None:
+        try:
+            for i in range(200):
+                wt.take_sample_wave(f"r{i % 8}")
+                wt.pending(f"r{i % 8}")
+        except BaseException as exc:  # noqa: BLE001
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_record), threading.Thread(target=_take)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.0)
+    assert errs == []
+
+
+def _quota_rc(max_times: int, cooldown: float) -> SimpleNamespace:
+    return SimpleNamespace(
+        auto_dump_max_times=lambda: max_times,
+        auto_dump_cooldown_seconds=lambda: cooldown,
+    )
+
+
+def test_v14_quota_try_consume_atomic_and_refund():
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=2, cooldown=0.0))
+    assert q.try_consume() is True
+    assert q.try_consume() is True
+    assert q.try_consume() is False  # cap reached, atomically
+    q.refund()
+    assert q.try_consume() is True  # refund restored one unit
+
+
+def test_v14b_quota_cooldown_block_must_not_burn():
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
+    assert q.try_consume() is True
+    assert q.try_consume() is False  # inside cooldown
+    assert q.total_count == 1  # blocked consume must not count
+    q.refund()  # captured-nothing scenario
+    assert q.total_count == 0
+    # Refund must clear cooldown so the next arm is not stuck for 3600s.
+    assert q.try_consume() is True
+    assert q.total_count == 1
+
+
+def test_v14c_refund_clears_cooldown_without_prior_count():
+    """Defensive: refund with total_count==0 still drops a stale last_ts."""
+    from vllm_ascend.observability.runtime_guard.state import DumpQuota
+
+    q = DumpQuota(_quota_rc(max_times=5, cooldown=3600.0))
+    assert q.try_consume() is True
+    q._total_count = 0  # simulate torn state; cooldown stamp remains
+    q.refund()
+    assert q.try_consume() is True
+
+
+def test_v15c_stop_detect_after_reap_does_not_resurrect():
+    """Report commit can race finish→reap; late stop must not allocate orphans."""
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    store = RequestGuardStore.get()
+    store.get_or_create("r1")
+    store.mark_finished(["r1"], wave=1)
+    assert store.clear("r1") is not None
+    assert store.get_state("r1") is None
+
+    store.mark_detection_stopped("r1")
+    assert store.get_state("r1") is None
+    # Fresh id reuse must start with detection enabled.
+    assert store.get_or_create("r1").detection_stopped is False
+    RequestGuardStore.reset_for_tests()
 
 
 def test_v18h_apply_config_payload_bumps_follower_reload_ts(tmp_path: Path):
@@ -123,3 +242,105 @@ def test_v23_dump_root_default_json_and_startup_seed(tmp_path: Path, monkeypatch
     cfg_file.write_text(json.dumps(data), encoding="utf-8")
     assert seeded.reload(force=True)
     assert seeded.dump_root() == seeded.report_dir / "kv_cache"
+
+
+def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
+    """External multi-DP: get_dp_group().rank_in_group is 0; use runner.dp_rank."""
+    import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
+
+    monkeypatch.setattr(
+        rank_gate,
+        "get_tp_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+    )
+    monkeypatch.setattr(
+        rank_gate,
+        "get_pp_group",
+        lambda: SimpleNamespace(rank_in_group=0, is_last_rank=True),
+    )
+    # Even if get_dp_group would return 0, runner.dp_rank=1 must win.
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group",
+        lambda: SimpleNamespace(rank_in_group=0, world_size=1),
+        raising=False,
+    )
+    runner = SimpleNamespace(dp_rank=1, tp_rank=0, dcp_rank=0, dcp_size=1, pcp_rank=0)
+    assert rank_gate.runner_dp_rank(runner) == 1
+    assert rank_gate.dump_rank_tag(runner).startswith("dp1_tp")
+
+    monkeypatch.setattr(rank_gate, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=2))
+    runner0 = SimpleNamespace(use_async_scheduling=True, tp_rank=0, tp_size=2)
+    assert rank_gate.anomaly_check_rank_skip_reason(runner0) is None
+
+    monkeypatch.setattr(rank_gate, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
+    assert rank_gate.anomaly_check_rank_skip_reason(runner0) == "not last PP rank"
+
+
+def test_v27c_zombie_with_stuck_cpu_jobs_force_reaps():
+    """Post-reap late append: finished + mark=None + cpu_jobs must not stick forever."""
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.max_deferred_waves = 2
+        store.get_or_create("z1")
+        store.clear("z1")  # populate reaped ring
+        store.append_output_ids("z1", [7, 8])
+        state = store.get_state("z1")
+        assert state is not None
+        assert state.finished is True
+        assert state.finish_mark_wave is None
+        store.add_cpu_jobs(["z1"])
+        assert store.list_reapable(current_wave=10) == []  # stamps mark=10
+        assert state.finish_mark_wave == 10
+        assert store.list_reapable(current_wave=11) == []  # still within defer
+        assert store.list_reapable(current_wave=12) == ["z1"]  # force-reap
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v29a_reap_scans_finished_index_only():
+    """Live reqs must not be visited by the reap sweep (O(finished) index)."""
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("live-1")
+        store.get_or_create("live-2")
+        store.append_output_ids("live-1", [1])
+        store.mark_finished(["fin-1"], wave=1)
+
+        assert store.list_reapable(current_wave=1) == ["fin-1"]
+
+        store.clear("fin-1")
+        # Reap empties the index; live reqs never surface there.
+        assert store.list_reapable(current_wave=2) == []
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+
+def test_v29b_finished_index_survives_reuse_cycle():
+    """mark → reap → id reuse → mark again must keep the index consistent."""
+    from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
+
+    RequestGuardStore.reset_for_tests()
+    try:
+        store = RequestGuardStore.get()
+        store.get_or_create("r1")
+        store.mark_finished(["r1"], wave=1)
+        assert store.list_reapable(current_wave=1) == ["r1"]
+        store.clear("r1")
+
+        # Same id reused by a new live request, then finishing again.
+        # (get_or_create, not append: appending right after clear stamps a
+        # post-reap zombie as finished — covered by the v27a zombie test.)
+        store.get_or_create("r1")
+        assert store.list_reapable(current_wave=5) == []
+        store.mark_finished(["r1"], wave=5)
+        assert store.list_reapable(current_wave=5) == ["r1"]
+        store.clear("r1")
+        assert store.list_reapable(current_wave=9) == []
+    finally:
+        RequestGuardStore.reset_for_tests()
