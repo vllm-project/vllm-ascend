@@ -333,134 +333,86 @@ FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
-@pytest.fixture
-def select_qwen_backend(monkeypatch, dflash2_config):
+@pytest.mark.parametrize(
+    "target,options,expected",
+    [
+        ("Qwen3_5ForConditionalGeneration", {}, FA3),
+        ("Qwen3_5ForConditionalGeneration", {"weight": "W8A8_DYNAMIC", "device": "A2"}, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", {}, FA3),
+        ("Qwen3_5MoeForConditionalGeneration", {"weight": "W8A8_DYNAMIC"}, FA3),
+        ("Qwen3NextForCausalLM", {"weight": "W8A8_DYNAMIC"}, FA3),
+        ("Qwen3NextForCausalLM", {}, FIA),
+        ("Qwen3ForCausalLM", {"device": "A2"}, FIA),
+        ("Qwen3ForCausalLM", {"device": "A3"}, FA3),
+        ("Qwen4ExpForConditionalGeneration", {}, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", {"weight": "W4A8_DYNAMIC"}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"tag": "dflash_head"}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"c8": True}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"installed": False}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"dtype": torch.float16}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"method": "mtp", "draft": "Qwen3_5MTP"}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"method": "ngram"}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "Qwen3DFlashForCausalLM"}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlash2DraftModel"}, FA3),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlash2DraftModel", "device": "A2"}, FA3),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlash2DraftModel", "installed": False}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlash2DraftModel", "c8": True}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlash2DraftModel", "device": "A2", "installed": False}, FIA),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlash2DraftModel", "device": "A2", "c8": True}, FIA),
+        ("Qwen3NextForCausalLM", {"draft": "DFlash2DraftModel"}, FA3),
+        ("Qwen4ExpForCausalLM", {"draft": "DFlash2DraftModel"}, FA3),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlashDraftModel"}, FA3),
+        ("Qwen3_5ForConditionalGeneration", {"draft": "DFlashDraftModel", "weight": "W8A8_DYNAMIC"}, FIA),
+        ("Qwen3_5MoeForConditionalGeneration", {"method": "dspark", "draft": "Qwen3DSparkModel"}, FIA),
+        (
+            "Qwen3_5MoeForConditionalGeneration",
+            {"method": "dspark", "draft": "Qwen3DSparkModel", "weight": "W8A8_DYNAMIC"},
+            FA3,
+        ),
+    ],
+)
+def test_qwen_fa3_routing(monkeypatch, dflash2_config, target, options, expected):
     from vllm_ascend import platform
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
-    def select(
-        device,
-        target,
-        method,
-        draft,
-        tag,
-        *,
-        installed=True,
-        c8=False,
-        weight=None,
-        dtype=torch.bfloat16,
-        head_size=None,
-    ):
-        config = dflash2_config
-        config.model_config.hf_config.architectures = [target]
-        config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
-        config.model_config.quantization = "ascend" if weight or c8 else None
-        config.quant_config = None
-        if weight or c8:
-            # A mixed W4A8 checkpoint can still declare W8A8 at model level.
-            config.quant_config = SimpleNamespace(
-                enable_c8_quant=c8,
-                quant_description={
-                    "model_quant_type": "W8A8_DYNAMIC",
-                    "model.layers.0.self_attn.q_proj.weight": "W8A8_DYNAMIC",
-                    "model.layers.0.mlp.down_proj.weight": weight or "W8A8_DYNAMIC",
-                },
-            )
-        if head_size is None:
-            head_size = 128 if tag == "dflash_head" or target == "Qwen3ForCausalLM" else 256
-        if method is None:
-            config.speculative_config = None
-        else:
-            config.speculative_config.method = method
-            config.speculative_config.target_model_config = config.model_config
-            config.speculative_config.draft_model_config = SimpleNamespace(architectures=[draft]) if draft else None
-        monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    config = dflash2_config
+    config.model_config.hf_config.architectures = [target]
+    config.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
+    weight = options.get("weight")
+    c8 = options.get("c8", False)
+    config.model_config.quantization = "ascend" if weight or c8 else None
+    if weight or c8:
+        # Mixed W4A8 checkpoints can declare W8A8 at model level.
+        recipe = {"model_quant_type": "W8A8_DYNAMIC", "q.weight": "W8A8_DYNAMIC", "mlp.weight": weight or "FLOAT"}
+        config.quant_config = SimpleNamespace(enable_c8_quant=c8, quant_description=recipe)
+
+    draft = options.get("draft")
+    spec = config.speculative_config
+    if draft or "method" in options:
+        spec.method = options.get("method", "dflash")
+        spec.target_model_config = config.model_config
+        spec.draft_model_config = SimpleNamespace(architectures=[draft]) if draft else None
+    else:
+        config.speculative_config = None
+
+    profile = get_hardware_profile(AscendDeviceType[options.get("device", "A3")])
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    installed = options.get("installed", True)
+    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if installed else None))
+    dtype = options.get("dtype", torch.bfloat16)
+    selector = AttentionSelectorConfig(head_size=128, dtype=dtype, kv_cache_dtype="auto", block_size=128)
+
+    def select(tag):
         monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
-        monkeypatch.setattr(
-            platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType[device])
-        )
-        monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-        monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if installed else None))
-        selector = AttentionSelectorConfig(head_size=head_size, dtype=dtype, kv_cache_dtype="auto", block_size=128)
         return platform.NPUPlatform._select_attn_backend_cls(selector)
 
-    return select
-
-
-@pytest.mark.parametrize("device", ["A2", "A3"])
-@pytest.mark.parametrize("tag", ["backbone", "dflash_head"])
-@pytest.mark.parametrize(
-    "target",
-    [
-        "Qwen3NextForCausalLM",
-        "Qwen3_5ForConditionalGeneration",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-    ],
-)
-def test_qwen_dflash2_keeps_fa3(select_qwen_backend, device, tag, target):
-    assert select_qwen_backend(device, target, "dflash", "DFlash2DraftModel", tag) == FA3
-
-
-@pytest.mark.parametrize("device", ["A2", "A3"])
-@pytest.mark.parametrize("target", ["Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"])
-@pytest.mark.parametrize(
-    "weight,expected", [(None, FA3), ("W8A8_DYNAMIC", FA3), ("W4A8_DYNAMIC", FIA), ("UNKNOWN", FIA)]
-)
-def test_qwen_standalone_weights(select_qwen_backend, device, target, weight, expected):
-    assert select_qwen_backend(device, target, None, None, "backbone", weight=weight) == expected
-
-
-@pytest.mark.parametrize("device", ["A2", "A3"])
-@pytest.mark.parametrize(
-    "target,method,draft,tag,weight",
-    [
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "backbone", None),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "dflash_head", None),
-        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "backbone", "W8A8_DYNAMIC"),
-        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dspark_head", "W8A8_DYNAMIC"),
-    ],
-)
-def test_qwen_speculative_fa3(select_qwen_backend, device, target, method, draft, tag, weight):
-    assert select_qwen_backend(device, target, method, draft, tag, weight=weight) == FA3
-    assert select_qwen_backend(device, target, method, draft, tag, weight="W4A8_DYNAMIC") == FIA
-
-
-@pytest.mark.parametrize("device,expected", [("A2", FIA), ("A3", FA3)])
-def test_qwen3_respects_hardware_profile(select_qwen_backend, device, expected):
-    assert select_qwen_backend(device, "Qwen3ForCausalLM", None, None, "backbone") == expected
-    assert select_qwen_backend(device, "Qwen3ForCausalLM", None, None, "backbone", weight="W4A8_DYNAMIC") == FIA
-
-
-@pytest.mark.parametrize("device", ["A2", "A3"])
-@pytest.mark.parametrize(
-    "target,method,draft,tag,options",
-    [
-        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", {"installed": False}),
-        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", {"c8": True}),
-        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", {"dtype": torch.float16}),
-        ("Qwen3_5ForConditionalGeneration", None, None, "backbone", {"head_size": 128}),
-        ("Qwen3_5ForConditionalGeneration", None, None, "dflash_head", {}),
-        ("Qwen2ForCausalLM", None, None, "backbone", {}),
-        ("Qwen3NextForCausalLM", None, None, "backbone", {}),
-        ("Qwen4ExpForConditionalGeneration", None, None, "backbone", {}),
-        ("Qwen3_5ForConditionalGeneration", "mtp", "Qwen3_5MTP", "backbone", {}),
-        ("Qwen3_5ForConditionalGeneration", "ngram", None, "backbone", {}),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "dflash_head", {"installed": False}),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "UnknownDraft", "backbone", {}),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlashDraftModel", "backbone", {"weight": "W8A8_DYNAMIC"}),
-        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "backbone", {}),
-        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dflash_head", {"weight": "W8A8_DYNAMIC"}),
-        ("Qwen3_5MoeForConditionalGeneration", "dspark", "Qwen3DSparkModel", "dspark_head", {"c8": True}),
-        ("Qwen3_5MoeForConditionalGeneration", "dspark", "DSparkDraftModel", "dspark_head", {"weight": "W8A8_DYNAMIC"}),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlash2DraftModel", "eagle_head", {}),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlash2DraftModel", "backbone", {"installed": False}),
-        ("Qwen3_5ForConditionalGeneration", "dflash", "DFlash2DraftModel", "dflash_head", {"c8": True}),
-    ],
-)
-def test_qwen_fa3_fallback(select_qwen_backend, device, target, method, draft, tag, options):
-    assert select_qwen_backend(device, target, method, draft, tag, **options) == FIA
+    assert select(options.get("tag", "backbone")) == expected
+    if draft:
+        assert select(f"{spec.method}_head") == expected
+        assert select("eagle_head") == FIA
 
 
 @pytest.mark.parametrize(

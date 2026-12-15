@@ -2298,10 +2298,9 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
     model_tag = getattr(backends, "model_tag", None)
     spec = config.speculative_config
-    if spec is None:
-        if model_tag != "backbone":
-            return False
-    elif spec.draft_model_config is None:
+    if spec is None and model_tag != "backbone":
+        return False
+    if spec is not None and spec.draft_model_config is None:
         return False
 
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
@@ -2363,49 +2362,47 @@ def _uses_minimax_fa3(config) -> bool:
     )
 
 
+def _is_qwen_dynamic_w8a8(quant_config) -> bool:
+    # Mixed W4A8 checkpoints can also advertise W8A8_DYNAMIC at model level.
+    recipe = getattr(quant_config, "quant_description", None)
+    if not isinstance(recipe, dict) or recipe.get("model_quant_type") != "W8A8_DYNAMIC":
+        return False
+    weights = {value for key, value in recipe.items() if key.endswith(".weight")}
+    return "W8A8_DYNAMIC" in weights and weights <= {"FLOAT", "W8A8_DYNAMIC"}
+
+
 def _uses_qwen_fa3(config: VllmConfig, selector) -> bool:
     from vllm.compilation import backends
 
     architectures = config.model_config.hf_config.architectures or ()
     models = get_current_hardware_profile().flash_attn_npu_3_models
     spec = config.speculative_config
-    tag = getattr(backends, "model_tag", None)
+    bf16 = selector.dtype == torch.bfloat16
+    quantization = getattr(config.model_config, "quantization", None)
+    unquantized = config.quant_config is None and quantization is None
     if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
-        # Preserve the existing draft route. Only BF16 standalone was validated.
-        return spec is not None or (
-            config.quant_config is None and selector.dtype == torch.bfloat16 and selector.head_size == 128
-        )
+        return spec is not None or (bf16 and unquantized)
     if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
 
-    # Both loaders retain the target model config while constructing the draft.
-    draft_architectures = (spec.draft_model_config.architectures or ()) if spec is not None else ()
-    if spec is not None and spec.method == "dflash" and "DFlash2DraftModel" in draft_architectures:
+    # Both loaders retain the target config while constructing the draft.
+    tag = getattr(backends, "model_tag", None)
+    method = getattr(spec, "method", None)
+    drafts = (spec.draft_model_config.architectures or ()) if spec is not None else ()
+    if method == "dflash" and "DFlash2DraftModel" in drafts:
         return tag in ("backbone", "dflash_head")
 
+    if not bf16:
+        return False
     dense = "Qwen3_5ForConditionalGeneration" in architectures
     moe = "Qwen3_5MoeForConditionalGeneration" in architectures
-    if not (dense or moe) or selector.dtype != torch.bfloat16:
-        return False
-    if config.quant_config is not None:
-        # Mixed W4A8 checkpoints can also advertise W8A8_DYNAMIC at model level.
-        recipe = getattr(config.quant_config, "quant_description", None)
-        if not isinstance(recipe, dict) or recipe.get("model_quant_type") != "W8A8_DYNAMIC":
-            return False
-        weight_types = {value for key, value in recipe.items() if key.endswith(".weight")}
-        if "W8A8_DYNAMIC" not in weight_types or not weight_types <= {"FLOAT", "W8A8_DYNAMIC"}:
-            return False
-
+    w8a8 = quantization == "ascend" and _is_qwen_dynamic_w8a8(config.quant_config)
     if spec is None:
-        return tag == "backbone" and selector.head_size == 256
-    if dense and spec.method == "dflash" and "DFlashDraftModel" in draft_architectures:
-        if config.model_config.quantization is not None:
-            return False
-        return (tag, selector.head_size) in (("backbone", 256), ("dflash_head", 128))
-    if moe and spec.method == "dspark" and "Qwen3DSparkModel" in draft_architectures:
-        if config.model_config.quantization != "ascend":
-            return False
-        return tag in ("backbone", "dspark_head") and selector.head_size == 256
+        return ((dense or moe) and (unquantized or w8a8)) or ("Qwen3NextForCausalLM" in architectures and w8a8)
+    if method == "dflash" and "DFlashDraftModel" in drafts:
+        return dense and unquantized and tag in ("backbone", "dflash_head")
+    if method == "dspark" and "Qwen3DSparkModel" in drafts:
+        return moe and w8a8 and tag in ("backbone", "dspark_head")
     return False
 
 

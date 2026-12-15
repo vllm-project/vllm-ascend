@@ -35,18 +35,18 @@ See [DFlash](#dflash) for draft checkpoint and graph requirements, [Sampling Con
 
     In the rare cases where decode uses FIA with the TND layout, set `num_speculative_tokens` to at most `15`.
 
-On A2 and A3, Qwen3.5 dense and MoE conditional-generation models with
-256-dimensional full-attention heads can use FA3 for standalone inference
-with BF16 or ModelSlim dynamic W8A8 weights and BF16 activations.
-This includes Qwen3.8-27B and Qwen3.6-35B-A3B. Compatible BF16 dense
-models with DFlash and dynamic W8A8 MoE models with DSpark also use FA3.
-Standalone BF16 Qwen3 with 128-dimensional heads follows the existing
+On A2 and A3, Qwen3.5 dense and MoE conditional-generation models can use
+FA3 for standalone full attention with BF16 or ModelSlim dynamic W8A8
+weights. Qwen3-Next uses this path with dynamic W8A8. Compatible BF16
+dense models with DFlash and dynamic W8A8 MoE models with DSpark use FA3
+for both target and draft. Standalone BF16 Qwen3 follows the existing
 `QWEN3` hardware profile.
 
-These routes require `flash_attn_npu_3` and a compatible unquantized KV cache.
-Existing DFlash2 selection and the QSA backend for Qwen3.8-Flash-Next
-are unchanged. Using the same backend does not guarantee identical
-greedy tokens across different batches.
+These routes require BF16 activations, `flash_attn_npu_3` and a compatible
+unquantized KV cache. Eligible DFlash2 pairs already use FA3 for ordinary
+attention. Indexed layers in Qwen3.8-Flash-Next keep their QSA backend.
+Using the same backend does not guarantee identical greedy tokens across
+different batches.
 
 ## Feature Usage
 
