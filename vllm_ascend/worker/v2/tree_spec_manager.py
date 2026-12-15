@@ -55,6 +55,11 @@ class AscendTreeSpecManager:
         assert isinstance(runner.model_state, AscendTreeMambaHybridModelState)
         # Upstream load_model sizes the target from the draft depth.
         runner.decode_query_len = self.shape.target_verification_width
+        # Keep the structured-outputs mirror consistent: the core builds the
+        # worker with the chain-shaped decode_query_len before bind_model
+        # widens it to the tree verification width.
+        if runner.structured_outputs_worker is not None:
+            runner.structured_outputs_worker.mask_stride = runner.decode_query_len
         self._commit = TreeCommitCoordinator(runner, runner.model_state)
         with runner.jit_warmup_registry.activate():
             fused_tree_spec_prep.register_warmup(
