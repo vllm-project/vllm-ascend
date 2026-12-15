@@ -94,6 +94,33 @@ def test_multirow_prefill_falls_back_and_single_row_keeps_native(monkeypatch):
     assert (output[:2] == 0).all() and (output[2:] == 2).all()
 
 
+def test_short_native_eager_decode_uses_li_but_prefill_stays_dense(monkeypatch):
+    monkeypatch.setattr(qsa_sparse, "get_ascend_config", lambda: SimpleNamespace(enable_native_sparse_attention=True))
+    positions = torch.tensor([127, 127])
+    raw = SimpleNamespace(
+        num_actual_tokens=2, num_decodes=1, logical_positions=positions, query_start_loc=torch.tensor([0, 1, 2])
+    )
+    main = SimpleNamespace(slot_mapping=torch.tensor([127, 255]), block_table=torch.tensor([[0], [1]]))
+    x = torch.zeros(2, 1, 1, dtype=torch.float16)
+    cache = x.new_zeros((2, 128, 1, 1))
+    monkeypatch.setattr(qsa_sparse, "_update_indexer", lambda *args: (x, cache))
+    select = Mock(return_value=torch.zeros(1, 1, dtype=torch.int32))
+    attention = Mock(return_value=torch.ones_like(x[:1]))
+    monkeypatch.setitem(
+        sys.modules,
+        qsa_sparse.__package__ + ".qsa_native",
+        SimpleNamespace(select_groups=select, native_attention=attention),
+    )
+    output = torch.empty_like(x)
+    qsa_sparse.sparse_paged_qsa(
+        SimpleNamespace(compress_ratio=4), x, positions, x, x, x, (cache, cache), output, main, raw, main, 1 / 16, 2048
+    )
+    select.assert_called_once()
+    attention.assert_called_once()
+    assert select.call_args.args[-1] == 128
+    assert output[:, 0, 0].tolist() == [1, 0]
+
+
 @pytest.mark.parametrize("size", [1, 96, 127, 128, 129, 1023, 1024, 1025])
 def test_gather_padding_never_uses_an_unmapped_row(size):
     rows = torch.arange(size, dtype=torch.long) + 123

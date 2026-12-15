@@ -8,7 +8,14 @@ import torch
 
 from vllm_ascend.ascend_config import get_ascend_config
 
-from .qsa_cache import _live_slots, _page_major_index_cache, _write_graph_slots, _write_slots
+from .native_decode_schedule import GBSA_PAGE, GROUP_SIZE
+from .qsa_cache import (
+    _live_slots,
+    _page_major_index_cache,
+    _supports_direct_main_pages,
+    _write_graph_slots,
+    _write_slots,
+)
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch
 
 _SPARSE_ROWS_PER_TILE = 8
@@ -169,6 +176,17 @@ def sparse_paged_qsa(
     output.zero_()
     for req, (first, stop) in enumerate(zip(starts[:-1], starts[1:])):
         last_dense = min(stop, first + max(0, budget - logical[first])) if first < stop else first
+        # Native single-query Decode is also available outside graph replay.
+        # Prefill retains the existing dense-prefix and tiled sparse paths.
+        if (
+            stop == first + 1
+            and req < getattr(raw, "num_decodes", 0)
+            and query.dtype == torch.float16
+            and logical[first] >= GROUP_SIZE - 1
+            and get_ascend_config().enable_native_sparse_attention
+            and _supports_direct_main_pages(cache, GBSA_PAGE)
+        ):
+            last_dense = first
         if first < last_dense:
             _dense_request(
                 query, output, cache_k, cache_v, main.block_table[req], page_size, logical, first, last_dense, scale

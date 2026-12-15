@@ -370,6 +370,34 @@ def test_native_qsa_stages_partial_pages_and_remapped_slots():
                 torch.testing.assert_close(rows, expected, rtol=0, atol=0)
 
 
+def test_native_qsa_stages_compact_main_pages_with_remaps():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=9473))
+    state._graph_arange = torch.arange(2048)
+    state._graph_qsa_capacity = 2
+    state._qsa_compress_ratio = 4
+    state._use_native_qsa_decode = True
+    kv = torch.empty(4, 384, 1, 8)
+    layer = SimpleNamespace(
+        kv_cache=(kv, kv.clone()),
+        indexer=SimpleNamespace(compressed_key_cache=SimpleNamespace(kv_cache=torch.empty(8, 1, 96, 8))),
+    )
+    state._graph_qsa_layers = (layer,)
+    state._init_long_qsa_graph_inputs()
+    assert state._compact_main_pages
+    assert state._long_rows[0][3].numel() == 25
+    address = state._long_rows[0][3].data_ptr()
+    for first_page in (0, 2):
+        tables = (np.array([[first_page, 3], [1, 0]]), np.array([[0], [1]]), np.array([[0, 1], [2, 3]]))
+        batch = SimpleNamespace(num_reqs=2, seq_lens_np=np.array([385, 384]), block_tables_np=tables)
+        state._stage_native_rows(batch, (0, 1, 2), layer)
+        _, _, slot, main_pages, _ = state._long_rows[0]
+        assert main_pages.data_ptr() == address
+        assert main_pages.tolist() == [first_page] + [3] * 24
+        assert slot.item() == 3 * 384
+        assert state._long_rows[1][3].tolist() == [1] * 25
+
+
 def test_native_single_ids_matches_ple_with_eos_and_overflow():
     from vllm_ascend._310p.models.qwen4_exp.ple import ple_ngram_ids
 

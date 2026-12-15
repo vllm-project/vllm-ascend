@@ -9,7 +9,9 @@ from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelSt
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
+from .native_decode_schedule import GBSA_PAGE
 from .qsa import use_native_qsa_decode
+from .qsa_cache import _supports_direct_main_pages
 from .qsa_inputs import DenseDecodeInputs, SparseDecodeBatch, SparseDecodeInputs
 
 
@@ -89,12 +91,24 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             raise ValueError("310P long QSA graph requires one query per request")
         group_count = max_len // self._qsa_compress_ratio
         device = self._graph_arange.device
-        sizes = (1, 1, 1, max_len, group_count)
+        layers = getattr(self, "_graph_qsa_layers", ())
+        self._compact_main_pages = (
+            getattr(self, "_use_native_qsa_decode", False)
+            and bool(layers)
+            and all(_supports_direct_main_pages(layer.kv_cache, GBSA_PAGE) for layer in layers)
+            and len({layer.kv_cache[0].shape[1] for layer in layers}) == 1
+        )
+        self._qsa_context_capacity = max_len
+        main_width = max_len
+        if self._compact_main_pages:
+            page_size = layers[0].kv_cache[0].shape[1]
+            main_width = (max_len + page_size - 1) // page_size
+        sizes = (1, 1, 1, main_width, group_count)
         self._graph_qsa_storage = torch.zeros(capacity * sum(sizes), device=device, dtype=torch.long)
         self._long_rows = tuple(row.split(sizes) for row in self._graph_qsa_storage.view(capacity, -1))
         self._graph_long_qsa = self._long_rows[0]
         self._host_columns = np.arange(max_len, dtype=np.int64)
-        self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
+        self._graph_main_columns = torch.arange(main_width, device=device, dtype=torch.long)
         self._graph_group_columns = torch.arange(group_count, device=device, dtype=torch.long)
 
     def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
@@ -136,14 +150,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         width = layer.kv_cache[0].shape[1]
         groups = layer.indexer.compressed_key_cache.kv_cache
         group_width = groups.shape[2] if groups.shape[1] == 1 else groups.shape[1]
+        compact_main = getattr(self, "_compact_main_pages", False)
+        main_width = self._graph_main_columns.numel()
         staging = torch.empty(
-            (count, 3 + self._host_columns.size + self._graph_group_columns.numel()),
+            (count, 3 + main_width + self._graph_group_columns.numel()),
             dtype=torch.int64,
             device="cpu",
             pin_memory=self._graph_qsa_storage.device.type == "npu",
         )
         rows = staging.numpy()
-        split = 3 + self._host_columns.size
+        split = 3 + main_width
 
         def address(dst, table, page_size, last):
             # Expand live pages only. Padding must repeat the last physical row.
@@ -159,10 +175,17 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
         for row, dst in enumerate(rows):
             pos = int(batch.seq_lens_np[row]) - 1
-            address(dst[3:split], tables[main_idx][row], width, pos)
+            if compact_main:
+                live_pages = pos // width + 1
+                dst[3 : 3 + live_pages] = tables[main_idx][row, :live_pages]
+                dst[3 + live_pages : split] = dst[3 + live_pages - 1]
+                main_slot = int(dst[3 + pos // width]) * width + pos % width
+            else:
+                address(dst[3:split], tables[main_idx][row], width, pos)
+                main_slot = dst[3 + pos]
             last_group = max((pos + 1) // self._qsa_compress_ratio - 1, 0)
             address(dst[split:], tables[compressed_idx][row], group_width, last_group)
-            dst[:3] = pos, tables[raw_idx][row, 0], dst[3 + pos]
+            dst[:3] = pos, tables[raw_idx][row, 0], main_slot
         self._graph_qsa_storage[: staging.numel()].copy_(staging.flatten(), non_blocking=True)
 
     def _validate_shared_qsa_cache_groups(self, kv_cache_config) -> None:
@@ -356,14 +379,18 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     page = layer.kv_cache[0].shape[1]
                     group_cache = layer.indexer.compressed_key_cache.kv_cache
                     group_page = group_cache.shape[2] if group_cache.shape[1] == 1 else group_cache.shape[1]
-                    main_columns = torch.minimum(self._graph_main_columns, pos)
+                    compact_main = getattr(self, "_compact_main_pages", False)
+                    main_columns = torch.minimum(self._graph_main_columns, pos // page if compact_main else pos)
                     group_columns = torch.minimum(
                         self._graph_group_columns,
                         ((pos + 1) // self._qsa_compress_ratio - 1).clamp_min(0),
                     )
-                    kv_rows.copy_(
-                        main.block_table[row].index_select(0, main_columns // page) * page + main_columns % page
-                    )
+                    if compact_main:
+                        kv_rows.copy_(main.block_table[row].index_select(0, main_columns))
+                    else:
+                        kv_rows.copy_(
+                            main.block_table[row].index_select(0, main_columns // page) * page + main_columns % page
+                        )
                     group_rows.copy_(
                         compressed_table[row].index_select(0, group_columns // group_page) * group_page
                         + group_columns % group_page
@@ -402,7 +429,14 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         else:
             rows = long_inputs if multi else (long_inputs,)
             decode_inputs = SparseDecodeBatch(
-                tuple(SparseDecodeInputs(*row) for row in rows),
+                tuple(
+                    SparseDecodeInputs(
+                        *row,
+                        main_page_table=getattr(self, "_compact_main_pages", False),
+                        context_capacity=getattr(self, "_qsa_context_capacity", None),
+                    )
+                    for row in rows
+                ),
                 use_native=get_ascend_config().enable_native_sparse_attention,
             )
         for layer in self._graph_qsa_layers:
@@ -440,6 +474,37 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
     def flush_sampled_history(self, states):
         self._flush_host_sample(states)
+
+    def defer_sampled_history(self, batch, sampled_ids, can_sample, states):
+        if (
+            not self._requires_exact_qsa_graph
+            or getattr(self, "_native_decode_cache", None) is None
+            or not self._graph_ple_layers
+            or not _has_exact_decode_rows(batch)
+            or not 0 < batch.num_reqs <= 32
+            or batch.is_prefilling_np.any()
+            or not can_sample.all()
+            or sampled_ids.shape != (batch.num_reqs, 1)
+        ):
+            return False
+
+        self.flush_sampled_history(states)
+        ids = sampled_ids.detach()
+        staging = getattr(self, "_host_sample_staging", None)
+        if staging is None or staging.dtype != ids.dtype:
+            staging = torch.empty((32, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
+            self._host_sample_staging = staging
+        host = staging[: ids.shape[0]]
+        host.copy_(ids, non_blocking=True)
+        ready = torch.npu.Event()
+        ready.record()
+        slots = batch.idx_mapping_np[: batch.num_reqs].copy()
+        ends = states.total_len.np[slots].copy()
+        self._pending_host_sample = (ready, host, slots, ends, tuple(batch.req_ids))
+        # Publish lengths immediately. The next decode gathers IDs on device.
+        for slot in slots:
+            states.total_len.stage_write_elem(int(slot), int(states.total_len.np[slot]) + 1)
+        return True
 
     def finish_sampled_history(self, scheduler_output, states):
         pending = getattr(self, "_pending_host_sample", None)

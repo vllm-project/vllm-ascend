@@ -16,7 +16,7 @@ from .native_decode_schedule import (
     MAIN_SOFTMAX_SCALE,
     TOPK,
 )
-from .qsa_cache import _page_major_index_cache, _write_graph_slots
+from .qsa_cache import _page_major_index_cache, _supports_direct_main_pages, _write_graph_slots
 
 
 def select_groups(query, cache, table, visible, final_length):
@@ -203,7 +203,7 @@ def native_decode(
     main_page, kv_heads, head_dim = cache[0].shape[1:]
     group_page = physical_groups.shape[1]
     batch = pos.numel()
-    capacity = kv_rows.numel() // batch
+    capacity = inputs.context_capacity or kv_rows.numel() // batch
     if (
         index_query.shape != (batch, INDEXER_Q_HEADS, INDEXER_HEAD_DIM)
         or capacity > 65537
@@ -214,7 +214,9 @@ def native_decode(
     # LI and GBSA have independent page contracts. A 384-token page is three
     # GBSA pages even though its 96 compressed groups need repacking for LI.
     direct_index = group_page in (128, 160) and physical_groups.is_contiguous()
-    direct_kv = main_page % GBSA_PAGE == 0 and all(t.is_contiguous() and t.shape == cache[0].shape for t in cache)
+    direct_kv = _supports_direct_main_pages(cache, GBSA_PAGE)
+    if inputs.main_page_table and not direct_kv:
+        raise ValueError("Compact QSA page tables require a direct main KV layout")
     schema = (query.shape[1], kv_heads, capacity, main_page, group_page, query.device, direct_index, direct_kv)
     if schema not in native_schedules:
         schedule = NativeDecodeSchedule.allocate(query.shape[1], kv_heads, capacity, query.device, batch)
@@ -224,7 +226,10 @@ def native_decode(
         else:
             gather_rows, index_table = batch_pages(group_rows, batch, 128)
         if direct_kv:
-            table = split_page_table(kv_rows.view(batch, -1)[:, ::main_page] // main_page, main_page // GBSA_PAGE)
+            pages = kv_rows.view(batch, -1)
+            if not inputs.main_page_table:
+                pages = pages[:, ::main_page] // main_page
+            table = split_page_table(pages, main_page // GBSA_PAGE)
             table = table[:, : (capacity + GBSA_PAGE - 1) // GBSA_PAGE].contiguous()
             gather_kv = None
         else:

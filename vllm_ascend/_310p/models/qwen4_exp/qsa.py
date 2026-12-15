@@ -82,17 +82,22 @@ def dense_paged_qsa(
         first = last
 
 
+def use_native_qsa(vllm_config):
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return (
+        get_ascend_config().enable_native_sparse_attention
+        and vllm_config.model_config.dtype == torch.float16
+        and vllm_config.speculative_config is None
+    )
+
+
 def use_native_qsa_decode(vllm_config):
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_ascend.ascend_config import get_ascend_config
-
-    model = vllm_config.model_config
     return (
-        get_ascend_config().enable_native_sparse_attention
-        and not model.enforce_eager
-        and model.dtype == torch.float16
-        and vllm_config.speculative_config is None
+        use_native_qsa(vllm_config)
+        and not vllm_config.model_config.enforce_eager
         and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
     )
 
@@ -103,7 +108,7 @@ def configure_paged_qsa(self, vllm_config):
     install_qsa_metadata_patch()
 
     self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
-    self._native_qsa_decode_310 = use_native_qsa_decode(vllm_config)
+    self._use_native_qsa_310 = use_native_qsa(vllm_config)
     speculative = vllm_config.speculative_config
     self._requires_sparse_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
     # The upstream projections validate TP, and vLLM sizes the KV cache
@@ -157,7 +162,7 @@ def run_paged_qsa(self, hidden_states, positions, query, key, value, output, met
     if isinstance(decode_inputs, DenseDecodeInputs):
         graph_paged_qsa(query, key, value, self.kv_cache, output, decode_inputs, self.impl.scale)
         return
-    if self._requires_sparse_qsa_310 or self._native_qsa_decode_310:
+    if self._requires_sparse_qsa_310 or self._use_native_qsa_310:
         compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
         sparse_paged_qsa(
             self.indexer,

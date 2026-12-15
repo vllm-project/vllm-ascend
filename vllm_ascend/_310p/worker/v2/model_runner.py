@@ -1510,42 +1510,21 @@ class NPUModelRunner310V2(NPUModelRunner):
             self._sampled_tokens_cpu = None
             # PLE and MTP consume accepted host tokens even on steps that
             # do not carry drafts or use history-dependent sampling.
-            if (
-                getattr(getattr(self, "model_state", None), "_requires_exact_qsa_graph", False) is True
+            state = getattr(self, "model_state", None)
+            defer_history = getattr(type(state), "defer_sampled_history", None)
+            deferred = (
+                callable(defer_history)
                 and self.speculator is None
                 and self.pp_handler is None
                 and self.pcp_manager is None
-                and getattr(self.model_state, "_native_decode_cache", None) is not None
-                and getattr(self.model_state, "_graph_ple_layers", ())
                 and self.rejection_sampler is None
                 and grammar_output is None
                 and self.vllm_config.scheduler_config.async_scheduling
                 and not self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)
-                and input_batch.num_reqs == input_batch.num_tokens == input_batch.num_tokens_after_padding
-                and 0 < input_batch.num_reqs <= 32
-                and not input_batch.is_prefilling_np.any()
-                and can_sample_np.all()
-                and sampler_output.sampled_token_ids.shape == (input_batch.num_reqs, 1)
-            ):
-                state = self.model_state
-                # Wait for the previous copy before reusing the D2H destination.
-                state._flush_host_sample(self.req_states)
-                ids = sampler_output.sampled_token_ids.detach()
-                staging = getattr(self, "_qwen4_host_sample_staging", None)
-                if staging is None or staging.dtype != ids.dtype:
-                    staging = torch.empty((32, 1), dtype=ids.dtype, device="cpu", pin_memory=True)
-                    self._qwen4_host_sample_staging = staging
-                host = staging[: ids.shape[0]]
-                host.copy_(ids, non_blocking=True)
-                ready = torch.npu.Event()
-                ready.record()
-                slots = input_batch.idx_mapping_np[: input_batch.num_reqs].copy()
-                ends = self.req_states.total_len.np[slots].copy()
-                # Publish lengths immediately. The next decode gathers IDs on device.
-                state._pending_host_sample = (ready, host, slots, ends, tuple(input_batch.req_ids))
-                for slot in slots:
-                    self.req_states.total_len.stage_write_elem(int(slot), int(self.req_states.total_len.np[slot]) + 1)
-            elif (
+                and defer_history(state, input_batch, sampler_output.sampled_token_ids, can_sample_np, self.req_states)
+                is True
+            )
+            if not deferred and (
                 self.speculator is not None
                 or getattr(self.model_state, "uses_ngram_embedding", False) is True
                 or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np)

@@ -28,3 +28,8 @@ def _write_graph_slots(cache, slots, rows):
 def _write_slots(cache, mapping, rows):
     live, slots = mapping
     _write_graph_slots(cache, slots, rows.index_select(0, live))
+
+
+def _supports_direct_main_pages(cache, kernel_page):
+    key, value = cache
+    return key.shape[1] % kernel_page == 0 and key.shape == value.shape and all(t.is_contiguous() for t in cache)
