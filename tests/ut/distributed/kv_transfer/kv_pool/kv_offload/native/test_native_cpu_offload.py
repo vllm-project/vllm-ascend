@@ -22,14 +22,13 @@ from vllm.v1.kv_offload.config import (
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+
+import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu import NPUOffloadingSpec
-from vllm_ascend.utils import vllm_version_is
-
-import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnector,
     AscendOffloadingConnectorWorker,
@@ -201,6 +200,59 @@ def test_adjacent_kv_pair_is_one_zero_copy_page() -> None:
             expected = torch.cat((key[kernel_page], value[kernel_page]))
             actual = view[block, pair * pair_bytes : (pair + 1) * pair_bytes]
             assert torch.equal(actual, expected)
+
+
+def test_adjacent_kv_pair_rejects_noncontiguous_payload() -> None:
+    raw = torch.empty(16, dtype=torch.int8)
+    key = raw.as_strided((2, 2, 2), (8, 1, 2))
+    value = raw.as_strided((2, 2, 2), (8, 1, 2), 4)
+
+    with pytest.raises(ValueError, match="block payload is non-contiguous"):
+        _canonicalize_split_cache(
+            (key, value),
+            num_blocks=2,
+            unpadded_page_size_bytes=8,
+        )
+
+
+def test_adjacent_kv_pair_rejects_out_of_bounds_storage() -> None:
+    raw = torch.empty(16, dtype=torch.int8)
+    key = raw.as_strided((2, 4), (8, 1))
+    value = raw.as_strided((2, 4), (8, 1), 4)
+    raw.untyped_storage().resize_(8)
+
+    with pytest.raises(ValueError, match="exceeds its backing storage"):
+        _canonicalize_split_cache(
+            (key, value),
+            num_blocks=2,
+            unpadded_page_size_bytes=8,
+        )
+
+
+def test_adjacent_kv_pair_rejects_too_few_physical_pages() -> None:
+    raw = torch.empty(32, dtype=torch.int8)
+    key = raw.as_strided((2, 4), (8, 1))
+    value = raw.as_strided((2, 4), (8, 1), 4)
+
+    with pytest.raises(ValueError, match="too few physical pages"):
+        _canonicalize_split_cache(
+            (key, value),
+            num_blocks=3,
+            unpadded_page_size_bytes=8,
+        )
+
+
+def test_adjacent_kv_pair_rejects_non_divisible_page_size() -> None:
+    raw = torch.empty(32, dtype=torch.int8)
+    key = raw.as_strided((2, 4), (8, 1))
+    value = raw.as_strided((2, 4), (8, 1), 4)
+
+    with pytest.raises(ValueError, match="do not cover one logical page"):
+        _canonicalize_split_cache(
+            (key, value),
+            num_blocks=2,
+            unpadded_page_size_bytes=12,
+        )
 
 
 def test_padded_state_page_accepts_nonzero_storage_offset() -> None:
@@ -418,7 +470,7 @@ def test_ascend_connector_worker_accepts_bounded_padded_mamba_states(
     raw = torch.empty(7 + 4 * 8, dtype=torch.int8)
     first_state = raw.as_strided((4, 2), (8, 1), storage_offset=7)
     second_state = raw.as_strided((4, 3), (8, 1), storage_offset=9)
-    worker.register_kv_caches({layer_name: [first_state, second_state]})
+    worker.register_kv_caches({layer_name: (first_state, second_state)})
 
     canonical = captured[0]
     assert [tensor.tensor.shape for tensor in canonical.tensors] == [(4, 8)]

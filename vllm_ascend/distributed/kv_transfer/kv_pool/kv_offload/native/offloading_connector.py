@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     CanonicalPageMapping,
 )
+
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
@@ -216,15 +217,31 @@ def _canonicalize_split_cache(
         ):
             # Qwen4 QSA interleaves equally sized K/V kernel pages. The spec's
             # unpadded manager page contains K+V, not K alone.
+            for part in parts:
+                expected_stride = 1
+                for size, stride in zip(reversed(part.shape[1:]), reversed(part.stride()[1:])):
+                    if size > 1 and stride != expected_stride:
+                        raise ValueError(
+                            "Cannot offload an Ascend KV cache whose block payload is "
+                            f"non-contiguous: shape={tuple(part.shape)}, "
+                            f"stride={part.stride()}"
+                        )
+                    expected_stride *= size
             factor = unpadded_page_size_bytes // pair_bytes
             if first.shape[0] < num_blocks * factor:
                 raise ValueError("QSA K/V pair view has too few physical pages")
+            byte_offset = first.storage_offset() * first.element_size()
+            manager_stride = physical_stride_bytes * factor
+            if byte_offset + (num_blocks - 1) * manager_stride + unpadded_page_size_bytes > (
+                first.untyped_storage().nbytes()
+            ):
+                raise ValueError("QSA K/V pair view exceeds its backing storage")
             raw = torch.empty(0, dtype=torch.int8, device=first.device).set_(first.untyped_storage())
             view = torch.as_strided(
                 raw,
                 (num_blocks, unpadded_page_size_bytes),
-                (physical_stride_bytes * factor, 1),
-                first.storage_offset() * first.element_size(),
+                (manager_stride, 1),
+                byte_offset,
             )
             return ((view, unpadded_page_size_bytes),)
 
