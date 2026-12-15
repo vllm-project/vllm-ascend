@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
-from torch import nn
 from vllm.v1.attention.backend import AttentionMetadataBuilder
 
 _host_metadata = ContextVar("inkling2_host_metadata", default=None)
@@ -300,30 +299,6 @@ def attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, ta
             output[begin:finish].copy_(
                 mixed * multiplier.repeat_interleave(self.head_dim, -1) * gate[begin:finish].float().sigmoid()
             )
-
-
-def experts_after_load(self):
-    lookup = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
-    for name, (rows, cols) in zip(("w13", "w2"), self.shapes):
-        packed = getattr(self, f"{name}_weight")
-        scales = getattr(self, f"{name}_weight_scale")
-        decoded = torch.empty((self.num_experts, rows, cols), dtype=torch.bfloat16, device=packed.device)
-        outer, denom = self.scales(name)
-        if self.nvfp4:
-            outer = outer.cpu() / denom.cpu()
-        for start in range(0, self.num_experts, 8):
-            group = slice(start, start + 8)
-            weight, scale = packed[group].cpu(), scales[group].cpu()
-            if self.nvfp4:
-                values = torch.stack((lookup[(weight & 15).long()], lookup[(weight >> 4).long()]), -1).flatten(-2)
-                values = values.unflatten(-1, (-1, 16)) * scale.float().unsqueeze(-1)
-                values = values.flatten(-2) * outer[group, None, None]
-            else:
-                values = weight.float().unflatten(-1, (-1, 32)) * (scale.float() - 127).exp2().unsqueeze(-1)
-                values = values.flatten(-2)
-            decoded[group].copy_(values.to(torch.bfloat16))
-        setattr(self, f"{name}_weight", nn.Parameter(decoded, requires_grad=False))
-        scales.data = scales.data.new_empty(0)
 
 
 def loop_blend(self, streams, dest, message, norm_weight, norm_eps):
