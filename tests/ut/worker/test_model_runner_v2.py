@@ -1311,8 +1311,12 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    stage_name = "prepare_inputs_for_capture_or_profile"
-    staged = getattr(manager, stage_name)(dummy)
+    if vllm_version_is("0.35.0"):
+        staged = manager.prepare_inputs_for_capture_or_profile(dummy)
+    else:
+        assert not manager.should_partition_profile(is_profile=True)
+        staged, sync_state = manager.prepare_inputs_for_capture_or_profile(dummy)
+        assert sync_state is None
     block_tables, slots = runner.prepare_dummy_attn(staged)
 
     for name, value in captured.items():
