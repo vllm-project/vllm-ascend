@@ -64,6 +64,27 @@ def lora_linear(
         offset += width
 
 
+# Match the vector, grouped-row and dot thresholds in _launch_bgmv and
+# _launch_expand. Fused rank-8 decode first uses separate kernels at 5 rows.
+_BGMV_WARMUP_ROWS = (1, 4, 16, 32, 33, 64, 129, 256)
+
+
+def warmup_logits(x, a, z, b, y, scale):
+    """The sampler profiles the largest batch, which can skip smaller decode tiles."""
+    if not HAS_TRITON or x.device.type != "npu":
+        return
+    ids = torch.full((min(x.size(0), _BGMV_WARMUP_ROWS[-1]),), -1, dtype=torch.long, device=x.device)
+    for rows in _BGMV_WARMUP_ROWS:
+        if rows >= x.size(0):
+            break
+        lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
+    # At 64 rows Expand may switch from vector to dot. The actual profile
+    # covers the larger schedule, so only the vector launch can be missing.
+    if x.size(0) >= 64:
+        width = min(b.size(-2), y.size(1))
+        lora_expand.try_lora_expand(z[:1], b, y[:1], ids[:1], 0, width, True)
+
+
 def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, max_seqs):
     """Exercise the other launch shapes with inactive IDs during the model profile."""
 
@@ -76,25 +97,29 @@ def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, m
     # preserve both the dummy forward's output and the live routing buffers.
     ids = torch.full((limit,), -1, dtype=torch.long, device=x.device)
     fused = add_inputs and lora_expand.try_bgmv_linear(x[:1], weights_a, weights_b, y[:1], ids[:1], scale, widths)
-    # Match the row thresholds in _launch_bgmv, _launch_sgmv and _launch_expand.
-    # Five rows cover the first non-fused decode and 257 the long rank-8 prefill.
-    decode_sizes = (1, 4, 5, 16, 32, 64, 129, 256)
-    prefill_sizes = (4, 8, 32, 64, 257)
     offset = 0
     for a, b, width in zip(weights_a, weights_b, widths):
         z = torch.empty((limit, a.size(-2)), dtype=torch.float32, device=x.device)
-        # Cover vector, grouped-row and dot schedules reachable by this model.
-        for rows in decode_sizes:
-            if rows > min(limit, max_seqs) or (fused and rows <= 4):
-                continue
+        for rows in (5, 16, 256) if fused else _BGMV_WARMUP_ROWS:
+            if rows > min(limit, max_seqs):
+                break
             lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
             lora_expand.try_lora_expand(z[:rows], b, y[:rows], ids[:rows], offset, width, add_inputs)
-        for rows in prefill_sizes:
-            if rows > limit or (fused and rows <= 4):
+        # Clamp the last tile to the actual profile capacity.
+        for capacity in (4, 16, 32, 64, 257):
+            rows = min(capacity, limit)
+            if fused and rows <= 4:
                 continue
             lengths = torch.full_like(ids[:1], rows)
             lora_shrink.try_lora_shrink(x[:rows], a, z[:rows], ids[:1], scale, lengths, rows)
             lora_expand.try_lora_expand(z[:rows], b, y[:rows], ids[:1], offset, width, add_inputs, lengths, rows)
+            if rows == limit:
+                break
+        # Rank 8 switches to dot above 256 total rows. With nine or more
+        # segments, the longest segment can still select a 32-row tile.
+        if a.size(-2) == 8 and limit > 256 and max_seqs >= 9 and width >= 64:
+            lengths = torch.full_like(ids[:1], 32)
+            lora_expand.try_lora_expand(z, b, y[:limit], ids[:1], offset, width, add_inputs, lengths, 32)
         offset += width
     seen.add(key)
 
