@@ -5,7 +5,7 @@ rejection sampling, or the execution and state they depend on. Treat the PR's
 implementation as an unproven proposal. Derive the necessary behavior from the
 base and its production caller before evaluating the proposed changes.
 
-## 1. Verify the pinned vLLM implementation
+## 1. Establish the baseline
 
 - `L2-speculative-decoding#pinned-upstream` [Default: SHOULD-FIX]: Confirm the
   revision in `.github/vllm-main-verified.commit` and the version used by the
@@ -13,15 +13,11 @@ base and its production caller before evaluating the proposed changes.
   relevant configuration. Record which contract was verified and identify
   any version-dependent behavior that remains unverified.
 
-## 2. Confirm scope from the base-to-head diff
-
 - `L2-speculative-decoding#change-scope` [Default: SHOULD-FIX]: Read the PR goal
   and requested review scope. Reconstruct the problem from the Ascend base
   entry point. Identify the reachable trigger, affected caller, execution
   context, and first observable result. Group the changed code by behavior and
   flag unrelated changes that belong in a separate PR.
-
-## 3. Find comparable implementations in vLLM and Ascend
 
 - `L2-speculative-decoding#upstream-hook-reuse` [Default: SHOULD-FIX]: Trace the
   pinned upstream hook and the equivalent Ascend path. Compare their inputs,
@@ -30,7 +26,11 @@ base and its production caller before evaluating the proposed changes.
   order and preserve existing initialization and validation. For split flows,
   identify the precise operation that requires an Ascend adaptation.
 
-## 4. Review production mechanisms before their details
+## 2. Judge the smallest correct change
+
+Use the baseline to decide whether the proposed mechanism is needed before
+checking its individual branches and state. Verify the smallest viable change
+through the actual caller on each affected path.
 
 - `L2-speculative-decoding#unnecessary-mechanism` [Default: MUST-FIX]: Require
   removal of a duplicate proposal, input preparation, capture, verification,
@@ -62,8 +62,14 @@ base and its production caller before evaluating the proposed changes.
   live request rows, replay buffer ownership, and metadata refresh. Report a
   supported path whose dispatch or execution contract the change breaks.
 
-## 5. Review tests and CI coverage
+## 3. Check the PR description, evidence, and regression coverage
 
+- `L2-speculative-decoding#reproducible-evidence` [Default: SHOULD-FIX]: Match the
+  stated symptom, launch and test commands, and base/head claims to the
+  reviewed revisions and changed path. For serving or performance claims,
+  check the reported output agreement, draft acceptance, and relevant latency
+  or throughput from a matched workload. Record missing execution or hardware
+  evidence as a coverage gap. Check prior findings against the current head.
 - `L2-speculative-decoding#regression-assertion` [Default: SHOULD-FIX]: Start
   with existing unit tests, fixtures, and helpers. Extend the closest test
   before requesting a new one. Use one representative unit test per critical
@@ -76,16 +82,7 @@ base and its production caller before evaluating the proposed changes.
   selection, configuration, and skips for the affected modes. Record whether the
   applicable PR or nightly job selects the test and which results were verified.
 
-## 6. Check the PR description and discussion
-
-- `L2-speculative-decoding#reproducible-evidence` [Default: SHOULD-FIX]: Match the
-  stated symptom, launch and test commands, and base/head claims to the
-  reviewed revisions and changed path. For serving or performance claims,
-  check the reported output agreement, draft acceptance, and relevant latency
-  or throughput from a matched workload. Record missing execution or hardware
-  evidence as a coverage gap. Check prior findings against the current head.
-
-## 7. Report each finding at its location
+## 4. Report and follow up
 
 Report findings from highest to lowest severity. Anchor each issue to its
 changed line, with a distinct finding for each oversized conditional. Include
