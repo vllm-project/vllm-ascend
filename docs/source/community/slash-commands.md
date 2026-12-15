@@ -460,16 +460,18 @@ The authoritative decision is made by the `ci-gate` job itself (`.github/workflo
 
 ### /ai-review family
 
-An allowlisted operator starts AI review by applying the `ai-review` label.
-Reapplying `ai-review` on a PR with an existing summary only resets the round
-quota without running AI. See [AI Code Review](ai-review.md).
+Users with Triage access or higher (triage+) can apply the
+`ai-review` label to start AI review. Reapplying it on a PR with an existing
+summary only resets the round quota without running AI. While the label is
+present, the PR author and users with triage+ can request reviews and waive
+findings. See [AI Code Review](ai-review.md).
 
 | Command | Effect |
 |---|---|
 | `/ai-review [focus note]` | Review the current PR and new thread replies. The preprocessor explains on the command what it scheduled or declined. |
 | `/ai-review-waive F003 reason` or `/ai-review-waive all reason` | Immediately waive matching open findings (reason required), resolve their threads and update the summary without running AI. |
-| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (allowlisted operators only). |
-| `/ai-review-clean` | Delete all AI review comments and threads on this PR (allowlisted operators only). |
+| `/ai-review-restart [focus note]` | Start a fresh review session from Round 1 with a new summary comment (triage+ only). |
+| `/ai-review-clean` | Delete all AI review comments and threads on this PR, even after the label is removed (triage+ only). |
 
 Post commands as new PR comments. Reply to findings inside their review
 threads. Each command receives status updates on the original comment.
@@ -543,9 +545,9 @@ use the general dispatcher flow:
 | `/weekly` | Users with triage+ permission on the repository only |
 | `/ignore-owner` / `/ignore-owner-clear` | Users with write+ permission on the repository only (no PR-author exception) |
 | `/wait-feedback` | Allowlisted users only (a fixed list in the handler workflow, not repository roles) |
-| `/ai-review` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-waive` | PR author or allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-restart` | Allowlisted operators, while `ai-review` is enabled |
-| `/ai-review-clean` | Allowlisted operators |
+| `/ai-review` | PR author or users with triage+, while `ai-review` is enabled |
+| `/ai-review-waive` | PR author or users with triage+, while `ai-review` is enabled |
+| `/ai-review-restart` | Users with triage+ only, while `ai-review` is enabled |
+| `/ai-review-clean` | Users with triage+ only |
 
 Commands that require a repository role verify it via the GitHub API (`repos/{owner}/{repo}/collaborators/{user}/permission`).

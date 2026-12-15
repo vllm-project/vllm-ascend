@@ -403,6 +403,7 @@ def build_attn_metadata(
     copy_sfa_draft_index: int | None = None,
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
+    slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -417,7 +418,7 @@ def build_attn_metadata(
             # FIA accuracy by overstating individual KV sequence lengths.
             seq_lens_np = np.full(num_reqs, max_seq_len, dtype=np.int32)
 
-    seq_lens_cpu = torch.from_numpy(seq_lens_np)[:num_reqs]
+    seq_lens_cpu = torch.from_numpy(seq_lens_np[:num_reqs])
     if seq_lens_cpu_upper_bound is None:
         # seq_lens_cpu is already an upper bound (possibly exact), so reuse it
         # when no separate CPU upper bound was supplied.
@@ -462,6 +463,13 @@ def build_attn_metadata(
     packed_slot_groups: list[PackedSlotGroup] | None = (
         [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
     )
+    # TODO(vllm-project/vllm#74277): Revisit/drop local active_seq_lens and
+    # slot_mapping_rows handling once vllm-ascend aligns with upstream build_attn_metadata.
+    active_seq_lens = seq_lens if seq_lens.shape[0] == num_reqs else seq_lens[:num_reqs]
+    # Reuse pre-sliced 1D row views when provided to avoid per-group tensor slicing.
+    group_slot_mappings: tuple[torch.Tensor, ...] | torch.Tensor = (
+        slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
+    )
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -502,7 +510,7 @@ def build_attn_metadata(
         if not attn_groups[i]:
             continue
         block_table = block_tables[i]
-        slot_mapping = slot_mappings[i]
+        slot_mapping = group_slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
         group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
         common_v41_metadata: dict[Hashable, Any] = {}
@@ -522,7 +530,7 @@ def build_attn_metadata(
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            seq_lens=seq_lens[:num_reqs],
+            seq_lens=active_seq_lens,
             num_reqs=num_reqs,
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,

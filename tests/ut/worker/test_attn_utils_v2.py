@@ -2431,6 +2431,51 @@ def test_v41_capture_keeps_compressed_indexer_branches(monkeypatch, capture, ful
     assert builder.extra_kwargs["full_graph_mode"] is (capture or full_graph)
 
 
+def test_build_attn_metadata_reuses_explicit_slot_mapping_rows():
+    from vllm_ascend.worker.v2.block_table import AscendBlockTables
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    tables = AscendBlockTables.__new__(AscendBlockTables)
+    tables.slot_mappings = torch.arange(12, dtype=torch.int32).view(2, 6)
+    tables._slot_mapping_views = None
+    slot_view = tables._get_slot_mapping_view(4)
+    other_view = tables._get_slot_mapping_view(6)
+
+    model_state = AscendModelState.__new__(AscendModelState)
+    expected_rows = model_state._get_slot_mapping_rows(slot_view)
+    assert model_state._get_slot_mapping_rows(slot_view) is expected_rows
+    other_rows = model_state._get_slot_mapping_rows(other_view)
+    assert other_rows is not expected_rows
+    tables.slot_mappings[0, 1] = 99
+    torch.testing.assert_close(expected_rows[0], slot_view[0])
+
+    builder_0 = _PrefillStateBuilder()
+    builder_1 = _PrefillStateBuilder()
+    attn_utils.build_attn_metadata(
+        attn_groups=[
+            [_metadata_test_group(["layer.0"], builder_0)],
+            [_metadata_test_group(["layer.1"], builder_1)],
+        ],
+        num_reqs=1,
+        num_tokens=4,
+        query_start_loc_gpu=torch.tensor([0, 4], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        max_query_len=4,
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        max_seq_len=4,
+        block_tables=(torch.zeros((1, 1), dtype=torch.int32),) * 2,
+        slot_mappings=slot_view,
+        slot_mapping_rows=expected_rows,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=object())] * 2),
+        seq_lens_np=np.array([4], dtype=np.int32),
+        positions=torch.arange(4, dtype=torch.int64),
+    )
+    assert builder_0.common_attn_metadata is not None
+    assert builder_1.common_attn_metadata is not None
+    assert builder_0.common_attn_metadata.slot_mapping is expected_rows[0]
+    assert builder_1.common_attn_metadata.slot_mapping is expected_rows[1]
+
+
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("full_graph", [False, True])
 def test_dsa_builder_receives_full_graph_mode(capture, full_graph):
@@ -3027,7 +3072,10 @@ def test_mrv2_binds_v41_cache_views_directly():
     from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
-    vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
     v41_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn.attn", object())
     v41_indexer = DeepseekV41CacheLayer(vllm_config, "model.layers.2.self_attn.indexer.k_cache", object())
     other_layer = SimpleNamespace(kv_cache=None)
@@ -4009,7 +4057,12 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     import math
 
     from vllm.config.attention import HiSparseConfig
-    from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX
+    from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX
+
+    if vllm_version_is("0.34.0"):
+        from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as device_suffix
+    else:
+        from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX as device_suffix
     from vllm.v1.kv_cache_interface import SparseCacheRole
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -4017,7 +4070,6 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-    from vllm_ascend.utils import vllm_version_is
 
     if vllm_version_is("0.34.0"):
         from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
@@ -4084,7 +4136,7 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     if not vllm_version_is("0.34.0"):
         assert {name: lc.spec for name, lc in resolved_configs.items()} == specs
     hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
-    resident_name = f"layer_0.self_attn{HISPARSE_RESIDENT_SUFFIX}"
+    resident_name = f"layer_0.self_attn{device_suffix}"
     assert set(specs) == {"layer_0.self_attn", "layer_0.indexer", hot_name, resident_name}
 
     src = specs["layer_0.self_attn"]

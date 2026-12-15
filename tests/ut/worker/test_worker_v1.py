@@ -413,22 +413,6 @@ class TestNPUWorker(TestBase):
                 # Profiler is lazily initialized - not created during __init__ (RFC #6954)
                 mock_profiler_wrapper.assert_not_called()
 
-    def test_initialize_cache(self):
-        """Test initialize_cache method"""
-        from vllm_ascend.worker.worker import NPUWorker
-
-        # Create a simple worker mock
-        with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
-            worker = NPUWorker()
-            worker.cache_config = MagicMock()
-
-            # Test initialize_cache
-            worker.initialize_cache(100, 50)
-
-            # Verify parameter setting
-            self.assertEqual(worker.cache_config.num_gpu_blocks, 100)
-            self.assertEqual(worker.cache_config.num_cpu_blocks, 50)
-
     @patch("vllm_ascend.worker.worker.NPUWorker.synchronize_device")
     @patch("vllm_ascend.worker.worker.torch.npu.mem_get_info", side_effect=[(100, 200), (150, 200)])
     @patch("vllm_ascend.device_allocator.sleep_mode_backend.CaMemAllocator")
@@ -573,37 +557,6 @@ class TestNPUWorker(TestBase):
 
         mock_allocator.wake_up.assert_called_once_with(["kv_cache"])
         mock_synchronize_device.assert_called_once_with()
-
-    def test_synchronize_device_waits_for_npu_work(self):
-        """The barrier must delegate to the NPU synchronize primitive.
-
-        ``torch.npu`` is swapped out whole rather than patching its nested
-        ``synchronize``: on some torch_npu builds ``torch.npu`` resolves to a
-        lazily built proxy, so a nested patch never reaches the call site and the
-        assertion silently sees zero calls.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        calls: list[str] = []
-        fake_npu = SimpleNamespace(synchronize=lambda: calls.append("sync"))
-
-        worker = NPUWorker.__new__(NPUWorker)
-        with patch.object(torch, "npu", fake_npu, create=True):
-            worker.synchronize_device()
-
-        self.assertEqual(calls, ["sync"])
-
-    def test_synchronize_device_is_defined_on_the_npu_worker(self):
-        """Ascend must carry the barrier itself on vLLM releases without it.
-
-        vLLM #52914 added ``WorkerBase.synchronize_device``, but ``wake_up`` calls
-        the barrier unconditionally while vLLM releases predating #52914 (v0.28.0
-        among them) define no ``WorkerBase.synchronize_device``, so the wake path
-        cannot be left to inheritance.
-        """
-        from vllm_ascend.worker.worker import NPUWorker
-
-        self.assertIn("synchronize_device", NPUWorker.__dict__)
 
     @staticmethod
     def _make_unquantized_moe_model():
@@ -1046,6 +999,7 @@ class TestNPUWorker(TestBase):
         worker = NPUWorker.__new__(NPUWorker)
         worker._kvpp_cache_allocation_plan = None
         worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=8192)
+        worker.parallel_config = SimpleNamespace(data_parallel_size=2)
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
         worker._scale_kv_cache_memory_for_multi_group = MagicMock(return_value=6144)
@@ -1061,10 +1015,11 @@ class TestNPUWorker(TestBase):
         worker.model_runner = MagicMock()
         worker.model_runner.profile_run.side_effect = record_active_config
 
-        result = worker.determine_available_memory()
+        with patch("vllm.envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS", True):
+            result = worker.determine_available_memory()
 
         self.assertEqual(result, 4096)
-        worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
+        worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=True)
         worker._scale_kv_cache_memory_for_multi_group.assert_called_once_with(8192)
         worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
         self.assertEqual(profile_run_configs, [worker.vllm_config])
@@ -1387,7 +1342,8 @@ class TestNPUWorker(TestBase):
             mock_allocator = MagicMock()
             mock_allocator.get_current_usage.return_value = 0
             mock_context = MagicMock()
-            mock_allocator.use_memory_pool.return_value = mock_context
+            runtime_context = MagicMock()
+            mock_allocator.use_memory_pool.side_effect = [mock_context, runtime_context]
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Test load_model
@@ -1396,8 +1352,16 @@ class TestNPUWorker(TestBase):
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
             mock_allocator.get_current_usage.assert_called_once()
-            mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-            worker.model_runner.load_model.assert_called_once()
+            if vllm_version_is("0.34.0"):
+                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
+                mock_context.__enter__.assert_called_once()
+                worker.model_runner.load_model.assert_called_once_with()
+            else:
+                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+                mock_context.__enter__.assert_not_called()
+                worker.model_runner.load_model.assert_called_once_with(
+                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+                )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
