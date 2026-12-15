@@ -38,11 +38,11 @@ def reference(storage, k, v, q, relative, gate, sinks, slots, positions, blocks,
     return expected, output.to(torch.bfloat16)
 
 
-def fixture(rows, heads, kv_heads, max_context):
+def fixture(rows, heads, kv_heads, max_context, num_requests):
     pages = math.ceil(max_context / PAGE)
-    total_pages = pages + 3
+    total_pages = pages * num_requests + 3
     storage = torch.randn(total_pages, kv_heads, PAGE, D * 2, dtype=torch.bfloat16) * 0.13
-    blocks = torch.randperm(total_pages, dtype=torch.int32)[:pages].unsqueeze(0)
+    blocks = torch.randperm(total_pages, dtype=torch.int32)[:-3].view(num_requests, pages)
     return {
         "storage": storage,
         "k": torch.randn(rows, kv_heads, D, dtype=torch.bfloat16) * 0.13,
@@ -52,7 +52,7 @@ def fixture(rows, heads, kv_heads, max_context):
         "gate": torch.randn(rows, heads * D),
         "sinks": torch.randn(rows, heads),
         "blocks": blocks,
-        "requests": torch.zeros(rows, dtype=torch.int32),
+        "requests": torch.arange(num_requests, dtype=torch.int32).repeat_interleave(rows // num_requests),
     }
 
 
@@ -66,14 +66,14 @@ def set_positions(f, positions):
 
 
 @pytest.mark.parametrize(
-    ("window", "initial", "alternate"),
+    ("window", "num_requests", "initial", "alternate"),
     [
-        (0, range(4090, 4098), [*range(4095, 4102), -1]),
-        (1024, range(8180, 8188), range(8184, 8192)),
+        (0, 1, range(4090, 4098), [*range(4095, 4102), -1]),
+        (1024, 2, list(range(8184, 8188)) * 2, list(range(8188, 8192)) * 2),
     ],
     ids=("global-with-padding", "sliding-window"),
 )
-def test_inkling2_paged_kv_replay(window, initial, alternate):
+def test_inkling2_paged_kv_replay(window, num_requests, initial, alternate):
     from vllm_ascend.device.device_config import get_device_config
     from vllm_ascend.device.hardware import AscendDeviceType
 
@@ -83,7 +83,7 @@ def test_inkling2_paged_kv_replay(window, initial, alternate):
     rows, heads, kv_heads, context = 8, 24, 8, 8192
     device = torch.device("npu", torch.npu.current_device())
     torch.manual_seed(20261209)
-    cpu = fixture(rows, heads, kv_heads, context)
+    cpu = fixture(rows, heads, kv_heads, context, num_requests)
     set_positions(cpu, initial)
     npu = {k: v.to(device) for k, v in cpu.items()}
     kc, vc = npu["storage"].transpose(1, 2).split(D, dim=-1)
