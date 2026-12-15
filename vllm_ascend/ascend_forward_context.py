@@ -480,7 +480,7 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
-    cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -490,7 +490,7 @@ def select_moe_comm_method(
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
-        cudagraph_runtime_mode: Graph mode selected for this forward.
+        cudagraph_runtime_mode: Graph mode for this forward, or None for an out-of-forward policy query.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -507,9 +507,12 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and cudagraph_runtime_mode == CUDAGraphMode.FULL:
-        # AlltoAllV waits for host split sizes inside dispatch. Only a FULL
-        # forward captures that wait, including decode in FULL_DECODE_ONLY.
+    elif lora_config is not None and (
+        cudagraph_runtime_mode == CUDAGraphMode.FULL
+        # vLLM 0.34 and draft multi-step decode pass NONE while recording
+        # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
+        or (cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing())
+    ):
         parallel = vllm_config.parallel_config
         if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
             raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
@@ -543,7 +546,7 @@ def select_moe_comm_method(
 
 
 def select_draft_moe_comm_routes(
-    num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
+    num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode | None = None
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
     """Select the batch and layer routes from the loaded draft's quantization types."""
     speculative_config = getattr(vllm_config, "speculative_config", None)

@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.config import set_current_vllm_config
+from vllm.forward_context import override_forward_context
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
@@ -236,6 +237,22 @@ def test_allgather_routing_preserves_multi_adapter_and_base_mapping() -> None:
 
     assert torch.equal(expert_ids, torch.tensor([0, 0, 1, 1, 1, 1]))
     assert torch.equal(lora_slots, torch.tensor([0, -1, 0, -1, 1, 1]))
+
+
+def test_allgather_ep_replay_masks_stale_slots() -> None:
+    wrapper = SimpleNamespace(token_lora_indices=torch.tensor([1, 0]))
+    ctx = SimpleNamespace(use_ep=True, top_k=1, punica_wrapper=wrapper)
+    padding = torch.tensor([False, False])
+    rows = torch.tensor([1, 0])
+    experts = torch.tensor([[1], [0]])
+    with override_forward_context(SimpleNamespace(is_padding=padding)):
+        _, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
+        assert slots.tolist() == [0, 1]
+        # The shorter batch reuses the captured buffer with slot 0 still in its tail.
+        padding[1] = True
+        _, slots = _recover_moe_lora_routing_allgather(ctx, rows, experts)
+        assert slots.tolist() == [-1, 1]
+        assert wrapper.token_lora_indices.tolist() == [1, 0]
 
 
 def test_allgather_ep_lora_skips_all_remote_routes() -> None:
