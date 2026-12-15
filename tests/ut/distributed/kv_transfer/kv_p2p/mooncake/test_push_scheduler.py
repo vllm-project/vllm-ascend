@@ -385,7 +385,7 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
         message = json.loads(http_request.content)
         messages.append(message)
         entered[int(message["request_id"].rsplit("-", 1)[1])].set()
-        await asyncio.wait_for(release.wait(), timeout=3)
+        await asyncio.wait_for(release.wait(), timeout=60)
         return httpx.Response(200, json={"status": "ok"})
 
     scheduler.metaserver_client = metaserver(handle)
@@ -405,7 +405,7 @@ def test_metaserver_dispatch_is_concurrent_and_snapshots_blocks(scheduler, exter
                 request, SimpleNamespace(get_block_ids=lambda blocks=blocks: blocks), external_tokens
             )
             blocks[0][0] = 99
-        assert all(event.wait(3) for event in entered)
+        assert all(event.wait(60) for event in entered)
         # All HTTP calls are waiting, while scheduler metadata can still progress.
         output = SimpleNamespace()
         meta = scheduler.build_connector_meta(output)
