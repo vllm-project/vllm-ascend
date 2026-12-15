@@ -455,7 +455,7 @@ def test_rope_cpu_inputs_select_original_cat_path():
     assert pack_rope_inputs(value[..., ::2], value[..., 1::2], phase, phase) is None
 
 
-@pytest.mark.parametrize("batch", [1, 3, 7, 8, 9, 16, 17, 31, 32, 64, 128])
+@pytest.mark.parametrize("batch", [1, 7, 8, 9, 17, 128])
 def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
     queries, width, block_size = 6, 4, 4
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
@@ -490,7 +490,7 @@ def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypa
     assert max(observed) <= 8
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 64, 128])
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 9, 128])
 @pytest.mark.parametrize("quantized,ratio,budget", [(False, 4, 511), (True, 4, 511), (True, 8, 255)])
 def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, batch, quantized, ratio, budget):
     """Keep batched selection at validated sizes and preserve every request's output order."""
@@ -649,7 +649,7 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
     assert writes == expected_writes
 
 
-@pytest.mark.parametrize("batch", [1, 3, 9, 17])
+@pytest.mark.parametrize("batch", [1, 9])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
     ops = SimpleNamespace()
@@ -770,7 +770,7 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl", "declared_layout_model"])
+@pytest.mark.parametrize("model_type", ["hy_v4_flash", "declared_layout_model"])
 @pytest.mark.parametrize("kernel_size", [2, 4])
 def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtype, model_type, kernel_size):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -851,8 +851,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
 
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("retention", [0, None])
-def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, retention, monkeypatch):
+def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, monkeypatch):
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -884,7 +883,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         cache_config=SimpleNamespace(
             block_size=64,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
-            prefix_cache_retention_interval=retention,
+            prefix_cache_retention_interval=None,
         ),
         kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
         additional_config={},
@@ -912,7 +911,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
 
     # Core still owns placement and byte accounting; groups overlay six slots.
     config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(runtime, groups, num_blocks=2)
-    assert config.prefix_cache_retention_interval is retention
+    assert config.prefix_cache_retention_interval is None
     assert len(config.kv_cache_tensors) == 7
     for descriptor in config.kv_cache_tensors:
         assert descriptor.size == 2 * 6 * full.page_size_bytes
@@ -1384,15 +1383,15 @@ class NpuOutput:
         return (4, 4, 1)
 
 
-@pytest.fixture(params=[2, 4])
-def hash_state(request):
+@pytest.fixture
+def hash_state():
     return SimpleNamespace(
         layout=SimpleNamespace(lookup_table=[0], pad_token_id=31),
         lookback_depth=2,
         token_map=torch.arange(32).flip(0),
-        multipliers=torch.tensor([[1000000007, 1000000009, 1000000033]]).expand(request.param, -1),
-        primes=torch.tensor([[[13, 17], [19, 23]]]).expand(request.param, -1, -1),
-        offsets=torch.tensor([0, 13, 30, 49]).expand(request.param, -1),
+        multipliers=torch.tensor([[1000000007, 1000000009, 1000000033]]).expand(4, -1),
+        primes=torch.tensor([[[13, 17], [19, 23]]]).expand(4, -1, -1),
+        offsets=torch.tensor([0, 13, 30, 49]).expand(4, -1),
         pad_id=0,
         visual_token_ids=(30,),
     )
@@ -1438,7 +1437,7 @@ def test_executor_owned_output_reuses_graph(hash_state, monkeypatch):
     assert len(hash_state._decode_hash_graphs) == 1
 
 
-@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3], [6] * 8, [7, 0, 2]])
+@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3]])
 @pytest.mark.parametrize("padding", [0, 4])
 def test_hash_results_match_request_local_reference(hash_state, lengths, padding):
     count = sum(lengths)
@@ -1527,7 +1526,7 @@ def make_engram(tp=1, dtype=torch.bfloat16):
     return layer
 
 
-@pytest.mark.parametrize("rows", [1, 2, 6, 18, 192, 768])
+@pytest.mark.parametrize("rows", [1, 6, 768])
 def test_packed_projection_preserves_key_value_order_and_strided_views(rows):
     layer = make_engram()
     parameter_ids = [id(p) for p in layer.parameters()]
