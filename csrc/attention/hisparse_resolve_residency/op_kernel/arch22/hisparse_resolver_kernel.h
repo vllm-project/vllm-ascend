@@ -700,7 +700,8 @@ public:
             }
             if (cols != limit || int64_t(h)*128 + 127 >= int64_t(d.geometry[3]) ||
                 int64_t(h)*128 + 127 > INT32_MAX) return false;
-            order.SetValue(c, h*128);
+            // Add the page displacement to the original token to preserve its low seven bits.
+            order.SetValue(c, h * 128 - c * 128);
             contiguous &= (h - firstHost == c);
         }
         if (cols == 0) return false;
@@ -709,7 +710,7 @@ public:
             return contiguous ? ColdRows<true, true>(logicalBase, stride, cols, firstHost, shift)
                               : ColdRows<false, true>(logicalBase, stride, cols, firstHost, shift);
         }
-        if (hot < 2048) return false;
+        if (hot < 2048 || (!contiguous && hot < 6144)) return false;
         return contiguous ? ColdRows<true>(logicalBase, stride, cols, firstHost, 0, shared)
                           : ColdRows<false>(logicalBase, stride, cols, firstHost, 0, shared);
     }
@@ -728,6 +729,24 @@ public:
                             DataCopyExtParams{1, uint32_t(2048 * sizeof(int32_t)), 0, 0, 0},
                             DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
                 Sync<HardEvent::MTE2_S>();
+            }
+            if constexpr (!linear && !window) {
+                // Keep original tokens for validity checks. Clamp only the Gather byte offsets.
+                auto page = tags[2048];
+                auto delta = tags[4096];
+                auto bytes = page.ReinterpretCast<uint32_t>();
+                Sync<HardEvent::S_V>();
+                ShiftRight(bytes, tags.ReinterpretCast<uint32_t>(), uint32_t(7), 2048);
+                Duplicate(delta, cols - 1, 2048);
+                PipeBarrier<PIPE_V>();
+                Min(page, page, delta, 2048);
+                PipeBarrier<PIPE_V>();
+                ShiftLeft(bytes, bytes, uint32_t(2), 2048);
+                PipeBarrier<PIPE_V>();
+                Gather(delta, order, bytes, 0, uint32_t(2048));
+                PipeBarrier<PIPE_V>();
+                Add(delta, delta, tags, 2048);
+                Sync<HardEvent::V_S>();
             }
             for (int32_t base = window && row != first ? 2048 - shift : 0; base < 2048; base += width) {
                 int32_t pos = (row-first)*2048 + base;
@@ -760,7 +779,7 @@ public:
                                     : tags.GetValue(base + i + lane));
                             int32_t ref = INT32_MAX;
                             if ((token >> 7) < uint32_t(cols)) {
-                                ref = Lookup(order.GetValue(token >> 7) + int32_t(token & 127), true, pos+lane);
+                                ref = Lookup(order.GetValue(token >> 7) + int32_t(token), true, pos+lane);
                                 if (ref < 0) error = -1;
                                 ++tileRefs;
                             }
@@ -768,10 +787,18 @@ public:
                         }
                         continue;
                     }
-                    const int32_t h0 = linear ? int32_t(uint32_t(firstHost)*128U + t0) : order.GetValue(t0 >> 7) + int32_t(t0 & 127);
-                    const int32_t h1 = linear ? int32_t(uint32_t(firstHost)*128U + t1) : order.GetValue(t1 >> 7) + int32_t(t1 & 127);
-                    const int32_t h2 = linear ? int32_t(uint32_t(firstHost)*128U + t2) : order.GetValue(t2 >> 7) + int32_t(t2 & 127);
-                    const int32_t h3 = linear ? int32_t(uint32_t(firstHost)*128U + t3) : order.GetValue(t3 >> 7) + int32_t(t3 & 127);
+                    const int32_t h0 = linear ? int32_t(uint32_t(firstHost)*128U + t0)
+                            : (window ? order.GetValue(t0 >> 7) + int32_t(t0)
+                                      : tags.GetValue(4096 + base + i + 0));
+                    const int32_t h1 = linear ? int32_t(uint32_t(firstHost)*128U + t1)
+                            : (window ? order.GetValue(t1 >> 7) + int32_t(t1)
+                                      : tags.GetValue(4096 + base + i + 1));
+                    const int32_t h2 = linear ? int32_t(uint32_t(firstHost)*128U + t2)
+                            : (window ? order.GetValue(t2 >> 7) + int32_t(t2)
+                                      : tags.GetValue(4096 + base + i + 2));
+                    const int32_t h3 = linear ? int32_t(uint32_t(firstHost)*128U + t3)
+                            : (window ? order.GetValue(t3 >> 7) + int32_t(t3)
+                                      : tags.GetValue(4096 + base + i + 3));
                     const int32_t ref0 = !linear || valid0 ? Lookup(h0, true, pos + 0) : INT32_MAX;
                     const int32_t ref1 = !linear || valid1 ? Lookup(h1, true, pos + 1) : INT32_MAX;
                     const int32_t ref2 = !linear || valid2 ? Lookup(h2, true, pos + 2) : INT32_MAX;

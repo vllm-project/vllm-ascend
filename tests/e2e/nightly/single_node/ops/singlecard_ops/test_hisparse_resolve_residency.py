@@ -816,6 +816,16 @@ def test_arch22_repeated_selection(delta):
                 assert expected[3][0, 2].item() == topk + 3 * 512
                 torch.testing.assert_close(actual, expected)
 
+        # Out-of-range indices must never reach the vector page lookup.
+        source.copy_(pages.flip(1))
+        logical.copy_(permuted + offsets * 512)
+        logical[0, 0] = -1
+        logical[1, 255] = 2048 * 128
+        logical[2, 256] = 2**31 - 1
+        logical[3, -1] = -(2**31)
+        graph.replay()
+        torch.testing.assert_close(actual, run(2 * topk))
+
         # Keep the graph and tensor addresses fixed while the live prefix shrinks.
         # Change only the final token of two tiles so the other six stay shared.
         for layout in (pages, pages.flip(1)):
