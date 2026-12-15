@@ -32,7 +32,7 @@ class LayerLoadCompletion:
     def __init__(
         self,
         done: torch.npu.ExternalEvent,
-        producer_stream: torch.npu.Stream,
+        producer_stream: torch.npu.SyncLaunchStream,
         wait_stream: torch.npu.Stream | None = None,
     ) -> None:
         self.done = done

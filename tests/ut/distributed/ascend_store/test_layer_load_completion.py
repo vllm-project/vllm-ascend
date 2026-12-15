@@ -204,6 +204,40 @@ def test_step_fence_skips_registered_but_unsubmitted_layers():
         completion.done.wait.assert_not_called()
 
 
+def test_step_fence_deduplicates_equal_streams_without_hashing(monkeypatch):
+    class ConsumerStream:
+        def __init__(self):
+            self.record_event = Mock()
+            self.synchronize = Mock()
+
+        def __eq__(self, other):
+            return isinstance(other, ConsumerStream)
+
+        def __hash__(self):
+            raise AssertionError("Consumer streams must not be hashed")
+
+    worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker.kv_recv_thread = make_receiver()
+    worker._layer_load_completions = make_completions(2)
+    first, second = ConsumerStream(), ConsumerStream()
+    monkeypatch.setattr(load_completion.torch.npu, "current_stream", Mock(side_effect=[first, second]))
+    monkeypatch.setattr(layerwise_worker, "abort_npu_load_protocol", pytest.fail)
+    for completion in worker._layer_load_completions.values():
+        completion.prepare()
+        completion.wait()
+        completion.record()
+
+    worker._finish_npu_layer_loads()
+
+    first.record_event.assert_called_once_with()
+    first.record_event.return_value.synchronize.assert_called_once_with()
+    second.record_event.assert_not_called()
+    first.synchronize.assert_called_once_with()
+    second.synchronize.assert_not_called()
+    for completion in worker._layer_load_completions.values():
+        completion.done.reset.assert_called_once()
+
+
 def test_step_fence_waits_for_each_consumer_stream_before_reuse(monkeypatch):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     receiver = make_receiver()
@@ -1358,15 +1392,18 @@ def test_npu_wait_startup_keeps_host_events_only_for_kvpp(
         args[6].set()
         return Mock()
 
-    with patch(f"{module}.KVCacheStoreLayerRecvingThread", side_effect=ready_receiver):
+    with (
+        patch(f"{module}.KVCacheStoreLayerRecvingThread", side_effect=ready_receiver),
+        patch.object(layerwise_worker.torch.npu, "SyncLaunchStream") as make_signal_stream,
+    ):
         LayerwiseKVPoolWorker._start_kv_transfer_threads(worker)
 
     assert (worker.layer_load_finished_events is not None) is kvpp
     assert len(worker._layer_load_completions) == worker.num_layers
     assert not any(completion.submitted for completion in worker._layer_load_completions.values())
     streams = [completion.producer_stream for completion in worker._layer_load_completions.values()]
-    assert streams[0] is not None
-    assert all(stream is streams[0] for stream in streams)
+    make_signal_stream.assert_called_once_with()
+    assert all(stream is make_signal_stream.return_value for stream in streams)
     assert not hasattr(worker, "_load_done_stream")
 
 

@@ -32,6 +32,7 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
     torch.npu.set_device(0)
     compute_stream = torch.npu.current_stream()
     load_stream = torch.npu.Stream()
+    signal_stream = torch.npu.SyncLaunchStream()
     load_done = [torch.npu.ExternalEvent() for _ in range(2)]
     kv = torch.zeros(2, device="npu", dtype=torch.int32)
     observed = torch.empty_like(kv)
@@ -39,7 +40,7 @@ def _run_two_layer_event_pipeline(result_queue: multiprocessing.Queue) -> None:
 
     results = []
     for step in range(3):
-        completions = [LayerLoadCompletion(load_done[layer], load_stream) for layer in range(2)]
+        completions = [LayerLoadCompletion(load_done[layer], signal_stream) for layer in range(2)]
         for completion in completions:
             completion.prepare()
 
@@ -114,7 +115,7 @@ def _run_group_event_pipeline(
     torch.npu.set_device(0)
     num_layers = 2
     compute_stream = torch.npu.current_stream()
-    get_stream, signal_stream = torch.npu.Stream(), torch.npu.Stream()
+    get_stream, signal_stream = torch.npu.Stream(), torch.npu.SyncLaunchStream()
     signals = [torch.npu.ExternalEvent() for _ in range(num_layers)]
     host_events = [threading.Event() for _ in range(num_layers)] if kvpp else None
     kv = torch.zeros((num_layers, num_groups), device="npu", dtype=torch.int32)
@@ -230,7 +231,8 @@ def _run_reused_buffer_pipeline(result_queue: multiprocessing.Queue, buffers: in
     load_wait_stream = torch.npu.Stream()
     num_layers = 48
     compute_stream = torch.npu.current_stream()
-    get_stream, put_stream, signal_stream = (torch.npu.Stream() for _ in range(3))
+    get_stream, put_stream = torch.npu.Stream(), torch.npu.Stream()
+    signal_stream = torch.npu.SyncLaunchStream()
     slots = torch.zeros((buffers, 2), device="npu", dtype=torch.int32)
     slot_bytes = slots[0].numel() * slots.element_size()
     observed = torch.empty((num_layers, 2), device="npu", dtype=torch.int32)
@@ -430,7 +432,7 @@ def test_reused_buffer_loads_wait_for_save_before_overwrite(buffers: int) -> Non
 
 def _run_reuse_get_failure(raises: bool, get_started, block_key: bool) -> None:
     torch.npu.set_device(0)
-    signal_stream = torch.npu.Stream()
+    signal_stream = torch.npu.SyncLaunchStream()
     output = torch.empty(1, device="npu")
     completion = LayerLoadCompletion(torch.npu.ExternalEvent(), signal_stream, torch.npu.Stream())
     completion.prepare()
@@ -502,7 +504,7 @@ def test_reuse_get_failure_exits_without_releasing_device_wait(raises, block_key
 def _run_async_reset_pipeline(result_queue: multiprocessing.Queue, multi_group: bool) -> None:
     torch.npu.set_device(0)
     streams = [torch.npu.Stream(), torch.npu.Stream()]
-    signal_stream, get_stream = torch.npu.Stream(), torch.npu.Stream()
+    signal_stream, get_stream = torch.npu.SyncLaunchStream(), torch.npu.Stream()
     kv = torch.zeros(1, device="npu", dtype=torch.int32)
     observed = torch.empty(16, device="npu", dtype=torch.int32)
     torch.npu.synchronize()

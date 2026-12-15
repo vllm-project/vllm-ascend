@@ -552,8 +552,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
-        # Keep the receiver's completion records independent of compute.
-        load_done_stream = torch.npu.Stream()
+        # A queued record can get stuck behind compute waiting for that same
+        # signal. Bypass the shared task queue only for completion records.
+        load_done_stream = torch.npu.SyncLaunchStream()
         load_wait_stream = torch.npu.Stream()
         self._layer_load_completions = {
             layer_id: LayerLoadCompletion(torch.npu.ExternalEvent(), load_done_stream, load_wait_stream)
@@ -1620,7 +1621,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 for completion in self._layer_load_completions.values()
                 if (stream := completion.wait(recv_thread.raise_if_failed)) is not None
             ]
-            streams = {stream for _, stream in consumed}
+            # Hashing an NPU stream can drain the task queue while holding the GIL,
+            # blocking the receiver from recording events that the queue needs.
+            streams = []
+            for _, stream in consumed:
+                if stream not in streams:
+                    streams.append(stream)
             async_stream = None
             if (
                 len(streams) == 1

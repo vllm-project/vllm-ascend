@@ -3,7 +3,7 @@ entries:
   - category: other
     text: >-
       Layerwise Memcache and Mooncake pooling supports multiple KV cache groups
-      and PIECEWISE graph execution without requiring --enforce-eager. Layer
-      loads are prefetched, and the host waits for each required load before
-      dispatching that layer. A failed multi-group or reused-buffer restore
-      terminates the worker rather than continuing with incomplete KV or state.
+      and PIECEWISE graph execution without requiring --enforce-eager.
+      The host can continue dispatching work while the NPU waits for
+      prefetched KV data. A failed multi-group or reused-buffer restore
+      terminates the worker to prevent use of incomplete KV or state.
