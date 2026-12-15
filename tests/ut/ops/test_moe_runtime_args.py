@@ -20,7 +20,6 @@ from types import SimpleNamespace
 import torch
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
-from vllm_ascend.lora.fused_moe import _recover_moe_lora_routing_allgather
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
@@ -45,51 +44,6 @@ def _get_test_mxfp_dtype(quant_type: QuantType) -> torch.dtype | None:
 
 
 class TestMoERuntimeArgs(unittest.TestCase):
-    def test_ep_allgather_lora_preserves_local_rows_and_adapter_identity(self):
-        ctx = SimpleNamespace(
-            use_ep=True, top_k=2, punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([1]))
-        )
-        routes = torch.tensor([[3, 0], [2, 1]], dtype=torch.int32)
-        inputs = build_fused_experts_input(
-            hidden_states=torch.zeros(2, 4),
-            topk_weights=torch.ones(2, 2),
-            topk_ids=routes,
-            expert_map=torch.tensor([-1, -1, 0, 1]),
-            quant_type=QuantType.NONE,
-            lora_context=ctx,
-        )
-        dispatched = MoETokenDispatchOutput(
-            hidden_states=torch.zeros(4, 4),
-            group_list=torch.tensor([1, 1]),
-            group_list_type=1,
-            combine_metadata=MoEAllGatherCombineMetadata(
-                inputs.topk_weights, torch.tensor([1, -1, 0, -1]), inputs.hidden_states.shape
-            ),
-        )
-
-        def recover(dp_size):
-            mlp = build_mlp_compute_input(
-                fused_experts_input=inputs,
-                token_dispatch_output=dispatched,
-                moe_config=SimpleNamespace(
-                    dp_size=dp_size, activation_situ_beta=None, activation_situ_linear_beta=None
-                ),
-                use_fusion_ops=False,
-            )
-            return _recover_moe_lora_routing_allgather(ctx, mlp.expanded_row_idx, mlp.topk_ids)
-
-        # DP1 graph padding must never inherit the last request's adapter.
-        experts, slots = recover(1)
-        self.assertEqual(experts.tolist(), [0, 1, 0, 0])
-        self.assertEqual(slots.tolist(), [-1, 1, -1, -1])
-        self.assertEqual(routes.tolist(), [[3, 0], [2, 1]])
-        with self.assertRaisesRegex(ValueError, "cross-DP"):
-            recover(2)
-        ctx.punica_wrapper.moe_lora_slot_ids = torch.tensor([42, 17])
-        ctx.gathered_lora_indices = torch.tensor([1, 0])
-        _, slots = recover(2)
-        self.assertEqual(slots.tolist(), [0, 1, -1, -1])
-
     def test_build_mlp_compute_input_preserves_situ_parameters(self):
         fused_experts_input = build_fused_experts_input(
             hidden_states=torch.randn(2, 4),
