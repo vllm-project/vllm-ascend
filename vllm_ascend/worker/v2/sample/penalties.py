@@ -53,8 +53,10 @@ def _penalties_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     # One program per vector core, each owning a contiguous run of the flattened
-    # (token, vocab_block) space.
-    start = tl.program_id(0) * tiles_per_worker
+    # (token, vocab_block) space. Widen to int64 so `token_idx * logits_stride`
+    # (= vocab_size) does not overflow int32 for large prefill batches; matches
+    # gumbel.py / categorical_sample.py.
+    start = tl.program_id(0).to(tl.int64) * tiles_per_worker
     end = tl.minimum(start + tiles_per_worker, total_tiles)
     if start >= end:
         return
