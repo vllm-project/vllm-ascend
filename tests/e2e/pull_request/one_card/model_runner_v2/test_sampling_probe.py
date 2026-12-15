@@ -40,7 +40,8 @@ def _build(name: str, toolkit: Path, folder: Path) -> Path:
         timeout=120,
     )
     subprocess.run(
-        ["g++", "-shared", "-Wl,-z,defs", str(obj), f"-L{toolkit}/lib64", "-lruntime", "-o", str(lib)],
+        # CANN 9.3 launch stubs reference Msprof* directly.
+        ["g++", "-shared", "-Wl,-z,defs", str(obj), f"-L{toolkit}/lib64", "-lruntime", "-lprofapi", "-o", str(lib)],
         check=True,
         timeout=30,
     )
