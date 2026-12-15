@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Worker-side implementation entry point for Mooncake pull transfers."""
 
+import hashlib
+import math
 import queue
 import threading
 import time
@@ -174,6 +176,19 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        dp_index = getattr(parallel_config, "data_parallel_index", None)
+        self._dp_index: int = dp_rank if dp_index is None else dp_index
+        self._deployment_id: str = self._resolve_deployment_id(
+            parallel_config=parallel_config,
+            dp_size_local=dp_size,
+            dp_index=self._dp_index,
+            local_engine_id=local_metadata.engine_id,
+        )
+        self._replica_selection_counters: LRUCache[str, int] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
+        self._remote_selection_phases: LRUCache[
+            str, tuple[MooncakeTransferMetadataGroups, dict[int, dict[tuple[int, int], int]]]
+        ] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
         assert self.local_metadata is not None
 
     def add_not_transfer_request(self, request_id: str) -> None:
@@ -231,14 +246,15 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
                 remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                base_selection_index = self._allocate_selection_index_offset(remote_engine_id, len(requests))
             except Exception:
                 # No READs have been submitted, so all requests can finish immediately.
-                logger.exception("Mooncake request metadata lookup failed for remote engine %s", remote_engine_id)
+                logger.exception("Mooncake request preparation failed for remote engine %s", remote_engine_id)
                 for request_id, request in requests.items():
                     self._finish_request(request_id, request, True)
                 return
 
-            for selection_index, (request_id, request) in enumerate(requests.items()):
+            for selection_index, (request_id, request) in enumerate(requests.items(), start=base_selection_index):
                 try:
                     futures, error = self._submit_transfer_group(
                         remote_engine_id, remote_metadata, {request_id: request}, selection_index
@@ -268,8 +284,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
                 remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                base_selection_index = self._allocate_selection_index_offset(remote_engine_id, len(requests))
                 future_to_task, submission_error = self._submit_transfer_group(
-                    remote_engine_id, remote_metadata, requests
+                    remote_engine_id, remote_metadata, requests, base_selection_index
                 )
                 for future in as_completed(future_to_task):
                     remote_pp_rank, remote_pcp_rank, remote_tp_rank, request_ids = future_to_task[future]
@@ -667,6 +684,171 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         head_index = tp_rank // replication_size
         return head_index, head_index + 1
 
+    @staticmethod
+    def _resolve_deployment_id(
+        *,
+        parallel_config: Any,
+        dp_size_local: int,
+        dp_index: int,
+        local_engine_id: str,
+    ) -> str:
+        """Return an identifier shared across all ranks and nodes of this Decode deployment."""
+        raw_dp_world_size = getattr(parallel_config, "data_parallel_size", None)
+        dp_world_size = (
+            raw_dp_world_size
+            if isinstance(raw_dp_world_size, int) and not isinstance(raw_dp_world_size, bool)
+            else dp_size_local
+        )
+        dp_suffix = f"_dp{dp_index}"
+        has_dp_suffix = bool(local_engine_id) and local_engine_id.endswith(dp_suffix)
+        # Dense DP calls reconfigure_for_independent_dp_rank(), resetting data_parallel_size
+        # and data_parallel_size_local to 1 while retaining data_parallel_index and the _dp{i} suffix.
+        is_dp = dp_world_size > 1 or dp_size_local > 1 or dp_index > 0 or has_dp_suffix
+        if is_dp:
+            raw_master_ip = getattr(parallel_config, "data_parallel_master_ip", "")
+            master_ip = raw_master_ip if isinstance(raw_master_ip, str) else ""
+            rpc_port = getattr(parallel_config, "data_parallel_rpc_port", None)
+            is_multinode_dp = dp_world_size > dp_size_local or master_ip not in ("", "127.0.0.1", "localhost", "::1")
+            if is_multinode_dp and master_ip and isinstance(rpc_port, int) and not isinstance(rpc_port, bool):
+                return f"dp:{master_ip}:{rpc_port}"
+            return local_engine_id.removesuffix(dp_suffix) if local_engine_id else ""
+        return local_engine_id
+
+    def _compute_layer_selection_phase(
+        self,
+        local_layer_index: int,
+        remote_layer_index: int,
+        pp_metadata: MooncakePPTransferMetadata,
+        *,
+        remote_pp_size: int,
+        remote_pcp_size: int,
+        remote_tp_size: int,
+    ) -> int:
+        """Return this worker's contiguous ordinal among peers competing for one layer's replica group.
+
+        Assumes aligned PP layer partitioning when Decode pp_size > remote_pp_size.
+        """
+        spec = self.kv_cache_specs[self.spec_indices[local_layer_index]]
+        shard_period = 1
+        local_dcp_size = 1
+        local_dcp_tp_size = 1
+        if isinstance(spec, MambaSpec):
+            local_tp_peers = self.tp_size if getattr(spec, "tp_replicated", False) else 1
+        elif is_circular_kv_cache_spec(spec) or isinstance(
+            spec, (MLAAttentionSpec, SlidingWindowMLASpec, FullAttentionSpec, SlidingWindowSpec)
+        ):
+            local_dcp_size, remote_dcp_size = self._get_attention_dcp_sizes(spec, remote_layer_index, pp_metadata)
+            local_dcp_tp_size = 1 if local_dcp_size == 1 else max(1, local_dcp_size // self.pcp_size)
+            remote_dcp_tp_size = 1 if remote_dcp_size == 1 else max(1, remote_dcp_size // remote_pcp_size)
+            if is_circular_kv_cache_spec(spec) or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                local_tp_peers = self.tp_size
+            else:
+                local_head_tp_size = max(1, self.tp_size // local_dcp_tp_size)
+                remote_head_tp_size = max(1, remote_tp_size // remote_dcp_tp_size)
+                total_num_kv_heads = self._infer_total_num_kv_heads(
+                    local_num_kv_heads=self.block_shapes[local_layer_index][0][0],
+                    remote_num_kv_heads=pp_metadata.block_shapes[remote_layer_index][0][0],
+                    local_pcp_size=self.pcp_size,
+                    remote_pcp_size=remote_pcp_size,
+                    remote_tp_size=remote_tp_size,
+                    local_dcp_size=local_dcp_size,
+                    remote_dcp_size=remote_dcp_size,
+                    fixed_total_num_kv_heads=None,
+                )
+                distinct_pieces = max(1, min(local_head_tp_size, remote_head_tp_size, total_num_kv_heads))
+                local_tp_peers = max(1, self.tp_size // distinct_pieces)
+
+            remote_indexer_rep = pp_metadata.indexer_replication_sizes[remote_layer_index]
+            is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
+                spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_rep > 1
+            )
+            parallel_config = getattr(self.vllm_config, "parallel_config", None)
+            local_interleave = getattr(parallel_config, "cp_kv_cache_interleave_size", None)
+            if local_interleave is None:
+                local_interleave = self.block_size
+            remote_interleave = pp_metadata.cp_kv_cache_interleave_size
+            if (
+                local_dcp_size > 1
+                and remote_dcp_size > 1
+                and not is_replicated_sfa_indexer
+                and local_interleave >= remote_interleave
+                and local_interleave % remote_interleave == 0
+            ):
+                ratio = local_interleave // remote_interleave
+                if remote_dcp_size % ratio == 0:
+                    shard_period = math.gcd(local_dcp_size, remote_dcp_size // ratio)
+        else:
+            local_tp_peers = 1
+
+        if shard_period > 1:
+            # With equal interleaves, consecutive blocks of `shard_period = gcd(local_dcp, remote_dcp)`
+            # local DCP shards read disjoint remote shards, while shards spaced by `shard_period`
+            # compete for the same remote shards and must take distinct replica phases.
+            local_dcp_rank = get_spec_dcp_rank(spec, self.dcp_rank, self.tp_rank) % local_dcp_size
+            bundles_per_dcp = max(1, local_dcp_size // shard_period)
+            local_dcp_groups = max(1, local_tp_peers // local_dcp_tp_size)
+            dcp_group_idx = (self.tp_rank // local_dcp_tp_size) % local_dcp_groups
+            local_group_size = local_dcp_groups * bundles_per_dcp
+            local_ordinal = dcp_group_idx * bundles_per_dcp + local_dcp_rank // shard_period
+        else:
+            local_group_size = local_tp_peers * self.pcp_size
+            local_ordinal = (self.tp_rank % local_tp_peers) * self.pcp_size + self.pcp_rank
+
+        pp_ratio = max(1, cdiv(self.pp_size, max(1, remote_pp_size)))
+        local_pp_in_group = self.pp_rank % pp_ratio
+        return (self._dp_index * pp_ratio + local_pp_in_group) * local_group_size + local_ordinal
+
+    def _get_pp_selection_phases(
+        self,
+        remote_engine_id: str,
+        remote_metadata: MooncakeTransferMetadataGroups,
+        remote_pp_rank: int,
+        layer_pairs: list[tuple[int, int]],
+    ) -> dict[tuple[int, int], int]:
+        """Return cached per-layer worker selection phases for one remote PP rank."""
+        if not isinstance(remote_metadata, MooncakeTransferMetadataGroups):
+            return {}
+        cached = self._remote_selection_phases.get(remote_engine_id)
+        if cached is not None and cached[0] is remote_metadata:
+            phases_by_pp = cached[1]
+        else:
+            phases_by_pp = {}
+            self._remote_selection_phases[remote_engine_id] = (remote_metadata, phases_by_pp)
+        phases = phases_by_pp.get(remote_pp_rank)
+        if phases is None:
+            pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
+            phases = {
+                layer_pair: self._compute_layer_selection_phase(
+                    layer_pair[0],
+                    layer_pair[1],
+                    pp_metadata,
+                    remote_pp_size=remote_metadata.pp_size,
+                    remote_pcp_size=remote_metadata.pcp_size,
+                    remote_tp_size=remote_metadata.tp_size,
+                )
+                for layer_pair in layer_pairs
+            }
+            phases_by_pp[remote_pp_rank] = phases
+        return phases
+
+    def _get_deployment_phase(self, remote_engine_id: str) -> int:
+        """Compute deterministic best-effort hash staggering across independent Decode deployments."""
+        if not self._deployment_id:
+            return 0
+        digest = hashlib.blake2b(
+            f"{remote_engine_id}|{self._deployment_id}".encode(),
+            digest_size=4,
+        ).digest()
+        return int.from_bytes(digest, "little")
+
+    def _allocate_selection_index_offset(self, remote_engine_id: str, count: int) -> int:
+        """Reserve `count` contiguous selection indices on the single receiving thread."""
+        current = self._replica_selection_counters.get(remote_engine_id)
+        if current is None:
+            current = self._get_deployment_phase(remote_engine_id)
+        self._replica_selection_counters[remote_engine_id] = current + count
+        return current
+
     def _submit_transfer_group(
         self,
         remote_engine_id: str,
@@ -699,6 +881,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
             for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
                 pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
+                layer_selection_phases = self._get_pp_selection_phases(
+                    remote_engine_id, remote_metadata, remote_pp_rank, layer_pairs
+                )
                 transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
                     pp_metadata,
                     layer_pairs,
@@ -708,6 +893,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     requests,
                     transfer_block_ids_by_spec,
                     selection_index_offset=selection_index_offset,
+                    layer_selection_phases=layer_selection_phases,
                 )
                 for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
                     request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]
@@ -750,6 +936,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             ],
         ],
         selection_index_offset: int = 0,
+        layer_selection_phases: dict[tuple[int, int], int] | None = None,
     ) -> tuple[
         dict[tuple[int, int], dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]]],
         dict[tuple[int, int], set[str]],
@@ -780,6 +967,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 local_dcp_size, layer_remote_dcp_size = self._get_attention_dcp_sizes(
                     spec, remote_layer_index, remote_metadata
                 )
+                layer_phase = layer_selection_phases.get(layer_pair, 0) if layer_selection_phases is not None else 0
                 cache_key = (
                     spec_index,
                     layer_remote_dcp_size,
@@ -793,6 +981,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         remote_metadata.block_size_scales[remote_layer_index][0],
                         remote_metadata.cp_kv_cache_interleave_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
+                        layer_phase,
                     ),
                 )
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
@@ -827,7 +1016,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         self.block_size_scales[local_layer_index][0],
                         remote_metadata.block_size_scales[remote_layer_index][0],
                         spec,
-                        selection_index,
+                        selection_index + layer_phase,
                         remote_metadata.cp_kv_cache_interleave_size,
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
