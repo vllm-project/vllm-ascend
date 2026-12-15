@@ -1076,10 +1076,8 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _initialize_pcp_o_proj(self) -> None:
         self._parallel_o_proj: ParallelOProjection | None = None
-        self.enable_pcp_o_proj_weight_sharding = False
         if not self.use_pcp:
             return
-        self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
         self._parallel_o_proj = ParallelOProjection(
             self.o_proj.input_size_per_partition,
             self.o_proj,
@@ -1090,7 +1088,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             project_full=self._project_o_proj_full,
             decode_sharded=self.is_pcp_decode_sharded,
         )
-        if self.enable_pcp_o_proj_weight_sharding:
+        if enable_pcp_o_proj_weight_sharding():
             try:
                 self._parallel_o_proj.prepare_weight_load(self.vllm_config)
             except (RuntimeError, ValueError) as exc:
@@ -1098,7 +1096,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                     "SFA-PCP O-projection weight sharding is unavailable (%s); using unsharded O-projection weights.",
                     exc,
                 )
-                self.enable_pcp_o_proj_weight_sharding = False
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:

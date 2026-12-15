@@ -190,8 +190,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
-        if self.use_pcp:
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         self.device = device
         self.max_num_reqs = get_cp_max_num_reqs(vllm_config)

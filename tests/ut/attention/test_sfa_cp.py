@@ -484,7 +484,6 @@ def test_sfa_pcp_weight_switch_uses_config_for_target_and_mtp(enabled, is_mtp_la
     ):
         impl._initialize_pcp_o_proj()
 
-    assert impl.enable_pcp_o_proj_weight_sharding is enabled
     assert impl._parallel_o_proj.config.group is pcp_group
     assert not impl._parallel_o_proj._load_prepared
     assert impl.o_proj.input_size_per_partition == 4
@@ -1928,10 +1927,9 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
         torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
 
 
-def _make_sfa_split_builder(use_pcp: bool, threshold: int = 1) -> AscendSFAMetadataBuilder:
+def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:
     builder = AscendSFAMetadataBuilder.__new__(AscendSFAMetadataBuilder)
     builder.speculative_config = None
-    builder.use_pcp = use_pcp
     builder.is_pcp_decode_sharded = False
     builder.decode_threshold = threshold
     builder.nope = False
@@ -1986,7 +1984,7 @@ def _make_sfa_split_common(query_lens, flags, actual, threshold, capture=False, 
 def test_sfa_split_counts_with_and_without_pcp(
     use_pcp, query_lens, flags, actual, threshold, capture, expected_without, expected_with
 ):
-    builder = _make_sfa_split_builder(use_pcp, threshold)
+    builder = _make_sfa_split_builder(threshold)
     common = _make_sfa_split_common(query_lens, flags, actual, threshold, capture)
     local_slots = common.slot_mapping
     if use_pcp and not capture:
@@ -2026,7 +2024,7 @@ def test_sfa_split_counts_with_and_without_pcp(
 
 @pytest.mark.parametrize("global_has_prefill", [False, True])
 def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_has_prefill):
-    builder = _make_sfa_split_builder(use_pcp=True)
+    builder = _make_sfa_split_builder()
     common = _make_sfa_split_common([1], [False], 1, 1, padded_tokens=2)
     common.slot_mapping = torch.tensor([0, -1, -1, -1])
     context = SimpleNamespace(
@@ -2058,7 +2056,7 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
 
 
 def test_sfa_pcp_builder_prepares_local_prolog_slots():
-    builder = _make_sfa_split_builder(use_pcp=True)
+    builder = _make_sfa_split_builder()
     common = _make_sfa_split_common([1, 2], [False, True], 3, 1, padded_tokens=4)
     common.slot_mapping = torch.tensor([0, 1, 2, -1, -1, -1, 3, -1])
     context = SimpleNamespace(global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([False, True])))

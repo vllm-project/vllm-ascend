@@ -49,7 +49,6 @@ def sfa_impl(request, monkeypatch):
     impl.o_proj_full_pools = {}
     impl.use_pcp = True
     impl.tp_size = 2
-    impl.enable_pcp_o_proj_weight_sharding = True
     impl.is_pcp_decode_sharded = False
     impl.o_proj = torch.nn.Module()
     impl.o_proj.input_size = 4
@@ -162,7 +161,6 @@ def test_sfa_pcp_forward_selects_batch_mode_before_attention(
     sfa_impl, monkeypatch, state, global_prefill, decode_sharded, switch_enabled, pcp_partitioned, expected_mode
 ):
     sfa_impl.is_pcp_decode_sharded = decode_sharded
-    sfa_impl.enable_pcp_o_proj_weight_sharding = switch_enabled
     if not switch_enabled:
         sfa_impl._parallel_o_proj = _make_projection(sfa_impl.o_proj)
     projection = sfa_impl._parallel_o_proj

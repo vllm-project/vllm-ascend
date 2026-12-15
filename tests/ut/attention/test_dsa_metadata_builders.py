@@ -34,7 +34,6 @@ def make_builder(cls, ratio=0):
         model_config=builder.model_config,
         compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False)),
     )
-    builder.use_pcp = True
     builder._device_metadata_enabled = False
     builder.compressor_metadata_buffers = None
     builder._sas_variant_buffers = {}
