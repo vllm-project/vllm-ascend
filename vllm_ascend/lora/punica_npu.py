@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable
+from contextvars import ContextVar
 
 import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
@@ -9,6 +10,9 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+# Only set during the extra logits projections for prompt scoring.
+prompt_lora_start: ContextVar[int | None] = ContextVar("prompt_lora_start", default=None)
 
 
 # The platforms that are compatible with the PyTorch-native implementation can
@@ -613,12 +617,28 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             scale (float): Scaling factor.
             buffer (Optional[torch.Tensor]):Default to None.
         """
+        # Prompt logprobs can project more rows than the sampler mapping
+        # covers. A base-only batch has no delta, so never read the unused
+        # tail of _sampler_indices. Keep the ops in graphs for adapter replay.
+        if self.no_lora and not self._in_graph_mode():
+            return
+
         y_org = y
         y = y.view(-1, y.shape[-1])
         x = x.view(-1, x.shape[-1])
         r = lora_b_stacked.size(-1)
 
-        indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+        # Prompt chunks can be shorter than the sampler mapping, so the
+        # number of rows alone cannot distinguish these two projections.
+        start = prompt_lora_start.get()
+        if start is None:
+            indices = self.sampler_indices[: x.size(0)]
+            # LM-head TP can pad the sampled projection for a collective.
+            # Only those extra rows are discarded by the runner.
+            if indices.size(0) < x.size(0):
+                indices = torch.nn.functional.pad(indices, (0, x.size(0) - indices.size(0)), value=-1)
+        else:
+            indices = self.token_lora_indices.narrow(0, start, x.size(0))
 
         if y.size(1) < r:
             # Ascend bgmv_expand requires hidden_out >= hidden_in (LoRA rank).

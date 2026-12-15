@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -199,3 +200,23 @@ def test_qwen35_4b_named_multi_lora_mtp_aclgraph(
         print(f"mix-lora-a: {text_a!r}")
         print(f"mix-lora-b: {text_b!r}")
         assert text_a != text_b, f"named LoRA routing collapsed: {text_a!r}"
+
+        # One active adapter, one sampler slot, but 20 prompt logits rows.
+        tokens = list(range(1000, 1020))
+        response = requests.post(
+            server.url_for("v1", "completions"),
+            json={
+                "model": "mix-lora-b",
+                "prompt": tokens,
+                "add_special_tokens": False,
+                "prompt_logprobs": 1,
+                "temperature": 0.0,
+                "max_tokens": 1,
+            },
+            timeout=600,
+        )
+        response.raise_for_status()
+        scores = response.json()["choices"][0]["prompt_logprobs"]
+        assert len(scores) == len(tokens) and scores[0] is None
+        for token, row in zip(tokens[1:], scores[1:]):
+            assert math.isfinite(row[str(token)]["logprob"])

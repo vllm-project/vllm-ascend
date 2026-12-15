@@ -1,0 +1,4 @@
+pr: 26133
+entries:
+  - category: bugfix
+    text: Fixed a crash during startup with LoRA enabled and incorrect adapter selection or crashes when requesting `prompt_logprobs` with LoRA.

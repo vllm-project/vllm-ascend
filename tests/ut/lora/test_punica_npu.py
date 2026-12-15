@@ -25,6 +25,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.lora import lora_ops
 from vllm_ascend.lora.punica_npu import PunicaWrapperNPU
+from vllm_ascend.worker.v2.lora import LoRAPromptLogprobsWorker
 
 
 def _make_wrapper(
@@ -379,15 +380,66 @@ def test_add_lora_fused_moe_scales_shrink_buffer_by_routed_weight() -> None:
     torch.testing.assert_close(delta, torch.tensor([[1.0, 1.0], [3.0, 3.0]]))
 
 
-def test_add_lora_logits_uses_sampler_indices() -> None:
-    wrapper = _make_wrapper()
+@pytest.mark.parametrize(("no_lora", "capturing"), [(False, False), (True, True)])
+def test_add_lora_logits_uses_sampler_indices(no_lora: bool, capturing: bool) -> None:
+    wrapper = _make_wrapper(no_lora=no_lora, capturing=capturing)
+    if no_lora:
+        wrapper._sampler_indices[:2] = -1
     y = torch.zeros(2, 8)
     x = torch.ones(2, 4)
     a = torch.ones(3, 4, 4)
     b = torch.ones(3, 8, 4)
     wrapper.add_lora_logits(y, x, a, b, 0.5)
-    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], torch.tensor([1, 0]))
+    assert torch.equal(wrapper.bgmv_shrink.call_args.args[3], wrapper.sampler_indices)
     wrapper.bgmv_expand.assert_called_once()
+
+
+def test_padded_sampled_logits_ignore_collective_padding() -> None:
+    wrapper = _make_wrapper()
+    wrapper._sampler_indices = torch.tensor([1, 0, 99, 99])
+    wrapper.add_lora_logits(torch.zeros(4, 8), torch.ones(4, 4), torch.ones(2, 4, 4), torch.ones(2, 8, 4), 1.0)
+    assert wrapper.bgmv_shrink.call_args.args[3].tolist() == [1, 0, -1, -1]
+    assert wrapper._sampler_indices.tolist() == [1, 0, 99, 99]
+
+
+def test_base_only_prompt_logprobs_skip_unmapped_sampler_rows() -> None:
+    wrapper = _make_wrapper(is_prefill=True, no_lora=True)
+    # Two requests with two prompt tokens each. Only two sampler rows
+    # were populated. The tail can contain arbitrary out-of-range slots.
+    wrapper.indices_len[:2] = [4, 2]
+    wrapper._token_lora_indices.fill_(-1)
+    wrapper._sampler_indices = torch.tensor([-1, -1, 99, 99])
+    logits = torch.randn(4, 8)
+    original = logits.clone()
+    wrapper.add_lora_logits(logits, torch.ones(4, 4), torch.ones(3, 4, 4), torch.ones(3, 8, 4), 1.0)
+    wrapper.bgmv_shrink.assert_not_called()
+    wrapper.bgmv_expand.assert_not_called()
+    torch.testing.assert_close(logits, original)
+
+
+@pytest.mark.parametrize("method", ["compute_prompt_logprobs", "compute_prompt_token_id_logprobs"])
+def test_prompt_logits_use_token_slots_for_each_chunk(method: str) -> None:
+    wrapper = _make_wrapper(is_prefill=True)
+    wrapper.indices_len[:2] = [6, 3]
+    wrapper._token_lora_indices = torch.tensor([1, 1, 1, -1, 0, 0])
+    wrapper._sampler_indices = torch.tensor([1, -1, 0, 99, 99, 99])
+    hidden = torch.ones(8, 4)[2:]
+    worker = LoRAPromptLogprobsWorker(3, torch.device("cpu"))
+
+    def project(x):
+        y = torch.zeros(len(x), 8)
+        wrapper.add_lora_logits(y, x, torch.ones(2, 4, 4), torch.ones(2, 8, 4), 1.0)
+        return wrapper.bgmv_shrink.call_args.args[3].tolist()
+
+    def score(logits_fn, states):
+        assert logits_fn(states) == [1, 1, 1, -1, 0, 0]
+        assert logits_fn(states[:3]) == [1, 1, 1]
+        assert logits_fn(states[3:]) == [-1, 0, 0]
+        assert logits_fn(states[4:5]) == [0]
+
+    with patch(f"vllm_ascend.worker.v2.lora.PromptLogprobsWorker.{method}", side_effect=score, create=True):
+        getattr(worker, method)(project, hidden)
+    assert project(hidden[:3]) == [1, -1, 0]
 
 
 def test_punica_wrapper_is_collected_from_global_registry() -> None:
