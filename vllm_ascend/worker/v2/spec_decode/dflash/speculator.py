@@ -215,6 +215,18 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 first_positions = self.sample_pos[: num_reqs * stride : stride] - 1
                 for builder in self._windowed_flashmla_builders:
                     stack.enter_context(builder.limit_query_positions(first_positions, self.max_model_len))
+            elif (
+                use_band
+                and self.use_a3_mla_sink
+                and batch_desc.cg_mode == CUDAGraphMode.FULL
+                and self.draft_max_seq_len < self.max_model_len
+                and num_reqs == num_reqs_padded
+                and num_tokens == num_reqs * step
+            ):
+                # prepare_dflash_inputs writes a full query block per request.
+                # Below the model limit every row owns a visible causal key.
+                for builder in self._windowed_flashmla_builders:
+                    stack.enter_context(builder.uniform_window_queries(num_reqs, num_tokens))
             if use_fia or use_band:
                 stack.enter_context(
                     build_attn_metadata_factory(
@@ -305,12 +317,13 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             target_input_buffers,
             target_attn_groups,
         )
-        self._context_slot_mappings = torch.zeros(
-            len(self.draft_kv_cache_group_ids),
-            self.max_num_tokens,
-            dtype=torch.int32,
-            device=self.device,
-        )
+        if getattr(self.model, "context_slot_dtype", None) is not torch.int64:
+            self._context_slot_mappings = torch.zeros(
+                len(self.draft_kv_cache_group_ids),
+                self.max_num_tokens,
+                dtype=torch.int32,
+                device=self.device,
+            )
         # npu needs attn_backends to update full graph params in run_fullgraph.
         attn_backends: dict[str, type[AttentionBackend]] = {}
         get_layer_names = getattr(self.model, "get_draft_kv_cache_layer_names", None)
