@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Qwen MXFP target weight transfer over packed HCCL."""
+"""Qwen MXFP target weight transfer over HCCL."""
 
 import pytest
 
@@ -11,6 +11,6 @@ from vllm_ascend.utils import is_950
 
 
 @pytest.mark.skipif(not is_950(), reason="MXFP weight transfer requires Ascend 950")
-@pytest.mark.parametrize(("case", "packed", "reload_mode"), pytest_qwen_mxfp_reload_cases(packed=True))
+@pytest.mark.parametrize(("case", "packed", "reload_mode"), pytest_qwen_mxfp_reload_cases("hccl"))
 def test_hccl_quant_weight_transfer(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
     run_hccl_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
