@@ -34,15 +34,14 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
-from vllm_ascend.ops.triton.fla.utils import (
+from vllm_ascend.ops.gdn_metadata import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
     prepare_final_chunk_indices,
     prepare_update_chunk_offsets,
 )
-from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.utils import get_mamba_cache_mode, supports_triton, vllm_version_is
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
@@ -52,6 +51,16 @@ _GDN_CUMSUM_WORKING_SET = 2**18
 # Accepted-token counts are one-based. The zero-length query segment makes
 # graph-padding rows no-ops, while 1 keeps their count valid for GDN kernels.
 _GDN_GRAPH_DUMMY_ACCEPTED_TOKEN_COUNT = 1
+
+
+def prepare_gdn(*args, **kwargs):
+    # This builder is also imported by native 310P workers that never use the
+    # common fused metadata kernel. Keep its launcher outside that import path.
+    if not supports_triton():
+        raise RuntimeError("Fused GDN metadata preparation requires Triton on supported hardware")
+    from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn as triton_prepare_gdn
+
+    return triton_prepare_gdn(*args, **kwargs)
 
 
 def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
