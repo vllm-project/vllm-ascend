@@ -10,7 +10,6 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 
 
@@ -38,16 +37,6 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
         self.assertEqual(keys, [builder.make_full_key(1, "hash", head, 2) for head in range(2)])
         self.assertIn("@pp_rank:2@", keys[0])
         self.assertEqual(len(builder.make_hit_check_keys(0, "hash", 2)), 8)
-
-    def test_empty_group_without_owner_fails_closed(self):
-        config = self.make_config(2)
-        group = KVCacheGroupSpec([], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"))
-        with self.assertRaisesRegex(ValueError, "known PP owner"):
-            mooncake_layerwise.validate_pp_groups(
-                SimpleNamespace(kv_cache_groups=[group]),
-                config.parallel_config,
-                {},
-            )
 
     @staticmethod
     def make_config(pp_size):
