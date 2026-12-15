@@ -1732,14 +1732,14 @@ class TestLookupKeyClient(unittest.TestCase):
         mock_socket = MagicMock()
         mock_make_socket.return_value = mock_socket
         mock_socket.recv_multipart.return_value = [b"ok"]
-        mock_encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"lazy"], [b"hashes"]]
+        mock_encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"lazy-and-hashes"]]
 
         client = LookupKeyClient(config, rpc_port_bias=2)
         self.assertTrue(client.remove(64, [b"\xaa\xbb"], kv_cache_group_ids=[1], lazy=True))
         frames = mock_socket.send_multipart.call_args.args[0]
         self.assertEqual(frames[0], b"ascend_remove_v1")
         self.assertEqual(int.from_bytes(frames[1], "big"), 64)
-        self.assertEqual(frames[-1], b"hashes")
+        self.assertEqual(frames[-1], b"lazy-and-hashes")
         client.close()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
@@ -1754,7 +1754,7 @@ class TestLookupKeyClient(unittest.TestCase):
         mock_socket = MagicMock()
         mock_make_socket.return_value = mock_socket
         mock_socket.recv_multipart.side_effect = ZMQError("timeout")
-        mock_encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"lazy"], [b"hashes"]]
+        mock_encoder_cls.return_value.encode.side_effect = [[b"groups"], [b"lazy-and-hashes"]]
 
         client = LookupKeyClient(config, rpc_port_bias=2)
         self.assertFalse(client.remove(64, [b"\xaa\xbb"], lazy=False))
@@ -1826,7 +1826,7 @@ class TestLookupKeyClient(unittest.TestCase):
         first_client.closed = True
         scheduler.remove(64, [b"h"], lazy=False)
         self.assertIs(scheduler.client_spm_remove, second_client)
-        self.assertEqual(mock_client_cls.call_count, 4)
+        self.assertEqual(mock_client_cls.call_count, 2)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.ReqMeta.from_request_tracker")
     def test_prefetch_request_uses_current_req_meta_fields(self, mock_from_meta):
@@ -1861,7 +1861,7 @@ class TestLookupKeyClient(unittest.TestCase):
         self.assertNotIn("kv_cache_group_families", kwargs)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.make_zmq_socket")
-    @patch("vllm_ascend.distributed.kv_transfer/kv_pool.ascend_store.lookup_key.zmq.Context")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.zmq.Context")
     def test_close_is_idempotent_and_terminates_context(self, mock_context_cls, mock_make_socket):
         config = MagicMock()
         config.parallel_config.data_parallel_rank = 0

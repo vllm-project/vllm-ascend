@@ -167,15 +167,16 @@ class LookupKeyClient:
             return False
 
         kv_cache_group_ids = kv_cache_group_ids or [0]
-        hash_frames = self.encoder.encode([h.hex() for h in block_hashes])
-        lazy_frames = self.encoder.encode(lazy)
+        # Encode lazy and hashes as one tuple so the server can decode both
+        # from a single msgpack payload. MsgpackDecoder only interprets the
+        # first frame of a multi-frame sequence as the primary payload.
+        payload_frames = self.encoder.encode((lazy, [h.hex() for h in block_hashes]))
         group_frames = self.encoder.encode(kv_cache_group_ids)
         all_frames = [
             REMOVE_MSG,
             token_len.to_bytes(_LOOKUP_INT_BYTES_LEN, byteorder="big"),
             *group_frames,
-            *lazy_frames,
-            *hash_frames,
+            *payload_frames,
         ]
         try:
             self.socket.send_multipart(all_frames, copy=False)

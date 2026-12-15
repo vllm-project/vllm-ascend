@@ -32,6 +32,8 @@ class AscendAgentHintBackend(AgentHintBackend):
 
     def create_agent_hint_manager(self, context: AgentHintManagerContext) -> AgentHintManager:
         if not AgentHintConfig.from_vllm_config(context.vllm_config).enabled:
+            raise ValueError("Agent Hint requires additional_config.agent_hint_config.enabled=true.")
+        if not context.vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("Agent Hint requires prefix caching; enable it with --enable-prefix-caching.")
 
         connector = context.connector

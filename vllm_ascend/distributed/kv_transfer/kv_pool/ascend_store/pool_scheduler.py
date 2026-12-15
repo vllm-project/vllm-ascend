@@ -239,7 +239,8 @@ class BaseKVPoolScheduler(ABC):
 
     def get_lookup_client(self) -> LookupKeyClient:
         """Lazily create or rebuild the scheduler's normal lookup socket."""
-        self.get_lookup_client()
+        if self.client is None or self.client.closed:
+            self.client = LookupKeyClient(self.vllm_config)
         return self.client
 
     def get_spm_lookup_client(self) -> LookupKeyClient:
@@ -1205,8 +1206,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 token_len = self._floor_to_cache_transfer_granularity(token_len)
         if token_len < self.cache_transfer_granularity or num_computed_tokens >= token_len:
             return None
-        if self.client is None or self.client.closed:
-            self.client = LookupKeyClient(self.vllm_config)
+        self.get_lookup_client()
         if AgentHintConfig.from_vllm_config(self.vllm_config).enabled:
             self.get_spm_remove_client()
         kwargs = {}

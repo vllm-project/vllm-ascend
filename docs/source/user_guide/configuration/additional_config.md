@@ -40,7 +40,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
-| `agent_hint_config` | dict | `{}` (disabled) | Session-aware Agent Hint KV-cache management. Requires the companion vLLM Agent Hint extension. See [Agent Hint configuration](#agent-hint-configuration). |
+| `agent_hint_config` | dict | `{}` (disabled) | Session-aware Agent Hint KV-cache management. vllm-ascend installs the required vLLM compatibility patch. See [Agent Hint configuration](#agent-hint-configuration). |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
@@ -312,11 +312,11 @@ for the advanced STAIR fields and their defaults.
 <span id="agent-hint-configuration"></span>**agent_hint_config**
 
 Agent Hint provides session-aware management of offloaded KV cache and prefetch.
-It is disabled by default and requires the companion vLLM Agent Hint extension
-(scheduler lifecycle hooks and management-request support), prefix caching, and
-an AscendStore connector using a supported Memcache/Mooncake backend. On stock
-vLLM the plugin remains loadable, but Agent Hint is unavailable because the
-required vLLM extension points do not exist.
+It is disabled by default and requires prefix caching and an AscendStore
+connector using a supported Memcache/Mooncake backend. vllm-ascend installs a
+compatibility patch that provides the vLLM scheduler lifecycle hooks,
+management-request transport, and Agent Hint block-queue extension points on the
+supported vLLM main.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

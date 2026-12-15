@@ -94,15 +94,13 @@ def register_connector():
 def register_agent_hint():
     _ensure_global_patch()
 
-    import importlib.util
-
-    if importlib.util.find_spec("vllm.v1.core.agent_hint_manager") is None:
+    try:
+        from vllm.v1.core.agent_hint_manager import register_agent_hint_backend
+    except ModuleNotFoundError:
         # Agent Hint lifecycle hooks and management requests are provided by
         # the companion vLLM patch. Stock vLLM has neither extension point, so
         # keep the general plugin loadable and leave the backend unregistered.
         return
-
-    from vllm.v1.core.agent_hint_manager import register_agent_hint_backend
 
     from vllm_ascend.core.agent_hint import ASCEND_AGENT_HINT_BACKEND
 
