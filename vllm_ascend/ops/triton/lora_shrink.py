@@ -23,7 +23,8 @@ def _launch(kernel, grid, tensors, *params):
     x, w, ids = tensors[:3]
     out = tensors[-1]
     # The optional fourth input is lengths, or B with the same dtype as A.
-    extra = tensors[3] if len(tensors) == 5 else None
+    extra = tensors[3] if len(tensors) >= 5 else None
+    starts = tensors[4] if len(tensors) == 6 else None
     key = (
         kernel,
         grid,
@@ -37,6 +38,7 @@ def _launch(kernel, grid, tensors, *params):
         ids.data_ptr() % 16,
         out.data_ptr() % 16,
         None if extra is None else extra.data_ptr() % 16,
+        None if starts is None else starts.data_ptr() % 16,
     )
     run = _launchers.get(key)
     if run is not None:
@@ -154,30 +156,40 @@ def _bgmv_dot_kernel(
     tl.store(dest, selected * scale, mask=live[:, None] & (j[None, :] < RANK))
 
 
+def _segment_starts(lengths, starts):
+    # Segment zero always starts at zero. Its pointer is masked in _segment.
+    if lengths.numel() == 1:
+        return lengths
+    if (
+        starts is not None
+        and starts.shape == lengths.shape
+        and starts.device == lengths.device
+        and starts.dtype == torch.int64
+        and starts.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and not torch.npu.is_current_stream_capturing()
+    ):
+        return starts
+    # A direct graph replay may only refresh lengths. Scan once per
+    # projection on device, never once per output tile.
+    return lengths.cumsum(0) - lengths
+
+
 @triton.jit
-def _segment(ids_ptr, lengths_ptr, seq, rows, SINGLE: tl.constexpr = False):
-    # Use the same length prefix in both projections. A replay can have
-    # fewer live segments than capture, leaving stale offsets and slots.
-    if SINGLE:
-        first = tl.full((), 0, tl.int64)
-    else:
-        # Keep the reduction outside the dynamic loop for A5.
-        partial = tl.zeros((128,), tl.int64)
-        for begin in range(0, seq, 128):
-            idx = begin + tl.arange(0, 128)
-            partial += tl.load(lengths_ptr + idx, mask=idx < seq, other=0)
-        first = tl.sum(partial, axis=0)
+def _segment(ids_ptr, lengths_ptr, starts_ptr, seq, rows):
+    first = tl.load(starts_ptr + seq, mask=seq > 0, other=0)
     size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
-    slot = tl.load(ids_ptr + seq, mask=size > 0, other=-1)
+    slot = tl.load(ids_ptr + seq, mask=(first >= 0) & (size > 0), other=-1)
     return first, size.to(tl.int32), slot
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "tiles"])
 def _sgmv_dot_kernel(
     x_ptr,
     a_ptr,
     ids_ptr,
     lengths_ptr,
+    starts_ptr,
     out_ptr,
     scale,
     rows,
@@ -189,11 +201,10 @@ def _sgmv_dot_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    SINGLE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     seq, block = pid // tiles, pid % tiles
-    first, size, slot = _segment(ids_ptr, lengths_ptr, seq, rows, SINGLE)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, starts_ptr, seq, rows)
     if (slot < 0) | (slot >= slots) | (first >= rows) | (size <= 0):
         return
     # A replay can have a longer segment than capture, with the same total T.
@@ -223,12 +234,13 @@ def _sgmv_dot_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "tiles"])
 def _sgmv_vector_kernel(
     x_ptr,
     a_ptr,
     ids_ptr,
     lengths_ptr,
+    starts_ptr,
     out_ptr,
     scale,
     rows,
@@ -241,7 +253,7 @@ def _sgmv_vector_kernel(
 ):
     pid = tl.program_id(0)
     seq, block = pid // tiles, pid % tiles
-    first, size, slot = _segment(ids_ptr, lengths_ptr, seq, rows)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, starts_ptr, seq, rows)
     local, r = block // RANK, block % RANK
     row = first + local
     if (slot >= 0) & (slot < slots) & (local < size) & (row >= 0) & (row < rows):
@@ -298,7 +310,8 @@ def _launch_bgmv(x, a, ids, out, scale):
         )
 
 
-def _launch_sgmv(x, a, ids, lengths, out, scale, max_len):
+def _launch_sgmv(x, a, ids, lengths, out, scale, max_len, starts=None):
+    starts = _segment_starts(lengths, starts)
     rows, hidden = x.shape
     rank = out.size(1)
     if rows <= 4:
@@ -308,6 +321,7 @@ def _launch_sgmv(x, a, ids, lengths, out, scale, max_len):
             a,
             ids,
             lengths,
+            starts,
             out,
             scale,
             rows,
@@ -327,7 +341,7 @@ def _launch_sgmv(x, a, ids, lengths, out, scale, max_len):
     _launch(
         _sgmv_dot_kernel,
         ids.numel() * tiles,
-        (x, a, ids, lengths, out),
+        (x, a, ids, lengths, starts, out),
         float(scale),
         rows,
         a.size(0),
@@ -338,7 +352,6 @@ def _launch_sgmv(x, a, ids, lengths, out, scale, max_len):
         block_m,
         max(rank, 16),
         256,
-        ids.numel() == 1,
     )
 
 
@@ -350,6 +363,7 @@ def try_lora_shrink(
     scale: float,
     lengths: torch.Tensor | None = None,
     max_len: int = 0,
+    starts: torch.Tensor | None = None,
 ) -> bool:
     """Write active FP32 rows in place, returning False before launch on unsupported layouts.
 
@@ -396,5 +410,5 @@ def try_lora_shrink(
             or (rows <= 4 and ids.numel() * rows * rank > _MAX_GRID)
         ):
             return False
-        _launch_sgmv(x, a, ids, lengths, out, scale, max_len)
+        _launch_sgmv(x, a, ids, lengths, out, scale, max_len, starts)
     return True

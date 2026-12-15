@@ -6,6 +6,43 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 
+def warmup_linear(seen, x, y, weights_a, weights_b, widths, scale, add_inputs, max_seqs):
+    """Exercise the other launch shapes with inactive IDs during the model profile."""
+    from vllm_ascend.ops.triton.lora_expand import try_bgmv_linear, try_lora_expand
+    from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
+
+    # The MC2 profile can run a smaller batch before the main profile.
+    limit = min(x.size(0), 257)
+    key = (x.device, x.dtype, y.dtype, x.size(1), widths, weights_a[0].shape, weights_a[0].dtype, add_inputs, limit)
+    if key in seen:
+        return
+    # Reuse the profiled tensors. No adapter is selected, so the launches
+    # preserve both the dummy forward's output and the live routing buffers.
+    ids = torch.full((limit,), -1, dtype=torch.long, device=x.device)
+    fused = add_inputs and try_bgmv_linear(x[:1], weights_a, weights_b, y[:1], ids[:1], scale, widths)
+    # Match the row thresholds in _launch_bgmv, _launch_sgmv and _launch_expand.
+    # Five rows cover the first non-fused decode and 257 the long rank-8 prefill.
+    decode_sizes = (1, 4, 5, 16, 32, 64, 129, 256)
+    prefill_sizes = (4, 8, 32, 64, 257)
+    offset = 0
+    for a, b, width in zip(weights_a, weights_b, widths):
+        z = torch.empty((limit, a.size(-2)), dtype=torch.float32, device=x.device)
+        # Cover vector, grouped-row and dot schedules reachable by this model.
+        for rows in decode_sizes:
+            if rows > min(limit, max_seqs) or (fused and rows <= 4):
+                continue
+            try_lora_shrink(x[:rows], a, z[:rows], ids[:rows], scale)
+            try_lora_expand(z[:rows], b, y[:rows], ids[:rows], offset, width, add_inputs)
+        for rows in prefill_sizes:
+            if rows > limit or (fused and rows <= 4):
+                continue
+            lengths = torch.full_like(ids[:1], rows)
+            try_lora_shrink(x[:rows], a, z[:rows], ids[:1], scale, lengths, rows)
+            try_lora_expand(z[:rows], b, y[:rows], ids[:1], offset, width, add_inputs, lengths, rows)
+        offset += width
+    seen.add(key)
+
+
 def _torch_project(x, weight, out, ids, lengths, scale, add_inputs):
     """Static-shape fallback without a per-token copy of the full adapter bank."""
     # Bound the FP32 gather for large vocabularies and expert matrices.
@@ -32,19 +69,19 @@ def _torch_project(x, weight, out, ids, lengths, scale, add_inputs):
         target.copy_(torch.where(active[:, None], value.to(target.dtype), target))
 
 
-def _project(x, weight, y, ids, offset, width, *, lengths=None, max_len=0, scale=None, add_inputs=False):
+def _project(x, weight, y, ids, offset, width, *, lengths=None, starts=None, max_len=0, scale=None, add_inputs=False):
     # The Triton entry points validate the full layout before launching.
     # Only redo the generic shape checks when using the Torch implementation.
     if HAS_TRITON and x.device.type == "npu" and x.numel() and width and ids.numel():
         if scale is not None:
             from vllm_ascend.ops.triton.lora_shrink import try_lora_shrink
 
-            if try_lora_shrink(x, weight, y, ids, scale, lengths, max_len):
+            if try_lora_shrink(x, weight, y, ids, scale, lengths, max_len, starts):
                 return
         else:
             from vllm_ascend.ops.triton.lora_expand import try_lora_expand
 
-            if try_lora_expand(x, weight, y, ids, offset, width, add_inputs, lengths, max_len):
+            if try_lora_expand(x, weight, y, ids, offset, width, add_inputs, lengths, max_len, starts):
                 return
 
     if weight.ndim == 4 and weight.size(1) == 1:
@@ -109,6 +146,7 @@ def sgmv_shrink(
         0,
         output_tensor.size(1),
         lengths=seq_len_tensor,
+        starts=b_seq_start_loc,
         max_len=max_seq_length,
         scale=scaling,
     )
@@ -161,6 +199,7 @@ def sgmv_expand(
         0,
         width,
         lengths=seq_len_tensor,
+        starts=b_seq_start_loc,
         max_len=max_seq_length,
         add_inputs=add_inputs,
     )
@@ -189,6 +228,7 @@ def sgmv_expand_slice(
         slice_offset,
         slice_size,
         lengths=seq_len_tensor,
+        starts=b_seq_start_loc,
         max_len=max_seq_length,
         add_inputs=add_inputs,
     )

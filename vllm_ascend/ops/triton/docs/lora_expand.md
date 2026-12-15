@@ -22,12 +22,13 @@
 | add_inputs | Attribute | Accumulate if true, replace otherwise | bool | Scalar |
 | lengths | Input | Segment lengths for SGMV, absent for BGMV | int64 | [segments] |
 | max_len | Attribute | SGMV launch hint | int | Scalar |
+| starts | Input | Optional exclusive prefix of lengths for Eager SGMV | int64 | [segments] |
 
 ## Constraints
 
 - All tensors share an NPU. The output does not overlap the inputs. R is 8, 16, 32 or 64. Width may be smaller than R. The slice must fit the destination and span at most V columns. The full form uses the common prefix of V and W to handle vocabulary padding.
 - A negative ID leaves the row unchanged, including in replacement mode. Valid slots are less than S. Routing tensors are contiguous. The [Shrink metadata contract](lora_shrink.md) applies to replay. Empty projections are no-ops.
-- Rank, width, dtype, tile sizes, accumulation mode and the small dot kernel's slot count specialize the JIT. The token count, row stride, slice offset and segment count feed runtime arithmetic or the launch grid. Changing slot values needs no recompilation.
+- Rank, width, dtype, tile sizes and the small dot kernel's slot count specialize the JIT. The token count, row stride, slice offset and segment count feed runtime arithmetic or the launch grid. Changing slot values or switching between overwrite and accumulation reuses the same kernel. The write mode masks the load of the previous output.
 
 ## Small Eager batches
 

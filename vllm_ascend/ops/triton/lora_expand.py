@@ -5,22 +5,23 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _launch, _launch_sgmv, _segment
+from vllm_ascend.ops.triton.lora_shrink import _MAX_GRID, _launch, _launch_sgmv, _segment, _segment_starts
 
 
 @triton.jit
-def _write_output(dest, value, mask, ADD: tl.constexpr):
-    if ADD:
-        value += tl.load(dest, mask=mask, other=0.0).to(tl.float32)
-    tl.store(dest, value, mask=mask)
+def _write_output(dest, value, mask, add_inputs):
+    # Mask the read itself so overwrite never consumes an uninitialized output.
+    previous = tl.load(dest, mask=mask & (add_inputs != 0), other=0.0)
+    tl.store(dest, value + previous.to(tl.float32), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "tiles", "add_inputs"])
 def _expand_vector_kernel(
     z_ptr,
     b_ptr,
     ids_ptr,
     lengths_ptr,
+    starts_ptr,
     y_ptr,
     rows,
     slots,
@@ -31,8 +32,7 @@ def _expand_vector_kernel(
     WIDTH: tl.constexpr,
     RANK: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    ADD: tl.constexpr,
-    SINGLE: tl.constexpr,
+    add_inputs,
 ):
     # A BGMV row is a segment of length one. Both layouts use the same
     # reduction for narrow slices, short segments and small decode batches.
@@ -44,7 +44,7 @@ def _expand_vector_kernel(
         start = pid
         step = tl.num_programs(0)
     else:
-        first, size, segment_slot = _segment(ids_ptr, lengths_ptr, pid // tiles, rows, SINGLE)
+        first, size, segment_slot = _segment(ids_ptr, lengths_ptr, starts_ptr, pid // tiles, rows)
         if (size <= 0) | (first >= rows):
             return
         start = pid % tiles
@@ -66,10 +66,10 @@ def _expand_vector_kernel(
                 other=0.0,
             )
             delta = tl.sum(z[None, :] * b.to(tl.float32), axis=1)
-            _write_output(y_ptr + row * stride + offset + col, delta, col < WIDTH, ADD)
+            _write_output(y_ptr + row * stride + offset + col, delta, col < WIDTH, add_inputs)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "add_inputs"])
 def _expand_bgmv_dot_kernel(
     z_ptr,
     b_ptr,
@@ -84,7 +84,7 @@ def _expand_bgmv_dot_kernel(
     RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    ADD: tl.constexpr,
+    add_inputs,
 ):
     pid = tl.program_id(0)
     row = (pid // tl.cdiv(WIDTH, BLOCK_N) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -103,15 +103,16 @@ def _expand_bgmv_dot_kernel(
         product = tl.dot(z, tl.trans(b.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32)
         delta = tl.where(slot[:, None] == s, product, delta)
     dest = y_ptr + row[:, None] * stride + offset + col[None, :]
-    _write_output(dest, delta, live[:, None] & (col[None, :] < WIDTH), ADD)
+    _write_output(dest, delta, live[:, None] & (col[None, :] < WIDTH), add_inputs)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "tiles", "add_inputs"])
 def _expand_sgmv_dot_kernel(
     z_ptr,
     b_ptr,
     ids_ptr,
     lengths_ptr,
+    starts_ptr,
     y_ptr,
     rows,
     slots,
@@ -123,11 +124,10 @@ def _expand_sgmv_dot_kernel(
     RANK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    ADD: tl.constexpr,
-    SINGLE: tl.constexpr,
+    add_inputs,
 ):
     pid = tl.program_id(0)
-    first, size, slot = _segment(ids_ptr, lengths_ptr, pid // tiles, rows, SINGLE)
+    first, size, slot = _segment(ids_ptr, lengths_ptr, starts_ptr, pid // tiles, rows)
     if (slot < 0) | (slot >= slots) | (first >= rows) | (size <= 0):
         return
     # Segment lengths can grow after capture. Derive the loop bound from
@@ -146,7 +146,7 @@ def _expand_sgmv_dot_kernel(
         )
         delta = tl.dot(z, tl.trans(b.to(tl.float32)), input_precision="ieee", out_dtype=tl.float32)
         dest = y_ptr + row[:, None] * stride + offset + col[None, :]
-        _write_output(dest, delta, (local[:, None] < size) & (col[None, :] < WIDTH), ADD)
+        _write_output(dest, delta, (local[:, None] < size) & (col[None, :] < WIDTH), add_inputs)
 
 
 @triton.jit
@@ -279,6 +279,7 @@ def try_lora_expand(
     add_inputs: bool,
     lengths: torch.Tensor | None = None,
     max_len: int = 0,
+    starts: torch.Tensor | None = None,
 ) -> bool:
     """Update active output rows in FP32 and round once on store. False means no launch."""
     if b.ndim not in (3, 4) or (b.ndim == 4 and b.size(1) != 1):
@@ -320,10 +321,13 @@ def try_lora_expand(
     if not rows or not width:
         return True
 
-    return _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len)
+    return _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, starts)
 
 
-def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len):
+def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, starts=None):
+    # Pass the write mode as an unspecialized scalar. Overwrite still skips the read.
+    add_inputs = int(add_inputs)
+    starts = _segment_starts(lengths, starts) if lengths is not None else None
     rows, rank = z.shape
     slots = b.size(0)
     # The LM head may have padding in either tensor. Use B's own slot
@@ -357,7 +361,7 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len):
             _launch(
                 _expand_sgmv_dot_kernel,
                 count * tiles,
-                (z, b, ids, lengths, y),
+                (z, b, ids, lengths, starts, y),
                 rows,
                 slots,
                 tiles,
@@ -369,7 +373,6 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len):
                 block_m,
                 block_n,
                 add_inputs,
-                count == 1,
             )
             return True
         tiles = hint * cols
@@ -378,7 +381,7 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len):
     _launch(
         _expand_vector_kernel,
         grid,
-        (z, b, ids, lengths, y),
+        (z, b, ids, lengths, starts, y),
         rows,
         slots,
         tiles,
@@ -389,6 +392,5 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len):
         rank,
         block_n,
         add_inputs,
-        lengths is not None and ids.numel() == 1,
     )
     return True

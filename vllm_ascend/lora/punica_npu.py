@@ -6,6 +6,7 @@ from types import ModuleType
 import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
+from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_is_capturing, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
@@ -42,6 +43,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             from vllm_ascend.lora import triton_ops
 
             ops = triton_ops
+            self._profiled_lora_shapes: set[tuple] = set()
             # Graph buckets can include rows that have never held a request.
             self._token_lora_indices.fill_(-1)
             self._sampler_indices.fill_(-1)
@@ -442,6 +444,20 @@ class PunicaWrapperNPU(PunicaWrapperBase):
 
             x = x.view(-1, x.shape[-1])
             y = y.view(-1, y.shape[-1])
+            if HAS_TRITON and get_mrv2_in_profile_run() and x.device.type == "npu" and x.size(0):
+                from vllm_ascend.lora.triton_ops import warmup_linear
+
+                warmup_linear(
+                    self._profiled_lora_shapes,
+                    x,
+                    y,
+                    lora_a,
+                    lora_b,
+                    slices,
+                    scale,
+                    add_inputs,
+                    self._seq_start_locs.size(0),
+                )
             if HAS_TRITON and r == 8 and x.size(0) <= 4 and add_inputs and not _lora_is_capturing():
                 from vllm_ascend.ops.triton.lora_expand import try_bgmv_linear
 
@@ -719,6 +735,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if buffer is None:
             buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
 
+        if self._use_triton_lora and not torch.compiler.is_compiling() and get_mrv2_in_profile_run() and x.size(0) > 1:
+            # The profile can select the grouped-row kernel instead of the
+            # small-batch sampler kernel used by the first decode.
+            self.bgmv_shrink(x[:1], lora_a_stacked, buffer[:1], torch.full_like(indices[:1], -1), scale)
         self.bgmv_shrink(x, lora_a_stacked, buffer, indices, scale)
         if self._use_triton_lora or y.dtype in (torch.half, torch.bfloat16):
             self.bgmv_expand(buffer, lora_b_stacked, y, indices, add_inputs=True)

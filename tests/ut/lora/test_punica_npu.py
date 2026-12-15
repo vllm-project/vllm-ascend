@@ -188,10 +188,14 @@ def test_single_slot_linear_mixed_input_or_padding(input_dtype, padding):
         patch.object(lora_ops, "HAS_TRITON", True),
     ):
         wrapper = PunicaWrapperNPU(2, 2, torch.device("cpu"), lora_config=config)
-        wrapper.no_lora = False
-        wrapper.is_prefill = False
-        wrapper._token_lora_indices.copy_(torch.tensor([0, -1]))
-        wrapper._single_lora_mask.copy_(torch.tensor([[1.0], [0.0]]))
+        # A shorter decode reuses a padded graph with one retired slot.
+        with patch("vllm.lora.punica_wrapper.utils.async_tensor_h2d", side_effect=torch.tensor):
+            for route in ([1, 1], [1]):
+                mapping = SimpleNamespace(is_prefill=False, index_mapping=route, prompt_mapping=route)
+                wrapper.update_metadata(mapping, [1], 1, 10)
+        assert wrapper._token_lora_indices.tolist() == [0, -1]
+        assert wrapper._sampler_indices.tolist() == [0, -1]
+        assert wrapper._single_lora_mask.flatten().tolist() == [1.0, 0.0]
         a = torch.ones(1, 1, 8, 16, dtype=torch.float16)
         b = torch.ones(1, 1, 8, 8, dtype=torch.float16)
         y = torch.full((2, 8 + padding), -1.0, dtype=torch.float16)
