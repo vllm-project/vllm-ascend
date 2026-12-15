@@ -182,6 +182,17 @@ def test_multi_rank_selection_requires_split_dcp_implementation():
     assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
 
 
+def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
+    impl = selection_impl()
+    impl.use_dcp = True
+    impl.supports_split_query_dcp = True
+    impl.vllm_config.speculative_config.method = "dflash"
+    monkeypatch.setattr(sink, "version", lambda _: "0.5.1.post1")
+    assert not sink.supports_a3_mla(
+        impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
+    )
+
+
 @pytest.mark.parametrize(
     "reason",
     [
@@ -320,7 +331,7 @@ def test_two_operator_boundary_reuses_lengths_and_normalizes_empty_rows(monkeypa
         output = torch.ones(4, 8, 512, dtype=q.dtype)
         lse = torch.full((8, 4), torch.inf)
         provider_outputs.append((output, lse))
-        return output, lse, None, None
+        return output, lse
 
     adapter = sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125, mask_mode=3 if causal else 0), attention_op, metadata_op)
 
@@ -492,7 +503,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         # Finite invalid-row sentinels must be masked by the eventual consumer.
         output = torch.ones(2, 8, 512, dtype=q.dtype)
         assert kwargs["return_softmax_lse"] is (path != "ordinary")
-        return (output, torch.zeros(8, 2), None, None) if kwargs["return_softmax_lse"] else output
+        return (output, torch.zeros(8, 2)) if kwargs["return_softmax_lse"] else output
 
     adapter = sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125), provider, None)
     cache = adapter.allocate_cache(1, device="cpu")
@@ -669,23 +680,22 @@ def test_dspark_does_not_read_host_lengths_when_a3_selected(dcp):
         "AscendDSparkSpeculator",
         "_prepare_draft_dcp_metadata_inputs",
         ast_symbols(
-            "vllm_ascend/worker/v2/spec_decode/dflash/speculator.py",
+            "vllm_ascend/worker/v2/spec_decode/draft_metadata.py",
             {"prepare_draft_fia_lengths"},
             {"torch": torch, "Any": Any},
         ),
     )
     # No input buffers or DCP manager are provided: touching either fails.
     instance = SimpleNamespace(use_a3_mla_sink=True, use_flashmla=False, attn_architecture="MLA", use_dcp=dcp)
-    lengths, prefilling = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths is None
-    assert prefilling.tolist() == [False] * 4
     # Keep the old FIA path's exact-length copy and the A5 no-copy behavior.
     instance.use_a3_mla_sink = False
     instance.use_dcp = False
     instance._proposal_host_lengths = None
     instance.input_buffers = SimpleNamespace(seq_lens=torch.tensor([17, 33, 9999, 9999]))
-    lengths, _ = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths.tolist() == [17, 33, 0, 0]
     instance.use_flashmla = True
-    lengths, _ = method(instance, 2, 4, 8)
+    lengths = method(instance, 2, 4)
     assert lengths is None

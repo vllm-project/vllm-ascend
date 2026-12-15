@@ -6,6 +6,7 @@ import importlib.util
 import runpy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -109,10 +110,71 @@ def test_ascend_engram_limits(engram_config, section, field, value, error):
         _validate_engram_config(engram_config)
 
 
+@pytest.mark.parametrize("role", [None, "kv_consumer", "kv_both", "kv_producer"])
+def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch):
+    from vllm.config import KVTransferConfig
+
+    from vllm_ascend.models.deepseek_v41 import cache_config
+    from vllm_ascend.platform import _validate_engram_config, _validate_target_dcp_config
+
+    validate_layout = Mock()
+    monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_layout)
+    engram_config.parallel_config.prefill_context_parallel_size = 2
+    engram_config.parallel_config.decode_context_parallel_size = 2
+    engram_config.model_config.use_mla = True
+    engram_config.attention_config = SimpleNamespace(backend=None)
+    engram_config.kv_transfer_config = (
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": role,
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                ],
+            },
+        )
+        if role
+        else None
+    )
+    if role == "kv_producer":
+        _validate_target_dcp_config(engram_config)
+        _validate_engram_config(engram_config)
+        validate_layout.assert_called_once_with(engram_config)
+    else:
+        with pytest.raises(ValueError, match="pure KV producer"):
+            _validate_target_dcp_config(engram_config)
+        with pytest.raises(ValueError, match="Engram requires DCP=1"):
+            _validate_engram_config(engram_config)
+        validate_layout.assert_not_called()
+
+
 def test_engram_patch_retains_layer_check(engram_config):
     engram_config.model_config.hf_text_config.engram_layer_ids = []
     with pytest.raises(ValueError, match="non-empty n-gram"):
         engram_config.engram_config.verify_model_config(engram_config.model_config)
+
+
+def test_cross_node_hbm_engram_config(engram_config, monkeypatch):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend import platform
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+
+    engram_config.parallel_config.tensor_parallel_size = 1
+    engram_config.parallel_config.data_parallel_size = 16
+    engram_config.parallel_config.data_parallel_size_local = 8
+    engram_config.engram_config = EngramConfig(cpu_offload=False, dp_shared_memory=False, embedding_across_dp=True)
+    VllmConfig._resolve_and_verify_engram_config(engram_config)
+    platform._validate_engram_config(engram_config)
+    assert engram_config.engram_config.embedding_across_dp
 
 
 def test_platform_leaves_non_engram_models_alone(engram_config):
@@ -122,3 +184,52 @@ def test_platform_leaves_non_engram_models_alone(engram_config):
     engram_config.model_config.architecture = "OtherModel"
     _validate_engram_config(engram_config)
     assert engram_config.engram_config is None
+
+
+@pytest.mark.parametrize("architecture", ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"])
+def test_qwen4_ple_resolution_and_validation_on_npu(engram_config, architecture):
+    from vllm.config import EngramConfig, VllmConfig
+
+    from vllm_ascend.platform import _validate_engram_config
+
+    config = engram_config
+    config.model_config = SimpleNamespace(
+        architecture=architecture,
+        hf_text_config=SimpleNamespace(ple_layer_ids=[2]),
+    )
+    config.engram_config = None
+
+    VllmConfig._resolve_and_verify_engram_config(config)
+    _validate_engram_config(config)
+    assert type(config.engram_config) is EngramConfig
+    assert config.engram_config.cpu_offload is True
+    assert config.engram_config.dp_shared_memory is True
+
+
+def test_qwen4_moe_ple_limits(engram_config):
+    from vllm.config import EngramConfig
+
+    from vllm_ascend.platform import _validate_engram_config
+
+    config = engram_config
+    config.model_config = SimpleNamespace(
+        architecture="Qwen4MoeForConditionalGeneration",
+        hf_text_config=SimpleNamespace(ple_layer_ids=[2]),
+    )
+
+    config.engram_config = EngramConfig(cpu_offload=True, disk_offload=True)
+    with pytest.raises(ValueError, match="disk offload"):
+        _validate_engram_config(config)
+
+    config.engram_config = EngramConfig(cpu_offload=True, embedding_across_dp=True)
+    with pytest.raises(ValueError, match="ETP=TP without THP"):
+        _validate_engram_config(config)
+
+    config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False, use_thp=True)
+    with pytest.raises(ValueError, match="ETP=TP without THP"):
+        _validate_engram_config(config)
+
+    config.model_config.hf_text_config.ple_layer_ids = []
+    config.engram_config = EngramConfig(cpu_offload=True)
+    with pytest.raises(ValueError, match="non-empty n-gram"):
+        config.engram_config.verify_model_config(config.model_config)

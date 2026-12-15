@@ -17,10 +17,12 @@
 
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
+import vllm_ascend.patch.platform.patch_mega_aot  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
+import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
 
 # Import before patch_balance_schedule: that module replaces the module-level
 # ``Scheduler`` symbol with ``BalanceScheduler``, and this patch must wrap the
@@ -38,7 +40,6 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PAT
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 import vllm_ascend.patch.platform.patch_structured_output  # noqa
-import vllm_ascend.patch.platform.patch_torch_accelerator  # noqa
 import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa

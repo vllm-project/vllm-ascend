@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
+from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -39,6 +40,12 @@ class AlignedKVCacheTensor(KVCacheTensor):
 
     logical_size: int
     alignment: int
+
+
+def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
+    """Apply the configured override when an Ascend caller starts from bytes."""
+    override = vllm_config.cache_config.num_gpu_blocks_override
+    return num_blocks if override is None else override
 
 
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
@@ -356,6 +363,34 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
+    """Attention with multiple components in each kernel cache page."""
+
+    @abstractmethod
+    def get_packed_cache_layout(
+        self, kernel_block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        """Return the in-page component shapes and dtypes in storage order."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
+    """INT8 K/V with one FP32 GBSA K scale per token and head."""
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        return super().state_content_size_bytes + get_dtype_size(torch.float32)
+
+    def get_packed_cache_layout(
+        self, kernel_block_size: int
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        kv_shape = (kernel_block_size, self.num_kv_heads, self.head_size)
+        # The singleton scale lane gives Mooncake the usual HND block axes.
+        scale_shape = (self.num_kv_heads, kernel_block_size, 1)
+        return (kv_shape, kv_shape, scale_shape), (self.dtype, self.dtype, torch.float32)
+
+
+@dataclass(frozen=True, kw_only=True)
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     """KV cache spec for SFA indexer K/scale cache.
 
@@ -375,6 +410,8 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     cache_sparse_li_c4: bool = False
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
+    # Each TP rank stores block_size / indexer_cp_size tokens per logical block.
+    indexer_cp_size: int = 1
 
     block_table_block_size: int | None = None
 
@@ -409,7 +446,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
-        num_heads_per_page = self.block_size * self.num_kv_heads
+        num_heads_per_page = (self.block_size // self.indexer_cp_size) * self.num_kv_heads
         return num_heads_per_page * self.state_content_size_bytes
 
     @classmethod
@@ -422,7 +459,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
         sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
-        assert len({spec.dcp_sharded for spec in specs}) == 1
+        assert len({(spec.dcp_sharded, spec.indexer_cp_size) for spec in specs}) == 1
         assert (
             len(scale_dim_set) == 1
             and len(scale_dtype_set) == 1
@@ -448,6 +485,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
             cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
             sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
+            indexer_cp_size=specs[0].indexer_cp_size,
         )
 
 
@@ -592,6 +630,11 @@ def register_ascend_kv_cache_specs() -> None:
 
     KVCacheSpecRegistry.register(
         kvcache_spec_cls=AscendMLAAttentionSpec,
+        manager_class=FullAttentionManager,
+        uniform_type_base_spec=FullAttentionSpec,
+    )
+    KVCacheSpecRegistry.register(
+        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
         manager_class=FullAttentionManager,
         uniform_type_base_spec=FullAttentionSpec,
     )

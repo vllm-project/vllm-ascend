@@ -14,7 +14,6 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -23,6 +22,7 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -325,25 +325,28 @@ class AscendDSABackend(AttentionBackend):
         return num_blocks, block_size, num_kv_heads, head_size
 
     @classmethod
-    def get_runtime_shapes(
-        cls,
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        # Single-head DSA caches (num_kv_heads == 1) are byte-identical in
+        # LBNHC and LBHNC; keep LBNHC first as the default physical order.
+        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
         spec: AttentionSpec,
         num_blocks: int,
-        layout: Any,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
-    ) -> KVCacheRuntimeShapes:
-        """Return page components as byte shapes [B,H,N,C] (RFC vLLM#65650).
-
-        V4 stores NHD components regardless of the generic layout selection.
-        Its compressed-token count comes from the spec, not the manager's
-        raw-token kernel block size. The combined indexer view is an alias,
-        rather than a third sequential component.
-        """
-        prefix = (num_blocks, spec.num_kv_heads, spec.num_states)
-        shapes = [(*prefix, spec.head_size * get_dtype_size(spec.dtype))]
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Return physical [B, N, H, C] data and optional scale shapes and dtypes."""
+        del layout, kernel_block_size
+        # V4's compressed-token count is defined by the storage spec.
+        prefix = (num_blocks, spec.num_states, spec.num_kv_heads)
+        shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
+        dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
         if getattr(spec, "scale_dim", 0):
-            shapes.append((*prefix, spec.scale_dim * get_dtype_size(spec.scale_dtype)))
-        return tuple(shapes)
+            shapes += ((*prefix, spec.scale_dim),)
+            dtypes += (spec.scale_dtype,)
+        return shapes, dtypes
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:
@@ -2251,18 +2254,6 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             indexer=indexer_metadata,
         )
 
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config=None,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        # dsa does not need to update graph params
-        pass
-
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         # Attention impls are not walked by vllm's process_weights_after_loading
         # dispatcher (only LinearMethodBase subclasses are). The owning model
@@ -2678,8 +2669,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         else:
             q_quant, q_pertoken_scale = self.cv_wq_a.quantize(hidden_states)
             e_q_quant_done = main_stream.record_event()
+            # Fork from the capturing stream so torch-npu tracks auxiliary
+            # allocations in the graph pool on replay.
+            aux_stream.wait_event(e_q_quant_done)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_q_quant_done)
                 kv_quant, kv_pertoken_scale = self.cv_wkv.quantize(hidden_states)
                 e_kv_quant_done = torch.npu.current_stream().record_event()
 
@@ -2690,8 +2683,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         if e_kv_quant_done is not None:
             main_stream.wait_event(e_kv_quant_done)
 
+        aux_stream.wait_event(e_part2_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(e_part2_start)
             kv = self.cv_wkv.matmul(kv_quant, kv_pertoken_scale)
             e_kv_matmul_done = torch.npu.current_stream().record_event()
 
@@ -2720,8 +2713,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         # unaffected as it overlaps with q_b_matmul.
         main_stream.wait_event(e_kv_matmul_done)
 
+        aux_stream.wait_event(e_part3_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(e_part3_start)
             kv = self.kv_norm(kv)
             assert self.rope_head_dim is not None
             kv = kv.view(-1, 1, self.nope_head_dim + self.rope_head_dim)
@@ -2755,8 +2748,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         tail_overlap_output: CompressorOverlapOutput | None = None
         if tail_overlap_fn is not None:
             e_tail_start = main_stream.record_event()
+            aux_stream.wait_event(e_tail_start)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_tail_start)
                 overlap_result = tail_overlap_fn()
                 e_tail_overlap_done = torch.npu.current_stream().record_event()
             tail_overlap_output = overlap_result, e_tail_overlap_done

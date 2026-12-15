@@ -1,20 +1,20 @@
-"""MkDocs hook: set per-page and per-section titles from a bilingual mapping.
+"""MkDocs hook for bilingual page, section, and link titles.
 
-Page and section titles for the English and Chinese sites are centralized
-in the ``TITLES`` and ``SECTION_TITLES`` dicts below. The active language
-is selected via the ``DOCS_LANG`` environment variable (default: ``en``).
+The English and Chinese sites share the mappings below. ``DOCS_LANG``
+selects the active language and defaults to ``en``.
 
-Sections are keyed by their first child file path (the section index
-page), which is stable as long as the nav structure does not change.
+``TITLES`` maps page source paths to titles. Other pages use MkDocs' usual
+title lookup, which can use the first Markdown H1. For the Chinese site,
+``tools/generate_zh_docs.py`` translates those headings using ``.po`` files.
 
-For pages and sections not present in the mapping, titles fall back to
-the H1 in the markdown (the mkdocs default behaviour). The Chinese site
-also relies on ``tools/generate_zh_docs.py`` to translate those H1s from
-``.po`` files.
+``NAV_TITLES`` translates section and link labels from ``mkdocs.yml``.
+Sections and links without a translation keep their configured labels.
 """
 
 import os
 
+# ``TITLES`` is a path-keyed lookup: entry order is not significant and does
+# not mirror the nav order in ``mkdocs.yml``.
 TITLES = {
     "community/contributors.md": {"en": "Contributors", "zh": "贡献者"},
     "community/governance.md": {"en": "Governance", "zh": "治理"},
@@ -50,24 +50,47 @@ TITLES = {
     "developer_guide/Design_Documents/npugraph_ex.md": {"en": "NPUGraph Ex", "zh": "NPUGraph 扩展"},
     "developer_guide/Design_Documents/patch.md": {"en": "Patch", "zh": "补丁"},
     "developer_guide/Design_Documents/quantization.md": {"en": "Quantization", "zh": "量化"},
-    "developer_guide/contribution/doc_writing.md": {"en": "Doc Writing", "zh": "文档编写"},
-    "developer_guide/contribution/e2e_ci_test.md": {"en": "E2E CI Test", "zh": "端到端 CI 测试"},
-    "developer_guide/contribution/multi_node_test.md": {"en": "Multi-Node Test", "zh": "多节点测试"},
-    "developer_guide/contribution/nightly_ci_test.md": {"en": "Nightly CI Test", "zh": "夜间 CI 测试"},
-    "developer_guide/contribution/testing.md": {"en": "Testing", "zh": "测试"},
+    "developer_guide/contribution/code_style.md": {"en": "Code style", "zh": "代码风格"},
     "developer_guide/contribution/contributing_tilelang_operators.md": {
         "en": "Contributing TileLang operators",
         "zh": "TileLang 算子贡献指南",
     },
+    "developer_guide/contribution/ci.md": {"en": "How CI works", "zh": "CI 工作原理"},
+    "developer_guide/contribution/ci_profiling.md": {
+        "en": "Profile from a PR comment",
+        "zh": "通过 PR 评论采集性能数据",
+    },
     "developer_guide/contribution/dependency_version_management.md": {
-        "en": "Dependency Version Management",
+        "en": "Dependency version management",
         "zh": "依赖版本管理",
+    },
+    "developer_guide/contribution/doc_writing.md": {"en": "Writing documentation", "zh": "编写文档"},
+    "developer_guide/contribution/e2e_ci_test.md": {"en": "Run E2E tests on a PR", "zh": "在 PR 上运行 E2E 测试"},
+    "developer_guide/contribution/multi_node_test.md": {"en": "Multi-node CI tests", "zh": "多节点 CI 测试"},
+    "developer_guide/contribution/nightly_ci_test.md": {
+        "en": "Nightly and weekly CI tests",
+        "zh": "夜间与每周 CI 测试",
+    },
+    "developer_guide/contribution/operator_quality_bar.md": {
+        "en": "Operator contribution quality bar",
+        "zh": "算子贡献质量标准",
+    },
+    "developer_guide/contribution/pull_requests.md": {"en": "Submit a pull request", "zh": "提交 Pull Request"},
+    "developer_guide/contribution/setup.md": {"en": "Set up a development environment", "zh": "搭建开发环境"},
+    "developer_guide/contribution/testing.md": {"en": "Write and run tests", "zh": "编写与运行测试"},
+    "developer_guide/Design_Documents/tilelang_jit_warmup.md": {
+        "en": "TileLang JIT warmup on Ascend",
+        "zh": "昇腾 TileLang JIT 预热",
     },
     "developer_guide/evaluation/using_ais_bench.md": {"en": "Using AISBench", "zh": "使用 AISBench"},
     "developer_guide/evaluation/using_evalscope.md": {"en": "Using EvalScope", "zh": "使用 EvalScope"},
     "developer_guide/evaluation/using_lm_eval.md": {"en": "Using lm_eval", "zh": "使用 lm_eval"},
     "developer_guide/evaluation/using_opencompass.md": {"en": "Using OpenCompass", "zh": "使用 OpenCompass"},
     "developer_guide/index.md": {"en": "Overview", "zh": "概览"},
+    "developer_guide/performance_and_debug/kv_cache_pool_troubleshooting.md": {
+        "en": "KV Cache Pool Troubleshooting",
+        "zh": "KV 缓存池故障定位指南",
+    },
     "developer_guide/performance_and_debug/msprobe_guide.md": {"en": "msprobe Guide", "zh": "msprobe 指南"},
     "developer_guide/performance_and_debug/optimization_and_tuning.md": {
         "en": "Optimization and Tuning",
@@ -160,6 +183,10 @@ TITLES = {
         "en": "Qwen3.8-Flash-Next",
         "zh": "Qwen3.8-Flash-Next",
     },
+    "tutorials/models/Qwen4-35B-A3B.md": {
+        "en": "Qwen4-35B-A3B (Experimental)",
+        "zh": "Qwen4-35B-A3B (实验性支持)",
+    },
     "tutorials/models/Qwen3-Omni-30B-A3B-Thinking.md": {
         "en": "Qwen3-Omni-30B-A3B-Thinking",
         "zh": "Qwen3-Omni-30B-A3B-Thinking",
@@ -213,9 +240,9 @@ TITLES = {
         "zh": "DyntraLB：解码内动态 DP 负载均衡",
     },
     "user_guide/feature_guide/epd_disaggregation.md": {"en": "EPD Disaggregation", "zh": "EPD 分离"},
-    "user_guide/feature_guide/encoder_cache_cpu_offload.md": {
-        "en": "Encoder Cache CPU Offload",
-        "zh": "编码器缓存 CPU 卸载",
+    "user_guide/feature_guide/encoder_cache_offload.md": {
+        "en": "Encoder Cache Offload",
+        "zh": "编码器缓存卸载",
     },
     "user_guide/feature_guide/expert_parallelism_load_balancer.md": {
         "en": "Expert Parallelism Load Balancer",
@@ -239,9 +266,9 @@ TITLES = {
     },
     "user_guide/feature_guide/kvpp.md": {"en": "KVPP", "zh": "KVPP"},
     "user_guide/feature_guide/large_scale_ep.md": {"en": "Large Scale EP", "zh": "大规模 EP"},
-    "user_guide/feature_guide/lmcache_ascend_deployment.md": {
-        "en": "LMCache Ascend Deployment",
-        "zh": "LMCache Ascend 部署",
+    "user_guide/feature_guide/lmcache_deployment.md": {
+        "en": "LMCache Deployment",
+        "zh": "LMCache 部署",
     },
     "user_guide/feature_guide/lora.md": {"en": "LoRA", "zh": "LoRA"},
     "user_guide/feature_guide/netloader.md": {"en": "NetLoader", "zh": "NetLoader"},
@@ -271,10 +298,10 @@ TITLES = {
     "user_guide/support_matrix/supported_models.md": {"en": "Supported Models", "zh": "支持的模型"},
 }
 
-# Section titles keyed by the original English title (the dict key in
-# the nav config). This is more stable than matching by first child,
-# which can shift when a translated page is missing from a build.
-SECTION_TITLES = {
+# Use the original English label in mkdocs.yml as the key for sections and
+# links. This keeps a section's key stable when its first child is missing
+# from a translated build.
+NAV_TITLES = {
     "Getting Started": {"en": "Getting Started", "zh": "快速开始"},
     "Model Tutorials": {"en": "Model Tutorials", "zh": "模型教程"},
     "Feature Tutorials": {"en": "Feature Tutorials", "zh": "功能教程"},
@@ -290,28 +317,24 @@ SECTION_TITLES = {
     "Performance and Debug": {"en": "Performance and Debug", "zh": "性能与调试"},
     "Community": {"en": "Community", "zh": "社区"},
     "User Stories": {"en": "User Stories", "zh": "用户故事"},
+    "Blog": {"en": "Blog", "zh": "博客"},
 }
 
 
-def _apply_section_titles(items, lang):
-    """Walk the nav tree and update section titles.
-
-    Each section is matched by its current title (the original English
-    dict key from the nav config); see ``SECTION_TITLES`` for the
-    mapping. Section ``title`` is a plain attribute on ``Section``
-    objects, so it can be assigned directly.
-    """
+def _apply_nav_titles(items, lang):
+    """Translate section and link labels from the nav configuration."""
     for item in items:
-        if not item.is_section:
+        if item.is_page:
             continue
-        titles = SECTION_TITLES.get(item.title)
+        titles = NAV_TITLES.get(item.title)
         if titles and titles.get(lang):
             item.title = titles[lang]
-        _apply_section_titles(item.children, lang)
+        if item.is_section:
+            _apply_nav_titles(item.children, lang)
 
 
 def on_nav(nav, *, config, files, **kwargs):
-    """Translate section titles.
+    """Translate section and link titles.
 
     Page titles are set in ``on_page_markdown`` instead, because
     ``Page.read_source()`` (which runs after this event) rebuilds
@@ -319,7 +342,7 @@ def on_nav(nav, *, config, files, **kwargs):
     ``meta['title']`` we set here.
     """
     lang = os.environ.get("DOCS_LANG", "en")
-    _apply_section_titles(nav.items, lang)
+    _apply_nav_titles(nav.items, lang)
     return nav
 
 

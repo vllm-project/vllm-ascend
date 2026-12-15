@@ -50,7 +50,12 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
         if (
             type(state) is not AscendQwen4ExpModelState
             or type(runner.speculator) is not AscendMTPSpeculator
-            or runner.model_config.architecture not in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+            or runner.model_config.architecture
+            not in (
+                "Qwen4ExpForCausalLM",
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
+            )
         ):
             return False
 

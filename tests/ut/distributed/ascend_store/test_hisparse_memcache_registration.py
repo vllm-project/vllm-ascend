@@ -3,7 +3,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -237,6 +237,51 @@ def aligned_tensor(size: int) -> torch.Tensor:
     backing = torch.empty(size + SLAB_ALIGNMENT, dtype=torch.int8)
     offset = -backing.data_ptr() % SLAB_ALIGNMENT
     return backing[offset : offset + size]
+
+
+class _DirectStore:
+    direct_registration_alignment = SLAB_ALIGNMENT
+
+
+@pytest.mark.parametrize("direct,hisparse", [(True, True), (True, False), (False, True)])
+def test_registration_merges_offset_aliases_within_one_storage(direct, hisparse):
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore() if direct else Mock()
+    worker.use_hybrid = True
+    worker._transfer_layout = SimpleNamespace(host_storage_base_ptrs=set()) if hisparse else None
+    slab = aligned_tensor(2 * SLAB_ALIGNMENT)
+    first, second = slab[13:30], slab[SLAB_ALIGNMENT + 29 : SLAB_ALIGNMENT + 63]
+    regions: dict[int, tuple[int, int]] = {}
+    for view in (first, second):
+        worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
+    if direct and hisparse:
+        start, end = slab.data_ptr(), slab.data_ptr() + slab.numel()
+    else:
+        start, end = first.data_ptr(), second.data_ptr() + second.numel()
+    assert regions == {slab.untyped_storage().data_ptr(): (start, end)}
+    if direct and hisparse:
+        tracked = MagicMock(spec=dict, wraps=regions)
+        worker._align_kv_ptrs(tracked)
+        tracked.__iter__.assert_not_called()
+    else:
+        worker._align_kv_ptrs(regions)
+        assert regions == {slab.untyped_storage().data_ptr(): (slab.data_ptr(), end)}
+
+
+@pytest.mark.parametrize("trim_start,trim_end", [(1, 0), (0, 1)])
+def test_direct_registration_rejects_padding_outside_storage(trim_start, trim_end):
+    worker = KVPoolWorker.__new__(KVPoolWorker)
+    worker.m_store = _DirectStore()
+    worker._transfer_layout = object()
+    slab = aligned_tensor(SLAB_ALIGNMENT)
+    start = slab.storage_offset()
+    # set_ retains precisely the sliced owner, as in the Runner's device layout.
+    owner = slab.untyped_storage()[start + trim_start : start + SLAB_ALIGNMENT - trim_end]
+    view = torch.empty(0, dtype=torch.int8).set_(owner, 17, (32,), (1,))
+    regions: dict[int, tuple[int, int]] = {}
+    with pytest.raises(ValueError, match="owning cache storage"):
+        worker._include_registration_range(regions, view, view.data_ptr(), view.numel())
+    assert regions == {}
 
 
 @pytest.fixture
@@ -484,10 +529,10 @@ def test_register_hisparse_views_requires_sized_host_pool():
     if vllm_version_is("0.34.0"):
         source = KVCacheGroupSpec(["source"], spec, host_resident=True, role=KVCacheGroupRole.HISPARSE_SOURCE)
     else:
-        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        source = KVCacheGroup.from_layers({"source": HiSparseSourceManager.layer_config(spec)}, host_resident=True)
+        source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.use_recoverssm = False
     worker.kv_cache_config = KVCacheConfig(1, [], [source])

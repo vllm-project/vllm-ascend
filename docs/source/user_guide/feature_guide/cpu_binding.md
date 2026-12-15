@@ -1,6 +1,6 @@
 # CPU Binding
 
-**Starting from vllm-ascend v0.18.0rc1, CPU binding is enabled by default on
+**Starting from vLLM Ascend v0.18.0rc1, CPU binding is enabled by default on
 ARM-based Ascend servers.**
 
 **You usually do not need to configure it manually.** Set `enable_cpu_binding`
@@ -22,7 +22,7 @@ Ascend NPUs. It is designed to solve three common host-side inference performanc
 
 This feature is a host-side performance optimization. **It does not change model
 execution logic or numerical outputs.** When memory migration support is
-unavailable, CPU affinity still works, but memory locality may be worse and
+unavailable, CPU binding still works, but memory locality may be worse and
 latency or throughput may degrade.
 
 ## Usage

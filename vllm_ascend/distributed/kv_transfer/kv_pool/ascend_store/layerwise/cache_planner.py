@@ -17,6 +17,7 @@ from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
 
 from .layerwise_cache_layout import (
+    CacheReusePolicy,
     LayerwiseCacheConfig,
     LayerwiseReuseLayout,
     SpecReuseRules,
@@ -26,23 +27,23 @@ from .layerwise_cache_layout import (
     get_physical_layer_index,
 )
 
-SPEC_REUSE_RULES = MappingProxyType(
+CACHE_REUSE_POLICIES = MappingProxyType(
     {
-        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM5_NEXT_SPEC_REUSE_RULES",
-        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_SPEC_REUSE_RULES",
-        "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_SPEC_REUSE_RULES",
-        "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
-        "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_SPEC_REUSE_RULES",
+        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM5_NEXT_CACHE_REUSE_POLICY",
+        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_DSA_CACHE_REUSE_POLICY",
+        "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
+        "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
+        "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
     }
 )
 
 
-def get_spec_reuse_rules(vllm_config: VllmConfig) -> SpecReuseRules | None:
+def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
     text_config = getattr(vllm_config.model_config, "hf_text_config", None)
     model_type = getattr(text_config, "model_type", None)
     if not isinstance(model_type, str):
         return None
-    path = SPEC_REUSE_RULES.get(model_type)
+    path = CACHE_REUSE_POLICIES.get(model_type)
     return resolve_obj_by_qualname(path) if path is not None else None
 
 
@@ -293,26 +294,26 @@ def plan_layerwise_cache_reuse(
     # An empty device pool has no byte views to reuse.
     if not kv_cache_config.kv_cache_tensors or kv_cache_config.num_blocks == 0 or not kv_cache_config.kv_cache_groups:
         return None
-    rules = get_spec_reuse_rules(vllm_config)
-    if rules is None:
+    policy = get_cache_reuse_policy(vllm_config)
+    if policy is None:
         return None
     planner = LayerwiseCachePlanner(
         kv_cache_config,
         vllm_config,
         extra_config,
-        spec_reuse_rules=rules,
+        spec_reuse_rules=policy.spec_reuse_rules,
     )
     layout = planner.build()
     if not layout.has_layer_reuse:
         return None
     backend_name = str(extra_config.get("backend", "mooncake")).strip().lower()
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    model_type = getattr(text_config, "model_type", None)
-    # The Mooncake block-key offload path supports the GLM-5.3 reuse layouts.
-    mooncake_offload_supported = model_type in ("glm5_next_text", "glm_moe_dsa")
-    supported_backends = ("memcache", "mooncake") if mooncake_offload_supported else ("memcache",)
-    if backend_name not in supported_backends:
-        choices = " or ".join(supported_backends)
+    if not policy.supported_backends:
+        raise ValueError(
+            "Layerwise shared-buffer offload requires an explicitly supported backend. "
+            "Remove layerwise_num_shared_buffers for this model."
+        )
+    if backend_name not in policy.supported_backends:
+        choices = " or ".join(policy.supported_backends)
         raise ValueError(
             f"Layerwise shared-buffer offload requires the {choices} backend. "
             "Select a supported backend or remove layerwise_num_shared_buffers."

@@ -304,7 +304,9 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
         for eagle in (False, True):
             scheduler.use_eagle = vllm_version_is("0.34.0") and eagle
-            scheduler.vllm_config.num_hash_lookahead_tokens = 2 if eagle else 0
+            lookahead_tokens = 2 if eagle and not vllm_version_is("0.34.0") else 0
+            scheduler.vllm_config.num_hash_lookahead_tokens = lookahead_tokens
+            scheduler.num_hash_lookahead_tokens = lookahead_tokens
             request = SimpleNamespace(
                 request_id="full-hit", num_tokens=64, prompt_token_ids=list(range(64)), block_hashes=[b"h"] * 4
             )
@@ -357,10 +359,7 @@ class TestMooncakeHybrid(unittest.TestCase):
                 assert worker.layer_save_finished_events is not None
                 self.assertTrue(worker.layer_save_finished_events[layer].wait(timeout=2))
                 self.assertEqual(len(store.complete), 4, "Group 0 completes before the last physical layer")
-        # The deferred last-layer drain (see PERF-TUNE(2) in pool_worker)
-        # normally runs at the next step's start_load_kv; synchronize here so
-        # the final group commits are observable.
-        worker._drain_deferred_last_save()
+        worker.wait_for_previous_save()
         self.assertEqual(len(store.complete), 7)
         self.assertFalse(worker._put_started_keys)
         for array in arrays.values():
@@ -469,7 +468,6 @@ class TestMooncakeHybrid(unittest.TestCase):
                 use_hybrid=True,
                 grouped_block_size=scheduler.grouped_block_size,
             )
-        scheduler.layerwise_max_transfer_blocks = 1
         scheduler.store_scheduler = MagicMock()
         scheduler.cache_coordinator = MagicMock()
 
@@ -505,10 +503,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             with attention_transfer_window():
                 pass
             worker.save_kv_layer(meta)
-        # The deferred last-layer drain (see PERF-TUNE(2) in pool_worker)
-        # normally runs at the next step's start_load_kv; synchronize here so
-        # callers observe the fully committed saves.
-        worker._drain_deferred_last_save()
+        worker.wait_for_previous_save()
         return request
 
     def test_unequal_cache_entries_in_one_physical_layer(self):
@@ -581,6 +576,86 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertTrue(all("@group:1@" not in key for key in store.objects))
         self.assertFalse(worker._put_started_keys)
         self.assertFalse(errors)
+
+    def test_save_failure_does_not_release_in_flight_prefetch_session(self):
+        worker, store, _, jobs, errors = self.make_hybrid()
+        saved = self.save_prefix(worker)
+        worker.kv_role = "kv_both"
+        worker.num_prefetch_layers = 2
+        meta = AscendConnectorMetadata(set())
+        meta.add_request(
+            ReqMeta(
+                "load",
+                token_len_chunk=64,
+                block_ids_by_group=saved.block_ids_by_group,
+                block_hashes=saved.block_hashes,
+                load_spec=LoadSpec(0, 64, can_load=True),
+                is_last_chunk=True,
+            )
+        )
+        worker.prepare_layerwise_step(meta)
+        self.assertTrue(worker.layer_load_tasks[2])
+        self.assertTrue(store.open_reads)
+
+        copying = threading.Event()
+        allow_copy_to_finish = threading.Event()
+        get_ended = threading.Event()
+        range_context = threading.local()
+        handle_range = worker.kv_recv_thread._handle_range_request
+        copy_get = store.batch_copy_get
+        get_end = store.batch_get_end
+
+        def tag_layer(req_meta, shared):
+            range_context.layer_id = req_meta.layer_id
+            return handle_range(req_meta, shared)
+
+        def delayed_get(*args):
+            if range_context.layer_id == 2:
+                copying.set()
+                if not allow_copy_to_finish.wait(timeout=5):
+                    raise TimeoutError("test range read was not released")
+            return copy_get(*args)
+
+        def end_get(keys):
+            result = get_end(keys)
+            get_ended.set()
+            return result
+
+        worker.kv_recv_thread._handle_range_request = tag_layer
+        store.batch_copy_get = delayed_get
+        store.batch_get_end = end_get
+        failure = RuntimeError("sender stopped after the layer-end event")
+        save_errors = []
+
+        def save():
+            try:
+                worker.save_kv_layer(meta)
+            except RuntimeError as exc:
+                save_errors.append(exc)
+
+        save_job = threading.Thread(target=save, daemon=True)
+        with patch.object(worker.kv_send_thread, "raise_if_failed", side_effect=[None, failure]):
+            try:
+                worker.wait_for_layer_load()
+                with attention_transfer_window():
+                    pass
+                self.assertTrue(copying.wait(timeout=2))
+                save_job.start()
+                self.assertTrue(worker._layer_load_aborted.wait(timeout=2))
+                self.assertFalse(get_ended.wait(timeout=0.2))
+            finally:
+                allow_copy_to_finish.set()
+                if save_job.ident is not None:
+                    save_job.join(timeout=3)
+                for job in jobs:
+                    job.join(timeout=3)
+
+        self.assertFalse(save_job.is_alive())
+        self.assertTrue(all(not job.is_alive() for job in jobs))
+        self.assertEqual(save_errors, [failure])
+        self.assertFalse(errors)
+        self.assertTrue(get_ended.is_set())
+        self.assertFalse(store.open_reads)
 
     def test_failed_get_does_not_allow_incomplete_attention(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()
