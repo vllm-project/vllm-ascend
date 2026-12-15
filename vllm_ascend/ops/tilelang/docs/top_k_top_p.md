@@ -11,31 +11,37 @@
 - **Formula**: With `m = max_j x_j` and `w_i = exp(x_i - m)`:
     - top-k keeps `A_k = {i : x_i >= theta_k}`, where `theta_k` is the largest
       threshold with `|A_k| >= k`; boundary ties are all kept.
-    - top-p keeps `A_p = {i in A_k : w_i > lambda}` plus `q` tokens with
-      `w_i == lambda` taken from the highest token IDs, where `lambda` is the
-      boundary resolved by the search, `target = p * sum_{i in A_k} w_i`, and
-      `q = ceil((target - M(hi)) / lambda)` with `M(hi) = sum_{w_i >= hi} w_i`.
+    - For active top-p, let `S = sum_{i in A_k} w_i` and
+      `D(t) = sum_{i in A_k, x_i < t} w_i`. The discard budget is
+      `B = (1 - p) * S`. Choose the boundary logit `b` such that
+      `D(b) <= B < D(b) + count(x_i == b) * exp(b - m)`.
+      Keep all eligible tokens above `b`. From the boundary group discard
+      `floor((B - D(b)) / exp(b - m))` tokens in increasing token ID order.
+      For `p <= 0`, keep one maximum. For `p >= 1`, skip top-p.
     - `out_i = x_i` when `i` is kept, otherwise `-inf`.
-- **Algorithm flow**: `T.Kernel(num_rows)` maps one row to one AIV program; the
-  kernel is pure Vector (`T.SimdVF`), so no Cube work, no `T.dual_copy`, and no
-  global workspace is involved.
-  1. `T.Pipelined` row scan: reduce the row max and count non-negative entries.
-  2. top-k search (only when `has_top_k`): interpret FP32 bit patterns as
-     unsigned integers and probe three quartiles per round, resolving two bits
-     per round for at most 16 rounds; negative logits use the monotone key
-     `+inf_bits - |bits|`.
-  3. Weight pass (only when `has_top_p`): write `w_i = exp(x_i - m)` into the
-     output buffer as a workspace, zeroed outside `A_k`, and accumulate
-     `sum w`.
-  4. top-p search: same three-probe partition search on `[0, 1 + 1e-3]` with
-     `M(lo) >= target > M(hi)`, terminated early when
-     `0 <= M(lo) - target < lo` (the whole `GE(lo)` partition is then kept).
-  5. Mask pass: compute the tie quota, count boundary ties per chunk, and pack
-     one keep bit per token into `mask_ub`. Chunks are visited from the highest
-     token IDs down; a cut chunk builds an inclusive prefix scan over its tie
-     flags and keeps the `remaining` ties with the largest ranks, then the quota
-     is decremented.
-  6. Apply pass: reload the logits and write `-inf` for masked tokens.
+- **Algorithm flow**. Each `T.Kernel(num_rows)` program owns one row. Vector
+  instructions in `T.SimdVF` scan the row and a single `T.SimtVF` thread
+  converts the tie quota to an integer when needed. The kernel needs no Cube
+  operations, `T.dual_copy` or global workspace.
+  1. Scan the row in pipelined chunks to find its maximum, a lower bound for
+     negative logits, and the number of non-negative entries.
+  2. For active top-k, search ordered FP32 logit keys by counting tokens at
+     or above three trial thresholds per round. Negative logits use the
+     monotone key `+inf_bits - |bits|`. Keep all top-k boundary ties.
+  3. For active top-p, sum eligible weights and collect the mass below
+     `-1`, `0` and `1` to narrow the initial search interval. Split the
+     reduction across two accumulators when the chunk lengths allow it.
+     Compensate FP32 rounding across chunks for the total and each search probe.
+  4. Probe three raw logit thresholds per round, for at most 16 rounds.
+     Recompute weights to measure `D(t)` and compare it with `B`.
+     Using raw logits for comparisons preserves their order even if subtracting
+     the row maximum rounds two distinct values to the same FP32 value.
+  5. If the remaining budget at a lower bound cannot discard another eligible
+     token, apply that bound directly. Otherwise compute the boundary quota
+     and visit chunks from high token IDs to low. A chunk that needs only
+     some of its ties uses a prefix scan to select the highest IDs.
+  6. Copy the original logits to the output and replace excluded values with
+     `-inf`.
 - **Supported products**: 950PR&950DT Products
 
 ## Parameters
@@ -81,8 +87,9 @@
   threshold plus tie handling) and from DeepInfer's sort-free partition search
   for top-p.
 - **Differences**:
-    - Sorting is replaced by an integer bisection over FP32 bit patterns, which
-      keeps the cost at a handful of bandwidth-bound passes on NPU.
+    - Both filters use a four-way search over ordered FP32 logit keys.
+      The top-p search recomputes weights for each pass and skips the
+      separate tie mask when a direct threshold suffices.
     - top-p boundary ties are resolved deterministically from the highest token
       IDs, whereas the reference leaves the order of equal values to
       `torch.sort`, which is not stable.
@@ -103,7 +110,8 @@ p-only and combined masks, extreme magnitudes, `-inf` rows and boundary ties.
 Top-k retain sets must match exactly; top-p retain sets may differ by fewer
 than four tokens or under 0.5% of the retained set, because the two sides sum
 probabilities in a different order. Retained logits are still compared with
-`rtol=0, atol=0`. The module also asserts warmup reuse (no recompilation at
+`rtol=0, atol=0`. A regression case checks the full mask for distinct logits that
+round to the same shifted value and for a true tie. The module also asserts warmup reuse (no recompilation at
 run time) and rejects cold ACL Graph capture.
 
 ## Example

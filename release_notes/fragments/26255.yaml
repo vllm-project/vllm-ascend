@@ -3,5 +3,7 @@ entries:
   - category: feature
     text: Sampling now uses a TileLang sort-free top-k/top-p filter on Ascend 950
       devices with TileLang installed, replacing the aclnn operator there.
+      Top-p ranks tokens by their original logits even when nearly equal scores
+      round to the same softmax weight.
       Devices, dtypes, vocabulary sizes and layouts the kernel does not support
       keep the existing NPU/PyTorch implementation.

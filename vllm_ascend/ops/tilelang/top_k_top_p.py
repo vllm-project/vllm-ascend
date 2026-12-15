@@ -4,7 +4,7 @@
 # The TileLang DSL uses tensor constructors as parameter annotations.
 # mypy: disable-error-code=valid-type
 
-from functools import lru_cache
+from functools import cache
 from typing import Any
 
 import tile_kernels  # type: ignore[import-not-found]
@@ -20,15 +20,16 @@ MASK_WORDS_PER_VECTOR = 4
 SCAN_STEPS = VECTOR_WIDTH.bit_length() - 1
 SEARCH_BITS_PER_ROUND = 2
 MAX_SEARCH_ROUNDS = FP32_BITS // SEARCH_BITS_PER_ROUND
-SEARCH_UPPER_MARGIN = 1e-3
 DEFAULT_CHUNK_ELEMENTS = 8192
 MAX_PIPELINE_STAGES = 2
 MAX_PREFIX_COUNT = (1 << (UINT16_BYTES * 8)) - 1
 POSITIVE_INFINITY_BITS = 0x7F800000
+ONE_BITS = 0x3F800000
+NEGATIVE_ONE_KEY = POSITIVE_INFINITY_BITS - ONE_BITS
 SCALAR_STATE_BUFFERS = 9
 
 
-@lru_cache(maxsize=None)
+@cache
 def _ub_layout(vocab_size: int) -> tuple[int, int, int, int, int]:
     """Return (chunk, mask words, pipeline stages, required and available UB bytes)."""
     chunk = min(DEFAULT_CHUNK_ELEMENTS, max(VECTOR_WIDTH, tilelang.next_power_of_2(vocab_size)))
@@ -97,8 +98,8 @@ def top_k_top_p_tl(
     """Apply vLLM top-k followed by renormalized top-p without sorting.
 
     Top-k uses an exact FP32-logit bit search and keeps every boundary tie.
-    For top-p, unnormalized exp(logit-max) weights are restricted to that set;
-    their normalizer cancels, so the target mass is p * sum(top-k weights).
+    Top-p compares raw logits, accumulating only mass below each threshold.
+    The discard budget is (1 - p) * sum(top-k weights).
     A deterministic high-token-ID suffix resolves a top-p boundary tie.
     """
     assert top_k_dtype in ("int32", "int64")
@@ -114,6 +115,8 @@ def top_k_top_p_tl(
     BD, MASK_WORDS, NUM_STAGES, required_ub_bytes, ub_bytes = _ub_layout(vocab_size)
     assert BD <= MAX_PREFIX_COUNT
     N_CHUNKS = T.ceildiv(vocab_size, BD)
+    # Split reductions between two accumulators when the last chunk is even.
+    ACC_GROUPS = 2 if vocab_size % (2 * VL) == 0 else 1
     assert NUM_STAGES >= 1, (
         f"top_k_top_p with {vocab_size=} needs {required_ub_bytes} bytes of UB for one stage, got {ub_bytes}"
     )
@@ -180,33 +183,48 @@ def top_k_top_p_tl(
         num_vecs: T.int32,
         quartiles_ub: T.Buffer,
         work_ub: T.Buffer,
+        stats_ub: T.Buffer,
+        thresholds_ub: T.Buffer,
         masses_ub: T.Buffer,
     ) -> None:
         with T.SimdVF():
             full = T.simd.pset(FP32_BITS)
             one = T.simd.pset(FP32_BITS, "PAT_VL1")
-            masses = T.simd.alloc_local((3,), T.float32)
+            masses = T.simd.alloc_local((3, ACC_GROUPS), T.float32)
             pred = T.simd.alloc_local((3,), T.bool)
             quartiles = T.simd.alloc_local((3,), T.float32)
             for j in T.unroll(3, explicit=True):
-                masses[j] = T.simd.vdup(0.0, T.float32, full)
+                for a in T.unroll(ACC_GROUPS, explicit=True):
+                    masses[j, a] = T.simd.vdup(0.0, T.float32, full)
                 quartiles[j] = T.simd.vld(quartiles_ub[j], "BRC_B32")
-            for vector in T.serial(num_vecs):
-                weights = T.simd.vld(work_ub[vector * VL])
-                for j in T.unroll(3, explicit=True):
-                    pred[j] = T.simd.vcmp(weights, quartiles[j], full, "ge")
-                    masses[j] = T.simd.vadd(masses[j], weights, pred[j], "MODE_MERGING")
+            maximum = T.simd.vld(stats_ub[0], "BRC_B32")
+            kth = T.simd.vld(thresholds_ub[0], "BRC_B32")
+            for group in T.serial(num_vecs // ACC_GROUPS):
+                for a in T.unroll(ACC_GROUPS, explicit=True):
+                    values = T.simd.vld(work_ub[(group * ACC_GROUPS + a) * VL])
+                    weights = T.simd.alloc_var(T.float32)
+                    weights = T.simd.vexp(T.simd.vsub(values, maximum, full), full)
+                    if has_top_k:
+                        valid = T.simd.vcmp(values, kth, full, "ge")
+                        weights = T.simd.vsel(weights, T.simd.vdup(0.0, T.float32, full), valid)
+                    for j in T.unroll(3, explicit=True):
+                        pred[j] = T.simd.vcmp(values, quartiles[j], full, "lt")
+                        masses[j, a] = T.simd.vadd(masses[j, a], weights, pred[j], "MODE_MERGING")
             for j in T.unroll(3, explicit=True):
-                total = T.simd.vadd(
-                    T.simd.vld(masses_ub[3 + j], "BRC_B32"),
-                    T.simd.vcadd(masses[j], full),
-                    full,
-                )
+                if ACC_GROUPS == 2:
+                    masses[j, 0] = T.simd.vadd(masses[j, 0], masses[j, 1], full)
+                # Compensate the reduction across chunks, outside the vocabulary loop.
+                prev = T.simd.vld(masses_ub[3 + j], "BRC_B32")
+                offset = T.simd.vld(stats_ub[3 + j], "BRC_B32")
+                addend = T.simd.vsub(T.simd.vcadd(masses[j, 0], full), offset, full)
+                total = T.simd.vadd(prev, addend, full)
+                lost = T.simd.vsub(T.simd.vsub(total, prev, full), addend, full)
+                T.simd.vsts(stats_ub[3 + j], lost, one, "ONEPT_B32")
                 T.simd.vsts(masses_ub[3 + j], total, one, "ONEPT_B32")
 
     @T.macro
     def build_top_p_mask(
-        output: T.Buffer,
+        logits: T.Buffer,
         row: T.int64,
         chunk_base: T.int32,
         length: T.int32,
@@ -218,7 +236,7 @@ def top_k_top_p_tl(
         counts_ub: T.Buffer,
         mask_ub: T.Buffer,
     ) -> None:
-        T.copy(output[row, chunk_base : chunk_base + length], work_ub[:length])
+        T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
         if not partition_done:
             with T.SimdVF():
                 full = T.simd.pset(FP32_BITS)
@@ -230,8 +248,8 @@ def top_k_top_p_tl(
                 count_vec = zero_i32
                 for vector in T.serial(length // VL):
                     base = vector * VL
-                    weights = T.simd.vld(work_ub[base])
-                    equal = T.simd.vcmp(weights, boundary_vec, full, "eq")
+                    raw_logits = T.simd.vld(work_ub[base])
+                    equal = T.simd.vcmp(raw_logits, boundary_vec, full, "eq")
                     T.simd.vsts(
                         count_prefix_ub[base],
                         T.simd.vsel(one_i32, zero_i32, equal),
@@ -260,12 +278,12 @@ def top_k_top_p_tl(
             cutoff_vec = T.simd.vdup(counts_ub[0] - remaining, T.int32, full)
             for vector in T.serial(length // VL):
                 base = vector * VL
-                weights = T.simd.vld(work_ub[base])
-                above = T.simd.vcmp(weights, boundary_vec, full, "gt")
-                equal = T.simd.vcmp(weights, boundary_vec, full, "eq")
+                raw_logits = T.simd.vld(work_ub[base])
+                above = T.simd.vcmp(raw_logits, boundary_vec, full, "gt")
+                equal = T.simd.vcmp(raw_logits, boundary_vec, full, "eq")
                 keep = T.simd.alloc_var(T.bool)
                 if chunk_state == 1:
-                    keep = T.simd.vcmp(weights, boundary_vec, full, "ge")
+                    keep = T.simd.vcmp(raw_logits, boundary_vec, full, "ge")
                 elif chunk_state == 2:
                     rank = T.reinterpret(
                         "int32x64",
@@ -307,6 +325,8 @@ def top_k_top_p_tl(
             top_k_bounds_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.int32)
             top_k_quartiles_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.int32)
             top_k_thresholds_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.float32)
+            # Top-p stats: row max, mass below 1, total compensation, three
+            # probe compensations, mass below -1, and min(0, row minimum).
             stats_ub = T.alloc_shared((SCALAR_BUFFER_ELEMENTS,), T.float32)
             count_prefix_ub = T.alloc_shared((BD,), T.uint16)
             T.annotate_buffer_versions({work_ub: NUM_STAGES})
@@ -322,6 +342,7 @@ def top_k_top_p_tl(
             top_p_active = has_top_p and requested_top_p < 1.0
             top_k_active = has_top_k and 0 < requested_top_k < vocab_size
             filter_active = top_p_active or top_k_active
+            need_tie_mask = T.alloc_var(T.bool, False)
 
             with T.SimdVF():
                 full = T.simd.pset(FP32_BITS)
@@ -333,6 +354,7 @@ def top_k_top_p_tl(
                 T.simd.vsts(counts_ub[0], zero_i32, one, "ONEPT_B32")
                 T.simd.vsts(counts_ub[1], zero_i32, one, "ONEPT_B32")
             stats_ub[0] = neg_inf
+            stats_ub[7] = 0.0
 
             # Global max also determines whether the top-k threshold is negative.
             for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
@@ -343,6 +365,8 @@ def top_k_top_p_tl(
                     full = T.simd.pset(FP32_BITS)
                     one = T.simd.pset(FP32_BITS, "PAT_VL1")
                     previous_max = T.simd.vld(stats_ub[0], "BRC_B32")
+                    chunk_min = T.simd.alloc_var(T.float32)
+                    chunk_min = T.simd.vld(stats_ub[7], "BRC_B32")
                     chunk_max = T.simd.alloc_var(T.float32)
                     chunk_max = T.simd.vdup(neg_inf, T.float32, full)
                     non_negative_count = T.simd.alloc_var(T.float32)
@@ -351,6 +375,8 @@ def top_k_top_p_tl(
                     for vector in T.serial(length // VL):
                         values = T.simd.vld(work_ub[vector * VL])
                         chunk_max = T.simd.vmax(chunk_max, values, full)
+                        if has_top_p:
+                            chunk_min = T.simd.vmin(chunk_min, values, full)
                         non_negative = T.simd.vcmps(values, 0.0, full, "ge")
                         non_negative_count = T.simd.vadd(
                             non_negative_count,
@@ -363,6 +389,8 @@ def top_k_top_p_tl(
                         full,
                         "POS_LOWEST",
                     )
+                    if has_top_p:
+                        T.simd.vsts(stats_ub[7], T.simd.vcmin(chunk_min, full), one, "ONEPT_B32")
                     new_max = T.simd.vmax(previous_max, chunk_max, full)
                     T.simd.vsts(stats_ub[0], new_max, one, "ONEPT_B32")
                     count = T.simd.vcvt(
@@ -472,8 +500,14 @@ def top_k_top_p_tl(
                     top_k_thresholds_ub[0] = neg_inf
 
                 if top_p_active:
-                    # Cache unnormalized weights in output. Excluded top-k entries
-                    # have zero weight, so the second stage searches exactly A_K.
+                    # Group by raw logit. Use exp weights only to measure the
+                    # discarded tail. The sign pivot keeps the bit-key span in int32.
+                    # Mass slots hold the total, budget, lower bound, three
+                    # probes, upper bound, and mass below zero, respectively.
+                    masses_ub[7] = 0.0
+                    stats_ub[1] = 0.0
+                    stats_ub[2] = 0.0
+                    stats_ub[6] = 0.0
                     for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
                         chunk_base = chunk * BD
                         length = T.min(BD, vocab_size - chunk_base)
@@ -484,40 +518,105 @@ def top_k_top_p_tl(
                             max_value = T.simd.vld(stats_ub[0], "BRC_B32")
                             threshold = T.simd.vld(top_k_thresholds_ub[0], "BRC_B32")
                             zero = T.simd.vdup(0.0, T.float32, full)
-                            mass = T.simd.alloc_var(T.float32)
-                            mass = T.simd.vdup(0.0, T.float32, full)
-                            for vector in T.serial(length // VL):
-                                values = T.simd.vld(work_ub[vector * VL])
-                                eligible = T.simd.alloc_var(T.bool)
-                                eligible = T.simd.vcmp(values, threshold, full, "ge")
-                                finite = T.simd.vcmps(values, neg_inf, full, "ne")
-                                eligible = T.simd.vand(eligible, finite, full)
-                                shifted = T.simd.vsub(values, max_value, full)
-                                weights = T.simd.alloc_var(T.float32)
-                                weights = T.simd.vexp(shifted, eligible)
-                                weights = T.simd.vsel(weights, zero, eligible)
-                                T.simd.vsts(work_ub[vector * VL], weights, full)
-                                mass = T.simd.vadd(mass, weights, full)
-                            total = T.simd.vadd(
-                                T.simd.vld(masses_ub[0], "BRC_B32"),
-                                T.simd.vcadd(mass, full),
-                                full,
-                            )
+                            mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+                            negative_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+                            low_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+                            below_unit_mass = T.simd.alloc_local((ACC_GROUPS,), T.float32)
+                            for a in T.unroll(ACC_GROUPS, explicit=True):
+                                mass[a] = zero
+                                negative_mass[a] = zero
+                                below_unit_mass[a] = zero
+                                low_mass[a] = zero
+                            for group in T.serial(length // (VL * ACC_GROUPS)):
+                                for a in T.unroll(ACC_GROUPS, explicit=True):
+                                    values = T.simd.vld(work_ub[(group * ACC_GROUPS + a) * VL])
+                                    eligible = T.simd.alloc_var(T.bool)
+                                    eligible = T.simd.vcmp(values, threshold, full, "ge")
+                                    finite = T.simd.vcmps(values, neg_inf, full, "ne")
+                                    eligible = T.simd.vand(eligible, finite, full)
+                                    shifted = T.simd.vsub(values, max_value, full)
+                                    weights = T.simd.alloc_var(T.float32)
+                                    weights = T.simd.vexp(shifted, eligible)
+                                    weights = T.simd.vsel(weights, zero, eligible)
+                                    low = T.simd.vcmps(values, -1.0, full, "lt")
+                                    low_mass[a] = T.simd.vadd(low_mass[a], weights, low, "MODE_MERGING")
+                                    below_unit = T.simd.vcmps(values, 1.0, full, "lt")
+                                    below_unit_mass[a] = T.simd.vadd(
+                                        below_unit_mass[a], weights, below_unit, "MODE_MERGING"
+                                    )
+                                    below_zero = T.simd.vcmp(values, zero, full, "lt")
+                                    negative_mass[a] = T.simd.vadd(
+                                        negative_mass[a], weights, below_zero, "MODE_MERGING"
+                                    )
+                                    mass[a] = T.simd.vadd(mass[a], weights, full)
+                            if ACC_GROUPS == 2:
+                                low_mass[0] = T.simd.vadd(low_mass[0], low_mass[1], full)
+                                mass[0] = T.simd.vadd(mass[0], mass[1], full)
+                                negative_mass[0] = T.simd.vadd(negative_mass[0], negative_mass[1], full)
+                                below_unit_mass[0] = T.simd.vadd(below_unit_mass[0], below_unit_mass[1], full)
+                            prev = T.simd.vld(masses_ub[0], "BRC_B32")
+                            offset = T.simd.vld(stats_ub[2], "BRC_B32")
+                            addend = T.simd.vsub(T.simd.vcadd(mass[0], full), offset, full)
+                            total = T.simd.vadd(prev, addend, full)
+                            lost = T.simd.vsub(T.simd.vsub(total, prev, full), addend, full)
+                            T.simd.vsts(stats_ub[2], lost, one, "ONEPT_B32")
                             T.simd.vsts(masses_ub[0], total, one, "ONEPT_B32")
-                        T.copy(work_ub[:length], output[row, chunk_base : chunk_base + length])
+                            low_sum = T.simd.vadd(
+                                T.simd.vld(stats_ub[6], "BRC_B32"), T.simd.vcadd(low_mass[0], full), full
+                            )
+                            T.simd.vsts(stats_ub[6], low_sum, one, "ONEPT_B32")
+                            unit_sum = T.simd.vadd(
+                                T.simd.vld(stats_ub[1], "BRC_B32"), T.simd.vcadd(below_unit_mass[0], full), full
+                            )
+                            T.simd.vsts(stats_ub[1], unit_sum, one, "ONEPT_B32")
+                            neg_sum = T.simd.vadd(
+                                T.simd.vld(masses_ub[7], "BRC_B32"), T.simd.vcadd(negative_mass[0], full), full
+                            )
+                            T.simd.vsts(masses_ub[7], neg_sum, one, "ONEPT_B32")
 
-                    # p == 0 keeps one maximum-logit token, whose weight is one.
+                    # At p=0 retain one maximum, even for very large tied rows.
                     masses_ub[1] = T.if_then_else(
-                        requested_top_p <= 0.0 and masses_ub[0] > 0.0,
-                        T.float32(1.0),
-                        requested_top_p * masses_ub[0],
+                        requested_top_p <= 0.0, T.max(0.0, masses_ub[0] - 1.0), (1.0 - requested_top_p) * masses_ub[0]
                     )
-                    bounds_ub[0] = 0.0
-                    bounds_ub[1] = 1.0 + SEARCH_UPPER_MARGIN
-                    masses_ub[2] = masses_ub[0]
-                    masses_ub[6] = 0.0
+                    p_negative = masses_ub[7] > masses_ub[1]
+                    # The top-k cut is now fixed. Reuse its integer search
+                    # buffers for top-p while keeping the cut in top_k_thresholds_ub.
+                    # Natural FP32 landmarks narrow the initial interval using the
+                    # masses already collected by the normalization pass. The
+                    # upper endpoint is exclusive, while the lower is inclusive.
+                    if p_negative:
+                        if stats_ub[6] > masses_ub[1]:
+                            top_k_bounds_ub[0] = POSITIVE_INFINITY_BITS - T.reinterpret("int32", -stats_ub[7])
+                            top_k_bounds_ub[1] = NEGATIVE_ONE_KEY
+                            masses_ub[2] = 0.0
+                            masses_ub[6] = stats_ub[6]
+                            bounds_ub[0] = stats_ub[7]
+                        else:
+                            top_k_bounds_ub[0] = NEGATIVE_ONE_KEY
+                            top_k_bounds_ub[1] = POSITIVE_INFINITY_BITS
+                            masses_ub[2] = stats_ub[6]
+                            masses_ub[6] = masses_ub[7]
+                            bounds_ub[0] = -1.0
+                    else:
+                        p_at_least_one = stats_ub[1] <= masses_ub[1] and stats_ub[0] >= 1.0
+                        top_k_bounds_ub[0] = T.if_then_else(p_at_least_one, ONE_BITS, 0)
+                        top_k_bounds_ub[1] = T.if_then_else(
+                            p_at_least_one, T.reinterpret("int32", stats_ub[0]) + 1, ONE_BITS
+                        )
+                        masses_ub[2] = T.if_then_else(p_at_least_one, stats_ub[1], masses_ub[7])
+                        masses_ub[6] = T.if_then_else(p_at_least_one, masses_ub[0], stats_ub[1])
+                        bounds_ub[0] = T.if_then_else(p_at_least_one, 1.0, 0.0)
+                    with T.SimdVF():
+                        full = T.simd.pset(FP32_BITS)
+                        one = T.simd.pset(FP32_BITS, "PAT_VL1")
+                        pivot = T.simd.vld(bounds_ub[0], "BRC_B32")
+                        maximum = T.simd.vld(stats_ub[0], "BRC_B32")
+                        floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
+                        T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
                     partition_done = T.alloc_var(T.bool, masses_ub[0] <= 0.0)
-                    search_active = T.alloc_var(T.bool, not partition_done)
+                    search_active = T.alloc_var(
+                        T.bool, not partition_done and top_k_bounds_ub[1] - top_k_bounds_ub[0] > 1
+                    )
                     for _ in T.serial(MAX_SEARCH_ROUNDS):
                         if search_active:
                             with T.SimdVF():
@@ -526,48 +625,50 @@ def top_k_top_p_tl(
                                 one = T.simd.pset(FP32_BITS, "PAT_VL1")
                                 for j in T.unroll(3, explicit=True):
                                     T.simd.vsts(masses_ub[3 + j], zero, one, "ONEPT_B32")
-                                left = T.simd.vld(bounds_ub[0], "BRC_B32")
-                                right = T.simd.vld(bounds_ub[1], "BRC_B32")
-                                width = T.simd.vsub(
-                                    T.reinterpret("int32x64", right),
-                                    T.reinterpret("int32x64", left),
-                                    full,
-                                )
+                                    T.simd.vsts(stats_ub[3 + j], zero, one, "ONEPT_B32")
+                                left = T.simd.vld(top_k_bounds_ub[0], "BRC_B32")
+                                right = T.simd.vld(top_k_bounds_ub[1], "BRC_B32")
+                                width = T.simd.vsub(right, left, full)
                                 step = T.simd.vshrs(T.simd.vadds(width, 3, full), 2, full)
-                                quartile = T.simd.vadd(T.reinterpret("int32x64", left), step, full)
-                                quartile = T.reinterpret("float32x64", quartile)
-                                T.simd.vsts(quartiles_ub[0], quartile, one, "ONEPT_B32")
+                                from_right = T.simd.vsub(right, step, full)
+                                quartile = T.simd.vadd(left, step, full)
+                                T.simd.vsts(top_k_quartiles_ub[0], quartile, one, "ONEPT_B32")
                                 T.simd.vsts(
-                                    quartiles_ub[1],
-                                    T.reinterpret(
-                                        "float32x64",
-                                        T.simd.vadd(T.reinterpret("int32x64", quartile), step, full),
-                                    ),
+                                    top_k_quartiles_ub[1],
+                                    T.simd.vadd(quartile, step, full),
                                     one,
                                     "ONEPT_B32",
                                 )
-                                T.simd.vsts(
-                                    quartiles_ub[2],
-                                    T.reinterpret(
-                                        "float32x64",
-                                        T.simd.vsub(T.reinterpret("int32x64", right), step, full),
-                                    ),
-                                    one,
-                                    "ONEPT_B32",
-                                )
+                                T.simd.vsts(top_k_quartiles_ub[2], from_right, one, "ONEPT_B32")
+                            make_top_k_thresholds(p_negative, top_k_quartiles_ub, quartiles_ub)
                             for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
                                 chunk_base = chunk * BD
                                 length = T.min(BD, vocab_size - chunk_base)
-                                T.copy(output[row, chunk_base : chunk_base + length], work_ub[:length])
+                                T.copy(logits[row, chunk_base : chunk_base + length], work_ub[:length])
                                 accumulate_top_p_masses(
                                     length // VL,
                                     quartiles_ub,
                                     work_ub,
+                                    stats_ub,
+                                    top_k_thresholds_ub,
                                     masses_ub,
                                 )
-                            left_hit = masses_ub[3] >= masses_ub[1]
-                            middle_hit = masses_ub[4] >= masses_ub[1]
-                            right_hit = masses_ub[5] >= masses_ub[1]
+                            left_hit = masses_ub[3] <= masses_ub[1]
+                            middle_hit = masses_ub[4] <= masses_ub[1]
+                            right_hit = masses_ub[5] <= masses_ub[1]
+                            top_k_bounds_ub[0] = T.if_then_else(
+                                left_hit,
+                                T.if_then_else(
+                                    middle_hit,
+                                    T.if_then_else(
+                                        right_hit,
+                                        top_k_quartiles_ub[2],
+                                        top_k_quartiles_ub[1],
+                                    ),
+                                    top_k_quartiles_ub[0],
+                                ),
+                                top_k_bounds_ub[0],
+                            )
                             bounds_ub[0] = T.if_then_else(
                                 left_hit,
                                 T.if_then_else(
@@ -586,14 +687,18 @@ def top_k_top_p_tl(
                                 ),
                                 masses_ub[2],
                             )
-                            bounds_ub[1] = T.if_then_else(
+                            top_k_bounds_ub[1] = T.if_then_else(
                                 left_hit,
                                 T.if_then_else(
                                     middle_hit,
-                                    T.if_then_else(right_hit, bounds_ub[1], quartiles_ub[2]),
-                                    quartiles_ub[1],
+                                    T.if_then_else(
+                                        right_hit,
+                                        top_k_bounds_ub[1],
+                                        top_k_quartiles_ub[2],
+                                    ),
+                                    top_k_quartiles_ub[1],
                                 ),
-                                quartiles_ub[0],
+                                top_k_quartiles_ub[0],
                             )
                             masses_ub[6] = T.if_then_else(
                                 left_hit,
@@ -604,43 +709,49 @@ def top_k_top_p_tl(
                                 ),
                                 masses_ub[3],
                             )
-                            # Removing any item from GE(lo) would drop below the
-                            # target, so the whole partition can be kept directly.
-                            mass_excess = masses_ub[2] - masses_ub[1]
-                            partition_done = bounds_ub[0] > 0.0 and mass_excess >= 0.0 and mass_excess < bounds_ub[0]
-                            search_active = (
-                                not partition_done
-                                and T.reinterpret("int32", bounds_ub[1]) - T.reinterpret("int32", bounds_ub[0]) > 1
+                            with T.SimdVF():
+                                full = T.simd.pset(FP32_BITS)
+                                one = T.simd.pset(FP32_BITS, "PAT_VL1")
+                                pivot = T.simd.vld(bounds_ub[0], "BRC_B32")
+                                maximum = T.simd.vld(stats_ub[0], "BRC_B32")
+                                floor_weight = T.simd.vexp(T.simd.vsub(pivot, maximum, full), full)
+                                T.simd.vsts(bounds_ub[2], floor_weight, one, "ONEPT_B32")
+                            # The remaining budget cannot remove any kept token.
+                            slack = masses_ub[1] - masses_ub[2]
+                            partition_done = (
+                                bounds_ub[0] >= top_k_thresholds_ub[0] and slack >= 0.0 and slack < bounds_ub[2]
                             )
-                    counts_ub[1] = 0
-                    if not partition_done and bounds_ub[0] > 0.0:
-                        with T.SimtVF(threads=1):
-                            counts_ub[1] = T.max(
-                                0,
-                                T.cast(
-                                    T.ceil((masses_ub[1] - masses_ub[6]) / bounds_ub[0]),
-                                    T.int32,
-                                ),
-                            )
+                            search_active = not partition_done and top_k_bounds_ub[1] - top_k_bounds_ub[0] > 1
+                    # Most rows end between distinct logits. Use the raw threshold directly.
+                    need_tie_mask = not partition_done
+                    if partition_done:
+                        top_k_thresholds_ub[0] = bounds_ub[0]
+                    else:
+                        counts_ub[1] = 0
+                        if bounds_ub[2] > 0.0:
+                            with T.SimtVF(threads=1):
+                                counts_ub[1] = T.max(
+                                    0, T.cast(T.ceil((masses_ub[6] - masses_ub[1]) / bounds_ub[2]), T.int32)
+                                )
 
-                    for chunk_index in T.serial(N_CHUNKS):
-                        # Consume the boundary-tie quota from the highest token
-                        # IDs down, which keeps the retained tie set deterministic.
-                        chunk = N_CHUNKS - 1 - chunk_index
-                        build_top_p_mask(
-                            output,
-                            row,
-                            chunk * BD,
-                            T.min(BD, vocab_size - chunk * BD),
-                            work_ub,
-                            bounds_ub[0],
-                            counts_ub[1],
-                            partition_done,
-                            count_prefix_ub,
-                            counts_ub,
-                            mask_ub,
-                        )
-                    T.device_assert(counts_ub[1] <= 0, "Top-p mask retained fewer boundary ties than requested")
+                        for chunk_index in T.serial(N_CHUNKS):
+                            # Consume the boundary-tie quota from the highest token
+                            # IDs down, which keeps the retained tie set deterministic.
+                            chunk = N_CHUNKS - 1 - chunk_index
+                            build_top_p_mask(
+                                logits,
+                                row,
+                                chunk * BD,
+                                T.min(BD, vocab_size - chunk * BD),
+                                work_ub,
+                                bounds_ub[0],
+                                counts_ub[1],
+                                partition_done,
+                                count_prefix_ub,
+                                counts_ub,
+                                mask_ub,
+                            )
+                        T.device_assert(counts_ub[1] <= 0, "Top-p mask retained fewer boundary ties than requested")
 
             # Restore original logits and materialize the final masked logits.
             for chunk in T.Pipelined(N_CHUNKS, num_stages=NUM_STAGES):
@@ -656,7 +767,7 @@ def top_k_top_p_tl(
                         for vector in T.serial(length // VL):
                             values = T.simd.vld(work_ub[vector * VL])
                             keep = T.simd.alloc_var(T.bool)
-                            if top_p_active:
+                            if need_tie_mask:
                                 keep = T.simd.pld(
                                     mask_ub[(chunk_base // VL + vector) * MASK_WORDS_PER_VECTOR],
                                     "US",
