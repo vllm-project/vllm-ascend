@@ -88,8 +88,8 @@ class MuseSparkWorker:
         names = [type(module).__name__ for module in model.modules()]
         assert names.count("AscendMuseSpark1xAttention") == NUM_LAYERS
         assert names.count("AscendMuseSpark1xMoE") == MLP_LAYER_TYPES.count("sparse")
-        assert "MuseSpark1xRMSNorm" not in names
-        assert "MuseSpark1xRMSNormWithInputScale" not in names
+        assert "MuseSparkRMSNorm" not in names
+        assert "MuseSparkRMSNormWithInputScale" not in names
 
         layers = model.model.layers
         windows = [layer.self_attn.attn.sliding_window for layer in layers]

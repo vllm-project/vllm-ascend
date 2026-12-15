@@ -8,7 +8,7 @@ on NPU lives in ``tests/e2e/pull_request/one_card/test_muse_spark.py``.
 
 import abc
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -19,11 +19,10 @@ pytest.importorskip("vllm.models.muse_spark.amd.model", reason="vLLM without Mus
 
 import vllm.models.muse_spark.common.layers as upstream_layers  # noqa: E402
 from vllm.distributed import parallel_state  # noqa: E402
-from vllm.model_executor.model_loader.utils import configure_quant_config  # noqa: E402
-from vllm.models.muse_spark.amd.model import MuseSpark1xAttention  # noqa: E402
+from vllm.models.muse_spark.amd.model import MuseSparkAttention  # noqa: E402
 from vllm.models.muse_spark.common.layers import (  # noqa: E402
-    MuseSpark1xRMSNorm,
-    MuseSpark1xRMSNormWithInputScale,
+    MuseSparkRMSNorm,
+    MuseSparkRMSNormWithInputScale,
 )
 
 import vllm_ascend.models.muse_spark as muse_spark  # noqa: E402
@@ -45,14 +44,11 @@ from vllm_ascend.quantization.configs.modelslim_config import (  # noqa: E402
 )
 def test_modelslim_resolves_muse_packed_modules(adapter, model_type):
     attention = "model.layers.0.self_attn"
-    mlp = "model.layers.0.mlp"
     config = AscendModelSlimConfig()
-    configure_quant_config(config, adapter)
     config.quant_description = {
         **{f"{attention}.{shard}.weight": "W4A8_DYNAMIC" for shard in ("q_proj", "k_proj", "v_proj", "gate_proj")},
-        f"{mlp}.experts.w13_weight": "W4A8_DYNAMIC",
-        f"{mlp}.experts.w2_weight": "W4A8_DYNAMIC",
     }
+    adapter.__new__(adapter, quant_config=config)
     config._update_packed_modules_mapping(model_type)
     assert config.packed_modules_mapping["qkv_proj"] == ["q_proj", "k_proj", "v_proj", "gate_proj"]
     assert config.packed_modules_mapping["experts"] == [
@@ -60,10 +56,41 @@ def test_modelslim_resolves_muse_packed_modules(adapter, model_type):
         "experts.0.up_proj",
         "experts.0.down_proj",
     ]
-    for prefix in (f"{attention}.qkv_proj", f"{mlp}.experts"):
-        assert (
-            get_quant_type_for_layer(config.quant_description, prefix, config.packed_modules_mapping) == "W4A8_DYNAMIC"
-        )
+    assert (
+        get_quant_type_for_layer(config.quant_description, f"{attention}.qkv_proj", config.packed_modules_mapping)
+        == "W4A8_DYNAMIC"
+    )
+
+
+def test_modelslim_resolves_muse_stacked_expert_weights():
+    prefix = "model.layers.0.feed_forward.experts"
+    config = AscendModelSlimConfig()
+    config.quant_description = {
+        f"{prefix}.w13_weight": "W4A8_MXFP",
+        f"{prefix}.w13_weight_scale": "W4A8_MXFP",
+        f"{prefix}.w2_weight": "W4A8_MXFP",
+        f"{prefix}.w2_weight_scale": "W4A8_MXFP",
+        f"{prefix}.gate_up_proj": "FLOAT",
+        f"{prefix}.down_proj": "FLOAT",
+    }
+    layer = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
+    nn.Module.__init__(layer)
+    layer.moe_config = Mock()
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="muse_spark")))
+
+    with (
+        patch(
+            "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config",
+            return_value=vllm_config,
+        ),
+        patch("vllm_ascend.quantization.configs.modelslim_config.create_scheme_for_layer") as create_scheme,
+        patch("vllm_ascend.quantization.method_adapters.AscendFusedMoEMethod") as fused_moe,
+    ):
+        method = config.get_quant_method(layer, prefix)
+
+    create_scheme.assert_called_once_with("W4A8_MXFP", prefix, "moe")
+    fused_moe.assert_called_once_with(create_scheme.return_value, layer.moe_config)
+    assert method is fused_moe.return_value
 
 
 NUM_TOKENS = 5
@@ -101,7 +128,10 @@ def _rmsnorm_on_cpu():
     kernel with no device under it. Patched rather than switched off by a flag,
     so the tests exercise the path that ships.
     """
-    with patch.object(upstream_layers, "fused_rmsnorm_fwd", side_effect=_reference_fused_rmsnorm):
+    with (
+        patch.object(upstream_layers, "fused_rmsnorm_fwd", side_effect=_reference_fused_rmsnorm),
+        patch.object(muse_spark, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=None)),
+    ):
         yield
 
 
@@ -135,7 +165,7 @@ def test_registration_is_skipped_without_upstream_package():
 
 
 def _post_expert_norm(hidden_size: int) -> nn.Module:
-    norm = MuseSpark1xRMSNormWithInputScale(
+    norm = MuseSparkRMSNormWithInputScale(
         hidden_size=hidden_size,
         eps=EPS,
         has_weight=True,
@@ -427,8 +457,8 @@ def test_installing_the_norm_twice_does_not_stack_it():
 class _Container(nn.Module):
     def __init__(self) -> None:
         super().__init__()
-        self.norm = MuseSpark1xRMSNorm(HEAD_DIM, eps=EPS, has_weight=True, zero_centered_gamma=True)
-        self.scaled_norm = MuseSpark1xRMSNormWithInputScale(HEAD_DIM, eps=EPS, has_weight=True)
+        self.norm = MuseSparkRMSNorm(HEAD_DIM, eps=EPS, has_weight=True, zero_centered_gamma=True)
+        self.scaled_norm = MuseSparkRMSNormWithInputScale(HEAD_DIM, eps=EPS, has_weight=True)
 
 
 def _loaded_container() -> _Container:
@@ -445,10 +475,10 @@ def test_adopt_ascend_modules_leaves_the_norms_alone():
 
     muse_spark.adopt_ascend_modules(container)
 
-    assert type(container.norm) is MuseSpark1xRMSNorm
-    assert type(container.scaled_norm) is MuseSpark1xRMSNormWithInputScale
-    assert MuseSpark1xRMSNorm not in muse_spark.ASCEND_MODULE_CLASSES
-    assert MuseSpark1xRMSNormWithInputScale not in muse_spark.ASCEND_MODULE_CLASSES
+    assert type(container.norm) is MuseSparkRMSNorm
+    assert type(container.scaled_norm) is MuseSparkRMSNormWithInputScale
+    assert MuseSparkRMSNorm not in muse_spark.ASCEND_MODULE_CLASSES
+    assert MuseSparkRMSNormWithInputScale not in muse_spark.ASCEND_MODULE_CLASSES
 
 
 def test_the_norms_take_the_fused_kernel():
@@ -493,7 +523,7 @@ def test_a_residual_takes_the_reference_path():
 
 
 def _attention(rotary_emb=None) -> muse_spark.AscendMuseSpark1xAttention:
-    attention = object.__new__(MuseSpark1xAttention)
+    attention = object.__new__(MuseSparkAttention)
     nn.Module.__init__(attention)
     attention.num_heads = NUM_HEADS
     attention.num_kv_heads = NUM_HEADS
@@ -504,7 +534,7 @@ def _attention(rotary_emb=None) -> muse_spark.AscendMuseSpark1xAttention:
     attention.use_o_gate = True
     attention.fuse_o_norm_gate = True
     attention.use_attn_temperature_tuning = False
-    attention.qk_norm = MuseSpark1xRMSNorm(HEAD_DIM, eps=EPS, has_weight=False)
+    attention.qk_norm = MuseSparkRMSNorm(HEAD_DIM, eps=EPS, has_weight=False)
     attention.rotary_emb = rotary_emb
     attention.fused_qk_norm_rope_kv_insert = True
     attention.attn = SimpleNamespace(kv_cache_update_bypass=True)
@@ -517,7 +547,7 @@ def test_attention_hands_the_kv_cache_write_back_to_the_backend():
 
     assert type(attention) is muse_spark.AscendMuseSpark1xAttention
     # The norms are left on their upstream classes; the fused kernel serves them.
-    assert type(attention.qk_norm) is MuseSpark1xRMSNorm
+    assert type(attention.qk_norm) is MuseSparkRMSNorm
     assert attention.fused_qk_norm_rope_kv_insert is False
     assert attention.attn.kv_cache_update_bypass is False
 
@@ -606,7 +636,7 @@ def _init_with_quantization(name: str | None):
     model = object.__new__(muse_spark.AscendMuseSpark1xForCausalLM)
     quant_config = None if name is None else SimpleNamespace(get_name=lambda: name)
     with (
-        patch.object(muse_spark.MuseSpark1xForCausalLM, "__init__", return_value=None) as upstream_init,
+        patch.object(muse_spark.MuseSparkForCausalLM, "__init__", return_value=None) as upstream_init,
         patch.object(muse_spark, "adopt_ascend_modules") as adopt,
     ):
         muse_spark.AscendMuseSpark1xForCausalLM.__init__(model, vllm_config=SimpleNamespace(quant_config=quant_config))
@@ -628,17 +658,6 @@ def test_unquantized_and_modelslim_checkpoints_pass_the_quantization_gate(name):
 
     assert upstream_init.called
     assert adopt.called
-
-
-def test_the_fused_qkv_o_gate_projection_is_declared_for_the_quant_lookup():
-    """Upstream drops ``qkv_proj`` from its own mapping, so the quantization
-    lookup cannot resolve the fused module without this entry."""
-    from vllm_ascend.quantization.configs.modelslim_config import UPDATED_PACKED_MODULES_MAPPING
-
-    for model_type in ("muse_spark", "muse_spark_text", "musespark1x_text"):
-        mapping = UPDATED_PACKED_MODULES_MAPPING[model_type]
-        # The output gate is the fourth shard the stock q/k/v packing misses.
-        assert mapping["qkv_proj"] == ["q_proj", "k_proj", "v_proj", "gate_proj"]
 
 
 def _moe_vllm_config(
@@ -864,6 +883,7 @@ def _bare_routed_experts(num_experts: int, hidden_size: int, intermediate_size: 
     experts = object.__new__(muse_spark.AscendMuseSparkRoutedExperts)
     nn.Module.__init__(experts)
     experts.layer_name = "model.layers.1.feed_forward.experts"
+    experts.moe_config = SimpleNamespace(num_logical_experts=num_experts, num_experts=num_experts)
     calls: list[tuple[str, str, int, torch.Tensor]] = []
 
     def record(param, loaded_weight, weight_name, shard_id, expert_id):

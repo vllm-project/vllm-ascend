@@ -63,24 +63,24 @@ from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.models.muse_spark.amd.model import (
-    MuseSpark1xAttention,
-    MuseSpark1xDecoderLayer,
-    MuseSpark1xForCausalLM,
-    MuseSpark1xMoE,
+    MuseSparkAttention,
+    MuseSparkDecoderLayer,
+    MuseSparkForCausalLM,
+    MuseSparkMoE,
     MuseSparkTorchLinearMethod,
 )
 from vllm.models.muse_spark.common.layers import (
-    MuseSpark1xRMSNorm,
-    MuseSpark1xRMSNormWithInputScale,
+    MuseSparkRMSNorm,
+    MuseSparkRMSNormWithInputScale,
 )
 from vllm.models.muse_spark.common.moe import (
-    MuseSpark1xRouter,
+    MuseSparkRouter,
     MuseSparkConsolidatedRoutedExperts,
     needs_pre_norm_all_reduce,
 )
 from vllm.models.muse_spark.common.omni import (
     OMNI_WEIGHTS_MAPPER,
-    MuseSpark1xOmniMixin,
+    MuseSparkOmniMixin,
     register_omni_processor,
 )
 
@@ -98,7 +98,7 @@ ROUTER_SCORE_DIVISION_EPS = 1e-15
 ATTENTION_OUTPUT_GATE_ACTIVATION = "sigmoid"
 
 
-class AscendMuseSpark1xAttention(MuseSpark1xAttention):
+class AscendMuseSpark1xAttention(MuseSparkAttention):
     """Muse Spark attention with PyTorch QK-norm/RoPE and the Ascend gated norm."""
 
     def _qk_norm_rope_kv_insert(
@@ -163,7 +163,7 @@ class AscendMuseSpark1xAttention(MuseSpark1xAttention):
 # switches each instance to the Ascend subclass once construction finishes.
 # The subclasses add no state, so the switch keeps every parameter and buffer.
 ASCEND_MODULE_CLASSES: dict[type[nn.Module], type[nn.Module]] = {
-    MuseSpark1xAttention: AscendMuseSpark1xAttention,
+    MuseSparkAttention: AscendMuseSpark1xAttention,
 }
 
 
@@ -408,7 +408,7 @@ class MuseSparkReferenceExperts(nn.Module):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        post_expert_norm: MuseSpark1xRMSNorm,
+        post_expert_norm: MuseSparkRMSNorm,
     ) -> torch.Tensor:
         # hidden_states [T, D], topk_weights/topk_ids [T, K]; D is the expert width.
         gate_up = torch.einsum("td,eod->teo", hidden_states, self.w13_weight)  # [T, E, 2I]
@@ -424,7 +424,7 @@ class MuseSparkReferenceExperts(nn.Module):
         return combined.to(hidden_states.dtype)
 
 
-class AscendMuseSparkRouter(MuseSpark1xRouter):
+class AscendMuseSparkRouter(MuseSparkRouter):
     def _compute_routing(
         self,
         hidden_states: torch.Tensor,
@@ -460,7 +460,7 @@ class AscendMuseSparkRouter(MuseSpark1xRouter):
         return weights, ids.to(indices_type or torch.int32)
 
 
-class AscendMuseSpark1xMoE(MuseSpark1xMoE):
+class AscendMuseSpark1xMoE(MuseSparkMoE):
     """Muse Spark latent MoE on the Ascend fused-MoE path.
 
     The upstream constructor is not called: it pins a CUDA/ROCm runner and a
@@ -570,7 +570,7 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
             prefix=f"{prefix}.unpooler",
         )
         self.unpooler.quant_method = MuseSparkTorchLinearMethod()
-        self.pre_expert_norm = MuseSpark1xRMSNorm(
+        self.pre_expert_norm = MuseSparkRMSNorm(
             hidden_size=moe_hidden_size,
             eps=config.rms_norm_eps,
             has_weight=True,
@@ -580,7 +580,7 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
             residual_id=2 * layer_idx + 2,
             output_norm_gain_center_type="zero",
         )
-        self.post_expert_norm = MuseSpark1xRMSNormWithInputScale(
+        self.post_expert_norm = MuseSparkRMSNormWithInputScale(
             hidden_size=moe_hidden_size,
             eps=config.post_norm_eps,
             has_weight=True,
@@ -633,16 +633,16 @@ class AscendMuseSpark1xMoE(MuseSpark1xMoE):
         return output
 
 
-class AscendMuseSpark1xDecoderLayer(MuseSpark1xDecoderLayer):
+class AscendMuseSpark1xDecoderLayer(MuseSparkDecoderLayer):
     moe_cls = AscendMuseSpark1xMoE
 
 
-class AscendMuseSpark1xForCausalLM(MuseSpark1xForCausalLM):
+class AscendMuseSpark1xForCausalLM(MuseSparkForCausalLM):
     decoder_layer_cls = AscendMuseSpark1xDecoderLayer
     # Core reads this class mapping for quantization before construction.
     # The upstream instance still excludes the four-way projection from LoRA.
     packed_modules_mapping = {
-        **MuseSpark1xForCausalLM.packed_modules_mapping,
+        **MuseSparkForCausalLM.packed_modules_mapping,
         "qkv_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
     }
@@ -662,7 +662,7 @@ class AscendMuseSpark1xForCausalLM(MuseSpark1xForCausalLM):
         *,
         vllm_config: VllmConfig,
         prefix: str = "",
-        layer_type: type[MuseSpark1xDecoderLayer] | None = None,
+        layer_type: type[MuseSparkDecoderLayer] | None = None,
     ) -> None:
         quant_config = vllm_config.quant_config
         if quant_config is not None and quant_config.get_name() != ASCEND_QUANTIZATION_METHOD:
@@ -681,10 +681,10 @@ class AscendMuseSpark1xForCausalLM(MuseSpark1xForCausalLM):
 
 
 @register_omni_processor
-class AscendMuseSparkForConditionalGeneration(MuseSpark1xOmniMixin, AscendMuseSpark1xForCausalLM, SupportsMultiModal):
+class AscendMuseSparkForConditionalGeneration(MuseSparkOmniMixin, AscendMuseSpark1xForCausalLM, SupportsMultiModal):
     """Muse Spark Omni: the upstream vision and audio towers over the Ascend text stack."""
 
-    hf_to_vllm_mapper = MuseSpark1xForCausalLM.hf_to_vllm_mapper | OMNI_WEIGHTS_MAPPER
+    hf_to_vllm_mapper = MuseSparkForCausalLM.hf_to_vllm_mapper | OMNI_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
