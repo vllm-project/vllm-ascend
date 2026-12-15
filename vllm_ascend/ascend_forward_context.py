@@ -202,6 +202,7 @@ def set_ascend_forward_context(
             vllm_config,
             is_draft_model=is_draft_model,
             draft_moe_quant_type=draft_moe_quant_type,
+            cudagraph_runtime_mode=aclgraph_runtime_mode,
         )
 
         forward_context.moe_comm_type = moe_comm_type
@@ -479,6 +480,7 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -488,6 +490,7 @@ def select_moe_comm_method(
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
+        cudagraph_runtime_mode: Graph mode selected for this forward.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -504,10 +507,18 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
+    elif lora_config is not None and cudagraph_runtime_mode == CUDAGraphMode.FULL:
+        # AlltoAllV waits for host split sizes inside dispatch. Only a FULL
+        # forward captures that wait, including decode in FULL_DECODE_ONLY.
+        parallel = vllm_config.parallel_config
+        if parallel.use_sequence_parallel_moe or parallel.prefill_context_parallel_size != 1:
+            raise ValueError("Full-graph EP LoRA requires MoE sequence parallelism off and PCP size 1.")
+        if parallel.expert_placement_strategy != "linear" or get_ascend_config().mix_placement:
+            raise ValueError("Full-graph EP LoRA requires linear expert placement.")
+        moe_comm_type = MoECommType.ALLGATHER
     elif lora_config is not None:
-        # Use the same transport for profiling, eager execution and graph capture.
-        # AllGather avoids the host split wait in AlltoAllV. MC2 lacks expert LoRA hooks.
-        moe_comm_type = MoECommType.ALLGATHER if get_ascend_config().enable_lora_ep_allgather else MoECommType.ALLTOALL
+        # MC2 and FusedMC2 lack the routed expert LoRA hooks.
+        moe_comm_type = MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
@@ -532,7 +543,7 @@ def select_moe_comm_method(
 
 
 def select_draft_moe_comm_routes(
-    num_tokens: int, vllm_config: VllmConfig
+    num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
     """Select the batch and layer routes from the loaded draft's quantization types."""
     speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -547,14 +558,22 @@ def select_draft_moe_comm_routes(
     if quant_types:
         default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
     default_route = select_moe_comm_method(
-        num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
+        num_tokens,
+        vllm_config,
+        is_draft_model=True,
+        draft_moe_quant_type=default_quant_type,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
     )
     if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
         return default_route, {}
 
     routes = {
         quant_type: select_moe_comm_method(
-            num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=quant_type
+            num_tokens,
+            vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=quant_type,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
         )
         for quant_type in quant_types
     }

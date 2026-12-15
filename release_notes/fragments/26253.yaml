@@ -1,9 +1,8 @@
 pr: 26253
 entries:
-  - category: feature
+  - category: bugfix
     text: >-
-      Users running MoE LoRA with expert parallelism can opt into AllGather
-      for eager execution and full decode graph capture with
-      `--additional-config '{"enable_lora_ep_allgather": true}'`.
-      The default remains AlltoAllV. Use DP size 1 unless cross-DP adapter
-      coordination is available.
+      MoE LoRA with expert parallelism automatically uses AllGather for full
+      graphs to avoid a capture failure while waiting for AlltoAllV split sizes.
+      Eager and piecewise execution keep AlltoAllV. Use DP size 1 for full
+      graphs unless cross-DP adapter coordination is available.
