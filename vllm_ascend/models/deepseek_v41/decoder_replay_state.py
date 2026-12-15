@@ -36,6 +36,69 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
+_DP_FLAG_COMPACT = 1 << 0
+_DP_FLAG_SKIP = 1 << 1
+_DP_FLAG_DUMMY = 1 << 2
+
+
+def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None:
+    """Return how many trailing prompt tokens stay outside far-chunk skipping.
+
+    Aligns with upstream vLLM (#65524): chunks ending before the prompt's last
+    ``min_remaining`` tokens can skip decoder layers globally across DP or
+    compact to one fallback row while clamping subsequent chunks' SWA floor.
+    """
+    parallel = vllm_config.parallel_config
+    if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
+        return None
+    if getattr(parallel, "pipeline_parallel_size", 1) != 1:
+        return None
+
+    compilation = getattr(vllm_config, "compilation_config", None)
+    cudagraph_mode = getattr(compilation, "cudagraph_mode", CUDAGraphMode.NONE)
+    if cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+        return None
+
+    max_graph_tokens = 0
+    if cudagraph_mode != CUDAGraphMode.NONE:
+        capture_size = getattr(compilation, "max_cudagraph_capture_size", None)
+        if capture_size:
+            max_graph_tokens = int(capture_size)
+        else:
+            capture_sizes = getattr(compilation, "cudagraph_capture_sizes", None) or ()
+            max_graph_tokens = int(max(capture_sizes, default=0))
+        if max_graph_tokens <= 0:
+            return None
+
+    scheduler = vllm_config.scheduler_config
+    if getattr(scheduler, "policy", None) == "priority":
+        return None
+    model_config = getattr(vllm_config, "model_config", None)
+    if max_graph_tokens > 0 and getattr(model_config, "supports_multimodal_inputs", False):
+        # Under graph-mixed mode, a co-scheduled multimodal encoder chunk can
+        # shorten a text chunk enough to hit a captured graph without floor metadata.
+        return None
+
+    spec = getattr(vllm_config, "speculative_config", None)
+    draft_slots = 0
+    dropped_drafts = 0
+    if spec is not None:
+        draft_slots = int(getattr(spec, "max_num_new_slots_for_drafting", 0) or 0)
+        if getattr(spec, "enable_adaptive_verification", False):
+            dropped_drafts = int(getattr(spec, "num_speculative_tokens", 0) or 0)
+
+    max_batched = int(scheduler.max_num_batched_tokens)
+    max_scheduled = int(getattr(scheduler, "max_num_scheduled_tokens", None) or max_batched)
+    max_reqs = int(scheduler.max_num_seqs)
+    min_cut_step = min(max_scheduled, max_batched - max_reqs * draft_slots) - max_reqs * dropped_drafts
+    long_prefill_threshold = int(getattr(scheduler, "long_prefill_token_threshold", 0) or 0)
+    if long_prefill_threshold > 0:
+        min_cut_step = min(min_cut_step, long_prefill_threshold)
+    if min_cut_step <= max_graph_tokens + window:
+        return None
+    return max_graph_tokens + 2 * window
+
+
 @dataclass(frozen=True)
 class DecoderReplayInputs:
     batch: AscendInputBatch
@@ -59,7 +122,7 @@ class _DecoderReplayPlan:
     requires_compaction: bool
     # Whether PCP replay is active, not merely whether a PCP context exists.
     uses_pcp_replay: bool
-    # Whether every active request ends at least 2 * window tokens before its prompt end.
+    # Whether every active request ends before the prompt's trailing replay window.
     skip_all_local: bool = False
     # Per-request SWA floor derived from upstream's stateless prompt-tail boundary.
     decoder_replay_floor: np.ndarray | None = None
@@ -339,24 +402,11 @@ class DecoderReplayState:
             and type(getattr(connector, "connector_worker", None)) is MooncakePullConnectorWorker
         )
 
-    def _tail_skip_enabled(self) -> bool:
-        parallel = self.config.parallel_config
-        if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
-            return False
-        if getattr(parallel, "pipeline_parallel_size", 1) != 1:
-            return False
-        compilation = getattr(self.config, "compilation_config", None)
-        if getattr(compilation, "cudagraph_mode", CUDAGraphMode.NONE) != CUDAGraphMode.NONE:
-            return False
-        speculative = getattr(self.config, "speculative_config", None)
-        # make_decoder_replay already verifies DSpark draft layers are SWA with
-        # draft_window <= window, so far chunks outside the prompt tail do not
-        # feed DSpark's decode window.
-        if speculative is not None and not (
-            callable(getattr(speculative, "use_dspark", None)) and speculative.use_dspark()
-        ):
-            return False
-        return self._kv_connector_allows_tail_skip()
+    def _get_skip_tail_min_remaining(self) -> int | None:
+        min_remaining = _skip_tail_min_remaining(self.config, self.layers.window)
+        if min_remaining is None or not self._kv_connector_allows_tail_skip():
+            return None
+        return min_remaining
 
     def _pad_compact_num_tokens(self, num_tokens: int) -> int:
         tp_size = getattr(self.config.parallel_config, "tensor_parallel_size", 1)
@@ -397,29 +447,24 @@ class DecoderReplayState:
         skip_all_local = False
         decoder_replay_floor: np.ndarray | None = None
 
+        skip_min_remaining = self._get_skip_tail_min_remaining() if inputs.pcp_context is None else None
         prefill_len_np = getattr(batch, "prefill_len_np", None)
-        if (
-            num_reqs > 0
-            and not batch.is_dummy
-            and inputs.pcp_context is None
-            and prefill_len_np is not None
-            and self._tail_skip_enabled()
-        ):
-            # Align with upstream's stateless 2 * window bounded-replay tail:
+        if num_reqs > 0 and not batch.is_dummy and prefill_len_np is not None and skip_min_remaining is not None:
+            # Align with upstream's stateless prompt-tail boundary:
             # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
             # DP-wide zero-row skip; straddling or floored tail chunks clamp
             # decoder replay_start while keeping the cut layer unclamped.
             seq_lens = batch.seq_lens_np[:num_reqs]
             base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
             tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
-            tail_start = prefill_len_np[:num_reqs] - 2 * window
+            tail_start = prefill_len_np[:num_reqs] - skip_min_remaining
             kv_floor = np.where(
                 tail_eligible,
                 np.maximum(np.minimum(np.maximum(base_floor, tail_start), seq_lens - 1), 0),
                 base_floor,
             )
             kept_lens = np.where(tail_eligible, np.minimum(seq_lens - kv_floor, query_lens), kept_lens)
-            computed = seq_lens - query_lens
+            computed = batch.num_computed_prefill_tokens_np[:num_reqs]
             floored = tail_eligible & (kv_floor > np.maximum(computed - window + 1, 0))
             needs_extra_floor = floored & (kv_floor > base_floor)
             if bool(needs_extra_floor.any()):
@@ -451,13 +496,21 @@ class DecoderReplayState:
 
         dp_group = get_dp_group()
         # Each rank writes its own column; reduction shares all replicas' values.
-        # Row 0 packs bit flags (bit 0: compaction, bit 1: full-skip); row 1 records padded lengths.
-        flags = int(plan.requires_compaction) | (int(plan.skip_all_local) << 1)
+        # Row 0 packs bit flags (compact / skip / dummy); row 1 records padded lengths.
+        flags = (
+            (_DP_FLAG_COMPACT if plan.requires_compaction else 0)
+            | (_DP_FLAG_SKIP if plan.skip_all_local else 0)
+            | (_DP_FLAG_DUMMY if plan.replay_inputs.batch.is_dummy else 0)
+        )
         replica_info = torch.zeros((2, dp_size), dtype=torch.int32)
         replica_info[:, dp_group.rank_in_group] = torch.tensor([flags, plan.num_tokens], dtype=torch.int32)
         dist.all_reduce(replica_info, group=dp_group.cpu_group)
         self.dp_tokens = replica_info[1]
-        return bool((replica_info[0] & 1).any()), bool(((replica_info[0] >> 1) & 1).all())
+        any_compacts = bool((replica_info[0] & _DP_FLAG_COMPACT).any())
+        skip_all_global = bool(
+            (replica_info[0] & (_DP_FLAG_SKIP | _DP_FLAG_DUMMY)).all() and (replica_info[0] & _DP_FLAG_SKIP).any()
+        )
+        return any_compacts, skip_all_global
 
     def _prepare_compact_replay(self, inputs: DecoderReplayInputs, plan: _DecoderReplayPlan) -> None:
         batch = inputs.batch
