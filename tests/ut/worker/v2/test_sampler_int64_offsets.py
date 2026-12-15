@@ -21,7 +21,7 @@ import inspect
 import pytest
 
 from vllm_ascend.ops.triton.sample import sampling_mask
-from vllm_ascend.worker.v2.sample import bad_words, gumbel, min_p, penalties
+from vllm_ascend.worker.v2.sample import bad_words, gumbel, logprob, min_p, penalties
 
 # Each entry maps a kernel function to the names of the *first* program-id
 # derived index that feeds a logits-row offset. The assertion is that this
@@ -31,6 +31,8 @@ _KERNELS = [
     (penalties, "_penalties_kernel", "start"),
     (bad_words, "_bad_words_kernel", "pid"),
     (sampling_mask, "_pack_sampling_mask_kernel_ascend", "output_row"),
+    (logprob, "_topk_log_softmax_kernel", "req_idx"),
+    (logprob, "_ranks_kernel", "core_id"),
 ]
 
 
