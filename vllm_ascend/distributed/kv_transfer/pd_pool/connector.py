@@ -31,7 +31,8 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         # The local pool can start before a producer is selected. PD receives
         # carry their producer's Store topology independently of this default.
         extra = vllm_config.kv_transfer_config.kv_connector_extra_config
-        extra.setdefault("store_tp_size", vllm_config.parallel_config.tensor_parallel_size)
+        parallel = vllm_config.parallel_config
+        extra.setdefault("store_tp_size", parallel.tensor_parallel_size * parallel.prefill_context_parallel_size)
         if role == KVConnectorRole.SCHEDULER:
             logger.warning_once(
                 "LayerwisePoolConnector is experimental. MemCache handoff soft pins are currently mocked."
@@ -65,6 +66,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
                 local_tp=vllm_config.parallel_config.tensor_parallel_size,
                 store_tp=vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"],
                 handoff_schema=groups["handoff_schema"],
+                require_schema=parallel.decode_context_parallel_size > 1 or extra.get("prefill_dcp_size", 1) != 1,
                 transfer_mtp=transfers_mtp_cache(vllm_config),
                 mtp_tokens=getattr(vllm_config.speculative_config, "num_speculative_tokens", 0),
             )

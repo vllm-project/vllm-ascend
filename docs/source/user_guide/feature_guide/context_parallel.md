@@ -199,4 +199,14 @@ These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disagg
 
 - For disaggregated SFA serving with DCP on Prefill and HiSparse on Decode, see [Prefill DCP with HiSparse on Decode](hisparse.md#prefill-dcp-with-hisparse-on-decode).
 
+#### Experimental shared MemCache pool
+
+`LayerwisePoolConnector` can exchange full prefix blocks with `AscendStoreConnector` when both use `backend="memcache"`, the same `cache_prefix` and compatible Store layouts. Use PP=1 and keep PCP=1 on Decode. The model itself must support the requested parallelism. In particular, the GLM-Next KPool sparse indexer requires DCP=1.
+
+- **PCP.** The producer's `store_tp_size` defaults to TP × PCP. Omit it on both PD endpoints unless Decode needs a particular ordinary lookup layout. Decode TP must divide the producer's Store width. For ordinary pooling, set `store_tp_size` explicitly to that width. For example, P with TP4/PCP2 and D with TP4/PCP1 share eight recurrent head shards. Each D worker restores two.
+- **DCP.** Start with the same DCP width, resolved KV interleave and block size on both sides. MLA sequence shards and replicated SFA indexer pages use separate objects. A prefix hit requires all shards. A deployment using independent indexer CP is unsupported.
+- **Unequal DCP widths for MLA.** Set `decode_dcp_size` on P and `prefill_dcp_size` on D in `kv_connector_extra_config`. One width must divide the other. Use whole-page interleave, identical logical page lengths (local block size × DCP), matching prefix-hash intervals and compression-aligned shard boundaries. For example, where the model permits both block sizes, TP4/DCP2 with 256-token local blocks and TP4/DCP4 with 128-token local blocks both cover 512 tokens. Set `decode_dcp_size=4` on P and `prefill_dcp_size=2` on D. The pool stores four 128-token pieces. Incompatible page or hash layouts cannot share prefixes and fail PD schema validation.
+
+MemCache handoff soft pins are still simulated. Allow enough capacity to retain objects through the first Decode read.
+
 For implementation details, see the [Context Parallel design document](../../developer_guide/Design_Documents/context_parallel.md).

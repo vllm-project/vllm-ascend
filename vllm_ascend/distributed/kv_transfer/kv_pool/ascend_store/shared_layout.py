@@ -229,8 +229,7 @@ def _mla_components(spec, caches, num_blocks):
     if tokens_per_state < 1 or int(tokens_per_state) != tokens_per_state:
         raise ValueError("MLA requires a positive integral tokens_per_state")
     tokens_per_state = int(tokens_per_state)
-    if getattr(spec, "sfa_dcp_replicated_indexer_size", 1) != 1:
-        raise ValueError("CP indexer replication needs an explicit token mapping")
+    page_tokens = spec.block_size * getattr(spec, "sfa_dcp_replicated_indexer_size", 1)
     components = []
     for cache in caches:
         # Ascend exposes an empty rope view alongside packed latent content.
@@ -248,11 +247,11 @@ def _mla_components(spec, caches, num_blocks):
         ):
             raise ValueError("MLA requires non-overlapping (page, token, 1, content) views")
         kernels = cache.shape[0] // num_blocks
-        if kernels * cache.shape[1] * tokens_per_state != spec.block_size:
+        if kernels * cache.shape[1] * tokens_per_state != page_tokens:
             raise ValueError("MLA kernel pages do not cover one scheduler block")
         width = cache.shape[3]
         component = FullAttentionSpec(
-            block_size=spec.block_size,
+            block_size=page_tokens,
             num_kv_heads=1,
             head_size=width,
             dtype=cache.dtype,
@@ -288,18 +287,37 @@ class SharedPoolLayout:
         chunk_size: int,
         hash_block_size: int,
         cache_prefix: str,
+        dcp_size: int = 1,
+        peer_dcp_size: int | None = None,
+        interleave: int = 1,
+        replica_rank: int = 0,
     ):
         if not specs or local_tp <= 0 or store_tp < local_tp or store_tp % local_tp or not 0 <= rank < local_tp:
             raise ValueError("Store TP must be a positive multiple of local TP, with a valid local rank")
         if not cache_prefix:
             raise ValueError("Shared pool requires an explicit cache_prefix identifying model weights/epoch")
-        if chunk_size <= 0 or hash_block_size <= 0 or chunk_size % hash_block_size:
+        if dcp_size < 1 or not 0 <= metadata.dcp_rank < dcp_size:
+            raise ValueError("Invalid shared pool DCP shard")
+        if chunk_size <= 0 or hash_block_size <= 0 or chunk_size * dcp_size % hash_block_size:
             raise ValueError("Store chunk must align with prefix hashes")
         self.specs = dict(specs)
-        self.chunk_size = chunk_size
+        # The scheduler and hash chain see a logical page. StoreLayout
+        # only describes the bytes resident on this sequence shard.
+        self.chunk_size = chunk_size * dcp_size
+        self.dcp_size = dcp_size
+        peer = dcp_size if peer_dcp_size is None else peer_dcp_size
+        if type(peer) is not int or peer < 1 or max(peer, dcp_size) % min(peer, dcp_size):
+            raise ValueError("Shared pool DCP widths must be positive and divide one another")
+        self.store_dcp_size = max(dcp_size, peer)
+        self.common_dcp_size = min(dcp_size, peer)
+        self.parts_per_rank = self.store_dcp_size // dcp_size
+        self.local_chunk_size, remainder = divmod(chunk_size, self.parts_per_rank)
+        if remainder or (peer != dcp_size and dcp_size > 1 and interleave != chunk_size):
+            raise ValueError("Cross-DCP requires contiguous, evenly divisible sequence shards")
+        self.interleave = self.local_chunk_size if peer != dcp_size else interleave
         self.metadata = metadata
         self.mla = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
-        # MLA is fully replicated. GQA replicates each complete head on
+        # MLA has one head per sequence shard. GQA replicates complete heads on
         # adjacent TP ranks when there are fewer independent heads than ranks.
         # Give StoreLayout logical ranks so each head has a single object.
         limits = {
@@ -315,13 +333,22 @@ class SharedPoolLayout:
             raise ValueError("KV head shards must divide the physical TP and Store topology")
         replicas = local_tp // self.local_tp
         self.rank, self.writer_rank = divmod(rank, replicas)
-        self.replicated = self.mla or replicas > 1
+        self.writer_rank = self.writer_rank or replica_rank
+        self.replicated = self.mla or replicas > 1 or replica_rank != 0
         self.hash_block_size = hash_block_size
         self.cache_prefix = cache_prefix
-        blocks = {spec.block_size for spec in specs.values()}
+        blocks = {spec.block_size * getattr(spec, "sfa_dcp_replicated_indexer_size", 1) for spec in specs.values()}
         if len(blocks) != 1 or next(iter(blocks)) % chunk_size:
             raise ValueError("Each group needs a common block size divisible by its Store chunk")
         self.block_size = next(iter(blocks))
+        if self.store_dcp_size > 1 and (
+            not self.mla
+            or chunk_size != self.block_size
+            or self.interleave <= 0
+            or self.local_chunk_size % self.interleave
+            or any(self.interleave % spec.tokens_per_state for spec in specs.values())
+        ):
+            raise ValueError("Shared DCP requires whole MLA pages and compression-aligned interleave")
         self.state = all(isinstance(spec, MambaSpec) for spec in specs.values())
         self.component_views: dict[str, list[tuple[FullAttentionSpec | MambaSpec, torch.Tensor]]] = {}
         self.num_blocks = 0
@@ -353,7 +380,7 @@ class SharedPoolLayout:
         fingerprint = (
             self.layout_cls.schema_fingerprint(*args)
             if self.state
-            else self.layout_cls.schema_fingerprint(*args, self.chunk_size)
+            else self.layout_cls.schema_fingerprint(*args, self.local_chunk_size)
         )
         schema: tuple[object, ...] = (
             "ascend_shared_v1",
@@ -364,6 +391,8 @@ class SharedPoolLayout:
             self.store_tp,
             self.cache_prefix,
         )
+        if self.store_dcp_size > 1:
+            schema += ("dcp", self.store_dcp_size, self.common_dcp_size, self.interleave)
         if self.mla:
             # Equal widths do not imply equal quantization semantics (e.g.
             # packed C8 versus another packed encoding). Preserve the source
@@ -409,20 +438,28 @@ class SharedPoolLayout:
             layer_specs=specs,
         )
         if not self.state:
-            kwargs["store_chunk_size"] = self.chunk_size
+            kwargs["store_chunk_size"] = self.local_chunk_size
         return self.layout_cls(**kwargs)
 
     @property
     def local_shards(self):
         return self.layout.local_shard_ids
 
-    def key(self, shard: int, digest: str) -> str:
+    def lookup_keys(self, digest: str) -> list[str]:
+        return [
+            self.key(shard, digest, dcp_rank=rank)
+            for rank in range(self.store_dcp_size)
+            for shard in range(self.store_tp)
+        ]
+
+    def key(self, shard: int, digest: str, *, dcp_rank: int | None = None) -> str:
         if not 0 <= shard < self.store_tp:
             raise ValueError("Invalid Store shard")
         return PoolKey(
             replace(
                 self.metadata,
                 head_or_tp_rank=shard,
+                dcp_rank=self.metadata.dcp_rank if dcp_rank is None else dcp_rank,
                 cache_family=self.family,
                 cache_role="state" if self.state else "kv",
             ),
@@ -457,8 +494,8 @@ class SharedPoolLayout:
         self.layout.register_kv_caches(views, num_blocks)
         self._templates = {}
         last_block = num_blocks - 1
-        for offset in range(0, self.block_size, self.chunk_size):
-            chunks = [(offset, offset + self.chunk_size)] * len(self.local_shards)
+        for offset in range(0, self.block_size, self.local_chunk_size):
+            chunks = [(offset, offset + self.local_chunk_size)] * len(self.local_shards)
             first = self._layer_ranges(layer_layouts, chunks, 0)
             last = self._layer_ranges(layer_layouts, chunks, last_block) if last_block else first
             self._templates[offset] = tuple(
@@ -481,22 +518,52 @@ class SharedPoolLayout:
                 raise ValueError("Layer ranges disagree with the group's object byte order")
         return grouped
 
+    def _sequence_parts(self):
+        # Each local page contributes one or more contiguous Store objects.
+        first = self.metadata.dcp_rank * self.parts_per_rank
+        for part in range(self.parts_per_rank):
+            yield first + part, part * self.local_chunk_size
+
     def objects(self, start: int, block_id: int, digest: str) -> tuple[PoolObject, ...]:
         if not 0 <= block_id < self.num_blocks or start < 0 or start % self.chunk_size:
             raise ValueError("Invalid local block or Store chunk boundary")
         return tuple(
             PoolObject(
-                self.key(shard, digest), template.size, block_id, template.segments, template.index, template.bounds
+                self.key(shard, digest, dcp_rank=rank),
+                template.size,
+                block_id,
+                template.segments,
+                template.index,
+                template.bounds,
             )
-            for shard, template in zip(self.local_shards, self._templates[start % self.block_size], strict=True)
+            for rank, offset in self._sequence_parts()
+            for shard, template in zip(
+                self.local_shards, self._templates[start % self.block_size + offset], strict=True
+            )
         )
 
     def object_keys(self, digest: str) -> tuple[str, ...]:
-        return tuple(self.key(shard, digest) for shard in self.local_shards)
+        return tuple(
+            self.key(shard, digest, dcp_rank=rank) for rank, _ in self._sequence_parts() for shard in self.local_shards
+        )
 
     @staticmethod
     def partial_digest(digest: str, valid_tokens: int) -> str:
         return f"partial_{valid_tokens}_{digest}"
+
+    def _tail_parts(self, digest: str, valid_tokens: int):
+        """Project a logical prefix onto non-empty local component ranges."""
+        rounds, tail = divmod(valid_tokens, self.interleave * self.store_dcp_size)
+        partial = self.partial_digest(digest, valid_tokens)
+        for rank, offset in self._sequence_parts():
+            residual = min(self.interleave, max(0, tail - rank * self.interleave))
+            rows = rounds * self.interleave + residual
+            if any(rows >= spec.tokens_per_state for spec in self.specs.values()):
+                for index, shard in enumerate(self.local_shards):
+                    yield self.key(shard, partial, dcp_rank=rank), index, offset, rows
+
+    def partial_keys(self, digest: str, valid_tokens: int) -> tuple[str, ...]:
+        return tuple(key for key, *_ in self._tail_parts(digest, valid_tokens))
 
     def partial_objects(self, start: int, block_id: int, digest: str, valid_tokens: int) -> tuple[PoolObject, ...]:
         """PD-only compact tail, preserving the full object's component order.
@@ -510,7 +577,8 @@ class SharedPoolLayout:
         if not 0 <= block_id < self.num_blocks or start < 0 or start % self.chunk_size:
             raise ValueError("Invalid partial object boundary")
         result = []
-        for shard_index, shard in enumerate(self.local_shards):
+        for key, shard_index, part_offset, rows in self._tail_parts(digest, valid_tokens):
+            first = start % self.block_size + part_offset
             ranges, cursor = [], 0
             for owner, parts in self.component_views.items():
                 for component, view in parts:
@@ -519,8 +587,8 @@ class SharedPoolLayout:
                         # Only complete compressed rows are persistent here.
                         # Residual tokens are restored from the PD tail state.
                         ratio = component.tokens_per_state
-                        token = int((start % self.block_size) // ratio)
-                        stop = int((start % self.block_size + valid_tokens) // ratio)
+                        token = int(first // ratio)
+                        stop = int((first + rows) // ratio)
                         while token < stop:
                             kernel, offset = divmod(token, view.shape[3])
                             count = min(stop - token, view.shape[3] - offset)
@@ -529,6 +597,5 @@ class SharedPoolLayout:
                             ranges.append(PoolRange(owner, address, cursor, size))
                             cursor += size
                             token += count
-            key = self.key(shard, self.partial_digest(digest, valid_tokens))
             result.append(PoolObject(key, cursor, block_id, tuple(ranges)))
         return tuple(result)

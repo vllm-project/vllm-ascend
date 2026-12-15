@@ -37,7 +37,14 @@ class PoolPDWorker:
 
         def add_keys(layout, keys):
             shards = getattr(layout, "store_tp", 1)
-            divisor = shards if writing else max(self.pool.tp_size, shards)
+            # A D rank reads just its own sequence shard. For each key
+            # count only replicas of that shard, including local hits.
+            common = getattr(layout, "common_dcp_size", 1)
+            if writing:
+                divisor = shards * common
+            else:
+                readers = self.pool.tp_size // getattr(layout, "dcp_size", 1)
+                divisor = max(readers, shards) * common
             store_tp = self.handoff_store_tp if request.store_tp is None else request.store_tp
             plans.extend(list(keys) * (store_tp // divisor))
 
@@ -112,7 +119,7 @@ class PoolPDWorker:
                 if unhashed is not None and blocks[complete] not in unhashed:
                     raise ValueError("PD tail requires a private destination block")
                 if keys_only:
-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
+                    add_keys(layout, layout.partial_keys(request.prompt_digest, remainder))
                 else:
                     plans.extend(
                         layout.partial_objects(

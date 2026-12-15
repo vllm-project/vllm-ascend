@@ -31,6 +31,7 @@ class PoolPDScheduler:
         local_tp=1,
         store_tp=None,
         handoff_schema=None,
+        require_schema=False,
         request_hash_block_size=None,
         hash_lookahead=0,
     ):
@@ -38,6 +39,7 @@ class PoolPDScheduler:
             raise ValueError("Pool PD requires a nonnegative speculative token count")
         self.handoff_ttl_s = handoff_ttl_s
         self.handoff_schema = handoff_schema
+        self.require_schema = require_schema
         self.local_tp = local_tp
         self.store_tp = local_tp if store_tp is None else store_tp
         self._handoff_schemas = {self.store_tp: handoff_schema}
@@ -92,6 +94,8 @@ class PoolPDScheduler:
         remote_tp = receive.store_tp
         if type(remote_tp) is not int or remote_tp < self.local_tp or remote_tp % self.local_tp:
             return f"Incompatible pool PD Store TP: producer {remote_tp!r}, consumer TP {self.local_tp}"
+        if self.require_schema and not receive.handoff_schema:
+            return "Missing pool PD cache schema for context-parallel handoff"
         if self.handoff_schema is None:
             return None
         if receive.handoff_schema is None:

@@ -44,6 +44,7 @@ def test_registered_layouts_are_authoritative():
     transfer.worker = SimpleNamespace(kv_cache_config=SimpleNamespace(kv_cache_groups=[None] * 4))
     transfer.layouts = {0: SimpleNamespace(specs={}, family="full"), 3: SimpleNamespace(specs={}, family="state")}
     transfer.request_states = {2: SimpleNamespace(metadata=SimpleNamespace(cache_family="ring"))}
+    transfer._replicated_indexers = []
     transfer.draft_layouts = {}
     transfer.draft_request_states = {}
     with pytest.raises(RuntimeError, match="not been registered"):

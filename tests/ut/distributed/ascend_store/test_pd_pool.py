@@ -1039,15 +1039,16 @@ def test_pool_pd_store_topology_validated_before_copy(advertised, local_tp, expe
         assert worker.take_results().failed_recving == {"r"}
 
 
-def test_pd_incompatible_group_schema_reaches_request_load_failure():
-    scheduler = PoolPDScheduler(MagicMock(), local_tp=4, store_tp=8, handoff_schema="local")
+@pytest.mark.parametrize("remote_schema", ["other", None])
+def test_pd_incompatible_group_schema_reaches_request_load_failure(remote_schema):
+    scheduler = PoolPDScheduler(MagicMock(), local_tp=8, store_tp=8, handoff_schema="local", require_schema=True)
     req = request([1, 2, 3])
     req.kv_transfer_params = dict(
         do_remote_prefill=True,
         pool_pd_protocol=POOL_PD_PROTOCOL,
         remote_num_prompt_tokens=3,
         pool_pd_store_tp=8,
-        pool_pd_schema="other",
+        pool_pd_schema=remote_schema,
     )
     assert scheduler.get_num_new_matched_tokens(req, 0) == (2, True)
     blocks = SimpleNamespace(get_block_ids=lambda: [[2]], get_unhashed_block_ids_all_groups=lambda: [[2]])

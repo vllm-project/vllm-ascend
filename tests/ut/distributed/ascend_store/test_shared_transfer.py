@@ -338,10 +338,10 @@ def test_sparse_state_lookup_requires_an_exact_common_checkpoint(kv_role):
     executor, _ = transfer(MemoryBackend(), 2, 0, False, False, kv_role=kv_role)
     executor.layouts = {
         0: SimpleNamespace(
-            chunk_size=4, hash_block_size=4, store_tp=1, state=False, key=lambda shard, digest: "kv:" + digest
+            chunk_size=4, hash_block_size=4, store_tp=1, state=False, lookup_keys=lambda digest: ["kv:" + digest]
         ),
         1: SimpleNamespace(
-            chunk_size=4, hash_block_size=4, store_tp=1, state=True, key=lambda shard, digest: "state:" + digest
+            chunk_size=4, hash_block_size=4, store_tp=1, state=True, lookup_keys=lambda digest: ["state:" + digest]
         ),
     }
     hashes = [b"a", b"b", b"c"]
@@ -366,7 +366,7 @@ def test_lookup_only_checks_sparse_checkpoints_at_common_boundaries():
             hash_block_size=4,
             store_tp=1,
             state=state,
-            key=lambda shard, digest: (name, digest),
+            lookup_keys=lambda digest: [(name, digest)],
         )
 
     executor.layouts = {
@@ -397,7 +397,7 @@ def test_group_lookup_requires_contiguous_mtp_and_common_state(suffixes, expecte
     target = executor.layouts[0]
     draft = executor.draft_layouts[0]
     executor.layouts[1] = SimpleNamespace(
-        chunk_size=4, hash_block_size=2, store_tp=2, state=True, key=lambda shard, digest: (shard, digest)
+        chunk_size=4, hash_block_size=2, store_tp=2, state=True, lookup_keys=lambda digest: [(0, digest), (1, digest)]
     )
     hashes = [bytes([i]) for i in range(8)]
     for i, suffix in enumerate([11, 22, 33, 44]):
@@ -423,7 +423,7 @@ def test_parallel_attention_scans_share_prefix_boundary(monkeypatch):
 
     def layout(name, *, state=False):
         return SimpleNamespace(
-            chunk_size=4, hash_block_size=4, store_tp=1, state=state, key=lambda shard, digest: (name, digest)
+            chunk_size=4, hash_block_size=4, store_tp=1, state=state, lookup_keys=lambda digest: [(name, digest)]
         )
 
     executor.layouts = {0: layout("first"), 1: layout("second"), 2: layout("state", state=True)}
@@ -453,7 +453,11 @@ def test_producer_lookup_batches_blocks_and_requires_every_shard(max_blocks, bat
     executor, _ = transfer(MemoryBackend(), 2, 0, False, True, kv_role="kv_producer")
     executor.layouts = {
         0: SimpleNamespace(
-            chunk_size=4, hash_block_size=4, store_tp=2, state=False, key=lambda shard, digest: (shard, digest)
+            chunk_size=4,
+            hash_block_size=4,
+            store_tp=2,
+            state=False,
+            lookup_keys=lambda digest: [(0, digest), (1, digest)],
         ),
     }
     executor.worker.vllm_config.kv_transfer_config.kv_connector_extra_config["layerwise_max_transfer_blocks"] = (
