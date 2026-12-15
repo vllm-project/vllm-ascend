@@ -40,10 +40,14 @@ class TestMooncakePCP(unittest.TestCase):
                 can_save=True,
                 is_last_chunk=True,
             )
+            expected = 0
+            if worker._is_layerwise_save_owner(0):
+                writer_mask = worker._layerwise_save_mask(
+                    [worker._make_layerwise_full_key(0, block_hash.hex()) for block_hash in (b"h0", b"h1")]
+                )
+                expected = 2 if writer_mask is None else sum(writer_mask)
             pipeline_tests.TestMooncakePipeline.run_step(worker, request)
-            # PCP writer selection is CRC-based; two blocks may map to the same
-            # replica, so only bound a worker by the number of requested blocks.
-            self.assertLessEqual(len(store.complete) - before, 2)
+            self.assertEqual(len(store.complete) - before, expected)
             self.assertEqual(scheduler._query_layerwise_block_hits([keys]), [set(keys) <= store.complete])
         self.assertEqual(len(store.complete), 4)
         for worker, arrays, saved in workers:
