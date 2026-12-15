@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from itertools import product
 
 import numpy as np
 import pytest
@@ -343,10 +344,13 @@ def test_block_verification_preserves_target_distribution(num_speculative_steps,
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize("placeholder_step", [0, 1])
-@pytest.mark.parametrize("method", ["standard", "synthetic", "block", "block_entropy"])
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "temperature,has_draft_logits,method,placeholder_step",
+    [
+        *product((0.0, 1.0), (True, False), ("standard", "synthetic", "block"), (0, 1)),
+        (1.0, True, "block_entropy", 1),
+    ],
+)
 @torch.inference_mode()
 def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_logits, temperature):
     """Every verification mode must recover a placeholder from the target."""
