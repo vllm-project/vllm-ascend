@@ -6,7 +6,7 @@ import torch
 from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, lora_linear
+from vllm_ascend.lora.lora_ops import _LORA_WRAPPER_IDS, _LORA_WRAPPERS, _lora_is_capturing, lora_linear
 from vllm_ascend.lora.utils import refresh_all_lora_classes
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -39,8 +39,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         if self._use_triton_lora:
             from vllm_ascend.lora import triton_ops as ops
 
-            # A graph can replay with more or fewer live segments than capture.
-            self._seq_lengths.zero_()
+            # Graph buckets can include rows that have never held a request.
+            self._token_lora_indices.fill_(-1)
+            self._sampler_indices.fill_(-1)
         elif self._use_torch_ops:
             from vllm.lora.ops import torch_ops as ops
         else:
@@ -57,9 +58,8 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             and self.lora_config.max_loras == 1
             and not self.lora_config.fully_sharded_loras
         )
-        # The Triton / packed-matmul fast paths stay A2/A3-only. The mask is
-        # device-agnostic and also backs the matmul fallback for shapes the
-        # direct LoRA kernels reject on other SoCs (e.g. 310P with TP).
+        # The existing single-slot packed optimization is separate from
+        # the general BGMV / SGMV backend.
         self._single_lora_slot = ascend_device_type in {AscendDeviceType.A2, AscendDeviceType.A3} and single_lora_slot
         self._single_lora_mask = None
         self._wrapper_id = next(_LORA_WRAPPER_IDS)
@@ -75,6 +75,9 @@ class PunicaWrapperNPU(PunicaWrapperBase):
                 device=device,
             )
 
+            if self._use_triton_lora:
+                self._single_lora_mask.zero_()
+
     def update_metadata(
         self,
         mapping,
@@ -83,7 +86,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         vocab_size,
         **kwargs,
     ) -> None:
-        previous_segments = self.batch_size if self._use_triton_lora else 0
+        old_tokens, old_samples = self.indices_len[:2]
         super().update_metadata(
             mapping,
             lora_index_to_id,
@@ -91,10 +94,17 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             vocab_size,
             **kwargs,
         )
-        if self._use_triton_lora and self.is_prefill and self.batch_size < previous_segments:
-            # Upstream only refreshes the live prefix. Invalidate stale starts
-            # and IDs by clearing their lengths before the next graph replay.
-            self._seq_lengths[self.batch_size : previous_segments].zero_()
+        if self._use_triton_lora:
+            # Upstream updates only the live prefixes. Invalidate retired rows
+            # before replaying a graph whose bucket includes padding.
+            tokens, samples = self.indices_len[:2]
+            assert tokens is not None and samples is not None
+            if old_tokens and tokens < old_tokens:
+                self._token_lora_indices[tokens:old_tokens].fill_(-1)
+                if self._single_lora_mask is not None:
+                    self._single_lora_mask[tokens:old_tokens].zero_()
+            if old_samples and samples < old_samples:
+                self._sampler_indices[samples:old_samples].fill_(-1)
         if self._single_lora_mask is not None:
             token_count = self.indices_len[0]
             assert token_count is not None
@@ -102,19 +112,6 @@ class PunicaWrapperNPU(PunicaWrapperBase):
         # PunicaWrapperBase computes this only for prefill. Decode must also
         # choose between the active-LoRA and base-only quantized MoE paths.
         self.no_lora = not any(lora_id > 0 for lora_id in mapping.index_mapping)
-
-    def _sgmv_metadata(self, rows: int):
-        if not self._use_triton_lora or not self._in_graph_mode():
-            return self.prefill_metadata
-        capacity = min(rows, self._seq_lengths.numel())
-        return (
-            self._seq_start_locs[:capacity],
-            self._seq_lengths[:capacity],
-            self._lora_indices_per_batch[:capacity],
-            capacity,
-            self.max_length,
-            self.token_nums,
-        )
 
     def _shrink_prefill(
         self,
@@ -130,7 +127,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x,
             w_t_all,
             y,
-            *self._sgmv_metadata(x.size(0)),
+            *self.prefill_metadata,
             scale,
         )
 
@@ -157,7 +154,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x,
             w_t_all,
             y,
-            *self._sgmv_metadata(x.size(0)),
+            *self.prefill_metadata,
             add_inputs,
         )
 
@@ -186,7 +183,7 @@ class PunicaWrapperNPU(PunicaWrapperBase):
             x,
             w_t_all,
             y,
-            *self._sgmv_metadata(x.size(0)),
+            *self.prefill_metadata,
             y_offset,
             y_slice_size,
             add_inputs,
@@ -223,6 +220,10 @@ class PunicaWrapperNPU(PunicaWrapperBase):
     def _use_sgmv(self) -> bool:
         if not self.is_prefill:
             return False
+        if self._use_triton_lora:
+            # A graph captured with alternating slots can replay with one
+            # long segment. Schedule by token so it still uses all tiles.
+            return not _lora_is_capturing()
         # Torch SGMV uses repeat_interleave without output_size, which needs
         # synchronization to determine the output shape. During capture, use
         # Torch BGMV with the existing per-token indices. Eager still uses SGMV.
