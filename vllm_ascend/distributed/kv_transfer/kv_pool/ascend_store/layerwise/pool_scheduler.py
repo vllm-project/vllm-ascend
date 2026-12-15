@@ -111,7 +111,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and not self.layerwise_offload
             and not self.shared_pool_enabled
             and not self.tp_mismatch
-            and self.kv_role == "kv_both"
+            and self._can_reuse_pool_checkpoints
             and self.pcp_size == self.dcp_size == 1
             and not self.dspark_draft_only_group_ids
             and self.kvpp_size == 1

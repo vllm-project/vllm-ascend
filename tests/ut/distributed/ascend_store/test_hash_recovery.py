@@ -154,10 +154,11 @@ def test_layerwise_lookup_can_use_later_attention_key_but_not_later_recurrent_st
         load_page_hashes(req, 2, 16, 4, 28)
 
 
+@pytest.mark.parametrize("kv_role", ["kv_both", "kv_producer"])
 @pytest.mark.parametrize(
     "result", ["ok", "finished", "failed", "short", "fork", "aborted", "no_space", "mismatch", "local"]
 )
-def test_restore_checkpoint_requires_all_ranks_and_a_valid_boundary(result):
+def test_restore_checkpoint_requires_all_ranks_and_a_valid_boundary(kv_role, result):
     pool = BlockPool(5 if result == "no_space" else 7, True, 4, num_hash_lookahead_tokens=1)
     sources = pool.get_new_blocks(3)
     available = pool.get_num_free_blocks()
@@ -172,7 +173,8 @@ def test_restore_checkpoint_requires_all_ranks_and_a_valid_boundary(result):
     scheduler.grouped_block_size = [16] * 3
     scheduler.num_hash_lookahead_tokens = 1
     scheduler.load_async = scheduler.layerwise_offload = scheduler.shared_pool_enabled = False
-    scheduler.kv_role = "kv_both"
+    scheduler.kv_role = kv_role
+    scheduler.enable_lookup = True
     scheduler.tp_size = 2
     scheduler.pp_size = scheduler.pcp_size = scheduler.dcp_size = 1
     hashes = [BlockHash(bytes([i]) * 8) for i in range(1, 8)]

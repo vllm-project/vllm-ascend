@@ -401,9 +401,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     return config
 
 
-@pytest.mark.parametrize("num_speculative_blocks", [None, 0, 3])
-def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_blocks):
-    config = make_config(extra_config={"backend": "mooncake"})
+def _aligned_recurrent_groups(num_speculative_blocks):
     groups = [
         KVCacheGroupSpec(
             ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
@@ -422,12 +420,59 @@ def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_bloc
                 ),
             )
         )
+    return groups
+
+
+@pytest.mark.parametrize("num_speculative_blocks", [None, 0, 3])
+def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_blocks):
+    config = make_config(extra_config={"backend": "mooncake"})
+    groups = _aligned_recurrent_groups(num_speculative_blocks)
     kv_cache_config = MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16)
     scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=kv_cache_config)
     assert scheduler.num_mamba_speculative_blocks_by_group == (
         {} if num_speculative_blocks is None else {1: num_speculative_blocks}
     )
     assert scheduler.sharded_mamba_group_ids == ({1} if num_speculative_blocks is not None else set())
+
+
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+@pytest.mark.parametrize(
+    ("role", "options", "partial"),
+    [
+        ("kv_producer", {}, True),
+        ("kv_both", {}, True),
+        ("kv_producer", {"enable_lookup": False}, False),
+        ("kv_consumer", {"enable_lookup": True, "save_decode_cache": True}, False),
+    ],
+)
+def test_layerwise_partial_checkpoint_lookup(backend, role, options, partial, lookup_cleanup):
+    config = make_config(role, {"backend": backend, **options})
+    config.num_hash_lookahead_tokens = 1
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    cache = SimpleNamespace(
+        kv_cache_groups=_aligned_recurrent_groups(1), hash_block_size=4, cache_hit_alignment_tokens=4
+    )
+    scheduler = create_kv_pool_scheduler(config, use_layerwise=True, kv_cache_config=cache)
+    assert scheduler._partial_pages is partial
+    if not partial:
+        return
+
+    # P already dropped the final prompt token. Token 28 still proves the checkpoint at 28.
+    req = SimpleNamespace(
+        request_id="prefill",
+        num_tokens=29,
+        prompt_token_ids=list(range(29)),
+        block_hashes=[bytes([i]) * 8 for i in range(1, 8)],
+        kv_transfer_params=None,
+    )
+    scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [True] * len(keys)
+    if backend == "memcache":
+        lookup_cleanup(scheduler)
+        hit = complete_memcache_lookup(scheduler, req, 0)
+    else:
+        hit = scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit == (28, False)
+    assert scheduler.load_specs[req.request_id].tail_key_boundaries == ((0, 28), (1, 28))
 
 
 class TestGetZmqRpcPathLookup(unittest.TestCase):

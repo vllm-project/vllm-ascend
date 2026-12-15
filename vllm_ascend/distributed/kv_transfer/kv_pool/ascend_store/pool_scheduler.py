@@ -156,7 +156,7 @@ class BaseKVPoolScheduler(ABC):
             assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
         self._block_size = self.grouped_block_size[0]
         self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        # Layerwise and HiSparse external transfers use complete pages.
+        # Layerwise enables partial hits separately after checking the hybrid layout.
         self.enable_partial_hash_hits = (
             not use_layerwise
             and self.shared_groups is None
@@ -534,6 +534,12 @@ class BaseKVPoolScheduler(ABC):
             self._reserve_restored_state(request, meta, meta.load_spec)
         return meta
 
+    @property
+    def _can_reuse_pool_checkpoints(self) -> bool:
+        # A Prefill producer can read the pool before sending KV to Decode.
+        # Saving Decode KV alone does not give a consumer ownership of these checkpoints.
+        return self.kv_role == "kv_both" or (self.kv_role == "kv_producer" and self.enable_lookup)
+
     def _reserve_restored_state(self, request: Request, meta: ReqMeta, load: LoadSpec) -> None:
         """Reserve detached pages only for a selected, synchronous partial restore."""
         pool = self._block_pool
@@ -548,7 +554,7 @@ class BaseKVPoolScheduler(ABC):
             or self.load_async
             or self.layerwise_offload
             or self.shared_pool_enabled
-            or self.kv_role != "kv_both"
+            or not self._can_reuse_pool_checkpoints
             or self.pp_size != 1
             or self.pcp_size != 1
             or self.dcp_size != 1
