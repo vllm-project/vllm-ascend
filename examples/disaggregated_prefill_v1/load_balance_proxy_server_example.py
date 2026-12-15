@@ -1209,12 +1209,13 @@ async def handle_completions_impl(api: str, request: Request):
                 status_code=400,
                 content={"error": {"message": "Request body must be a JSON object.", "type": "invalid_request_error"}},
             )
-        if args.enable_prefill_affinity and (session_id := request.headers.get("X-Session-Id")):
-            # Upstream requests use fresh headers. Preserve the explicit session
-            # in vLLM's body field, which takes precedence over the HTTP header.
+        if session_id := request.headers.get("X-Session-Id"):
+            # Both upstream requests use fresh headers. Preserve the session
+            # for vLLM even when the proxy routes by load.
             if not req_data.get("session_id"):
                 req_data["session_id"] = session_id
-            req_data["user"] = session_id
+            if args.enable_prefill_affinity:
+                req_data["user"] = session_id
         if request_id := request.headers.get("X-Request-Id"):
             req_data["request_id"] = request_id
         req_body = await request.body()

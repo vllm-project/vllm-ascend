@@ -47,10 +47,11 @@ When affinity is enabled, the proxy identifies the conversation in this order:
 4. A nonempty string in the OpenAI-compatible `user` field.
 5. The first `user` message and any preceding `system` or `developer` messages.
 
-The first three sources follow vLLM's session precedence. The proxy copies
-the header into `session_id` for both prefill and decode when the body has
-no session ID. As before, the header also overrides the forwarded `user`
-field. The last two sources affect routing only.
+The first three sources follow vLLM's session precedence. If the request body's
+`session_id` is missing or empty, the proxy copies `X-Session-Id` into that
+field for both prefill and decode, even with load-based routing. The header
+overrides the forwarded `user` field only with `--enable-prefill-affinity`.
+The last two sources affect routing only.
 
 MemCache placement is configured separately with
 `kv_connector_extra_config.session_affinity` on `AscendStoreConnector`.

@@ -4,4 +4,4 @@ entries:
     text: >-
       AscendStore now leaves KV placement to MemCache by default, even on SDKs that previously enabled session placement automatically.
       Set `kv_connector_extra_config.session_affinity` to `"session"` to restore the previous behavior or `"request"` to group writes by request ID.
-      With `--enable-prefill-affinity`, the example proxy forwards `X-Session-Id` to vLLM when the request body omits `session_id`.
+      The example proxy forwards `X-Session-Id` to vLLM when the request body's `session_id` is missing or empty, even with load-based routing.

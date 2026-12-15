@@ -175,15 +175,18 @@ def test_invalid_body_rejected_before_session_header_injection(monkeypatch, payl
     assign.assert_not_awaited()
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize(
-    "enabled, body_session, expected",
-    [(False, None, None), (True, None, "header-session"), (True, "explicit", "explicit")],
+    "session_fields, expected",
+    [
+        ({}, "header-session"),
+        ({"session_id": "", "vllm_xargs": {"session_id": "fallback"}}, "header-session"),
+        ({"session_id": "explicit"}, "explicit"),
+    ],
 )
-def test_session_header_precedence_only_when_enabled(monkeypatch, enabled, body_session, expected):
+def test_session_header_forwarding_is_independent_of_routing(monkeypatch, enabled, session_fields, expected):
     received = []
-    payload = {**chat(), "user": "body-session", "vllm_xargs": {"session_id": "fallback"}}
-    if body_session:
-        payload["session_id"] = body_session
+    payload = {**chat(), "user": "body-session", **session_fields}
 
     async def receive():
         return {"type": "http.request", "body": json.dumps(payload).encode()}
@@ -208,16 +211,18 @@ def test_session_header_precedence_only_when_enabled(monkeypatch, enabled, body_
         )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("initial", [False, True])
-def test_assignment_propagates_affinity_on_initial_and_recompute(monkeypatch, initial):
+def test_assignment_propagates_affinity_on_initial_and_recompute(monkeypatch, initial, enabled):
     runtime = SimpleNamespace(schedule=AsyncMock(side_effect=RuntimeError("captured")))
     monkeypatch.setattr(proxy, "get_runtime", lambda: runtime)
-    monkeypatch.setattr(proxy, "get_global_args", lambda: SimpleNamespace(enable_prefill_affinity=True))
-    request = chat()
+    monkeypatch.setattr(proxy, "get_global_args", lambda: SimpleNamespace(enable_prefill_affinity=enabled))
+    request = {**chat(), "session_id": "header-session"}
     with pytest.raises(RuntimeError, match="captured"):
         asyncio.run(proxy.assign_instances("/v1/chat/completions", request, 100, is_initial_request=initial))
+    affinity_args = (proxy.conversation_affinity_key(request),) if enabled else ()
     runtime.schedule.assert_awaited_once_with(
         "begin_request" if initial else "reserve_prefill_kv",
         proxy.calculate_prefill_score(100),
-        proxy.conversation_affinity_key(request),
+        *affinity_args,
     )
