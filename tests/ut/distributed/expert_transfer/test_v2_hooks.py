@@ -87,6 +87,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "CUDAGraphMode": SimpleNamespace(NONE=0),
             "AttentionBackendEnum": SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object()),
             "C8KVBlockZeroer": type("C8KVBlockZeroer", (), {}),
+            "AscendInputBuffers": type("AscendInputBuffers", (), {}),
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             "IntermediateTensors": type("IntermediateTensors", (), {}),
             "get_pd_dspark_aux_layer_ids": lambda _vc: [9],

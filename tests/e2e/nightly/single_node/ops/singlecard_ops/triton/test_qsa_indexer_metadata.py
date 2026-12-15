@@ -279,7 +279,6 @@ def test_finalize_shared_work_before_step_preparation(capture):
             slot_mappings=torch.zeros(2, 2, dtype=torch.int64),
             kv_cache_config=SimpleNamespace(kv_cache_groups=[None, None]),
             for_cudagraph_capture=capture,
-            skip_ring_state_update=False,
         )
 
     assert completed == [2, 2]
