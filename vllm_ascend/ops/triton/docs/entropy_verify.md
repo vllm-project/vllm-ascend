@@ -72,7 +72,7 @@ The `_entropy_verify` helper is inlined into `_probabilistic_rejection_kernel`; 
 - **Origin**: The enclosing sampling path adapts upstream vLLM's `v1/worker/gpu/spec_decode/rejection_sampler_utils.py`. The entropy threshold is the Ascend MRV1 feature ported to the MRV2 packed-row flow. It is separate from upstream's distribution-preserving block verification.
 - **Differences**: Target entropy uses already processed logits, computed in FP32 vocabulary blocks on NPU. Threshold reduction is fused into rejection; alpha zero skips the vocabulary scan. The existing MRV2 recovery implementation is reused without entropy scaling. The stats call supports the upstream argument change between vLLM 0.31.0 and the validated newer main revision.
 - **Development reason**: Preserve the explicitly enabled MRV1 accuracy/performance option in MRV2, while avoiding an extra threshold kernel and unnecessary alpha-zero work. This is a permanent optional feature, not a temporary model-weight workaround. Removal deadline: N/A. If upstream provides equivalent configurable verification semantics, replace the local implementation through the existing extension point and retain the oracle/compatibility tests. The inherited upstream `has_auto_blockify_blacklist_op` workaround is separate; the validated compiler ignores it and derives safety from TTIR.
-- **Integration**: Uses the existing MRV2 verification integration and worker configuration; this documentation introduces no new monkey patch, environment variable, or model-runner behavior. User-facing semantics and opt-in configuration are in the [feature guide](../../../../docs/source/user_guide/feature_guide/speculative_decoding.md#block-verify-and-entropy-verify).
+- **Integration**: Uses the existing MRV2 verification integration and worker configuration; this documentation introduces no new monkey patch, environment variable, or model-runner behavior. User-facing semantics and opt-in configuration are in the [feature guide](../../../../docs/source/user_guide/feature_guide/speculative_decoding.md#entropy-verify).
 
 ## Test Cases
 
@@ -119,7 +119,7 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_
 
 sampled, counts = rejection_sample(
     target_logits=processed_target_logits,
-    draft_logits=draft_logits,  # Or None for a one-hot/greedy draft.
+    draft_logits_cache=draft_logits,  # Or None for a one-hot/greedy draft.
     draft_sampled=draft_sampled,
     cu_num_logits=cu_num_logits,
     pos=positions,

@@ -8,15 +8,14 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.models.kimi_k3 import kimi_k3
-from vllm_ascend.ops import head_parallel, recurrent_pcp
-from vllm_ascend.ops.gdn_attn_builder import (
+from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
     AscendGDNHostMetadataBuilder,
     AscendGDNPCPMetadataBuilder,
 )
+from vllm_ascend.models.kimi_k3 import kimi_k3
+from vllm_ascend.ops import head_parallel, recurrent_pcp
 from vllm_ascend.ops.kimi_kda import AscendKimiK3DeltaAttention, KimiKDAHostMetadataBuilder, KimiKDAInputParallelLinear
-from vllm_ascend.utils import vllm_version_is
 
 
 @contextmanager
@@ -92,8 +91,6 @@ def test_kda_input_projection_preserves_upstream_padding_and_replication(loader,
     tp = SimpleNamespace(world_size=2, rank_in_group=1)
     pcp = SimpleNamespace(world_size=2, rank_in_group=1)
     output_sizes = [32] * 4 + [4, 8]
-    if padding and vllm_version_is("0.33.0"):
-        output_sizes.append(padding * 4)
     with parallel_groups(tp, pcp):
         projection = KimiKDAInputParallelLinear(8, output_sizes, 4, padding_size=padding, bias=False)
     projection.weight.data.fill_(9)
@@ -108,7 +105,7 @@ def test_kda_input_projection_preserves_upstream_padding_and_replication(loader,
 
 @pytest.mark.parametrize(("head_dim", "padding"), [(4, 10), (14, 0)])
 @pytest.mark.parametrize("loader", ["weight_loader", "weight_loader_v2"])
-def test_pcp_projection_caller_allocates_padding_once(head_dim, padding, loader):
+def test_pcp_projection_allocates_padding_once(head_dim, padding, loader):
     layer = AscendKimiK3DeltaAttention.__new__(AscendKimiK3DeltaAttention)
     torch.nn.Module.__init__(layer)
     layer.num_heads = 8
@@ -149,9 +146,8 @@ def test_pcp_projection_caller_allocates_padding_once(head_dim, padding, loader)
     if padding:
         split_sizes.append(padding)
     assert len(output.split(split_sizes, dim=-1)) == len(split_sizes)
-    if not vllm_version_is("0.33.0"):
-        assert projection.shard_ids == tuple(range(6))
-        assert projection.pop_missing_shards() == []
+    assert projection.shard_ids == tuple(range(6))
+    assert projection.pop_missing_shards() == []
 
 
 @pytest.mark.parametrize("reduce_results", [False, True])
@@ -170,6 +166,7 @@ def test_kda_pcp_reduction_is_required_when_tp_reduction_is_deferred(reduce_resu
     pcp = SimpleNamespace(world_size=2, rank_in_group=0, all_reduce=reduce_pcp)
     with parallel_groups(tp, pcp):
         projection = head_parallel.HeadParallelRowLinear(64, 8, bias=False, reduce_results=reduce_results)
+    assert projection.head_parallel_group is None
     projection.weight.data.fill_(1)
     output = projection(torch.ones(3, 8))[0]
     torch.testing.assert_close(output, torch.full((3, 8), 64.0 if reduce_results else 16.0))
@@ -195,10 +192,14 @@ def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
     builder.pcp_rank = pcp_rank
+    builder.head_parallel_size = 4
     builder._pcp_restore_idx = torch.zeros(capacity * 2, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(capacity * 2, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(capacity, dtype=torch.long)
     builder._pcp_local_mask = torch.zeros(capacity, dtype=torch.bool)
+    builder._pcp_scatter_idx = torch.zeros(capacity * 2, dtype=torch.long)
+    builder._pcp_scatter_mask = torch.zeros(capacity * 2, dtype=torch.bool)
+    builder._pcp_logical_idx = torch.arange(capacity * 2, dtype=torch.long)
     return builder
 
 
@@ -228,6 +229,14 @@ def test_pcp_causal_order_decode_sharding_and_padding(rank_inputs, restore, loca
         with (
             patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
             patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
+            # This CPU test checks metadata ordering, not Triton execution.
+            patch.object(
+                recurrent_pcp,
+                "pcp_index_mask",
+                side_effect=lambda values, indices, valid: torch.where(
+                    valid[:, None], values.index_select(0, indices), 0
+                ),
+            ),
         ):
             restored = recurrent_pcp.pcp_gather_tokens(gathered[:count], 2, "kda")
             torch.testing.assert_close(restored[: len(restore), 0], torch.arange(len(restore)).float())
@@ -262,6 +271,21 @@ def test_pcp_metadata_refresh_preserves_captured_addresses():
     assert first.pcp_restore_mask.tolist() == [True, True, False, False]
     assert first.pcp_local_idx.tolist() == [1, 0]
     assert first.pcp_local_mask.tolist() == [True, False]
+
+
+def test_pcp_scatter_extent_pads_to_combined_group_without_valid_rows():
+    builder = make_builder(0)
+    context = SimpleNamespace(
+        local_num_tokens=3,
+        global_batch=SimpleNamespace(num_tokens=5),
+        hidden_restore_idx=torch.tensor([0, 1, 3, 4, 5]),
+        local_token_indices=torch.tensor([0, 1, 3]),
+    )
+
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+
+    assert metadata.pcp_scatter_idx.numel() == 8
+    assert metadata.pcp_scatter_mask.tolist() == [True, True, False, True, True, True, False, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -313,7 +337,7 @@ def test_pcp_fake_ops_keep_shapes_traceable():
 
 def test_capture_capacity_counts_global_kda_tokens_without_changing_runner():
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=2),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, tensor_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
@@ -351,3 +375,26 @@ def test_kimi_head_parameters_and_conv_load_the_same_combined_rank(rank):
         attention.conv1d.weight.weight_loader(attention.conv1d.weight, projection, shard_id)
     expected = torch.cat([projection.chunk(4)[rank] for projection in conv.chunk(3)])
     torch.testing.assert_close(attention.conv1d.weight, expected)
+
+
+@pytest.mark.parametrize("size", [2, 4])
+def test_explicit_projection_group_preserves_merged_checkpoint_shards(size):
+    hidden, width = 4, 8
+    inputs = torch.arange(2 * hidden, dtype=torch.float32).reshape(2, hidden)
+    weights = [
+        torch.arange(width * hidden, dtype=torch.float32).reshape(width, hidden) + offset for offset in (0, 100, 200)
+    ]
+    native = SimpleNamespace(world_size=2, rank_in_group=1)
+    for rank in range(size):
+        group = SimpleNamespace(world_size=size, rank_in_group=rank)
+        with parallel_groups(native, native):
+            layer = head_parallel.HeadParallelMergedColumnLinear(
+                hidden, [width] * 3, tp_group=group, bias=False, params_dtype=torch.float32
+            )
+        for shard, weight in enumerate(weights):
+            layer.weight.weight_loader(layer.weight, weight, shard)
+        expected_weight = torch.cat([weight.chunk(size)[rank] for weight in weights])
+        torch.testing.assert_close(layer.weight, expected_weight)
+        output, _ = layer(inputs)
+        torch.testing.assert_close(output, torch.nn.functional.linear(inputs, expected_weight))
+        assert layer.tp_rank == rank and layer.tp_size == size

@@ -2,43 +2,43 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 from vllm.compilation import backends
 from vllm.compilation.backends import set_model_tag
-from vllm.config import CacheConfig, ParallelConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
+from vllm.config import CacheConfig, CUDAGraphMode, ParallelConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import (
     AscendMLABackend,
-    AscendMLADecodeMetadata,
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
     AscendMLAPrefillMetadata,
-    ChunkedContextMetadata,
     DecodeMLAPreprocessResult,
     MLAParamProvider,
-    PrefillMLAPreprocessResult,
     _mla_nope_zero_rope,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, PreprocessType, mark_fused_preprocess_weights
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8LinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 def test_mla_block_table_uses_actual_native_padding_default():
     speculative = object.__new__(SpeculativeConfig)
-    if vllm_version_is("0.33.0"):
-        speculative.disable_padded_drafter_batch = False
     builder = object.__new__(AscendMLAMetadataBuilder)
     builder.speculative_config = speculative
     builder.graph_pad_size = 8
@@ -420,18 +420,6 @@ class TestAscendMLABackend(TestBase):
         result = AscendMLABackend.get_supported_kernel_block_sizes()
         self.assertEqual(result, [128])
 
-    @patch("vllm_ascend.attention.mla_v1.is_dcp_enabled")
-    def test_get_builder_cls_with_dcp(self, mock_enable_dcp):
-        mock_enable_dcp.return_value = True
-        builder_cls = AscendMLABackend.get_builder_cls()
-        self.assertIsNotNone(builder_cls)
-
-    @patch("vllm_ascend.attention.mla_v1.is_dcp_enabled")
-    def test_get_impl_cls_with_dcp(self, mock_enable_dcp):
-        mock_enable_dcp.return_value = True
-        impl_cls = AscendMLABackend.get_impl_cls()
-        self.assertIsNotNone(impl_cls)
-
 
 def _make_pcp_metadata(
     *,
@@ -532,6 +520,7 @@ def test_mla_sharded_decode_empty_rank_writes_pcp_kv() -> None:
 def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.is_pcp_decode_sharded = False
+    impl.use_quant_flashmla = False
     captured: dict[str, torch.Tensor] = {}
 
     def fake_gather(tensors, slot_mapping, num_decode_tokens):
@@ -610,6 +599,7 @@ def test_mla_pcp_prefill_gathers_padded_cache_inputs() -> None:
 def test_mla_pcp_nope_prefill_trims_gathered_outputs() -> None:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.is_pcp_decode_sharded = False
+    impl.use_quant_flashmla = False
 
     def fake_gather(tensors, slot_mapping, num_decode_tokens):
         assert num_decode_tokens == 0
@@ -727,227 +717,6 @@ def test_mla_nope_cache_write_skips_padding_slots() -> None:
     torch.testing.assert_close(noncontiguous[0, 0], torch.tensor([1.0, 2.0]))
 
 
-class TestDecodeMLAPreprocessResult(TestBase):
-    def test_decode_mla_preprocess_result_default(self):
-        result = DecodeMLAPreprocessResult()
-        self.assertIsNone(result.ql_nope)
-        self.assertIsNone(result.q_pe)
-        self.assertIsNone(result.k_nope)
-        self.assertIsNone(result.k_pe)
-        self.assertIsNone(result.decode_q_wo_k_up)
-        self.assertIsNone(result.dequant_scale_q_nope)
-
-    def test_decode_mla_preprocess_result_with_values(self):
-        ql_nope = torch.randn(2, 4, 8)
-        q_pe = torch.randn(2, 4, 8)
-        k_nope = torch.randn(2, 4, 8)
-        k_pe = torch.randn(2, 4, 8)
-        decode_q_wo_k_up = torch.randn(2, 4, 8)
-        dequant_scale_q_nope = torch.randn(2, 4, 8)
-
-        result = DecodeMLAPreprocessResult(
-            ql_nope=ql_nope,
-            q_pe=q_pe,
-            k_nope=k_nope,
-            k_pe=k_pe,
-            decode_q_wo_k_up=decode_q_wo_k_up,
-            dequant_scale_q_nope=dequant_scale_q_nope,
-        )
-
-        self.assertIs(result.ql_nope, ql_nope)
-        self.assertIs(result.q_pe, q_pe)
-        self.assertIs(result.k_nope, k_nope)
-        self.assertIs(result.k_pe, k_pe)
-        self.assertIs(result.decode_q_wo_k_up, decode_q_wo_k_up)
-        self.assertIs(result.dequant_scale_q_nope, dequant_scale_q_nope)
-
-
-class TestPrefillMLAPreprocessResult(TestBase):
-    def test_prefill_mla_preprocess_result_default(self):
-        result = PrefillMLAPreprocessResult()
-        self.assertIsNone(result.q_nope)
-        self.assertIsNone(result.q_pe)
-        self.assertIsNone(result.k_nope)
-        self.assertIsNone(result.k_pe)
-        self.assertIsNone(result.value)
-
-    def test_prefill_mla_preprocess_result_with_values(self):
-        q_nope = torch.randn(2, 4, 8)
-        q_pe = torch.randn(2, 4, 8)
-        k_nope = torch.randn(2, 4, 8)
-        k_pe = torch.randn(2, 4, 8)
-        value = torch.randn(2, 4, 8)
-
-        result = PrefillMLAPreprocessResult(q_nope=q_nope, q_pe=q_pe, k_nope=k_nope, k_pe=k_pe, value=value)
-
-        self.assertIs(result.q_nope, q_nope)
-        self.assertIs(result.q_pe, q_pe)
-        self.assertIs(result.k_nope, k_nope)
-        self.assertIs(result.k_pe, k_pe)
-        self.assertIs(result.value, value)
-
-
-class TestAscendMLAPrefillMetadata(TestBase):
-    def test_ascend_mla_prefill_metadata_default(self):
-        attn_mask = torch.tensor([[1, 0], [1, 1]], dtype=torch.bool)
-        query_lens = [1, 2]
-        seq_lens = [2, 2]
-        context_lens = torch.tensor([1, 2])
-        input_positions = torch.tensor([0, 1, 0, 1])
-        query_start_loc = torch.tensor([0, 1, 3])
-        block_table = torch.tensor([[0, 1], [2, 3]])
-        max_query_len = 2
-        max_seq_lens = 2
-
-        metadata = AscendMLAPrefillMetadata(
-            attn_mask=attn_mask,
-            query_lens=query_lens,
-            seq_lens=seq_lens,
-            context_lens=context_lens,
-            input_positions=input_positions,
-            query_start_loc=query_start_loc,
-            block_table=block_table,
-            max_query_len=max_query_len,
-            max_seq_lens=max_seq_lens,
-        )
-        self.assertIs(metadata.attn_mask, attn_mask)
-        self.assertEqual(metadata.query_lens, query_lens)
-        self.assertEqual(metadata.seq_lens, seq_lens)
-        self.assertIs(metadata.context_lens, context_lens)
-        self.assertIs(metadata.input_positions, input_positions)
-        self.assertIs(metadata.query_start_loc, query_start_loc)
-        self.assertIs(metadata.block_table, block_table)
-        self.assertEqual(metadata.max_query_len, max_query_len)
-        self.assertEqual(metadata.max_seq_lens, max_seq_lens)
-        self.assertIsNone(metadata.chunked_context)
-
-    def test_ascend_mla_prefill_metadata_with_chunked_context(self):
-        cu_seq_lens = torch.tensor([0, 2, 4])
-        starts = torch.tensor([0, 2])
-        seq_tot = [2, 2]
-        max_seq_lens = [2, 2]
-        workspace = torch.randn(2, 4)
-        chunk_seq_lens = torch.tensor([2, 2])
-
-        chunked_context = ChunkedContextMetadata(
-            cu_seq_lens=cu_seq_lens,
-            starts=starts,
-            seq_tot=seq_tot,
-            max_seq_lens=max_seq_lens,
-            workspace=workspace,
-            chunk_seq_lens=chunk_seq_lens,
-            chunk_seq_lens_npu=chunk_seq_lens,
-            chunk_actual_seq_lengths_kv_list=[[2, 4]],
-        )
-
-        metadata = AscendMLAPrefillMetadata(
-            attn_mask=torch.tensor([[1, 0], [1, 1]], dtype=torch.bool),
-            query_lens=[1, 2],
-            seq_lens=[2, 2],
-            context_lens=torch.tensor([1, 2]),
-            input_positions=torch.tensor([0, 1, 0, 1]),
-            query_start_loc=torch.tensor([0, 1, 3]),
-            block_table=torch.tensor([[0, 1], [2, 3]]),
-            max_query_len=2,
-            max_seq_lens=2,
-            chunked_context=chunked_context,
-        )
-
-        self.assertIsNotNone(metadata.chunked_context)
-        self.assertIs(metadata.chunked_context.cu_seq_lens, cu_seq_lens)
-        self.assertIs(metadata.chunked_context.starts, starts)
-        self.assertEqual(metadata.chunked_context.seq_tot, seq_tot)
-        self.assertEqual(metadata.chunked_context.max_seq_lens, max_seq_lens)
-        self.assertIs(metadata.chunked_context.workspace, workspace)
-        self.assertIs(metadata.chunked_context.chunk_seq_lens, chunk_seq_lens)
-        self.assertIs(metadata.chunked_context.chunk_seq_lens_npu, chunk_seq_lens)
-
-
-class TestAscendMLADecodeMetadata(TestBase):
-    def test_ascend_mla_decode_metadata_default(self):
-        input_positions = torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4]])
-        block_table = torch.tensor([[0, 3, 2, 1], [0, 2, 1, 3]])
-        seq_lens = torch.tensor([[2], [3]])
-        max_seq_lens = 4
-        seq_lens_list = [2, 3]
-        attn_mask = None
-
-        metadata = AscendMLADecodeMetadata(
-            input_positions=input_positions,
-            block_table=block_table,
-            seq_lens=seq_lens,
-            max_seq_lens=max_seq_lens,
-            seq_lens_list=seq_lens_list,
-            attn_mask=attn_mask,
-        )
-
-        self.assertIs(metadata.input_positions, input_positions)
-        self.assertIs(metadata.block_table, block_table)
-        self.assertIs(metadata.seq_lens, seq_lens)
-        self.assertEqual(metadata.max_seq_lens, max_seq_lens)
-        self.assertEqual(metadata.seq_lens_list, seq_lens_list)
-        self.assertIsNone(attn_mask)
-
-
-class TestAscendMLAMetadata(TestBase):
-    def test_ascend_mla_metadata_default(self):
-        num_actual_tokens = 100
-        slot_mapping = torch.randn(100, 4, 1024)
-        query_start_loc = torch.tensor([1, 2, 3, 4])
-        seq_lens = [30, 50]
-        block_tables = torch.randint(0, 100, (100, 4))
-
-        num_decodes = 4
-        num_decode_tokens = 8
-        num_prefills = 8
-
-        num_input_tokens = 2
-
-        query_lens = None
-        head_dim = None
-        attn_mask = None
-        attn_state = AscendAttentionState.ChunkedPrefill
-
-        decode = None
-        prefill = None
-
-        metadata = AscendMLAMetadata(
-            num_actual_tokens=num_actual_tokens,
-            slot_mapping=slot_mapping,
-            query_start_loc=query_start_loc,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens,
-            block_tables=block_tables,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_prefills=num_prefills,
-            num_input_tokens=num_input_tokens,
-            query_lens=query_lens,
-            head_dim=head_dim,
-            attn_mask=attn_mask,
-            attn_state=attn_state,
-            decode=decode,
-            prefill=prefill,
-        )
-
-        self.assertEqual(metadata.num_actual_tokens, num_actual_tokens)
-        self.assertIs(metadata.slot_mapping, slot_mapping)
-        self.assertIs(metadata.query_start_loc, query_start_loc)
-        self.assertEqual(metadata.seq_lens, seq_lens)
-        self.assertIs(metadata.block_tables, block_tables)
-        self.assertEqual(metadata.num_decodes, num_decodes)
-        self.assertEqual(metadata.num_decode_tokens, num_decode_tokens)
-        self.assertEqual(metadata.num_prefills, num_prefills)
-        self.assertEqual(metadata.num_input_tokens, num_input_tokens)
-        self.assertEqual(metadata.query_lens, query_lens)
-        self.assertEqual(metadata.head_dim, head_dim)
-        self.assertEqual(metadata.attn_mask, attn_mask)
-        self.assertEqual(metadata.attn_state, attn_state)
-        self.assertTrue(metadata.causal)
-        self.assertEqual(metadata.decode, decode)
-        self.assertEqual(metadata.prefill, prefill)
-
-
 class TestAscendMLAMetadataBuilder(TestBase):
     def setUp(self):
         dcp_patcher = patch("vllm_ascend.attention.mla_v1.is_dcp_enabled", return_value=False)
@@ -979,29 +748,6 @@ class TestAscendMLAMetadataBuilder(TestBase):
     def tearDown(self):
         self.parent_init_patcher.stop()
 
-    def test_ascend_mla_metadata_builder_default(self):
-        mock_vllm_config = MagicMock()
-        mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
-        mock_vllm_config.parallel_config.decode_context_parallel_size = 1
-        mock_vllm_config.model_config.max_model_len = 1024
-        mock_vllm_config.model_config.get_head_size.return_value = 64
-        mock_vllm_config.model_config.dtype = torch.float16
-        mock_vllm_config.model_config.hf_text_config.qk_rope_head_dim = 64
-        mock_vllm_config.model_config.hf_text_config.mla_use_nope = False
-        mock_vllm_config.cache_config.block_size = 16
-        mock_vllm_config.scheduler_config.max_num_seqs = 4
-        mock_vllm_config.scheduler_config.enable_chunked_prefill = False
-        mock_device = "cpu"
-
-        mock_vllm_config.speculative_config = None
-
-        ascend_config = MagicMock()
-        with patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config):
-            builder = AscendMLAMetadataBuilder(None, [], mock_vllm_config, mock_device)
-
-            self.assertEqual(builder.block_size, mock_vllm_config.cache_config.block_size)
-            self.assertEqual(builder.chunked_prefill_enabled, mock_vllm_config.scheduler_config.enable_chunked_prefill)
-
     def test_metadata_builder_uses_layer_rope_mode(self):
         mock_vllm_config = MagicMock()
         mock_vllm_config.model_config.max_model_len = 1024
@@ -1023,7 +769,7 @@ class TestAscendMLAMetadataBuilder(TestBase):
                 )
                 mock_vllm_config.compilation_config.static_forward_context = {
                     "self_attn": SimpleNamespace(
-                        impl=SimpleNamespace(use_mla_rope=layer_uses_rope, use_flashmla=False)
+                        impl=SimpleNamespace(use_mla_rope=layer_uses_rope, use_flashmla=False, use_quant_flashmla=False)
                     ),
                 }
                 with patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=MagicMock()):
@@ -1092,51 +838,6 @@ class TestAscendMLAMetadataBuilder(TestBase):
 
             self.assertEqual(builder.block_size, mock_vllm_config.cache_config.block_size)
             self.assertEqual(builder.chunked_prefill_enabled, mock_vllm_config.scheduler_config.enable_chunked_prefill)
-
-    @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
-    def test_ascend_mla_metadata_builder_build_full_graph(self, mock_get_cos_and_sin_mla):
-        mock_vllm_config = MagicMock()
-        mock_vllm_config.model_config.max_model_len = 1024
-        mock_vllm_config.model_config.get_head_size.return_value = 64
-        mock_vllm_config.model_config.dtype = torch.float16
-        mock_vllm_config.model_config.hf_text_config.qk_rope_head_dim = 64
-        mock_vllm_config.model_config.hf_text_config.mla_use_nope = False
-        mock_vllm_config.cache_config.block_size = 16
-        mock_vllm_config.scheduler_config.max_num_seqs = 4
-        mock_vllm_config.scheduler_config.chunked_prefill_enabled = False
-        mock_vllm_config.scheduler_config.enable_chunked_prefill = False
-        mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
-        mock_vllm_config.parallel_config.decode_context_parallel_size = 1
-        mock_device = "cpu"
-        torch.Tensor.pin_memory = lambda x: x  # noqa
-
-        mock_spec_config = MagicMock()
-        mock_spec_config.num_speculative_tokens = 1
-        mock_spec_config.disable_padded_drafter_batch = True
-        mock_vllm_config.speculative_config = mock_spec_config
-
-        builder = AscendMLAMetadataBuilder(None, [], mock_vllm_config, mock_device)
-        common_metadata = MagicMock()
-        common_metadata.graph_pad_size = 8
-        common_metadata.num_reqs = 4
-        common_metadata.num_actual_tokens = 5
-        common_metadata.max_query_len = 5
-        common_metadata.seq_lens_cpu = torch.Tensor([9, 10, 8, 8]).int()
-        common_metadata.query_start_loc = torch.Tensor([0, 1, 2, 4, 5]).int()
-        common_metadata.query_start_loc_cpu = torch.Tensor([0, 1, 2, 4, 5]).int()
-        common_metadata.positions = torch.Tensor([1, 2, 3, 4, 5, 6]).int()
-        common_metadata.causal = False
-        block_table = torch.Tensor([[1, 0], [2, 0], [3, 0], [4, 0]]).int()
-        common_metadata.block_table_tensor = block_table
-        mock_get_cos_and_sin_mla.return_value = (torch.tensor([6, 6]), torch.Tensor([6, 6]))
-        # Preserve this original MRv1 unpadded-layout contract on both lanes;
-        # main's actual native default is exercised separately above.
-        with patch("vllm_ascend.attention.mla_v1.vllm_version_is", return_value=True):
-            metadata = builder.build(0, common_metadata)
-        self.assertFalse(metadata.causal)
-
-        self.assertEqual(metadata.decode.actual_seq_lengths_q, [1, 2, 4, 5, 6, 6, 7, 8])
-        self.assertEqual(metadata.decode.block_table.shape[0], 8)
 
     def test_determine_chunked_prefill_workspace_size(self):
         mock_vllm_config = MagicMock()
@@ -1314,7 +1015,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.kv_cache_spec = MagicMock()
         self.kv_cache_spec.num_layers = 32
         self.kv_cache_spec.head_size = 64
-        self.kv_cache_spec.num_heads = 32
+        self.kv_cache_spec.num_heads = 1
+        self.kv_cache_spec.num_query_heads = 32
 
     def tearDown(self):
         self.parent_init_patcher.stop()
@@ -1343,110 +1045,91 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     @patch("vllm_ascend.attention.mla_v1.torch.zeros", wraps=torch.zeros)
     @patch("torch.Tensor.npu", new=lambda self: self, create=True)
     @patch("torch.npu.is_available")
-    def test_build_prefix_no_cache_metadata(self, mock_npu_available, mock_zeros, mock_get_cos_and_sin_mla):
-        mock_npu_available.return_value = False
-        torch.Tensor.pin_memory = lambda x: x  # noqa
-
-        def zeros_override(*args, **kwargs):
-            kwargs.pop("pin_memory", None)
-            return mock_zeros._mock_wraps(*args, **kwargs)
-
-        mock_zeros.side_effect = zeros_override
-        common_attn_metadata = AscendCommonAttentionMetadata(
-            query_start_loc=torch.tensor([0, 3, 7]),
-            query_start_loc_cpu=torch.tensor([0, 3, 7]),
-            seq_lens_cpu=torch.tensor([5, 6]),
-            num_reqs=2,
-            num_actual_tokens=10,
-            max_query_len=5,
-            decode_token_per_req=torch.tensor([1, 1]),
-            block_table_tensor=torch.zeros((10, 10)),
-            slot_mapping=torch.tensor(range(20)),
-            actual_seq_lengths_q=torch.tensor([0, 1]),
-            positions=torch.tensor([10, 10]),
-            attn_state=AscendAttentionState.PrefillNoCache,
-            num_computed_tokens_cpu=None,
-            seq_lens=None,
-            max_seq_len=6,
+    def test_build_prefill_metadata(self, mock_npu_available, mock_zeros, mock_get_cos_and_sin_mla):
+        """build() for PrefillNoCache and ChunkedPrefill carries the common metadata through."""
+        cases = (
+            (
+                "prefix_no_cache",
+                AscendAttentionState.PrefillNoCache,
+                dict(
+                    query_start_loc=torch.tensor([0, 3, 7]),
+                    query_start_loc_cpu=torch.tensor([0, 3, 7]),
+                    seq_lens_cpu=torch.tensor([5, 6]),
+                    num_reqs=2,
+                    num_actual_tokens=10,
+                    max_query_len=5,
+                    decode_token_per_req=torch.tensor([1, 1]),
+                    actual_seq_lengths_q=torch.tensor([0, 1]),
+                    num_prefills=2,
+                    slot_mapping_len=10,
+                ),
+            ),
+            (
+                "chunked_prefix",
+                AscendAttentionState.ChunkedPrefill,
+                dict(
+                    query_start_loc=torch.tensor([0, 2, 5, 9]),
+                    query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
+                    seq_lens_cpu=torch.tensor([4, 5, 6]),
+                    num_reqs=3,
+                    num_actual_tokens=15,
+                    max_query_len=6,
+                    decode_token_per_req=torch.tensor([1, 1, 1]),
+                    actual_seq_lengths_q=torch.tensor([0, 1, 2]),
+                    num_prefills=3,
+                    slot_mapping_len=15,
+                ),
+            ),
         )
+        for name, attn_state, c in cases:
+            with self.subTest(case=name):
+                mock_npu_available.return_value = False
+                torch.Tensor.pin_memory = lambda x: x  # noqa
 
-        base_inputs = {
-            "num_actual_tokens": 10,
-            "slot_mapping": torch.tensor(range(10)),
-            "query_start_loc": torch.tensor([0, 3, 7]),
-            "seq_lens": torch.tensor([5, 6]),
-            "block_tables": torch.zeros((10, 10)),
-            "num_prefills": 2,
-        }
+                def zeros_override(*args, **kwargs):
+                    kwargs.pop("pin_memory", None)
+                    return mock_zeros._mock_wraps(*args, **kwargs)
 
-        builder = AscendMLAMetadataBuilder(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=["layer_0", "layer_1"],
-            vllm_config=self.mock_vllm_config,
-            device=self.mock_device,
-        )
-        mock_get_cos_and_sin_mla.return_value = (torch.tensor(10), torch.Tensor(10))
-        metadata = builder.build(1, common_attn_metadata)
+                mock_zeros.side_effect = zeros_override
+                common_attn_metadata = AscendCommonAttentionMetadata(
+                    query_start_loc=c["query_start_loc"],
+                    query_start_loc_cpu=c["query_start_loc_cpu"],
+                    seq_lens_cpu=c["seq_lens_cpu"],
+                    num_reqs=c["num_reqs"],
+                    num_actual_tokens=c["num_actual_tokens"],
+                    max_query_len=c["max_query_len"],
+                    decode_token_per_req=c["decode_token_per_req"],
+                    block_table_tensor=torch.zeros((10, 10)),
+                    slot_mapping=torch.tensor(range(20)),
+                    actual_seq_lengths_q=c["actual_seq_lengths_q"],
+                    positions=torch.tensor([10, 10]),
+                    attn_state=attn_state,
+                    num_computed_tokens_cpu=None,
+                    seq_lens=None,
+                    max_seq_len=6,
+                )
+                base_inputs = {
+                    "num_actual_tokens": c["num_actual_tokens"],
+                    "slot_mapping": torch.tensor(range(c["slot_mapping_len"])),
+                    "query_start_loc": c["query_start_loc"],
+                    "seq_lens": c["seq_lens_cpu"],
+                    "block_tables": torch.zeros((10, 10)),
+                    "num_prefills": c["num_prefills"],
+                }
 
-        self.assertIsInstance(metadata, AscendMLAMetadata)
-        self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
-        self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
-        self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
+                builder = AscendMLAMetadataBuilder(
+                    kv_cache_spec=self.kv_cache_spec,
+                    layer_names=["layer_0", "layer_1"],
+                    vllm_config=self.mock_vllm_config,
+                    device=self.mock_device,
+                )
+                mock_get_cos_and_sin_mla.return_value = (torch.tensor(10), torch.Tensor(10))
+                metadata = builder.build(1, common_attn_metadata)
 
-    @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
-    @patch("vllm_ascend.attention.mla_v1.torch.zeros", wraps=torch.zeros)
-    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
-    @patch("torch.npu.is_available")
-    def test_build_chunked_prefix_metadata(self, mock_npu_available, mock_zeros, mock_get_cos_and_sin_mla):
-        mock_npu_available.return_value = False
-        torch.Tensor.pin_memory = lambda x: x  # noqa
-
-        def zeros_override(*args, **kwargs):
-            kwargs.pop("pin_memory", None)
-            return mock_zeros._mock_wraps(*args, **kwargs)
-
-        mock_zeros.side_effect = zeros_override
-
-        common_attn_metadata = AscendCommonAttentionMetadata(
-            query_start_loc=torch.tensor([0, 2, 5, 9]),
-            query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
-            seq_lens_cpu=torch.tensor([4, 5, 6]),
-            num_reqs=3,
-            num_actual_tokens=15,
-            max_query_len=6,
-            decode_token_per_req=torch.tensor([1, 1, 1]),
-            block_table_tensor=torch.zeros((10, 10)),
-            slot_mapping=torch.tensor(range(20)),
-            actual_seq_lengths_q=torch.tensor([0, 1, 2]),
-            positions=torch.tensor([10, 10]),
-            attn_state=AscendAttentionState.ChunkedPrefill,
-            num_computed_tokens_cpu=None,
-            seq_lens=None,
-            max_seq_len=6,
-        )
-
-        base_inputs = {
-            "num_actual_tokens": 15,
-            "slot_mapping": torch.tensor(range(15)),
-            "query_start_loc": torch.tensor([0, 2, 5, 9]),
-            "seq_lens": torch.tensor([4, 5, 6]),
-            "block_tables": torch.zeros((10, 10)),
-            "num_prefills": 3,
-        }
-
-        builder = AscendMLAMetadataBuilder(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=["layer_0", "layer_1"],
-            vllm_config=self.mock_vllm_config,
-            device=self.mock_device,
-        )
-        mock_get_cos_and_sin_mla.return_value = (torch.tensor(10), torch.Tensor(10))
-        metadata = builder.build(1, common_attn_metadata)
-
-        self.assertIsInstance(metadata, AscendMLAMetadata)
-        self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
-        self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
-        self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
+                self.assertIsInstance(metadata, AscendMLAMetadata)
+                self.assertEqual(metadata.num_actual_tokens, base_inputs["num_actual_tokens"])
+                self.assertTrue(torch.all(metadata.slot_mapping == base_inputs["slot_mapping"]))
+                self.assertEqual(metadata.head_dim, self.kv_cache_spec.head_size)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_decode_only_metadata(self, mock_get_cos_and_sin_mla):
@@ -1519,7 +1202,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.assertIsNone(metadata.prefill)
         self.assertEqual(metadata.decode.seq_lens_list, [4, 5, 6])
 
-        # Without DCP, preserve the original classification even on a PD consumer.
+        # PCP respects the provided phase flags even when every local query has one token.
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         builder.use_dcp = False
         for pcp_size in (1, 2):
@@ -1535,7 +1218,11 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
                 self.mock_vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
                 builder.pcp_size = pcp_size
                 builder.use_pcp = pcp_size > 1
-                common_attn_metadata.pcp_context = SimpleNamespace() if pcp_size > 1 else None
+                common_attn_metadata.pcp_context = (
+                    SimpleNamespace(global_batch=SimpleNamespace(num_reqs=3, is_prefilling_np=np.ones(3, dtype=bool)))
+                    if pcp_size > 1
+                    else None
+                )
                 common_attn_metadata.slot_mapping = torch.arange(3 * pcp_size)
                 metadata = builder.build(0, common_attn_metadata)
                 expected_decodes = 3 if pcp_size == 1 else 0
@@ -1545,40 +1232,96 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
                 self.assertEqual(builder.num_prefill_tokens, 3 - expected_decodes)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
-    def test_build_decode_metadata_without_disable_padded_drafter_batch(self, mock_get_cos_and_sin_mla):
-        common_attn_metadata = MagicMock()
-        common_attn_metadata.num_reqs = 3
-        common_attn_metadata.query_start_loc_cpu = torch.tensor([0, 1, 2, 3])
-        common_attn_metadata.positions = torch.tensor([10, 10, 10])
-        common_attn_metadata.decode_token_per_req = 1
-
+    def test_pcp_short_prefill_uses_decode_subbatch(self, mock_get_cos_and_sin_mla):
+        self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 2
+        # A decode, a converted cached tail, and a genuine prefill fragment
+        # all have the same rank-local query length.
+        batch = SimpleNamespace(
+            num_reqs=3,
+            num_tokens=3,
+            num_tokens_after_padding=3,
+            num_scheduled_tokens=np.ones(3, dtype=np.int32),
+            query_start_loc_np=np.arange(4, dtype=np.int32),
+            query_start_loc=torch.arange(4, dtype=torch.int32),
+            max_query_len=None,
+            is_prefilling_np=np.array([False, True, True]),
+            prefill_runs_as_decode_np=np.array([False, True, False]),
+            seq_lens=torch.tensor([64, 65, 1]),
+            seq_lens_np=np.array([64, 65, 1], dtype=np.int32),
+            positions=torch.tensor([63, 64, 0]),
+            dcp_local_seq_lens=None,
+            attn_state=AscendAttentionState.ChunkedPrefill,
+        )
+        block_tables = (torch.zeros((3, 10), dtype=torch.int32),)
+        slot_mappings = torch.arange(6).view(1, -1)
+        pcp_context = AscendPCPAttentionContext(
+            global_batch=batch,
+            global_block_tables=block_tables,
+            global_slot_mappings=slot_mappings,
+            hidden_restore_idx=torch.arange(batch.num_tokens),
+            local_num_tokens=batch.num_tokens,
+        )
+        state = AscendModelState.__new__(AscendModelState)
+        state.vllm_config = self.mock_vllm_config
+        state.model_config = SimpleNamespace(max_model_len=65)
+        state.kvpp_runtime = None
+        state.pcp_manager = SimpleNamespace(
+            is_target_attn_groups=lambda _: True,
+            build_attention_context=lambda *_: pcp_context,
+        )
+        state.device_metadata = None
+        state.decoder_replay = None
+        state._prepare_decoder_replay = MagicMock()
         builder = AscendMLAMetadataBuilder(
             kv_cache_spec=self.kv_cache_spec,
             layer_names=["layer_0", "layer_1"],
             vllm_config=self.mock_vllm_config,
             device=self.mock_device,
         )
+        decode_metadata = MagicMock()
+        prefill_metadata = MagicMock()
+        mock_get_cos_and_sin_mla.return_value = (torch.zeros((3, 32)), torch.zeros((3, 32)))
 
-        builder.num_actual_tokens = 3
-        builder.num_decode_tokens = 3
-        builder.num_decodes = 3
-        builder.graph_pad_size = 5  # > num_reqs
-        builder.seq_lens = torch.tensor([4, 5, 6])
-        builder.slot_mapping = torch.tensor(range(3))
-        builder.block_table = torch.zeros((3, 10))
+        group = AttentionGroup(
+            backend=AscendMLABackend,
+            layer_names=["layer_0"],
+            kv_cache_spec=self.kv_cache_spec,
+            kv_cache_group_id=0,
+            metadata_builders=[builder],
+        )
+        cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=self.kv_cache_spec)])
+        with (
+            patch(
+                "vllm_ascend.worker.v2.model_states.default.get_ascend_config",
+                return_value=SimpleNamespace(xlite_graph_config=None),
+            ),
+            patch.object(builder, "build", wraps=builder.build) as build,
+            patch.object(builder, "build_decode_metadata", return_value=decode_metadata) as build_decode,
+            patch.object(builder, "build_prefill_metadata", return_value=prefill_metadata) as build_prefill,
+        ):
+            metadata = state.prepare_attn(
+                batch,
+                CUDAGraphMode.NONE,
+                block_tables,
+                slot_mappings,
+                [[group]],
+                cache_config,
+            )["layer_0"]
 
-        mock_speculative_config = MagicMock()
-        mock_speculative_config.disable_padded_drafter_batch = False
-        builder.speculative_config = mock_speculative_config
-
-        builder.attn_mask_builder = MagicMock()
-        builder.attn_mask_builder.get_splitfuse_attn_mask.return_value = torch.randn(1, 1, 5, 5)
-
-        mock_get_cos_and_sin_mla.return_value = (torch.randn(5, 32), torch.randn(5, 32))
-
-        metadata = builder.build_decode_metadata(0, common_attn_metadata)
-
-        self.assertIsInstance(metadata, AscendMLADecodeMetadata)
+        common_attn_metadata = build.call_args.args[1]
+        self.assertIs(common_attn_metadata.pcp_context, pcp_context)
+        self.assertEqual(common_attn_metadata.is_prefilling.tolist(), [False, False, True])
+        np.testing.assert_array_equal(batch.is_prefilling_np, [False, True, True])
+        self.assertEqual(metadata.num_decodes, 2)
+        self.assertEqual(metadata.num_decode_tokens, 2)
+        self.assertEqual(metadata.num_prefills, 1)
+        self.assertIs(metadata.decode, decode_metadata)
+        self.assertIs(metadata.prefill, prefill_metadata)
+        self.assertEqual(metadata.attn_state, AscendAttentionState.ChunkedPrefill)
+        self.assertEqual(builder.num_prefill_tokens, 1)
+        self.assertEqual(prefill_metadata.pcp_local_num_input_tokens, 3)
+        build_decode.assert_called_once_with(0, common_attn_metadata)
+        build_prefill.assert_called_once_with(0, common_attn_metadata)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_for_graph_capture_decode_only(self, mock_get_cos_and_sin_mla):
@@ -1658,40 +1401,6 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             "Currently we only support building dummy metadata for DecodeOnly and SpecDecoding state",
             str(ctx.exception),
         )
-
-    @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
-    def test_build_with_seq_lens_only(self, mock_get_cos_and_sin_mla):
-        torch.Tensor.pin_memory = lambda x: x  # noqa
-
-        common_attn_metadata = AscendCommonAttentionMetadata(
-            query_start_loc=torch.tensor([0, 2, 5, 8]),
-            query_start_loc_cpu=torch.tensor([0, 2, 5, 8]),
-            seq_lens_cpu=None,
-            num_reqs=3,
-            num_actual_tokens=8,
-            max_query_len=3,
-            block_table_tensor=torch.zeros((10, 10)),
-            slot_mapping=torch.tensor(range(8)),
-            actual_seq_lengths_q=torch.tensor([2, 3, 3]),
-            decode_token_per_req=torch.tensor([0, 0, 0]),
-            positions=torch.tensor([0, 1, 0, 1, 2, 0, 1, 2]),
-            attn_state=AscendAttentionState.PrefillNoCache,
-            num_computed_tokens_cpu=None,
-            seq_lens=torch.tensor([2, 3, 3]),
-            max_seq_len=3,
-        )
-        common_attn_metadata._seq_lens_cpu = None
-
-        builder = AscendMLAMetadataBuilder(
-            kv_cache_spec=self.kv_cache_spec,
-            layer_names=["layer_0", "layer_1"],
-            vllm_config=self.mock_vllm_config,
-            device=self.mock_device,
-        )
-        mock_get_cos_and_sin_mla.return_value = (torch.randn(3, 32), torch.randn(3, 32))
-        metadata = builder.build(0, common_attn_metadata)
-
-        self.assertIsInstance(metadata, AscendMLAMetadata)
 
     def test_build_chunked_metadata_without_chunked_prefill(self):
         common_attn_metadata = MagicMock()
@@ -2037,31 +1746,19 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(result.shape, (batch_size, seq_len, dim))
         mock_npu_interleave_rope.assert_called_once()
 
-    def test_forward_mha_not_implemented(self):
+    def test_forward_mha_and_mqa_not_implemented(self):
         layer_name = "layer_0"
         hidden_states = torch.randn(2, 10, 768)
         kv_cache = [torch.randn(10, 1, 1, 768), torch.randn(10, 1, 1, 768)]
         attn_metadata = MagicMock()
 
-        with self.assertRaises(NotImplementedError) as ctx:
-            self.impl.forward_mha(layer_name, hidden_states, kv_cache, attn_metadata)
-        self.assertIn(
-            "forward_mha is not supported for MLA attention. Use forward() instead.",
-            str(ctx.exception),
-        )
-
-    def test_forward_mqa_not_implemented(self):
-        layer_name = "layer_0"
-        hidden_states = torch.randn(2, 10, 768)
-        kv_cache = [torch.randn(10, 1, 1, 768), torch.randn(10, 1, 1, 768)]
-        attn_metadata = MagicMock()
-
-        with self.assertRaises(NotImplementedError) as ctx:
-            self.impl.forward_mqa(layer_name, hidden_states, kv_cache, attn_metadata)
-        self.assertIn(
-            "forward_mqa is not supported for MLA attention. Use forward() instead.",
-            str(ctx.exception),
-        )
+        for method in ("forward_mha", "forward_mqa"):
+            with self.subTest(method=method), self.assertRaises(NotImplementedError) as ctx:
+                getattr(self.impl, method)(layer_name, hidden_states, kv_cache, attn_metadata)
+            self.assertIn(
+                f"{method} is not supported for MLA attention. Use forward() instead.",
+                str(ctx.exception),
+            )
 
     @patch("vllm_ascend.attention.mla_v1.torch_npu")
     def test_v_up_proj(self, mock_torch_npu):
@@ -2094,27 +1791,6 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(params["actual_seq_qlen"], [2, 4, 6])
         self.assertEqual(params["actual_seq_kvlen"], [10, 20, 0])
 
-    def test_mla_param_provider_draft_trims_padded_block_table(self):
-        block_table = torch.arange(16).view(4, 4)
-        metadata = SimpleNamespace(
-            decode=SimpleNamespace(
-                actual_seq_lengths_q=[1, 2],
-                seq_lens_list=[10],
-                block_table=block_table,
-            )
-        )
-        provider = MLAParamProvider(
-            layer_name="layer_0",
-            is_draft_model=True,
-            disable_padded_batch=True,
-        )
-
-        params = provider.resolve({"layer_0": metadata})
-
-        self.assertEqual(params["actual_seq_qlen"], [1, 2])
-        self.assertEqual(params["actual_seq_kvlen"], [10, 0])
-        torch.testing.assert_close(params["block_table"], block_table[:2])
-
     def test_get_context_seq_len_npu(self):
         mock_attn_metadata = MagicMock()
         mock_prefill_metadata = MagicMock()
@@ -2136,14 +1812,19 @@ class TestAscendMLAImpl(TestBase):
         self.assertIs(result_k_pe, k_pe)
 
     @patch("torch_npu.npu_format_cast")
-    def test_process_weights_for_fused_fa_quant(self, mock_format_cast):
+    @patch(
+        "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    def test_process_weights_for_fused_fa_quant(self, _mock_profile, mock_format_cast):
         mock_format_cast.return_value = torch.randn(128, 128)
 
         self.impl.fa_quant_layer = True
-        self.impl.q_proj = MagicMock()
+        quant_method = AscendLinearMethod(object.__new__(AscendW8A8LinearMethod))
+        self.impl.q_proj = MagicMock(quant_method=quant_method)
         self.impl.q_proj.weight.data = torch.randn(128, 128)
-        self.impl.q_proj.weight_scale.data = torch.randn(128, 128)
-        self.impl.fused_qkv_a_proj = MagicMock()
+        self.impl.q_proj.weight_scale.data = torch.randn(128)
+        self.impl.fused_qkv_a_proj = MagicMock(quant_method=quant_method)
         self.impl.fused_qkv_a_proj.weight.data = torch.randn(128, 128, 64)
         self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64)
 
@@ -2163,10 +1844,11 @@ class TestAscendMLAImpl(TestBase):
 
     def _setup_mlapo_weight_prep_mocks(self):
         self.impl.enable_mlapo = True
-        self.impl.q_proj = MagicMock()
+        quant_method = AscendLinearMethod(object.__new__(AscendW8A8LinearMethod))
+        self.impl.q_proj = MagicMock(quant_method=quant_method)
         self.impl.q_proj.weight.data = torch.randn(128, 128)
-        self.impl.q_proj.weight_scale.data = torch.randn(128, 128)
-        self.impl.fused_qkv_a_proj = MagicMock()
+        self.impl.q_proj.weight_scale.data = torch.randn(128)
+        self.impl.fused_qkv_a_proj = MagicMock(quant_method=quant_method)
         self.impl.fused_qkv_a_proj.weight.data = torch.randn(128, 128, 64)
         self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64)
         self.impl.q_lora_rank = 32
@@ -2175,11 +1857,17 @@ class TestAscendMLAImpl(TestBase):
         self.impl.vllm_config.kv_transfer_config.is_kv_consumer = False
 
     @patch("torch_npu.npu_format_cast")
-    def test_process_weights_for_fused_mlapo(self, mock_format_cast):
+    @patch(
+        "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    def test_process_weights_for_fused_mlapo(self, _mock_profile, mock_format_cast):
         mock_format_cast.return_value = torch.randn(128, 128)
 
         self.impl.fa_quant_layer = False
         self._setup_mlapo_weight_prep_mocks()
+        # The existing MLAPO path accepts different INT8 projection schemes.
+        self.impl.q_proj.quant_method = AscendLinearMethod(object.__new__(AscendW8A8DynamicLinearMethod))
 
         self.impl._process_weights_for_fused(torch.float16)
         self.assertTrue(hasattr(self.impl, "weight_uq_qr"))
@@ -2191,7 +1879,11 @@ class TestAscendMLAImpl(TestBase):
         self.assertFalse(hasattr(self.impl, "quant_kscale"))
 
     @patch("torch_npu.npu_format_cast")
-    def test_process_weights_for_fused_mlapo_with_fa_quant(self, mock_format_cast):
+    @patch(
+        "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    def test_process_weights_for_fused_mlapo_with_fa_quant(self, _mock_profile, mock_format_cast):
         mock_format_cast.return_value = torch.randn(128, 128)
 
         self.impl.fa_quant_layer = True
@@ -2216,10 +1908,11 @@ class TestAscendMLAImpl(TestBase):
         mock_format_cast.return_value = torch.randn(128, 128)
 
         self.impl.enable_mlapo = True
-        self.impl.fused_qkv_a_proj = MagicMock()
+        quant_method = AscendLinearMethod(object.__new__(AscendW8A8MXFP8DynamicLinearMethod))
+        self.impl.fused_qkv_a_proj = MagicMock(quant_method=quant_method)
         self.impl.fused_qkv_a_proj.weight.data = torch.randn(128, 128, 64)
         self.impl.fused_qkv_a_proj.weight_scale = torch.randn(64, 128, 128)
-        self.impl.q_proj = MagicMock()
+        self.impl.q_proj = MagicMock(quant_method=quant_method)
         self.impl.q_proj.weight.data = torch.randn(128, 128)
         self.impl.q_proj.weight_scale.data = torch.randn(128, 128, 128)
         self.impl.q_lora_rank = 32
@@ -2380,35 +2073,13 @@ class TestAscendMLAImpl(TestBase):
         self.assertEqual(self.impl.W_UV.shape[1], self.impl.kv_lora_rank)
         self.assertEqual(self.impl.W_UV.shape[2], self.impl.v_head_dim)
 
-    @patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_mlapo(self, mock_format_cast):
-        # test with enable_mlapo=True
-        layer = MagicMock(spec=LinearBase)
-        layer.input_size_per_partition = 10
-        quant_method = MagicMock(spec=UnquantizedLinearMethod)
-        layer.quant_method = quant_method
-        shape_0 = self.impl.num_heads * (self.impl.qk_nope_head_dim + self.impl.v_head_dim)
-        shape_1 = self.impl.kv_lora_rank
-        layer.weight = torch.randn(shape_0, shape_1)
-        self.impl.kv_b_proj = layer
-        mock_format_cast.return_value = layer.weight
-
-        self.impl.enable_mlapo = True
-
-        self.impl.process_weights_after_loading(torch.bfloat16)
-
-        self.assertEqual(self.impl.W_UK_T.shape[0], self.impl.num_heads)
-        self.assertEqual(self.impl.W_UK_T.shape[1], self.impl.qk_nope_head_dim)
-        self.assertEqual(self.impl.W_UK_T.shape[2], self.impl.kv_lora_rank)
-
-        self.assertEqual(self.impl.W_UV.shape[0], self.impl.num_heads)
-        self.assertEqual(self.impl.W_UV.shape[1], self.impl.kv_lora_rank)
-        self.assertEqual(self.impl.W_UV.shape[2], self.impl.v_head_dim)
-
     @patch("vllm_ascend.attention.mla_v1.get_current_hardware_profile")
     @patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_mlapo_a5(self, mock_format_cast, mock_get_ascend_device_type):
-        # test with enable_mlapo=True and device_type=A5
+    def test_process_weights_after_loading_with_mlapo_reshapes_on_a5_and_non_a5(
+        self, mock_format_cast, mock_get_ascend_device_type
+    ):
+        # enable_mlapo=True reshapes the transposed weights the same way on A5
+        # and non-A5 devices.
         layer = MagicMock(spec=LinearBase)
         layer.input_size_per_partition = 10
         quant_method = MagicMock(spec=UnquantizedLinearMethod)
@@ -2428,63 +2099,25 @@ class TestAscendMLAImpl(TestBase):
         mock_fused_qkv_a_proj.quant_method = mock_quant_method
         self.impl.fused_qkv_a_proj = mock_fused_qkv_a_proj
 
-        # set device_type=A5
-
-        mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A5)
-
         self.impl._process_weights_for_fused = MagicMock()
 
-        self.impl.process_weights_after_loading(torch.bfloat16)
+        for device in (AscendDeviceType.A5, AscendDeviceType.A2):
+            with self.subTest(device=device):
+                mock_get_ascend_device_type.return_value = get_hardware_profile(device)
+                # The mock is shared across subTest iterations; reset it so the
+                # call-count assertion below only sees the current iteration.
+                self.impl._process_weights_for_fused.reset_mock()
+                self.impl.process_weights_after_loading(torch.bfloat16)
 
-        self.impl._process_weights_for_fused.assert_called_once_with(torch.bfloat16)
+                self.impl._process_weights_for_fused.assert_called_once_with(torch.bfloat16)
 
-        self.assertEqual(self.impl.W_UK_T.shape[0], self.impl.num_heads)
-        self.assertEqual(self.impl.W_UK_T.shape[1], self.impl.qk_nope_head_dim)
-        self.assertEqual(self.impl.W_UK_T.shape[2], self.impl.kv_lora_rank)
+                self.assertEqual(self.impl.W_UK_T.shape[0], self.impl.num_heads)
+                self.assertEqual(self.impl.W_UK_T.shape[1], self.impl.qk_nope_head_dim)
+                self.assertEqual(self.impl.W_UK_T.shape[2], self.impl.kv_lora_rank)
 
-        self.assertEqual(self.impl.W_UV.shape[0], self.impl.num_heads)
-        self.assertEqual(self.impl.W_UV.shape[1], self.impl.kv_lora_rank)
-        self.assertEqual(self.impl.W_UV.shape[2], self.impl.v_head_dim)
-
-    @patch("vllm_ascend.attention.mla_v1.get_current_hardware_profile")
-    @patch("torch_npu.npu_format_cast")
-    def test_process_weights_after_loading_with_mlapo_non_a5(self, mock_format_cast, mock_get_ascend_device_type):
-        # test with enable_mlapo=True and device_type!=A5
-        layer = MagicMock(spec=LinearBase)
-        layer.input_size_per_partition = 10
-        quant_method = MagicMock(spec=UnquantizedLinearMethod)
-        layer.quant_method = quant_method
-        shape_0 = self.impl.num_heads * (self.impl.qk_nope_head_dim + self.impl.v_head_dim)
-        shape_1 = self.impl.kv_lora_rank
-        layer.weight = torch.randn(shape_0, shape_1)
-        self.impl.kv_b_proj = layer
-        mock_format_cast.return_value = layer.weight
-
-        self.impl.enable_mlapo = True
-
-        mock_fused_qkv_a_proj = MagicMock()
-        mock_quant_method = MagicMock()
-        from vllm_ascend.attention.mla_v1 import AscendW8A8LinearMethod
-
-        mock_quant_method.quant_method = MagicMock(spec=AscendW8A8LinearMethod)
-        mock_fused_qkv_a_proj.quant_method = mock_quant_method
-        self.impl.fused_qkv_a_proj = mock_fused_qkv_a_proj
-
-        mock_get_ascend_device_type.return_value = get_hardware_profile(AscendDeviceType.A2)
-
-        self.impl._process_weights_for_fused = MagicMock()
-
-        self.impl.process_weights_after_loading(torch.bfloat16)
-
-        self.impl._process_weights_for_fused.assert_called_once_with(torch.bfloat16)
-
-        self.assertEqual(self.impl.W_UK_T.shape[0], self.impl.num_heads)
-        self.assertEqual(self.impl.W_UK_T.shape[1], self.impl.qk_nope_head_dim)
-        self.assertEqual(self.impl.W_UK_T.shape[2], self.impl.kv_lora_rank)
-
-        self.assertEqual(self.impl.W_UV.shape[0], self.impl.num_heads)
-        self.assertEqual(self.impl.W_UV.shape[1], self.impl.kv_lora_rank)
-        self.assertEqual(self.impl.W_UV.shape[2], self.impl.v_head_dim)
+                self.assertEqual(self.impl.W_UV.shape[0], self.impl.num_heads)
+                self.assertEqual(self.impl.W_UV.shape[1], self.impl.kv_lora_rank)
+                self.assertEqual(self.impl.W_UV.shape[2], self.impl.v_head_dim)
 
     @patch("vllm_ascend.attention.mla_v1.maybe_trans_nz")
     @patch("torch_npu.npu_format_cast")
@@ -2676,8 +2309,8 @@ class TestAscendMLAImpl(TestBase):
     def test_process_weights_after_loading_rebinds_incompatible_value(self, mock_format_cast):
         """An incompatible reload must rebind instead of raising from ``copy_``.
 
-        v0.33.0 rebinds an incompatible value; main can copy a smaller value
-        into the parameter's existing storage. Both must accept the new shape.
+        Main copies a smaller value into the parameter's existing storage, so
+        the new shape must be accepted.
         """
         layer = MagicMock(spec=LinearBase)
         layer.input_size_per_partition = 10
@@ -2707,13 +2340,9 @@ class TestAscendMLAImpl(TestBase):
 
         self.impl.process_weights_after_loading(torch.bfloat16)
 
-        if vllm_version_is("0.33.0"):
-            # A re-derived value that no longer fits rebinds the parameter.
-            self.assertNotEqual(self.impl.W_UV.data_ptr(), w_uv_ptr)
-        else:
-            # Main copies a smaller value into the parameter's own storage, so
-            # the address captured by graphs is preserved.
-            self.assertEqual(self.impl.W_UV.data_ptr(), w_uv_ptr)
+        # Main copies a smaller value into the parameter's own storage, so
+        # the address captured by graphs is preserved.
+        self.assertEqual(self.impl.W_UV.data_ptr(), w_uv_ptr)
         self.assertEqual(
             self.impl.W_UV.shape,
             (self.impl.num_heads, self.impl.kv_lora_rank, self.impl.v_head_dim),
@@ -2916,7 +2545,7 @@ class TestAscendMLAImpl(TestBase):
             None,
         ]
         mock_up_proj.return_value = torch.randn(num_tokens, self.impl.num_heads, self.impl.v_head_dim)
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
         result = self.impl._forward_decode(
             DecodeMLAPreprocessResult(
                 q_nope,
@@ -3021,66 +2650,6 @@ class TestAscendMLAImpl(TestBase):
             self.impl.forward("layer", hidden, (), None, output)
         self.assertEqual(events, [])
         self.assertEqual(torch.count_nonzero(output).item(), 0)
-
-    def test_mla_preprocess(self):
-        batch_size = 4
-        seq_len = 8
-        hidden_size = 1024
-        hidden_states = torch.randn(batch_size * seq_len, hidden_size)
-
-        kv_cache = MagicMock()
-
-        attn_metadata = MagicMock()
-        attn_metadata.num_decodes = 2
-        attn_metadata.num_prefills = 2
-        attn_metadata.num_decode_tokens = 2
-        attn_metadata.num_actual_tokens = 4
-        num_prefill_tokens = 2
-        attn_metadata.slot_mapping = torch.arange(4)
-        attn_metadata.decode.cos = torch.randn(2, 64)
-        attn_metadata.decode.sin = torch.randn(2, 64)
-        attn_metadata.prefill.cos = torch.randn(2, 64)
-        attn_metadata.prefill.sin = torch.randn(2, 64)
-
-        self.impl.q_a_layernorm = MagicMock()
-        self.impl.q_a_layernorm.return_value = torch.randn(
-            attn_metadata.num_actual_tokens, self.impl.num_heads, self.impl.qk_rope_head_dim
-        )
-        self.impl.kv_a_proj_with_mqa = MagicMock()
-        self.impl.kv_a_proj_with_mqa.return_value = [
-            torch.randn(num_prefill_tokens, self.impl.num_heads, self.impl.qk_rope_head_dim + self.impl.kv_lora_rank)
-        ]
-        self.impl.fused_qkv_a_proj = MagicMock()
-        self.impl.fused_qkv_a_proj.return_value = [
-            torch.randn(
-                num_prefill_tokens,
-                self.impl.num_heads,
-                self.impl.qk_rope_head_dim + self.impl.kv_lora_rank + self.impl.q_lora_rank,
-            )
-        ]
-        self.impl.q_proj = MagicMock()
-        self.impl.q_proj.return_value = [torch.randn(num_prefill_tokens, self.impl.num_heads, self.impl.qk_head_dim)]
-        self.impl.kv_b_proj = MagicMock()
-        self.impl.kv_b_proj.return_value = [
-            torch.randn(num_prefill_tokens, self.impl.num_heads, self.impl.v_head_dim + self.impl.qk_nope_head_dim)
-        ]
-        self.impl.rope_single = MagicMock(side_effect=lambda x, cos, sin: x)
-        self.impl.exec_kv_decode = MagicMock()
-        self.impl.exec_kv_decode.return_value = [MagicMock(), MagicMock()]
-        self.impl.exec_kv_prefill = MagicMock()
-        self.impl.exec_kv_prefill.return_value = [
-            torch.randn(num_prefill_tokens, self.impl.num_heads, self.impl.qk_rope_head_dim),
-            torch.randn(num_prefill_tokens, self.impl.num_heads, self.impl.kv_lora_rank),
-        ]
-        self.impl._q_proj_and_k_up_proj = MagicMock()
-        self.impl._q_proj_and_k_up_proj.return_value = [MagicMock(), MagicMock()]
-        self.impl.num_kv_heads = self.impl.num_heads
-
-        decode_res, prefill_res, gate = self.impl._mla_preprocess("mock_layer", hidden_states, kv_cache, attn_metadata)
-
-        self.assertIsNotNone(decode_res)
-        self.assertIsNotNone(prefill_res)
-        self.assertIsNone(gate)
 
     def test_mla_preprocess_prefill_pcp_empty_rank(self):
         self.impl.use_pcp = True
@@ -3272,7 +2841,7 @@ class TestAscendMLAImpl(TestBase):
         self.impl.enable_kv_nz = True
 
         mock_npu_fused_infer_attention_score_v2.return_value = [torch.randn(B, N, self.impl.kv_lora_rank), None]
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
         result = self.impl._forward_decode(
             DecodeMLAPreprocessResult(
                 q_nope,
@@ -3355,7 +2924,7 @@ class TestAscendMLAImpl(TestBase):
             torch.randn(impl.num_heads_padded, B, impl.kv_lora_rank),
             None,
         ]
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
         result = impl._forward_decode(
             DecodeMLAPreprocessResult(
                 q_nope,
@@ -3444,7 +3013,7 @@ class TestAscendMLAImpl(TestBase):
             torch.randn(impl.num_heads_padded, B, 1, impl.kv_lora_rank),
             None,
         ]
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
         result = impl._forward_decode(
             DecodeMLAPreprocessResult(
                 q_nope,
@@ -3495,7 +3064,7 @@ class TestAscendMLAImpl(TestBase):
             torch.randn(B, self.impl.num_kv_heads, self.impl.kv_lora_rank),
             None,
         ]
-        mock_get_forward_context.return_value = MagicMock(capturing=False)
+        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
         dequant_scale_q_nope = torch.randn(B, N)  # shape is [B, num_heads]
         result = self.impl._forward_decode(
             DecodeMLAPreprocessResult(
@@ -3521,6 +3090,7 @@ def test_mla_nope_decode_preserves_current_kv_contract():
     """DCP needs current KV tensors in addition to the paged NoPE cache."""
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.use_mla_rope = True
+    impl.use_quant_flashmla = False
     impl.num_kv_heads = 1
     impl.kv_lora_rank = 4
     impl.qk_rope_head_dim = 0

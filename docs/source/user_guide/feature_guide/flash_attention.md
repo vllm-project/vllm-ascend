@@ -53,7 +53,7 @@ FA3 requires the `flash_attn_npu` package, which provides the `flash_attn_npu_v3
 
 ### Installation
 
-To install the `flash_attn_npu` wheel package, refer to: <https://github.com/MinghuasLab/flash-attention-npu/blob/trainInferConsist/README.md#installation> (trainInferConsist branch).
+To install the `flash_attn_npu` wheel package, refer to: [flash-attention-npu installation instructions](https://github.com/MinghuasLab/flash-attention-npu/blob/trainInferConsist/README.md#installation) (trainInferConsist branch).
 
 ## Enabling Flash Attention 3
 
@@ -163,7 +163,7 @@ Other models have not been tested yet. They will be supported in the future if t
 
 The FA3 feature is under active development. Planned improvements include:
 
-- Open-source the `flash_attn_npu` package
+- Continued maintenance and updates of the `flash_attn_npu` package
 - Support ACL graph capture (host-side tiling optimization)
 - Support for additional NPUs series
 - Expanded model coverage

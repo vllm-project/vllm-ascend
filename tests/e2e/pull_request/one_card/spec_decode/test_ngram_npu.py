@@ -7,6 +7,7 @@ import torch
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 
@@ -64,6 +65,10 @@ def test_mrv2_ngram_kernel_matches_reference(max_model_len, k, staged_history):
             prompt_lookup_max=5,
             num_speculative_tokens=k,
             enforce_eager=False,
+            custom_method=None,
+            speculator_config=SimpleNamespace(
+                speculator_class="vllm.v1.worker.gpu.spec_decode.ngram.speculator.NgramGPUSpeculator"
+            ),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         model_config=SimpleNamespace(max_model_len=max_model_len),
@@ -106,8 +111,12 @@ def test_mrv2_ngram_kernel_matches_reference(max_model_len, k, staged_history):
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_mrv2_ngram_greedy_accuracy(test_prompts, model_name, async_scheduling, enforce_eager):
+def test_mrv2_ngram_greedy_accuracy(test_prompts, model_name, async_scheduling, enforce_eager, monkeypatch):
     """Compare target token IDs, including chunked prefill and request slot reuse."""
+    if not vllm_version_is("0.34.0"):
+        # vLLM #66547 uses the Transformers backend for top-level Llama.
+        # With speculation the verifier sees different batch shapes.
+        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     sampling_params = SamplingParams(temperature=0, max_tokens=64)
     common = dict(
         max_model_len=2048,

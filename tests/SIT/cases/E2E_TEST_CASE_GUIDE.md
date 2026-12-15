@@ -258,11 +258,15 @@ kv_pool:
     prefer_alloc_in_same_node: true
 ```
 
-Memcache example:
+Memcache example on A3:
+
+For A3 Memcache cases, set `kv_pool.standalone_dram_size` to the total DRAM for one provider on each node. For example, `16GB` replaces 16 workers that each contributed `1GB`.
+If omitted, the provider uses the positive `ock.mmc.local_service.dram.size` in `kv_pool.config.local`.
 
 ```yaml
 kv_pool:
   type: memcache
+  standalone_dram_size: "16GB"
   meta_service_port: 5000
   config_store_port: 6000
   config:
@@ -737,7 +741,6 @@ Each key under `benchmarks` names one AISBench job. Common fields include:
 | `request_rate` | Request arrival rate; use `0` for no rate limit where supported |
 | `baseline` | Expected reference result |
 | `threshold` | Allowed accuracy or performance threshold |
-| `verify_mode` | Accuracy verification mode. `ge` (default): the measured accuracy must be >= `baseline`; values above `baseline + threshold` pass but log a re-baselining hint. `range`: the measured accuracy must stay within `baseline ± threshold` — opt in only when an upper bound is intentional (e.g. detecting response collapse). |
 
 Optional request fields such as `temperature`, `top_k`, and `top_p` are passed to the applicable benchmark configuration.
 

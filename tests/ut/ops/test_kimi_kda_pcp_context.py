@@ -13,7 +13,8 @@ from tests.ut.ops.test_gdn_attn_builder import (
     _patch_missing_runtime_cdiv,
     create_common_attn_metadata,
 )
-from vllm_ascend.ops import gdn_attn_builder, recurrent_pcp
+from vllm_ascend.attention import gdn_attn_builder
+from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 
 
@@ -51,6 +52,11 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
             metadata = builder.build_for_cudagraph_capture(common)
         else:
             metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+
+    def masked_select(input_, indices, valid):
+        return input_.index_select(0, indices).masked_fill(~valid[:, None], 0)
+
+    monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", masked_select)
 
     gathered = torch.tensor([[r, r + 8 if r < 7 else -1] for r in range(8)]).float().reshape(-1, 1)
     group.all_gather = lambda x, dim: gathered
