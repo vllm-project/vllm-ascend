@@ -7,13 +7,15 @@ The feature is disabled by default.
 
 ## Dependencies and execution modes
 
-Install a FlashInfer Ascend A3 wheel with both Mega GDN operators. The tested
-packages include strided prefill caches and CPU INT32 slot and offset metadata
-from [PR 29](https://gitcode.com/Ascend/flashinfer-ascend-private/pull/29) and
-[PR 35](https://gitcode.com/Ascend/flashinfer-ascend-private/pull/35), and shared
-paged-cache decoding from [PR 31](https://gitcode.com/Ascend/flashinfer-ascend-private/pull/31).
-The Decode package must declare and support graph capture on Ascend910C to run
-in a full Decode graph. These dependencies are installed separately.
+Install a FlashInfer Ascend A3 wheel that includes both Mega GDN operator
+packages. The latest serving validation used [Prefill PR 29](https://gitcode.com/Ascend/flashinfer-ascend-private/pull/29)
+at `76d6052` and [Decode PR 31](https://gitcode.com/Ascend/flashinfer-ascend-private/pull/31)
+at `08c0ed7`. Prefill graph padding uses PR 29's batch metadata API.
+The legacy CPU INT32 slot and offset path uses
+[PR 35](https://gitcode.com/Ascend/flashinfer-ascend-private/pull/35).
+Full Decode replay requires an Ascend910C package with graph capture and shared
+paged-cache support. Install these operator dependencies separately before
+enabling Mega GDN.
 
 The validated geometry is hidden size 2048, 16 key heads, 32 value heads,
 flat QKVZ, and TP1. Eager execution is supported. In a P/D deployment, the
@@ -52,8 +54,14 @@ buffer before replay. Layers share that buffer, including zero for padding.
 
 ## Validation scope
 
-On a deployed A3 r271 2P1D service, 16K Prefill with direct output took 8.919 ms
-at P50 versus 10.110 ms for the matched unfused eager GDN block. The 60 recorded
-Prefill calls had zero row-copy kernels and zero output TensorMove kernels.
-Decode graph replay was exercised with changing slots and RecoverSSM commits.
-These are matched kernel measurements and functional serving checks.
+The serving validation used Qwen3.6-35B TP1 on an A3 r271 2P1D deployment with
+MTP3, FP32 RecoverSSM, and prefix caching disabled. For the latest wheel,
+all 4,770 recorded `MegaGdnDecode` calls were associated with ACL graph
+execution. The trace recorded 477 RecoverSSM commits and zero `_rows`
+kernels. The long Prefill trace recorded 60 calls with input shape
+`[16383, 2048]` and a kernel P50 of 8.845 ms.
+
+An earlier padded Prefill run with PR 29 at `3a2db19` verified replay for the
+configured 128-token bucket. The long Prefill measurements use lengths
+outside that graph bucket. The current upstream checkout still needs
+end-to-end hardware validation.
