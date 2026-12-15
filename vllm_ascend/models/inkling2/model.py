@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import json
+from collections import Counter
 from itertools import groupby
-from pathlib import Path
 
 import torch
 from torch import nn
@@ -94,9 +93,6 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
         self.logits_processor = LogitsProcessor(
             config.padded_vocab_size, org_vocab_size=config.vocab_size, soft_cap=config.final_logit_softcapping
         )
-        root = Path(vllm_config.model_config.model)
-        index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
-        self.required_keys = {k for k in index if k.startswith("model.llm.")}
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_input_ids(input_ids)
@@ -110,55 +106,54 @@ class AscendInkling2ForConditionalGeneration(nn.Module):
         return self.logits_processor(self.lm_head, hidden_states.float())
 
     def load_weights(self, weights):
-        seen = set()
-        tp = get_tp_group()
         names = {id(param): name for name, param in self.named_parameters()}
-        loaded = set()
+        loaded: set[str] = set()
+        expert_shards: Counter[str] = Counter()
+        num_experts = self.model.cfg["n_routed_experts"]
+        tp = get_tp_group()
 
         def text_weights():
+            seen = set()
             for key, tensor in weights:
-                if key in self.required_keys:
-                    if key in seen:
-                        raise ValueError(f"Duplicate weight {key}")
-                    seen.add(key)
-                    yield key, tensor
+                if not key.startswith("model.llm."):
+                    continue
+                if key in seen:
+                    raise ValueError(f"Duplicate weight {key}")
+                seen.add(key)
+                yield key.removeprefix("model.llm."), tensor
 
-        tensors = unpack_inkling2_experts(text_weights(), self.quant_config, self.model.cfg["n_routed_experts"])
-        for key, group in groupby(tensors, key=lambda item: item[0].partition(".mlp.experts.")[0]):
-            if key not in self.required_keys:
-                layer = self.model.layers[int(key.rsplit(".", 1)[-1])].mlp.layer
-                expected = 0
-
-                def expert_weights(group=group):
-                    nonlocal expected
-                    for name, tensor in group:
-                        expected += 1
-                        yield name.partition(".mlp.experts.")[2], tensor
-
-                count = 0
-                for param_name in layer.load_weights(expert_weights()):
-                    loaded.add(names[id(layer.get_parameter(param_name))])
-                    count += 1
-                if count != expected:
-                    raise ValueError(f"Loaded {count} of {expected} expert tensors for {key}")
+        tensors = unpack_inkling2_experts(text_weights(), self.quant_config, num_experts)
+        for prefix, group in groupby(tensors, key=lambda item: item[0].rpartition(".mlp.experts.")[0]):
+            if prefix:
+                layer_id = int(prefix.removeprefix("layers."))
+                layer = self.model.layers[layer_id].mlp.layer
+                shards = ((key.partition(".mlp.experts.")[2], t) for key, t in group)
+                for param_name in layer.load_weights(shards):
+                    name = names[id(layer.get_parameter(param_name))]
+                    expert_shards[name] += 1
+                    expected = num_experts * (2 if param_name.startswith("w13_") else 1)
+                    if expert_shards[name] == expected:
+                        loaded.add(name)
+                    elif expert_shards[name] > expected:
+                        raise ValueError(f"Too many expert shards for {name}")
                 continue
-            _, tensor = next(group)
-            name = key.removeprefix("model.llm.")
-            if name in ("embed.weight", "unembed.weight"):
-                param = self.model.embed_tokens.weight if name == "embed.weight" else self.lm_head.weight
-                param.weight_loader(param, tensor)
+
+            for name, tensor in group:
+                if name in ("embed.weight", "unembed.weight"):
+                    param = self.model.embed_tokens.weight if name == "embed.weight" else self.lm_head.weight
+                    param.weight_loader(param, tensor)
+                else:
+                    target = self.model.common
+                    if name.startswith("layers."):
+                        _, index, name = name.split(".", 2)
+                        target = self.model.layers[int(index)].weights
+                        if tp.world_size > 1 and name.startswith("attn."):
+                            tensor = shard_attention_weight(name, tensor, tp.rank_in_group, tp.world_size)
+                    if name not in target:
+                        raise ValueError(f"Unexpected Inkling weight {name}")
+                    param = target[name]
+                    default_weight_loader(param, tensor)
                 loaded.add(names[id(param)])
-                continue
-            target = self.model.common
-            if name.startswith("layers."):
-                _, layer, name = name.split(".", 2)
-                target = self.model.layers[int(layer)].weights
-                if tp.world_size > 1 and name.startswith("attn."):
-                    tensor = shard_attention_weight(name, tensor, tp.rank_in_group, tp.world_size)
-            param = target[name]
-            default_weight_loader(param, tensor)
-            loaded.add(names[id(param)])
-        missing = self.required_keys - seen
-        if missing:
-            raise ValueError(f"Missing text weights: {sorted(missing)[:6]}")
+        if missing := set(names.values()) - loaded:
+            raise ValueError(f"Missing or incomplete text weights: {sorted(missing)[:6]}")
         return loaded
