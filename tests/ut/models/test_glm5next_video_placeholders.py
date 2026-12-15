@@ -120,6 +120,16 @@ def test_presampled_video_respects_token_budget(frames):
     assert 0 < int(grid.prod()) // processor.merge_size**2 <= budget
 
 
+def test_video_patch_expand_factor_override_is_request_local():
+    processor = Glm5NextVideoProcessor(min_image_tokens=1)
+    video = torch.zeros(2, 3, 28, 28, dtype=torch.uint8)
+    expanded = processor(videos=[video], do_sample_frames=False, patch_expand_factor=2)
+    default = processor(videos=[video], do_sample_frames=False)
+
+    assert expanded["video_grid_thw"].tolist() == [[1, 4, 4]]
+    assert default["video_grid_thw"].tolist() == [[1, 2, 2]]
+
+
 def test_request_overrides_do_not_leak_between_requests(processor):
     with ThreadPoolExecutor(3) as pool:
         results = list(pool.map(lambda kwargs: check_video(processor, 2, kwargs)[1], [{"fps": 1.0}, {"fps": 4.0}, {}]))
