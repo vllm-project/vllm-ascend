@@ -3,8 +3,8 @@
 
 using namespace AscendC;
 
-// A3 PA_NZ packet layout. One K/V head per rank, 16 Q heads.
-constexpr int KV_ROWS = 32, HEAD_DIM = 256, QUERY_HEADS = 16, BLOCK_SIZE = 128;
+// A3 PA_NZ packet layout. One K/V head per rank, one specialization per local Q head count.
+constexpr int KV_ROWS = 32, HEAD_DIM = 256, BLOCK_SIZE = 128;
 constexpr int QUERY_ROWS = 48;
 constexpr int CORES = 40;
 constexpr int DMA_BYTES = 32;
@@ -30,13 +30,14 @@ constexpr int INPUT_BYTES = QUERY_ROWS * HEAD_DIM * sizeof(bfloat16_t), OUTPUT_B
 static_assert(K_SCALE_BASE + 2 * K_SCALE_BYTES <= INPUT_BASE);
 static_assert(INPUT_BASE + 2 * INPUT_BYTES <= OUTPUT_BASE);
 static_assert(OUTPUT_BASE + 2 * OUTPUT_BYTES <= UB_BYTES);
-static_assert(QUERY_ROWS == 48 && KV_ROWS == 32 && HEAD_DIM == 256 && QUERY_HEADS == 16 && BLOCK_SIZE == 128);
+static_assert(QUERY_ROWS == 48 && KV_ROWS == 32 && HEAD_DIM == 256 && BLOCK_SIZE == 128);
 template <class T>
 __aicore__ inline GlobalTensor<T> gm(GM_ADDR p) {
   GlobalTensor<T> t;
   t.SetGlobalBuffer((__gm__ T*)p);
   return t;
 }
+template <int QUERY_HEADS>
 __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR vs, GM_ADDR page,
                                                   GM_ADDR pos, GM_ADDR qo, GM_ADDR qs, GM_ADDR kc, GM_ADDR kd,
                                                   GM_ADDR vc, uint32_t tokens, uint32_t pitch, uint32_t numPages) {
@@ -176,7 +177,25 @@ __global__ __aicore__ void qfa_quant_cache_kernel(GM_ADDR q, GM_ADDR k, GM_ADDR 
 }
 extern "C" void launch_qfa_quant_cache(void* stream, uint8_t* q, uint8_t* k, uint8_t* v, uint8_t* vs, uint8_t* page,
                                        uint8_t* pos, uint8_t* qo, uint8_t* qs, uint8_t* kc, uint8_t* kd, uint8_t* vc,
-                                       uint32_t tokens, uint32_t pitch, uint32_t numPages) {
-  qfa_quant_cache_kernel<<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens, pitch,
-                                                     numPages);
+                                       uint32_t tokens, uint32_t pitch, uint32_t numPages, uint32_t heads) {
+  if (heads == 2) {
+    qfa_quant_cache_kernel<2><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+                                                         pitch, numPages);
+    return;
+  }
+  if (heads == 4) {
+    qfa_quant_cache_kernel<4><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+                                                         pitch, numPages);
+    return;
+  }
+  if (heads == 8) {
+    qfa_quant_cache_kernel<8><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+                                                         pitch, numPages);
+    return;
+  }
+  if (heads == 16) {
+    qfa_quant_cache_kernel<16><<<CORES, nullptr, stream>>>(q, k, v, vs, page, pos, qo, qs, kc, kd, vc, tokens,
+                                                         pitch, numPages);
+    return;
+  }
 }

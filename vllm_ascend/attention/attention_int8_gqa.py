@@ -52,7 +52,7 @@ QFA_INT8_SCALE_LEVEL = 127.0
 QFA_MASK_NO_MASK = 0
 QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
-QFA_FUSED_HEADS = (16, 1, 256)
+QFA_FUSED_HEADS = ((2, 1, 256), (4, 1, 256), (8, 1, 256), (16, 1, 256))
 QFA_FUSED_BLOCK_SIZE = 128
 
 
@@ -183,7 +183,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         super().__init__(*args, **kwargs)
         self._validate_supported_config()
         self._fused_quant_cache = (
-            (self.num_heads, self.num_kv_heads, self.head_size) == QFA_FUSED_HEADS
+            (self.num_heads, self.num_kv_heads, self.head_size) in QFA_FUSED_HEADS
             and get_current_hardware_profile().supports(HardwareCapability.QFA_QUANT_CACHE)
             and enable_custom_op()
             and hasattr(torch.ops._C_ascend, "qfa_quant_cache")

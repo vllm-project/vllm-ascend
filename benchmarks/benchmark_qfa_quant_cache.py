@@ -18,10 +18,9 @@ from vllm_ascend.utils import enable_custom_op
 NUM_BLOCKS = 24242
 BLOCK_SIZE = 128
 HEAD_DIM = 256
-NUM_HEADS = 16
 
 
-def benchmark(n, offset, repeats, v_scale):
+def benchmark(n, offset, repeats, v_scale, heads):
     # Match a large packet pool. Compare the entire allocation, including unused slots.
     pitch = qfa_int8_page_size_bytes(1, BLOCK_SIZE, HEAD_DIM)
     raw = torch.full((NUM_BLOCKS * pitch,), 13, dtype=torch.int8, device="npu")
@@ -29,7 +28,7 @@ def benchmark(n, offset, repeats, v_scale):
     slots = torch.arange(n) + offset
     pages = torch.randperm(NUM_BLOCKS - 1)[slots // BLOCK_SIZE] + 1
     ix = pages.npu(), (slots % BLOCK_SIZE).npu()
-    q, k, v = [torch.randn(n, h, HEAD_DIM, dtype=torch.bfloat16).npu() for h in [NUM_HEADS, 1, 1]]
+    q, k, v = [torch.randn(n, h, HEAD_DIM, dtype=torch.bfloat16).npu() for h in [heads, 1, 1]]
     vs = torch.tensor([v_scale], device="npu")
     impl = object.__new__(AscendQFA3Int8Impl)
     impl.kv_sharing_target_layer_name = None
@@ -117,11 +116,13 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=100)
     parser.add_argument("--offset", type=int, choices=range(BLOCK_SIZE), default=0, metavar="SLOT")
     parser.add_argument("--v-scale", type=float, default=0.081)
+    parser.add_argument("--heads", type=int, choices=(2, 4, 8, 16), default=16)
     args = parser.parse_args()
     torch.npu.set_device(0)
     if not get_current_hardware_profile().supports(HardwareCapability.QFA_QUANT_CACHE) or not enable_custom_op():
         raise RuntimeError("Requires A3 with custom kernels enabled")
     torch.manual_seed(args.seed)
+    print(f"Q heads: {args.heads}")
     print("units tokens offset [split, fused]")
     for tokens in (4, 16, 128, 256, 512, 1024, 4096, 8192):
-        benchmark(tokens, args.offset, args.repeats, args.v_scale)
+        benchmark(tokens, args.offset, args.repeats, args.v_scale, args.heads)

@@ -2,10 +2,9 @@ pr: 25878
 entries:
   - category: performance
     text: >-
-      On A3, Qwen3.5-397B with tensor parallel size 2, INT8 QFA and 128-token
-      cache blocks now prepares quantized attention inputs and writes the KV
-      cache in one launch. A single-card benchmark with 4096 tokens measured
-      57.6% less time for this step.
+      On A3, Qwen3.5-397B with INT8 QFA and 128-token cache blocks now
+      prepares quantized attention inputs and writes the KV cache in one
+      launch at tensor parallel sizes 2, 4, 8 and 16.
   - category: performance
     text: >-
       Qwen3.5 target attention with contiguous BF16 projections and a matching
