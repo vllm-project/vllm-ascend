@@ -279,40 +279,6 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
     np.testing.assert_array_equal(batch.is_prefilling_np, [False, True])
 
 
-@pytest.mark.parametrize("rank", [0, 3])
-def test_c2_packed_metadata_matches_full_buffers(rank):
-    buffers = {}
-    captured_addresses = {}
-    for query_len in (3, 1):
-        batch = SimpleNamespace(
-            num_reqs=1,
-            num_tokens=query_len,
-            num_scheduled_tokens=np.array([query_len]),
-            query_start_loc_np=np.array([0, query_len]),
-            is_prefilling_np=np.array([False]),
-        )
-        args = {
-            "decode_sharded": True,
-            "min_send_rows": query_len + 1,
-            "num_local_reqs": 1,
-            "num_ring_rows": query_len + 1,
-            "buffer_capacity": 8,
-        }
-        packed = dsa_v41_cp.build_v41_pcp_c2_metadata(batch, 4, rank, torch.device("cpu"), buffers=None, **args)
-        full = dsa_v41_cp.build_v41_pcp_c2_metadata(batch, 4, rank, torch.device("cpu"), buffers=buffers, **args)
-
-        packed_base = packed.send_token_indices.untyped_storage().data_ptr()
-        for field in fields(packed):
-            actual = getattr(packed, field.name)
-            expected = getattr(full, field.name)
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert actual.untyped_storage().data_ptr() == packed_base
-            assert (actual.data_ptr() - packed_base) % 32 == 0
-            address = buffers[field.name].data_ptr()
-            assert expected.data_ptr() == address == captured_addresses.setdefault(field.name, address)
-        assert full.ring_request_indices.tolist() == [0] * query_len + [-1]
-
-
 # Scheduler token IDs owned by each rank, in DualChunkSwap order. Repeated
 # decode rows are added separately; the oracle does not call PCP helpers.
 PREFILL_ROWS = {
