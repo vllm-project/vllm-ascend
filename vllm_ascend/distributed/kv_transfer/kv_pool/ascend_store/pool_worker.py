@@ -29,7 +29,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, kv_pool_wait_for_final_save
 from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
@@ -236,6 +236,9 @@ class BaseKVPoolWorker(ABC):
         self._extra_config = extra_config
         self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role
+        self.wait_for_final_save = kv_pool_wait_for_final_save(vllm_config)
+        if self.wait_for_final_save and (self.kv_role != "kv_producer" or use_layerwise):
+            raise ValueError("kv_pool_wait_for_final_save requires a non-layerwise kv_producer")
         self.load_async = extra_config.get("load_async", False)
         self._save_disabled = threading.Event()
         self._closed = False
@@ -1843,7 +1846,23 @@ class KVPoolWorker(BaseKVPoolWorker):
             if send_thread.host_memory_group_ids:
                 # Device block references do not reserve HiSparse's host mirror pages.
                 send_thread.request_queue.join()
+            if self.wait_for_final_save and any(request.is_last_chunk for request in requests):
+                self._wait_for_final_save(send_thread, requests)
+                return
         send_thread.raise_if_failed()
+
+    def _wait_for_final_save(self, send_thread: KVCacheStoreSendingThread, requests: list[ReqMeta]) -> None:
+        # A completed FIFO fence includes failed puts. Only successful saves
+        # advance the offset to the scheduler's cacheable length.
+        self.wait_for_previous_save()
+        send_thread.raise_if_failed()
+        for request in requests:
+            if request.is_last_chunk:
+                saved = send_thread.get_saved_offset(request.req_id)
+                if saved < request.token_len_chunk:
+                    raise RuntimeError(
+                        f"Final KV save failed for {request.req_id}: saved {saved} of {request.token_len_chunk} tokens"
+                    )
 
     def drain_queued_saves(self, timeout: float = DRAIN_QUEUED_SAVES_TIMEOUT_S) -> None:
         """Wait until queued puts on this rank have left execute().

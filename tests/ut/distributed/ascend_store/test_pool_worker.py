@@ -245,6 +245,7 @@ def make_worker(
     enable_kv_events=False,
     num_hidden_layers=None,
     use_kvpp=False,
+    wait_for_final_save=False,
     pcp_size=1,
     pcp_rank=0,
     pp_size=1,
@@ -314,6 +315,8 @@ def make_worker(
         config.attention_config.indexer_kv_dtype = "auto"
         config.speculative_config = None
     config.additional_config = {"enable_kvpp": use_kvpp}
+    if wait_for_final_save:
+        config.additional_config["kv_pool_wait_for_final_save"] = wait_for_final_save
     config.kv_transfer_config.kv_role = kv_role
     config.kv_transfer_config.kv_connector_extra_config = {
         "backend": "mooncake",
@@ -2329,6 +2332,7 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
             block_ids=[0],
             block_hashes=["h0"],
             can_save=True,
+            is_last_chunk=True,
         )
         meta = AscendConnectorMetadata(set(), set())
         meta.add_request(req)
@@ -2339,6 +2343,41 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         worker.kv_send_thread.add_save_batch.assert_called_once_with([req])
         worker.kv_send_thread.request_queue.join.assert_not_called()
         self.assertIs(worker._previous_save_batch, save_batch)
+
+    def test_final_save_waits_for_producer_batch_and_checks_progress(self):
+        worker = make_worker(self, wait_for_final_save=True)
+        sender = worker.kv_send_thread = MagicMock(spec=KVCacheStoreSendingThread)
+        sender.host_memory_group_ids = frozenset()
+        meta = AscendConnectorMetadata(set(), set())
+        meta.add_request(ReqMeta("partial", token_len_chunk=16, can_save=True, is_last_chunk=False))
+        meta.add_request(ReqMeta("skip", token_len_chunk=16, can_save=False, is_last_chunk=True))
+        batch = sender.add_save_batch.return_value
+        with patch.object(torch, "npu", create=True):
+            worker.wait_for_save(meta)
+            batch.done.wait.assert_not_called()
+            meta.add_request(ReqMeta("final", token_len_chunk=32, can_save=True, is_last_chunk=True))
+            for saved in (32, 16):
+                with self.subTest(saved=saved):
+                    offsets = {"final": 0}
+                    sender.get_saved_offset.side_effect = offsets.__getitem__
+
+                    def complete_batch(timeout, offsets=offsets, saved=saved):
+                        offsets["final"] = saved
+                        return True
+
+                    batch.done.wait.side_effect = complete_batch
+                    if saved == 32:
+                        worker.wait_for_save(meta)
+                        self.assertEqual(offsets["final"], 32)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "saved 16 of 32"):
+                            worker.wait_for_save(meta)
+                    self.assertIsNone(worker._previous_save_batch)
+
+    def test_final_save_requires_blockwise_producer(self):
+        for role, layerwise in (("kv_consumer", False), ("kv_both", False), ("kv_producer", True)):
+            with self.subTest(role=role, layerwise=layerwise), self.assertRaisesRegex(ValueError, "non-layerwise"):
+                make_worker(self, kv_role=role, use_layerwise=layerwise, wait_for_final_save=True)
 
     def test_hisparse_waits_for_draft_host_bytes_before_bulk_save(self):
         from vllm.config import KVTransferConfig
