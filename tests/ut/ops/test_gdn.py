@@ -28,9 +28,9 @@ from vllm.model_executor.model_loader.reload import (
 
 from vllm_ascend.attention.gdn import (
     _PACKED_CONV_WEIGHT_NAME,
+    _gdn_norm_gate,
     _get_base_conv1d,
     _get_packed_conv_weights,
-    _gdn_norm_gate,
     _split_head_first_conv_output,
     initialize_packed_conv_weight,
 )
