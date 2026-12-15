@@ -28,46 +28,33 @@ IDs map to review findings:
   V13 P0-2  JSONC comments + trailing commas parse
 """
 
-
 from __future__ import annotations
 
 import json
-
 import logging
-
 import os
-
 import threading
-
 import time
-
 from pathlib import Path
-
 from types import SimpleNamespace
-
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-
 import pytest
-
 import torch
 
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
-
 from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
-
 from vllm_ascend.observability.runtime_guard.detector.logits_finite import LogitsFiniteDetector
-
 from vllm_ascend.observability.runtime_guard.detector.manager import DetectorManager
-
+from vllm_ascend.observability.runtime_guard.hooks import AscendAsyncOutput
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
-
 from vllm_ascend.observability.runtime_guard.report import dumps_report_json
-
 from vllm_ascend.observability.runtime_guard.state import WaveTracker
 
 from ._helpers import bare_processor as _bare_processor
+
+# ---------------------------------------------------------------- V2 (P0-5)
 
 
 def test_v2_report_json_tolerates_non_json_scalars():
@@ -87,6 +74,9 @@ def test_v2_report_json_tolerates_non_json_scalars():
     assert "torch_scalar" in parsed["detail"]
 
 
+# ---------------------------------------------------------------- V3 (P0-1)
+
+
 def test_v3a_check_after_sample_soft_fail():
     p = _bare_processor(boom_detectors=True)
     p.check_after_sample(sampled_token_ids=[1], req_ids=["r1"])
@@ -95,6 +85,16 @@ def test_v3a_check_after_sample_soft_fail():
 def test_v3b_check_before_sample_soft_fail():
     p = _bare_processor(boom_detectors=True)
     p.check_before_sample(logits=torch.randn(2, 8))
+
+
+def test_v3c_async_output_boundary_soft_fail():
+    out = SimpleNamespace(sampled_token_ids=[1], logprobs=None, req_ids=["r1"])
+    inner = MagicMock()
+    inner.get_output.return_value = out
+    guard = MagicMock()
+    guard.check_after_sample.side_effect = RuntimeError("boom")
+    runner = SimpleNamespace(runtime_guard=guard)
+    assert AscendAsyncOutput(inner, runner).get_output() is out
 
 
 def test_v3d_run_sample_phase_hook_failure_does_not_block_sampling():
@@ -129,6 +129,9 @@ def test_v3d_run_sample_phase_hook_failure_does_not_block_sampling():
     )
     assert sampled == [1]
     assert result.req_ids_output_copy == ["r1"]
+
+
+# ---------------------------------------------------------------- V4 (defaults bootstrap)
 
 
 def test_v4_defaults_bootstrap_loads_and_validates(tmp_path: Path):
@@ -177,6 +180,9 @@ def test_v13_jsonc_comments_and_trailing_commas(tmp_path: Path):
     assert cfg.detector_get("token_repeat", "window") == 8
 
 
+# ---------------------------------------------------------------- V5 (P0-3)
+
+
 def test_v5_bootstrap_invalid_content_falls_back_to_defaults(tmp_path: Path):
     """Preexisting invalid JSON is ignored at bootstrap; defaults are written over it."""
     cfg_path = tmp_path / "runtime_config.json"
@@ -193,6 +199,9 @@ def test_v5_bootstrap_invalid_content_falls_back_to_defaults(tmp_path: Path):
     assert cfg.detectors_enabled_in(cfg._data) is False
     on_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert "fatal_error" not in on_disk.get("detector", {})
+
+
+# ---------------------------------------------------------------- V8 (P1-B2)
 
 
 def test_v8a_wave_tracker_discard():
@@ -312,6 +321,9 @@ def test_v8c_async_skips_sample_wave_stamp_on_non_tp0():
     assert wt.take_sample_wave("r1") == 1
 
 
+# ---------------------------------------------------------------- V9 (P1-B3)
+
+
 def test_v9a_full_queue_drops_heavy_job():
     q = ActionQueue(maxsize=1, name="ut-heavy-drop")
     q.start()
@@ -388,6 +400,9 @@ def test_v9d_dedupe_key_skips_second_submit_same_key():
         q.stop()
 
 
+# ---------------------------------------------------------------- V10 (P1-C5)
+
+
 def test_v10_unknown_detector_key_rejected_on_reload(tmp_path: Path):
     cfg_path = tmp_path / "runtime_config.json"
     cfg_path.write_text(json.dumps({"detector": {"token_repeat": {"enabled": False}}}), encoding="utf-8")
@@ -441,6 +456,9 @@ def test_v10b_unknown_top_level_key_rejected_on_reload(tmp_path: Path):
     assert "unknown top-level key" in buf.getvalue()
     assert cfg.detector_get("token_repeat", "enabled") is False
     assert "windw" not in cfg._data
+
+
+# ---------------------------------------------------------------- V12 (P1-A1)
 
 
 def test_req_index_for_flat_token_short_qsl():
@@ -658,6 +676,9 @@ def test_v12e_logits_finite_skip_stopped_on_hot_path():
     assert det.check_deferred() == []
 
 
+# ---------------------------------------------------------------- V14 (P1-B'4)
+
+
 def _quota_rc(max_times: int, cooldown: float) -> SimpleNamespace:
     return SimpleNamespace(
         auto_dump_max_times=lambda: max_times,
@@ -699,6 +720,9 @@ def test_v14c_refund_clears_cooldown_without_prior_count():
     q._total_count = 0  # simulate torn state; cooldown stamp remains
     q.refund()
     assert q.try_consume() is True
+
+
+# ---------------------------------------------------------------- V15 (P1-B'2)
 
 
 def test_v15_report_writer_dedupes_same_pair(tmp_path: Path):
@@ -755,6 +779,9 @@ def test_v15c_stop_detect_after_reap_does_not_resurrect():
     RequestGuardStore.reset_for_tests()
 
 
+# ------------------------------------------------- V16 (detector clear_finished)
+
+
 def test_v16b_spec_acceptance_clear_finished_history():
     from vllm_ascend.observability.runtime_guard.detector.spec_acceptance import SpecAcceptanceDetector
 
@@ -767,6 +794,9 @@ def test_v16b_spec_acceptance_clear_finished_history():
     det._history["r1"].append((1, 2, [1, 2], [1]))
     det.clear_finished("r1")
     assert "r1" not in det._history
+
+
+# ------------------------------------------------- V17 (spec short batch)
 
 
 def test_v17_spec_acceptance_short_batch_no_index_error():
@@ -970,6 +1000,9 @@ def test_v17c_check_after_spec_forwards_req_ids():
     mgr._gated = lambda _phase: False  # type: ignore[method-assign]
     mgr.check_after_spec(sampled_tokens=[[1]], accepted_token_nums=[0], req_ids=["cmpl-a"])
     assert seen["req_ids"] == ["cmpl-a"]
+
+
+# ---------------------------------------------------------------- payload (B'6)
 
 
 def test_v18_dump_payload_carries_tp_rank_and_heads(tmp_path: Path):
@@ -1272,6 +1305,9 @@ def test_v18g_merged_bus_both_lanes_two_bcasts():
         proc._apply_config_cascade.assert_called_once()
     finally:
         worker.stop()
+
+
+# ------------------------------------------------- manual_dump drain (#5 / V19)
 
 
 class _ConsumeRecorder:
@@ -1655,6 +1691,9 @@ def test_v19f_multi_job_arm_refunds_once_when_all_fail(tmp_path: Path):
         RequestGuardStore.reset_for_tests()
 
 
+# ------------------------------------------- default-path merge (V21)
+
+
 def test_v21_bootstrap_overwrites_existing_file_with_defaults(tmp_path: Path, monkeypatch):
     import vllm_ascend.observability.runtime_config.config as cfg
 
@@ -1718,6 +1757,9 @@ def test_v21c_pre_bootstrap_file_ignored_on_reload(tmp_path: Path):
     os.utime(cfg_file, (future, future))
     assert rc.reload(force=False) is True
     assert rc.detector_get("token_repeat", "enabled", False) is True
+
+
+# ------------------------------------------- configurable dump root (V23)
 
 
 def test_v23_dump_root_default_json_and_startup_seed(tmp_path: Path, monkeypatch):
@@ -1875,6 +1917,9 @@ def test_v23d_manual_handle_writes_one_report_per_req(tmp_path: Path):
         assert c.kwargs.get("write_report") is True
 
 
+# ------------------------------------------- rank gate TP0-only (V25)
+
+
 def test_v25b_dump_rank_tag_uses_global_dp_rank(monkeypatch):
     """External multi-DP: get_dp_group().rank_in_group is 0; use runner.dp_rank."""
     import vllm_ascend.observability.runtime_guard.rank_gate as rank_gate
@@ -1930,6 +1975,9 @@ def test_v25b_manager_skips_when_gated(tmp_path, monkeypatch):
     open_mgr._logits_finite_det.check_all = _boom
     assert open_mgr.check_before_sample(logits=None, input_batch=None) == []
     assert calls["n"] == 1
+
+
+# ------------------------------------------------- V26 after-sample CPU queue
 
 
 def test_v26a_after_sample_cpu_does_not_block_return():
@@ -1991,6 +2039,9 @@ def test_v26b_cpu_detect_dropped_not_inline():
         q.stop()
 
 
+# ------------------------------------------- V27 safety audit fixes
+
+
 def test_v27b_dump_prepare_exception_refunds_quota():
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.state import Incident
@@ -2044,6 +2095,11 @@ def test_v27c_zombie_with_stuck_cpu_jobs_force_reaps():
         assert store.list_reapable(current_wave=12) == ["z1"]  # force-reap
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+# ------------------------------------------- V28 dump-drop quota refunds
+# Quota is consumed at arm time (DumpKvAction.prepare); any drop path that
+# discards pending jobs without a D2H must give the unit back (once per arm).
 
 
 def _stash_drop_processor(*, dump_enabled: bool, tp_rank: int, jobs: list) -> RuntimeGuardProcessor:
@@ -2212,6 +2268,9 @@ def test_v28f_non_last_pp_skips_wave_sync_and_end_of_wave(monkeypatch):
     p._maybe_fire_manual_local.assert_not_called()
 
 
+# ------------------------------------------------- V29 (reap finished index)
+
+
 def test_v29a_reap_scans_finished_index_only():
     """Live reqs must not be visited by the reap sweep (O(finished) index)."""
     from vllm_ascend.observability.runtime_guard.state import RequestGuardStore
@@ -2256,6 +2315,9 @@ def test_v29b_finished_index_survives_reuse_cycle():
         assert store.list_reapable(current_wave=9) == []
     finally:
         RequestGuardStore.reset_for_tests()
+
+
+# ------------------------------------------------- V30 (purge on all detectors off)
 
 
 def test_v30_cascade_soft_purges_outputs_keeps_prompts_when_all_detectors_disabled():
