@@ -107,6 +107,11 @@ def draft_megamoe_requires_mxfp() -> bool:
     )
 
 
+def use_deepgemm_megamoe(vllm_config: VllmConfig) -> bool:
+    """Check both the requested backend and runtime support on this EP group."""
+    return is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     if not is_mega_moe_supported():
         return False
@@ -416,7 +421,7 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
+    if use_deepgemm_megamoe(vllm_config):
         if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
             return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1:

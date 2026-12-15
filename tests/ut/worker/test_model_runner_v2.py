@@ -117,6 +117,8 @@ _SKIP_SCOPES_FULL_TUPLES = [
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
+    replay = SimpleNamespace(local_batch_dp_only=False)
+    runner.model_state.decoder_replay_state = replay
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     active = set()
     events: list[str | tuple[str, bool]] = []
@@ -131,10 +133,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
-    monkeypatch.setattr(
-        module + "should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote, replay_batch: base_can_skip,
-    )
+    should_skip = Mock(return_value=base_can_skip)
+    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", should_skip)
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))
@@ -150,6 +150,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
+        assert replay.local_batch_dp_only is (expected_skip and not profile)
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
@@ -164,6 +165,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     else:
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
     assert active == set()
+    should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, replay_batch=not profile)
+    assert replay.local_batch_dp_only is False
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
 
     expected = ["forward", ("finish", fail)]
@@ -533,11 +536,8 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
     assert uniform == expected_uniform
 
 
-@pytest.mark.parametrize("has_replay,is_profile", [(False, False), (True, False), (True, True)])
-def test_execute_model_skips_dp_coordination_when_safe(has_replay, is_profile):
+def test_execute_model_skips_dp_coordination_when_safe():
     runner = _make_runner(need_timing=False)
-    if has_replay:
-        runner.model_state.decoder_replay_state = SimpleNamespace(local_batch_dp_only=False)
     scheduler_output = SimpleNamespace(
         disable_profiling_timing=True, total_num_scheduled_tokens=0, num_scheduled_tokens={}
     )
@@ -554,11 +554,9 @@ def test_execute_model_skips_dp_coordination_when_safe(has_replay, is_profile):
             return_value=coordination_context,
         ) as mock_skip_context,
     ):
-        runner.execute_model(scheduler_output, is_profile=is_profile)
+        runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(
-        runner.vllm_config, includes_draft_vote=True, replay_batch=has_replay and not is_profile
-    )
+    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True, replay_batch=False)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()

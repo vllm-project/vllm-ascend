@@ -41,7 +41,7 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
     check_ascend_device_type,
@@ -1600,6 +1600,22 @@ def get_potential_max_tokens() -> int:
     return _potential_max_tokens
 
 
+def _can_use_local_replay_batch(vllm_config: VllmConfig) -> bool:
+    """Eager MegaMoE can dispatch unequal local batches unless Engram exchanges embeddings across DP."""
+    from vllm.config import CUDAGraphMode
+
+    from vllm_ascend.ascend_forward_context import use_deepgemm_megamoe
+
+    engram = getattr(vllm_config, "engram_config", None)
+    return (
+        vllm_config.model_config.enforce_eager
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        and vllm_config.parallel_config.enable_expert_parallel
+        and use_deepgemm_megamoe(vllm_config)
+        and not (engram is not None and engram.embedding_across_dp)
+    )
+
+
 def should_skip_allreduce_across_dp_group(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
@@ -1665,20 +1681,8 @@ def should_skip_allreduce_across_dp_group(
         return False
 
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer:
-        from vllm.config import CUDAGraphMode
-        from vllm.distributed.parallel_state import get_ep_group
-
-        if not (
-            replay_batch
-            and vllm_config.model_config.enforce_eager
-            and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
-            and is_deepgemm_mega_moe_requested(vllm_config)
-            and vllm_config.parallel_config.enable_expert_parallel
-            and getattr(get_ep_group(), "_deepgemm_supported", False) is True
-            and not getattr(getattr(vllm_config, "engram_config", None), "embedding_across_dp", False)
-        ):
-            return False
+    if not is_kv_consumer and not (replay_batch and _can_use_local_replay_batch(vllm_config)):
+        return False
 
     # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
     # Keep their graph and communication choices coordinated for every FT policy.
