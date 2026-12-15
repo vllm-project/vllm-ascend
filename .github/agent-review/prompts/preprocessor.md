@@ -131,6 +131,10 @@ groups beat many fragmented reviewers that repeatedly read the same core files.
     unspecified defects outside all written rules on its `paths`.
 - **Automatic checks:**
   1. Every path in `required_paths` is covered by at least one group.
+     For each such file in `code.pr.changed_files`, assign all of its
+     `required_checklists` as whole files to one group covering that path.
+     Put the shared workflow first, then the matching domain checks. Keep
+     this set together even when splitting other rules across groups.
   2. Every entry in `rules` is a known checklist path or rule ID from
      `rule_index`. When `required_paths` contains core `code` paths, the union
      of all groups' `rules` must cover every rule ID in `L0/general.md`.
