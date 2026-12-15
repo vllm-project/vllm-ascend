@@ -144,6 +144,9 @@ def test_top_k_top_p_capability_dispatch(device_type, monkeypatch):
     fake_pytorch = Mock()
     monkeypatch.setattr(module, "_apply_top_k_top_p_npu", fake_npu)
     monkeypatch.setattr(module, "_apply_top_k_top_p_pytorch", fake_pytorch)
+    # This test only asserts aclnn-vs-PyTorch routing, so pin the TileLang gate
+    # off instead of depending on whether TileLang is installed.
+    monkeypatch.setattr(module, "_USE_TILELANG_TOP_K_TOP_P", False)
 
     module.apply_top_k_top_p(torch.zeros(2, 8), torch.tensor([4, 4]), None)
 

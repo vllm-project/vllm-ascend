@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+import pytest
+import torch
+import torch_npu
+from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+
+from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.top_k_top_p_sampler import TopKTopPKernel, configure_top_k_top_p, try_apply_top_k_top_p
+
+pytestmark = pytest.mark.skipif(not is_950() or not HAS_TILELANG, reason="TileLang requires Ascend 950")
+
+
+def _cann_baseline(logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None) -> torch.Tensor:
+    # aclnnApplyTopKTopP requires ``p`` to share ``logits``' dtype. Both the
+    # sampler and this kernel run in FP32, so no cast is needed here.
+    if k is None and p is None:
+        return logits
+    return torch_npu.npu_top_k_top_p(logits, k=k, p=p)
+
+
+def _assert_matches_cann(logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None) -> None:
+    """Compare the TileLang kernel with the CANN ``npu_top_k_top_p`` operator.
+
+    For top-k only, we expect exact match.
+    For top-p (with or without top-k), we allow small differences due to
+    floating-point precision in probability sum calculations.
+    """
+    expected = _cann_baseline(logits, k, p).cpu()
+    actual = try_apply_top_k_top_p(logits, k, p)
+    assert actual is not None, "the TileLang path must not fall back for these inputs"
+    actual = actual.cpu()
+    assert not actual.isnan().any(), "NaN found in the TileLang result"
+
+    expected_kept = expected != float("-inf")
+    actual_kept = actual != float("-inf")
+    expected_counts = expected_kept.sum(dim=-1)
+    actual_counts = actual_kept.sum(dim=-1)
+
+    if p is None:
+        # Top-k only: the retain set is a pure comparison, so it must be exact.
+        assert torch.equal(expected_counts, actual_counts), (
+            f"Top-k mask mismatch: CANN kept {expected_counts.tolist()}, TileLang kept {actual_counts.tolist()}"
+        )
+    else:
+        # Top-p sums probabilities, so allow a small difference: either fewer
+        # than four tokens, or under 0.5% of the retained set.
+        max_diff = (expected_counts - actual_counts).abs().max().item()
+        max_kept = expected_counts.max().item()
+        if max_kept > 0 and max_diff > 3:
+            diff_pct = max_diff / max_kept * 100
+            assert diff_pct < 0.5, (
+                f"Top-p mask difference too large: {diff_pct:.2f}% (max diff {max_diff} values out of {max_kept})"
+            )
+
+    # Retained positions are copied verbatim, so they must be bit-exact
+    # whether or not the two implementations agree on the boundary.
+    both_kept = expected_kept & actual_kept
+    torch.testing.assert_close(actual[both_kept], expected[both_kept], rtol=0, atol=0)
+
+
+def test_top_k_top_p_rejects_cold_capture(monkeypatch):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64, None)
+    logits = torch.arange(64, dtype=torch.float32, device=device).unsqueeze(0)
+    k = torch.tensor([4], dtype=torch.int32, device=device)
+    with monkeypatch.context() as capture:
+        capture.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+        with pytest.raises(RuntimeError, match="not warmed"):
+            try_apply_top_k_top_p(logits, k, None)
+    _assert_matches_cann(logits, k, None)
+
+
+def test_top_k_top_p_rejects_non_fp32_logits():
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64, None)
+    logits = torch.arange(64, dtype=torch.bfloat16, device=device).unsqueeze(0)
+    k = torch.tensor([4], dtype=torch.int32, device=device)
+    # The sampler always hands over FP32 logits, so anything else falls back
+    # to the aclnn path instead of compiling an unwarmed specialization.
+    assert try_apply_top_k_top_p(logits, k, None) is None
+
+
+def test_top_k_top_p_warmup_reuses_executors(monkeypatch):
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    registry = JitWarmupRegistry(None)
+    configure_top_k_top_p(device, 64, registry)
+    registry.warmup()
+
+    def unexpected_compile(self, compile_key):
+        pytest.fail(f"Unwarmed runtime specialization: {compile_key}")
+
+    monkeypatch.setattr(TopKTopPKernel, "compile", unexpected_compile)
+    for rows in (1, 3):
+        logits = torch.arange(64, dtype=torch.float32).repeat(rows, 1).to(device)
+        k = torch.full((rows,), 4, dtype=torch.int32, device=device)
+        p = torch.full((rows,), 0.9, dtype=torch.float32, device=device)
+        _assert_matches_cann(logits, k, None)
+        _assert_matches_cann(logits, None, p)
+        _assert_matches_cann(logits, k, p)
+
+
+@pytest.mark.parametrize("vocab_size", [64, 320])
+def test_top_k_top_p_accuracy(vocab_size):
+    """Match the aclnn operator this kernel replaces, across the shape sweep."""
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    registry = JitWarmupRegistry(None)
+    configure_top_k_top_p(device, vocab_size, registry)
+    registry.warmup()
+
+    rows = 8
+    generator = torch.Generator().manual_seed(20261214)
+    k = torch.tensor(
+        [1, 2, 3, 8, vocab_size // 2, vocab_size - 1, vocab_size, vocab_size],
+        dtype=torch.int32,
+        device=device,
+    )
+    # ``p`` stays inside (0, 1): production passes ``None`` instead of 1.0 to
+    # disable top-p, and the kernel treats ``p >= 1`` as disabled either way.
+    p = torch.tensor([1e-4, 0.01, 0.1, 0.5, 0.9, 0.99, 0.999, 0.9999], device=device)
+
+    # Cover both small and large logit gaps, including the renormalized
+    # top-k -> top-p path, rather than testing only uniform random inputs.
+    for scale in (1e-3, 1.0, 20.0):
+        logits_cpu = torch.randn(rows, vocab_size, generator=generator) * scale
+        logits = logits_cpu.to(device)
+        _assert_matches_cann(logits, k, None)
+        _assert_matches_cann(logits, None, p)
+        _assert_matches_cann(logits, k, p)
+
+    # A non-power-of-two chunk count and extreme values exercise numerical
+    # limits while retaining the CANN operator's mask semantics.
+    edge_cpu = torch.full((4, vocab_size), float("-inf"), dtype=torch.float32)
+    ordered = torch.arange(vocab_size, dtype=torch.float32) * 0.5 - 100.0
+    edge_cpu[0] = ordered
+    edge_cpu[1] = ordered.flip(0)
+    edge_cpu[2, :8] = torch.tensor([1000, -1000, 100, -100, 6, 5, 4, 3])
+    edge_cpu[3] = torch.randn(vocab_size, generator=generator) * 1e-3
+    edge_cpu[3, vocab_size // 2 :] = float("-inf")
+    edge = edge_cpu.to(device)
+    edge_k = torch.tensor([vocab_size, 8, 8, 1], dtype=torch.int32, device=device)
+    edge_p = torch.tensor([0.9, 0.5, 0.5, 1e-4], device=device)
+    _assert_matches_cann(edge, edge_k, None)
+    _assert_matches_cann(edge, None, edge_p)
+    _assert_matches_cann(edge, edge_k, edge_p)
+
+    # Top-k keeps every value equal to its threshold; the top-p boundary then
+    # falls inside a tie block.
+    tied_cpu = torch.full((2, vocab_size), -20.0, dtype=torch.float32)
+    tied_cpu[0, :8] = torch.tensor([6, 5, 4, 4, 4, 3, 2, 1])
+    tied_cpu[1, :8] = torch.tensor([4, 4, 4, 4, 3, 2, 1, 0])
+    tied = tied_cpu.to(device)
+    _assert_matches_cann(tied[:1], torch.tensor([3], dtype=torch.int32, device=device), None)
+    _assert_matches_cann(
+        tied[1:],
+        torch.tensor([4], dtype=torch.int32, device=device),
+        torch.tensor([0.9999], device=device),
+    )
+
+
+def test_top_k_top_p_keeps_high_token_ids_on_top_p_ties():
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 1024, None)
+    logits = torch.zeros((1, 1024), dtype=torch.float32, device=device)
+    p = torch.tensor([0.5], device=device)
+    actual = try_apply_top_k_top_p(logits, None, p)
+    assert actual is not None
+    expected = torch_npu.npu_top_k_top_p(logits, k=None, p=p)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+    kept = (actual.cpu()[0] != float("-inf")).nonzero().flatten()
+    assert kept.tolist() == list(range(512, 1024))
+
+
+def test_top_k_nonpositive_disables_top_k_filter():
+    torch.npu.set_device(0)
+    device = torch.device("npu", 0)
+    configure_top_k_top_p(device, 64, None)
+    logits = torch.randn((2, 64), device=device)
+    k = torch.zeros(2, dtype=torch.int32, device=device)
+    actual = try_apply_top_k_top_p(logits, k, None)
+    assert actual is not None
+    torch.testing.assert_close(actual.cpu(), logits.cpu(), rtol=0, atol=0)

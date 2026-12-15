@@ -3,8 +3,20 @@ import torch_npu
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 _USE_NPU_TOP_K_TOP_P = get_current_hardware_profile().supports(HardwareCapability.NPU_TOP_K_TOP_P)
+_USE_TILELANG_TOP_K_TOP_P = HAS_TILELANG and get_current_hardware_profile().supports(
+    HardwareCapability.TILELANG_TOP_K_TOP_P
+)
+
+
+def _apply_top_k_top_p_tilelang(
+    logits: torch.Tensor, k: torch.Tensor | None, p: torch.Tensor | None
+) -> torch.Tensor | None:
+    from vllm_ascend.ops.tilelang.top_k_top_p_sampler import try_apply_top_k_top_p
+
+    return try_apply_top_k_top_p(logits, k, p)
 
 
 def _apply_top_k_top_p_npu(  # type: ignore[misc]
@@ -57,11 +69,9 @@ def apply_top_k_top_p(
     tensor untouched; the reference itself scatters in-place, and the
     sanitized copy absorbs that.
     """
+    if k is None and p is None:
+        return logits
     if mask_value != float("-inf"):
-        # Without top-k or top-p there are no masked positions, and the
-        # rewrite below would clobber legitimate -inf entries instead.
-        if k is None and p is None:
-            return logits
         # The reference marks masked positions by writing -inf, but a
         # position that already held -inf and survived the filter is
         # also -inf afterwards, so its output alone cannot tell kept
@@ -78,6 +88,10 @@ def apply_top_k_top_p(
         masked = torch.isneginf(out)
         out = torch.where(masked, mask_value, out)
         return torch.where(input_neginf & ~masked, float("-inf"), out)
+    if _USE_TILELANG_TOP_K_TOP_P:
+        filtered = _apply_top_k_top_p_tilelang(logits, k, p)
+        if filtered is not None:
+            return filtered
     if _USE_NPU_TOP_K_TOP_P:
         return _apply_top_k_top_p_npu(logits, k, p, has_topp_only_rows=has_topp_only_rows)
     return _apply_top_k_top_p_pytorch(logits, k, p, has_topp_only_rows=has_topp_only_rows)

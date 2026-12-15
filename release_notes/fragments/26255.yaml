@@ -1,0 +1,7 @@
+pr: 26255
+entries:
+  - category: feature
+    text: Sampling now uses a TileLang sort-free top-k/top-p filter on Ascend 950
+      devices with TileLang installed, replacing the aclnn operator there.
+      Devices, dtypes, vocabulary sizes and layouts the kernel does not support
+      keep the existing NPU/PyTorch implementation.
