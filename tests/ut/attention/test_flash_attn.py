@@ -202,7 +202,10 @@ def make_impl(query, *, num_kv_heads=1, window=None, layout="PA_BBND", sinks=Non
     impl = AscendFlashAttentionImpl.__new__(AscendFlashAttentionImpl)
     impl.num_heads, impl.num_kv_heads, impl.head_size = query.shape[1], num_kv_heads, query.shape[-1]
     impl.scale, impl.sliding_window = query.shape[-1] ** -0.5, window
-    impl.use_bnsd_kv_cache, impl.sinks = layout == "PA_BNBD", sinks
+    impl.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(kv_cache_layout="LBHNC" if layout == "PA_BNBD" else "LBNHC")
+    )
+    impl.sinks = sinks
     impl.key_cache = impl.value_cache = None
     return impl
 
@@ -590,7 +593,9 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         model_config=SimpleNamespace(dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         attention_config=AttentionConfig(),
-        cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=padding),
+        cache_config=SimpleNamespace(
+            cache_dtype="fp8", block_size=128, skip_page_size_padded=padding, mamba_page_size_padded=None
+        ),
         speculative_config=None,
     )
     getter_name = "get_kv_cache_spec" if vllm_version_is("0.34.0") else "get_kv_cache_config"

@@ -332,7 +332,7 @@ def _bind_dspark_views(
                 continue
             layer = forward_context.get(name)
             backend = layer.get_attn_backend() if layer is not None else None
-            if backend is not None and not getattr(backend, "uses_contiguous_cache_components", False):
+            if backend is not None and getattr(backend, "get_runtime_shapes_and_dtypes", None) is None:
                 continue
             cache = kv_caches[name]
             blocks, heads, tokens, width = cache.shape

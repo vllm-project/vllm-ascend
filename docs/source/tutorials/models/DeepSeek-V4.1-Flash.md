@@ -1345,6 +1345,10 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode engine up
       to 36,000 seconds to finish startup. This includes weight loading and Decode
       graph preparation.
+    - On slow storage, set `--cpu-distributed-timeout-seconds` above the longest
+      weight-loading time of the deployment. The ranks that do not stream the
+      shared Engram tables wait on a CPU (Gloo) collective with this timeout; the
+      default is 30 minutes.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - `VLLM_USE_FASTOKENS=1` enables the fastokens tokenizer backend. Both
       containers must include `fastokens>=0.3.5`.
@@ -1712,6 +1716,12 @@ that includes that change to get the optimization with the same serving flags.
     - `VLLM_ENGINE_READY_TIMEOUT_S=36000` gives every Prefill and Decode
       engine up to 36,000 seconds to finish startup, including weight loading
       and graph preparation.
+    - On slow storage, set `--cpu-distributed-timeout-seconds` above the longest
+      weight-loading time of the deployment. With Engram `dp_shared_memory`, rank 0
+      of each node streams the Engram tables into shared memory while the other
+      ranks wait on a CPU (Gloo) collective. That wait uses this timeout. The
+      default is 30 minutes, and a slower read fails with
+      `Timed out waiting 1800000ms for recv operation to complete`.
     - `VLLM_USE_V2_MODEL_RUNNER=1` selects model runner V2 on both roles.
     - Both roles use `--engram-config '{"cpu_offload":true,"dp_shared_memory":true}'`.
       The Engram table is kept in host memory and shared by the local DP
@@ -3484,7 +3494,7 @@ because the kernel can fall back to smaller pages under memory pressure.
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
 
-### 10.3 Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
