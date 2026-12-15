@@ -404,6 +404,7 @@ def build_attn_metadata(
     copy_sfa_draft_index: int | None = None,
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
+    draft_index: int = 0,
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -536,6 +537,7 @@ def build_attn_metadata(
             num_computed_tokens_cpu=num_computed_tokens_cpu,
             num_actual_tokens=num_actual_tokens,
             max_query_len=max_query_len,
+            draft_index=draft_index,
             block_table_tensor=block_table,
             slot_mapping=slot_mapping,
             positions=positions,
@@ -2211,6 +2213,7 @@ def build_attn_metadata_factory(
     seq_lens_cpu=None,
     *,
     attn_state=None,
+    draft_index: int = 0,
     parallel_config=None,
     offload_kwargs=None,
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
@@ -2231,6 +2234,7 @@ def build_attn_metadata_factory(
         if is_prefilling is not None:
             kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
+        kwargs["draft_index"] = draft_index
         kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()

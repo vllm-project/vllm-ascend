@@ -114,6 +114,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
             state_indices = metadata.spec_state_indices_tensor[:, 0]
             starts = metadata.spec_query_start_loc
             metadata.spec_decode_metadata = GDNSpecDecodeMetadata(
+                use_upstream_conv=self._adaptive_verification,
                 spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
                     query_start_loc=starts,
                     cache_indices=state_indices,

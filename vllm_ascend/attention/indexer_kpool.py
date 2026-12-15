@@ -28,8 +28,9 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, has_requests_to_run_as_prefill
@@ -297,6 +298,10 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
     """Build pool-level addressing for the compressed indexer cache."""
 
     @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> int | None:
+        return max_decode_query_len(vllm_config)
+
+    @classmethod
     def get_cudagraph_support(
         cls,
         vllm_config: VllmConfig,
@@ -390,6 +395,13 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         if not self._indexer_row_sharding_supported(num_rows, graph_capture):
             return None
         num_reqs = common_attn_metadata.num_reqs
+        # With adaptive verification enabled, only pure prefill batches can use row sharding.
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        if getattr(spec, "enable_adaptive_verification", False) and (
+            common_attn_metadata.is_prefilling is None
+            or common_attn_metadata.is_prefilling[:num_reqs].count_nonzero().item() != num_reqs
+        ):
+            return None
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].to(
             dtype=torch.int64, device="cpu"
         )
@@ -689,6 +701,10 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
     """Build independent metadata for the GLM-Next compressor tail."""
 
     @classmethod
+    def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec) -> int | None:
+        return max_decode_query_len(vllm_config)
+
+    @classmethod
     def get_cudagraph_support(
         cls,
         vllm_config: VllmConfig,
@@ -728,6 +744,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         common_prefix_len: int,
         common_attn_metadata: AscendCommonAttentionMetadata,
         fast_build: bool = False,
+        draft_index: int | None = None,
         **kwargs,
     ) -> AscendIndexerKPoolTailMetadata:
         del common_prefix_len, fast_build
@@ -758,9 +775,16 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
                     for name in ("writes", "state", "retained")
                 },
             }
-        retained_width = (
-            min(self.block_size, getattr(write_common, "max_query_len", self.block_size)) if self._lookahead else 0
-        )
+        max_query_len = getattr(write_common, "max_query_len", self.block_size)
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        # V2 builds metadata directly. Only later autoregressive steps are
+        # fixed at one token, even when the initial pass captured one token.
+        if draft_index is None:
+            draft_index = getattr(common_attn_metadata, "draft_index", 0)
+        single_token_draft = draft_index > 0 and max_query_len == 1
+        if getattr(spec, "enable_adaptive_verification", False) and not single_token_draft:
+            max_query_len = max(max_query_len, max_decode_query_len(self.vllm_config))
+        retained_width = min(self.block_size, max_query_len) if self._lookahead else 0
         cann_inputs = build_tail_inputs(
             write_common,
             self._pool_size,
@@ -794,8 +818,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         draft_index: int,
         **kwargs,
     ) -> AscendIndexerKPoolTailMetadata:
-        del draft_index
-        return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
+        return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
 class AscendIndexerKPoolTailBackend(AttentionBackend):
