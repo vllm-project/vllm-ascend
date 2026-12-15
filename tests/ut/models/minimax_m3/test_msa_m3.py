@@ -3548,7 +3548,7 @@ def test_sparse_decode_unverified_paths_do_not_reuse_metadata(
 
 
 @pytest.mark.parametrize(
-    "device_type,enabled", [(AscendDeviceType.A3, True), (AscendDeviceType.A2, False), (AscendDeviceType.A5, True)]
+    "device_type,enabled", [(AscendDeviceType.A3, True), (AscendDeviceType.A2, True), (AscendDeviceType.A5, True)]
 )
 def test_sparse_builder_metadata_cache_is_forward_local(
     device_type: AscendDeviceType, enabled: bool, mock_gbsa_ops

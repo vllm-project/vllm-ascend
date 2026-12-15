@@ -37,6 +37,7 @@ import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
@@ -110,11 +111,13 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
 
     target_config = SimpleNamespace(
         runner_type="generate",
+        dtype=torch.bfloat16,
         hf_text_config=SimpleNamespace(model_type=target_model_type),
         hf_config=SimpleNamespace(architectures=["Qwen4ExpForConditionalGeneration"] if device == "A3" else []),
     )
     draft_config = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
+        dtype=torch.bfloat16,
         hf_config=SimpleNamespace(num_hidden_layers=6, is_causal=causal),
     )
     spec = SimpleNamespace(
@@ -192,6 +195,63 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
+if not vllm_version_is("0.34.0"):
+
+    def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
+        from vllm.config import AttentionConfig
+        from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
+
+        target_config = SimpleNamespace(dtype=torch.float16)
+        draft_config = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(num_hidden_layers=1))
+        spec = SimpleNamespace(
+            draft_model_config=draft_config,
+            attention_backend=None,
+            kv_cache_dtype=None,
+            apply_draft_eplb_overrides=lambda config: config,
+        )
+        fields = dict(
+            model_config=target_config,
+            speculative_config=spec,
+            attention_config=AttentionConfig(),
+            cache_config=None,
+            load_config=None,
+        )
+        config = make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
+        target = torch.nn.Module()
+        target.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
+        draft = torch.nn.Module()
+        draft.model = torch.nn.Module()
+        draft.config = draft_config.hf_config
+
+        def get_model(*, vllm_config, model_config):
+            assert vllm_config.model_config is not target_config
+            assert vllm_config.model_config.dtype == model_config.dtype == torch.bfloat16
+            return draft
+
+        monkeypatch.setattr(loader, "get_draft_load_config", lambda _: None)
+        monkeypatch.setattr(loader, "get_model", get_model)
+        speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+        speculator.vllm_config = config
+        speculator.model = speculator.load_draft_model(target, set())
+        assert config.model_config is target_config
+        assert target_config.dtype == torch.float16
+        assert draft.lm_head is target.lm_head
+
+        # Only the shared head takes FP16. The selector still consumes BF16 draft states.
+        speculator.num_speculative_steps = speculator.top_k = 1
+        speculator.num_query_per_req = 2
+        speculator.sample_indices = torch.tensor([1])
+        speculator.input_buffers = SimpleNamespace(input_ids=torch.tensor([0, 1]))
+        compute_candidates = MagicMock(return_value=(torch.tensor([[1]]), torch.ones(1, 1)))
+        selector = MagicMock()
+        draft.compute_candidates = compute_candidates
+        draft.model.candidate_selector = selector
+        hidden = torch.tensor([[0.0, 0.0], [1.0, 2.0]], dtype=torch.bfloat16)
+        speculator._prepare_candidates(hidden, num_reqs=1)
+        torch.testing.assert_close(compute_candidates.call_args.args[0], hidden[1:].half())
+        torch.testing.assert_close(selector.call_args.args[2], hidden[1:].view(1, 1, 2))
+
+
 @pytest.mark.parametrize("causal", [False, True])
 def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeypatch, causal):
     import sys
@@ -249,7 +309,8 @@ def test_v2_flash_attn_uses_exact_lengths_after_rejection_and_reordering(monkeyp
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
     impl = AscendFlashAttentionImpl.__new__(AscendFlashAttentionImpl)
     impl.num_heads, impl.num_kv_heads, impl.head_size, impl.sliding_window = 8, 1, 128, None
-    impl.use_bnsd_kv_cache, impl.sinks, impl.scale = True, None, 128**-0.5
+    impl.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout="LBHNC"))
+    impl.sinks, impl.scale = None, 128**-0.5
     builder.num_heads, builder.num_kv_heads, builder.head_size = 8, 1, 128
     builder.sliding_window, builder.layout_kv = None, "PA_BNBD"
     builder.plan_buffer = None

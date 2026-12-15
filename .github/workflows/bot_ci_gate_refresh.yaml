@@ -29,8 +29,8 @@ name: CI Gate Refresh
 # comes from this repository's default branch, which a PR cannot alter).
 # The review payload is downloaded and consumed strictly as a data file
 # that refresh_ci_gate.py validates - it never enters this job's
-# environment, and the inputs that steer the rerun (head SHA, PR number)
-# come from the workflow_run event context only.
+# environment. The script resolves the PR using the triggering run's
+# branch and SHA against open PRs in GitHub.
 
 on:
   workflow_run:
@@ -70,7 +70,7 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           name: ci-gate-refresh-${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: payload
+          path: ${{ runner.temp }}/ci-gate-refresh
 
       - name: Checkout this repository's default branch
         # The script must come from a tree the PR cannot alter (a PR must not
@@ -95,7 +95,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          PAYLOAD_FILE: payload/payload.json
+          PAYLOAD_FILE: ${{ runner.temp }}/ci-gate-refresh/payload.json
         run: |
           # Rollout window only: until the PR that introduces this bot is
           # itself merged, the script is not on the default branch yet and
@@ -107,12 +107,15 @@ jobs:
           python3 .github/workflows/scripts/refresh_ci_gate.py
 
       - name: Package gate result
+        id: package
         # Only this job's own outcomes that the re-run pull_request run will
         # not relay (rerun API error, or the expected "no CI run yet" notice
         # from a no-op exit 0) need a PR comment; a successful retrigger
         # hands the verdict back to the re-run pull_request run, whose own
         # packaging step feeds the comment bot.
-        if: ${{ !cancelled() && (failure() || steps.rerun.outputs.needs_comment == 'true') }}
+        if: >-
+          ${{ !cancelled() && steps.rerun.outputs.pr_number != '' &&
+            (failure() || steps.rerun.outputs.needs_comment == 'true') }}
         env:
           CHECK_OUTCOME: ${{ steps.rerun.outcome }}
           GATE_VERDICT: ${{ steps.rerun.outputs.gate_verdict }}
@@ -162,7 +165,7 @@ jobs:
       - name: Upload gate result for the comment bot
         # Same artifact contract as the ci-gate job: bot_ci_gate_comment.yml
         # (workflow_run, base repo context) posts it to the PR.
-        if: ${{ !cancelled() && (failure() || steps.rerun.outputs.needs_comment == 'true') }}
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: ci-gate-result-${{ github.run_id }}

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch_npu  # noqa: F401
+from vllm.forward_context import override_forward_context
 
 from tests.deepseek_v41_utils import pack_test_caches, small_op_attention
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
@@ -222,6 +223,7 @@ def _make_int8_kv_reference_chain(batch, q, length):
                 impl = SimpleNamespace(
                     role=SimpleNamespace(compress_ratio=ratio, has_long_context=True),
                     topology=SimpleNamespace(index_topk=TOPK),
+                    long_kv_source_prefix="long_kv",
                 )
                 attn = SimpleNamespace(
                     dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=swa)),
@@ -248,14 +250,11 @@ def _make_int8_kv_reference_chain(batch, q, length):
                         smla_metadata=kwargs["metadata"],
                     ),
                 )
-                result = AscendDSAV41Impl._forward_attention(
-                    impl,
-                    attn,
-                    query,
-                    meta,
-                    kwargs["cmp_sparse_indices"].squeeze(1),
-                    source_layer=SimpleNamespace(kv_cache=cache, spec=int8_spec),
-                )
+                source = SimpleNamespace(kv_cache=cache, spec=int8_spec)
+                with override_forward_context(SimpleNamespace(no_compile_layers={"long_kv": source})):
+                    result = AscendDSAV41Impl._forward_attention(
+                        impl, attn, query, meta, kwargs["cmp_sparse_indices"].squeeze(1)
+                    )
             else:
                 result = op.npu_sparse_flash_mla_int8_kv(query, ori_kv=swa, cmp_kv=cache, sinks=sink, **kwargs)[0]
             outputs.append(result)

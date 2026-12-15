@@ -926,6 +926,7 @@ class DeepseekV41SWAAttention(nn.Module):
         *,
         use_yarn=False,
         use_flashmla=False,
+        register_inner_attention=True,
     ):
         super().__init__()
         self.layer_idx = int(prefix.split(".")[-2])
@@ -996,6 +997,7 @@ class DeepseekV41SWAAttention(nn.Module):
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             dsa_modules=dsa_modules,
+            register_inner_attention=register_inner_attention,
             cache_config=cache_config,
             quant_config=quant_config,
             # prefix=f'{prefix}.attn',
@@ -1046,6 +1048,8 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
             reduce_results=reduce_results,
             use_yarn=role.has_long_context,
             use_flashmla=use_flashmla,
+            # Producer DCP uses the nested DSA impl for projections; v41_attn executes attention.
+            register_inner_attention=vllm_config.parallel_config.decode_context_parallel_size == 1,
         )
         block_size = vllm_config.cache_config.block_size
         self.role = role

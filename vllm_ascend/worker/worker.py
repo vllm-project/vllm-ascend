@@ -60,6 +60,7 @@ from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -1126,8 +1127,16 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
-        with context, empty_cache_context, set_current_vllm_config(self.vllm_config):
-            self.model_runner.load_model()
+        with empty_cache_context, set_current_vllm_config(self.vllm_config):
+            if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.34.0"):
+                # Runtime state must survive a weights-only reload.
+                self.model_runner.load_model(
+                    weights_allocation_context=context,
+                    runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
+                )
+            else:
+                with context:
+                    self.model_runner.load_model()
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1499,17 +1508,43 @@ class NPUWorker(GPUWorker):
         """Allocate NPU KV cache with the specified kv_cache_config."""
         # EngineCore resolves these after planning the cache groups. Adopt the
         # final values before building worker attention metadata.
+        kv_cache_layout = getattr(kv_cache_config, "kv_cache_layout", None)
+        if isinstance(kv_cache_layout, str):
+            record_kv_cache_layout(self.cache_config, kv_cache_layout)
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
         self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
 
         speculator = getattr(self.model_runner, "speculator", None)
-        if speculator is not None and allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
-            # EngineCore has published the final interleave. Sync draft config
-            # copies before initializing the KV cache and attention metadata.
-            interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
-            for config in (getattr(speculator, "vllm_config", None), getattr(speculator, "draft_vllm_config", None)):
-                if config is not None and config.parallel_config.decode_context_parallel_size > 1:
-                    config.parallel_config.cp_kv_cache_interleave_size = interleave_size
+        if speculator is not None:
+            if allows_dcp_kv_interleave_auto_resolution(self.vllm_config):
+                # EngineCore has published the final interleave. Sync draft config
+                # copies before initializing the KV cache and attention metadata.
+                interleave_size = self.vllm_config.parallel_config.cp_kv_cache_interleave_size
+                for config in (
+                    getattr(speculator, "vllm_config", None),
+                    getattr(speculator, "draft_vllm_config", None),
+                ):
+                    if config is not None and config.parallel_config.decode_context_parallel_size > 1:
+                        config.parallel_config.cp_kv_cache_interleave_size = interleave_size
+
+            resolved_layout = getattr(self.cache_config, "kv_cache_layout", None)
+            if isinstance(resolved_layout, str):
+                # Draft loaders (DFlash/DSpark/EAGLE/target_dependent_ar) may copy
+                # CacheConfig via replace() during load_model(), before the
+                # set_kv_cache_layout RPC updates the worker's CacheConfig in place.
+                # Mirror the resolved layout onto those detached draft CacheConfig
+                # copies before KV cache allocation and attention builder init.
+                draft_configs = [getattr(speculator, "draft_vllm_config", None)]
+                static_forward_context = getattr(self.vllm_config.compilation_config, "static_forward_context", None)
+                if isinstance(static_forward_context, dict):
+                    draft_configs.extend(
+                        getattr(getattr(layer, "impl", None), "vllm_config", None)
+                        for layer in static_forward_context.values()
+                    )
+                for config in draft_configs:
+                    cache_config = getattr(config, "cache_config", None)
+                    if cache_config is not None and cache_config is not self.cache_config:
+                        record_kv_cache_layout(cache_config, resolved_layout)
 
         speculative = self.vllm_config.speculative_config
         if (

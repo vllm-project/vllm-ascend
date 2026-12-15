@@ -64,12 +64,12 @@ def validate_shared_groups(description, group_count):
     return description
 
 
-def get_shared_groups(vllm_config, cache_config):
+def get_shared_groups(vllm_config, cache_config, *, store_tp: int | None = None):
     # Worker registration precedes scheduler construction. Use its full owner
     # metadata: scheduler configs may retain only one representative per group.
     client = LookupKeyClient(vllm_config)
     try:
-        return client.describe_shared_groups(len(cache_config.kv_cache_groups))
+        return client.describe_shared_groups(len(cache_config.kv_cache_groups), store_tp=store_tp)
     finally:
         client.close()
 
@@ -151,11 +151,14 @@ class LookupKeyClient:
         resp = self.socket.recv()
         return bytes(resp) == RESP_OK
 
-    def describe_shared_groups(self, group_count):
+    def describe_shared_groups(self, group_count, *, store_tp: int | None = None):
         if self._closed:
             raise RuntimeError("Shared pool lookup client is closed")
         try:
-            self.socket.send(DESCRIBE_SHARED_GROUPS_MSG)
+            frames = [DESCRIBE_SHARED_GROUPS_MSG]
+            if store_tp is not None:
+                frames.append(str(store_tp).encode())
+            self.socket.send_multipart(frames)
             response = self.socket.recv()
             return validate_shared_groups(json.loads(response), group_count)
         except Exception:
@@ -247,7 +250,12 @@ class LookupKeyServer:
                             shared = self.pool_worker.shared_pool
                             if shared is None:
                                 raise ValueError("Shared pool is not enabled")
-                            response = [json.dumps(shared.describe_groups()).encode()]
+                            groups = (
+                                shared.describe_groups(int(all_frames[1]))
+                                if len(all_frames) > 1
+                                else shared.describe_groups()
+                            )
+                            response = [json.dumps(groups).encode()]
                         elif msg_type == RESET_MSG:
                             self.pool_worker.reset_store()
                             logger.info("AscendStore reset via remove_all succeeded.")
