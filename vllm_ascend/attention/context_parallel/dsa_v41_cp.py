@@ -36,9 +36,9 @@ from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
+from vllm_ascend.ops.triton.pcp_rope_gather import gather_pcp_rope
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
-from vllm_ascend.ops.triton.pcp_rope_gather import gather_pcp_rope
 
 
 def get_v41_cp_classes():
