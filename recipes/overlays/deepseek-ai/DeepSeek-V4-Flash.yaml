@@ -333,7 +333,7 @@ presets:
     hardware: ascend_910b
     strategy: single_node_tep
     variants: [ascend_w8a8_0731]
-    default: false
+    default: true
     description: "Measured single-node lane on 8x Ascend 910B4: 800k context, block 128, int8 indexer KV, DSpark k=7, GMU 0.95."
     source:
       label: "vllm-ascend#22746 measured run"

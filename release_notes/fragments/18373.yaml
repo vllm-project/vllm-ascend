@@ -1,0 +1,4 @@
+pr: 18373
+entries:
+  - category: bugfix
+    text: Startup now reports a configuration error when fine-grained TP sharding is enabled with pipeline_parallel_size greater than 1, preventing a hang. Set pipeline_parallel_size to 1 or disable fine-grained TP.

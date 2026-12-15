@@ -63,9 +63,9 @@ def run_stub_batch(implementation, phases, query_lengths, kv_lengths):
     plan = implementation["build_qsa_request_plan"](torch.tensor(starts), total, torch.tensor(phases))
     plan = implementation["prepare_qsa_union_batches"](
         plan,
-        torch.arange(total, dtype=torch.int32),
         torch.tensor(kv_lengths),
         torch.zeros(len(phases), 256),
+        candidate_slots=4,
     )
     requests = torch.repeat_interleave(torch.arange(len(phases)), torch.tensor(query_lengths))
     implementation["dispatch_qsa_attention"](
@@ -119,34 +119,20 @@ def test_union_batches_do_not_include_decode_rows(implementation):
     ]
 
 
-def test_union_group_row_map_pads_each_request_independently(implementation):
-    actual = implementation["build_qsa_union_group_row_map"]((0, 5, 12, 20))
-    assert actual == (
-        (0, 1, 2, 3, 4, -1, -1, -1),
-        (5, 6, 7, 8, 9, 10, 11, -1),
-        (12, 13, 14, 15, 16, 17, 18, 19),
-    )
-
-
 def test_prepare_union_batches_reuses_views_and_gathers_request_gaps(implementation):
     plan = implementation["build_qsa_request_plan"](
         torch.tensor([0, 5, 5, 12]),
         12,
         torch.tensor([True, True, True]),
     )
-    visible = torch.arange(12, dtype=torch.int32)
     seq_lens = torch.tensor([32768, 0, 65536], dtype=torch.int32)
     table = torch.arange(12, dtype=torch.int32).reshape(3, 4)
-    prepared_plan = implementation["prepare_qsa_union_batches"](plan, visible, seq_lens, table)
+    prepared_plan = implementation["prepare_qsa_union_batches"](plan, seq_lens, table, candidate_slots=4)
     prepared = prepared_plan.prepared_union_batches[0]
-    assert prepared.visible_lengths.data_ptr() == visible.data_ptr()
+    assert prepared.sparse_counts.tolist() == [[4] * 12]
     assert prepared.cu_q.tolist() == [0, 5, 12]
     assert prepared.seq_lens.tolist() == [32768, 65536]
     assert prepared.block_table.tolist() == [table[0].tolist(), table[2].tolist()]
-    assert prepared.group_row_map.tolist() == [
-        [0, 1, 2, 3, 4, -1, -1, -1],
-        [5, 6, 7, 8, 9, 10, 11, -1],
-    ]
     assert prepared.max_query_length == 7
 
 
@@ -192,6 +178,9 @@ def test_phase_metadata_required_to_cover_requests(implementation):
 
 
 def load_builder(*, full_graph=False):
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
+    from vllm_ascend.models.qwen4_exp.qsa import int8_c8_prefill_kv_length
+
     source = MODEL_DIR / "qsa.py"
     builder = next(
         n
@@ -200,6 +189,8 @@ def load_builder(*, full_graph=False):
     )
 
     class Base:
+        kv_cache_spec = None
+
         def build(self, _, common, *args, **kwargs):
             return SimpleNamespace(
                 block_table=getattr(common, "block_table_tensor", "kept"),
@@ -214,6 +205,9 @@ def load_builder(*, full_graph=False):
 
     namespace: dict[str, Any] = dict(
         Any=Any,
+        QSAInt8C8Spec=QSAInt8C8Spec,
+        QSAMXFP8Spec=QSAMXFP8Spec,
+        int8_c8_prefill_kv_length=int8_c8_prefill_kv_length,
         _qsa_full_graph_replay=SimpleNamespace(get=lambda: full_graph),
         upstream_qsa=SimpleNamespace(Qwen4ExpQSAMetadataBuilder=Base),
         AttentionCGSupport=SimpleNamespace(UNIFORM_BATCH="uniform"),
@@ -222,7 +216,10 @@ def load_builder(*, full_graph=False):
         build_qsa_request_plan=plan,
     )
     exec(compile(ast.Module(body=[builder], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["AscendQSAMetadataBuilder"](), plans
+    builder_cls = namespace["AscendQSAMetadataBuilder"]
+    instance = builder_cls.__new__(builder_cls)
+    instance.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    return instance, plans
 
 
 def test_metadata_builder_keeps_decode_capture_on_gbsa():
@@ -313,3 +310,24 @@ def test_full_graph_query_offsets_require_padded_request_span(starts, valid):
         assert meta.qsa_graph_query_offsets is boundaries
     else:
         assert not hasattr(meta, "qsa_graph_query_offsets")
+
+
+@pytest.mark.parametrize(
+    ("starts", "tokens", "covered"),
+    [([0, 2, 4], 4, 4), ([0, 2, 8], 4, 4), ([1, 4], 4, -1), ([0, 2], 4, 2), ([0, 3, 2, 4], 4, -1), ([0, 0], 0, 0)],
+)
+def test_output_row_coverage_is_conservative(implementation, starts, tokens, covered):
+    build = implementation["build_qsa_request_plan"]
+    phases = torch.ones(len(starts) - 1, dtype=torch.bool)
+    plan = build(torch.tensor(starts), tokens, phases)
+    assert plan.covered_rows == covered
+
+
+def test_idle_attention_is_scoped_and_never_captured():
+    builder, _ = load_builder()
+    common = SimpleNamespace(
+        is_prefilling=torch.tensor([False]), graph_pad_size=4, query_start_loc=torch.tensor([0, 4])
+    )
+    assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
+    assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
+    assert not builder.build(0, common).qsa_idle_eager

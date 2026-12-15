@@ -6,13 +6,13 @@
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM Ascend is recommended.**
 
 Qwen3.5-397B-A17B is a large-scale Qwen3.5 MoE model that combines multimodal capability, long-context inference, MTP speculative decoding, and W8A8 quantized deployment for production serving on Ascend hardware.
 
 This document describes the main validation steps for the model, including supported features, prerequisites, installation, single-node online deployment, multi-node deployment, Prefill-Decode (PD) disaggregation, functional verification, accuracy and performance evaluation, performance tuning, and FAQs.
 
-`Qwen3.5-397B-A17B` is supported starting from **vLLM-Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM-Ascend v0.23.0rc1**. This document is written based on **vLLM-Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
+`Qwen3.5-397B-A17B` is supported starting from **vLLM Ascend v0.17.0rc1**. For 950DT Products, model support starts from **vLLM Ascend v0.23.0rc1**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features
 
@@ -60,9 +60,11 @@ For 950DT PD deployment, prepare the communication environment in [Prefill-Decod
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
-For PD deployment, use the same vLLM-Ascend release image and dependency versions on P and D.
+For PD deployment, use the same vLLM Ascend release image and dependency versions on P and D.
 
 Run the following commands as root on the **host** before starting the container. Do not run them inside the serving container: the container mounts `/sys` and `/proc/sys` read-only, so the CPU governor write fails and `sysctl` is silently ignored (it still returns 0), which makes the tuning appear to succeed without taking effect.
 
@@ -89,7 +91,6 @@ sysctl kernel.sched_migration_cost_ns=50000
       --shm-size=64g \
       --ulimit memlock=-1 \
       -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-      -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
       -v /etc/hixlep/:/etc/hixlep/ \
       -v /root/.cache:/root/.cache \
       -v /usr/local/sbin:/usr/local/sbin \
@@ -175,7 +176,7 @@ If you want to deploy a multi-node service, set up the same environment on each 
 
 You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
 
-If you want to deploy a multi-node service, install the same version of vLLM and vLLM-Ascend on each node.
+If you want to deploy a multi-node service, install the same version of vLLM and vLLM Ascend on each node.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
@@ -907,7 +908,7 @@ Common Issues Tip: If Decode fails to initialize, confirm that `--data-parallel-
 
 After both services report ready, start the standard Pull proxy on the Prefill host. Use the same reachable service IPs assigned to `local_ip` in the P and D commands. The Decode backend is the HTTP port `30050`, not the DP RPC port `6884`.
 
-Run the command from the directory containing `load_balance_proxy_server_example.py` (for example, `examples/disaggregated_prefill_v1/` in the matching vLLM-Ascend revision):
+Run the command from the directory containing `load_balance_proxy_server_example.py` (for example, `examples/disaggregated_prefill_v1/` in the matching vLLM Ascend revision):
 
 ```shell
 unset ftp_proxy
@@ -1137,7 +1138,7 @@ Use the proxy paired with the actual connector, rather than choosing it by hardw
 | `MooncakeConnectorV1` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A2 PD recipe in [Section 5.6](#56-prefill-decode-disaggregation-a2) |
 | `MooncakeConnectorV2` | Proxy calls P, then D; D pulls KV. | `load_balance_proxy_server_example.py` | A3 PD in [Section 5.4](#54-prefill-decode-disaggregation-a3) and [pooled A3 PD in Section 5.9](#59-pooled-prefill-decode-disaggregation-a3), plus 950DT W4A8C8 unequal-TP PD in [Section 5.5](#55-prefill-decode-disaggregation-950dt-products) and [pooled 950DT PD in Section 5.8](#58-pooled-prefill-decode-disaggregation-950dt-products) |
 
-Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM-Ascend revision as the serving stack.
+Equal TP sizes do not make these connectors interchangeable. For unequal TP, verify the direction, divisibility, replicated KV heads, hybrid state layout, and quantization support of the selected implementation. The A3 example uses TP8-to-TP4, while both 950DT examples use TP8-to-TP2. These examples document only the listed ratios and directions. Use scripts from the same vLLM Ascend revision as the serving stack.
 
 Use the complete proxy command for the selected deployment:
 
@@ -1437,14 +1438,14 @@ This example adds a shared MemCache DRAM pool to the single-host A3 deployment i
 
 | Role | Physical devices | DP / TP | HTTP port | Mooncake KV port | Pool backend / layerwise |
 | --- | --- | --- | --- | --- | --- |
-| Prefill | 0–7 | 1 / 8 | 30060 | 55220 | `memcache / false` |
-| Decode | 8–15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
+| Prefill | 0-7 | 1 / 8 | 30060 | 55220 | `memcache / false` |
+| Decode | 8-15 | 2 / 4 | 30050 | 56010 | `memcache / false` |
 
 #### 5.9.1 Prepare MemCache
 
 Use matching `memcache-hybrid` and `memfabric-hybrid` packages, each at least version 1.3.0. The A3 HCCS example uses `device_sdma`, which requires LingQu Computing Network 1.5 or later. See the [MemCache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
-Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both serving environments. The AscendStore workers initialize LocalService inside vLLM.
+Start one MetaService using the `mmc-meta.conf` and startup command in [Section 5.8.1](#581-prepare-memcache). Set `<META_SERVICE_IP>` to an address reachable from both service groups. Use the following `mmc-local.conf` in both vLLM environments.
 
 ```ini
 ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
@@ -1452,12 +1453,12 @@ ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
 ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_sdma
-ock.mmc.local_service.dram.size = 1GB
+ock.mmc.local_service.dram.size = 0GB
 ock.mmc.local_service.max.dram.size = 1024GB
 ock.mmc.local_service.storage.enabled = false
 ```
 
-The example contributes `1GB` of host DRAM per LocalService instance. Size this allocation for the available host memory and the desired cache capacity.
+Copy this file to `mmc-local-standalone.conf` on each serving host and set the copy's `dram.size` to the host DRAM budget for the pool. Start each provider using the [standalone deployment instructions](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
 
 #### 5.9.2 Configure Prefill and Decode
 
@@ -1554,7 +1555,7 @@ Replace each script's `--kv-transfer-config` JSON with the corresponding block b
 
 #### 5.9.3 Start and verify the pooled service
 
-After MetaService is ready, start the Prefill and Decode launchers. Check MemCache logs or the MetaService metrics endpoint for LocalService registration and DRAM capacity. Start the Pull proxy using [Section 5.4.3](#543-proxy).
+After the standalone providers register their DRAM capacity, start the Prefill and Decode launchers. Check registration and capacity in the MemCache logs or at the MetaService metrics endpoint. Start the Pull proxy using [Section 5.4.3](#543-proxy).
 
 Send a long prompt through the proxy. After Prefill saves its prefix to the pool, send another request with the same token prefix and a different suffix. Correlate the repeated request with Prefill's external-cache lookup and load logs or metrics, and confirm the proxy returns a valid response. A faster repeat can also result from local prefix caching, so use the external-cache logs or metrics to establish MemCache reuse.
 
@@ -1656,7 +1657,7 @@ ais_bench --models vllm_api_general_chat \
   --datasets gpqa_gen_0_shot_cot_chat_prompt --debug
 ```
 
-The following result for `Qwen3.5-397B-A17B-w8a8-mtp` on `vLLM-Ascend v0.30.0 release` is provided for reference only.
+The following result for `Qwen3.5-397B-A17B-w8a8-mtp` on `vLLM Ascend v0.30.0 release` is provided for reference only.
 
 | dataset | version | metric   | mode | vllm-api-general-chat |
 | ------- | ------- | -------- | ---- | --------------------- |
@@ -1691,7 +1692,7 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 
 ### 8.2 Using vLLM Benchmark
 
-Refer to [vllm benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -1778,3 +1779,7 @@ Inspect predictions for empty responses, truncated outputs, and answer-extractio
 ### Q8: Why do HIXL/Mooncake connections time out after the HTTP service starts?
 
 HTTP readiness does not verify KV transfer. Check P/D service IPs, NICs, routes, physical NPU IDs, communication resource mounts, and KV ports using [Section 3.2](#32-verify-multi-node-communication) and the [Prefill-Decode Disaggregation](../features/pd_disaggregation_mooncake_multi_node.md). Ensure both nodes use matching runtime environments. After correcting the configuration, restart both services and send a request through the proxy as described in [Section 6](#6-functional-verification).
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

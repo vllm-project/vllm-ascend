@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,7 +22,6 @@ from vllm_ascend.device.hardware_profile import (
     WeightLayoutPolicy,
     get_current_hardware_profile,
     get_hardware_profile,
-    supports_deepgemm_mega_mhc,
 )
 
 _STANDARD_CAPABILITIES = frozenset(
@@ -63,6 +60,7 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -70,6 +68,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.QFA_INT8_PAGED_ATTENTION,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
@@ -77,6 +76,8 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+        HardwareCapability.KIMI_DECODE_FUSED_OPS,
+        HardwareCapability.KDA_CHUNKED_VERIFY,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
@@ -87,6 +88,8 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.FLASH_ATTN_NPU_3,
+        HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
+        HardwareCapability.QFA_INT8_PAGED_ATTENTION,
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
@@ -112,6 +115,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
             HardwareCapability.CANN_MEGAMOE,
             HardwareCapability.CANN_MEGAMOE_MXFP,
+            HardwareCapability.DEEPGEMM_MEGA_MOE,
             HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
             HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
@@ -120,6 +124,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
             HardwareCapability.DSV41_PACKED_CACHE,
+            HardwareCapability.CROSS_DP_HBM_ENGRAM,
             HardwareCapability.ENGRAM_UNROTATED_GATE,
             HardwareCapability.ENGRAM_MXFP8,
             HardwareCapability.DEEPGEMM_MEGA_MHC,
@@ -134,6 +139,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+            HardwareCapability.KIMI_DECODE_FUSED_OPS,
             HardwareCapability.LOCAL_KV_COMM_RESOURCE,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.MC2_HIERARCHY_COMM,
@@ -360,7 +366,10 @@ def test_every_device_type_has_a_profile() -> None:
     ("device_type", "models"),
     [
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
-        (AscendDeviceType.A3, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
+        (
+            AscendDeviceType.A3,
+            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+        ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
         (AscendDeviceType._310P, frozenset()),
     ],
@@ -369,27 +378,3 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     profile = get_hardware_profile(device_type)
     assert profile.flash_attn_npu_3_models == models
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
-
-
-@pytest.mark.parametrize(
-    ("device_type", "properties", "expected"),
-    [
-        (AscendDeviceType.A5, {"cube_core_num": 32}, True),
-        (AscendDeviceType.A5, {"cube_core_num": 24}, False),
-        (AscendDeviceType.A5, {"vector_core_num": 32}, False),
-        (AscendDeviceType.A3, {"cube_core_num": 32}, False),
-    ],
-)
-def test_deepgemm_mega_mhc_core_count(monkeypatch, device_type, properties, expected):
-    from vllm_ascend.device import hardware_profile
-
-    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-    npu = Mock()
-    npu.current_device.return_value = 3
-    npu.get_device_properties.return_value = SimpleNamespace(**properties)
-    monkeypatch.setattr(torch, "npu", npu, raising=False)
-    assert supports_deepgemm_mega_mhc() is expected
-    if device_type == AscendDeviceType.A5:
-        npu.get_device_properties.assert_called_once_with(3)
-    else:
-        npu.current_device.assert_not_called()

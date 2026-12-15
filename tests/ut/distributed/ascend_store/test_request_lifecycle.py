@@ -14,6 +14,7 @@ from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.platforms import current_platform
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -23,7 +24,11 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from tests.ut.kv_offload.utils import assert_scheduler_empty, create_model_runner_output, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    assert_scheduler_empty,
+    create_model_runner_output,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -32,7 +37,6 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec, is_prefix_cacheable
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
@@ -74,7 +78,7 @@ class MemoryBackend(Backend):
     def check_address(self, addr, size):
         assert any(start <= addr and addr + size <= start + length for start, length in self.regions)
 
-    def put(self, keys, addrs, sizes, *, memory_location=None):
+    def put(self, keys, addrs, sizes, session_ids=None, *, memory_location=None):
         for key, row, lengths in zip(keys, addrs, sizes, strict=True):
             for addr, size in zip(row, lengths, strict=True):
                 self.check_address(addr, size)
@@ -166,14 +170,12 @@ def cache_layout(request, speculative_method):
 
 
 @pytest.fixture
-def devices_and_store(monkeypatch):
+def devices_and_store(monkeypatch, single_rank_pool_worker):
+    # This fixture drives the Ascend scheduler with a fake runner. Host CPU
+    # kernel availability must not decide whether speculative steps can run.
+    monkeypatch.setattr(current_platform, "uses_standalone_cpu_model_runner", lambda: False, raising=False)
     monkeypatch.setattr(MemoryBackend, "payloads", {})
     monkeypatch.setitem(backend_map, "cpu", {"path": __name__, "name": "MemoryBackend"})
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     # Unix-domain socket paths have a short platform-dependent size limit.

@@ -662,8 +662,10 @@ def test_v41_dspark_cross_layer_token_limit(monkeypatch, num_tokens, route, limi
         create=True,
         return_value=(x, None, residual, post, comb, pre_mix),
     ) as fused:
-        prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb))
+        state = deepseek_v41_module.DecoderMHCState()
+        prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb), state)
 
+    assert state.attention_qkv is None
     if num_tokens == 0 or (limited and num_tokens > 36):
         assert prepared is None
         fused.assert_not_called()
@@ -751,6 +753,7 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream(cross_laye
 
     model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace()
     model.hc_mult = 2
     model.needs_moe_input_ids = False
     model.decoder_replay_layers = None
@@ -811,6 +814,7 @@ def test_v41_target_emits_input_residual_for_selected_aux_layers():
 
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace()
     model.decoder_replay_layers = None
     model.hc_mult = 2
     model.start_layer = 0

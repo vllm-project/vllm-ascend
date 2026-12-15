@@ -32,13 +32,11 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import (
-    KVPPConfig,
-    StairConfig,
-    get_ascend_config,
-    init_ascend_config,
-    is_draft_config_context,
-    validate_expert_placement_path,
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.context_parallel.generic_dcp import (
+    get_producer_dcp_validator,
+    is_pooled_pcp_producer,
+    validate_producer_dcp_config,
 )
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
@@ -60,6 +58,7 @@ from vllm_ascend.utils import (
     bootstrap_custom_op_env,
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
+    is_c8_mxfp_kv_quant,
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
@@ -68,6 +67,7 @@ from vllm_ascend.utils import (
     refresh_block_size,
     update_cudagraph_capture_sizes,
     enable_sp,
+    uses_ascend_store_memcache,
     vllm_version_is,
 )
 
@@ -110,11 +110,10 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForCausalLM",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
-_V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
-
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
 
 
@@ -340,6 +339,26 @@ class NPUPlatform(Platform):
     @classmethod
     def is_pin_memory_available(cls):
         return True
+
+    @classmethod
+    def get_moe_backends(cls) -> dict[str, type[Any]]:
+        from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DEEPGEMM_MEGA_MOE_OPT_BACKEND, DeepGemmExperts
+
+        return {
+            DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
+        }
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(cls, cpu_tensor: torch.Tensor) -> torch.Tensor:
+        if not cpu_tensor.is_pinned():
+            raise RuntimeError("NPU UVA requires pinned host memory")
+
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+
+        view = torch.ops._C_ascend.get_npu_view_from_cpu_tensor(cpu_tensor)
+        if view is None:
+            raise RuntimeError("NPU UVA requires PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True")
+        return view
 
     @classmethod
     def get_hisparse_backend_cls(cls) -> str:
@@ -618,6 +637,12 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
+        if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
+            compilation_config = vllm_config.compilation_config
+            custom_ops = compilation_config.custom_ops
+            if "all" not in custom_ops and "none" not in custom_ops:
+                compilation_config.custom_ops = ["all", *custom_ops]
+
         # TODO: Remove this memory-saving capture-size override and its ceiling
         # restoration once MC2 is no longer used.
         reduced_cg_cap = _get_reduced_cg_cap(vllm_config)
@@ -726,10 +751,31 @@ class NPUPlatform(Platform):
 
         return AscendMLAPrefillBackend
 
+    @staticmethod
+    def _validate_explicit_mxfp_block_size(vllm_config: VllmConfig) -> None:
+        """MXFP8 layers can bind backends outside the attention selector. Validate
+        explicit sizes here before upstream skips selection or aligns hybrid pages.
+        """
+        from vllm.config.vllm import get_layers_from_vllm_config, set_current_vllm_config
+        from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+
+        block_size = vllm_config.cache_config.block_size
+        with set_current_vllm_config(vllm_config):
+            layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+            for backend in dict.fromkeys(layer.get_attn_backend() for layer in layers.values()):
+                if not backend.is_ssm() and not backend.supports_block_size(block_size):
+                    raise ValueError(
+                        f"{backend.__name__} does not support --block-size {block_size}. "
+                        f"Supported kernel block sizes: {backend.get_supported_kernel_block_sizes()}."
+                    )
+
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
         cache_config = vllm_config.cache_config
         model_config = vllm_config.model_config
+        if model_config is None:
+            return
+
         # DeepSeek V4 keys its page-padding tables on the physical block size, which
         # check_and_update_config has already settled, and nothing this hook would do
         # applies to it. The parent's Phase 1 would replace that size with one derived from
@@ -737,7 +783,7 @@ class NPUPlatform(Platform):
         # in logical units -- AscendDSAC128Backend reports 4096 for the same physical page.
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba handling
         # below is gated on mamba_cache_mode; none of those is a DeepSeek V4 configuration.
-        if model_config is not None and model_config.hf_config.model_type == "deepseek_v4":
+        if model_config.hf_config.model_type == "deepseek_v4":
             return
 
         # DeepSeek V4.1 keys its page geometry on the physical block size as well, and
@@ -752,8 +798,11 @@ class NPUPlatform(Platform):
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba
         # handling below is gated on mamba_cache_mode; none of those is a DeepSeek V4.1
         # configuration either. Keep the settled size, exactly as for DeepSeek V4.
-        if model_config is not None and _get_deepseek_v4_variant(model_config) == "V4.1":
+        if _get_deepseek_v4_variant(model_config) == "V4.1":
             return
+
+        if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
+            cls._validate_explicit_mxfp_block_size(vllm_config)
 
         super().update_block_size_for_backend(vllm_config)
 
@@ -889,6 +938,7 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        _fix_upstream_eplb_config(vllm_config, ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _validate_direct_reload_config(vllm_config, ascend_config)
         _check_ascend_config(vllm_config, ascend_config)
@@ -903,7 +953,7 @@ class NPUPlatform(Platform):
             enable_shared_expert_dp=ascend_config.enable_shared_expert_dp,
         )
 
-        # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
+        # 8.Setup worker class and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
         # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
@@ -1118,6 +1168,9 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     Check and correct parameters in VllmConfig that are incompatible with Ascend NPU.
     If GPU-specific or currently unsupported parameters are set by the user,
     log a warning and reset them to safe values.
+
+    ``additional_config`` is not modified here. It is validated and derived on the
+    typed config by ``AscendConfig.derive_and_validate``, which runs after this step.
     """
     _validate_eplb_config(vllm_config)
     model_config = vllm_config.model_config
@@ -1251,7 +1304,9 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # Notify the user that the backend will be managed by Ascend plugins.
         # FA3 is selected directly in get_attn_backend_cls when RL training
         # consistency is enabled, so it does not depend on this field.
-        if getattr(att_config, "backend", None) is not None:
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if getattr(att_config, "backend", None) not in (None, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
             logger.info(
                 "User specified attention backend '%s'. Note that Ascend NPU "
                 "will use its registered plugin backend instead. Resetting to None.",
@@ -1347,96 +1402,59 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
 
 def _validate_eplb_config(vllm_config: VllmConfig) -> None:
-    if vllm_config.parallel_config.enable_eplb:
-        offload = vllm_config.offload_config
-        if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
-            raise ValueError(
-                "EPLB is incompatible with weight offload/prefetch on Ascend. "
-                "Set cpu_offload_gb=0 and offload_group_size=0, or disable EPLB."
-            )
-    additional_config = vllm_config.additional_config or {}
-    eplb_config = additional_config.get("eplb_config", {})
-    if not isinstance(eplb_config, dict):
-        raise TypeError("additional_config.eplb_config must be a dictionary.")
+    """Validate the upstream EPLB switches that do not depend on ``additional_config``.
 
-    unsupported_eplb_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
-    stair_config = eplb_config.get("stair_config")
-    unsupported_stair_fields = (
-        sorted(set(stair_config) - _V2_STAIR_CONFIG_FIELDS) if isinstance(stair_config, dict) else []
-    )
-    if unsupported_eplb_fields or unsupported_stair_fields:
-        ignored_fields = unsupported_eplb_fields + [f"stair_config.{field}" for field in unsupported_stair_fields]
+    The settings under ``additional_config.eplb_config`` are validated and derived
+    in ``AscendConfig.derive_and_validate``. The upstream fixes that depend on the
+    EPLB mode run in ``_fix_upstream_eplb_config``, once the ``AscendConfig`` exists.
+    """
+    if not vllm_config.parallel_config.enable_eplb:
+        return
+    offload = vllm_config.offload_config
+    if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
+        raise ValueError(
+            "EPLB is incompatible with weight offload/prefetch on Ascend. "
+            "Set cpu_offload_gb=0 and offload_group_size=0, or disable EPLB."
+        )
+    if vllm_config.parallel_config.enable_elastic_ep:
+        raise ValueError("EPLB is not supported with elastic EP on Ascend.")
+
+
+def _fix_upstream_eplb_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    """Fix the upstream ``eplb_config`` for the configured Ascend EPLB mode.
+
+    ``ascend_config`` is the config that ``init_ascend_config`` returned for this
+    ``vllm_config``. The mode is read from that typed config, so
+    ``additional_config`` is neither read nor modified here.
+    """
+    if not vllm_config.parallel_config.enable_eplb:
+        return
+    upstream_eplb_config = vllm_config.parallel_config.eplb_config
+    if ascend_config.eplb_config.mode == "static":
+        upstream_eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
+        load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
+        if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
+            raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
+        return
+    if not vllm_version_is("0.34.0") and not upstream_eplb_config.rebalance:
+        raise ValueError(
+            "Dynamic EPLB on Ascend requires eplb_config.rebalance=True. "
+            "For fixed placement, set additional_config.eplb_config.mode='static' "
+            "and provide additional_config.eplb_config.expert_placement_path."
+        )
+    if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
+        raise ValueError(
+            "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
+            f"but got {upstream_eplb_config.communicator!r}. "
+            "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
+        )
+    if not upstream_eplb_config.use_async:
         logger.warning(
-            "Model Runner V2 EPLB currently supports only these parameters: "
-            "additional_config.eplb_config fields %s; stair_config fields %s. "
-            "The following parameters are unsupported and will be ignored: %s.",
-            sorted(_V2_EPLB_CONFIG_FIELDS),
-            sorted(_V2_STAIR_CONFIG_FIELDS),
-            ignored_fields,
+            "Synchronous EPLB is not supported on Ascend; "
+            "parameter=eplb_config.use_async, value=False, "
+            "action: forcing asynchronous EPLB."
         )
-        eplb_config = {key: value for key, value in eplb_config.items() if key in _V2_EPLB_CONFIG_FIELDS}
-        if isinstance(stair_config, dict):
-            eplb_config["stair_config"] = {
-                key: value for key, value in stair_config.items() if key in _V2_STAIR_CONFIG_FIELDS
-            }
-        additional_config = dict(additional_config)
-        additional_config["eplb_config"] = eplb_config
-        vllm_config.additional_config = additional_config
-    mode = eplb_config.get("mode", "dynamic")
-    if mode not in ("dynamic", "static"):
-        raise ValueError("additional_config.eplb_config.mode must be 'dynamic' or 'static'.")
-    if mode != "dynamic" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-        raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
-    load_collection_phase = eplb_config.get("load_collection_phase", "all")
-    # Disabled drafts inherit this target-only setting but never collect
-    # EPLB load. Keep target validation strict and preserve other checks.
-    if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-        raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
-    # Phase-filtered collection is not supported with data parallelism yet:
-    # owner-counted MoE paths cannot tell which DP rank sent a token, so a
-    # mixed-phase step is dropped and the other phase's windows starve. Force
-    # "all" so data-parallel deployments keep the supported behavior.
-    if load_collection_phase != "all" and vllm_config.parallel_config.data_parallel_size > 1:
-        logger.warning_once(
-            "additional_config.eplb_config.load_collection_phase=%r is not supported with "
-            "data_parallel_size=%d yet; it is forced to 'all'.",
-            load_collection_phase,
-            vllm_config.parallel_config.data_parallel_size,
-        )
-        eplb_config["load_collection_phase"] = "all"
-    expert_placement_path = eplb_config.get("expert_placement_path")
-    if expert_placement_path is not None:
-        eplb_config["expert_placement_path"] = validate_expert_placement_path(
-            expert_placement_path,
-            "additional_config.eplb_config.expert_placement_path",
-        )
-        if not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
-            raise ValueError("additional_config.eplb_config.expert_placement_path requires --enable-eplb.")
-    elif mode == "static" and vllm_config.parallel_config.enable_eplb:
-        raise ValueError("Static EPLB requires additional_config.eplb_config.expert_placement_path.")
-    if vllm_config.parallel_config.enable_eplb:
-        if vllm_config.parallel_config.enable_elastic_ep:
-            raise ValueError("EPLB is not supported with elastic EP on Ascend.")
-        if mode == "static":
-            vllm_config.parallel_config.eplb_config.__dict__.pop("_vllm_ascend_eplb_auto_selected", None)
-            load_format = getattr(getattr(vllm_config, "load_config", None), "load_format", None)
-            if load_format in ("sharded_state", "runai_streamer_sharded", "tensorizer", "ipc_cache", "bigtensorloader"):
-                raise ValueError(f"Static EPLB does not support load_format={load_format!r}.")
-        else:
-            upstream_eplb_config = vllm_config.parallel_config.eplb_config
-            if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
-                raise ValueError(
-                    "Async EPLB on Ascend requires the torch_gloo or hixl communicator "
-                    f"but got {upstream_eplb_config.communicator!r}. "
-                    "Set eplb_config.communicator to 'torch_gloo' or 'hixl'."
-                )
-            if not upstream_eplb_config.use_async:
-                logger.warning(
-                    "Synchronous EPLB is not supported on Ascend; "
-                    "parameter=eplb_config.use_async, value=False, "
-                    "action: forcing asynchronous EPLB."
-                )
-                upstream_eplb_config.use_async = True
+        upstream_eplb_config.use_async = True
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -1824,8 +1842,12 @@ def _setup_compile_backend(
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
                 "vllm::dsa_v41_forward",
+                "vllm::minimax_m3_sparse_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
                 "vllm::glm5next_kda_forward_with_output",
+                "vllm::qwen_gdn_attention_core_norm_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_scatter_with_output",
+                "vllm::qwen_gdn_packed_attention_core_norm_with_output",
                 "vllm::step5_sparse_attention_forward",
             ]
         )
@@ -1842,6 +1864,13 @@ def _setup_compile_backend(
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
+
+    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
+        logger.warning_once(
+            "The torch.compile model compilation path and all compiler fusion passes in vLLM Ascend "
+            "are deprecated and planned for removal in the next vLLM Ascend release. "
+            "See RFC #21081 for the removal plan at https://github.com/vllm-project/vllm-ascend/issues/21081"
+        )
 
 
 def _setup_worker_and_scheduler(
@@ -1861,10 +1890,6 @@ def _setup_worker_and_scheduler(
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
     refresh_block_size(vllm_config)
-
-    # Automatically activate all custom ops on profiles using the standard path.
-    if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
-        vllm_config.compilation_config.custom_ops = ["all"]
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
@@ -1947,14 +1972,22 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     )
 
 
-def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
+def _get_kv_transfer_kernel_block_size(vllm_config: VllmConfig, block_size: int) -> int | None:
+    """Use kernel blocks only when both the model and the transfer path support them."""
     transfer_config = vllm_config.kv_transfer_config
-    return (
-        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and vllm_config.cache_config.cache_dtype == "fp8"
-        and transfer_config is not None
-        and transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
-    )
+    hf_config = getattr(vllm_config.model_config, "hf_config", None)
+    get_kernel_size = getattr(hf_config, "get_kv_transfer_kernel_block_size", None)
+    if transfer_config is None or not callable(get_kernel_size):
+        return None
+
+    # Memcache pooling preserves Mooncake V2's kernel-block transfers.
+    if transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector") or (
+        transfer_config.kv_connector == "MultiConnector"
+        and transfer_config.has_connector("MooncakeConnectorV2")
+        and uses_ascend_store_memcache(transfer_config)
+    ):
+        return get_kernel_size(vllm_config.cache_config.cache_dtype, block_size)
+    return None
 
 
 def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
@@ -1985,51 +2018,45 @@ def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None
     parallel_config = vllm_config.parallel_config
     kv_transfer_config = vllm_config.kv_transfer_config
 
-    use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    if parallel_config.decode_context_parallel_size <= 1:
+        return
+
     # Consecutive KV tokens assigned to one DCP rank before switching ranks.
     cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, cp_kv_cache_interleave_size)
     interleave_hint = (
         "Set --cp-kv-cache-interleave-size to the final KV cache block size "
         "or omit it to use that size automatically. "
         "Remove the legacy --dcp-kv-cache-interleave-size if set."
     )
 
-    # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
-    # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
-    # may be smaller than the manager block. It must divide the manager
-    # block size and be a multiple of the kernel block size.
-    hybrid_kernel_interleave = (
-        _uses_kimi_fp8_mooncake(vllm_config)
-        and cp_kv_cache_interleave_size > 0
-        and block_size % cp_kv_cache_interleave_size == 0
-    )
-    if use_dcp and hybrid_kernel_interleave:
-        from vllm.v1.worker.utils import select_common_block_size
-
-        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-
-        kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
-        if cp_kv_cache_interleave_size % kernel_block_size:
+    kernel_block_size = _get_kv_transfer_kernel_block_size(vllm_config, block_size)
+    if kernel_block_size is not None:
+        if (
+            cp_kv_cache_interleave_size <= 0
+            or block_size % cp_kv_cache_interleave_size
+            or cp_kv_cache_interleave_size % kernel_block_size
+        ):
             raise ValueError(
                 "Mooncake DCP requires the interleave size to divide the KV cache block size "
                 "and be a positive multiple of the kernel block size. "
                 f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}, "
                 f"kernel_block_size={kernel_block_size}. {interleave_hint}"
             )
-    if (
-        kv_transfer_config is not None
-        and block_size != cp_kv_cache_interleave_size
-        and use_dcp
-        and not hybrid_kernel_interleave
-    ):
+        return
+
+    if block_size == cp_kv_cache_interleave_size:
+        return
+    if kv_transfer_config is not None:
         raise ValueError(
             "DCP with P/D disaggregation or KV pooling requires the interleave size "
             "to match the KV cache block size. "
             f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
-    if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
+    if model_uses_sfa_sparse(vllm_config.model_config):
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
             f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
@@ -2082,6 +2109,9 @@ def adjust_dcp_kv_cache_interleave_size(
     else:
         block_sizes = [group.block_size for group in kv_cache_groups if group.prefix_cacheable]
         block_size = min(block_sizes or [group.block_size for group in kv_cache_groups])
+    validator = get_producer_dcp_validator(vllm_config.model_config)
+    if validator is not None:
+        validator.validate_kv_interleave(vllm_config.model_config, block_size)
     if block_size != 1:
         logger.info_once(
             "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
@@ -2158,21 +2188,24 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
         return (
             model_tag == "dflash_head"
             and target_text_config is not None
-            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
+            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
             and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
         )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
+        target_config = getattr(target, "hf_config", None)
+        target_architectures = getattr(target_config, "architectures", None) or ()
+        supports_device_lengths = getattr(target_config, "supports_dspark_device_length_flash_attn", False) is True
         return (
             model_tag == "dspark_head"
-            and not supported_target_architectures.isdisjoint(target.hf_config.architectures or ())
+            and (supports_device_lengths or not supported_target_architectures.isdisjoint(target_architectures))
             and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
         )
     return False
 
 
 def _validate_flash_attn_backend(backend_key, selector) -> bool:
-    """Select CANN FlashAttn for A5 GLM DFlash2 and GLM/MiniMax DSpark drafts."""
+    """Select CANN FlashAttn for eligible A5 target/draft pairs."""
     # backend_key is (use_mla, use_sparse, use_compress).
     if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
         HardwareCapability.DEVICE_LENGTH_FLASH_ATTN
@@ -2220,7 +2253,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     spec = config.speculative_config
     if spec.method != "dspark":
         return False
-    if spec.target_model_config.hf_text_config.model_type != "minimax_m3_text":
+    if spec.target_model_config.hf_text_config.model_type not in ("minimax_m3_text", "minimax_m3_vl_text"):
         return False
     parallel = config.parallel_config
     return (
@@ -2244,10 +2277,7 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
 
 
 def _validate_fa3_common_constraints(config, selector) -> bool:
-    """Validate attention properties shared by every FA3 model family."""
-    if config is None or config.model_config is None:
-        return False
-
+    """Validate the selected layer's attention properties and FA3 availability."""
     from vllm.v1.attention.backend import AttentionType
 
     return (
@@ -2258,7 +2288,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
             getattr(selector, flag, False)
             for flag in (
                 "has_sink",
-                "use_pcp",
                 "use_dcp",
                 "use_mm_prefix",
                 "use_per_head_quant_scales",
@@ -2267,7 +2296,6 @@ def _validate_fa3_common_constraints(config, selector) -> bool:
                 "use_rswa",
             )
         )
-        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
@@ -2280,40 +2308,52 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     parallel = config.parallel_config
     return (
         parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
-    """Select optional FA3 for compatible MiniMax, Step5, Qwen, or local GLM DFlash2 attention."""
-    if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
-        HardwareCapability.FLASH_ATTN_NPU_3
-    ):
+    """Select the optional FA3 backend for compatible target and draft layers."""
+    profile = get_current_hardware_profile()
+    if backend_key != (False, False, False) or not profile.supports(HardwareCapability.FLASH_ATTN_NPU_3):
         return False
 
     # Model configuration imports platforms during initialization.
     from vllm.config import get_current_vllm_config_or_none
 
     config = get_current_vllm_config_or_none()
-    spec = config.speculative_config if config is not None else None
+    if config is None or config.model_config is None:
+        return False
+    spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
     from vllm.compilation import backends
 
+    model_tag = getattr(backends, "model_tag", None)
+    target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
+    if (
+        model_tag == "dspark_head"
+        and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
+    ):
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        if get_ascend_device_type() is AscendDeviceType.A3:
+            # Validate the draft layer independently of the target's C8 cache.
+            return _validate_fa3_common_constraints(config, selector)
+
     local_glm_dflash = (
         spec.method == "dflash"
-        and _is_supported_flash_attn_draft(spec, getattr(backends, "model_tag", None))
+        and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if config is None or config.model_config is None:
-        return False
     if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
         return False
-    return _validate_fa3_common_constraints(config, selector) and _validate_fa3_global_constraints(
-        config,
-        allow_local_draft=local_glm_dflash,
+    return (
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and _validate_fa3_common_constraints(config, selector)
+        and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
 
 
@@ -2349,10 +2389,10 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     from vllm.compilation import backends
 
     architectures = config.model_config.hf_config.architectures or ()
-    if (
-        FlashAttentionNpu3Model.QWEN not in get_current_hardware_profile().flash_attn_npu_3_models
-        or QWEN_FA3_TARGETS.isdisjoint(architectures)
-    ):
+    models = get_current_hardware_profile().flash_attn_npu_3_models
+    if FlashAttentionNpu3Model.QWEN3 in models and "Qwen3ForCausalLM" in architectures:
+        return True
+    if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
@@ -2498,6 +2538,7 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if model_config is not None and model_config.architecture in (
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     ):
         if engram_config is not None:
             if getattr(engram_config, "disk_offload", False):
@@ -2526,15 +2567,20 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
 
     if model_config is None or model_config.architecture != "DeepseekV41ForCausalLM":
         raise ValueError("Ascend Engram requires DeepSeek V4.1.")
-    if engram_config.embedding_across_dp:
-        raise ValueError("Ascend Engram does not support embedding_across_dp")
     parallel_config = vllm_config.parallel_config
-    if (
-        parallel_config.enable_elastic_ep
-        or parallel_config.tensor_parallel_size not in (1, 2, 4, 8)
-        or parallel_config.decode_context_parallel_size != 1
-    ):
-        raise ValueError("Ascend Engram requires TP=1/2/4/8 with DCP=1.")
+    if engram_config.embedding_across_dp:
+        if (
+            engram_config.cpu_offload
+            or parallel_config.tensor_parallel_size != 1
+            or parallel_config.prefill_context_parallel_size != 1
+        ):
+            raise ValueError("Engram embedding_across_dp requires TP=1, PCP=1 and cpu_offload=False")
+        if not get_current_hardware_profile().supports(HardwareCapability.CROSS_DP_HBM_ENGRAM):
+            raise ValueError("Engram embedding_across_dp is supported on Ascend 950.")
+    if parallel_config.enable_elastic_ep or parallel_config.tensor_parallel_size not in (1, 2, 4, 8):
+        raise ValueError("Ascend Engram requires TP=1/2/4/8.")
+    if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
+        raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
     if load_format not in ("auto", "safetensors", "rfork", "dummy"):
         raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
@@ -2574,9 +2620,13 @@ def _validate_parallel_config(vllm_config: VllmConfig) -> None:
 
 def _validate_target_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate DCP support for the target model."""
-    if vllm_config.parallel_config.decode_context_parallel_size > 1 and not model_supports_dcp(
-        vllm_config.model_config
-    ):
+    if vllm_config.parallel_config.decode_context_parallel_size <= 1:
+        return
+
+    model_config = vllm_config.model_config
+    if (validator := get_producer_dcp_validator(model_config)) is not None:
+        validate_producer_dcp_config(vllm_config, validator)
+    elif not model_supports_dcp(model_config):
         raise ValueError(
             "Decode Context Parallelism (DCP) is not supported for GQA/MQA models. Only MLA and SFA models support DCP."
         )

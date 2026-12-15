@@ -78,6 +78,8 @@ For multi-node deployment, verify the communication environment by following [Ve
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 #### Download Docker Image {: #download-docker-image }
 
 ```bash
@@ -141,7 +143,7 @@ pip show vllm vllm-ascend
 
 Expected result: the version information for both packages is displayed; `vllm-ascend` is the preview build shipped in this image.
 
-Use the same image and absolute checkpoint path on every participating node. Reserve enough host memory and shared memory for Engram CPU offload and local DP sharing.
+Use the same image and absolute checkpoint path on every participating node. Reserve enough host memory and shared memory for local DP sharing.
 
 The KV cache pool in [Section 5.3](#53-pd-separation-with-kv-cache-pool) uses the MemCache backend over the `device_urma` transport on 950DT products. That transport needs the `/dev/uburma` node inside the container; check it with `ls /dev | grep uburma` after the container starts. The pool reads its configuration files from `MEMCACHE_CONFIG_DIR`, which the container mounts at the same path, so create that directory on every node before starting Docker. Remove the mount if you do not use the KV cache pool.
 
@@ -299,7 +301,7 @@ Key multi-node co-located deployment parameters:
 | `--additional-config` | Enables FlashComm1, shared-expert data parallelism, and shared-expert overlap. |
 | `--speculative-config` | Native MTP decoding with three speculative tokens. |
 | `--enable-auto-tool-choice`, `--tool-call-parser step5` | Enables tool calling and parses Step-5's native tool-call format into standard `tool_calls`; without them `tools` requests are ignored. |
-| `--reasoning-parser step5` | Splits the output at Step-5's thinking markers, returning the chain of thought in `reasoning_content` instead of mixing it into `content`. |
+| `--reasoning-parser step5` | Splits the output at Step-5's thinking markers, returning the chain of thought in `reasoning` instead of mixing it into `content`. |
 | `VLLM_USE_FASTOKENS=1` | Replaces the default Hugging Face tokenizer backend with the [fastokens](https://github.com/crusoecloud/fastokens) Rust implementation, which is faster on long prompts. Install `fastokens` (version 0.2.0 or later) in the same Python environment and check `python -c "import fastokens"`; with the variable set and the package missing, the engine stops at startup. Only the API server process on Node 0 builds a tokenizer, so the variable has no effect on the headless worker. |
 
 Because the weights are large, the load time is related to the disk read speed, and the first load usually takes about 10 minutes. After both nodes have joined and node 0 reports `Application startup complete`, the service is ready; see [Section 6](#6-functional-verification) for verification.
@@ -366,8 +368,8 @@ Select the tab for the role:
     pipeline master and exposes the HTTP API; P1 joins as a headless worker.
     `kv_port` is a base address: each engine rank listens on `kv_port + rank`, so
     the 16 Prefill ranks need 16 consecutive ports and the 32 Decode ranks need
-    32. Keep both base ports outside the Mooncake-reserved `20000–27999` range;
-    the examples use `48100` and `48200`, which keeps the two ranges disjoint.
+    32. Keep both base ports outside the Mooncake-reserved `20000–27999` range.
+    The examples use `48100` and `48200`, which keeps the two ranges disjoint.
 
     ```bash
     export MODEL_PATH=<MODEL_PATH>
@@ -580,7 +582,7 @@ Prefill prioritizes TTFT, so it uses a larger batch-token budget and no graph ca
 
 `VLLM_USE_FASTOKENS=1` switches the tokenizer to the `fastokens` Rust backend. It requires `pip install fastokens` (version 0.2.0 or later) in the Python environment of every node where it is exported, and `python -c "import fastokens"` must succeed in that environment; when the variable is set without the package, the engine stops at startup. The setting is process-scoped: it applies to the process that builds the tokenizer, which is the API server on P0 and D0, and it has no effect on the headless nodes. Decode also tokenizes the prompt — the Proxy forwards the original chat request, and the KV transfer carries block ids only, not token ids — so keep the setting identical on both roles.
 
-Tool calling and reasoning output are parsed inside the API server that returns the response (D0 here; P0 for symmetry). Add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to those two commands as in [Section 5.1](#51-multi-node-co-located-deployment) when clients send `tools` or expect a separate `reasoning_content`.
+Tool calling and reasoning output are parsed inside the API server that returns the response (D0 here; P0 for symmetry). Add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to those two commands as in [Section 5.1](#51-multi-node-co-located-deployment) when clients send `tools` or expect a separate `reasoning`.
 
 ### 5.3 PD Separation with KV Cache Pool {: #53-pd-separation-with-kv-cache-pool }
 
@@ -643,7 +645,7 @@ ock.mmc.log_level = info
 
 #### 5.3.3 Configure the Pool Client on Every Engine Host {: #533-configure-the-pool-client-on-every-engine-host }
 
-Create one `mmc-local-<node>.conf` per engine node — six files for this topology: `mmc-local-p0.conf`, `mmc-local-p1.conf`, `mmc-local-d0.conf`, `mmc-local-d1.conf`, `mmc-local-d2.conf`, `mmc-local-d3.conf`. Keep them next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The meta-service and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client; only `<HCCL_IF_IP>` differs between nodes:
+Create one `mmc-local-<node>.conf` per engine node — six files for this topology: `mmc-local-p0.conf`, `mmc-local-p1.conf`, `mmc-local-d0.conf`, `mmc-local-d1.conf`, `mmc-local-d2.conf`, `mmc-local-d3.conf`. Keep them next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The MetaService and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client; only `<HCCL_IF_IP>` differs between nodes:
 
 ```bash
 ock.mmc.meta_service_url = tcp://<POOL_META_HOST>:5000
@@ -959,7 +961,7 @@ INFO:     [IP]:[PORT] - "POST /v1/chat/completions HTTP/1.1" 200 OK
 Expected result: HTTP 200 and a JSON body containing a non-empty `choices` field with generated text. If the request fails, read the service logs and follow [Section 10](#10-faq). The response below is an example; identifiers, generated text, and token counts vary between requests:
 
 ```json
-{"id":"chatcmpl-a58ee35377273703","object":"chat.completion","created":1795570544,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"Hmm, the user is asking a straightforward question about my identity. This is a common first interaction, so I should provide a clear and concise introduction. \n\nI need to state my name, my developer, and my primary function. It’s also good to mention my capabilities briefly to give the user a sense of what I can do. \n\nI’ll keep it friendly and open-ended by inviting further questions. No need for extra details unless the user asks follow-ups.</think>Hello! I’m Step, a large language model developed by **StepFun** (also known as 阶跃星辰). I’m designed to understand and generate natural language, perform logical and visual reasoning, and assist with a wide range of tasks—from answering questions and writing to analyzing images and solving problems.  \n\nIf you’d like, you can think of me as your helpful, knowledgeable assistant, here to make your tasks easier and more efficient. How can I help you today? 😊","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":15,"total_tokens":215,"completion_tokens":200,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
+{"id":"chatcmpl-a58ee35377273703","object":"chat.completion","created":1795570544,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! I’m Step, a large language model developed by **StepFun** (also known as 阶跃星辰). I’m designed to understand and generate natural language, perform logical and visual reasoning, and assist with a wide range of tasks—from answering questions and writing to analyzing images and solving problems.  \n\nIf you’d like, you can think of me as your helpful, knowledgeable assistant, here to make your tasks easier and more efficient. How can I help you today? 😊","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":"Hmm, the user is asking a straightforward question about my identity. This is a common first interaction, so I should provide a clear and concise introduction. \n\nI need to state my name, my developer, and my primary function. It’s also good to mention my capabilities briefly to give the user a sense of what I can do. \n\nI’ll keep it friendly and open-ended by inviting further questions. No need for extra details unless the user asks follow-ups."},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":15,"total_tokens":215,"completion_tokens":200,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
 ```
 
 ### 6.2 Image Requests {: #62-image-requests }
@@ -992,7 +994,7 @@ EOF
 Expected result: HTTP 200 and a non-empty `choices` field describing the image. With the sample tiger image, the response is similar to:
 
 ```json
-{"id":"chatcmpl-89a5494e809e836d","object":"chat.completion","created":1795581431,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"The user wants me to describe the image. Let me look at what I can see in the image.\n\nThe image shows a tiger lying down on green grass. The tiger has orange fur with black stripes, a white/cream colored face with markings around the eyes and cheeks, and appears to be resting with its front paws extended forward. The tiger is looking directly at the camera. The background is green grass, suggesting an outdoor setting like a field or enclosure. The tiger appears relaxed but alert.\n\nI should provide a clear, detailed description of the image.</think>The image shows a **tiger** lying down on a bed of **green grass**. The tiger has the characteristic **orange and black striped** coat, with a lighter, cream-colored underside and facial markings. It is resting in a relaxed pose with its **front paws stretched forward** and its body facing the camera, while its head is turned to look directly at the viewer. The tiger's eyes appear calm and focused. The background consists entirely of lush green grass, suggesting an outdoor setting such as a meadow, field, or wildlife enclosure. The overall mood of the image is serene, capturing the majestic animal in a moment of rest.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":352,"total_tokens":593,"completion_tokens":241,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
+{"id":"chatcmpl-89a5494e809e836d","object":"chat.completion","created":1795581431,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"The image shows a **tiger** lying down on a bed of **green grass**. The tiger has the characteristic **orange and black striped** coat, with a lighter, cream-colored underside and facial markings. It is resting in a relaxed pose with its **front paws stretched forward** and its body facing the camera, while its head is turned to look directly at the viewer. The tiger's eyes appear calm and focused. The background consists entirely of lush green grass, suggesting an outdoor setting such as a meadow, field, or wildlife enclosure. The overall mood of the image is serene, capturing the majestic animal in a moment of rest.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":"The user wants me to describe the image. Let me look at what I can see in the image.\n\nThe image shows a tiger lying down on green grass. The tiger has orange fur with black stripes, a white/cream colored face with markings around the eyes and cheeks, and appears to be resting with its front paws extended forward. The tiger is looking directly at the camera. The background is green grass, suggesting an outdoor setting like a field or enclosure. The tiger appears relaxed but alert.\n\nI should provide a clear, detailed description of the image."},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":352,"total_tokens":593,"completion_tokens":241,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
 ```
 
 ## 7 Accuracy Evaluation {: #7-accuracy-evaluation }
@@ -1067,3 +1069,7 @@ A: The scheduler limits, context length, or graph capture do not fit device memo
 A: Shared prefixes must be block-aligned (the reference runs use multiples of 4096 tokens); a prefix that ends mid-block is never stored. Restart the engines between two identical measurements and read per-request metrics, not the cumulative counter. A 16k-token prefix occupies about 3.75 GiB per rank, so size `dram.size` per rank.
 - **Q: The Proxy hangs or stops forwarding.**
 A: A single-worker Proxy is blocked by one unfinished streaming handler. Restart the Proxy after any engine restart, and use non-streaming requests for load tests. A `JSONDecodeError` in the Proxy log means a backend returned an empty body or an HTML error page.
+
+### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

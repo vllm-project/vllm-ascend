@@ -9,14 +9,83 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.ut.kv_offload.mooncake_v2 import test_push_sending
-from tests.ut.kv_offload.mooncake_v2.helpers import vllm_dcp_ranks_by_worker
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import vllm_dcp_ranks_by_worker
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
 from .test_push_dcp import configure, metadata
 
 worker = test_push_sending.worker
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("p_on,d_on", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("prefix", [0, 16])
+def test_indexer_cp_push_uses_tp_ownership_with_ordinary_dcp_one(
+    worker, monkeypatch, producers, tp, p_on, d_on, prefix
+):
+    remote = configure(worker, monkeypatch, dcp=1, tp=tp, local_scale=2, remote_scale=2)
+    pp = remote.metadata_by_pp_rank[0]
+    p_size, d_size = tp if p_on else 1, tp if d_on else 1
+    pp.layer_dcp_sizes[:] = [d_size]
+    senders = producers(1, tp, remote, 4, 2, "indexer_cp")
+    source_blocks, target_blocks = tuple(range(1, 17)), tuple(range(20, 36))
+    sources = [(ctypes.c_ubyte * 512)(*([254] * 512)) for _ in senders]
+    targets = [(ctypes.c_ubyte * 512)(*([254] * 512)) for _ in range(tp)]
+    for sender, source in zip(senders, sources, strict=True):
+        sender.kv_cache_specs[0].indexer_cp_size = p_size
+        assert sender.dcp_size == 1 and sender.dcp_rank == 0
+        owned = [token for token in range(32) if token // 4 % p_size == sender.tp_rank % p_size]
+        for position, token in enumerate(owned):
+            page, offset = divmod(position, 8)
+            source[source_blocks[page] * 8 + offset] = token + 1
+        sender.transfer_metadata.kv_caches_base_addr[:] = [[ctypes.addressof(source)]]
+    for rank, target in enumerate(targets):
+        pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[rank].kv_caches_base_addr[:] = [[ctypes.addressof(target)]]
+
+    written: list[int] = []
+
+    def copy(session, src, dst, lengths):
+        for source_addr, target_addr, size in zip(src, dst, lengths, strict=True):
+            assert any(
+                ctypes.addressof(buf) <= source_addr < source_addr + size <= ctypes.addressof(buf) + 512
+                for buf in sources
+            )
+            assert any(
+                ctypes.addressof(buf) <= target_addr < target_addr + size <= ctypes.addressof(buf) + 512
+                for buf in targets
+            )
+            written.extend(range(target_addr, target_addr + size))
+            ctypes.memmove(target_addr, source_addr, size)
+        return 0
+
+    for sender in senders:
+        sender.engine.batch_transfer_sync_write.side_effect = copy
+    previous = 0
+    for end in (3, 9, 17, 29):
+        for sender in senders:
+            meta = metadata(previous, end, prefix=prefix, remote_blocks=target_blocks, tp=tp)
+            meta.push_send_requests["p-request"] = replace(
+                meta.push_send_requests["p-request"], local_block_ids=(source_blocks,)
+            )
+            sender.start_load_kv(meta)
+            sender.save_kv_layer("model.layers.0.attn")
+            sender.wait_for_save()
+            test_push_sending.wait_for_completions(sender)
+            assert all(call.args[1] is None for call in sender._send_done.call_args_list)
+        ready = end // 4 * 4 if end < 29 else 32
+        for rank, target in enumerate(targets):
+            expected = [254] * 512
+            owned = [token for token in range(32) if token // 4 % d_size == rank % d_size]
+            for position, token in enumerate(owned):
+                if prefix <= token < ready:
+                    page, offset = divmod(position, 8)
+                    expected[target_blocks[page] * 8 + offset] = token + 1
+            assert list(target) == expected
+        previous = end
+    assert len(written) == len(set(written))
 
 
 @pytest.fixture
@@ -56,11 +125,12 @@ def producers(worker, monkeypatch):
                 )
             else:
                 spec = Mock(
-                    spec=push_worker.AscendSFAIndexerCacheSpec,
+                    spec=AscendSFAIndexerCacheSpec,
                     dcp_sharded=True,
                     sliding_window=None,
                     is_circular=False,
                     sfa_dcp_replicated_indexer_size=dcp if cache_kind in ("p_replicated", "both_replicated") else 1,
+                    indexer_cp_size=1,
                 )
             obj.kv_cache_specs = [spec]
             monkeypatch.setattr(obj, "_get_remote_metadata", lambda _: remote)
@@ -72,40 +142,20 @@ def producers(worker, monkeypatch):
         obj.shutdown()
 
 
-@pytest.mark.parametrize(
-    "p_dcp,d_dcp,p_tp,d_tp,p_pcp,d_pcp",
-    [
-        (1, 4, 2, 8, 1, 1),
-        (4, 1, 8, 2, 1, 1),
-        (2, 4, 4, 8, 1, 1),
-        (4, 2, 8, 4, 1, 1),
-        (4, 4, 8, 4, 1, 1),
-        (8, 8, 8, 8, 1, 1),
-        (2, 1, 4, 2, 2, 1),
-        (8, 1, 4, 2, 2, 1),
-        (1, 2, 2, 4, 1, 2),
-        (1, 8, 2, 4, 1, 2),
-        (2, 8, 4, 4, 2, 2),
-        (8, 2, 4, 4, 2, 2),
-        (1, 8, 4, 4, 2, 2),
-        (4, 8, 2, 4, 4, 2),
-    ],
-)
-@pytest.mark.parametrize(
-    "p_interleave,d_interleave,p_scale,d_scale",
-    [
-        (4, 4, 1, 2),
-        (4, 8, 2, 4),
-        (8, 4, 4, 1),
-        (8, 8, 2, 2),
-    ],
-)
-@pytest.mark.parametrize("prefix", [0, 5, 16])
-@pytest.mark.parametrize(
-    "cache_kind",
-    ["mla", "p_replicated", "d_replicated", "both_replicated", "p_unsharded", "d_unsharded", "both_unsharded"],
-)
-def test_bilateral_chunks_copy_each_token_once(
+# The original suite cross-multiplied topology (14) x interleave/scale (4) x
+# prefix (3) x cache kind (7) = 1176 cases at ~9s each (~3h), while every case
+# runs the same body. The axes are orthogonal, so each one gets its own sweep
+# over a fixed baseline layout instead of the full cross product:
+#   - cache kinds (all 7) under a PCP>1 topology, where replicas/unsharded
+#     sharding interact with the rank mapping;
+#   - all 14 topologies on the fully-sharded kind;
+#   - interleave/scale x prefix on one symmetric topology.
+_BASE_TOPOLOGY = (2, 8, 4, 4, 2, 2)
+_SYMMETRIC_TOPOLOGY = (1, 4, 2, 8, 1, 1)
+_BASE_INTERLEAVE = (4, 8, 2, 4)
+
+
+def _run_bilateral_chunks_case(
     worker,
     monkeypatch,
     producers,
@@ -126,6 +176,7 @@ def test_bilateral_chunks_copy_each_token_once(
     pp = remote.metadata_by_pp_rank[0]
     p_effective = 1 if cache_kind in ("p_replicated", "both_replicated", "p_unsharded", "both_unsharded") else p_dcp
     d_effective = 1 if cache_kind in ("d_replicated", "both_replicated", "d_unsharded", "both_unsharded") else d_dcp
+    pp.layer_dcp_sizes[:] = [d_effective]
     pp.dcp_sharded[:] = [cache_kind not in ("d_unsharded", "both_unsharded")]
     if cache_kind in ("d_replicated", "both_replicated"):
         pp.indexer_replication_sizes[:] = [d_dcp]
@@ -202,25 +253,122 @@ def test_bilateral_chunks_copy_each_token_once(
 
 
 @pytest.mark.parametrize(
-    "p_tp,d_tp,p_dcp,d_dcp,p_pcp,d_pcp",
+    "cache_kind",
+    ["mla", "p_replicated", "d_replicated", "both_replicated", "p_unsharded", "d_unsharded", "both_unsharded"],
+)
+def test_bilateral_cache_kind_copies_each_token_once(worker, monkeypatch, producers, cache_kind):
+    p_dcp, d_dcp, p_tp, d_tp, p_pcp, d_pcp = _BASE_TOPOLOGY
+    p_interleave, d_interleave, p_scale, d_scale = _BASE_INTERLEAVE
+    _run_bilateral_chunks_case(
+        worker,
+        monkeypatch,
+        producers,
+        p_dcp,
+        d_dcp,
+        p_tp,
+        d_tp,
+        p_pcp,
+        d_pcp,
+        p_interleave,
+        d_interleave,
+        p_scale,
+        d_scale,
+        prefix=0,
+        cache_kind=cache_kind,
+    )
+
+
+@pytest.mark.parametrize(
+    "p_dcp,d_dcp,p_tp,d_tp,p_pcp,d_pcp",
     [
-        (2, 2, 1, 1, 1, 1),
-        (4, 2, 4, 1, 1, 1),
-        (2, 4, 1, 4, 1, 1),
-        (4, 4, 4, 2, 1, 1),
-        (4, 4, 2, 4, 1, 1),
-        (4, 2, 2, 2, 1, 1),
-        (2, 4, 2, 2, 1, 1),
-        (2, 4, 2, 8, 2, 2),
-        (4, 2, 8, 2, 2, 2),
-        (4, 4, 2, 8, 2, 2),
+        (1, 4, 2, 8, 1, 1),
+        (4, 1, 8, 2, 1, 1),
+        (2, 4, 4, 8, 1, 1),
+        (4, 2, 8, 4, 1, 1),
+        (4, 4, 8, 4, 1, 1),
+        (8, 8, 8, 8, 1, 1),
+        (2, 1, 4, 2, 2, 1),
+        (8, 1, 4, 2, 2, 1),
+        (1, 2, 2, 4, 1, 2),
+        (1, 8, 2, 4, 1, 2),
+        (2, 8, 4, 4, 2, 2),
+        (8, 2, 4, 4, 2, 2),
+        (1, 8, 4, 4, 2, 2),
+        (4, 8, 2, 4, 4, 2),
     ],
 )
-@pytest.mark.parametrize("mamba_type", ["MAMBA1", "MAMBA2", "GDN_ATTN"])
-@pytest.mark.parametrize("replicated", [False, True])
-def test_mamba_dcp_preserves_tp_state_bytes(
-    worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated
+def test_bilateral_topology_copies_each_token_once(
+    worker, monkeypatch, producers, p_dcp, d_dcp, p_tp, d_tp, p_pcp, d_pcp
 ):
+    p_interleave, d_interleave, p_scale, d_scale = _BASE_INTERLEAVE
+    _run_bilateral_chunks_case(
+        worker,
+        monkeypatch,
+        producers,
+        p_dcp,
+        d_dcp,
+        p_tp,
+        d_tp,
+        p_pcp,
+        d_pcp,
+        p_interleave,
+        d_interleave,
+        p_scale,
+        d_scale,
+        prefix=0,
+        cache_kind="mla",
+    )
+
+
+@pytest.mark.parametrize(
+    "p_interleave,d_interleave,p_scale,d_scale",
+    [
+        (4, 4, 1, 2),
+        (4, 8, 2, 4),
+        (8, 4, 4, 1),
+        (8, 8, 2, 2),
+    ],
+)
+@pytest.mark.parametrize("prefix", [0, 5, 16])
+def test_bilateral_interleave_scale_and_prefix(
+    worker, monkeypatch, producers, p_interleave, d_interleave, p_scale, d_scale, prefix
+):
+    p_dcp, d_dcp, p_tp, d_tp, p_pcp, d_pcp = _SYMMETRIC_TOPOLOGY
+    _run_bilateral_chunks_case(
+        worker,
+        monkeypatch,
+        producers,
+        p_dcp,
+        d_dcp,
+        p_tp,
+        d_tp,
+        p_pcp,
+        d_pcp,
+        p_interleave,
+        d_interleave,
+        p_scale,
+        d_scale,
+        prefix=prefix,
+        cache_kind="mla",
+    )
+
+
+_MAMBA_TOPOLOGIES = [
+    (2, 2, 1, 1, 1, 1),
+    (4, 2, 4, 1, 1, 1),
+    (2, 4, 1, 4, 1, 1),
+    (4, 4, 4, 2, 1, 1),
+    (4, 4, 2, 4, 1, 1),
+    (4, 2, 2, 2, 1, 1),
+    (2, 4, 2, 2, 1, 1),
+    (2, 4, 2, 8, 2, 2),
+    (4, 2, 8, 2, 2, 2),
+    (4, 4, 2, 8, 2, 2),
+]
+_MAMBA_BASE_TOPOLOGY = (4, 4, 2, 8, 2, 2)
+
+
+def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated):
     """DCP must neither drop TP state shards nor apply attention token stripes."""
     backends = SimpleNamespace(MAMBA1="MAMBA1", MAMBA2="MAMBA2", GDN_ATTN="GDN_ATTN")
     monkeypatch.setattr(base_worker, "MambaAttentionBackendEnum", backends)
@@ -333,6 +481,23 @@ def test_mamba_dcp_preserves_tp_state_bytes(
             [0, pcp, tp] for pcp in range(d_pcp) for tp in range(d_tp)
         ]
     assert all(call.args[1] is None for sender in senders for call in sender._send_done.call_args_list)
+
+
+@pytest.mark.parametrize("mamba_type", ["MAMBA1", "MAMBA2", "GDN_ATTN"])
+@pytest.mark.parametrize("replicated", [False, True])
+def test_mamba_types_preserve_tp_state_bytes(worker, monkeypatch, producers, mamba_type, replicated):
+    p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp = _MAMBA_BASE_TOPOLOGY
+    _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, mamba_type, replicated)
+
+
+@pytest.mark.parametrize(
+    "p_tp,d_tp,p_dcp,d_dcp,p_pcp,d_pcp",
+    _MAMBA_TOPOLOGIES,
+)
+def test_mamba_topology_preserves_tp_state_bytes(
+    worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp
+):
+    _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_pcp, d_pcp, "MAMBA2", False)
 
 
 @pytest.mark.parametrize("p_dcp,d_dcp", [(2, 4), (4, 2), (4, 1)])

@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     KVCacheStoreRecvingThread,
     KVCacheStoreSendingThread,
     KVTransferThread,
+    dcp_write_layout,
     get_bulk_by_memory_location,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -70,6 +71,7 @@ class FakeStore:
         self.requires_exists_before_put = True
         self.exists_result = exists_result or []
         self.put_calls = []
+        self.put_session_ids = []
         self.get_calls = []
 
     def set_device(self):
@@ -78,8 +80,9 @@ class FakeStore:
     def exists(self, keys):
         return self.exists_result[: len(keys)]
 
-    def put(self, keys, addrs, sizes):
+    def put(self, keys, addrs, sizes, session_ids=None):
         self.put_calls.append((list(keys), list(addrs), list(sizes)))
+        self.put_session_ids.append(list(session_ids) if session_ids is not None else None)
 
     def get(self, keys, addrs, sizes):
         self.get_calls.append((list(keys), list(addrs), list(sizes)))
@@ -186,6 +189,20 @@ class TestKVTransferThread(unittest.TestCase):
         )
         return t, store
 
+    def test_layerwise_copy_passes_numpy_arrays_with_the_requested_lease_mode(self):
+        transfer, store = self._make_thread()
+        store.store = MagicMock()
+        batch_copy = store.store.batch_copy
+        batch_copy.return_value = 0
+        arrays = (np.array([101, 501]), np.array([201, 601]), np.array([32, 32]))
+
+        self.assertEqual(transfer._batch_copy(*arrays, 1), 0)
+        batch_copy.assert_called_once_with(*arrays, 1)
+
+        batch_copy.reset_mock()
+        self.assertEqual(transfer._batch_copy(*arrays, 1, uses_scheduler_lease=True), 0)
+        batch_copy.assert_called_once_with(*arrays, 1, 1)
+
     def test_queue_lifecycle(self):
         t, _ = self._make_thread()
         req = MagicMock()
@@ -245,11 +262,6 @@ class TestKVTransferThread(unittest.TestCase):
         self.assertEqual(len(events), 2)
         # After get, events should be cleared
         self.assertEqual(len(t.get_kv_events()), 0)
-
-    def test_handle_request_base_noop(self):
-        t, _ = self._make_thread()
-        # Base class _handle_request does nothing
-        t._handle_request(MagicMock())
 
     def test_fatal_error_stops_before_next_queued_task(self):
         t, _ = self._make_thread()
@@ -387,7 +399,7 @@ class TestGVALayerTransferFailures(unittest.TestCase):
 
         thread._handle_request([task])
 
-        store.store.batch_copy.assert_called_once_with([100, 200], [10, 20], [16, 32], 0)
+        store.store.batch_copy.assert_called_once_with(meta.gvas_array, meta.addr_array, meta.size_array, 0)
         store.batch_write_finish.assert_called_once_with(["k0"], [0])
 
     def test_gva_save_failure_policy(self):
@@ -534,7 +546,7 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
         thread._handle_request(load_task)
 
         self.assertEqual(transfer_tasks, [task])
-        thread.m_store.store.batch_copy.assert_called_once_with([100, 200], [10, 20], [16, 32], 1)
+        thread.m_store.store.batch_copy.assert_called_once_with(meta.gvas_array, meta.addr_array, meta.size_array, 1)
 
     def test_empty_reuse_gate_waits_for_non_saving_rank_compute(self):
         thread, load_finished, save_finished, sync_events = self._make_thread()
@@ -723,14 +735,23 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             for dcp_size, aligned, put_step in ((1, False, 1), (1, False, 2), (2, False, 2), (1, True, 2)):
                 with self.subTest(pcp_size=pcp_size, dcp_size=dcp_size, aligned=aligned, put_step=put_step):
                     tp_replicas = put_step if dcp_size == 1 and not aligned else 1
+                    # Under DCP with replicated KV (put_step == tp_size, MLA),
+                    # ownership rotates across the tp*pcp/dcp replica groups;
+                    # walk both TP ranks so the union covers every group.
+                    tp_ranks = range(2) if dcp_size > 1 else range(tp_replicas)
                     saved = []
                     for pcp_rank in range(pcp_size):
-                        for tp_rank in range(tp_replicas):
+                        for tp_rank in tp_ranks:
                             thread, store = self._make_thread([0] * 8)
                             thread.pcp_rank, thread.pcp_size = pcp_rank, pcp_size
                             thread.tp_rank, thread.put_step = tp_rank, put_step
                             thread.dcp_size = dcp_size
                             thread.group_uses_align_state = [aligned]
+                            if dcp_size > 1:
+                                thread.tp_size = 2
+                                # Keys embed the rank's own dcp shard id; mirror
+                                # production metadata (dcp_rank = idx % dcp).
+                                thread.token_database.metadata[0].dcp_rank = (tp_rank * pcp_size + pcp_rank) % dcp_size
                             req = ReqMeta(
                                 req_id="r1",
                                 token_len_chunk=128,
@@ -742,16 +763,150 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                             thread.request_queue.put(req)
                             thread._handle_request(req)
                             keys = [key for call in store.put_calls for key in call[0]]
-                            expected = [
-                                hashes[i]
-                                for i in range(2, 8)
-                                if (i - 2) % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
-                            ]
+                            if dcp_size > 1:
+                                groups = 2 * pcp_size // dcp_size
+                                my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+                                # Ownership keys on the absolute block index;
+                                # the filtered prefix (kvpool_cached_tokens=32)
+                                # does not shift it.
+                                expected = [hashes[i] for i in range(2, 8) if i % groups == my_group]
+                                # Each duty-group member publishes only its own
+                                # @dcp shard of the chunks its group owns.
+                                self.assertTrue(
+                                    all(f"@dcp:{(tp_rank * pcp_size + pcp_rank) % dcp_size}" in key for key in keys)
+                                )
+                            else:
+                                expected = [
+                                    hashes[i]
+                                    for i in range(2, 8)
+                                    if i % (pcp_size * tp_replicas) == pcp_rank * tp_replicas + tp_rank
+                                ]
                             self.assertEqual([key.rsplit("@", 1)[1] for key in keys], expected)
                             self.assertIn("r1", thread.finished_requests)
                             saved.extend(keys)
-                    self.assertEqual(len(saved), 6)
-                    self.assertEqual(len(set(saved)), 6)
+                    if dcp_size > 1:
+                        # Each chunk is owned by exactly one group; its members
+                        # write disjoint shard keys that together cover every
+                        # dcp shard of every chunk.
+                        self.assertEqual(len(saved), 6 * dcp_size)
+                        self.assertEqual(len(set(saved)), 6 * dcp_size)
+                    else:
+                        self.assertEqual(len(saved), 6)
+                        self.assertEqual(len(set(saved)), 6)
+
+    def test_write_shards_divergent_save_frontiers_cover_once(self):
+        # Regression for the review finding on candidate_index: when one
+        # rank's store step fails, its _saved_offsets frontier lags its
+        # peers'. Ownership keyed on a post-filter candidate counter would
+        # then shift by the frontier gap and could leave a new block's @dcp
+        # shard unwritten. Ownership keyed on the absolute block index is
+        # frontier-invariant, so the duty groups still cover every block.
+        #
+        # TP2/PCP2/DCP2, MLA (put_step == tp_size): G = 2 groups,
+        # group = (tp_rank * pcp_size + pcp_rank) // dcp_size.
+        # Group 0 (tp0/pcp0) lags one block behind group 1 (tp1/pcp0).
+        hashes = [f"h{i}" for i in range(8)]
+        frontiers = {(0, 0): 16, (1, 0): 32}  # (tp_rank, pcp_rank) -> saved offset
+        saved: list[str] = []
+        for (tp_rank, pcp_rank), frontier in frontiers.items():
+            thread, store = self._make_thread([0] * 8)
+            thread.tp_rank, thread.tp_size = tp_rank, 2
+            thread.pcp_rank, thread.pcp_size = pcp_rank, 2
+            thread.dcp_size = 2
+            thread.put_step = 2  # MLA: all TP ranks hold identical KV
+            thread.group_uses_align_state = [False]
+            thread.token_database.metadata[0].dcp_rank = (tp_rank * 2 + pcp_rank) % 2
+            thread._saved_offsets["r1"] = frontier
+            req = ReqMeta(
+                req_id="r1",
+                token_len_chunk=128,
+                block_ids=list(range(1, 9)),
+                block_hashes=hashes,
+            )
+            thread.add_stored_request(req)
+            thread.request_queue.put(req)
+            thread._handle_request(req)
+            keys = [key for call in store.put_calls for key in call[0]]
+            group = (tp_rank * 2 + pcp_rank) // 2
+            # Each rank writes exactly the blocks its group owns (block index
+            # % 2 == group) above its own frontier, under its own @dcp shard.
+            expected = [hashes[i] for i in range(frontier // 16, 8) if i % 2 == group]
+            self.assertEqual([key.rsplit("@", 1)[1] for key in keys], expected)
+            saved.extend(keys)
+        # Under a post-filter candidate counter the one-block frontier gap
+        # would shift ownership parity: blocks 2/4/6 would have no writer.
+        self.assertEqual(
+            sorted(key.rsplit("@", 1)[1] for key in saved),
+            ["h2", "h3", "h4", "h5", "h6", "h7"],
+        )
+
+    def test_dcp_pcp_stacked_group_rotation_writes_each_shard_once(self):
+        # TP2/PCP4/DCP4 (dcp == pcp, MLA): two replica groups (TP0 column /
+        # TP1 column). Block ownership rotates across groups; the duty
+        # group's members each write their own @dcp shard, so every shard key
+        # has exactly one writer and together they cover all dcp shards.
+        hashes = [f"h{i}" for i in range(4)]
+        tp_size, pcp_size, dcp_size = 2, 4, 4
+        groups = tp_size * pcp_size // dcp_size
+        keys_per_rank: dict[tuple[int, int], list[str]] = {}
+        for tp_rank in range(tp_size):
+            for pcp_rank in range(pcp_size):
+                thread, store = self._make_thread([0] * 4)
+                thread.tp_rank, thread.tp_size = tp_rank, tp_size
+                thread.pcp_rank, thread.pcp_size = pcp_rank, pcp_size
+                thread.dcp_size = dcp_size
+                thread.put_step = tp_size  # MLA: all TP ranks hold identical KV
+                thread.token_database.metadata[0].dcp_rank = (tp_rank * pcp_size + pcp_rank) % dcp_size
+                req = ReqMeta(
+                    req_id="r1",
+                    token_len_chunk=64,
+                    block_ids=list(range(1, 5)),
+                    block_hashes=hashes,
+                )
+                thread.add_stored_request(req)
+                thread.request_queue.put(req)
+                thread._handle_request(req)
+                keys_per_rank[(tp_rank, pcp_rank)] = [key for call in store.put_calls for key in call[0]]
+        for (tp_rank, pcp_rank), keys in keys_per_rank.items():
+            my_group = (tp_rank * pcp_size + pcp_rank) // dcp_size
+            dcp_rank = (tp_rank * pcp_size + pcp_rank) % dcp_size
+            expected = {hash_val for idx, hash_val in enumerate(hashes) if idx % groups == my_group}
+            self.assertEqual({key.rsplit("@", 1)[1] for key in keys}, expected)
+            self.assertTrue(all(f"@dcp:{dcp_rank}" in key for key in keys))
+        all_keys = [key for keys in keys_per_rank.values() for key in keys]
+        # Exactly one writer per shard key (no duplicate writes, no race).
+        self.assertEqual(len(all_keys), len(set(all_keys)))
+        # The union covers every @dcp shard of every chunk (lookup needs all).
+        for hash_val in hashes:
+            for dcp_rank in range(dcp_size):
+                self.assertTrue(any(key.endswith(f"@{hash_val}") and f"@dcp:{dcp_rank}" in key for key in all_keys))
+
+    def test_dcp_write_layout_matrix(self):
+        # (tp_size, pcp_size, dcp_size, put_step) -> expected group count.
+        # G = tp*pcp/dcp for replicated KV; G = 1 collapses to full write.
+        cases = [
+            (2, 4, 4, 2, 2),  # DCP == PCP: TP columns rotate
+            (2, 4, 8, 2, 1),  # DCP == PCP*TP: single group, unique shards
+            (8, 1, 4, 8, 2),  # pure DCP, dcp < tp: two groups rotate
+            (8, 1, 8, 8, 1),  # pure DCP, dcp == tp: no replicas
+            (1, 4, 4, 1, 1),  # TP1: one rank per shard already
+            (4, 2, 4, 2, 1),  # multi-head (put_step < tp): full write
+        ]
+        for tp_size, pcp_size, dcp_size, put_step, expected_groups in cases:
+            with self.subTest(tp=tp_size, pcp=pcp_size, dcp=dcp_size, put_step=put_step):
+                for tp_rank in range(tp_size):
+                    for pcp_rank in range(pcp_size):
+                        shard_rank, shard_size, factor = dcp_write_layout(
+                            tp_rank, tp_size, pcp_rank, pcp_size, dcp_size, put_step
+                        )
+                        if put_step == tp_size:
+                            self.assertEqual(shard_rank, (tp_rank * pcp_size + pcp_rank) // dcp_size)
+                        else:
+                            self.assertEqual(shard_rank, 0)
+                        self.assertEqual(shard_size, expected_groups)
+                        self.assertEqual(factor, expected_groups)
+        # Align-state stays full-write until the model owner confirms rotation.
+        self.assertEqual(dcp_write_layout(0, 2, 0, 4, 4, 2, align_state=True), (0, 1, 1))
 
     def test_handle_request_save_decisions(self):
         cases = [
@@ -796,7 +951,27 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
         keys, _, _ = store.put_calls[0]
         self.assertEqual(len(keys), 2)
+        self.assertEqual(store.put_session_ids[0], ["r1", "r1"])
         store.exists.assert_not_called()
+
+    def test_handle_request_uses_session_id_for_affinity(self):
+        t, store = self._make_thread([1, 1])
+        store.requires_exists_before_put = False
+        store.exists = MagicMock(side_effect=AssertionError("exists should not be called"))
+        req = ReqMeta(
+            req_id="turn-2",
+            session_id="conversation-A",
+            token_len_chunk=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
+            current_event=None,
+        )
+        t.add_stored_request(req)
+        t.request_queue.put(req)
+
+        t._handle_request(req)
+
+        self.assertEqual(store.put_session_ids[0], ["conversation-A", "conversation-A"])
 
     def test_handle_request_keeps_exists_check_for_kv_events(self):
         t, store = self._make_thread([1, 0], enable_kv_event=True)
@@ -842,7 +1017,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
                 thread.request_queue.put(request)
                 original_put = store.put
 
-                def put(keys, addrs, sizes, original_put=original_put, put_result=put_result):
+                def put(keys, addrs, sizes, session_ids=None, original_put=original_put, put_result=put_result):
                     original_put(keys, addrs, sizes)
                     return put_result
 
@@ -1316,6 +1491,9 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
             token_database=db,
             block_size=16,
             tp_rank=0,
+            # tp_size=2 keeps the layout legal under the DCP write-ownership
+            # invariant (dcp_size must divide tp_size * pcp_size).
+            tp_size=2,
             dcp_size=2,
             put_step=1,
             kv_role="kv_producer",
@@ -1345,7 +1523,7 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         event = MagicMock()
         event.synchronize.side_effect = lambda: order.append("ready")
 
-        def put(keys, addrs, sizes, *, memory_location):
+        def put(keys, addrs, sizes, session_ids=None, *, memory_location):
             order.append(memory_location.value)
             return [True]
 
@@ -1577,7 +1755,13 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         aggregator = utils.KVOutputAggregator(expected_finished_count=2)
         metadata = AscendConnectorMetadata(set(), loading_req_ids={"r1"})
         coordinator = HiSparseCoordinator.__new__(HiSparseCoordinator)
-        coordinator._pending_imports = {"r1": 16}
+        pending_imports = {"r1": 16}
+        if vllm_version_is("0.34.0"):
+            coordinator._pending_imports = pending_imports
+        else:
+            coordinator._pending_import_tokens = pending_imports
+            # This test checks completion notification. No real pages need to be restored.
+            coordinator.device_managers = ()
         hisparse = HiSparseConnector.__new__(HiSparseConnector)
         hisparse.connector_scheduler = HiSparseConnectorScheduler.__new__(HiSparseConnectorScheduler)
         hisparse.connector_scheduler.coordinator = coordinator
@@ -1692,7 +1876,7 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         assert poll(ranks).finished_recving is None
         assert poll(ranks).finished_recving is None
         delayed_store.get.assert_not_called()
-        assert coordinator._pending_imports == {"r1": 16}
+        assert pending_imports == {"r1": 16}
         if abort:
             with patch.object(scheduler, "_connector_finished", return_value=(False, None)):
                 scheduler.finish_requests("r1", RequestStatus.FINISHED_ABORTED)
@@ -1706,17 +1890,20 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         result = poll(ranks)
         assert result.finished_recving == {"r1"}
         assert result.failed_recving == ({"r1"} if any(rank_failures) else set())
-        with patch.object(coordinator, "complete_host_import") as publish:
-            scheduler._update_from_kv_xfer_finished(result)
-        if any(rank_failures):
-            publish.assert_not_called()
-        elif vllm_version_is("0.34.0"):
-            publish.assert_called_once_with("r1", 16)
+        if vllm_version_is("0.34.0"):
+            with patch.object(coordinator, "complete_host_import") as publish:
+                scheduler._update_from_kv_xfer_finished(result)
+            if any(rank_failures):
+                publish.assert_not_called()
+            else:
+                publish.assert_called_once_with("r1", 16)
         else:
-            publish.assert_called_once_with("r1", 16, restore=not abort)
+            with patch.object(coordinator, "finish_host_import", wraps=coordinator.finish_host_import) as publish:
+                scheduler._update_from_kv_xfer_finished(result)
+            publish.assert_called_once_with("r1", failed=any(rank_failures), restore=not abort)
         assert not pool._async_loading_req_ids
         assert pool._failed_external_load_req_ids == ({"r1"} if any(rank_failures) and not abort else set())
-        assert not coordinator._pending_imports
+        assert not pending_imports
         if abort:
             assert not scheduler._aborted_kv_loads
             assert not scheduler.requests
@@ -1952,8 +2139,8 @@ class TestLayerBatchBuilder(unittest.TestCase):
         np.testing.assert_array_equal(result.block_ids_arr, [3])
         np.testing.assert_array_equal(result.block_gvas_arr, [500])
 
-        request.load_block_gvas_by_group_np = None
-        request.load_block_gvas_np = None
+        request.transfer.load_block_gvas_by_group_np = None
+        request.transfer.load_block_gvas_np = None
         with self.assertRaises(RuntimeError):
             builder.build_shared(task, is_save=False)
 

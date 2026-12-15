@@ -5,36 +5,45 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from itertools import chain
+from threading import local
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LAYERWISE_READ_LEASE_TTL_MS,
+    MEMCACHE_SSD_HIT_GVA,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import (
+    LayerwiseKVPoolScheduler,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
+    StoreLookupResult,
     block_hash_to_str,
     get_block_hashes,
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
 
-# Read lease TTL (ms) for the layerwise load path. batch_add_lease acquires a
-# read lease before batch_copy(G2L); the lease must cover the asynchronous
-# multi-layer load time.
-LAYERWISE_READ_LEASE_TTL_MS = 5 * 60 * 1000
-MEMCACHE_SSD_HIT_GVA = (1 << 64) - 1
 MEMCACHE_UNMATCHED_STATE = -3101
 MEMCACHE_UNMATCHED_KEY = -3102
 
@@ -62,6 +71,105 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
         selected = [index for index in range(start, mask_end) if mask[index]]
     selected.extend(range(mask_end, end))
     return selected
+
+
+_MEMCACHE_LOOKUP_WORKERS = 18
+
+
+class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
+    """Run MemCache GVA prefix lookup off the scheduler thread."""
+
+    def __init__(self, vllm_config: VllmConfig, use_layerwise: bool, kv_cache_config: KVCacheConfig | None = None):
+        self._lookup_executor: ThreadPoolExecutor | None = None
+        self._lookup_jobs: dict[str, tuple[int, Future[StoreLookupResult]]] = {}
+        self._lookup_running: set[Future[StoreLookupResult]] = set()
+        self._lookup_local = local()
+        self._lookup_clients: list[Any] = []
+        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+
+    @property
+    def store_scheduler(self) -> Any:
+        return getattr(self._lookup_local, "client", self._store_scheduler)
+
+    @store_scheduler.setter
+    def store_scheduler(self, client: Any) -> None:
+        self._store_scheduler = client
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
+        if not self.enable_lookup or not self.use_layerwise_transfer:
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        self.load_specs.pop(request.request_id, None)
+        pending = self._lookup_jobs.get(request.request_id)
+        if pending is not None and not pending[1].done():
+            return None, False
+
+        if pending is not None:
+            self._lookup_jobs.pop(request.request_id)
+            old_local, future = pending
+            if old_local == num_computed_tokens:
+                try:
+                    result = future.result()
+                except Exception:
+                    logger.exception("Async lookup failed req=%s; treating as cache miss", request.request_id)
+                    result = StoreLookupResult(0)
+                self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
+                return self._finalize_external_lookup(request, num_computed_tokens, result)
+
+        if not request.block_hashes:
+            self._get_or_create_request_tracker(request.request_id, getattr(request, "session_id", None))
+            return self._finalize_external_lookup(request, num_computed_tokens, StoreLookupResult(0))
+
+        self._lookup_running.difference_update([job for job in self._lookup_running if job.done()])
+        if len(self._lookup_running) < _MEMCACHE_LOOKUP_WORKERS:
+            if self._lookup_executor is None:
+                self._lookup_executor = ThreadPoolExecutor(
+                    max_workers=_MEMCACHE_LOOKUP_WORKERS, thread_name_prefix="memcache-lookup"
+                )
+            future = self._lookup_executor.submit(self._run_async_lookup, request, num_computed_tokens)
+            self._lookup_jobs[request.request_id] = num_computed_tokens, future
+            self._lookup_running.add(future)
+        return None, False
+
+    def _run_async_lookup(self, request: Request, num_computed_tokens: int) -> StoreLookupResult:
+        if not hasattr(self._lookup_local, "client"):
+            assert self.layerwise_backend is not None
+            client = self.layerwise_backend.create_scheduler_client(self.vllm_config.parallel_config)
+            self._lookup_local.client = client
+            self._lookup_clients.append(client)
+        hit_tokens = self._get_layerwise_hit_tokens(
+            request,
+            self._max_pool_prefix_tokens(len(request.prompt_token_ids or ())),
+            num_computed_tokens,
+            track_request=False,
+        )
+        return StoreLookupResult(hit_tokens)
+
+    def _discard_async_lookup(self, request_id: str) -> None:
+        pending = self._lookup_jobs.pop(request_id, None)
+        if pending is not None:
+            pending[1].cancel()
+
+    def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
+        self._discard_async_lookup(request.request_id)
+        return super().request_finished(request, block_ids)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        self._discard_async_lookup(request.request_id)
+        return super().request_finished_all_groups(request, block_ids)
+
+    def shutdown_async_lookup(self) -> None:
+        if self._lookup_executor is not None:
+            self._lookup_executor.shutdown(wait=True, cancel_futures=True)
+        self._lookup_jobs.clear()
+        self._lookup_running.clear()
+        while self._lookup_clients:
+            try:
+                self._lookup_clients.pop().close()
+            except Exception:
+                logger.exception("Failed to close a MemCache async lookup client")
 
 
 class GvaDataPlane(LayerwiseDataPlane):
@@ -124,7 +232,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     worker._record_failed_request(request)
                     worker._snapshot_keys.pop(request.req_id, None)
                 request.can_save = False
-                request.save_keys = []
+                request.transfer.save_keys = []
 
     def _alloc_gvas_for_save_for_request(
         self, requests: list[ReqMeta], hash_strings: dict[BlockHash | str, str], public_allocated: set[str]
@@ -153,13 +261,9 @@ class GvaDataPlane(LayerwiseDataPlane):
             all_group_gvas: list[np.ndarray] = []
             all_group_block_ids: list[np.ndarray] = []
             all_group_save_keys: list[str] = []
-            request.partial_save_gva_per_group = [0] * worker.num_kv_cache_groups
+            request.transfer.partial_save_gva_per_group = [0] * worker.num_kv_cache_groups
             for group_id in range(worker.num_kv_cache_groups):
-                block_ids_by_group = (
-                    request.block_ids_by_group_np[group_id]
-                    if (request.block_ids_by_group_np is not None and group_id < len(request.block_ids_by_group_np))
-                    else request.block_ids_np
-                )
+                block_ids_by_group = request.get_block_ids_array(group_id)
                 if block_ids_by_group is None:
                     raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
                 save_owner = worker._is_layerwise_save_owner(group_id)
@@ -188,8 +292,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if request.load_spec is not None and not request.load_spec.layerwise_previous_step:
                     save_start_block = request.load_spec.clamp_save_start(save_start_block, effective_block_size)
                 group_store_mask = (
-                    request.store_masks[group_id]
-                    if request.store_masks is not None and group_id < len(request.store_masks)
+                    request.transfer.store_masks[group_id]
+                    if request.transfer.store_masks is not None and group_id < len(request.transfer.store_masks)
                     else None
                 )
                 end_limit = min(save_end_block, len(block_ids_by_group))
@@ -235,6 +339,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
                     all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
                     continue
+                save_mask = worker._layerwise_save_mask(
+                    chain(candidate_keys, (partial_key,) if partial_key is not None else ()), group_id
+                )
+                if save_mask is not None:
+                    if partial_key is not None and not save_mask[-1]:
+                        partial_key = None
+                    candidate_blocks = [block for index, block in enumerate(candidate_blocks) if save_mask[index]]
+                    candidate_keys = [key for index, key in enumerate(candidate_keys) if save_mask[index]]
                 # Skip blocks already committed in the pool. The exists check
                 # is medium-agnostic on purpose: a committed block (DRAM or
                 # SSD) does not need re-saving, and the load path rewarms
@@ -252,8 +364,13 @@ class GvaDataPlane(LayerwiseDataPlane):
                 block_gvas: list[int] = []
                 if transfer_blocks:
                     transfer_keys = [key for key in candidate_keys if key in missing_keys]
+                    # Session-affinity placement: batch_alloc honors per-key
+                    # session ids, so this request's blocks land on one node.
                     transfer_gvas = worker.m_store.batch_alloc(
-                        transfer_keys, [alloc_size] * len(transfer_keys), LAYERWISE_READ_LEASE_TTL_MS
+                        transfer_keys,
+                        [alloc_size] * len(transfer_keys),
+                        LAYERWISE_READ_LEASE_TTL_MS,
+                        [request.affinity_session_id] * len(transfer_keys),
                     )
                     if transfer_gvas is None or len(transfer_gvas) != len(transfer_keys):
                         return False
@@ -284,6 +401,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                         [partial_key],
                         [alloc_size],
                         LAYERWISE_READ_LEASE_TTL_MS,
+                        [request.affinity_session_id],
                     )
                     if not allocated or len(allocated) != 1:
                         return False
@@ -300,7 +418,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                         )
                     if worker.layerwise_offload and partial_gva <= 0:
                         return False
-                    request.partial_save_gva_per_group[group_id] = (
+                    request.transfer.partial_save_gva_per_group[group_id] = (
                         partial_gva if 0 < partial_gva < MEMCACHE_SSD_HIT_GVA else 0
                     )
 
@@ -328,11 +446,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
 
             if all_group_gvas:
-                request.save_keys = all_group_save_keys
-                request.block_gvas_by_group_np = all_group_gvas
-                request.block_ids_by_group_np = all_group_block_ids
-                request.block_gvas_np = all_group_gvas[0]
-                request.gva_block_offset = 0
+                request.transfer.save_keys = all_group_save_keys
+                request.transfer.block_gvas_by_group_np = all_group_gvas
+                request.transfer.block_ids_by_group_np = all_group_block_ids
+                request.transfer.block_gvas_np = all_group_gvas[0]
+                request.transfer.gva_block_offset = 0
         return None
 
     # --- load path -----------------------------------------------------------
@@ -364,11 +482,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                     group.gvas[group.block_indices] = values
                     partial_gvas.append(0)
             if groups:
-                request.load_keys = [key for group in groups for key in group.keys]
-                request.load_block_gvas_by_group_np = [group.gvas for group in groups]
-                request.load_block_gvas_np = groups[0].gvas
-                request.partial_load_gva_per_group = partial_gvas
-                request.load_gva_block_offset = 0
+                request.transfer.load_keys = [key for group in groups for key in group.keys]
+                request.transfer.load_block_gvas_by_group_np = [group.gvas for group in groups]
+                request.transfer.load_block_gvas_np = groups[0].gvas
+                request.transfer.partial_load_gva_per_group = partial_gvas
+                request.transfer.load_gva_block_offset = 0
 
     def _fail_load_preparation(self, request: ReqMeta) -> None:
         logger.error("Memcache load preparation failed for %s", request.req_id)
@@ -381,13 +499,25 @@ class GvaDataPlane(LayerwiseDataPlane):
         for _, _, request_keys in plans:
             public_keys.update(request_keys)
 
+        scheduler_lease = self._worker._scheduler_gva_read_lease
         public_gvas: dict[str, int] = {}
+        if scheduler_lease is not None:
+            now = time.time()
+            if now >= scheduler_lease.copy_deadline:
+                logger.warning(
+                    "Scheduler KV read lease reached its estimated expiry %.3f s ago. Continuing the read.",
+                    now - scheduler_lease.copy_deadline,
+                )
+            for key in public_keys:
+                gva = scheduler_lease.key_gva_map.get(key)
+                if gva is not None:
+                    public_gvas[key] = gva
         missing_keys: set[str] = set()
-        if public_keys:
-            keys = list(public_keys)
-            addresses = self._lease_load_gvas(keys, missing_keys=missing_keys)
-            if addresses is not None:
-                public_gvas.update((key, gva) for key, gva in zip(keys, addresses, strict=True) if gva)
+        worker_lookup_keys = [key for key in public_keys if key not in public_gvas]
+        if worker_lookup_keys:
+            worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
+            if worker_gvas is not None:
+                public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, worker_gvas, strict=True) if gva)
 
         for _, groups, request_public_keys in plans:
             private_keys: dict[str, None] = {}
@@ -418,6 +548,12 @@ class GvaDataPlane(LayerwiseDataPlane):
             if len(private_gvas) != len(private_keys):
                 yield None
                 continue
+            if (
+                not self._worker._uses_scheduler_lease
+                and scheduler_lease is not None
+                and not scheduler_lease.key_gva_map.keys().isdisjoint(request_public_keys)
+            ):
+                self._worker._uses_scheduler_lease = True
             yield [
                 [public_gvas[key] if key in public_gvas else private_gvas[key] for key in group.keys]
                 for group in groups
@@ -509,7 +645,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 request.req_id,
             )
         block_hashes = request.block_hashes
-        request.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
+        request.transfer.load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
 
         groups: list[_LoadGroup] = []
         public_keys: dict[str, None] = {}
@@ -537,11 +673,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                 full_blocks, get_saved_key = snapshot
                 partial_block_index = worker._resolve_layerwise_load_partial(cached_tokens, effective_block_size)
 
-            block_ids_by_group = (
-                request.block_ids_by_group_np[group_id]
-                if (request.block_ids_by_group_np is not None and group_id < len(request.block_ids_by_group_np))
-                else request.block_ids_np
-            )
+            block_ids_by_group = request.get_block_ids_array(group_id)
             if (
                 worker.layerwise_offload
                 and cached_tokens > 0
@@ -572,8 +704,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                 continue
 
             group_load_mask = (
-                request.load_masks[group_id]
-                if request.load_masks is not None and group_id < len(request.load_masks)
+                request.transfer.load_masks[group_id]
+                if request.transfer.load_masks is not None and group_id < len(request.transfer.load_masks)
                 else None
             )
             block_indices = [

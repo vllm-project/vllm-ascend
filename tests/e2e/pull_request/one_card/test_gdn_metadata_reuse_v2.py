@@ -141,7 +141,12 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
         for i, builder in enumerate(builders)
     ]
     # The test supplies the per-group tables directly instead of gathering them from a live runner.
-    state = SimpleNamespace(vllm_config=config, max_model_len=1024, mamba_prefix_caching=False)
+    state = SimpleNamespace(
+        vllm_config=config,
+        max_model_len=1024,
+        mamba_prefix_caching=False,
+        with_idle_dp_attn_metadata=lambda metadata: metadata,
+    )
     slot_mappings = torch.empty((len(groups), graph_reqs * width), dtype=torch.int64, device="npu")
     kv_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)] * len(groups))
 
@@ -156,6 +161,7 @@ def test_gdn_shared_metadata_aclgraph_reads_updated_group_states(backend, mode):
             num_tokens_after_padding=graph_reqs * width,
             is_prefilling_np=np.zeros(count, dtype=bool),
             prefill_runs_as_decode_np=None,
+            mamba_prefill_checkpoints=None,
             idx_mapping=torch.arange(count, device="npu"),
             num_draft_tokens_per_req=np.full(count, width - 1, dtype=np.int32),
             num_scheduled_tokens=np.diff(query),

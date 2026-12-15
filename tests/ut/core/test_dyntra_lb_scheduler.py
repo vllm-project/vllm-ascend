@@ -16,7 +16,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.gpu.states import RequestState
 
 import vllm_ascend.core.dyntra_lb_scheduler as dyntra_lb_scheduler_module
-from tests.ut.kv_offload.utils import (
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
     create_vllm_config,
@@ -256,7 +256,8 @@ def test_dyntra_lb_prepare_moves_prefetched_request_to_kv_holding_waiting():
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
     assert request not in candidates
-    assert request in scheduler._inflight_prefills
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert request not in scheduler._inflight_prefills
 
 
 def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
@@ -444,7 +445,7 @@ def test_dyntra_lb_reconciles_connector_hit_with_local_partial_tail(monkeypatch)
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks_for_connector",
-        lambda request: (empty_blocks, 5, 0, False),
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0, False),
         raising=False,
     )
 
@@ -615,7 +616,7 @@ def test_dyntra_lb_v026_uses_release_connector_lookup(monkeypatch):
     monkeypatch.setattr(
         scheduler.kv_cache_manager,
         "get_computed_blocks",
-        lambda request: (empty_blocks, 5, 0),
+        lambda request, max_cache_hit_length=None: (empty_blocks, 5, 0),
     )
 
     def get_num_new_matched_tokens(request, num_local_tokens):
