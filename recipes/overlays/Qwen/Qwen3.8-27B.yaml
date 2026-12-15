@@ -293,8 +293,7 @@ presets:
     image: *c8_a2_image
     source:
       label: Qwen3.8-27B section 5.1, A2 and A3 INT8 KV cache
-      href: https://github.com/vllm-project/vllm-ascend/blob/a97889d51502ae491fc38b99f7e62669382c9e29/docs/source/tutorials/models/Qwen3.8-27B.md#L297-L402
-      revision: a97889d51502ae491fc38b99f7e62669382c9e29
+      href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment
     select:
       frontend: python
       features: {reasoning: true, encoder_parallel: true, tool_calling: false}
@@ -580,7 +579,7 @@ guide_sections:
 
     A2 and A3 default to [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
     with TP2 and AIV on RC1. For long prompts, select **W8A8C8 INT8** and follow
-    the [FlashInfer setup](https://github.com/vllm-project/vllm-ascend/blob/a97889d51502ae491fc38b99f7e62669382c9e29/docs/source/tutorials/models/Qwen3.8-27B.md#L367-L402)
+    the [FlashInfer setup](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
     in the matching single-node preset. This option uses a later 0.34 build and
     requires separate W8A8C8 weights. Keep A3 3P1D on W8A8.
 
