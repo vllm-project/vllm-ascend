@@ -1215,77 +1215,6 @@ int64_t get_type_code(at::ScalarType dst_type)
     return 0;
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> construct_swiglu_group_quant_output_tensor(
-    const at::Tensor& x,
-    int64_t dst_type,
-    int64_t quant_mode,
-    bool ue8m0_scale)
-{
-    constexpr int64_t SWIGLU_FACTOR = 2;
-    constexpr int64_t PER_BLOCK_FP16 = 128;
-    constexpr int64_t PER_MX_FP16 = 32;
-    constexpr int64_t MX_SCALE_ALIGN_FACTOR = 2;
-    constexpr int64_t GROUP_QUANT = 1;
-    constexpr int64_t MX_QUANT = 2;
-    constexpr int64_t FP8_QUANT = 3;
-
-    c10::SymDimVector y_size(x.sym_sizes().begin(), x.sym_sizes().end());
-    TORCH_CHECK(x.dtype() == at::kHalf || x.dtype() == at::kBFloat16,
-                "x should be FLOAT16 or BFLOAT16.");
-    TORCH_CHECK(quant_mode == GROUP_QUANT || quant_mode == MX_QUANT || quant_mode == FP8_QUANT,
-                "Unsupported quant mode, only support ", GROUP_QUANT, " or ", MX_QUANT, " or ", FP8_QUANT, ".");
-
-    y_size.back() = y_size.back() / c10::SymInt(SWIGLU_FACTOR);
-    c10::SymInt y_last_dim = y_size.back();
-    auto y_dtype = dst_type == 35 ? at::kFloat8_e5m2 : at::kFloat8_e4m3fn;
-    at::Tensor y = at::empty_symint(y_size, x.options().dtype(y_dtype));
-
-    c10::SymDimVector scale_size(y_size.begin(), y_size.end());
-    if (quant_mode == GROUP_QUANT || quant_mode == FP8_QUANT) {
-        scale_size.back() = ceil_div(y_last_dim, PER_BLOCK_FP16);
-    } else if (quant_mode == MX_QUANT) {
-        c10::SymInt scale_last_dim = ceil_div(y_last_dim, PER_MX_FP16);
-        scale_last_dim = ceil_div(scale_last_dim, MX_SCALE_ALIGN_FACTOR);
-        scale_size.back() = scale_last_dim;
-        scale_size.push_back(c10::SymInt(MX_SCALE_ALIGN_FACTOR));
-    }
-
-    auto scale_type = at::kFloat;
-    if (quant_mode == MX_QUANT || (quant_mode == FP8_QUANT && ue8m0_scale)) {
-        scale_type = at::kFloat8_e8m0fnu;
-    }
-    at::Tensor scale = at::empty_symint(scale_size, x.options().dtype(scale_type));
-    at::Tensor y_origin = at::empty_symint(y_size, x.options().dtype(x.dtype()));
-
-    return std::tuple<at::Tensor, at::Tensor, at::Tensor>(y, scale, y_origin);
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_swiglu_group_quant_meta(
-    const at::Tensor& x,
-    const c10::optional<at::Tensor>& topk_weight,
-    const c10::optional<at::Tensor>& group_index,
-    at::ScalarType dst_type = at::ScalarType::Float8_e4m3fn,
-    int64_t quant_mode = 1,
-    int64_t group_size = 128,
-    bool round_scale = false,
-    bool ue8m0_scale = false,
-    bool output_origin = false,
-    int64_t group_list_type = 0,
-    double clamp_value = 0.0)
-{
-    int64_t dst_type_code = get_type_code(dst_type);
-    return construct_swiglu_group_quant_output_tensor(x, dst_type_code, quant_mode, ue8m0_scale);
-}
-
-void indexer_compress_epilog_v2_meta(
-    at::Tensor& indexer_compress_cache,
-    const at::Tensor& x,
-    const at::Tensor& slot_mapping,
-    int64_t layout = 2)
-{
-    return;
-}
-
 std::tuple<at::Tensor, at::Tensor> npu_dequant_swiglu_quant_meta(
     const at::Tensor& x,
     const c10::optional<at::Tensor>& weight_scale,
@@ -1770,8 +1699,6 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_kv_quant_sparse_attn_sharedkv", &vllm_ascend::meta::npu_kv_quant_sparse_attn_sharedkv_meta);
     ops.impl("npu_kv_quant_sparse_attn_sharedkv_metadata",
              &vllm_ascend::meta::npu_kv_quant_sparse_attn_sharedkv_metadata_meta);
-    ops.impl("npu_swiglu_group_quant", &vllm_ascend::meta::npu_swiglu_group_quant_meta);
-    ops.impl("indexer_compress_epilog_v2", &vllm_ascend::meta::indexer_compress_epilog_v2_meta);
     ops.impl("npu_dequant_swiglu_quant", &vllm_ascend::meta::npu_dequant_swiglu_quant_meta);
     ops.impl("npu_scatter_nd_update_sk", &vllm_ascend::meta::npu_scatter_nd_update_sk_meta);
     // chunk_gated_delta_rule_fwd_h_vllm

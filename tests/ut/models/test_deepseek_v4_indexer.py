@@ -169,7 +169,7 @@ class TestIndexerCacheUpdate:
         indexer.ops.quantize_key_and_update_cache.assert_called_once_with(
             rotated_key,
             key_cache,
-            full_cache,
+            scale_cache,
             slot_mapping,
         )
         indexer.ops.update_scale_cache.assert_called_once_with(

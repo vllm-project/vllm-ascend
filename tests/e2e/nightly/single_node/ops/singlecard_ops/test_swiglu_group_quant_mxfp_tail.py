@@ -1,32 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-import importlib
-
 import pytest
 import torch
 import torch_npu  # noqa: F401 - registers the NPU backend
 
-from vllm_ascend.utils import bootstrap_custom_op_env
-
 
 @pytest.fixture(scope="module", autouse=True)
-def load_custom_ops():
+def require_ascend_950():
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("MXFP group quantization requires Ascend 950")
-    bootstrap_custom_op_env()
-    importlib.import_module("vllm_ascend.vllm_ascend_C")
 
 
 def quantize(x, group_index):
-    return torch.ops._C_ascend.npu_swiglu_group_quant(
-        x,
-        topk_weight=None,
-        group_index=group_index,
-        dst_type=torch.float8_e4m3fn,
-        quant_mode=2,
-        clamp_value=0.0,
-    )[:2]
+    from cann_ops_nn import swiglu_group_quant
+
+    return swiglu_group_quant(x, group_index=group_index, dst_type=36, quant_mode=1, round_scale=True)[:2]
 
 
 def check_reference(x, quantized, scale, valid_rows):
