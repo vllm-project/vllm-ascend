@@ -771,6 +771,7 @@ def test_glm_global_capture_capacity_respects_configuration(excluded):
         config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
     builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    assert not builder.supports_update_block_table
     if excluded != "unbounded":
         assert builder.vllm_config is config
     assert config.compilation_config.max_cudagraph_capture_size == (None if excluded == "unbounded" else 4)

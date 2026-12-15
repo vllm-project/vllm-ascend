@@ -10,7 +10,11 @@ import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
 
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    AscendKDARecoverSSMMetadataBuilder,
+    Glm5NextRecoverSSMMetadataBuilder,
+)
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 
 
@@ -339,3 +343,73 @@ def test_prefill_chunk_offsets_exclude_ordinary_decode(monkeypatch):
     args, kwargs = prepare_chunk.call_args
     assert args[0] is builder and args[1].tolist() == [0, 4, 10] and args[2] == starts.device
     assert kwargs == {"build_device_metadata": False}
+
+
+@pytest.mark.parametrize("offsets", [[0, 1, 8193, 16385], [0, 1, 8193, 8193]])
+def test_glm_recoverssm_prefill_preserves_host_chunk_plan(offsets):
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_spec_decodes=0,
+        num_decodes=1,
+        num_prefills=2,
+        num_decode_tokens=1,
+        non_spec_query_start_loc=starts,
+        non_spec_state_indices_tensor=torch.tensor([4, 5, 6], dtype=torch.int32),
+        has_initial_state=torch.tensor([True, False, True]),
+    )
+    common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=starts)
+
+    builder._build_conv_metadata(common, metadata, None)
+
+    chunk = metadata.non_spec_prefill_metadata.chunk
+    expected_starts = starts[1:] - 1
+    assert chunk.cu_seqlens_host == tuple(expected_starts.tolist())
+    torch.testing.assert_close(metadata.prefill_query_start_loc, expected_starts)
+    assert metadata.prefill_state_indices.tolist() == [5, 6]
+    assert metadata.prefill_has_initial_state.tolist() == [False, True]
+    if offsets[-2] < offsets[-1]:
+        assert chunk.cu_seqlens_kern is None
+        assert len(chunk.chunk_indices_chunk64_host) == 512
+    else:
+        assert chunk.cu_seqlens_kern == (0, 8192)
+        assert chunk.chunk_indices_chunk64_host[-2:] == (0, 127)
+
+
+def test_recoverssm_reuses_host_schedule_with_current_step_offsets():
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    buffers = Glm5NextKDAPrefillBuffers(3, torch.device("cpu"))
+
+    def build(offsets):
+        starts = torch.tensor(offsets, dtype=torch.int32)
+        states = torch.arange(len(offsets) - 1, dtype=torch.int32)
+        current = starts.clone()
+        metadata = SimpleNamespace(
+            num_spec_decodes=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            non_spec_query_start_loc=current,
+            non_spec_state_indices_tensor=states,
+            has_initial_state=states.bool(),
+        )
+        common = SimpleNamespace(query_start_loc_cpu=starts, query_start_loc=current)
+        chunk = builder._build_prefill_chunk_metadata(common, metadata, None)
+        assert metadata.prefill_query_start_loc is current
+        metadata.non_spec_prefill_metadata = SimpleNamespace(chunk=chunk)
+        buffers.prepare(metadata)
+        return (
+            chunk.chunk_indices_chunk64_host,
+            chunk.chunk_indices_chunk32_host,
+            metadata.kda_strided_prefill_chunk_size,
+        )
+
+    first64, first32, size = build((0, 8192, 16384))
+    compact64, compact32, compact_size = build((0, 8192, 8192, 16384))
+    assert size == compact_size == 32
+    assert compact64 is first64 and compact32 is first32
+    assert first64[256:258] == first32[512:514] == (1, 0)
+    changed64, changed32, _ = build((0, 8193, 16384))
+    assert changed64[256:260] == (0, 128, 1, 0)
+    assert changed32[512:516] == (0, 256, 1, 0)
+    for offsets in ((0, 65), (0, 2048, 4096), (0, 8192), (0, 16384), (0, 64, 16384)):
+        assert build(offsets)[1:] == (None, 64)
