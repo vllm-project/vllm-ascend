@@ -1,0 +1,16 @@
+pr: 26379
+entries:
+  - category: performance
+    text: >-
+      Dense MLP SwiGLU activation on Ascend A2/A3 now runs a tiled Triton kernel
+      instead of the CANN `SwiGlu` operator for BF16/FP16 `SiluAndMul` layers
+      (for example Qwen3-8B and Qwen3.5-4B). Tiling both tokens and columns
+      removes the small-batch scalar setup and MTE2 waits of the CANN operator,
+      making the activation 2.7x-3.2x faster at decode shapes (16x9216: 8.75 us
+      to 3.19 us; 16x12288: 11.35 us to 3.52 us) with bit-exact output; on A3,
+      Qwen3-8B serving at 1024/128 tokens and concurrency 10 improves output
+      throughput by about 0.6-0.9% and median TPOT by about 1.5%. No
+      configuration change is required, and non-contiguous inputs, other dtypes,
+      310P and non-Triton builds keep the existing CANN path.
+    model: qwen3
+    hardware: [A2, A3]
