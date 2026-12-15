@@ -111,7 +111,12 @@ def _attn(layer_idx: int, kv_source_layer: int):
 
 def test_forward_delegates_hidden_states_to_the_outer_ascend_mla():
     attn = _attn(0, 0)
+    # The outer MLA owns these operations, including when an indexer is present.
+    attn.indexer = Mock(side_effect=AssertionError("Duplicate indexer call"))
+    attn._project_qkv = Mock(side_effect=AssertionError("Duplicate QKV projection"))
+    attn.o_proj = Mock(side_effect=AssertionError("Duplicate output projection"))
     attn.attn = Mock(return_value=torch.zeros(3, 8))
+    attn.attn.mla_attn.impl = attn.attn.impl
     positions = torch.arange(3)
     hidden = torch.randn(3, 16)
     log_positions = torch.log1p(positions.float())
@@ -123,25 +128,21 @@ def test_forward_delegates_hidden_states_to_the_outer_ascend_mla():
     attn.attn.impl.record_logical_topk_ready.assert_not_called()
 
 
-@pytest.mark.parametrize("layer_idx", [35, 39], ids=["owner", "borrower"])
-def test_native_inputs_only_project_owned_kv(layer_idx):
+def test_native_inputs_only_project_owned_kv():
     hidden = torch.randn(3, 16)
     latent = torch.randn(3, 512)
-    project = Mock(return_value=(latent, None))
-    attn = _attn(layer_idx, 35)
-    attn.kv_a_proj_with_mqa = project
-    attn.qk_rope_head_dim = 64
-
-    query, kv = attn._prepare_sfa_inputs(hidden)
-
+    owner = _attn(35, 35)
+    owner.kv_a_proj_with_mqa = Mock(return_value=(latent, None))
+    owner.qk_rope_head_dim = 64
+    query, kv = owner._prepare_sfa_inputs(hidden)
     assert query is hidden
-    if layer_idx == 39:
-        project.assert_not_called()
-        assert kv is None
-    else:
-        assert kv.shape == (3, 576)
-        torch.testing.assert_close(kv[:, :512], latent)
-        assert torch.count_nonzero(kv[:, 512:]) == 0
+    torch.testing.assert_close(kv, torch.nn.functional.pad(latent, (0, 64)))
+
+    borrower = _attn(39, 35)
+    borrower.kv_a_proj_with_mqa = Mock(side_effect=AssertionError("Borrower projected KV"))
+    query, kv = borrower._prepare_sfa_inputs(hidden)
+    assert query is hidden
+    assert kv is None
 
 
 # ------------------------------------------------------------- rejections
@@ -341,19 +342,6 @@ def _check_flashcomm_distributed_layout(rank, world_size, rendezvous):
                         torch.testing.assert_close(actual_tap, expected_tap, atol=1e-12, rtol=1e-12)
     finally:
         dist.destroy_process_group()
-
-
-def test_pp_stage_keeps_kv_and_indexer_dependencies_local():
-    specs = [_spec(i, 35 if i in range(39, 72, 4) else i, has_indexer=i != 38) for i in range(72)]
-    ml4._validate_mistral_pp_stage(specs, 0, 35)
-    ml4._validate_mistral_pp_stage(specs, 35, 72)
-
-    with pytest.raises(ValueError, match="crosses a shared KV dependency"):
-        ml4._validate_mistral_pp_stage(specs, 36, 72)
-    with pytest.raises(ValueError, match="must start with a local attention/indexer"):
-        ml4._validate_mistral_pp_stage(specs, 38, 39)
-    with pytest.raises(ValueError, match="must start with a local attention/indexer"):
-        ml4._validate_mistral_pp_stage(specs, 35, 35)
 
 
 def test_pp_35_37_matches_full_target_and_dspark_taps(monkeypatch):

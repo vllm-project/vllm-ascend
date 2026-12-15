@@ -140,10 +140,11 @@ class MistralLarge4Worker:
 
     def watch_shared_kv_cache(self) -> None:
         layers = self.model_runner.model.model.layers
-        local = self._local_layer_indices()
-        self.shared_kv_checks = {i: 0 for i in SHARING_LAYERS if i in local}
+        self.checked_borrowers: set[int] = set()
         self.shared_kv_hooks: list[Any] = []
-        for index in self.shared_kv_checks:
+        for index in self._local_layer_indices():
+            if index not in SHARING_LAYERS:
+                continue
             attention = layers[index].self_attn
             owner = layers[attention.spec.kv_source_layer].self_attn
             snapshots: list[tuple[torch.Tensor, ...]] = []
@@ -156,7 +157,7 @@ class MistralLarge4Worker:
             def after(module, inputs, output, owner=owner, snapshots=snapshots, index=index):
                 for actual, expected in zip(owner.attn.kv_cache, snapshots.pop(), strict=True):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-                self.shared_kv_checks[index] += 1
+                self.checked_borrowers.add(index)
 
             self.shared_kv_hooks.append(attention.register_forward_pre_hook(before))
             self.shared_kv_hooks.append(attention.register_forward_hook(after))
@@ -165,7 +166,7 @@ class MistralLarge4Worker:
         for hook in self.shared_kv_hooks:
             hook.remove()
         self.shared_kv_hooks.clear()
-        return [i for i, count in self.shared_kv_checks.items() if count > 0]
+        return sorted(self.checked_borrowers)
 
     def decode_graphs_captured(self) -> tuple[bool, str]:
         """Whether the decode path really ended up captured, and what it is.

@@ -749,15 +749,6 @@ class AscendMistralFlashCommModel(MistralLarge4Model):
         return (hidden_states, aux_hidden_states) if aux_hidden_states else hidden_states
 
 
-def _validate_mistral_pp_stage(layer_specs: Sequence[MistralLayerSpec], start_layer: int, end_layer: int) -> None:
-    """Keep indexer and shared KV dependencies within the local PP stage."""
-    local_specs = layer_specs[start_layer:end_layer]
-    if not local_specs or (local_specs[0].use_sparse and not local_specs[0].has_indexer):
-        raise ValueError(f"Mistral PP stage at {start_layer} must start with a local attention/indexer.")
-    if any(not start_layer <= spec.kv_source_layer < end_layer for spec in local_specs):
-        raise ValueError("Mistral PP stage crosses a shared KV dependency. Use VLLM_PP_LAYER_PARTITION=35,37 for ML4.")
-
-
 class AscendMistralPipelineModel(AscendMistralFlashCommModel):
     """Build only this PP rank's decoder layers, retaining checkpoint indices."""
 
@@ -787,7 +778,13 @@ class AscendMistralPipelineModel(AscendMistralFlashCommModel):
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs), make_layer, prefix=f"{prefix}.layers"
         )
-        _validate_mistral_pp_stage(self.layer_specs, self.start_layer, self.end_layer)
+        local_specs = self.layer_specs[self.start_layer : self.end_layer]
+        if not local_specs or (local_specs[0].use_sparse and not local_specs[0].has_indexer):
+            raise ValueError(f"Mistral PP stage at {self.start_layer} must start with a local attention/indexer.")
+        if any(not self.start_layer <= spec.kv_source_layer < self.end_layer for spec in local_specs):
+            raise ValueError(
+                "Mistral PP stage crosses a shared KV dependency. Use VLLM_PP_LAYER_PARTITION=35,37 for ML4."
+            )
         self.norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if get_pp_group().is_last_rank else PPMissingLayer()
         )
