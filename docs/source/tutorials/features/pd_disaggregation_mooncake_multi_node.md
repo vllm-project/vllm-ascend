@@ -554,6 +554,7 @@ Modify `run_dp_template.sh` on each node.
 !!! note
 
     - The launcher checks parallel sizes, the local DP rank range, port ranges and the template path before starting any instance.
+    - For `--dp-size` greater than 1, choose a `--dp-rpc-port` outside the API port range on the node running rank 0 (`--dp-rank-start 0`). Only that node listens on the RPC port. Other nodes can reuse the same port number for their APIs.
     - Check that each node has at least `dp-size-local * tp-size * pcp-size * pp-size` available NPUs. The launcher does not check device availability, port availability or overlap between nodes.
     - The inline templates in section 6 use the default PCP and PP sizes of 1. For other sizes, pass `--prefill-context-parallel-size "$8"` and `--pipeline-parallel-size "$9"` to `vllm serve` as in the linked template.
     - If speculative decoding is enabled, `num_speculative_tokens` should be subject to one of the following conditions:
